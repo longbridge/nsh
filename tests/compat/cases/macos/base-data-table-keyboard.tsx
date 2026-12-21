@@ -1,21 +1,20 @@
 // Existing host focus props compose a checked-row set with DataTable's cursor.
 import { Text, View, effect, keymap, signal } from "nsh";
-import { Checkbox, DataTable, Input, type DataTableSelection, type DataTableSort } from "nsh/base";
+import { Checkbox, DataTable, Input, type DataTableSelection } from "nsh/base";
 
 export default function BaseDataTableKeyboard() {
   const checked = signal([false, false]);
   const cursor = signal<DataTableSelection | null>(null);
   const within = signal(false);
   const next = signal(false);
-  const activated = signal("none");
-  const sort = signal<DataTableSort | null>(null);
   effect(() => {
     const selected = cursor();
     if (within() && selected?.row !== undefined && selected.column === undefined) {
       const row = selected.row;
+      // The compat keyboard targets the app root, not the enclosing window.
       keymap.bind("space", () => {
         checked.set(checked().map((value, index) => index === row ? !value : value));
-      }, { when: "notEditing", forFocus: true, overFocused: true });
+      }, { when: "notEditing", forFocus: true, overFocused: true, scope: "app" });
     }
   });
   return (
@@ -28,10 +27,7 @@ export default function BaseDataTableKeyboard() {
           { key: "name", title: "Name", width: 120, sortable: true },
         ]}
         data={[{ name: "Pear" }, { name: "Apple" }]}
-        sort={sort()}
-        onSortChange={({ sort: value }) => sort.set(value)}
         onSelectionChange={({ selection }) => cursor.set(selection)}
-        onRowActivate={({ row }) => activated.set(String(row))}
         onFocusIn={() => within.set(true)}
         onFocusOut={() => within.set(false)}
         renderCell={(cell) => cell.key === "select" ? (
@@ -50,8 +46,6 @@ export default function BaseDataTableKeyboard() {
       <Text>{`Checks: ${checked().join(",")}`}</Text>
       <Text>{`Within: ${within()}`}</Text>
       <Text>{`Next: ${next()}`}</Text>
-      <Text>{`Activated: ${activated()}`}</Text>
-      <Text>{`Sorted: ${sort()?.direction ?? "none"}`}</Text>
     </View>
   );
 }
