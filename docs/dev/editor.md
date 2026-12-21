@@ -222,7 +222,7 @@ give them to a list. Typing a word character at a word's end asks the app (`onCo
 the query the word before the caret), as does one of `completionTriggerCharacters` (`character`, an empty query after
 it) and `showCompletions` / `run("showCompletions")` (`invoked`, no default keys). Requests count up (`id`); the
 app answers with `presentCompletions(id, items, incomplete)`. A session keeps where its query starts: typing on in the
-word filters the answer in Rust without asking again (unless it was `incomplete` or contained additional edits), and it ends when the caret leaves
+word filters the answer in Rust without asking again (unless it was `incomplete`), and it ends when the caret leaves
 the word (left of the query's start, across a character that is not a word's, to another line), the selection grows,
 an edit lands before the query, a character that is neither a word's nor a trigger is typed, a word typed back to its
 start, the focus goes, the caret scrolls out of view, a press lands outside the list, or on Escape and accepting. An
@@ -242,10 +242,12 @@ text (a variable without one nothing). The first stop is selected, Tab and Shift
 the placeholders of a number selected and edited together), `$0` or else the text's end is last, and Tab past it,
 Escape, the focus going or an edit outside the placeholders ends the walk (`SnippetSession`).
 
-`additionalTextEdits` uses the same `EditorEdit` values as the ref's `edit`. The editor requests a fresh list when
-the text changes under an answer with extra edits, including while the request is in flight. On acceptance it checks
-the chosen item's ranges against the request's text. An invalid UTF-16 position, reversed range, overlap or shared
-start cancels the whole acceptance, including `onCompletionAccept`. The editor applies the extra edits once alongside
+`additionalTextEdits` uses the same `EditorEdit` values as the ref's `edit`. Typing filters these items
+locally too. The session keeps a shared snapshot of the request text and the changes since it. A provisional
+list keeps its own snapshot until the new answer arrives. On acceptance the editor checks the chosen item's
+UTF-16 positions against that snapshot and maps the ranges through the changes at all carets. A change through
+an extra edit, an invalid range, an overlap or a shared start cancels the whole acceptance, including
+`onCompletionAccept`. The editor applies the extra edits once alongside
 the primary and matching secondary replacements in `replace_in_one_step`. Snippet stops account for the byte length
 of earlier replacements after line ending normalization.
 

@@ -611,7 +611,8 @@ it near the bottom of the window):
   `{ range, text }` shape as `edit`. Use positions in the document at request time. The editor applies the extra
   edits once across all carets. One Undo restores the original text and selections. All ranges must be valid,
   disjoint and start at different positions. Otherwise the editor dismisses the item without changing the text
-  or firing `onCompletionAccept`. When the query changes the editor requests a fresh list for these edits.
+  or firing `onCompletionAccept`. Typing filters these items in place. The editor shifts the ranges to follow what
+  you type and cancels acceptance if you edit inside an extra replacement.
 - An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
   `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
   `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its

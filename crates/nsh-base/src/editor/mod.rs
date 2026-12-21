@@ -789,9 +789,8 @@ impl EditorApi {
     }
 
     /// Answers completion request `id` with `items`. Typing filters the list
-    /// in place. An incomplete list or one with additional text edits asks
-    /// again on edits to the query. Stale answers are dropped. An empty
-    /// answer closes the list.
+    /// in place. An incomplete list asks again on edits to the query.
+    /// Stale answers are dropped. An empty answer closes the list.
     pub fn present_completions(
         &self,
         id: u32,
