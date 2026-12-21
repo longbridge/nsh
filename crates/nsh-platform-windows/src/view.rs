@@ -184,6 +184,13 @@ pub(crate) trait Hosted {
     fn clips_to_bounds(&self) -> bool {
         false
     }
+
+    /// True for surface-level system or dev overlays hosted on a root view
+    /// (alerts, dev error/reload overlays) that stay interactive even if the
+    /// host view sets `pointerEvents: "box-only"`.
+    fn bypasses_box_only(&self) -> bool {
+        false
+    }
 }
 
 /// An item a view hosts at `rect` (view coordinates).
