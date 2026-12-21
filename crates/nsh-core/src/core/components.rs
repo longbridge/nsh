@@ -613,6 +613,8 @@ pub(super) struct Instance {
     pub(super) fills: Vec<Fill>,
     /// Version of the latest slot-fill placement in this view.
     fill_placements: u32,
+    /// Version of the latest `Part::Children` placement in this view.
+    children_placement: u32,
     /// What the view this one is in gives its element besides styles (its
     /// inline style, animated values, insets): they apply to its root,
     /// after the root's own, as the styles do.
@@ -839,6 +841,7 @@ impl Instance {
             above: None,
             fills: Vec::new(),
             fill_placements: 0,
+            children_placement: 0,
             given: None,
             given_changed: false,
             root_insets_applied: (None, None),
@@ -5035,6 +5038,10 @@ impl<M: TextEngine> Core<M> {
         if new.is_empty() && old.is_empty() {
             return Vec::new();
         }
+        // The JS children were placed directly in this element: placed again below.
+        if old.iter().any(|e| e.part == Part::Children) {
+            inst.children_at = Placement::None;
+        }
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
         let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
@@ -5043,7 +5050,7 @@ impl<M: TextEngine> Core<M> {
         if nested {
             if let Some(at) = placeholder {
                 let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
-                inst.children_at = Placement::Nested(parent, anchor);
+                self.place_children(&mut out, at, inst, Placement::Nested(parent, anchor));
             }
             self.place_filled(&mut out, inst, Anchor::End, |anchor| {
                 Placement::Nested(parent, anchor)
@@ -5054,7 +5061,7 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(at) = placeholder {
             let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
-            inst.children_at = Placement::At(parent, anchor);
+            self.place_children(&mut out, at, inst, Placement::At(parent, anchor));
         }
         self.place_filled(&mut out, inst, Anchor::End, |anchor| {
             Placement::At(parent, anchor)
@@ -5560,9 +5567,7 @@ impl<M: TextEngine> Core<M> {
                     self.forget_nested(parent, node);
                 }
             }
-            if placeholder.is_none() && self.contains_children(&o) {
-                inst.children_at = Placement::None;
-            }
+            self.unplace_children(&o, inst);
             self.release_expanded(o);
         }
         (out, placeholder)
@@ -6182,17 +6187,43 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Whether `e` or any of its descendants (including nested regions) holds
-    /// the view's `Part::Children` placeholder.
-    pub(super) fn contains_children(&self, e: &Expanded) -> bool {
+    /// Stamps the latest `Part::Children` placement version on `out[at]` and
+    /// records `inst.children_at`.
+    pub(super) fn place_children(
+        &self,
+        out: &mut [Expanded],
+        at: usize,
+        inst: &mut Instance,
+        at_place: Placement,
+    ) {
+        inst.children_placement = inst.children_placement.wrapping_add(1).max(1);
+        out[at].filled_placement = inst.children_placement;
+        inst.children_at = at_place;
+    }
+
+    /// `e` and what it holds leave this view: if it held the active
+    /// `Part::Children` placement (including inside a nested region), clear
+    /// `inst.children_at` without clobbering a newer placement made in the
+    /// same commit.
+    pub(super) fn unplace_children(&self, e: &Expanded, inst: &mut Instance) {
         match e.part {
-            Part::Children => true,
-            Part::Region(region) => self
-                .components
-                .regions
-                .get(&region)
-                .is_some_and(|s| s.children.iter().any(|c| self.contains_children(c))),
-            _ => e.children.iter().any(|c| self.contains_children(c)),
+            Part::Children => {
+                if e.filled_placement != 0 && inst.children_placement == e.filled_placement {
+                    inst.children_at = Placement::None;
+                }
+            }
+            Part::Region(region) => {
+                if let Some(state) = self.components.regions.get(&region) {
+                    for c in &state.children {
+                        self.unplace_children(c, inst);
+                    }
+                }
+            }
+            _ => {
+                for c in &e.children {
+                    self.unplace_children(c, inst);
+                }
+            }
         }
     }
 
