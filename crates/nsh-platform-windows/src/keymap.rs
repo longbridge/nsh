@@ -296,17 +296,29 @@ fn typed_modifiers(m: crate::input::Modifiers) -> Modifiers {
     }
 }
 
-/// Removes the characters `TranslateMessage` queued for the consumed key.
+/// Removes the character `TranslateMessage` queued for the consumed key,
+/// including the trailing low surrogate when it produced a UTF-16 surrogate
+/// pair.
 fn drop_char(surface: &Surface, window: NodeId) {
     let Some(hwnd) = keyboard_window(surface, window) else {
         return;
     };
-    let mut msg = MSG::default();
     for kind in [WM_CHAR, WM_SYSCHAR] {
+        let mut msg = MSG::default();
         // SAFETY: a plain call with a local out value, for a window of
         // this thread.
-        unsafe {
-            let _ = PeekMessageW(&mut msg, Some(hwnd), kind, kind, PM_REMOVE);
+        let removed = unsafe { PeekMessageW(&mut msg, Some(hwnd), kind, kind, PM_REMOVE) };
+        if !removed.as_bool() || !matches!(msg.wParam.0 as u16, 0xD800..=0xDBFF) {
+            continue;
+        }
+        let mut next = MSG::default();
+        // SAFETY: a look at this thread's queue (no removal), with a local
+        // out value, for a window of this thread.
+        let queued = unsafe { PeekMessageW(&mut next, Some(hwnd), kind, kind, PM_NOREMOVE) };
+        if queued.as_bool() && matches!(next.wParam.0 as u16, 0xDC00..=0xDFFF) {
+            // SAFETY: removes the low surrogate just inspected for this
+            // window on this thread.
+            let _ = unsafe { PeekMessageW(&mut next, Some(hwnd), kind, kind, PM_REMOVE) };
         }
     }
 }
@@ -820,5 +832,186 @@ mod tests {
 
         // SAFETY: test app host window.
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    struct TestWindow {
+        app: std::rc::Rc<crate::app::AppView>,
+    }
+
+    impl TestWindow {
+        fn new() -> Self {
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            app.surface().root.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+            app.surface().record_events();
+            Self { app }
+        }
+
+        fn surface(&self) -> &std::rc::Rc<crate::surface::Surface> {
+            self.app.surface()
+        }
+
+        fn hwnd(&self) -> windows::Win32::Foundation::HWND {
+            self.app.hwnd()
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+            // SAFETY: destroys the hidden test app host window on this thread.
+            let _ = unsafe { DestroyWindow(self.app.hwnd()) };
+        }
+    }
+
+    fn post_chars(hwnd: windows::Win32::Foundation::HWND, kind: u32, units: &[u16]) {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::PostMessageW,
+        };
+
+        for &unit in units {
+            // SAFETY: posting a test character message to our own window on
+            // this thread.
+            unsafe {
+                PostMessageW(Some(hwnd), kind, WPARAM(usize::from(unit)), LPARAM(1)).unwrap();
+            }
+        }
+    }
+
+    fn drain_chars(hwnd: windows::Win32::Foundation::HWND, kind: u32) -> Vec<u16> {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+
+        let mut units = Vec::new();
+        let mut msg = MSG::default();
+        // SAFETY: draining test character messages for our own window on this
+        // thread into a local out value.
+        while unsafe { PeekMessageW(&mut msg, Some(hwnd), kind, kind, PM_REMOVE) }.as_bool() {
+            units.push(msg.wParam.0 as u16);
+        }
+        units
+    }
+
+    #[test]
+    fn drop_char_removes_surrogate_pair_and_keeps_following_chars() {
+        use nsh_core::ROOT_ID;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_SYSCHAR};
+
+        let win = TestWindow::new();
+        for kind in [WM_CHAR, WM_SYSCHAR] {
+            // U+1F600 (0xD83D, 0xDE00) followed by an unrelated 'z'.
+            post_chars(win.hwnd(), kind, &[0xD83D, 0xDE00, u16::from(b'z')]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert_eq!(drain_chars(win.hwnd(), kind), vec![u16::from(b'z')]);
+
+            // Two boundary surrogate pairs: only the first pair is removed.
+            post_chars(win.hwnd(), kind, &[0xD800, 0xDC00, 0xDBFF, 0xDFFF]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert_eq!(drain_chars(win.hwnd(), kind), vec![0xDBFF, 0xDFFF]);
+
+            // Surrogate pair with nothing after it.
+            post_chars(win.hwnd(), kind, &[0xDBFF, 0xDFFF]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert!(drain_chars(win.hwnd(), kind).is_empty());
+        }
+    }
+
+    #[test]
+    fn drop_char_keeps_non_low_surrogate_after_high_surrogate() {
+        use nsh_core::ROOT_ID;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_SYSCHAR};
+
+        let win = TestWindow::new();
+        for kind in [WM_CHAR, WM_SYSCHAR] {
+            for trailing in [u16::from(b'x'), 0xDBFF, 0xE000] {
+                post_chars(win.hwnd(), kind, &[0xD83D, trailing]);
+                super::drop_char(win.surface(), ROOT_ID);
+                assert_eq!(drain_chars(win.hwnd(), kind), vec![trailing]);
+            }
+
+            // Lone high surrogate at the end of the queue.
+            post_chars(win.hwnd(), kind, &[0xD83D]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert!(drain_chars(win.hwnd(), kind).is_empty());
+        }
+    }
+
+    #[test]
+    fn drop_char_removes_only_first_bmp_char() {
+        use nsh_core::ROOT_ID;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_SYSCHAR};
+
+        let win = TestWindow::new();
+        for kind in [WM_CHAR, WM_SYSCHAR] {
+            post_chars(win.hwnd(), kind, &[u16::from(b'a'), u16::from(b'b')]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert_eq!(drain_chars(win.hwnd(), kind), vec![u16::from(b'b')]);
+
+            // Non-high-surrogate boundaries followed by a low surrogate must
+            // still remove only the first message.
+            for (first, second) in [(0xD7FF, 0xDC00), (0xDC00, 0xDFFF)] {
+                post_chars(win.hwnd(), kind, &[first, second]);
+                super::drop_char(win.surface(), ROOT_ID);
+                assert_eq!(drain_chars(win.hwnd(), kind), vec![second]);
+            }
+        }
+    }
+
+    #[test]
+    fn drop_char_consumed_shortcut_removes_surrogate_pair() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_SYSCHAR};
+
+        let win = TestWindow::new();
+        let k = Keystroke::parse("k", Os::Windows).unwrap();
+        let alt_k = Keystroke::parse("alt+k", Os::Windows).unwrap();
+        super::set(
+            win.surface(),
+            Arc::new(Keymap::new(vec![
+                KeyBinding::new(11, k, When::NotEditing, false),
+                KeyBinding::new(12, alt_k, When::NotEditing, false),
+            ])),
+        );
+
+        // Consuming `k` drops both halves of its queued WM_CHAR surrogate pair.
+        post_chars(win.hwnd(), WM_CHAR, &[0xD83D, 0xDE00]);
+        assert!(super::key(win.surface(), &key_down(0x4B, true)));
+        assert_eq!(
+            win.surface().take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(11.0)),
+            )]
+        );
+        assert!(drain_chars(win.hwnd(), WM_CHAR).is_empty());
+
+        // Subsequent unrelated WM_CHAR stays queued after the pair is dropped.
+        post_chars(win.hwnd(), WM_CHAR, &[0xD83D, 0xDE00, u16::from(b'z')]);
+        assert!(super::key(win.surface(), &key_down(0x4B, true)));
+        let _ = win.surface().take_events();
+        assert_eq!(drain_chars(win.hwnd(), WM_CHAR), vec![u16::from(b'z')]);
+
+        // Consuming `alt+k` drops both halves of its queued WM_SYSCHAR surrogate pair.
+        let mut alt_k_down = key_down(0x4B, true);
+        alt_k_down.modifiers.alt = true;
+        alt_k_down.sys = true;
+        post_chars(win.hwnd(), WM_SYSCHAR, &[0xD83D, 0xDE00]);
+        assert!(super::key(win.surface(), &alt_k_down));
+        assert_eq!(
+            win.surface().take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(12.0)),
+            )]
+        );
+        assert!(drain_chars(win.hwnd(), WM_SYSCHAR).is_empty());
     }
 }
