@@ -1499,6 +1499,8 @@ pub struct Tray {
     /// (as [`WindowState::bounds`]), left out where the platform does not
     /// know it; 0: the click opens the menu.
     pub click: u32,
+    /// Menu event to send before showing the tray menu (0 for none).
+    pub menu_will_open: u32,
 }
 
 pub(crate) fn title_bar_height(height: Option<Points>) -> Option<Points> {

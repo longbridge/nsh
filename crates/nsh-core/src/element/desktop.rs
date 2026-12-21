@@ -1849,6 +1849,7 @@ pub struct Tray {
     title_placement: TrayTitlePlacement,
     menu: Vec<MenuItem>,
     on_click: Option<TrayClick>,
+    on_menu_will_open: Option<MenuHandler>,
 }
 
 type TrayClick = Rc<dyn Fn(&TrayClickEvent)>;
@@ -1912,6 +1913,13 @@ impl Tray {
         self.on_click = Some(Rc::new(f));
         self
     }
+
+    /// Runs before the tray menu opens. Call [`set_tray`] here to update
+    /// the menu for this opening. The platform does not await async work.
+    pub fn on_menu_will_open(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_menu_will_open = Some(Rc::new(f));
+        self
+    }
 }
 
 impl fmt::Debug for Tray {
@@ -1922,6 +1930,7 @@ impl fmt::Debug for Tray {
             .field("title_placement", &self.title_placement)
             .field("menu", &self.menu)
             .field("on_click", &self.on_click.is_some())
+            .field("on_menu_will_open", &self.on_menu_will_open.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1961,6 +1970,11 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
     let owner = Owner::current();
     let mut handlers = Vec::new();
     let items = decode(tray.menu, super::os() == Os::MacOs, &owner, &mut handlers);
+    let menu_will_open = tray.on_menu_will_open.map_or(0, |f| {
+        let id = menus.borrow_mut().next_id();
+        handlers.push((id, Rc::new(move || owner.run(|| f()))));
+        id
+    });
     let click = tray.on_click.map(|f| {
         let id = menus.borrow_mut().next_id();
         let handler: super::menus::TrayClickHandler =
@@ -1974,6 +1988,7 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         title_placement: tray.title_placement,
         menu: items.into(),
         click: click.as_ref().map_or(0, |(id, _)| *id),
+        menu_will_open,
     };
     let generation = {
         let mut m = menus.borrow_mut();
