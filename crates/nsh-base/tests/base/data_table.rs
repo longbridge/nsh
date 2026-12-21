@@ -2761,7 +2761,7 @@ fn MultilineCells() -> impl IntoElement {
     let dumped = signal(String::new());
     let rows = DataTableRows::new(1)
         .texts("note", ["line one\r\nline two\nline three"])
-        .texts("tag", ["ok"]);
+        .texts("tag", ["line one\u{2028}\u{2029}line two\u{85}line three"]);
     view()
         .child(
             data_table()
@@ -2775,6 +2775,10 @@ fn MultilineCells() -> impl IntoElement {
             view()
                 .on_press(move || {
                     if let Some(api) = table.api::<DataTableApi>() {
+                        assert_eq!(
+                            api.fit_column("note".into()).unwrap(),
+                            api.fit_column("tag".into()).unwrap(),
+                        );
                         let dump = api.dump(None, None);
                         dumped.set(format!("Dumped {:?}", dump.rows));
                     }
@@ -2791,8 +2795,11 @@ fn native_cells_flatten_line_breaks_for_display_while_preserving_raw_data() {
     app.wait_for("line one line two line three").unwrap();
     // dump() keeps the raw multiline string intact.
     app.press("text:Dump").unwrap();
-    app.wait_for("Dumped [[\"line one\\r\\nline two\\nline three\", \"ok\"]]")
-        .unwrap();
+    app.wait_for(concat!(
+        "Dumped [[\"line one\\r\\nline two\\nline three\", ",
+        "\"line one\\u{2028}\\u{2029}line two\\u{85}line three\"]]"
+    ))
+    .unwrap();
 }
 
 #[component]

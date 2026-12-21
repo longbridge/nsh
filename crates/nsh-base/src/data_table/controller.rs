@@ -10,7 +10,7 @@ use std::{
 };
 
 use nsh_core::{
-    PressEvent,
+    PressEvent, TextLineBreak,
     element::{ElementRef, Os},
     keymap::{Modifiers, When},
     prelude::*,
@@ -2292,7 +2292,7 @@ impl Dt {
             self.write_cell(row, def, &mut text);
             if !text.is_empty() {
                 any = true;
-                let measured = if text.contains(['\r', '\n']) {
+                let measured = if text.contains(TextLineBreak::is_mandatory) {
                     flat.clear();
                     flatten_line_breaks(&text, &mut flat);
                     flat.as_str()
@@ -2721,6 +2721,11 @@ mod tests {
     #[test]
     fn single_line_flattens_line_breaks_without_touching_plain_text() {
         assert_eq!(single_line("plain text".into()), "plain text");
+        for br in ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            assert_eq!(single_line(format!("a{br}b").into()), "a b");
+        }
+        assert_eq!(single_line("a\r\n\u{2028}\u{85}b".into()), "a b");
+        assert_eq!(single_line("a\tb\u{a0}c".into()), "a\tb\u{a0}c");
         assert_eq!(single_line("first\nsecond".into()), "first second");
         assert_eq!(single_line("first\r\nsecond".into()), "first second");
         assert_eq!(single_line("first\n\n\nsecond".into()), "first second");
@@ -2729,10 +2734,10 @@ mod tests {
     }
 }
 
-/// Collapses `\r` and `\n` runs in `text` into single spaces for one-line
+/// Collapses mandatory line breaks in `text` into single spaces for one-line
 /// display without allocating when `text` already fits on one line.
 pub(crate) fn single_line(text: SharedString) -> SharedString {
-    if !text.contains(['\r', '\n']) {
+    if !text.contains(TextLineBreak::is_mandatory) {
         return text;
     }
     let mut out = String::with_capacity(text.len());
@@ -2744,7 +2749,7 @@ pub(crate) fn single_line(text: SharedString) -> SharedString {
 pub(crate) fn flatten_line_breaks(text: &str, out: &mut String) {
     let mut broke = false;
     for ch in text.chars() {
-        if matches!(ch, '\r' | '\n') {
+        if TextLineBreak::is_mandatory(ch) {
             broke = !out.is_empty();
         } else {
             if broke {

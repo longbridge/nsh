@@ -328,8 +328,11 @@ scroll, however long, changes texts and places only.
 
 ## Drawing cells and titles
 
+Native text cells show a run of line breaks as a space, including Unicode line and paragraph separators.
+`autoFit` and `fitColumn` measure that single line. `copy`, `dump` and `renderCell` keep the original text.
+
 `renderCell` draws the cells of the app's own where a column is not just text (a badge, a button). It is called for the
-cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (what the table would show) and `selected`.
+cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (the original cell text) and `selected`.
 The app looks up its own data by `row`: a cell in view is drawn again when any field of its row changes, those no
 column shows included. The views it draws take presses and the pointer as views outside the table do:
 `onPress`, `hover:` classes, `onMouseEnter` / `onMouseMove` / `onMouseLeave`, and with `classes.row` set to `"group"`
