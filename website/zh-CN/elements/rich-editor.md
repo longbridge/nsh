@@ -226,6 +226,9 @@ RichEditor 会将链接文字、图片替代文字、地址和标题中的回车
 相邻的列表导出为 Markdown 后再导入，仍各自独立。有序列表会保留各自的起始编号。
 例如，RichEditor 可以用 `1.` 开始第一组列表，用 `5)` 开始第二组。
 
+导出 Markdown 时，RichEditor 会把代码块语言标识里的反引号写成 `&#96;`。
+再次导入时，代码块保留原来的语言标识，后面的正文仍在代码块之外。
+
 ## 命令
 
 命令是一个值：`toggleMark("bold")` 创建一个对象，应用可以保存它、绑定到按键、传给编辑器。`editor.run(command)` 运行它并返回是否生效；`editor.can(command)` 只询问而不做任何修改，工具栏用它决定按钮是否可用。`editor.isActive(name, attrs?)` 判断某个标记或节点在选区处是否生效（`isActive("heading", { level: 2 })`）。

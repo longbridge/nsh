@@ -2,6 +2,7 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! Backticks in a code block's language are written as character references.
 //! A URL in a link label keeps the enclosing link's destination and title.
 //! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
@@ -24,8 +25,10 @@
 //! reads back as it was.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeSet, HashMap},
+    fmt::Write as _,
 };
 
 use markdown::mdast;
@@ -924,6 +927,7 @@ impl Writer<'_> {
                 .get(&n.code_language)
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let lang = code_language(lang);
             format!("{fence}{lang}\n{text}\n{fence}")
         } else if name == n.horizontal_rule {
             "---".into()
@@ -1222,6 +1226,24 @@ fn heading_needs_references(text: &str, level: u64) -> bool {
             .any(|line| line.is_empty() || line.trim_ascii().len() != line.len())
 }
 
+/// A backtick fence cannot have a backtick in its info string. Markdown
+/// splits off the language before decoding escapes and references, so
+/// keep whitespace in that token and protect literal escapes too.
+fn code_language(lang: &str) -> Cow<'_, str> {
+    if !lang.contains('`') {
+        return Cow::Borrowed(lang);
+    }
+    let mut out = String::with_capacity(lang.len() + 4);
+    for c in lang.chars() {
+        if matches!(c, '`' | '\\' | '&') || c.is_ascii_whitespace() {
+            let _ = write!(out, "&#{};", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// A code span whose fence is longer than the backtick runs inside.
 fn code_span(text: &str) -> String {
     let fence = "`".repeat(longest_run(text, '`') + 1);
@@ -1501,6 +1523,35 @@ mod tests {
             Some(&Value::from("rust"))
         );
         assert_eq!(doc.child(4).ty().name(), "horizontalRule");
+    }
+
+    #[test]
+    fn backticks_in_code_languages_keep_the_following_blocks_outside() {
+        for lang in ["foo`bar", "`first", "last`", "a``b", "`"] {
+            let md = format!("~~~{lang}\nhello\n~~~\n\n# After\n\nBody\n");
+            let (doc, _) = round_trip(&md);
+            assert_eq!(
+                doc.child(0).attrs().get("language"),
+                Some(&Value::from(lang))
+            );
+            assert_eq!(doc.child(1).ty().name(), "heading");
+            assert_eq!(doc.child(2).ty().name(), "paragraph");
+        }
+    }
+
+    #[test]
+    fn code_language_references_keep_the_fence_longer_than_the_code() {
+        let md = "````a&#96;b\n```\n~~~\n````\n\nAfter\n";
+        assert_eq!(round_trip(md).1, md);
+    }
+
+    #[test]
+    fn backticks_in_code_languages_preserve_literal_escapes() {
+        let (doc, _) = round_trip("~~~a&#92;`&amp;copy;&#32;b\nx\n~~~\n");
+        assert_eq!(
+            doc.child(0).attrs().get("language"),
+            Some(&Value::from("a\\`&copy; b"))
+        );
     }
 
     #[test]

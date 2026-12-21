@@ -5420,6 +5420,7 @@ expect Code span: [ a ]
 expect Heading hashes: Issue ###
 expect Multiline heading: 1 heading 2 true
 expect Adjacent lists: 2 1 5
+expect Code language: codeBlock a`b hello heading
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true

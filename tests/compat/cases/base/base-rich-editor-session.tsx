@@ -130,6 +130,12 @@ function App() {
       const lists = schema.parseMarkdown(md).content;
       return `${lists?.length} ${lists?.[0]?.attrs?.start} ${lists?.[1]?.attrs?.start}`;
     });
+    step("Code language", () => {
+      const md = schema.serialize(schema.parseMarkdown("~~~a`b\nhello\n~~~\n\n# After"));
+      const blocks = schema.parseMarkdown(md).content;
+      const code = blocks?.[0];
+      return `${code?.type} ${code?.attrs?.language} ${code?.content?.[0]?.text} ${blocks?.[1]?.type}`;
+    });
     step("Serialize", () => tiny.serialize(tiny.parse("a\nb"), "text").replace("\n", "|"));
     step("Check", () => schema.check({ type: "doc", content: [{ type: "heading", content: [{ type: "text", text: "x" }] }] }).content?.[0].attrs?.level as unknown as string);
 
