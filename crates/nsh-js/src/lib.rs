@@ -53,6 +53,11 @@ mod resource;
 mod sandbox;
 mod standard;
 mod state;
+/// Engine-internal runtime extension plumbing (`nsh-js` <-> `nsh-engine`).
+#[doc(hidden)]
+pub mod runtime_extensions {
+    pub use crate::extensions::{Event, MAX_PACKAGE_BYTES, Source};
+}
 #[doc(hidden)]
 pub mod surface;
 mod timers;
