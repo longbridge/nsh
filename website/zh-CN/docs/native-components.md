@@ -15,7 +15,7 @@ NSH 本身就用系统原生视图渲染，所以原生组件只是同一视图�
 一样被裁剪、随内容滚动并接收触摸。
 
 > [!NOTE]
-> 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)，以及 Web 页面，见[在网页上注册](#在网页上注册javascript)）；
+> 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)、[GPUI](./gpui.md#嵌入-gpui-应用)，以及 Web 页面，见[在网页上注册](#在网页上注册javascript)）；
 > 在 Windows、macOS、Linux、iOS、Android 和终端里也可以由应用自己的 Rust crate 注册，开发宿主和打包出的应用（`nsh package`）会注册这些组件（见[从应用的 crate 注册](#从应用的-crate-注册)）。
 > 没有任何地方注册的名称会渲染成一个空视图（并记录一次“未知名称”日志）。
 
@@ -741,6 +741,68 @@ impl NativeComponent for ImageView {
     }
 }
 ```
+
+## 在 GPUI 应用中注册（Rust）
+
+在 GPUI 应用中，组件就是 GPUI 内容，注册在 `nsh-platform-gpui` 的 [`AppView`](./gpui.md#嵌入-gpui-应用) 上。它的 trait
+和其他 Rust 平台不同：`render` 返回一个 GPUI 元素，按容器的盒子布局，并在 NSH 绘制容器的位置绘制；`set_prop` 和
+`command` 还会拿到 `Window` 和 `App`，组件可以在这里更新自己的 entity。
+
+```rust
+use std::rc::Rc;
+use nsh_platform_gpui::{
+    gpui::{
+        div, rgb, AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement,
+        StatefulInteractiveElement, Styled, Window,
+    },
+    AppView, ComponentContext, NativeComponent,
+};
+use serde_json::{json, Value as JsonValue};
+
+/// A label the app sets with a `text` prop; clicks emit `tap`.
+struct Badge {
+    context: ComponentContext,
+    text: String,
+}
+
+impl NativeComponent for Badge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
+        let context = self.context.clone();
+        Some(
+            div()
+                .id("badge")
+                .size_full()
+                .bg(rgb(0x8250df))
+                .text_color(rgb(0xffffff))
+                .child(self.text.clone())
+                .on_click(move |_, _, _| context.emit("tap", json!({})))
+                .into_any_element(),
+        )
+    }
+
+    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>, _window: &mut Window, _cx: &mut App) {
+        if name == "text" {
+            self.text = value.and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            self.context.set_size(120.0, 40.0);
+            self.context.redraw();
+        }
+    }
+}
+
+fn register(view: &Entity<AppView>, cx: &mut App) {
+    view.read(cx).register_component(
+        "embed.badge",
+        Rc::new(|context: ComponentContext| -> Box<dyn NativeComponent> {
+            Box::new(Badge { context, text: String::new() })
+        }),
+    );
+}
+```
+
+容器可见时，`render` 每帧都会调用；显示内容变化时调用 `ComponentContext::redraw`（元素显示的 `Entity` 被 notify 时会自己重绘）。
+`emit`、`set_size` 和 `redraw` 可以在任意线程调用。可选方法：`command`、`focus_handle`（加入 Tab 顺序）、`takes_pointer`
+（只显示内容时返回 `false`）和 `placed`（容器在窗口中的位置，供自带原生 surface 的组件使用）。在 `AppView::load` 之前注册；
+注册只对之后创建的元素生效。
 
 ## 从应用的 crate 注册
 
