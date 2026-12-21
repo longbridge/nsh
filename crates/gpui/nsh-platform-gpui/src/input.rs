@@ -1548,7 +1548,8 @@ pub(crate) fn key_now_raw(
             let (x, y) = input.last.get().unwrap_or((-1.0, -1.0));
             crate::scroll::key(surface, &event, x, y)
         }
-        || tab(surface, &event);
+        || tab(surface, &event)
+        || crate::chrome::kept_from_native_menu(surface, &event);
     if handled && event.modifiers.alt {
         input.alt_combo.set(true);
     }

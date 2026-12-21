@@ -741,16 +741,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let Some(pressed) = pressed(event) else {
         return false;
     };
-    let editing = crate::text_input::focused(surface).is_some();
-    let found = {
-        let menu = c.menu.borrow();
-        menu.as_deref().and_then(|items| {
-            MenuItem::find_shortcut(items, &pressed)
-                .filter(|a| PLATFORM == Platform::Mac || !mac_only(a.role))
-                .map(|a| (a.id, a.role, !editing || a.fires_while_editing()))
-        })
-    };
-    if let Some((id, role, fires)) = found {
+    if let Some((id, role, fires)) = menu_shortcut(surface, &pressed) {
         if !fires {
             return false;
         }
@@ -769,6 +760,34 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         return true;
     }
     menus::mnemonic(surface, &pressed)
+}
+
+/// The application menu's item `pressed` is the shortcut of: its id, its
+/// role and whether the shortcut fires now (an item whose `when` leaves
+/// the key to the focused field does not).
+fn menu_shortcut(surface: &Surface, pressed: &Shortcut) -> Option<(u32, Option<MenuRole>, bool)> {
+    let editing = crate::text_input::focused(surface).is_some();
+    let menu = surface.chrome.menu.borrow();
+    menu.as_deref().and_then(|items| {
+        MenuItem::find_shortcut(items, pressed)
+            .filter(|a| PLATFORM == Platform::Mac || !mac_only(a.role))
+            .map(|a| (a.id, a.role, !editing || a.fires_while_editing()))
+    })
+}
+
+/// A key down nothing in the window took, before macOS offers it to the
+/// native menu bar: true when it is the shortcut of an item that leaves
+/// it to the focused field, which the menu's key equivalent then must not
+/// fire either. A click on the item still chooses it. Only a key that
+/// types nothing (held with Command or Control, or a function key) is
+/// kept: the others still reach the field's text input.
+pub(crate) fn kept_from_native_menu(surface: &Surface, event: &KeyEvent) -> bool {
+    PLATFORM == Platform::Mac
+        && surface.chrome.standalone.get()
+        && pressed(event)
+            .filter(|p| p.meta || p.ctrl || matches!(p.key, Key::F(_)))
+            .and_then(|p| menu_shortcut(surface, &p))
+            .is_some_and(|(_, _, fires)| !fires)
 }
 
 // --- The window -------------------------------------------------------------------------
@@ -1539,6 +1558,34 @@ struct MenuCommand {
     surface: u64,
     /// The item, in [`Chrome::entries`].
     index: usize,
+}
+
+/// The action the native menus' item labeled `label` sends when clicked.
+#[cfg(all(test, feature = "shot"))]
+pub(crate) fn native_item_action(surface: &Surface, label: &str) -> Box<dyn gpui::Action> {
+    fn find(items: &[MenuItem], label: &str) -> Option<u32> {
+        items.iter().find_map(|item| match item {
+            MenuItem::Action(a) if a.label == label => Some(a.id),
+            MenuItem::Submenu { items, .. } => find(items, label),
+            _ => None,
+        })
+    }
+    let id = find(
+        surface.chrome.menu.borrow().as_deref().unwrap_or_default(),
+        label,
+    )
+    .expect("no such item");
+    let index = surface
+        .chrome
+        .entries
+        .borrow()
+        .iter()
+        .position(|(entry, _)| *entry == id)
+        .expect("the item is not in the native menus");
+    Box::new(MenuCommand {
+        surface: surface.key(),
+        index,
+    })
 }
 
 /// The context no element has: the native menus' key bindings only show

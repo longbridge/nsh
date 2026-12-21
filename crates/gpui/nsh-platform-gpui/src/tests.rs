@@ -351,6 +351,8 @@ fn windows(cx: &mut TestAppContext) {
     a_captured_key_release_is_kept_from_the_window(cx);
     compositions_are_reported_and_hold_values_until_they_end(cx);
     menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
+    #[cfg(target_os = "macos")]
+    native_menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
     presses_carry_where_the_pointer_was(cx);
     a_click_that_focuses_a_field_selecting_on_focus_selects_its_text(cx);
     files_dropped_from_outside_reach_the_view_under_them(cx);
@@ -2133,6 +2135,98 @@ fn menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx: &mut TestAppContext
         gpui::Modifiers::default(),
     );
     wait_for(&view, cx, "bcd purge revert app-redo remove send");
+}
+
+/// An application menu whose items leave their shortcuts to a focused
+/// field, or not (#7099).
+#[cfg(target_os = "macos")]
+const NATIVE_MENU_OVER_FIELD: &str = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+import { Menu } from "nsh/desktop";
+
+function App() {
+  const text = signal("abcd");
+  const chose = (name: string) => () => text.set(`${text()} ${name}`);
+  Menu.setApplicationMenu([
+    {
+      label: "Code",
+      submenu: [
+        { label: "Refactor", shortcut: "ctrl+t", when: "notEditing", onSelect: chose("refactor") },
+        { label: "Run", shortcut: "ctrl+u", when: "always", onSelect: chose("run") },
+        { label: "Next", shortcut: "j", when: "notEditing", onSelect: chose("next") },
+      ],
+    },
+  ]);
+  return (
+    <View style={{ flex: 1 }}>
+      <Input autoFocus value={text()} onChange={({ value }) => text.set(value)} style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// macOS offers a key the window left to the native menu bar, whose items
+/// carry the shortcuts as key equivalents: the window keeps a shortcut
+/// the focused field is left from the menu, and a click still chooses the
+/// item (#7099).
+#[cfg(target_os = "macos")]
+fn native_menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", NATIVE_MENU_OVER_FIELD, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let view = AppView::new(inline_options(), window, cx);
+        let title = window.window_title();
+        crate::chrome::set_standalone(view.surface(), &title, window.window_handle());
+        crate::system::own_window(view.surface());
+        view
+    });
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "abcd");
+    let press = |cx: &mut VisualTestContext, key: &'static str| {
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            )
+        })
+    };
+    // The field has the keyboard: the window takes Ctrl+T, so AppKit does
+    // not hand it to the menu's key equivalent, and the item is not chosen.
+    let pressed = press(cx, "ctrl-t");
+    assert!(
+        !pressed.propagate,
+        "a shortcut left to the field reached the native menu"
+    );
+    cx.run_until_parked();
+    // A key that types is left to the field's text input.
+    let typed = press(cx, "j");
+    assert!(typed.propagate, "a typing key was kept from the field");
+    cx.run_until_parked();
+    // An `always` item fires over the field.
+    press(cx, "ctrl-u");
+    wait_for(&view, cx, "abcd run");
+    // A click on the item still chooses it.
+    let surface = view.read_with(cx, |view, _| view.surface().clone());
+    let click = crate::chrome::native_item_action(&surface, "Refactor");
+    cx.update(|window, cx| window.dispatch_action(click, cx));
+    wait_for(&view, cx, "abcd run refactor");
+    // Away from the field the shortcut fires.
+    cx.simulate_keystrokes("escape");
+    wait_until_blurred(&view, cx);
+    press(cx, "ctrl-t");
+    cx.run_until_parked();
+    let (x, y) = view.read_with(cx, |view, _| view.surface().origin.get());
+    cx.simulate_click(
+        gpui::point(gpui::px(x + 20.0), gpui::px(y + 15.0)),
+        gpui::Modifiers::default(),
+    );
+    wait_for(&view, cx, "abcd run refactor refactor");
 }
 
 fn wait_until_blurred(view: &Entity<AppView>, cx: &mut VisualTestContext) {
