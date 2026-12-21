@@ -388,7 +388,7 @@ impl Drop for Shown {
 }
 
 #[component]
-fn NativeLayout() -> impl IntoElement {
+fn NativeLayoutRoot() -> impl IntoElement {
     view().test_id("parent").size_full().child(
         nsh_core::element::native(COMPONENT)
             .test_id("holder")
@@ -413,7 +413,7 @@ pub(super) fn native_layout() {
             Box::new(TestBox::new())
         }),
     );
-    shown.app.load(Root::of::<NativeLayout>().into());
+    shown.app.load(Root::of::<NativeLayoutRoot>().into());
     let root = shown.view();
     let initial = root.bounds().size;
     until("native mount", Duration::from_secs(5), || {
