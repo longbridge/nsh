@@ -12,7 +12,8 @@ use rolldown::{
     RawMinifyOptionsDetailed, SourceMapType, plugin::Pluginable,
 };
 use rolldown_common::{
-    ChunkFilenamesOutputOption, CodeSplittingMode, ExperimentalOptions, Output, ScanMode,
+    ChunkFilenamesOutputOption, CodeSplittingMode, ExperimentalOptions, Output, SanitizeFilename,
+    ScanMode,
 };
 
 use crate::{app_dir::app_dir, compile, compile::strip_ansi, plugin};
@@ -1941,6 +1942,13 @@ fn make_hot_bundler(setup: HotBundlerSetup<'_>) -> Result<Bundler, BundleError> 
         // exporting module too, which then runs again.
         treeshake: rolldown_common::TreeshakeOptions::Boolean(false),
         sourcemap: Some(SourceMapType::Hidden),
+        // A module outside the modules' common directory gets a `../` name
+        // (an app on D: importing an nshm on C: and `../../shared`, #7101),
+        // which Rolldown rejects as leaving the output directory.
+        sanitize_filename: Some(SanitizeFilename::Fn(Arc::new(|name| {
+            let name = hot_chunk_name(name);
+            Box::pin(async move { Ok(name) })
+        }))),
         experimental,
         ..Default::default()
     };
@@ -1978,6 +1986,51 @@ fn make_hot_bundler(setup: HotBundlerSetup<'_>) -> Result<Bundler, BundleError> 
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))
+}
+
+/// A hot chunk name that stays inside the output directory: Rolldown's
+/// default sanitizing (every character a file name cannot carry becomes
+/// `_`), plus each `..` path segment becomes `__` and a leading `/`
+/// (a module on a UNC share or another root) is dropped.
+fn hot_chunk_name(name: &str) -> String {
+    name.trim_start_matches('/')
+        .split('/')
+        .map(|segment| {
+            if segment == ".." {
+                return "__".to_owned();
+            }
+            segment
+                .chars()
+                .map(|c| match c {
+                    '\0'..='\x1f'
+                    | '"'
+                    | '#'
+                    | '$'
+                    | '%'
+                    | '&'
+                    | '*'
+                    | '+'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '<'
+                    | '='
+                    | '>'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '^'
+                    | '`'
+                    | '{'
+                    | '|'
+                    | '}'
+                    | '\x7f' => '_',
+                    c => c,
+                })
+                .collect()
+        })
+        .collect::<Vec<String>>()
+        .join("/")
 }
 
 fn extract_live_module_ids(output: &rolldown::BundleOutput) -> Vec<String> {
@@ -2782,6 +2835,19 @@ mod windows_bundler_path_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hot_chunk_names_stay_in_the_output_directory() {
+        assert_eq!(
+            super::hot_chunk_name("../../packages/shared/helper"),
+            "__/__/packages/shared/helper"
+        );
+        assert_eq!(super::hot_chunk_name("src/app"), "src/app");
+        assert_eq!(super::hot_chunk_name("a/..b/c"), "a/..b/c");
+        assert_eq!(super::hot_chunk_name("C:/x?y"), "C_/x_y");
+        assert_eq!(super::hot_chunk_name("//server/share/x"), "server/share/x");
+        assert_eq!(super::hot_chunk_name("/abs/x"), "abs/x");
+    }
+
     #[test]
     fn apps_calling_the_host_without_a_grant_are_warned() {
         use nsh_core::access::Capabilities;

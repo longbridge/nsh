@@ -13,6 +13,8 @@
 //! The writer escapes plain URLs and email addresses so they stay unlinked.
 //! Multiline headings use setext underlines where possible. A hard break
 //! at the end or in levels three to six reads back as a text newline.
+//! Adjacent lists of the same type use alternating markers so they
+//! read back as separate lists with their own starting numbers.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -877,13 +879,17 @@ impl Writer<'_> {
             return self.inline(fragment, None);
         }
         let mut parts = Vec::new();
-        for i in 0..fragment.child_count() {
-            parts.push(self.block(fragment.child(i)));
+        // Blank lines can separate items of one loose list. Only a
+        // change of marker separates adjacent lists of the same type.
+        for run in fragment.children().chunk_by(|a, b| a.ty() == b.ty()) {
+            for (i, node) in run.iter().enumerate() {
+                parts.push(self.block(node, i % 2 == 1));
+            }
         }
         parts.join("\n\n")
     }
 
-    fn block(&self, node: &Node) -> String {
+    fn block(&self, node: &Node, alternate_list_marker: bool) -> String {
         let n = self.names;
         let name = node.ty().name();
         if name == n.heading {
@@ -922,7 +928,7 @@ impl Writer<'_> {
         } else if name == n.horizontal_rule {
             "---".into()
         } else if name == n.bullet_list || name == n.ordered_list || name == n.task_list {
-            self.list(node, name == n.ordered_list)
+            self.list(node, alternate_list_marker)
         } else if table_role(node.ty()) == Some(TableRole::Table) {
             self.table(node)
         } else if node.is_textblock() {
@@ -995,7 +1001,10 @@ impl Writer<'_> {
         (width? > 0).then(|| lines.join("\n"))
     }
 
-    fn list(&self, node: &Node, ordered: bool) -> String {
+    fn list(&self, node: &Node, alternate: bool) -> String {
+        let ordered = node.ty().name() == self.names.ordered_list;
+        let delimiter = if alternate { ')' } else { '.' };
+        let bullet = if alternate { "+ " } else { "- " };
         let start = node
             .attrs()
             .get(&self.names.list_start)
@@ -1008,9 +1017,9 @@ impl Writer<'_> {
         for i in 0..node.child_count() {
             let child = node.child(i);
             let marker = if ordered {
-                format!("{}. ", start + i as u64)
+                format!("{}{delimiter} ", start + i as u64)
             } else {
-                "- ".to_string()
+                bullet.to_string()
             };
             let indent = " ".repeat(marker.len());
             let marker = if child.ty().name() == self.names.task_item {
@@ -1578,6 +1587,33 @@ mod tests {
         assert_eq!(out, "- a\n\n- b\n\n  - nested\n\n3. three\n4. four\n");
         assert_eq!(doc.child(0).ty().name(), "bulletList");
         assert_eq!(doc.child(1).attrs().get("start"), Some(&Value::from(3)));
+    }
+
+    #[test]
+    fn adjacent_ordered_lists_keep_their_starts() {
+        let md = "1. one\n\n5) five\n6) six\n\n1. restart\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(doc.child_count(), 3);
+        assert_eq!(doc.child(1).attrs().get("start"), Some(&Value::from(5)));
+        assert_eq!(out, md);
+    }
+
+    #[test]
+    fn adjacent_bullet_and_task_lists_stay_separate() {
+        for md in [
+            "- a\n\n+ b\n+ c\n\n- d\n",
+            "- [x] done\n\n+ [ ] next\n\n- [x] last\n",
+        ] {
+            let (doc, out) = round_trip(md);
+            assert_eq!(doc.child_count(), 3);
+            assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn adjacent_list_markers_are_local_to_each_container() {
+        let md = "- outer\n\n+ next\n\n  - nested\n\n  + another\n\nAfter\n\n- last\n";
+        assert_eq!(round_trip(md).1, md);
     }
 
     #[test]

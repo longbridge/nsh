@@ -890,6 +890,16 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
         Layer::Hit => el
             .element_ref(&ed.hooks.rows)
             .cursor(Cursor::Text)
+            // A read-only editor without the keyboard's focus reads as part
+            // of the view around it: the pointer keeps the default look.
+            .style_when(
+                {
+                    let read_only = props.read_only;
+                    let focused = ed.focused;
+                    move || read_only.get() && !focused.get()
+                },
+                |s| s.cursor(Cursor::Default),
+            )
             // A hand over the definition link (the pointer leaving it hides
             // it).
             .style_when(
