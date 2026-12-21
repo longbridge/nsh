@@ -32,6 +32,28 @@ mod fixture {
         Reset,
     }
 
+    /// An adjacently tagged cell value exercising unit, newtype, tuple and named variants.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(tag = "type", content = "value", exact)]
+    pub enum SampleCellValue {
+        /// SQL NULL.
+        Null,
+        /// Signed 64-bit integer.
+        Int(i64),
+        /// Raw bytes.
+        Bytes(Vec<u8>),
+        /// Optional payload omitted when `None`.
+        Maybe(#[prop(skip_none)] Option<String>),
+        /// Inclusive integer range.
+        Range(i64, i64),
+        /// Structured error payload (field `type` does not collide with outer tag).
+        Error {
+            code: u32,
+            #[prop(rename = "type")]
+            kind: String,
+        },
+    }
+
     /// A labelled range.
     #[derive(Debug, Default, Clone, PartialEq, JsObject)]
     pub struct RangeSpec {
@@ -175,6 +197,11 @@ mod fixture {
             change
         }
 
+        /// Echoes an adjacently tagged cell value.
+        pub fn echo_cell(cell: SampleCellValue) -> SampleCellValue {
+            cell
+        }
+
         /// Echoes a renamed store snapshot.
         pub fn echo_store(store: StoreSnapshot) -> StoreSnapshot {
             store
@@ -222,7 +249,8 @@ mod fixture {
 
 use fixture::{
     AllOverridden, FieldNullableSpec, InternalStreamEvent, InternalTone, NullableStreamEvent,
-    RangeSpec, Sample, SampleChange, SampleClass, SampleModule, StoreSnapshot, Tone,
+    RangeSpec, Sample, SampleCellValue, SampleChange, SampleClass, SampleModule, StoreSnapshot,
+    Tone,
 };
 use nsh_core::{
     animation::PRESETS,
@@ -336,6 +364,16 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
             "{dts}"
         );
         assert!(
+            dts.contains("export type SampleCellValue =")
+                && dts.contains(r#"| { type: "null" }"#)
+                && dts.contains(r#"| { type: "int"; value: number }"#)
+                && dts.contains(r#"| { type: "bytes"; value: Uint8Array }"#)
+                && dts.contains(r#"| { type: "maybe"; value?: string | null }"#)
+                && dts.contains(r#"| { type: "range"; value: [number, number] }"#)
+                && dts.contains(r#"| { type: "error"; value: { code: number; type: string } }"#),
+            "{dts}"
+        );
+        assert!(
             dts.contains(r#"export type PublicTone = "warm" | "cool";"#)
                 && !dts.contains("InternalTone")
                 && dts.contains("export interface AppDataStore {")
@@ -411,6 +449,95 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
         assert!(nsh_core::desktop::window::declarations().is_empty());
         assert!(PRESETS.iter().all(|p| p.doc.is_empty()));
     }
+}
+
+#[test]
+fn adjacently_tagged_enum_round_trips_and_validates_errors() {
+    use nsh_core::element::{from_json, to_json};
+
+    // Unit variant omits content key.
+    let null_json = to_json(&SampleCellValue::Null).unwrap();
+    assert_eq!(null_json.to_string(), r#"{"type":"null"}"#);
+    assert_eq!(
+        from_json::<SampleCellValue>(&null_json).unwrap(),
+        SampleCellValue::Null
+    );
+
+    // Single-field newtype variant.
+    let int_val = SampleCellValue::Int(-42);
+    let int_json = to_json(&int_val).unwrap();
+    assert_eq!(from_json::<SampleCellValue>(&int_json).unwrap(), int_val);
+
+    // Optional newtype with skip_none omits content key when None.
+    let maybe_none = to_json(&SampleCellValue::Maybe(None)).unwrap();
+    assert!(maybe_none.get("value").is_none(), "{maybe_none}");
+    assert_eq!(
+        from_json::<SampleCellValue>(&maybe_none).unwrap(),
+        SampleCellValue::Maybe(None)
+    );
+    let maybe_some = SampleCellValue::Maybe(Some("hi".into()));
+    assert_eq!(
+        from_json::<SampleCellValue>(&to_json(&maybe_some).unwrap()).unwrap(),
+        maybe_some
+    );
+
+    // Multi-field tuple variant round-trips as fixed-length array.
+    let range = SampleCellValue::Range(1, 9);
+    let range_json = to_json(&range).unwrap();
+    assert_eq!(from_json::<SampleCellValue>(&range_json).unwrap(), range);
+
+    // Named-field variant nests payload inside content object.
+    let err_val = SampleCellValue::Error {
+        code: 404,
+        kind: "notFound".into(),
+    };
+    let err_json = to_json(&err_val).unwrap();
+    assert_eq!(from_json::<SampleCellValue>(&err_json).unwrap(), err_val);
+
+    // Error cases.
+    let parse = |s: &str| from_json::<SampleCellValue>(&s.parse::<nsh_core::JsonValue>().unwrap());
+    assert!(
+        parse(r#"{"type":"null","value":1}"#)
+            .unwrap_err()
+            .0
+            .contains("unknown field `value`")
+    );
+    assert!(
+        parse(r#"{"type":"int"}"#)
+            .unwrap_err()
+            .0
+            .contains("`value` is missing")
+    );
+    assert!(
+        parse(r#"{"type":"int","value":1,"extra":true}"#)
+            .unwrap_err()
+            .0
+            .contains("unknown field `extra`")
+    );
+    assert!(
+        parse(r#"{"type":"range","value":[1]}"#)
+            .unwrap_err()
+            .0
+            .contains("expected an array of length 2, got 1")
+    );
+    assert!(
+        parse(r#"{"type":"range","value":"nope"}"#)
+            .unwrap_err()
+            .0
+            .contains("expected an array")
+    );
+    assert!(
+        parse(r#"{"type":"error","value":123}"#)
+            .unwrap_err()
+            .0
+            .contains("expected an object")
+    );
+    assert!(
+        parse(r#"{"type":"error","value":{"code":1,"type":"x","extra":1}}"#)
+            .unwrap_err()
+            .0
+            .contains("`value`: unknown field `extra`")
+    );
 }
 
 #[test]
