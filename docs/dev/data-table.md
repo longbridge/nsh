@@ -117,6 +117,13 @@ and no longer grows. `autoFit` (`Dt::auto_fit`, run when the columns or the rows
 and sets the base without settling or reporting, once per column; `Columns::updated` carries the bases, the settled
 and the fitted columns over by key, as it does the widths the user dragged.
 
+## Updating columns
+
+`Columns::updated` matches widths by key. If the key sequence changed, it uses the new definition order within
+each fixed zone; otherwise it keeps the user's moves, including when titles or visibility change. `onColumnMove`
+reports visible positions but includes hidden keys in `order`. To reset or restore an order after a drag, the app
+keeps `columns` in sync with that event: passing the previous input sequence again does not move columns.
+
 ## Hidden columns
 
 `DataTableColumn.hidden` leaves a column out of the layout: no title, cells or width, so it cannot be pressed,
@@ -207,4 +214,3 @@ methods the ref's. Deliberate differences:
   no column visibility.
 - A fit measures the cells' texts natively; `fitPadding` adds what the app's drawing adds to them (gpui-component
   asks its delegate to measure).
-

@@ -387,8 +387,8 @@ impl Dt {
 
     // Props to state.
 
-    /// The columns follow the app's `columns`: the widths a user dragged
-    /// and the order they moved to stay for the columns that stay.
+    /// Widths follow keys. A change in the app's key sequence replaces the
+    /// dragged order; edits to the same sequence leave it alone.
     fn sync_columns(&self) {
         let dt = self.clone();
         effect(move || {
@@ -2373,7 +2373,7 @@ impl Dt {
             }
             let order = st
                 .columns
-                .order()
+                .all()
                 .iter()
                 .map(|&d| st.defs[d].key.clone())
                 .collect();

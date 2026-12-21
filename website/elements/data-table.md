@@ -271,9 +271,14 @@ title shows it. Because the app owns the order, sorting works the same over a mi
 
 A drag of a column's trailing edge resizes it within its `minWidth` and `maxWidth`, and `onColumnResize({ key, width })`
 reports every step. Pressing the edge twice in a row fits the column to its widest text and title. A drag of a title moves the column, and a line shows where it will drop; `onColumnMove` reports
-`{ key, from, to, order }`, `order` being the `key`s of all the columns in the order shown. Fixed columns stay among
+`{ key, from, to, order }`, with `order` containing every column's `key` in its current order, hidden columns included. Fixed columns stay among
 the ones fixed at their side. `resizableColumns` and `movableColumns` turn both off for the table, and a column's `resizable` and
 `movable` win over them.
+
+Changing the order of the keys in `columns` moves the columns within each fixed zone. Widths follow their keys.
+With the same key sequence, edits such as renaming or hiding a column keep the user's moves. To reset or restore
+an order after a drag, keep `columns` in sync by reordering its definitions to match `event.order` in `onColumnMove`;
+passing the same key sequence again does not reset the table.
 
 ## Filling the width
 
@@ -488,7 +493,7 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `onContextMenu` | `.on_context_menu(\|event: &DataTableContextMenu\| ..)` | A context menu was asked for: `{ row?, column?, x, y }`, the point in the root view. |
 | `onSortChange` | `.on_sort_change(\|sort: &Option<DataTableSort>\| ..)` | A sort button was pressed: `{ sort }`, the next sort `{ key, direction }` or `null`. |
 | `onColumnResize` | `.on_column_resize(\|key: &SharedString, width: &Points\| ..)` | A column was resized (`{ key, width }`), at every step of a drag and once more when a fit sets it. |
-| `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | A column was moved: `{ key, from, to, order }`. |
+| `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | A column was moved: `{ key, from, to, order }`. `order` contains all column keys, hidden columns included. |
 | `onScroll` | `.on_scroll(\|e: &DataTableEvent\| ..)` | Reports `{ offset, contentSize, size }` after layout and when any of these changes, even within a row. Content and viewport sizes are in points and exclude headers, row numbers and fixed columns. |
 | `onVisibleRowsChange` | `.on_visible_rows_change(\|range: &DataTableRange\| ..)` | The rows in view changed: `{ range }`, a `{ start, end }`. Fetch rows from here. |
 | `onVisibleColumnsChange` | `.on_visible_columns_change(\|range: &DataTableRange\| ..)` | The scrolling columns in view changed: `{ range }`. |

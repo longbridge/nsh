@@ -2794,3 +2794,117 @@ fn native_cells_flatten_line_breaks_for_display_while_preserving_raw_data() {
     app.wait_for("Dumped [[\"line one\\r\\nline two\\nline three\", \"ok\"]]")
         .unwrap();
 }
+
+#[component]
+fn ColumnOrder() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let mut id = column("id");
+    id.fixed = nsh_base::data_table::ColumnFixed::Left;
+    let mut b = column("b");
+    b.hidden = true;
+    let mut defs = vec![id, b, column("a"), column("c")];
+    for col in &mut defs {
+        col.width = Some(px(100.0));
+    }
+    let columns = signal(defs);
+    let snapshot = signal(String::new());
+    let moved = signal(String::from("no move"));
+    on_key("f5", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .set_column_width("a".into(), px(155.0));
+    });
+    on_key("f6", move |_| columns.update(|cols| cols.reverse()));
+    on_key("f7", move |_| {
+        columns.update(|cols| {
+            cols.iter_mut()
+                .find(|c| c.key.as_str() == "b")
+                .unwrap()
+                .hidden = false;
+        })
+    });
+    on_key("f8", move |_| {
+        columns.update(|cols| cols[0].title = Some("ID".into()))
+    });
+    on_key("f9", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let widths: Vec<_> = api.column_widths().iter().map(|w| w.0).collect();
+        snapshot.set(format!(
+            "{} {widths:?}",
+            api.dump(None, None).headers.join(",")
+        ));
+    });
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(120.0))
+                .row_header(false)
+                .movable_columns(true)
+                .columns(move || columns.get())
+                .data(DataTableRows::new(1).texts("id", ["1"]))
+                .on_column_move(move |e: &DataTableColumnMove| {
+                    let keys: Vec<_> = e.order.iter().map(|k| k.as_str()).collect();
+                    moved.set(format!("{} {}->{} {}", e.key, e.from, e.to, keys.join(",")));
+                }),
+        )
+        .child(text(move || snapshot.get()))
+        .child(text(move || moved.get()))
+}
+
+#[test]
+fn changing_column_keys_reorders_within_zones_and_keeps_widths_and_hidden_places() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<ColumnOrder>(),
+    ));
+    app.press_key("f5").unwrap();
+    app.press_key("f6").unwrap(); // c, a, hidden b, id (fixed left)
+    app.press_key("f9").unwrap();
+    app.wait_for("id,c,a [100.0, 155.0, 100.0, 100.0]").unwrap();
+    app.press_key("f7").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("id,c,a,b [100.0, 155.0, 100.0, 100.0]")
+        .unwrap();
+    assert!(app.shows("no move"));
+}
+
+fn drag_c_before_a(app: &mut Headless) {
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "text:c".into(),
+                position: Some(point(px(20.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(0.0), px(10.0)),
+            },
+            TouchAction::Move {
+                position: point(px(-60.0), px(10.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+}
+
+#[test]
+fn changing_a_title_keeps_the_dragged_column_order() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<ColumnOrder>(),
+    ));
+    drag_c_before_a(&mut app);
+    app.press_key("f8").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("ID,c,a [100.0, 100.0, 100.0, 100.0]").unwrap();
+}
+
+#[test]
+fn column_move_reports_hidden_keys_but_counts_visible_positions() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<ColumnOrder>(),
+    ));
+    drag_c_before_a(&mut app);
+    app.wait_for("c 2->1 id,b,c,a").unwrap();
+}
