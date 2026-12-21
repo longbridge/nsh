@@ -1625,7 +1625,7 @@ fn StackedBorderedSwatches() -> impl IntoElement {
             .test_id(id)
             .color(Some(rgb(0x268bd2).into()))
             .size(px(26.0))
-            .rounded(px(13.0))
+            .rounded(px([13.0, 4.0, 0.0][i % 3]))
             .border_1()
             .border_color(rgb(0x93a1a1));
         let swatch = if i % 2 == 0 {
@@ -1640,7 +1640,7 @@ fn StackedBorderedSwatches() -> impl IntoElement {
 
 #[test]
 fn bordered_swatches_at_fractional_pixel_ratio_fill_flush_to_the_snapped_border() {
-    for ratio in [1.25_f32, 1.5, 1.75] {
+    for ratio in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
         let mut config = EngineConfig {
             viewport: Size::new(px(400.0), px(844.0)),
             ..EngineConfig::new(nsh_testing::windowed_root::<StackedBorderedSwatches>())
@@ -1652,7 +1652,7 @@ fn bordered_swatches_at_fractional_pixel_ratio_fill_flush_to_the_snapped_border(
 
         let screen = app.screen();
         let nodes = screen.layout_nodes();
-        let expected_px = 1.0;
+        let expected_px = if ratio == 2.0 { 2.0 } else { 1.0 };
         for i in 0..6 {
             let selector = format!("id:swatch-{i}");
             let id = screen.id(&selector).unwrap();
@@ -1668,6 +1668,21 @@ fn bordered_swatches_at_fractional_pixel_ratio_fill_flush_to_the_snapped_border(
                         .is_some_and(|s| s.background_color == Some(0x268bd2ff))
                 })
                 .expect("inset fill child");
+            // An inset rectangle clipped only at the host's outer radius
+            // shows four flat chords through a translucent border.
+            let inner = px(([13.0, 4.0, 0.0][i % 3] - expected_px / ratio).max(0.0));
+            assert_eq!(fill.corners, [inner; 4], "{selector} fill at {ratio}");
+            if i % 2 == 0 {
+                let board = nodes
+                    .iter()
+                    .find(|n| n.parent == id && n.kind == nsh_core::ViewKind::Canvas)
+                    .expect("checkerboard");
+                assert!(board.clips);
+                assert_eq!(
+                    board.corners, [inner; 4],
+                    "{selector} checkerboard at {ratio}"
+                );
+            }
             let child = fill.bounds;
             for (edge, actual) in [
                 ("left", (child.origin.x.0 - parent.origin.x.0) * ratio),
