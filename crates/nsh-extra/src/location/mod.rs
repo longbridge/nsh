@@ -399,6 +399,13 @@ fn in_terminal() -> bool {
 /// The user's permission as reported by a [`LocationBackend`].
 pub type AuthorizationFuture = Pin<Box<dyn Future<Output = Authorization> + Send>>;
 
+/// Controls one stream started by a [`LocationBackend`].
+pub trait LocationControl: Send + Sync {
+    /// Stops updates without blocking. Called once with the sink closed,
+    /// even after a failure or the first position of a [`current`] read.
+    fn stop(&mut self);
+}
+
 /// Supplies the host's location service for [`current`] and [`watch`].
 pub trait LocationBackend: Send + Sync {
     /// Whether this host can read positions, without prompting the user.
@@ -410,20 +417,16 @@ pub trait LocationBackend: Send + Sync {
     /// Asks for permission if needed and returns the user's answer.
     fn request_authorization(&self) -> AuthorizationFuture;
 
-    /// Starts a read without blocking. Ask for permission if needed.
-    /// For `once`, report one fix or fail by the requested timeout.
-    /// For a watch, the module applies the distance filter.
-    fn start(&self, id: u64, request: LocationRequest, once: bool, sink: LocationSink);
-
-    /// Releases the read started with `id`. Called once when the read is
-    /// stopped or dropped, even after a fix or error. Its sink is already closed.
-    fn stop(&self, id: u64);
+    /// Starts reporting positions without blocking. Ask for permission if
+    /// needed and fail if the first fix misses `request.timeout`. The module
+    /// filters positions and stops the stream after the first fix for [`current`].
+    fn start(&self, request: LocationRequest, sink: LocationSink) -> Box<dyn LocationControl>;
 }
 
 static BACKEND: RwLock<Option<Arc<dyn LocationBackend>>> = RwLock::new(None);
 
 /// Sets the location service for subsequent reads across the process.
-/// Pass `None` to restore the platform service. Existing watches keep their backend.
+/// Pass `None` to restore the platform service. Existing watches keep their controls.
 pub fn set_backend(backend: Option<Arc<dyn LocationBackend>>) {
     // A host may call back into the module from its destructor.
     let old = std::mem::replace(
@@ -433,13 +436,13 @@ pub fn set_backend(backend: Option<Arc<dyn LocationBackend>>) {
     drop(old);
 }
 
-enum Source {
+enum Source<T> {
     Platform,
-    Host(Arc<dyn LocationBackend>),
+    Host(T),
 }
 
 // Check availability on the same service that will handle the request.
-fn source() -> Option<Source> {
+fn source() -> Option<Source<Arc<dyn LocationBackend>>> {
     let backend = BACKEND.read().unwrap_or_else(|e| e.into_inner()).clone();
     match backend {
         Some(host) => host.available().then_some(Source::Host(host)),
@@ -503,7 +506,7 @@ pub fn watch(request: LocationRequest) -> Watch {
 #[must_use = "a dropped watch stops"]
 pub struct Watch {
     id: u64,
-    source: Option<Source>,
+    source: Option<Source<Box<dyn LocationControl>>>,
     sink: Sink,
     distance_filter: Option<f64>,
     last: Option<Position>,
@@ -524,21 +527,32 @@ impl Watch {
         let sink = Sink {
             channel: Arc::default(),
         };
-        let watch = Self {
-            id,
-            source: source(),
-            sink: sink.clone(),
-            distance_filter: request.distance_filter.filter(|_| !once),
-            last: None,
-        };
-        match &watch.source {
-            Some(Source::Host(host)) => host.start(id, request, once, sink),
-            Some(Source::Platform) => platform::start(id, request, once, sink),
+        let source = match source() {
+            Some(Source::Host(host)) => {
+                let mut request = request;
+                if once {
+                    request.distance_filter = None;
+                } else {
+                    request.timeout = None;
+                }
+                Some(Source::Host(host.start(request, sink.clone())))
+            }
+            Some(Source::Platform) => {
+                platform::start(id, request, once, sink.clone());
+                Some(Source::Platform)
+            }
             None => {
                 sink.fail(LocationError::unavailable());
+                None
             }
+        };
+        Self {
+            id,
+            source,
+            sink,
+            distance_filter: request.distance_filter.filter(|_| !once),
+            last: None,
         }
-        watch
     }
 
     /// The next position, or the failure that ended the watch; `None` after
@@ -576,9 +590,9 @@ impl Watch {
     /// Stops reading: nothing more comes.
     pub fn stop(&mut self) {
         match self.source.take() {
-            Some(Source::Host(host)) => {
+            Some(Source::Host(mut control)) => {
                 self.sink.end();
-                host.stop(self.id);
+                control.stop();
             }
             Some(Source::Platform) if !self.sink.is_ended() => {
                 self.sink.end();

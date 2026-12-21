@@ -71,10 +71,12 @@ mod web;
 use std::{
     collections::HashMap,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, RwLock,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
 };
 
 use nsh_core::{
@@ -84,7 +86,6 @@ use nsh_core::{
 };
 use tokio::sync::oneshot;
 
-use self::ShareReply as Reply;
 #[cfg(target_os = "android")]
 use self::android as platform;
 #[cfg(target_os = "ios")]
@@ -432,10 +433,10 @@ impl std::error::Error for ShareError {}
 
 type Answered = Result<ShareOutcome, ShareError>;
 
-/// A [`ShareBackend`]'s answer to one share, sent once from any thread.
+/// The answer to one share, which a platform sends once, from any thread:
+/// later sends are dropped (the share was replaced, or already answered).
 #[derive(Clone)]
-#[non_exhaustive]
-pub struct ShareReply(Arc<ReplyState>);
+pub(crate) struct Reply(Arc<ReplyState>);
 
 struct ReplyState {
     id: u64,
@@ -444,15 +445,15 @@ struct ReplyState {
     sender: Mutex<Option<oneshot::Sender<Answered>>>,
 }
 
-impl std::fmt::Debug for ShareReply {
+impl std::fmt::Debug for Reply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShareReply")
+        f.debug_struct("Reply")
             .field("id", &self.0.id)
             .finish_non_exhaustive()
     }
 }
 
-impl ShareReply {
+impl Reply {
     fn new(owner: Option<EngineId>) -> (Self, oneshot::Receiver<Answered>) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let (sender, receiver) = oneshot::channel();
@@ -466,7 +467,7 @@ impl ShareReply {
 
     /// Answers the share, unless it was answered: returns whether this
     /// did. It is then no longer its engine's open share.
-    pub fn send(&self, result: Result<ShareOutcome, ShareError>) -> bool {
+    pub(crate) fn send(&self, result: Answered) -> bool {
         let sender = self
             .0
             .sender
@@ -476,18 +477,22 @@ impl ShareReply {
         let Some(sender) = sender else {
             return false;
         };
-        let mut open = open();
-        if open.get(&self.0.owner).is_some_and(|r| r.0.id == self.0.id) {
-            open.remove(&self.0.owner);
-        }
-        drop(open);
+        self.remove();
         // The app may have stopped waiting; nothing else to do then.
         let _ = sender.send(result);
         true
     }
 
+    fn remove(&self) {
+        let mut open = open();
+        if open.get(&self.0.owner).is_some_and(|r| r.0.id == self.0.id) {
+            open.remove(&self.0.owner);
+        }
+    }
+
     /// Whether the share was answered (or replaced).
-    pub fn is_answered(&self) -> bool {
+    #[cfg_attr(not(any(target_os = "ios", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn is_answered(&self) -> bool {
         self.0
             .sender
             .lock()
@@ -504,16 +509,29 @@ fn open() -> MutexGuard<'static, HashMap<Option<EngineId>, Reply>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Unlike the platform callbacks, a host future lives inside the caller's
+// task. Remove its entry on completion and when that task is cancelled.
+struct HostShare(Reply);
+
+impl Drop for HostShare {
+    fn drop(&mut self) {
+        self.0.remove();
+    }
+}
+
+/// The host's result when the user shares, dismisses the sheet or cannot share.
+pub type ShareFuture = Pin<Box<dyn Future<Output = Result<ShareOutcome, ShareError>> + Send>>;
+
 /// Shows a host's share sheet in place of the platform's.
 pub trait ShareBackend: Send + Sync {
     /// Whether this host can present a sheet. If false, [`show`] fails with
     /// [`ShareError::unavailable`] without asking the host to present one.
     fn available(&self) -> bool;
 
-    /// Presents a checked request without blocking the engine. Send the
-    /// outcome or error through `reply` when the sheet closes. If presentation
-    /// is deferred, skip it when [`ShareReply::is_answered`] is already true.
-    fn show(&self, request: ShareRequest, reply: ShareReply);
+    /// Presents a checked request without blocking the engine. Resolve with
+    /// [`ShareOutcome::dismissed`] when the user cancels. A later share in
+    /// the same engine dismisses this one and drops its pending future.
+    fn show(&self, request: ShareRequest) -> ShareFuture;
 }
 
 static BACKEND: RwLock<Option<Arc<dyn ShareBackend>>> = RwLock::new(None);
@@ -523,7 +541,7 @@ fn backend() -> Option<Arc<dyn ShareBackend>> {
 }
 
 /// Sets the share sheet for subsequent requests across the process.
-/// Pass `None` to restore the platform's sheet. Open shares keep their replies.
+/// Pass `None` to restore the platform's sheet. Open shares stay with the original host.
 pub fn set_backend(backend: Option<Arc<dyn ShareBackend>>) {
     // A host may call back into the module from its destructor.
     let old = std::mem::replace(
@@ -576,7 +594,7 @@ pub async fn show(request: ShareRequest) -> Result<ShareOutcome, ShareError> {
     }
     request.check().map_err(ShareError::failed)?;
     let owner = nsh_core::element::engine_id();
-    let (reply, answer) = Reply::new(owner);
+    let (reply, mut answer) = Reply::new(owner);
     // One sheet at a time: the one still open ends as dismissed, so a
     // sheet the platform never answers cannot hold every later share back.
     let earlier = open().insert(owner, reply.clone());
@@ -586,13 +604,27 @@ pub async fn show(request: ShareRequest) -> Result<ShareOutcome, ShareError> {
     // Keep the host alive until it answers, even if a new one takes over.
     let host = backend();
     match &host {
-        Some(host) if host.available() => host.show(request.normalized(), reply),
+        Some(host) if host.available() => {
+            let _open = HostShare(reply);
+            let mut result = host.show(request.normalized());
+            // A replacement wakes us even if the host never answers. Prefer
+            // that dismissal over a late answer ready on the same poll.
+            return std::future::poll_fn(|cx| {
+                if let Poll::Ready(replaced) = Pin::new(&mut answer).poll(cx) {
+                    return Poll::Ready(replaced.unwrap_or_else(|_| Err(sheet_gone())));
+                }
+                result.as_mut().poll(cx)
+            })
+            .await;
+        }
         Some(_) => none::show(ShareSheet::new(request), reply),
         None => show_platform(ShareSheet::new(request), reply),
     }
-    answer
-        .await
-        .unwrap_or_else(|_| Err(ShareError::failed("share: the share sheet went away")))
+    answer.await.unwrap_or_else(|_| Err(sheet_gone()))
+}
+
+fn sheet_gone() -> ShareError {
+    ShareError::failed("share: the share sheet went away")
 }
 
 fn show_platform(sheet: ShareSheet, reply: Reply) {

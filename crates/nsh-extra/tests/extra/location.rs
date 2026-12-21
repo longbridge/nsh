@@ -6,13 +6,19 @@ use std::{
 };
 
 use nsh_extra::location::{
-    self, Authorization, AuthorizationFuture, LocationBackend, LocationError, LocationRequest,
-    LocationSink, Position,
+    self, Authorization, AuthorizationFuture, LocationBackend, LocationControl, LocationError,
+    LocationRequest, LocationSink, Position,
 };
 
-struct Host {
-    started: mpsc::Sender<(u64, LocationSink)>,
-    stopped: mpsc::Sender<u64>,
+struct Host(mpsc::Sender<(LocationRequest, LocationSink, mpsc::Receiver<()>)>);
+
+struct Control(LocationSink, mpsc::Sender<()>);
+
+impl LocationControl for Control {
+    fn stop(&mut self) {
+        assert!(self.0.is_ended());
+        self.1.send(()).unwrap();
+    }
 }
 
 impl LocationBackend for Host {
@@ -28,21 +34,14 @@ impl LocationBackend for Host {
         Box::pin(std::future::ready(Authorization::WhenInUse))
     }
 
-    fn start(&self, id: u64, request: LocationRequest, once: bool, sink: LocationSink) {
-        if once {
-            sink.position(Position::new(48.8566, 2.3522, 5.0, 0.0));
-        } else {
-            assert_eq!(request.distance_filter, Some(10.0));
-        }
-        self.started.send((id, sink)).unwrap();
-    }
-
-    fn stop(&self, id: u64) {
-        self.stopped.send(id).unwrap();
+    fn start(&self, request: LocationRequest, sink: LocationSink) -> Box<dyn LocationControl> {
+        let (stop, stopped) = mpsc::channel();
+        self.0.send((request, sink.clone(), stopped)).unwrap();
+        Box::new(Control(sink, stop))
     }
 }
 
-/// All the host's answers are ready on the first poll.
+/// A permission or a report already sent by the host.
 fn ready<F: Future>(future: F) -> F::Output {
     let mut cx = Context::from_waker(Waker::noop());
     match std::pin::pin!(future).poll(&mut cx) {
@@ -54,8 +53,7 @@ fn ready<F: Future>(future: F) -> F::Output {
 #[test]
 fn a_read_stops_on_the_backend_that_started_it() {
     let (started, starts) = mpsc::channel();
-    let (stopped, stops) = mpsc::channel();
-    location::set_backend(Some(Arc::new(Host { started, stopped })));
+    location::set_backend(Some(Arc::new(Host(started))));
     assert!(location::available());
     assert_eq!(
         ready(location::authorization()),
@@ -67,22 +65,41 @@ fn a_read_stops_on_the_backend_that_started_it() {
     );
 
     let mut request = LocationRequest::default();
-    let fix = ready(location::current(request)).unwrap();
-    let (once, sink) = starts.try_recv().unwrap();
-    assert_eq!(fix.latitude, 48.8566);
-    assert_eq!(stops.try_recv(), Ok(once));
-    assert!(sink.is_ended());
-
+    request.timeout = Some(std::time::Duration::from_secs(3));
     request.distance_filter = Some(10.0);
+    let mut current = Box::pin(location::current(request));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(current.as_mut().poll(&mut cx).is_pending());
+    let (asked, sink, stopped) = starts.try_recv().unwrap();
+    assert_eq!(asked.timeout, request.timeout);
+    assert_eq!(asked.distance_filter, None);
+    let fix = Position::new(48.8566, 2.3522, 5.0, 0.0);
+    assert!(sink.position(fix));
+    assert!(sink.position(Position::new(40.0, 3.0, 5.0, 0.0)));
+    assert_eq!(current.as_mut().poll(&mut cx), Poll::Ready(Ok(fix)));
+    assert_eq!(stopped.try_recv(), Ok(()));
+    assert!(!sink.position(fix));
+
+    let mut cancelled = Box::pin(location::current(request));
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    let (_, sink, stopped) = starts.try_recv().unwrap();
+    drop(cancelled);
+    assert_eq!(stopped.try_recv(), Ok(()));
+    assert!(!sink.position(fix));
+
     let mut watch = location::watch(request);
-    let (id, sink) = starts.try_recv().unwrap();
+    let (asked, sink, stopped) = starts.try_recv().unwrap();
+    assert_eq!(asked.distance_filter, request.distance_filter);
+    assert_eq!(asked.timeout, None);
     let mut other = location::watch(request);
-    let (other_id, other_sink) = starts.try_recv().unwrap();
+    let (_, other_sink, other_stopped) = starts.try_recv().unwrap();
     location::set_backend(None);
     // Stopping one active watch must leave the other one alone.
     other.stop();
     drop(other);
-    assert_eq!(stops.try_recv(), Ok(other_id));
+    assert_eq!(other_stopped.try_recv(), Ok(()));
+    assert!(other_stopped.try_recv().is_err());
+    assert!(stopped.try_recv().is_err());
     assert!(!other_sink.position(fix));
     assert!(sink.position(fix));
     assert!(sink.position(fix));
@@ -94,7 +111,7 @@ fn a_read_stops_on_the_backend_that_started_it() {
     assert_eq!(ready(watch.next()), None);
     watch.stop();
     drop(watch);
-    assert_eq!(stops.try_recv(), Ok(id));
-    assert!(stops.try_recv().is_err());
+    assert_eq!(stopped.try_recv(), Ok(()));
+    assert!(stopped.try_recv().is_err());
     assert!(!sink.position(fix));
 }

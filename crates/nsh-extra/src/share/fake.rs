@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nsh_core::{JsonValue, fake::Fake};
 
-use super::{ShareBackend, ShareOutcome, ShareReply, ShareRequest, ShareSheet};
+use super::{ShareBackend, ShareFuture, ShareOutcome, ShareRequest, ShareSheet};
 
 /// The name tests call the fake by.
 pub(crate) const NAME: &str = "nsh-extra/share";
@@ -61,7 +61,7 @@ impl ShareBackend for FakeShare {
         self.sheets().answer != Answer::None
     }
 
-    fn show(&self, request: ShareRequest, reply: ShareReply) {
+    fn show(&self, request: ShareRequest) -> ShareFuture {
         let sheet = ShareSheet::new(request);
         let answer = {
             let mut sheets = self.sheets();
@@ -69,8 +69,12 @@ impl ShareBackend for FakeShare {
             sheets.answer.clone()
         };
         // A held share stays open until the next share replaces it.
-        if let Answer::With(outcome) = answer {
-            reply.send(Ok(outcome));
+        match answer {
+            Answer::With(outcome) => Box::pin(std::future::ready(Ok(outcome))),
+            Answer::Hold => Box::pin(std::future::pending()),
+            Answer::None => Box::pin(std::future::ready(Err(super::ShareError::unavailable(
+                "this platform has no share sheet",
+            )))),
         }
     }
 }
