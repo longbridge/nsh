@@ -203,6 +203,67 @@ const page = signal({ start: 0, rows: load(0) });
 
 `loopSelection`（默认 `true`）让方向键在两端循环。
 
+<a id="checkboxes-and-the-keyboard"></a>
+
+### 复选框的键盘操作
+
+应用自己维护勾选行集合，不要与 `selection`（表格的键盘光标）混用。给 `renderCell` 和 `renderHeaderCell` 中的选择复选框设置 `focusable={false}`（Rust：`.focusable(false)`）。
+这个继承自 host 的属性只移除复选框独立的 Tab 停靠点，保留鼠标按压和无障碍信息。表格原有的 Tab 导航不变。
+
+用继承的 `onFocusIn` 和 `onFocusOut` 把应用的按键绑定限制在当前表格内。它们跟随整个组件内部的焦点，包括命中层。下面用 Space 勾选当前行，Enter 仍用于 `onRowActivate`：
+
+```tsx
+import { Text, effect, keymap, signal } from "nsh";
+import { Checkbox, DataTable, type DataTableSelection } from "nsh/base";
+
+function CheckedRows() {
+  const checked = signal([false, false]);
+  const cursor = signal<DataTableSelection | null>(null);
+  const within = signal(false);
+  effect(() => {
+    const selected = cursor();
+    if (within() && selected?.row !== undefined && selected.column === undefined) {
+      const row = selected.row;
+      keymap.bind("space", () => {
+        checked.set(checked().map((value, index) => index === row ? !value : value));
+      }, { when: "notEditing", forFocus: true, overFocused: true });
+    }
+  });
+  return (
+    <DataTable
+      style={{ height: 160 }}
+      rowHeader={false}
+      columns={[
+        { key: "check", width: 80, selectable: false },
+        { key: "name", title: "Name", width: 120 },
+      ]}
+      data={[{ name: "Pear" }, { name: "Apple" }]}
+      onSelectionChange={({ selection }) => cursor.set(selection)}
+      onFocusIn={() => within.set(true)}
+      onFocusOut={() => within.set(false)}
+      renderCell={(cell) => cell.key === "check" ? (
+        <Checkbox
+          focusable={false}
+          accessibilityLabel={`Check row ${cell.row + 1}`}
+          checked={checked()[cell.row]}
+          onChange={({ checked: value }) => checked.set(checked().map((old, index) => index === cell.row ? value : old))}
+        ><Text>Check</Text></Checkbox>
+      ) : <Text>{cell.text}</Text>}
+    />
+  );
+}
+```
+
+`effect` 内的绑定会随条件变化清理。`overFocused` 让应用优先于表格现有的 Space 绑定处理按键。
+只在光标选中整行时绑定，选中列时仍由 Space 排序。没有选中行时，Space 不勾选任何项目。`when: "notEditing"` 不会接管输入框的文字输入。
+
+此例的单元格控件只有选择复选框。焦点进入和离开事件描述的是整个子树，不代表焦点一定在表格光标上。
+如果加入其他可聚焦的单元格控件，还应跟踪这些控件的焦点，并在它们获得焦点时暂停行绑定。
+排序时按业务 ID 保存勾选状态；只加载一页时还要处理 `dataStart`。标题复选框的全选操作仍由应用负责。
+
+Rust 中，在外层视图的 `ElementRef` 上注册 `on_focus_in` / `on_focus_out`。
+在 `effect` 中按相同的焦点与整行光标条件调用 `on_key_with("space", KeyOptions { when: When::NotEditing, for_focus: true, over_focused: OverFocused::Always, ..Default::default() }, handler)`。
+
 <a id="sorting"></a>
 
 ## 排序

@@ -189,6 +189,34 @@ text input edits or a control inside the table has the focus; a terminal binds t
 `focus()` and `blur()` set the same flag. Tab stops at pressables and `focusable(true)` views on macOS and the web
 (`ViewProps::focus_stop`).
 
+### App-owned selection checkboxes
+
+No additional component API is needed to keep selection checkboxes out of Tab.
+`Checkbox` already inherits `ComponentHostProps.focusable` in TSX and
+`ComponentBuilder::focusable` in Rust. These override its root's focus stop,
+without changing the root's press handler or accessibility state. Do not add a
+second `CheckboxProps.focusable` or change the default for standalone checkboxes.
+
+TSX can observe the table's subtree through inherited `onFocusIn` / `onFocusOut`.
+Rust can watch an enclosing view's `ElementRef::on_focus_in` / `on_focus_out`.
+An app effect can bind Space while that subtree has focus and `selection` is a
+row alone. Use `When::NotEditing`, `for_focus: true` and
+`over_focused: OverFocused::Always`: the override is needed because the table
+already binds Space for sorting. Removing the binding when no row is selected
+preserves Space on a selected column, Enter activation and Escape's two stages.
+The checked-row set and select-all policy remain app-owned.
+
+Focus-in/out tracks a subtree, not solely the hit layer. A composition with
+other focusable cell controls must suspend its row binding while those controls
+have focus; `NotEditing` protects text inputs but not buttons. The user-facing
+[example](../../website/elements/data-table.md#checkboxes-and-the-keyboard)
+uses only selection checkboxes in its cells.
+
+`crates/nsh-base/tests/base/data_table_keyboard.rs` covers the Rust composition headless,
+including Tab/Shift+Tab, row checking, default Checkbox activation, pointer
+presses, input isolation, Escape and column sorting. The TSX counterpart is
+`tests/compat/cases/macos/base-data-table-keyboard.tsx`, with steps in `script.txt`.
+
 ## Compared with gpui-component
 
 The API is gpui-component's `DataTable` / `TableState` / `TableDelegate` as data: the delegate's methods are props
