@@ -230,8 +230,12 @@ nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` 没有继承 `./.nsh/tsconfig.json`。 |
 | `nsh-nshm-requirement` | `nsh` | warning | 按 nshm 的 [API 记录](./nshm.md#recording-its-api)，`nsh.json` 接受的某个 Rust nshm 版本早于首次提供应用所用内容的版本。 |
 | `nsh-nshm-untagged` | `nsh` | warning | 来自 Git 的 nshm 锁定在其版本标签以外的提交上，宿主无法区分二者。 |
-| `nsh-warning` | `nsh` | warning | 其他警告，例如 NSH 忽略的 `nsh.json` 键。 |
+| `nsh-unknown-key` | `nsh` | warning | 解析 `nsh.json` 时，NSH 忽略了无法识别的键。 |
+| `nsh-invalid-value` | `nsh` | warning | 解析 `nsh.json` 时，NSH 忽略了格式不正确的值。 |
+| `nsh-warning` | `nsh` | warning | 其他警告，包括没有字段路径的清单警告。 |
 | `nsh-error` | `nsh` | error | 中止检查的错误，下面附有详情（crate 编译失败时是 Cargo 的错误）。 |
+
+`nsh-unknown-key` 和 `nsh-invalid-value` 都包含 `"file": "nsh.json"` 和字段路径 `path`，例如 `web.connect[1]`。如果你的工具只匹配 `nsh-warning`，请把这两个代码也加入筛选条件。
 
 代码和字段在各版本间保持稳定；以后可能增加新的代码和字段。
 

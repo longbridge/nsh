@@ -72,13 +72,27 @@ pub fn ShortcutInput(props: ShortcutInputProps, cx: Scope<ShortcutInputEvent>) -
     let current = move || controlled.get().unwrap_or_else(|| own.get());
     let this = element_ref();
     let focused = signal(false);
+    let disabled = props.disabled;
+    // Turning disabled while focused drops the keyboard focus immediately so
+    // the input neither keeps recording nor re-suspends shortcuts when
+    // re-enabled.
+    effect(move || {
+        if disabled.get() {
+            untracked(move || {
+                if focused.get() {
+                    focused.set(false);
+                    this.blur();
+                    cx.emit(ShortcutInputEvent::Blur);
+                }
+            });
+        }
+    });
     // While it records, the app's shortcuts are off: the keys are its own.
     effect(move || {
-        if focused.get() && !props.disabled.get() {
+        if focused.get() && !disabled.get() {
             nsh_core::element::suspend_shortcuts();
         }
     });
-    let disabled = props.disabled;
     let set = move |value: SharedString| {
         if controlled.get_untracked().is_none() {
             own.set(value.clone());
@@ -100,14 +114,26 @@ pub fn ShortcutInput(props: ShortcutInputProps, cx: Scope<ShortcutInputEvent>) -
         })
         .project_data("empty", move || current().is_empty())
         // A click or tap starts recording.
-        .on_press(move |_: &()| this.focus())
+        .on_press(move |_: &()| {
+            if !disabled.get_untracked() {
+                this.focus();
+            }
+        })
         .on_focus(move |_: &()| {
-            focused.set(true);
-            cx.emit(ShortcutInputEvent::Focus);
+            if disabled.get_untracked() {
+                this.blur();
+                return;
+            }
+            if !focused.get_untracked() {
+                focused.set(true);
+                cx.emit(ShortcutInputEvent::Focus);
+            }
         })
         .on_blur(move |_: &()| {
-            focused.set(false);
-            cx.emit(ShortcutInputEvent::Blur);
+            if focused.get_untracked() {
+                focused.set(false);
+                cx.emit(ShortcutInputEvent::Blur);
+            }
         })
         .on_key_down(move |e: &KeyEvent| {
             if e.repeat || disabled.get_untracked() {

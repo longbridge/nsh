@@ -853,6 +853,13 @@ impl Surface {
         self.now.get()
     }
 
+    /// Monotonic wall-clock time since the surface was made (milliseconds),
+    /// unaffected by manual test-clock pauses (for wall-clock timers such as
+    /// hover repick debouncing).
+    pub(crate) fn real_now_ms(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64() * 1000.0
+    }
+
     /// True while a display frame runs, false while a deadline steps
     /// without one: what a frame callback starting an animation's clock
     /// counts as its first frame (`transition::Live::step_frame`).
@@ -1961,7 +1968,7 @@ impl Surface {
     /// Writes the animated values to the views and reports finished
     /// animations.
     pub(crate) fn write_animations(&self) {
-        let (geom_changed, finished, mut moved) = {
+        let (geom_changed, finished, mut moved, repick) = {
             let mut anim = self.anim.borrow_mut();
             let geom_changed = anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
@@ -1969,7 +1976,10 @@ impl Surface {
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
-            (geom_changed, std::mem::take(&mut anim.finished), moved)
+            let finished = std::mem::take(&mut anim.finished);
+            let instant = anim.take_instant_moved();
+            let driver = !finished.is_empty() && anim.take_moved();
+            (geom_changed, finished, moved, instant || driver)
         };
         if geom_changed {
             crate::selectable_view::invalidate_cache(self.key());
@@ -1986,6 +1996,9 @@ impl Surface {
             // An animated transform moves the scroll views in it within the
             // views clipping them.
             crate::scroll::pin_all_bars(self);
+        }
+        if repick {
+            crate::input::content_moved(self, None);
         }
         if !finished.is_empty() {
             if !self.anim.borrow().animating() {
@@ -2187,6 +2200,12 @@ impl Surface {
     pub(crate) fn step_frame_clients_at(self: &Rc<Self>, now: f64) {
         self.now.set(now);
         self.step_frame_clients(now);
+    }
+
+    /// Applies `batch` directly on the main thread, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn apply_for_test(self: &Rc<Self>, batch: &MountBatch) {
+        self.apply(batch);
     }
 
     /// When the next thing that changes the app's state comes due without

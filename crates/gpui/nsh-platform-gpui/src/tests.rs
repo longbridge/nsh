@@ -351,6 +351,7 @@ fn windows(cx: &mut TestAppContext) {
     a_captured_key_release_is_kept_from_the_window(cx);
     compositions_are_reported_and_hold_values_until_they_end(cx);
     menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
+    native_menu_items_leave_a_focused_field_their_shortcuts_but_not_clicks(cx);
     presses_carry_where_the_pointer_was(cx);
     a_click_that_focuses_a_field_selecting_on_focus_selects_its_text(cx);
     files_dropped_from_outside_reach_the_view_under_them(cx);
@@ -2133,6 +2134,91 @@ fn menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx: &mut TestAppContext
         gpui::Modifiers::default(),
     );
     wait_for(&view, cx, "bcd purge revert app-redo remove send");
+}
+
+const NATIVE_MENU_OVER_FIELD: &str = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+import { Menu } from "nsh/desktop";
+
+function App() {
+  const text = signal("find");
+  const chose = (name: string) => () => text.set(`${text()} ${name}`);
+  Menu.setApplicationMenu([
+    {
+      label: "Code",
+      submenu: [
+        { label: "Refactor", shortcut: "ctrl+t", when: "notEditing", onSelect: chose("refactor") },
+        { label: "Next", shortcut: "ctrl+g", onSelect: chose("next") },
+        { label: "Kill", shortcut: "shift+k", when: "auto", onSelect: chose("kill") },
+      ],
+    },
+  ]);
+  return (
+    <View style={{ flex: 1 }}>
+      <Input autoFocus value={text()} onChange={({ value }) => text.set(value)} style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// A key down from the window, as AppKit's `performKeyEquivalent:` reports
+/// it: true when the window kept it, so that AppKit offers it to no menu.
+fn key_kept(cx: &mut VisualTestContext, keystroke: &'static str) -> bool {
+    let event = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(keystroke).unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    !cx.update(|window, cx| window.dispatch_event(event, cx))
+        .propagate
+}
+
+/// macOS's menu bar is native: AppKit gives its items the key equivalents
+/// the window leaves. An item whose `when` leaves its shortcut to a focused
+/// field has the window keep the key, or AppKit would choose the item; a
+/// click on it still chooses it, and an item with `when: "always"` takes
+/// its shortcut over the field.
+fn native_menu_items_leave_a_focused_field_their_shortcuts_but_not_clicks(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", NATIVE_MENU_OVER_FIELD, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let view = AppView::new(inline_options(), window, cx);
+        let title = window.window_title();
+        crate::chrome::set_standalone(view.surface(), &title, window.window_handle());
+        crate::system::own_window(view.surface());
+        view
+    });
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "find");
+    // `when: "auto"` leaves the field Shift+K, which types: the window does
+    // not keep it from the field's input handler.
+    cx.simulate_keystrokes("end shift-k");
+    wait_for(&view, cx, "findK");
+    let mac = cfg!(target_os = "macos");
+    // The field uses no Ctrl+T: on macOS the window keeps it from the
+    // menu bar; elsewhere the menu bar is nsh's and the key goes on.
+    assert_eq!(
+        key_kept(cx, "ctrl-t"),
+        mac,
+        "Ctrl+T went on to the menu bar"
+    );
+    cx.run_until_parked();
+    assert_eq!(field_text(&view, cx).as_deref(), Some("findK"));
+    // `when: "always"`: the item takes its shortcut while editing.
+    assert!(key_kept(cx, "ctrl-g"), "Ctrl+G did not choose Next");
+    wait_for(&view, cx, "findK next");
+    #[cfg(target_os = "macos")]
+    {
+        // A click on the native item (its action, no key in flight) chooses
+        // it while the field has the focus.
+        let refactor = view.read_with(cx, |view, _| {
+            crate::chrome::native_menu_action(view.surface(), 0)
+        });
+        cx.update(|window, cx| window.dispatch_action(refactor, cx));
+        wait_for(&view, cx, "findK next refactor");
+    }
 }
 
 fn wait_until_blurred(view: &Entity<AppView>, cx: &mut VisualTestContext) {

@@ -132,12 +132,7 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                 device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
                     log::warn!("GPU views: {e}");
                 }));
-                let lost = Arc::new(AtomicBool::new(false));
-                let lost_cb = Arc::clone(&lost);
-                device.set_device_lost_callback(move |reason, msg| {
-                    lost_cb.store(true, Ordering::Release);
-                    log::warn!("GPU views: device lost ({reason:?}): {msg}");
-                });
+                let lost = crate::frames::track_device_loss(&device);
                 log::debug!("GPU views: {info:?}");
                 return Some(Device {
                     device,
@@ -1031,9 +1026,11 @@ fn show_on_window(view: &mut RenderView, device: Option<&Device>, window: Option
                 // view until the surface made on it is dropped (above, in
                 // `render`, and when the view goes).
                 if unsafe {
-                    frames
-                        .target
-                        .show_on_window(&device.instance, window.window)
+                    frames.target.show_on_window(
+                        &device.instance,
+                        Arc::clone(&device.lost),
+                        window.window,
+                    )
                 } {
                     view.window = Some(window);
                     true
