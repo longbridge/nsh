@@ -368,6 +368,17 @@ nsh update [NAME]...
 nsh remove <NAME>...
 ```
 
+## nsh vendor
+
+把应用的 Rust 构建从 crates.io 和 Git 获取的 crate 下载到应用目录下的 `.nsh/vendor`，和 `cargo vendor` 一样。之后的构建不再需要网络：给任意命令加 `--offline`。
+
+```sh
+nsh vendor [DIR]
+nsh build --offline
+```
+
+联网时运行一次；修改应用的 crate、nshm 或 nsh 版本后再运行一次。没有网络的构建沙箱（Nix、发行版打包、离线 CI）里，把 `.nsh/vendor` 和应用源码放在一起即可，应用放在哪个目录都能用。用 `nsh add` 安装的 Rust nshm 需要在离线构建前已经在 `~/.nsh/nshms` 里。没有 Rust crate 的 TSX 应用不需要 vendor。
+
 ## nsh component
 
 添加、删除或列出已安装 `nsh` 旁边的运行时：它所在平台之外的那些（`android`、`android-symbols`、`ios`、`web`、`gpui`、`tui`），以及 Windows、Apple 芯片 Mac 和 Linux 上 `nsh package` 用的链接器（`windows-linker`、`macos-linker`、`linux-linker`）。需要某个运行时的命令第一次运行时会自己添加它（[安装](./installation.md#组件)）。

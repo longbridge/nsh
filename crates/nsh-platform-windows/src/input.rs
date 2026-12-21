@@ -2252,10 +2252,18 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
     let clip = s.clips() || s.style.clip_path().is_some();
     let (pe, inside, in_slop, children) = view_hit(&s, x, y);
     // Hosted items are drawn above the children, clipped with them.
-    if items && !s.natives.is_empty() && (!clip || inside) {
+    let check_all = pe != PointerEvents::BoxOnly && children;
+    if items
+        && !s.natives.is_empty()
+        && (!clip || inside)
+        && (check_all || s.natives.iter().any(|n| n.item.bypasses_box_only()))
+    {
         let natives = s.natives.clone();
         drop(s);
         for native in natives.iter().rev() {
+            if !check_all && !native.item.bypasses_box_only() {
+                continue;
+            }
             let r = native.rect;
             if native.item.hit(
                 x - r.origin.x.0,
@@ -5033,6 +5041,75 @@ mod tests {
         assert_eq!(below.view.id(), 4);
         assert!(below.item.is_none());
         assert_eq!(at(&root, 75.0, 75.0), Some(4));
+    }
+
+    struct Overlay;
+
+    impl Hosted for Overlay {
+        fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+        fn bypasses_box_only(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn box_only_skips_hosted_items() {
+        let root = root();
+        let a = view(&root, 2, ViewKind::View, rect(0.0, 0.0, 100.0, 100.0));
+        let item: Rc<dyn Hosted> = Rc::new(Square);
+        a.set_native(&item, rect(0.0, 0.0, 50.0, 50.0));
+
+        let auto_hit = pick(&root, 25.0, 25.0, true).unwrap();
+        assert_eq!(auto_hit.view.id(), 2);
+        assert!(auto_hit.item.is_some_and(|n| Rc::ptr_eq(&n.item, &item)));
+
+        a.state_mut().props.pointer_events = PointerEvents::BoxOnly;
+        let box_only_hit = pick(&root, 25.0, 25.0, true).unwrap();
+        assert_eq!(box_only_hit.view.id(), 2);
+        assert!(box_only_hit.item.is_none());
+    }
+
+    #[test]
+    fn overlay_bypasses_box_only_on_root() {
+        let root = root();
+        root.state_mut().props.pointer_events = PointerEvents::BoxOnly;
+        let overlay: Rc<dyn Hosted> = Rc::new(Overlay);
+        let regular: Rc<dyn Hosted> = Rc::new(Square);
+        root.set_native(&overlay, rect(0.0, 0.0, 50.0, 50.0));
+        root.set_native(&regular, rect(0.0, 0.0, 50.0, 50.0));
+
+        let hit = pick(&root, 25.0, 25.0, true).unwrap();
+        assert_eq!(hit.view.id(), ROOT_ID);
+        assert!(hit.item.is_some_and(|n| Rc::ptr_eq(&n.item, &overlay)));
+        assert!(takes_pointer(&root, 25.0, 25.0));
+
+        let miss = pick(&root, 75.0, 75.0, true).unwrap();
+        assert_eq!(miss.view.id(), ROOT_ID);
+        assert!(miss.item.is_none());
+        assert!(!takes_pointer(&root, 75.0, 75.0));
+    }
+
+    #[test]
+    fn clip_path_excludes_hosted_items() {
+        use std::sync::Arc;
+
+        let root = root();
+        let a = view(&root, 2, ViewKind::View, rect(0.0, 0.0, 100.0, 100.0));
+        let item: Rc<dyn Hosted> = Rc::new(Square);
+        a.set_native(&item, rect(0.0, 0.0, 100.0, 100.0));
+        a.state_mut().style.effects = Some(Arc::new(nsh_core::Effects {
+            clip_path: Some(nsh_core::ClipInset::new().left(nsh_core::geometry::percentage(0.5))),
+            ..Default::default()
+        }));
+
+        let clipped = pick(&root, 25.0, 50.0, true).unwrap();
+        assert_eq!(clipped.view.id(), ROOT_ID);
+        assert!(clipped.item.is_none());
+
+        let inside = pick(&root, 75.0, 50.0, true).unwrap();
+        assert_eq!(inside.view.id(), 2);
+        assert!(inside.item.is_some_and(|n| Rc::ptr_eq(&n.item, &item)));
     }
 
     #[test]

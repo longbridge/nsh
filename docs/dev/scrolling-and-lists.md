@@ -79,9 +79,17 @@
 - **Zooming** (`<Scroll>`, not lists): `maximumZoomScale` above `minimumZoomScale` makes the content zoomable; `zoomScale`
   zooms when it changes, `bouncesZoom`, `zoomable`, `centerContent` (content smaller than the viewport is centered);
   ref `zoomTo({ scale, x, y, animated })` (content point `x`, `y` in the middle); `onScroll` reports `zoomScale` and the zoomed
-  content size. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales (`viewForZoomingInScrollView:`), its
-  bounds the unzoomed content size, so the core's frames stay valid; texts and canvases are drawn again at the zoomed
-  resolution when a zoom ends. Android has no zooming scroll view: `ScrollBox` switches to its `ZScroll`, which scales the
+  content size. A first `zoomScale` is a zoom command, and the platforms zoom only a view their behavior item made
+  zoomable: a scroll view made after layout (culled until then, such as a pager's page) sends its behavior with its
+  creation, before the commands of that round. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
+  (`viewForZoomingInScrollView:`), its bounds the unzoomed content size, so the core's frames stay valid; when a zoom
+  ends, texts and canvases are drawn again at the zoomed resolution and inline images decoded again at their zoomed
+  size. A zoom command sets the scale and then the offset (in a `UIView` animation when animated), not `zoomToRect`:
+  along an axis where the zoomed content fits the viewport the offset rests at the start, where the zoom view's position
+  centers it, while `zoomToRect` pins it to the content's end less the viewport, which moved centered content off its
+  place by the margin again. UIKit reports the end of a zoom only after a pinch or its own zoom animation, so a zoom
+  command ends its zoom itself, once the scale is set or when its animation ends. Android has no zooming scroll view:
+  `ScrollBox` switches to its `ZScroll`, which scales the
   content around its top left and scrolls both ways itself (ScaleGestureDetector around the focal point, panning with any
   number of fingers, OverScroller flings, rubber bands past the edges and the zoom limits). Pinches start only after
   Android's minimum span (about 27 mm between the fingers). In a pager, as UIKit's nesting does: a `ZScroll` with
