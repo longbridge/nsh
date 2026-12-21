@@ -2632,7 +2632,7 @@ fn shrinking_columns_during_column_resize_cancels_resize_and_tap() {
         4,
         vec![
             TouchAction::Down {
-                target: "id:resize:last".into(),
+                target: "id:resize:change".into(),
                 position: Some(point(px(0.0), px(10.0))),
             },
             TouchAction::Up,
