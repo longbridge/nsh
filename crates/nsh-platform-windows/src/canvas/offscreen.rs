@@ -644,6 +644,36 @@ mod tests {
         describe().unwrap_or_else(|e| format!("unknown ({e})"))
     }
 
+    /// The summed coverage of `text` filled in `color` at 1x.
+    fn text_ink(color: u32) -> u64 {
+        let ops = vec![
+            CanvasOp::Font(nsh_core::canvas::CanvasFont::parse("14px Consolas").unwrap()),
+            CanvasOp::FillStyle(Paint::Color(Color(color))),
+            CanvasOp::FillText {
+                text: "[Mon 2026-12-21 08:12:14]".into(),
+                x: Num::Const(2.0),
+                y: Num::Const(16.0),
+                max_width: None,
+            },
+        ];
+        let data = job(ops, (240, 24), 1.0).paint().unwrap().read().unwrap();
+        data.as_chunks::<4>().0.iter().map(|p| p[3] as u64).sum()
+    }
+
+    /// Light text eases off the enhanced contrast that thickens dark text,
+    /// so it is not drawn bolder on a dark background than other terminals
+    /// draw it.
+    #[test]
+    fn light_text_is_not_thickened() {
+        if gfx::get().is_err() {
+            return;
+        }
+        let dark = text_ink(0x0000_00ff);
+        let light = text_ink(0xffff_ffff);
+        // At gamma 2.0 without easing, light covered 23% more than dark.
+        assert!(light * 100 < dark * 110, "light {light} vs dark {dark}");
+    }
+
     #[test]
     fn a_drawing_paints_y_down_at_its_scale() {
         if gfx::get().is_err() {

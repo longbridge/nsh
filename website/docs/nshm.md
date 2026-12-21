@@ -263,6 +263,11 @@ Android manifest. Rust code uses `nsh_extra::location`: `available()`, `authoriz
 `request_authorization().await`, `current(LocationRequest).await`, and `watch(LocationRequest)`, whose `next().await`
 gives each position (dropping it stops it).
 
+A Rust host can supply a `LocationBackend` with `nsh_extra::location::set_backend(Some(backend))` for all apps in the
+process. The backend handles permission prompts and timeouts and reports positions through a `LocationSink`.
+Its `start` method returns a `LocationControl` for each stream. The module stops that stream after the first result
+for `current` or when the app stops or drops a watch. `set_backend(None)` restores the platform service for new reads.
+
 ### Photos
 
 `Photos` reads the user's photo library once the user allows it: the most recent photos, a thumbnail of each to show,
@@ -533,6 +538,12 @@ the photo library: `NSPhotoLibraryAddUsageDescription` in `ios.infoPlist`
 Rust code uses `nsh_extra::share`: `show(ShareRequest).await` resolves with a `ShareOutcome` (`action`, a
 `ShareAction`, and `target`) or a `ShareError` (`code`, `message`), and `available().await` tells whether a
 sheet shows here.
+
+A Rust host can supply a `ShareBackend` with `nsh_extra::share::set_backend(Some(backend))` for all apps in the
+process. The module checks the app's grants and content before calling the host. The host returns a
+`ShareFuture` that resolves when the user shares or dismisses the sheet, or the share fails.
+A later share in the same engine dismisses the earlier one and drops its pending future.
+`set_backend(None)` restores the platform sheet.
 
 | TS | Rust |
 |---|---|
@@ -941,7 +952,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlist` | Keys of the macOS app's `Info.plist`, as `nsh.json`'s `macos.infoPlist` |
 | `macos.infoPlistStrings` | The text of those keys in other languages, as `ios.infoPlistStrings` |
 | `macos.entitlements` | The macOS app's entitlements |
-| `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`) |
+| `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`), either a string or `{ name, maxSdkVersion?, usesPermissionFlags? }` (for example `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`) |
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
@@ -959,11 +970,7 @@ the app's, set in its `nsh.json`. The version of an Android library two crates c
 the app lists in its own `android.libraries`. When two libraries define a resource of one name, a library the app
 lists wins, then the crate whose name sorts first ([Java code](./packaging.md#java-code)).
 
-The app's own `nsh.json` wins: a key it sets keeps its value, and arrays (such as `UIBackgroundModes`) are joined. When
-two crates set one key to different values (two usage descriptions of the camera), the app chooses by setting the key
-in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist` or `macos.entitlements`; until it does, packaging for that
-platform stops with an error naming both crates. Keys NSH sets itself (the bundle's identifier, version and the like)
-are not the crates'.
+The app's own `nsh.json` wins: a key it sets keeps its value, arrays (such as `UIBackgroundModes`) are joined, and any permission it lists in `android.permissions` keeps its own attributes (overriding crates and AAR libraries, except permissions NSH declares unconditionally for its own built-in features). Across crates and AAR libraries, the wider `maxSdkVersion` wins (leaving it out covers all API levels). When two crates set one key to different values (two usage descriptions of the camera, or different `usesPermissionFlags` for the same Android permission across crates or AAR libraries, including setting `"neverForLocation"` vs leaving it out), the app chooses by setting the key in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist`, `macos.entitlements` or `android.permissions`; until it does, Android builds (both packaging and `nsh run --target android`) or packaging for the affected Apple platform stop with an error naming both sources. Keys NSH sets itself (the bundle's identifier, version and the like) are not the crates'.
 
 A crate translates the keys the crates set in `ios.infoPlist` (`macos.infoPlist` in `macos.infoPlistStrings`), as
 they word them; a translation of a key no crate sets with the app's features (one of a feature that is off) is left out

@@ -230,8 +230,12 @@ nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` 没有继承 `./.nsh/tsconfig.json`。 |
 | `nsh-nshm-requirement` | `nsh` | warning | 按 nshm 的 [API 记录](./nshm.md#recording-its-api)，`nsh.json` 接受的某个 Rust nshm 版本早于首次提供应用所用内容的版本。 |
 | `nsh-nshm-untagged` | `nsh` | warning | 来自 Git 的 nshm 锁定在其版本标签以外的提交上，宿主无法区分二者。 |
-| `nsh-warning` | `nsh` | warning | 其他警告，例如 NSH 忽略的 `nsh.json` 键。 |
+| `nsh-unknown-key` | `nsh` | warning | 解析 `nsh.json` 时，NSH 忽略了无法识别的键。 |
+| `nsh-invalid-value` | `nsh` | warning | 解析 `nsh.json` 时，NSH 忽略了格式不正确的值。 |
+| `nsh-warning` | `nsh` | warning | 其他警告，包括没有字段路径的清单警告。 |
 | `nsh-error` | `nsh` | error | 中止检查的错误，下面附有详情（crate 编译失败时是 Cargo 的错误）。 |
+
+`nsh-unknown-key` 和 `nsh-invalid-value` 都包含 `"file": "nsh.json"` 和字段路径 `path`，例如 `web.connect[1]`。如果你的工具只匹配 `nsh-warning`，请把这两个代码也加入筛选条件。
 
 代码和字段在各版本间保持稳定；以后可能增加新的代码和字段。
 
@@ -363,6 +367,17 @@ nsh update [NAME]...
 ```sh
 nsh remove <NAME>...
 ```
+
+## nsh vendor
+
+把应用的 Rust 构建从 crates.io 和 Git 获取的 crate 下载到应用目录下的 `.nsh/vendor`，和 `cargo vendor` 一样。之后的构建不再需要网络：给任意命令加 `--offline`。
+
+```sh
+nsh vendor [DIR]
+nsh build --offline
+```
+
+联网时运行一次；修改应用的 crate、nshm 或 nsh 版本后再运行一次。没有网络的构建沙箱（Nix、发行版打包、离线 CI）里，把 `.nsh/vendor` 和应用源码放在一起即可，应用放在哪个目录都能用。用 `nsh add` 安装的 Rust nshm 需要在离线构建前已经在 `~/.nsh/nshms` 里。没有 Rust crate 的 TSX 应用不需要 vendor。
 
 ## nsh component
 

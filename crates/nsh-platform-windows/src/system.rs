@@ -390,6 +390,9 @@ fn preferred_languages(locale: Locale) -> Languages {
 /// (`active`), or another app's window was activated.
 pub(crate) fn app_activated(surface: &Surface, active: bool) {
     ACTIVE.with(|a| a.set(Some(active)));
+    if !active {
+        crate::input::app_deactivated(surface);
+    }
     lifecycle_changed(surface);
 }
 
@@ -2114,6 +2117,10 @@ impl Hosted for DialogItem {
     fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
         // Modal: nothing behind it takes the pointer, until it is answered.
         !self.closing.get()
+    }
+
+    fn bypasses_box_only(&self) -> bool {
+        true
     }
 
     fn pointer(&self, event: &ItemPointer) -> bool {

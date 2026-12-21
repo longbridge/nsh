@@ -42,7 +42,7 @@
 			for (const entry of [...entries]) {
 				if (!entries.has(entry)) continue;
 				try {
-					reactive.runWithOwner(entry.owner, () => reactive.untracked(() => reactive.protect(() => entry.fn(data))));
+					reactive.listen(entry.owner, () => entry.fn(data));
 				} catch (error) {
 					failure ??= { error };
 				}
@@ -3473,6 +3473,15 @@
 		}));
 		const getOwner = () => call(110);
 		const runWithOwner = (owner, fn) => call(111, owner, fn);
+		const listen = (owner, fn) => {
+			try {
+				return runWithOwner(null, fn);
+			} catch (error) {
+				const boundary = owner == null ? void 0 : runWithOwner(owner, () => call(112, boundaryKey, void 0));
+				if (!boundary) throw error;
+				if (!caught.has(boundary)) caught.set(boundary, error);
+			}
+		};
 		const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
 		const context = (defaultValue) => {
 			const key = {}, fallback = { value: defaultValue };
@@ -3599,6 +3608,7 @@
 			Loading
 		};
 		Object.defineProperty(api, "holdLoading", { value: holdLoading });
+		Object.defineProperty(api, "listen", { value: listen });
 		return api;
 	}
 
@@ -4239,7 +4249,7 @@
 				if (name === "onTouch" && touches) return touches.dispatch(payload);
 				const target = values.nodes.get(id)?.deref();
 				const handler = target && handlers.get(target)?.get(name);
-				if (handler) reactive.batch(() => reactive.runWithOwner(owners.get(target), () => reactive.untracked(() => reactive.protect(() => handler(payload)))));
+				if (handler) reactive.batch(() => reactive.listen(owners.get(target), () => handler(payload)));
 			},
 			dispose() {
 				const stop = dispose;
@@ -4369,10 +4379,10 @@
 			component(id, name, value) {
 				const current = state(id);
 				if (!current) return;
-				reactive.batch(() => reactive.runWithOwner(current.owner, () => reactive.untracked(() => reactive.protect(() => {
+				reactive.batch(() => reactive.listen(current.owner, () => {
 					const fn = current.props[handler(name)];
 					if (typeof fn === "function") return fn(value);
-				}))));
+				}));
 			},
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
@@ -4473,7 +4483,7 @@
 		const handler = (id, name) => handlers.get(node(id))?.get(name);
 		const run = (id, name, ...args) => {
 			const fn = handler(id, name);
-			if (fn) return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => fn(...args)));
+			if (fn) return reactive.listen(owners.get(node(id)), () => fn(...args));
 		};
 		const command = (id, name, value) => call(314, [
 			id,

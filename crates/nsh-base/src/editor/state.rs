@@ -729,6 +729,26 @@ impl State {
         }
     }
 
+    /// Every match replace all changes: the matches found, or, when the
+    /// limit cut the search off, all of them in the buffer (and the search
+    /// scope) found again without the limit.
+    pub(crate) fn matches_to_replace(&mut self) -> Vec<Range<usize>> {
+        let Some(search) = &self.search else {
+            return Vec::new();
+        };
+        if self.compiled.complete() {
+            return self.matches.clone();
+        }
+        let mut compiled = search::Compiled::default();
+        let Ok(found) = search::find_all(&self.buffer, search, &mut compiled, usize::MAX) else {
+            return Vec::new();
+        };
+        match &self.search_scope {
+            Some(scope) => search::within(found, scope.iter().map(|m| &m.range)),
+            None => found.to_vec(),
+        }
+    }
+
     /// The match the primary selection is on. The matches are sorted and
     /// do not overlap, so this is a binary search.
     pub(crate) fn current_match(&self) -> Option<usize> {
@@ -2513,6 +2533,26 @@ mod tests {
         );
         assert_eq!(rects[1].origin.x, px(0.0));
         assert_eq!(rects[1].size.width, px(48.0));
+    }
+
+    #[test]
+    fn replace_all_reaches_matches_past_the_limit() {
+        let lines = MATCH_LIMIT + 2_000;
+        let text = "x\n".repeat(lines);
+        let mut st = state(&text);
+        st.set_search(Some(EditorSearch::new("x".to_owned())));
+        assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(st.matches_to_replace().len(), lines);
+
+        // A search in a selection past the limit finds every match in it.
+        let from = (MATCH_LIMIT + 1_000) * 2;
+        st.selections = Selections::single(Selection::new(from, text.len()));
+        let mut scoped = EditorSearch::new("x".to_owned());
+        scoped.in_selection = true;
+        st.set_search(Some(scoped));
+        let ranges = st.matches_to_replace();
+        assert_eq!(ranges.len(), 1_000);
+        assert!(ranges.iter().all(|r| r.start >= from));
     }
 
     fn pairs(folds: &[FoldRange]) -> Vec<(usize, usize)> {

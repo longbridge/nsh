@@ -997,7 +997,7 @@ impl<M: TextEngine> Core<M> {
         // after the content grows (a shrinking viewport's frame comes
         // first anyway), without overtaking an earlier counted scroll for
         // this view already emitted in this batch.
-        let frame_at = (grew && scroll_by.is_some())
+        let frame_at = grew
             .then(|| {
                 let after = self.after_mounted_scroll(id);
                 self.mount[after..]
@@ -1008,22 +1008,28 @@ impl<M: TextEngine> Core<M> {
             .flatten();
         match (scroll_by, frame_at) {
             // The viewport and the content both grow (rows arriving as a
-            // placeholder beside the list goes away): the content first,
-            // then the scroll, then the frame. A frame grown over the old
-            // content clamps the scroll back to its start.
-            (Some(item), Some(at)) if content_len > old_len => {
+            // placeholder beside the list goes away, or an inverted list's
+            // header growing with its viewport as a panel takes the
+            // software keyboard's place): the content first, then the
+            // scroll if any, then the frame. A frame grown over the old
+            // content clamps the offset to it, and when the end moved by as
+            // much as the viewport, no scroll follows to undo that.
+            (item, Some(at)) if content_len > old_len => {
                 self.set_scroll_content(key, content);
-                match self
+                let queued = self
                     .mount
                     .iter()
-                    .rposition(|m| matches!(m, MountItem::ScrollContent { id: c, .. } if *c == id))
-                {
+                    .rposition(|m| matches!(m, MountItem::ScrollContent { id: c, .. } if *c == id));
+                let at = match queued {
                     Some(queued) if queued > at => {
                         let grown = self.mount.remove(queued);
                         self.mount.insert(at, grown);
-                        self.mount.insert(at + 1, item);
+                        at + 1
                     }
-                    _ => self.mount.insert(at, item),
+                    _ => at,
+                };
+                if let Some(item) = item {
+                    self.mount.insert(at, item);
                 }
             }
             (Some(item), Some(at)) => {

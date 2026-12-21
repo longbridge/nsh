@@ -1288,20 +1288,42 @@ fn desktop_keeps_a_partial_row_when_the_row_count_changes() {
 /// A huge table whose visible row is reported without loading row data.
 #[component]
 fn HugeWebTable() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    on_key("f5", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        let before = api.scroll_offset();
+        api.scroll_to_offset(point(px(f32::NAN), px(500.0)), None);
+        assert_eq!(api.scroll_offset(), before);
+        api.scroll_to_offset(point(px(0.0), px(f32::INFINITY)), None);
+        assert_eq!(api.scroll_offset(), before);
+    });
+    let offset = signal(px(0.0));
     let first = signal(0);
     view()
         .child(
             data_table()
+                .component_ref(&table)
                 .h(px(706.0))
                 .row_height(px(34.0))
                 .header_height(px(34.0))
                 .row_count(Some(2_000_000))
                 .columns(vec![column("name")])
+                .on_scroll(move |event: &nsh_base::DataTableEvent| {
+                    let nsh_base::DataTableEvent::Scroll(at, content, size) = event else {
+                        return;
+                    };
+                    assert_eq!(content.height, px(68_000_000.0));
+                    assert_eq!(size.height, px(672.0));
+                    offset.set(at.y);
+                })
                 .on_visible_rows_change(move |range: &nsh_base::DataTableRange| {
                     first.set(range.start);
                 }),
         )
         .child(text(move || format!("First row {}", first.get())))
+        .child(text(move || {
+            format!("Offset {}", f64::from(offset.get().0))
+        }))
 }
 
 #[test]
@@ -1348,6 +1370,10 @@ fn web_desktop_wheel_offsets_are_not_amplified_by_the_table_extent() {
     app.engine()
         .control()
         .scroll(id, point(px(0.0), px(67.75)), 0);
+    app.wait_for("Offset 67.75").unwrap();
+    // An invalid coordinate rejects the whole request, leaving the anchor intact.
+    app.press_key("f5").unwrap();
+    app.wait_for("Offset 67.75").unwrap();
     app.wait_for("First row 1").unwrap();
     app.engine()
         .control()
@@ -1363,6 +1389,7 @@ fn web_desktop_wheel_offsets_are_not_amplified_by_the_table_extent() {
     let bottom = point(px(0.0), px(3_000_000.0 - 672.0));
     control.scroll(id, bottom, 0);
     app.wait_for("First row 1999980").unwrap();
+    app.wait_for("Offset 67999328").unwrap();
     control.dispatch_event(
         id,
         nsh_core::EventKind::ScrollDragEnd,
@@ -1580,6 +1607,103 @@ fn unstyled_fixed_edge_mounts_no_separator_views_until_styled() {
     );
     app.press("text:Toggle edge").unwrap();
     assert_eq!(app.screen().layout_nodes().len(), without_edge);
+}
+
+#[component]
+fn ShortFixedEdge() -> impl IntoElement {
+    let rows = signal(3u32);
+    let mut left = column("id");
+    left.fixed = nsh_base::data_table::ColumnFixed::Left;
+    left.width = Some(px(80.0));
+    let mut right = column("act");
+    right.fixed = nsh_base::data_table::ColumnFixed::Right;
+    right.width = Some(px(60.0));
+    let cols = vec![left, column("val"), right];
+    let data = move || {
+        let n = rows.get() as usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("#{i}")).collect();
+        let vals: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+        let acts: Vec<String> = (0..n).map(|_| "edit".to_owned()).collect();
+        DataTableRows::new(n)
+            .texts("id", ids)
+            .texts("val", vals)
+            .texts("act", acts)
+    };
+    let mut classes = nsh_base::DataTableClasses::default();
+    classes.fixed_edge = Some("bg-border".into());
+    view()
+        .size_full()
+        .child(
+            view()
+                .on_press(move || rows.set(0))
+                .child(text("Clear rows")),
+        )
+        .child(
+            data_table()
+                .test_id("short-fixed-edge")
+                .h(px(300.0))
+                .header_height(px(30.0))
+                .row_height(px(30.0))
+                .columns(cols)
+                .data(data)
+                .classes(classes),
+        )
+}
+
+#[test]
+fn fixed_edge_stops_at_the_last_row_and_has_zero_height_when_empty() {
+    let mut app = start::<ShortFixedEdge>();
+    let table_top = app
+        .screen()
+        .layout("id:short-fixed-edge")
+        .unwrap()
+        .unwrap()
+        .bounds
+        .origin
+        .y
+        .0;
+    let body_top = table_top + 30.0;
+    // 3 rows * 30pt = 90pt inside a 270pt body: every 1pt-wide separator node
+    // must stay within the 90pt rows band, never spanning the empty 180pt below.
+    let body_edges: Vec<f32> = app
+        .screen()
+        .layout_nodes()
+        .iter()
+        .filter(|n| {
+            n.bounds.origin.y.0 >= body_top - 0.5
+                && (n.bounds.size.width.0 - 1.0).abs() < 0.01
+                && n.bounds.size.height.0 > 30.0
+        })
+        .map(|n| n.bounds.size.height.0)
+        .collect();
+    assert_eq!(
+        body_edges.len(),
+        2,
+        "expected left and right body fixedEdge views, got {body_edges:?}"
+    );
+    for h in body_edges {
+        assert!(
+            (h - 90.0).abs() < 0.5,
+            "expected body fixedEdge height 90pt (3 rows * 30pt), got {h}"
+        );
+    }
+
+    app.press("text:Clear rows").unwrap();
+    let remaining: Vec<f32> = app
+        .screen()
+        .layout_nodes()
+        .iter()
+        .filter(|n| {
+            n.bounds.origin.y.0 >= body_top - 0.5
+                && (n.bounds.size.width.0 - 1.0).abs() < 0.01
+                && n.bounds.size.height.0 > 0.5
+        })
+        .map(|n| n.bounds.size.height.0)
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "expected no body fixedEdge views with positive height when table has 0 rows, got {remaining:?}"
+    );
 }
 
 /// A table with wide columns and `rows` rows, in a 600-point window.
@@ -2629,6 +2753,46 @@ fn changing_columns_remaps_or_clears_context_menu_target() {
     app.press_key("f12").unwrap();
     app.press_key("f9").unwrap();
     app.wait_for("Mode 3 target Some(Some(0),None)").unwrap();
+}
+
+#[component]
+fn MultilineCells() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let dumped = signal(String::new());
+    let rows = DataTableRows::new(1)
+        .texts("note", ["line one\r\nline two\nline three"])
+        .texts("tag", ["ok"]);
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(120.0))
+                .cell_selectable(true)
+                .columns(vec![column("note"), column("tag")])
+                .data(rows),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        let dump = api.dump(None, None);
+                        dumped.set(format!("Dumped {:?}", dump.rows));
+                    }
+                })
+                .child(text("Dump")),
+        )
+        .child(text(move || dumped.get()))
+}
+
+#[test]
+fn native_cells_flatten_line_breaks_for_display_while_preserving_raw_data() {
+    let mut app = start::<MultilineCells>();
+    // Rendered native cell flattens line breaks to spaces so line 2+ stays visible.
+    app.wait_for("line one line two line three").unwrap();
+    // dump() keeps the raw multiline string intact.
+    app.press("text:Dump").unwrap();
+    app.wait_for("Dumped [[\"line one\\r\\nline two\\nline three\", \"ok\"]]")
+        .unwrap();
 }
 
 #[component]

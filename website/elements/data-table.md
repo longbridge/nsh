@@ -367,6 +367,8 @@ and logs a warning naming the method and the value; `fitColumn` rejects with a `
 
 | Method | Description |
 |---|---|
+| `scrollOffset()` | Returns a `Promise<Point>`. Use `await table.scrollOffset()` to read `{ x, y }` in points. |
+| `scrollToOffset({ x, y }, animated?)` | Scrolls to the given offset, clamped to the scroll range. Animation defaults to off. |
 | `scrollToRow(row, animated?)` | Scrolls a row into view. |
 | `scrollToColumn(key, animated?)` | Scrolls a column into view. |
 | `selection()` | What is selected, `null` for nothing. |
@@ -492,6 +494,7 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `onSortChange` | `.on_sort_change(\|sort: &Option<DataTableSort>\| ..)` | A sort button was pressed: `{ sort }`, the next sort `{ key, direction }` or `null`. |
 | `onColumnResize` | `.on_column_resize(\|key: &SharedString, width: &Points\| ..)` | A column was resized (`{ key, width }`), at every step of a drag and once more when a fit sets it. |
 | `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | A column was moved: `{ key, from, to, order }`. `order` contains all column keys, hidden columns included. |
+| `onScroll` | `.on_scroll(\|e: &DataTableEvent\| ..)` | Reports `{ offset, contentSize, size }` after layout and when any of these changes, even within a row. Content and viewport sizes are in points and exclude headers, row numbers and fixed columns. |
 | `onVisibleRowsChange` | `.on_visible_rows_change(\|range: &DataTableRange\| ..)` | The rows in view changed: `{ range }`, a `{ start, end }`. Fetch rows from here. |
 | `onVisibleColumnsChange` | `.on_visible_columns_change(\|range: &DataTableRange\| ..)` | The scrolling columns in view changed: `{ range }`. |
 | `onLoadMore` | `.on_load_more(\|\| ..)` | The rows in view came within `loadMoreThreshold` of the last while `hasMore` and not `loading`. |

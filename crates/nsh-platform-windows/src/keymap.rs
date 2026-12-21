@@ -74,13 +74,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if types_secret(surface, window, event, keystroke) {
         return false;
     }
-    let editing = crate::text_input::focused_in(surface, window).is_some();
-    // Return and Space press a focused control: a binding of the focus
-    // takes them first, any other leaves them to the control
-    // (`crate::keyboard::activate`).
-    let control = crate::keyboard::focused_control(surface).is_some();
+    let focus = key_focus(surface, window);
     let found = keystroke.map_or(KeyMatch::None, |keystroke| {
-        table.find_at(window, keystroke, editing, control, event.repeat)
+        table.find_with(window, keystroke, focus, event.repeat)
     });
     // Copy and Select All act on the text selected around a focused field
     // (an Editor's sink) rather than by the focus' bindings of their keys:
@@ -114,7 +110,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         );
     }
     let found = match found {
-        KeyMatch::None if table.takes_typed() => typed(surface, &table, event, window, editing),
+        KeyMatch::None if table.takes_typed() => typed(surface, &table, event, window, focus),
         found => found,
     };
     if found.consumed() && event.translated {
@@ -125,6 +121,23 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         drop_char(surface, window);
     }
     found.consumed()
+}
+
+/// Where the keyboard focus is in `window` as a key is matched against
+/// the surface's bindings.
+fn key_focus(surface: &Surface, window: NodeId) -> KeyFocus {
+    let editing = crate::text_input::focused_in(surface, window).is_some()
+        || crate::keyboard::focused_is_hosted(surface, window);
+    // Return and Space press a focused control: a binding of the focus
+    // takes them first, any other leaves them to the control
+    // (`crate::keyboard::activate`).
+    let control = !editing && crate::keyboard::focused_control(surface).is_some();
+    let covered = crate::keyboard::focus_covered(surface, window);
+    let mut focus = KeyFocus::default();
+    focus.editing = editing;
+    focus.control = control;
+    focus.covered = covered;
+    focus
 }
 
 /// Whether key-down `event` (read as `stroke`) types into a secure text
@@ -222,7 +235,7 @@ fn typed(
     table: &Keymap,
     event: &KeyEvent,
     window: NodeId,
-    editing: bool,
+    focus: KeyFocus,
 ) -> KeyMatch {
     if !event.translated || event.sys || event.vk == VK_PROCESSKEY {
         return KeyMatch::None;
@@ -241,8 +254,6 @@ fn typed(
     else {
         return KeyMatch::None;
     };
-    let mut focus = KeyFocus::default();
-    focus.editing = editing;
     let found = table.find_typed(
         window,
         &text,
@@ -503,5 +514,311 @@ mod tests {
                 "shift non-typing vk {vk:#x} should keep its binding"
             );
         }
+    }
+
+    fn apply(surface: &std::rc::Rc<crate::surface::Surface>, items: &[nsh_core::MountItem]) {
+        for item in items {
+            surface.mounter.borrow_mut().apply(surface, item);
+        }
+    }
+
+    fn test_surface() -> std::rc::Rc<crate::surface::Surface> {
+        let surface = crate::surface::Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        surface
+    }
+
+    fn mount_view(
+        surface: &std::rc::Rc<crate::surface::Surface>,
+        id: nsh_core::NodeId,
+        kind: nsh_core::ViewKind,
+        focusable: Option<bool>,
+        pressable: bool,
+    ) -> crate::view::NshView {
+        use nsh_core::{EventKind, EventMask, MountItem, ROOT_ID, ViewProps};
+        apply(
+            surface,
+            &[
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(0.0, 0.0, 100.0, 40.0),
+                },
+            ],
+        );
+        let view = surface.view(id).expect("mounted view");
+        let mut props: ViewProps = (*view.state().props).clone();
+        props.focusable = focusable;
+        apply(
+            surface,
+            &[MountItem::ViewProps {
+                id,
+                props: Box::new(props),
+            }],
+        );
+        if pressable {
+            let mut events = EventMask::default();
+            events.set(EventKind::Press, true);
+            apply(surface, &[MountItem::Events { id, events }]);
+        }
+        view
+    }
+
+    fn key_down(vk: u16, translated: bool) -> crate::input::KeyEvent {
+        crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated,
+            time: None,
+        }
+    }
+
+    #[test]
+    fn covered_control_behind_modal_yields_return_to_modal() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, EventPayload, ModalAnimation, ModalConfig, PayloadValue, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+
+        let surface = test_surface();
+        let button = mount_view(&surface, 2, ViewKind::View, None, true);
+        let enter = Keystroke::parse("enter", Os::Windows).unwrap();
+        let modal_binding = KeyBinding::new(1, enter, When::NotEditing, false);
+        let focus_binding = KeyBinding::new(2, enter, When::NotEditing, false).focus_keys(true);
+        super::set(
+            &surface,
+            Arc::new(Keymap::new(vec![modal_binding, focus_binding])),
+        );
+
+        assert!(crate::keyboard::focus_control(&surface, &button));
+        let focus = super::key_focus(&surface, ROOT_ID);
+        assert!(!focus.editing);
+        assert!(focus.control);
+        assert!(!focus.covered);
+        let _ = surface.take_events();
+        assert!(super::key(&surface, &key_down(0x0D, false)));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(2.0)),
+            )]
+        );
+
+        let modal = crate::view::NshView::new(4, ViewKind::Modal);
+        modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+        crate::navigation::modal_config(
+            &surface,
+            &modal,
+            &ModalConfig {
+                animation: ModalAnimation::None,
+                ..Default::default()
+            },
+        );
+        crate::navigation::present(&surface, &modal);
+        assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+
+        // Simulate focus landing on a control behind the open modal.
+        assert!(crate::keyboard::focus_control(&surface, &button));
+        assert!(crate::keyboard::focus_covered(&surface, ROOT_ID));
+        assert!(crate::keyboard::focused_control(&surface).is_none());
+        let focus = super::key_focus(&surface, ROOT_ID);
+        assert!(!focus.editing);
+        assert!(!focus.control);
+        assert!(focus.covered);
+        let _ = surface.take_events();
+
+        assert!(super::key(&surface, &key_down(0x0D, false)));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(1.0)),
+            )]
+        );
+        assert!(!crate::keyboard::activate(&surface, &key_down(0x0D, false)));
+        assert!(surface.take_events().is_empty());
+    }
+
+    #[test]
+    fn hosted_native_views_are_editing() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+
+        let surface = test_surface();
+        let web = mount_view(&surface, 2, ViewKind::WebView, None, true);
+        let focusable_native = mount_view(&surface, 3, ViewKind::Native, Some(true), true);
+        let plain_native = mount_view(&surface, 4, ViewKind::Native, None, true);
+
+        let k = Keystroke::parse("k", Os::Windows).unwrap();
+        let m = Keystroke::parse("m", Os::Windows).unwrap();
+        super::set(
+            &surface,
+            Arc::new(Keymap::new(vec![
+                KeyBinding::new(1, k, When::NotEditing, false),
+                KeyBinding::new(2, m, When::Always, false),
+            ])),
+        );
+
+        for hosted in [&web, &focusable_native] {
+            assert!(crate::keyboard::focus_control(&surface, hosted));
+            assert!(crate::keyboard::focused_is_hosted(&surface, ROOT_ID));
+            assert!(crate::keyboard::focused_control(&surface).is_none());
+            let focus = super::key_focus(&surface, ROOT_ID);
+            assert!(focus.editing);
+            assert!(!focus.control);
+            assert!(!focus.covered);
+            let _ = surface.take_events();
+
+            assert!(!super::key(&surface, &key_down(0x4B, false)));
+            assert!(surface.take_events().is_empty());
+            assert!(super::key(&surface, &key_down(0x4D, false)));
+            assert_eq!(
+                surface.take_events(),
+                vec![(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    EventPayload::Value(PayloadValue::Number(2.0)),
+                )]
+            );
+            assert!(!crate::keyboard::activate(&surface, &key_down(0x0D, false)));
+            assert!(surface.take_events().is_empty());
+        }
+
+        // A non-focusable native view that only handles presses stays a plain control.
+        assert!(crate::keyboard::focus_control(&surface, &plain_native));
+        assert!(!crate::keyboard::focused_is_hosted(&surface, ROOT_ID));
+        assert_eq!(
+            crate::keyboard::focused_control(&surface).as_ref(),
+            Some(&plain_native)
+        );
+        let focus = super::key_focus(&surface, ROOT_ID);
+        assert!(!focus.editing);
+        assert!(focus.control);
+        assert!(!focus.covered);
+        let _ = surface.take_events();
+        assert!(super::key(&surface, &key_down(0x4B, false)));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(1.0)),
+            )]
+        );
+    }
+
+    #[test]
+    fn typed_binding_receives_focus() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, ModalAnimation, ModalConfig, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                DestroyWindow, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR,
+            },
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        let hwnd = app.hwnd();
+
+        let button = mount_view(surface, 2, ViewKind::View, None, true);
+        let web = mount_view(surface, 3, ViewKind::WebView, None, false);
+        let a = Keystroke::parse("a", Os::Windows).unwrap();
+        super::set(
+            surface,
+            Arc::new(Keymap::new(vec![]).with_typed(vec![KeyBinding::new(
+                7,
+                a,
+                When::NotEditing,
+                false,
+            )])),
+        );
+        let typed_a = key_down(0x41, true);
+        let char_queued = |remove| {
+            let mut msg = MSG::default();
+            let flags = if remove { PM_REMOVE } else { PM_NOREMOVE };
+            // SAFETY: inspecting this thread's queue for our own test window.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, flags).as_bool() }
+        };
+        let post_a = || {
+            // SAFETY: posting WM_CHAR to our own test window on this thread.
+            unsafe {
+                PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(b'a')), LPARAM(1)).unwrap();
+            }
+        };
+
+        // Plain focused control: typed binding fires and consumes WM_CHAR.
+        assert!(crate::keyboard::focus_control(surface, &button));
+        let _ = surface.take_events();
+        post_a();
+        assert!(super::key(surface, &typed_a));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                nsh_core::keymap::typed_payload(7, "a"),
+            )]
+        );
+        assert!(!char_queued(false));
+
+        // Hosted native view: editing == true suppresses typed bindings and keeps WM_CHAR.
+        assert!(crate::keyboard::focus_control(surface, &web));
+        let _ = surface.take_events();
+        post_a();
+        assert!(!super::key(surface, &typed_a));
+        assert!(surface.take_events().is_empty());
+        assert!(char_queued(true));
+
+        // Covered control behind a modal: key_focus exposes covered == true.
+        let modal = crate::view::NshView::new(4, ViewKind::Modal);
+        modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+        crate::navigation::modal_config(
+            surface,
+            &modal,
+            &ModalConfig {
+                animation: ModalAnimation::None,
+                ..Default::default()
+            },
+        );
+        crate::navigation::present(surface, &modal);
+        assert!(crate::keyboard::focus_control(surface, &button));
+        let covered_focus = super::key_focus(surface, ROOT_ID);
+        assert!(!covered_focus.editing);
+        assert!(!covered_focus.control);
+        assert!(covered_focus.covered);
+
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }

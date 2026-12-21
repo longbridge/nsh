@@ -631,6 +631,11 @@ pub enum DataTableEvent {
     /// `hasMore` and not `loading`: load more (once for each number of
     /// rows).
     LoadMore,
+    /// The scrolling body after layout and whenever its offset, content
+    /// size or viewport changes. All three are in logical points, excluding
+    /// headers and fixed columns, even when the scroll bars are scaled.
+    #[args(offset, content_size, size)]
+    Scroll(Point<Points>, Size<Points>, Size<Points>),
 }
 
 /// The methods of a [`DataTable`]'s ref.
@@ -640,6 +645,16 @@ pub struct DataTableApi {
 
 #[methods]
 impl DataTableApi {
+    /// The scrolling body's current offset in logical points.
+    pub fn scroll_offset(&self) -> Point<Points> {
+        untracked(|| self.dt.geo().scroll_offset())
+    }
+
+    /// Scrolls to a logical offset in points, clamped to the body's range.
+    pub fn scroll_to_offset(&self, offset: Point<Points>, animated: Option<bool>) {
+        self.dt.scroll_to_offset(offset, animated.unwrap_or(false));
+    }
+
     /// Scrolls row `row` into view.
     pub fn scroll_to_row(&self, row: u32, animated: Option<bool>) {
         self.dt

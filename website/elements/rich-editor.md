@@ -331,6 +331,9 @@ RichEditor can underline level-one and level-two headings with `===` or `---` to
 It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
 A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
 
+Adjacent lists stay separate when you export and reimport Markdown. Each ordered list keeps its starting number.
+For example, RichEditor can start one list with `1.` and the next with `5)`.
+
 ## Commands
 
 A command is a value: `toggleMark("bold")` makes an object the app keeps, binds to keys and passes to the editor.
@@ -686,7 +689,8 @@ editor.run(insertMention(editor.suggestion("mention")!.range, "u1", "Joan"));
   `unsetLink()` removes the link around the selection.
   On the desktops and the web in the desktop idiom, the pointer resting on linked text shows the link's `title` and
   destination below the pointer, as [TextView's links](./text-view.md) do; pressing and typing in the link work as
-  before. Text an app's mark view renders shows what the app's element shows.
+  before. Text an app's mark view renders shows what the app's element shows. `link({ hint: false })` turns the hint
+  off for an app that shows its own link card; the app then shows where the link goes.
 - `characterCount(options?)`: `editor.characters(mode?)` counts the text's characters (`"textSize"`, UTF-16 units as
   JS's `length`) or the document's positions (`"nodeSize"`); `editor.words()` counts its words (Unicode word
   boundaries). With `limit`, changes that would go past it are refused and pasted content is trimmed to what fits;

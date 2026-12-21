@@ -2501,6 +2501,112 @@ fn only_the_innermost_tooltip_shows() {
     assert!(shown(&c).is_empty());
 }
 
+/// A row with a tooltip holds a view whose item has its own. The pointer
+/// rests on the item, then the view around the item hides (or goes) with
+/// the pointer where it was: the item's tooltip no longer listens to the
+/// pointer, so no leave ever comes from it, and the row's tooltip comes
+/// back as when the pointer left the item.
+#[test]
+fn a_tooltip_comes_back_when_the_hovered_item_inside_hides() {
+    use StyleValue::{Number, Str};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core_on(crate::platform::Os::MacOs);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("marginTop", Number(100.0)),
+            ("width", Number(300.0)),
+            ("height", Number(40.0)),
+        ],
+    );
+    let wrapper = [("width", Number(80.0)), ("height", Number(40.0))];
+    add(&mut c, 4, Tag::View, 2, &wrapper);
+    add(
+        &mut c,
+        6,
+        Tag::View,
+        4,
+        &[("width", Number(20.0)), ("height", Number(20.0))],
+    );
+    give_tooltip(&mut c, 2, 10, "The row");
+    c.commit();
+    give_tooltip(&mut c, 6, 18, "The item");
+    c.commit();
+    let rest = |c: &mut Core<FakeEngine>| {
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(600));
+        c.run_component_tasks();
+        c.commit()
+    };
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    // The pointer comes over the row and rests on the item.
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    c.component_event(6, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert!(tooltip_shown(&c, 6));
+    assert!(!tooltip_shown(&c, 2));
+    // The view around the item hides, the pointer still on the row.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[
+                ("width", Number(80.0)),
+                ("height", Number(40.0)),
+                ("display", Str("none")),
+            ],
+        )],
+    );
+    c.commit();
+    assert!(!tooltip_shown(&c, 6), "hidden with its item");
+    assert!(
+        hint_watched(&c, &[6]).is_empty(),
+        "a hidden item hears no pointer"
+    );
+    // The leave the platform no longer sends for it changes nothing.
+    c.component_event(6, EventKind::MouseLeave, &mouse);
+    rest(&mut c);
+    assert!(
+        tooltip_shown(&c, 2),
+        "the row's comes back once the pointer rests"
+    );
+    // Leaving the row hides it.
+    c.component_event(2, EventKind::MouseLeave, &mouse);
+    c.commit();
+    assert!(!tooltip_shown(&c, 2));
+    // Shown again: the item's gives way to nothing stale, and the row's
+    // gives way to it.
+    apply(&mut c, vec![style_op(4, &wrapper)]);
+    c.commit();
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    c.component_event(6, EventKind::MouseEnter, &mouse);
+    rest(&mut c);
+    assert!(tooltip_shown(&c, 6));
+    assert!(!tooltip_shown(&c, 2));
+    // The view around the item goes with the pointer on it: the same.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Release { id: 4 },
+            Op::Release { id: 6 },
+        ],
+    );
+    c.commit();
+    rest(&mut c);
+    assert!(
+        tooltip_shown(&c, 2),
+        "the row's comes back after its item went"
+    );
+    assert_eq!(c.overlay_state.hovered_anchors.len(), 1);
+}
+
 #[test]
 fn a_tooltip_binds_no_key_and_leaves_escape_as_it_is_without_one() {
     use crate::{keymap::KeyMatch, platform::InputModality, tailwind::state::FOCUSED};
