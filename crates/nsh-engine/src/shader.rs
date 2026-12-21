@@ -144,6 +144,9 @@ pub struct Renderer {
     instance: wgpu::Instance,
     #[cfg(target_os = "android")]
     adapter: wgpu::Adapter,
+    /// Android: set once the device is lost ([`crate::frames::track_device_loss`]).
+    #[cfg(target_os = "android")]
+    lost: Arc<std::sync::atomic::AtomicBool>,
     /// Android Vulkan crash guard when the opened device uses Vulkan.
     vulkan_guard: Option<Arc<VulkanGuard>>,
 }
@@ -341,6 +344,8 @@ impl Renderer {
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
             log::warn!("shaders: {e}");
         }));
+        #[cfg(target_os = "android")]
+        let lost = crate::frames::track_device_loss(&device);
         log::debug!("shaders: {:?}", adapter.get_info());
         let entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -417,6 +422,8 @@ impl Renderer {
             instance: _instance,
             #[cfg(target_os = "android")]
             adapter,
+            #[cfg(target_os = "android")]
+            lost,
             vulkan_guard: using_vulkan.then_some(vulkan_guard).flatten(),
         })
     }
@@ -1354,7 +1361,10 @@ impl ShaderView {
         self.dirty = true;
         match window {
             // SAFETY: as the caller promises.
-            Some(window) => unsafe { self.frames.show_on_window(&renderer.instance, window) },
+            Some(window) => unsafe {
+                self.frames
+                    .show_on_window(&renderer.instance, Arc::clone(&renderer.lost), window)
+            },
             None => {
                 self.frames.drop_window();
                 true
