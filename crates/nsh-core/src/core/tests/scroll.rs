@@ -4788,3 +4788,84 @@ fn a_parent_viewport_list_in_a_row_crossing_the_top_anchors_its_own_changes() {
         assert_eq!(platform.y, end);
     }
 }
+
+/// A zoomable scroll view's first `zoomScale` goes out after its behavior
+/// (its zoom limits) in the same batch: the platforms make it zoomable from
+/// the behavior and drop a zoom to a view that does not zoom. A view first
+/// made by the culling after layout (a page of a pager whose frame layout
+/// gave in this commit) got its behavior in the next round, after the
+/// command.
+#[test]
+fn a_first_zoom_scale_follows_the_zoom_limits_of_a_page_in_a_pager() {
+    use crate::ops::ScrollProp;
+
+    let mut c = core();
+    let scroll = |id, prop| Op::SetProp {
+        id,
+        prop: Prop::Scroll(prop),
+    };
+    let size = |w: f32, h: f32| {
+        [
+            ("width", StyleValue::Number(w)),
+            ("height", StyleValue::Number(h)),
+        ]
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &size(390.0, 600.0)),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Horizontal(true),
+            },
+            scroll(2, ScrollProp::Paging(true)),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Scroll,
+            },
+            style_op(4, &size(390.0, 600.0)),
+            scroll(4, ScrollProp::MinZoom(1.0 / 3.0)),
+            scroll(4, ScrollProp::MaxZoom(4.0 / 3.0)),
+            scroll(4, ScrollProp::Zoom(1.0 / 3.0)),
+            scroll(4, ScrollProp::CenterContent(true)),
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &size(936.0, 936.0)),
+            Op::Insert {
+                parent: 4,
+                child: 6,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let order: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::ScrollBehavior { id: 4, .. } => Some("behavior"),
+            MountItem::Command {
+                id: 4,
+                command: Command::ZoomTo { .. },
+            } => Some("zoom"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["behavior", "zoom"]);
+}

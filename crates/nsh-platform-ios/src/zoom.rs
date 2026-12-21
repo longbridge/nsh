@@ -86,30 +86,73 @@ pub(crate) fn layout(scroll: &UIScrollView, zoom: &UIView, size: CGSize, center:
     scroll.setContentSize(scaled);
 }
 
-/// Zooms `scroll` to `scale` around the content point `center` (unzoomed
-/// points), or around the middle of what is visible.
+/// Zooms `scroll` (zoom view `zoom`) to `scale` around the content point
+/// `center` (unzoomed points), or around the middle of what is visible: the
+/// point goes to the middle of the viewport as far as the zoomed content's
+/// edges let it. Along an axis where the zoomed content fits the viewport,
+/// the offset rests at the start, where [`layout`] centers the content.
+/// UIKit's `zoomToRect` clamps the offset along such an axis to the
+/// content's end less the viewport instead, a negative offset, which moved
+/// centered content off its place by the centering margin again.
 pub(crate) fn zoom_to(
     scroll: &UIScrollView,
+    zoom: &UIView,
     scale: f32,
     center: Option<(f32, f32)>,
     animated: bool,
 ) {
     let scale = (scale as CGFloat).clamp(scroll.minimumZoomScale(), scroll.maximumZoomScale());
-    let s = scroll.zoomScale();
     let bounds = scroll.bounds();
     let (cx, cy) = match center {
         Some((x, y)) => (x as CGFloat, y as CGFloat),
-        None => (
-            (bounds.origin.x + bounds.size.width / 2.0) / s,
-            (bounds.origin.y + bounds.size.height / 2.0) / s,
-        ),
+        None => {
+            // Through the zoom view's scale and its centering offset.
+            let middle = CGPoint::new(
+                bounds.origin.x + bounds.size.width / 2.0,
+                bounds.origin.y + bounds.size.height / 2.0,
+            );
+            let p = zoom.convertPoint_fromView(middle, Some(scroll));
+            (p.x, p.y)
+        }
     };
-    let size = CGSize::new(bounds.size.width / scale, bounds.size.height / scale);
-    let rect = CGRect::new(
-        CGPoint::new(cx - size.width / 2.0, cy - size.height / 2.0),
-        size,
+    let content = zoom.bounds().size;
+    let inset = scroll.adjustedContentInset();
+    let offset =
+        |c: CGFloat, content: CGFloat, viewport: CGFloat, lead: CGFloat, trail: CGFloat| {
+            let start = -lead;
+            let end = (content * scale + trail - viewport).max(start);
+            (c * scale - viewport / 2.0).clamp(start, end)
+        };
+    let to = CGPoint::new(
+        offset(
+            cx,
+            content.width,
+            bounds.size.width,
+            inset.left,
+            inset.right,
+        ),
+        offset(
+            cy,
+            content.height,
+            bounds.size.height,
+            inset.top,
+            inset.bottom,
+        ),
     );
-    scroll.zoomToRect_animated(rect, animated);
+    let scroll: Retained<UIScrollView> = scroll.into();
+    let mtm = scroll.mtm();
+    // The scale first: zooming lays the zoom view out again (centering it)
+    // and moves the offset, which then goes where it belongs.
+    let apply = move || {
+        scroll.setZoomScale(scale);
+        scroll.setContentOffset(to);
+    };
+    if animated {
+        let block = block2::RcBlock::new(apply);
+        UIView::animateWithDuration_animations(0.3, &block, mtm);
+    } else {
+        apply();
+    }
 }
 
 /// The effective zoom of an image in the native view hierarchy. Avoid

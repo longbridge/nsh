@@ -2619,9 +2619,9 @@ impl Mounter {
                 },
                 Native::Scroll(scroll),
             ) => {
-                if crate::zoom::zoom_view(scroll).is_some() {
+                if let Some(zoom) = crate::zoom::zoom_view(scroll) {
                     let center = center.map(|c| (c.x.0, c.y.0));
-                    crate::zoom::zoom_to(scroll, scale, center, animated);
+                    crate::zoom::zoom_to(scroll, &zoom, scale, center, animated);
                 }
             }
             (Command::StatusBar(config), native) if id == nsh_core::ROOT_ID => {
