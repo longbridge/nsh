@@ -1574,8 +1574,8 @@ impl Ed {
                 return 0;
             };
             let st = &mut *st;
-            let ranges =
-                search::replace_all(&st.buffer, &st.matches, &search, &mut st.compiled, with);
+            let matches = st.matches_to_replace();
+            let ranges = search::replace_all(&st.buffer, &matches, &search, &mut st.compiled, with);
             if ranges.is_empty() {
                 return 0;
             }
