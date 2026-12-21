@@ -1775,19 +1775,20 @@ public final class HeroFlightRegression extends Instrumentation {
                 host.stack.backProgressed(0.3f);
             });
             await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
+            android.webkit.WebView view = webView(web);
             onMain(() -> {
+                require(view.getUrl() != null, "the web view has its page");
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
                 deleteBatch(WEB);
                 require(web.getParent() == pageRoot, "the deleted web view's box stays while its page leaves");
+                // Destroying the web view ends its media, so the batch must have done it, whatever the device's load;
+                // a destroyed web view has no URL.
+                require(view.getUrl() == null, "its sound stops at once: the batch destroys its web view ("
+                        + view.getUrl() + ")");
             });
-            long deleted = SystemClock.uptimeMillis();
-            while (speaker.isMusicActive()) {
-                long playing = SystemClock.uptimeMillis() - deleted;
-                require(playing < 1000, "its sound stops at once (still heard " + playing + " ms on)");
-                Thread.sleep(20);
-            }
+            soundStops(speaker);
             if (frozen) {
                 onMain(() -> {
                     View shown = web.getChildAt(0);
@@ -1821,11 +1822,35 @@ public final class HeroFlightRegression extends Instrumentation {
         nothingSent("a page the app took out during the gesture");
     }
 
+    /** The web view a box shows. */
+    private static android.webkit.WebView webView(WebBox box) {
+        try {
+            java.lang.reflect.Field field = WebBox.class.getDeclaredField("web");
+            field.setAccessible(true);
+            return (android.webkit.WebView) field.get(box);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
+    }
+
+    /**
+     * Waits until the system plays no music. A deleted web view's player stops once the web view is destroyed, but
+     * the system plays out what it was already given first, which on a loaded device takes from a fraction of a
+     * second to well over one: only a wait bounded far above that tells sound that stops from sound that plays on.
+     */
+    private static void soundStops(android.media.AudioManager speaker) throws InterruptedException {
+        long from = SystemClock.uptimeMillis();
+        while (speaker.isMusicActive()) {
+            long heard = SystemClock.uptimeMillis() - from;
+            require(heard < 5000, "its sound stops (still heard " + heard + " ms after the batch that deleted it,"
+                    + " playing " + speaker.getActivePlaybackConfigurations() + ")");
+            Thread.sleep(20);
+        }
+    }
+
     /** What {@code script} gives in the web view's page, as JSON. */
     private String script(WebBox box, String script) throws Exception {
-        java.lang.reflect.Field field = WebBox.class.getDeclaredField("web");
-        field.setAccessible(true);
-        android.webkit.WebView view = (android.webkit.WebView) field.get(box);
+        android.webkit.WebView view = webView(box);
         AtomicReference<String> out = new AtomicReference<>();
         CountDownLatch done = new CountDownLatch(1);
         onMain(() -> view.evaluateJavascript(script, result -> {
@@ -2090,6 +2115,7 @@ public final class HeroFlightRegression extends Instrumentation {
             made.set(web);
         });
         WebBox web = made.get();
+        android.webkit.WebView view = webView(web);
         List<Bitmap> stills = new ArrayList<>();
         try {
             await(() -> boxes[MANY_COUNT - 1].getChildAt(0).getWidth() > 0);
@@ -2102,6 +2128,7 @@ public final class HeroFlightRegression extends Instrumentation {
             });
             await(() -> host.stack.flight() != null && host.stack.flight().flying() > 0);
             onMain(() -> {
+                require(view.getUrl() != null, "the web view has its page");
                 host.stack.screens.remove((Integer) PAGE);
                 host.stack.popped.remove((Integer) PAGE);
                 host.stack.reconcile();
@@ -2116,6 +2143,8 @@ public final class HeroFlightRegression extends Instrumentation {
                 } finally {
                     Frozen.refreshRate = 0;
                 }
+                require(view.getUrl() == null, "its sound stops at once: the batch destroys its web view ("
+                        + view.getUrl() + ")");
                 View webShown = web.getChildAt(0);
                 require(web.getChildCount() == 1 && webShown instanceof Frozen,
                         "the page-sized web view, deleted last, has a still (" + webShown + ")");
@@ -2134,12 +2163,7 @@ public final class HeroFlightRegression extends Instrumentation {
                             + " nothing of it (" + shown + ")");
                 }
             });
-            long deleted = SystemClock.uptimeMillis();
-            while (speaker.isMusicActive()) {
-                long playing = SystemClock.uptimeMillis() - deleted;
-                require(playing < 1000, "its sound stops at once (still heard " + playing + " ms on)");
-                Thread.sleep(20);
-            }
+            soundStops(speaker);
             onMain(() -> require(host.stack.backInvoked(), "letting go ends the app's pop"));
             settled(LIST);
             await(() -> host.stack.flight() == null);
