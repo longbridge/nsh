@@ -305,6 +305,7 @@ final class TestAgent {
             // The window's root hands the key down the focus path, as the
             // input stage does, so NshView / the modal's key dispatch sees it.
             View to = target(host);
+            leaveTouchMode(host, to);
             long now = SystemClock.uptimeMillis();
             KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta);
             // With Ctrl, a shortcut first, as the window's input stage
@@ -318,6 +319,21 @@ final class TestAgent {
     }
 
     /**
+     * A hardware key leaves touch mode before it is dispatched: the window's input stage
+     * (ViewRootImpl) does, and a view that holds the keyboard focus only out of touch mode (NshView's,
+     * {@code focusForKeyboard}) takes it then. A key handed to the window's root as a step skips that
+     * stage, so after a touch (the device's touch mode is global, and any real touch sets it) it would
+     * reach no view. Leaves it the public way: the focused view keeps the focus, and with none the
+     * surface's view (or the modal's window) takes it, as on leaving touch mode.
+     */
+    private static void leaveTouchMode(NshView host, View window) {
+        if (!window.isInTouchMode()) return;
+        View focus = window.findFocus();
+        View to = focus != null ? focus : window == host.getRootView() ? host : window;
+        to.requestFocusFromTouch();
+    }
+
+    /**
      * Presses the key `code` (`KeyEvent.KEYCODE_*`) with `meta` (`KeyEvent.META_*`) on a hardware
      * keyboard: the window's view hierarchy gets it from its root, as the window's input stage
      * (ViewRootImpl) hands it over after the input method: with Control as a shortcut first.
@@ -325,6 +341,7 @@ final class TestAgent {
     static void pressKeys(NshView host, int code, int meta) {
         onMain(() -> {
             View window = target(host);
+            leaveTouchMode(host, window);
             long now = SystemClock.uptimeMillis();
             KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta,
                     KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, android.view.InputDevice.SOURCE_KEYBOARD);
