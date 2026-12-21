@@ -5099,6 +5099,22 @@ expect ReportValue: okinit
 covers [events] onPaste
 covers [props] pasteBehavior
 
+# base-editor-offset
+tap id:case-base-editor-offset
+# The point is over the third row before the scroll and the sixth after
+# the ancestor scrolls the editor up by 60 points, with the app's own
+# view over the editor (a cell's shield) taking its presses.
+expect Offset: none
+tap id:query
+expect Offset: 12
+scroll id:scroll 0 60
+tap id:query
+expect Offset: 30
+scroll id:scroll 0 0
+tap id:query
+expect Offset: 12
+covers [nsh/base] Editor
+
 # base-diff
 tap id:case-base-diff
 # Two changes, one line each, with a line of context around them: the
