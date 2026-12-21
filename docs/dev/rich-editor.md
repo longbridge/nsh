@@ -26,6 +26,10 @@ what is ported. A module ported from one names its source in its module doc; kee
 | `details` | a foldable block (`details`): Tiptap's `details` / `detailsSummary` / `detailsContent`, the summary a block edited in place, the fold kept by the view (`extensions::kit::details_kit`, not in the starter) |
 | `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
 
+The starter schema requires a paragraph at the start of each list item. When the reader fills in an empty
+paragraph before another block, the writer puts that block on the indented line immediately below the marker.
+A blank line there would end the item.
+
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
 and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
 

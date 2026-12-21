@@ -125,6 +125,12 @@ function App() {
       const title = blocks?.[0];
       return `${blocks?.length} ${title?.type} ${title?.attrs?.level} ${title?.content?.[0]?.text === "First\nsecond"}`;
     });
+    step("List item blocks", () => {
+      const md = schema.serialize(schema.parseMarkdown("- # Title\n- > Quote\n- ~~~js\n  x\n  ~~~\n- - Nested"));
+      const blocks = schema.parseMarkdown(md).content;
+      const items = blocks?.[0]?.content;
+      return `${blocks?.length} ${items?.map((item) => item.content?.[1]?.type).join(" ")}`;
+    });
     step("Adjacent lists", () => {
       const md = schema.serialize(schema.parseMarkdown("1. First\n\n5) Next"));
       const lists = schema.parseMarkdown(md).content;
