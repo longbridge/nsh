@@ -687,6 +687,7 @@ impl Ed {
                 self.completion_moved();
             }
             Outcome::Edited(changes) => {
+                self.record_completion_changes(&changes);
                 {
                     let mut st = self.st.borrow_mut();
                     st.changed(&changes);
@@ -920,6 +921,7 @@ impl Ed {
             return;
         }
         if let Outcome::Edited(changes) = outcome {
+            self.record_completion_changes(&changes);
             {
                 let mut st = self.st.borrow_mut();
                 st.changed(&changes);

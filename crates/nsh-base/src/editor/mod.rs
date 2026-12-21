@@ -788,10 +788,9 @@ impl EditorApi {
         self.ed.show_completions();
     }
 
-    /// Answers completion request `id` with `items`: the list shows them,
-    /// filtered by what has been typed since; `incomplete`, typing on asks
-    /// again. Dropped when stale (a request since, the caret left the
-    /// word); no items close the list.
+    /// Answers completion request `id` with `items`. Typing filters the list
+    /// in place. An incomplete list asks again on edits to the query.
+    /// Stale answers are dropped. An empty answer closes the list.
     pub fn present_completions(
         &self,
         id: u32,

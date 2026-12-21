@@ -4940,8 +4940,9 @@ expect Accepted: println
 type label:Complete .
 expect Requested: 2 - character
 tap text:private
-expect Completed: println.private
-expect Accepted: private
+# additionalTextEdits apply to the text before the completion.
+expect Completed: use io; println.private
+expect Accepted: private with use io;
 # A pause in typing asks for an inline completion, shown at the caret.
 type label:Complete (
 expect Inlined: 1
