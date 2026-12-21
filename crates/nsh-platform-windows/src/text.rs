@@ -4131,6 +4131,7 @@ thread_local! {
 /// updated ClearType, font-smoothing, or monitor settings.
 pub(crate) fn invalidate_rendering_params() {
     let _ = RENDERING_PARAMS.try_with(|m| m.borrow_mut().clear());
+    let _ = LIGHT_TEXT_PARAMS.try_with(|m| m.borrow_mut().clear());
     let _ = RENDERING_PARAMS_GENERATION.try_with(|g| g.set(g.get() + 1));
 }
 
@@ -4271,6 +4272,85 @@ struct Resources {
     /// (the frame's context is mid-draw), and its brush.
     recorder: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
+}
+
+/// How much of the gamma (above 1) and enhanced contrast text of `color`
+/// keeps. Both thicken text drawn in light colors: at gamma 2.0 white
+/// text covers about 23% more pixels than black text of the same font,
+/// so light text on a dark background (a terminal's) looks bold next to
+/// other Windows apps. They ease off as the color gets light and are gone
+/// at 75% luminance, the light-on-dark adjustment DirectWrite text
+/// renderers such as Windows Terminal apply.
+fn light_text_contrast_scale(r: f32, g: f32, b: f32) -> f32 {
+    let luminance = 0.30 * r + 0.59 * g + 0.11 * b;
+    (4.0 * (0.75 - luminance)).clamp(0.0, 1.0)
+}
+
+thread_local! {
+    /// `params` with the gamma and enhanced contrast eased for light text, per
+    /// `(params, quantized scale)`; cleared with the rendering params.
+    static LIGHT_TEXT_PARAMS: RefCell<FxHashMap<(usize, u8), IDWriteRenderingParams>> =
+        RefCell::new(FxHashMap::default());
+}
+
+fn light_text_params(params: &IDWriteRenderingParams, level: u8) -> Option<IDWriteRenderingParams> {
+    let key = (params.as_raw() as usize, level);
+    if let Some(p) = LIGHT_TEXT_PARAMS.with_borrow(|m| m.get(&key).cloned()) {
+        return Some(p);
+    }
+    let scale = level as f32 / 8.0;
+    // SAFETY: COM calls on the live factory and params.
+    let custom: IDWriteRenderingParams = unsafe {
+        let contrast = params.GetEnhancedContrast() * scale;
+        let grayscale = params
+            .cast::<IDWriteRenderingParams1>()
+            .map_or(params.GetEnhancedContrast(), |p1| {
+                p1.GetGrayscaleEnhancedContrast()
+            })
+            * scale;
+        let grid_fit = params
+            .cast::<IDWriteRenderingParams2>()
+            .map_or(DWRITE_GRID_FIT_MODE_DEFAULT, |p2| p2.GetGridFitMode());
+        crate::gfx::dwrite()
+            .CreateCustomRenderingParams(
+                1.0 + (params.GetGamma() - 1.0).max(0.0) * scale,
+                contrast,
+                grayscale,
+                params.GetClearTypeLevel(),
+                params.GetPixelGeometry(),
+                params.GetRenderingMode(),
+                grid_fit,
+            )
+            .ok()?
+            .into()
+    };
+    LIGHT_TEXT_PARAMS.with_borrow_mut(|m| {
+        m.insert(key, custom.clone());
+    });
+    Some(custom)
+}
+
+/// Runs `draw` with `dc`'s text rendering params eased for text of
+/// `color` (see [`light_text_contrast_scale`]), then restores them.
+pub(crate) fn with_text_color<R>(
+    dc: &ID2D1DeviceContext,
+    color: &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    draw: impl FnOnce() -> R,
+) -> R {
+    let level = (light_text_contrast_scale(color.r, color.g, color.b) * 8.0).round() as u8;
+    if level >= 8 {
+        return draw();
+    }
+    // SAFETY: a COM call on the live context.
+    let current = unsafe { dc.GetTextRenderingParams() }.ok();
+    let Some(eased) = current.as_ref().and_then(|p| light_text_params(p, level)) else {
+        return draw();
+    };
+    // SAFETY: COM calls on the live context and params.
+    unsafe { dc.SetTextRenderingParams(&eased) };
+    let r = draw();
+    unsafe { dc.SetTextRenderingParams(current.as_ref()) };
+    r
 }
 
 thread_local! {
@@ -4492,9 +4572,10 @@ impl Painter<'_> {
             bidiLevel: bidi,
         };
         let brush = self.color(color);
+        let color_f = crate::render::color_f(color);
         // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
         // outlive it.
-        unsafe {
+        with_text_color(self.dc, &color_f, || unsafe {
             self.dc.DrawGlyphRun(
                 Vector2 { X: x, Y: y },
                 &run,
@@ -4502,7 +4583,7 @@ impl Painter<'_> {
                 brush,
                 DWRITE_MEASURING_MODE_NATURAL,
             )
-        };
+        });
     }
 
     /// Draws `layout`'s glyphs at `(ox, oy)`, colored by `text`'s spans (or
@@ -7650,6 +7731,14 @@ mod tests {
             TextPosition::default()
         );
         assert!(engine.caret_rect(&other, p).is_none());
+    }
+
+    #[test]
+    fn light_text_eases_gamma_and_contrast() {
+        assert_eq!(light_text_contrast_scale(0.0, 0.0, 0.0), 1.0);
+        assert_eq!(light_text_contrast_scale(1.0, 1.0, 1.0), 0.0);
+        let green = light_text_contrast_scale(0.42, 0.78, 0.42);
+        assert!(green > 0.0 && green < 1.0, "{green}");
     }
 
     #[test]
