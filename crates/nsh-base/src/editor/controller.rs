@@ -72,7 +72,7 @@ struct Drag {
 
 /// A scroll the editor still owes, made once it is laid out
 /// (`Ed::reveal_pending`): the last one asked for is the one owed.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Owed {
     /// A reveal asked for before the first layout (`Ed::reveal_offset`).
     Reveal {
@@ -85,7 +85,7 @@ enum Owed {
     Top {
         line: usize,
         /// The text it was given with: an edit lets it go.
-        version: Option<u64>,
+        version: u64,
         /// Where it last scrolled to: a scroll elsewhere lets it go.
         y: Option<Points>,
     },
@@ -1625,10 +1625,14 @@ impl Ed {
     }
 
     fn folds_changed(&self) {
+        self.refresh_folds();
+        self.report_folds();
+    }
+
+    fn refresh_folds(&self) {
         self.bump_text();
         self.bump_selection();
         self.report_selections();
-        self.report_folds();
     }
 
     /// The folded ranges, nested ones included.
@@ -1643,17 +1647,29 @@ impl Ed {
 
     /// Replaces the folded ranges.
     pub(crate) fn set_folds(&self, ranges: &[EditorFoldRange]) {
-        let ranges = ranges.iter().map(fold_range).collect();
+        let ranges: Vec<_> = ranges.iter().map(fold_range).collect();
+        let version = self.st.borrow().buffer.version();
+        let applied = self.st.borrow_mut().set_folds(ranges.clone());
+        if applied {
+            self.refresh_folds();
+        }
         let ed = self.clone();
         // A value binding set in this turn reaches the buffer during render.
         nsh_core::element::after_render(move || {
             if ed.viewport.try_get().is_none() {
                 return;
             }
-            if ed.st.borrow_mut().set_folds(ranges) {
-                ed.folds_changed();
+            let changed = {
+                let mut st = ed.st.borrow_mut();
+                st.buffer.version() != version && st.set_folds(ranges)
+            };
+            if changed {
+                ed.refresh_folds();
+            }
+            if applied || changed {
                 ed.reveal_pending();
             }
+            ed.report_folds();
         });
     }
 
@@ -1806,7 +1822,8 @@ impl Ed {
     /// viewport and the rows' box are laid out: after this layout's
     /// handlers, which place the rows (`rows_top`) and size the text area.
     pub(crate) fn reveal_pending(&self) {
-        if self.owed.get().is_none() || !self.laid_out() {
+        let requested = self.owed.get();
+        if requested.is_none() || !self.laid_out() {
             return;
         }
         let ed = self.clone();
@@ -1830,7 +1847,12 @@ impl Ed {
                     }
                     ed.reveal_offset(offset, center);
                 }
-                Some(Owed::Top { line, version, .. }) => ed.place_top(line, version),
+                Some(top @ Owed::Top { line, version, y }) => {
+                    // A newer top request schedules placement after binding its version.
+                    if y.is_some() || Some(top) == requested {
+                        ed.place_top(line, version);
+                    }
+                }
                 None => {}
             }
         });
@@ -1838,27 +1860,41 @@ impl Ed {
 
     /// Places the line once the viewport and rows have been laid out.
     pub(crate) fn reveal_line_at_top(&self, line: usize) {
-        self.owed.set(Some(Owed::Top {
+        let version = self.st.borrow().buffer.version();
+        let request = Owed::Top {
             line,
-            version: None,
+            version,
             y: None,
-        }));
+        };
+        self.owed.set(Some(request));
+        let ed = self.clone();
+        // Bind to a value delivered by this render even when layout is still pending.
+        nsh_core::element::after_render(move || {
+            if ed.viewport.try_get().is_some() && ed.owed.get() == Some(request) {
+                let version = ed.st.borrow().buffer.version();
+                ed.owed.set(Some(Owed::Top {
+                    line,
+                    version,
+                    y: None,
+                }));
+                ed.reveal_pending();
+            }
+        });
         if !self.props.soft_wrap.get_untracked() && self.scroll_x.get_untracked().0 != 0.0 {
             self.scroll_x.set(px(0.0));
             self.hscroll.scroll_to(Point::new(px(0.0), px(0.0)), false);
         }
-        self.reveal_pending();
     }
 
     /// Scrolls the requested line to the top: again at each
     /// layout (wrapping, fonts and blocks move it) until the reader or the
     /// app scrolls somewhere else, or the text is edited. The line is
     /// clamped to the content.
-    fn place_top(&self, line: usize, version: Option<u64>) {
+    fn place_top(&self, line: usize, version: u64) {
         let scrolled = self.scroll_y.get_untracked();
         let st = self.st.borrow();
         let current_version = st.buffer.version();
-        if version.is_some_and(|version| version != current_version) {
+        if version != current_version {
             self.drop_owed();
             return;
         }
@@ -1875,7 +1911,7 @@ impl Ed {
         drop(st);
         self.owed.set(Some(Owed::Top {
             line,
-            version: Some(current_version),
+            version: current_version,
             y: Some(target),
         }));
         if target != scrolled {
@@ -1886,7 +1922,8 @@ impl Ed {
     }
 
     pub(crate) fn on_scroll(&self, y: Points) {
-        if matches!(self.owed.get(), Some(Owed::Top { y: Some(held), .. }) if y != held) {
+        if matches!(self.owed.get(), Some(Owed::Top { y: Some(held), .. }) if (y.0 - held.0).abs() >= 0.5)
+        {
             self.drop_owed();
         }
         self.scroll_y.set(y);

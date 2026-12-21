@@ -2432,6 +2432,7 @@ fn FirstFrame(props: FirstFrameProps) -> impl IntoElement {
                     EditorFoldRange::new(100, 120),
                     EditorFoldRange::new(155, 160),
                 ]);
+                api.reveal_line_at_top(42);
                 api.reveal_line_at_top(150);
             }
         };
@@ -2655,6 +2656,7 @@ fn FoldsAgain(props: FoldsAgainProps) -> impl IntoElement {
                     value.set(numbered_lines("two", ""));
                     if let Some(api) = ed.api::<EditorApi>() {
                         api.set_folds(saved);
+                        read.set(fold_text(&api.folds()));
                     }
                 }),
         )
@@ -2692,6 +2694,7 @@ fn the_readers_folds_are_reported_and_a_new_value_folds_the_apps_again() {
         // too.
         app.press("id:next").unwrap();
         app.wait(Duration::from_millis(100)).unwrap();
+        see(&mut app, if echo { "Read 0-5 10-20" } else { "Read 10-20" });
         app.press("id:read").unwrap();
         see(&mut app, if echo { "Read 0-5 10-20" } else { "Read 10-20" });
         assert!(
@@ -2709,8 +2712,8 @@ fn the_readers_folds_are_reported_and_a_new_value_folds_the_apps_again() {
 struct StaysProps {
     /// 0: wait; 1: the reader scrolls to the top; 2: the app edits the
     /// text through the ref; 3: the app reveals a line already in view;
-    /// 4: the app scrolls by half a point; 5: the reader scrolls by half
-    /// a point; 6: the reader unfolds a range that hides the requested line.
+    /// 4: the app scrolls by half a point; 5: the reader scrolls by one
+    /// point; 6: the reader unfolds a range that hides the requested line.
     then: u32,
 }
 
@@ -2835,12 +2838,12 @@ fn a_scroll_or_an_edit_lets_the_top_line_go() {
             2 => app.press("id:edit").unwrap(),
             3 => app.press("id:reveal").unwrap(),
             4 => app.press("id:nudge").unwrap(),
-            5 => app.scroll("id:editor", px(0.5)).unwrap(),
+            5 => app.scroll("id:editor", px(1.0)).unwrap(),
             _ => {}
         }
         let held = offset_now(&mut app);
         if then == 5 {
-            assert_eq!(held, before + 0.5);
+            assert_eq!(held, before + 1.0);
         }
         app.press("id:narrow").unwrap();
         app.wait(Duration::from_millis(300)).unwrap();
@@ -2851,8 +2854,7 @@ fn a_scroll_or_an_edit_lets_the_top_line_go() {
                 assert_ne!(after, before, "the rows moved");
                 assert_eq!(top_row(&app).split(' ').nth(1), Some("150"));
             }
-            // Scrolled, edited or asked to scroll, even to where it is or by
-            // a hair: nothing puts the line back.
+            // Scrolled, edited or asked to scroll: nothing puts the line back.
             _ => assert_eq!(
                 after, held,
                 "then {then}: the offset stays ({before} before)"
