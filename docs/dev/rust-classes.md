@@ -219,8 +219,10 @@ For that, two choices of the first version change:
   gives sorted keys, except that JS always lists integer-like keys (`"2"`, `"10"`) first in numeric order.
   `Vec<u8>` is bytes: a `Uint8Array` (a `Buffer` too), copied in the call (`u8` is no `JsValue`, so it never
   overlaps the arrays); `SystemTime` is a `Date`. `#[prop(exact)]` on a `JsObject` struct refuses other own keys
-  (options, where a typo must not pass), and `#[prop(skip_none)]` on an `Option` field leaves it out when `None`
-  rather than `null` (`process`' exit `error`).
+  (options, where a typo must not pass), `#[prop(tag = "…")]` on a `JsObject` enum derives an internally tagged
+  union (and adding `content = "…"` derives an adjacently tagged union supporting unit, newtype, tuple and nested
+  named-field variants), and `#[prop(skip_none)]` on an `Option` field leaves it out when `None` rather than
+  `null` (`process`' exit `error`).
 - **Interfaces**: `#[class(interface)]` on the struct makes a class whose objects come from members only: its
   module exports no value of it and TypeScript declares an `interface` (`fs/promises`' `Stats`); it has no
   constructor or statics. Its getters are read once when its object is made, as own enumerable data properties
