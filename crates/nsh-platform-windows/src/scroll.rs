@@ -218,7 +218,9 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
             let frame_size = state.frame.size;
             let horizontal = s.horizontal;
             drop(state);
-            shared::visible_bar_shift(frame_size, view.visible_bounds(), horizontal)
+            // Probe: is the shift what hides the combobox's click?
+            let _ = shared::visible_bar_shift(frame_size, view.visible_bounds(), horizontal);
+            Point::default()
         } else {
             Point::default()
         }
