@@ -2020,19 +2020,17 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
 /// refuses an object with other own enumerable keys (options where a typo
 /// must not pass unnoticed); `#[prop(skip_none)]` on an `Option` field
 /// leaves it out of the object when it is `None` (`"error" in exit` is
-/// false), instead of `null`; `#[prop(nullable)]` on an `Option` field (or
-/// on the struct to cover all `Option` fields without `skip_none` / `default`)
-/// emits a required nullable TypeScript property (`field: T | null`) instead
-/// of an optional one (`field?: T | null`).
+/// false), instead of `null`; `#[prop(nullable)]` on an `Option` field emits
+/// a required nullable TypeScript property (`field: T | null`) instead of an
+/// optional one (`field?: T | null`).
 ///
 /// On an enum, `#[prop(tag = "…")]` derives an internally tagged union for
 /// unit and named-field variants (`{ kind: "update"; id: number }`). Variant
 /// tags default to camel case and support `#[prop(rename = "…")]` /
 /// `#[prop(alias = "…")]`; fields support `rename`, `default`, `skip_none`,
-/// `nullable`, and container-level `#[prop(exact)]` / `#[prop(nullable)]`
-/// reject unknown own enumerable keys per matched variant or emit required
-/// nullable `Option` fields. Variant field doc comments are omitted in the compact
-/// single-line union arms.
+/// `nullable`, and container-level `#[prop(exact)]` rejects unknown own
+/// enumerable keys per matched variant. Variant field doc comments are
+/// omitted in the compact single-line union arms.
 #[proc_macro_derive(JsObject, attributes(prop))]
 pub fn derive_js_object(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -2056,7 +2054,6 @@ fn js_object_field_optional(
     span: proc_macro2::Span,
     is_option: bool,
     attr: &PropAttr,
-    nullable_fields: bool,
 ) -> syn::Result<bool> {
     if attr.nullable && !is_option {
         return Err(syn::Error::new(span, "`nullable` is for an `Option` field"));
@@ -2074,7 +2071,7 @@ fn js_object_field_optional(
         ));
     }
     Ok(if is_option {
-        !(attr.nullable || (nullable_fields && !attr.skip_none && attr.default.is_none()))
+        !attr.nullable
     } else {
         attr.default.is_some()
     })
@@ -2090,17 +2087,13 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
     };
     let ui = quote!(::nsh_core::element);
     let mut exact = false;
-    let mut nullable_fields = false;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("prop")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("exact") {
                 exact = true;
                 Ok(())
-            } else if meta.path.is_ident("nullable") {
-                nullable_fields = true;
-                Ok(())
             } else {
-                Err(meta.error("expected `exact` or `nullable` on a `JsObject` struct"))
+                Err(meta.error("expected `exact` on a `JsObject` struct"))
             }
         })?;
     }
@@ -2129,7 +2122,7 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
         let doc = docs(&field.attrs);
         keys.push(js.clone());
         let is_option = matches!(last_segment(ty), Some((id, _)) if id == "Option");
-        let optional = js_object_field_optional(field.span(), is_option, &attr, nullable_fields)?;
+        let optional = js_object_field_optional(field.span(), is_option, &attr)?;
         let mark = if optional { "?" } else { "" };
         let doc_ts = if doc.is_empty() {
             String::new()
@@ -2328,7 +2321,6 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
     let ui = quote!(::nsh_core::element);
     let mut tag: Option<String> = None;
     let mut exact = false;
-    let mut nullable_fields = false;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("prop")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("tag") {
@@ -2345,12 +2337,8 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             } else if meta.path.is_ident("exact") {
                 exact = true;
                 Ok(())
-            } else if meta.path.is_ident("nullable") {
-                nullable_fields = true;
-                Ok(())
             } else {
-                Err(meta
-                    .error("expected `tag = \"…\"`, `exact` or `nullable` on a `JsObject` enum"))
+                Err(meta.error("expected `tag = \"…\"` or `exact` on a `JsObject` enum"))
             }
         })?;
     }
@@ -2492,12 +2480,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                             "`skip_none` is for an `Option` field",
                         ));
                     }
-                    let optional = js_object_field_optional(
-                        field.span(),
-                        is_option,
-                        &f_attr,
-                        nullable_fields,
-                    )?;
+                    let optional = js_object_field_optional(field.span(), is_option, &f_attr)?;
                     let mark = if optional { "?" } else { "" };
                     let field_ts_key = ts_prop_key(&js);
                     field_ts.push(quote! {
@@ -3685,6 +3668,25 @@ mod tests {
                 .expect_err("expected compile error")
                 .to_string()
                 .contains("`nullable` is not valid on a `PropEnum` variant")
+        );
+        // Container-level `#[prop(nullable)]` is rejected on structs and enums.
+        assert!(
+            super::js_object(syn::parse_quote! {
+                #[prop(nullable)]
+                struct S { a: Option<String> }
+            })
+            .expect_err("expected compile error")
+            .to_string()
+            .contains("expected `exact` on a `JsObject` struct")
+        );
+        assert!(
+            super::js_object(syn::parse_quote! {
+                #[prop(tag = "kind", nullable)]
+                enum E { A { a: Option<String> } }
+            })
+            .expect_err("expected compile error")
+            .to_string()
+            .contains("expected `tag = \"…\"` or `exact` on a `JsObject` enum")
         );
     }
 }
