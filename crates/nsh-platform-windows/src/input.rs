@@ -329,6 +329,10 @@ pub(crate) struct Input {
     window_parts: RefCell<FxHashSet<NodeId>>,
     /// Views that are hovered now.
     hovered: RefCell<Vec<NshView>>,
+    /// The innermost view the pointer hit when [`Self::hovered`] was set.
+    /// Kept separately so scroll steps can verify the actual hit target (for
+    /// example, a non-hoverable child inside a `BoxNone` hover wrapper).
+    hover_target: RefCell<Option<NshView>>,
     /// The link of a text the mouse is over, with its text view
     /// ([`hover_link`]).
     link_hovered: RefCell<Option<(NshView, nsh_core::TextLink)>>,
@@ -351,6 +355,12 @@ pub(crate) struct Input {
     last_pen: Cell<Option<PenPointer>>,
     /// A view's `cursor` changed in the batch being applied.
     cursor_changed: Cell<bool>,
+    /// A trailing hover/cursor repick is armed ([`content_moved`]).
+    repick: Cell<bool>,
+    /// When the armed repick lands (monotonic ms, [`Surface::real_now_ms`]).
+    repick_at: Cell<f64>,
+    /// Generation of the armed repick so `reset` invalidates stale timers.
+    repick_gen: Cell<u64>,
     /// A key with Alt was taken: Alt's release must not open the window
     /// menu.
     alt_combo: Cell<bool>,
@@ -667,6 +677,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.mouse_tracked.borrow_mut().clear();
     input.window_parts.borrow_mut().clear();
     input.hovered.borrow_mut().clear();
+    input.hover_target.borrow_mut().take();
     input.link_hovered.borrow_mut().take();
     input.hover_item.borrow_mut().take();
     input.raw.borrow_mut().clear();
@@ -674,6 +685,10 @@ pub(crate) fn reset(surface: &Surface) {
     input.js_block.set(false);
     input.last.set(None);
     input.last_pen.set(None);
+    input.cursor_changed.set(false);
+    input.repick.set(false);
+    input.repick_at.set(0.0);
+    input.repick_gen.set(input.repick_gen.get().wrapping_add(1));
 }
 
 /// `TrackStates`.
@@ -743,6 +758,14 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     });
     for v in &left {
         set_state(surface, v, HOVERED, false);
+    }
+    if input
+        .hover_target
+        .borrow()
+        .as_ref()
+        .is_some_and(|v| holds(view, v))
+    {
+        input.hover_target.borrow_mut().take();
     }
     let link_left = input
         .link_hovered
@@ -1043,7 +1066,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     if input.hover_item.borrow().as_ref().is_some_and(item_inside) {
         let at =
             last_in(surface, crate::app_window::window_of(surface, view)).unwrap_or((0.0, 0.0));
-        set_hover_item(surface, None, at, Modifiers::default());
+        set_hover_item(surface, None, at, Modifiers::default(), true);
     }
 }
 
@@ -1725,50 +1748,7 @@ fn leave(
     modifiers: Modifiers,
     pen: Option<PenPointer>,
 ) {
-    let root_id = root.id();
-    // Leaving the window has no position of its own: the views
-    // hear where the pointer last was. A late leave from another
-    // window (after the cursor already moved into a different
-    // `<Window>`) must not clear the new window's hover or `last`.
-    let at = match surface.input.last.get() {
-        Some((w, lx, ly)) if w == root_id => {
-            surface.input.last.set(None);
-            surface.input.last_pen.set(None);
-            (lx, ly)
-        }
-        _ => (x, y),
-    };
-    let remaining_hovered: Option<Vec<NshView>> = {
-        let hovered = surface.input.hovered.borrow();
-        hovered.iter().any(|v| holds(root, v)).then(|| {
-            hovered
-                .iter()
-                .filter(|v| !holds(root, v))
-                .cloned()
-                .collect()
-        })
-    };
-    if let Some(remaining) = remaining_hovered {
-        set_hovered(surface, remaining, at, modifiers, None, pen);
-    }
-    if surface
-        .input
-        .link_hovered
-        .borrow()
-        .as_ref()
-        .is_some_and(|(v, _)| holds(root, v))
-    {
-        hover_link(surface, None, at, modifiers, None, pen);
-    }
-    if surface
-        .input
-        .hover_item
-        .borrow()
-        .as_ref()
-        .is_some_and(|item| holds(root, item.view()))
-    {
-        set_hover_item(surface, None, (x, y), modifiers);
-    }
+    clear_root_pointer(surface, root, (x, y), modifiers, pen);
 }
 
 #[cfg(test)]
@@ -2224,18 +2204,15 @@ fn pick(root: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
     pick_in(root, x, y, items)
 }
 
-fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
-    let s = view.state();
-    // Views animating out after their removal are gone for the pointer.
-    if s.style.hidden
+fn can_target_state(s: &ViewState) -> bool {
+    !(s.style.hidden
         || s.concealed
         || s.props.pointer_events == PointerEvents::None
-        || s.live.as_ref().is_some_and(|l| l.dying())
-    {
-        return None;
-    }
+        || s.live.as_ref().is_some_and(|l| l.dying()))
+}
+
+fn view_hit(s: &ViewState, x: f32, y: f32) -> (PointerEvents, bool, bool, bool) {
     let pe = s.props.pointer_events;
-    let clip = s.clips() || s.style.clip_path().is_some();
     let at = point(Points(x), Points(y));
     let HitArea {
         inside,
@@ -2251,6 +2228,29 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
         laid_out(s.kind, s.id),
     )
     .clipped(s.style.clip_path(), at, s.frame.size);
+    (pe, inside, in_slop, children)
+}
+
+fn into_child(parent: &ViewState, child: &ViewState, x: f32, y: f32) -> Option<(f32, f32)> {
+    // Zoomed, or scaled by a shared element's move.
+    let zoomed = parent.child_scale() != 1.0 || parent.content_scale().is_some();
+    match child.transform() {
+        None if !zoomed => {
+            let (ox, oy) = parent.child_origin(child.frame, child.shift);
+            Some((x - ox, y - oy))
+        }
+        _ => parent.child_matrix(child).unproject(x, y),
+    }
+}
+
+fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
+    let s = view.state();
+    // Views animating out after their removal are gone for the pointer.
+    if !can_target_state(&s) {
+        return None;
+    }
+    let clip = s.clips() || s.style.clip_path().is_some();
+    let (pe, inside, in_slop, children) = view_hit(&s, x, y);
     // Hosted items are drawn above the children, clipped with them.
     if items && !s.natives.is_empty() && (!clip || inside) {
         let natives = s.natives.clone();
@@ -2285,15 +2285,7 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
         kids.iter().rev().find_map(|child| {
             let (cx, cy) = {
                 let c = child.state();
-                // Zoomed, or scaled by a shared element's move.
-                let zoomed = s.child_scale() != 1.0 || s.content_scale().is_some();
-                match c.transform() {
-                    None if !zoomed => {
-                        let (ox, oy) = s.child_origin(c.frame, c.shift);
-                        (x - ox, y - oy)
-                    }
-                    _ => s.child_matrix(&c).unproject(x, y)?,
-                }
+                into_child(&s, &c, x, y)?
             };
             pick_in(child, cx, cy, items)
         })
@@ -2310,6 +2302,74 @@ fn chain(view: &NshView) -> Vec<NshView> {
         out.push(v);
     }
     out
+}
+
+/// `leaf` and its ancestors up to `root` (innermost first), or `None` when
+/// `leaf` is not mounted inside `root`.
+fn chain_to(leaf: &NshView, root: &NshView) -> Option<Vec<NshView>> {
+    let mut out = vec![leaf.clone()];
+    if leaf == root {
+        return Some(out);
+    }
+    let mut current = leaf.parent_view();
+    while let Some(v) = current {
+        let done = &v == root;
+        current = v.parent_view();
+        out.push(v);
+        if done {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Walks `chain_to(leaf, root)` once from `root` to `leaf` under live scroll
+/// offsets, sticky shifts, transforms, and clipping. Returns the chain
+/// (innermost first), whether `(x, y)` still reaches each view or its
+/// unclipped subtree (`may_hit`, including overflow bounds), and `leaf`'s
+/// local coordinates when `leaf` itself still takes a direct hit
+/// (`pe != PointerEvents::BoxNone`).
+fn trace_hit(
+    leaf: &NshView,
+    root: &NshView,
+    x: f32,
+    y: f32,
+) -> (Vec<NshView>, Vec<bool>, Option<(f32, f32)>) {
+    let Some(views) = chain_to(leaf, root) else {
+        return (Vec::new(), Vec::new(), None);
+    };
+    let mut may_hit = vec![false; views.len()];
+    let mut direct = None;
+    let mut p = (x, y);
+    for i in (0..views.len()).rev() {
+        let s = views[i].state();
+        if !can_target_state(&s) {
+            break;
+        }
+        let (pe, _inside, in_slop, children) = view_hit(&s, p.0, p.1);
+        may_hit[i] = match pe {
+            PointerEvents::Auto => in_slop || children,
+            PointerEvents::BoxNone => children,
+            PointerEvents::BoxOnly => in_slop,
+            PointerEvents::None => false,
+        };
+        if i == 0 {
+            direct = (pe != PointerEvents::BoxNone && in_slop).then_some(p);
+            break;
+        }
+        if !children || pe == PointerEvents::BoxOnly {
+            break;
+        }
+        let next = {
+            let c = views[i - 1].state();
+            into_child(&s, &c, p.0, p.1)
+        };
+        let Some(next) = next else {
+            break;
+        };
+        p = next;
+    }
+    (views, may_hit, direct)
 }
 
 /// A point in root coordinates in `view`'s.
@@ -3339,6 +3399,315 @@ fn zoom_factor(dy: f32) -> f32 {
 
 // --- Hover --------------------------------------------------------------------------
 
+/// A repick waits this long after the last scroll step (ms): each repick
+/// is a full hit test, and a scroll calls `content_moved` per step — the
+/// burst re-arms the deadline so the pick lands once, when it settles.
+const REPICK_MS: f64 = 120.0;
+
+fn root_view(surface: &Surface, root: NodeId) -> Option<NshView> {
+    if root == ROOT_ID {
+        Some(surface.root.clone())
+    } else {
+        crate::app_window::root_view(surface, root)
+    }
+}
+
+/// Returns the cached pen metadata for `root_id` with zero pressure (keeping
+/// tilt) when the resting pointer in `root_id` is a pen.
+fn zero_pressure_pen(surface: &Surface, root_id: NodeId) -> Option<PenPointer> {
+    if !surface
+        .input
+        .last
+        .get()
+        .is_some_and(|(w, _, _)| w == root_id)
+    {
+        return None;
+    }
+    surface.input.last_pen.get().map(|pen| PenPointer {
+        pressure: Some(0.0),
+        tilt: pen.tilt,
+    })
+}
+
+/// Clears retained pointer ownership and hover state inside `root` without
+/// affecting other windows of the surface.
+fn clear_root_pointer(
+    surface: &Surface,
+    root: &NshView,
+    fallback: (f32, f32),
+    modifiers: Modifiers,
+    pen: Option<PenPointer>,
+) {
+    let root_id = root.id();
+    let at = match surface.input.last.get() {
+        Some((w, lx, ly)) if w == root_id => {
+            surface.input.last.set(None);
+            surface.input.last_pen.set(None);
+            (lx, ly)
+        }
+        _ => fallback,
+    };
+    if surface
+        .input
+        .hover_target
+        .borrow()
+        .as_ref()
+        .is_some_and(|v| holds(root, v))
+    {
+        surface.input.hover_target.borrow_mut().take();
+    }
+    let remaining_hovered: Option<Vec<NshView>> = {
+        let hovered = surface.input.hovered.borrow();
+        hovered.iter().any(|v| holds(root, v)).then(|| {
+            hovered
+                .iter()
+                .filter(|v| !holds(root, v))
+                .cloned()
+                .collect()
+        })
+    };
+    if let Some(remaining) = remaining_hovered {
+        set_hovered(surface, remaining, at, modifiers, None, pen);
+    }
+    if surface
+        .input
+        .link_hovered
+        .borrow()
+        .as_ref()
+        .is_some_and(|(v, _)| holds(root, v))
+    {
+        hover_link(surface, None, at, modifiers, None, pen, false);
+    }
+    if surface
+        .input
+        .hover_item
+        .borrow()
+        .as_ref()
+        .is_some_and(|item| holds(root, item.view()))
+    {
+        if let Some(rc) = Surface::by_key(surface.key()) {
+            set_hover_item(&rc, None, fallback, modifiers, true);
+        } else {
+            surface.input.hover_item.borrow_mut().take();
+        }
+    }
+}
+
+/// The resting pointer and the root view of the window that owns it, when
+/// that window is eligible for a hover/cursor repick.
+fn pointer_root(surface: &Surface) -> Option<((f32, f32), NshView)> {
+    let (root_id, x, y) = surface.input.last.get()?;
+    let (root, hwnd) = if root_id == ROOT_ID {
+        (surface.root.clone(), surface.hwnd())
+    } else {
+        let root = crate::app_window::root_view(surface, root_id)?;
+        let hwnd = crate::app_window::hwnd_of(surface, root_id)?;
+        (root, hwnd)
+    };
+    let input = &surface.input;
+    if input.mouse_buttons.get() != 0
+        || input
+            .pointers
+            .borrow()
+            .iter()
+            .any(|p| matches!(p.key, Key::Mouse | Key::Pen(_)))
+        || !input.raw.borrow().is_empty()
+        || input.window_press.borrow().is_some()
+    {
+        return None;
+    }
+    if !hwnd.is_invalid() {
+        if crate::window::shell(hwnd).is_some_and(|s| s.sizing.get()) {
+            return None;
+        }
+        if !surface.testing()
+            && (!crate::window::is_paintable(hwnd)
+                || crate::window::is_transparent_to_mouse(hwnd)
+                || !crate::window::cursor_over(surface, hwnd))
+        {
+            return None;
+        }
+    }
+    Some(((x, y), root))
+}
+
+/// Content moved under a stationary pointer (a mount batch, a scroll step,
+/// or a settled geometry transition/animation).
+///
+/// A scroll step (`scrolled: Some(scroll)`) immediately clears hover for
+/// scrolled descendants that actually moved out from under the pointer so
+/// stale hover styles and tooltips do not linger mid-scroll, while leaving
+/// discovery of newly entered targets to a single debounced trailing repick.
+/// Non-scroll changes coalesce into one repick on the next message-loop turn.
+pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
+    let input = &surface.input;
+    let Some(((x, y), root)) = pointer_root(surface) else {
+        return;
+    };
+    if let Some(scroll) = scrolled
+        && holds(&root, scroll)
+    {
+        let mut traced: Option<(NshView, Option<(f32, f32)>)> = None;
+        let kept = {
+            let hovered = input.hovered.borrow();
+            let in_scroll = |v: &NshView| v != scroll && holds(scroll, v);
+            if hovered.first().is_some_and(in_scroll) {
+                let target = input.hover_target.borrow().clone();
+                let leaf = target
+                    .as_ref()
+                    .filter(|t| holds(&hovered[0], t))
+                    .unwrap_or(&hovered[0]);
+                let has_target = target.as_ref().is_some_and(|t| std::ptr::eq(leaf, t));
+                let (views, in_bounds, direct) = trace_hit(leaf, &root, x, y);
+                traced = Some((leaf.clone(), direct));
+                let moved = if has_target && direct.is_some() {
+                    0
+                } else {
+                    let mut idx = 0;
+                    hovered
+                        .iter()
+                        .take_while(|view| {
+                            if !in_scroll(view) {
+                                return false;
+                            }
+                            while idx < views.len() && &views[idx] != *view {
+                                idx += 1;
+                            }
+                            !in_bounds.get(idx).copied().unwrap_or(false)
+                        })
+                        .count()
+                };
+                (moved > 0).then(|| hovered[moved..].to_vec())
+            } else {
+                None
+            }
+        };
+        let modifiers = crate::window::modifiers();
+        let pen = zero_pressure_pen(surface, root.id());
+        if let Some(kept) = kept {
+            input.hover_target.borrow_mut().take();
+            set_hovered(surface, kept, (x, y), modifiers, None, pen);
+        }
+        let leaves_link = input
+            .link_hovered
+            .borrow()
+            .as_ref()
+            .is_some_and(|(view, link)| {
+                if view == scroll || !holds(scroll, view) {
+                    return false;
+                }
+                let direct = match &traced {
+                    Some((leaf, direct)) if leaf == view => *direct,
+                    _ => trace_hit(view, &root, x, y).2,
+                };
+                !direct.is_some_and(|(lx, ly)| {
+                    link_at_local(view, lx, ly).is_some_and(|hit| hit.node == link.node)
+                })
+            });
+        if leaves_link {
+            hover_link(surface, None, (x, y), modifiers, None, pen, false);
+        }
+        let leaves_item = input.hover_item.borrow().as_ref().is_some_and(|item| {
+            let view = item.view();
+            if view == scroll || !holds(scroll, view) {
+                return false;
+            }
+            let direct = match &traced {
+                Some((leaf, direct)) if leaf == view => *direct,
+                _ => trace_hit(view, &root, x, y).2,
+            };
+            match (direct, item) {
+                (Some((lx, ly)), Item::Hosted(_, native)) => {
+                    let r = native.rect;
+                    !native.item.hit(
+                        lx - r.origin.x.0,
+                        ly - r.origin.y.0,
+                        (r.size.width.0, r.size.height.0),
+                    )
+                }
+                (Some(_), _) => false,
+                (None, _) => true,
+            }
+        });
+        if leaves_item && let Some(rc) = Surface::by_key(surface.key()) {
+            set_hover_item(&rc, None, (x, y), modifiers, true);
+        }
+    }
+    let t = surface.real_now_ms();
+    let armed = input.repick.replace(true);
+    let at = repick_deadline(armed, input.repick_at.get(), t, scrolled.is_some());
+    input.repick_at.set(at);
+    if armed {
+        return;
+    }
+    let generation = input.repick_gen.get().wrapping_add(1);
+    input.repick_gen.set(generation);
+    schedule_repick(surface, (at - t).max(0.0), generation);
+}
+
+/// When the repick lands, `content_moved` at `t`: a scroll step pushes it
+/// [`REPICK_MS`] on; a batch or animation settle keeps an armed one's
+/// deadline (batches arriving during a scroll do not push it out for good
+/// nor fire early), else it picks on the next turn.
+fn repick_deadline(armed: bool, at: f64, t: f64, scrolled: bool) -> f64 {
+    if scrolled {
+        t + REPICK_MS
+    } else if armed {
+        at
+    } else {
+        t
+    }
+}
+
+fn schedule_repick(surface: &Surface, wait_ms: f64, generation: u64) {
+    let key = surface.key();
+    if wait_ms <= 0.0 {
+        surface.ui_thread().invoke(move || repick(key, generation));
+    } else if !after_ms(wait_ms.ceil().max(1.0) as u64, move || {
+        repick(key, generation);
+    }) {
+        surface.input.repick.set(false);
+    }
+}
+
+/// The armed repick: waits out the deadline `content_moved` keeps pushing
+/// while content scrolls under the mouse, then updates hover and cursor once.
+fn repick(key: u64, generation: u64) {
+    let Some(surface) = Surface::by_key(key) else {
+        return;
+    };
+    if !surface.input.repick.get() || surface.input.repick_gen.get() != generation {
+        return;
+    }
+    let wait = surface.input.repick_at.get() - surface.real_now_ms();
+    if wait > 1.0 {
+        if !after_ms(wait.ceil().max(2.0) as u64, move || {
+            repick(key, generation);
+        }) {
+            surface.input.repick.set(false);
+        }
+        return;
+    }
+    surface.input.repick.set(false);
+    if let Some(((x, y), root)) = pointer_root(&surface) {
+        let _root_guard = (root.id() != ROOT_ID)
+            .then(|| crate::app_window::enter(&surface, root.id()))
+            .flatten();
+        hover_in(
+            &surface,
+            &root,
+            None,
+            x,
+            y,
+            crate::window::modifiers(),
+            None,
+            zero_pressure_pen(&surface, root.id()),
+            false,
+        );
+        crate::window::refresh_cursor(&surface);
+    }
+}
+
 /// The mouse or pen moved to `(x, y)` with `button` held: updates `HOVERED`
 /// along the views under it and the hosted item under it.
 fn hover(
@@ -3350,12 +3719,41 @@ fn hover(
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) {
+    hover_in(
+        surface,
+        &surface.input_root(),
+        Some(key),
+        x,
+        y,
+        modifiers,
+        button,
+        pen,
+        true,
+    );
+}
+
+/// Updates `HOVERED`, link hover, and hosted-item hover under `(x, y)` in
+/// `root`. `real_move` is true for actual mouse or pen motion (which also
+/// reveals scroll thumbs and forwards moves to hovered links/items) and false
+/// for content-driven repicks.
+#[allow(clippy::too_many_arguments)]
+fn hover_in(
+    surface: &Rc<Surface>,
+    root: &NshView,
+    key: Option<Key>,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    button: Option<MouseButton>,
+    pen: Option<PenPointer>,
+    real_move: bool,
+) {
     let input = &surface.input;
     let tracking = !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty();
-    let pressed = input.pointers.borrow().iter().any(|p| p.key == key);
-    let hit = pick(&surface.input_root(), x, y, true);
+    let pressed = key.is_some_and(|k| input.pointers.borrow().iter().any(|p| p.key == k));
+    let hit = pick(root, x, y, true);
     // Reveal only the scroll thumb under the pointer, including in nested scroll views.
-    if let Some(hit) = &hit {
+    if real_move && let Some(hit) = &hit {
         for v in chain(&hit.view)
             .iter()
             .filter(|v| v.kind() == ViewKind::Scroll)
@@ -3365,10 +3763,14 @@ fn hover(
         }
     }
     if tracking {
-        let views = match &hit {
-            Some(hit) => chain(&hit.view).into_iter().filter(hoverable).collect(),
-            None => Vec::new(),
+        let (target, views) = match &hit {
+            Some(hit) => {
+                let views = chain(&hit.view).into_iter().filter(hoverable).collect();
+                (Some(hit.view.clone()), views)
+            }
+            None => (None, Vec::new()),
         };
+        *input.hover_target.borrow_mut() = target;
         set_hovered(surface, views, (x, y), modifiers, button, pen);
     }
     // The same pick says which link of a text the pointer is over.
@@ -3376,11 +3778,11 @@ fn hover(
         .as_ref()
         .filter(|h| h.item.is_none())
         .and_then(|h| link_under(&h.view, x, y).map(|l| (h.view.clone(), l)));
-    hover_link(surface, link, (x, y), modifiers, button, pen);
+    hover_link(surface, link, (x, y), modifiers, button, pen, real_move);
     // While this pointer is down, its moves go to what it pressed.
     if !pressed {
         let item = hit.and_then(|h| h.item.map(|n| Item::Hosted(h.view, n)));
-        set_hover_item(surface, item, (x, y), modifiers);
+        set_hover_item(surface, item, (x, y), modifiers, real_move);
     }
 }
 
@@ -3396,6 +3798,9 @@ fn set_hovered(
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) {
+    if views.is_empty() {
+        surface.input.hover_target.borrow_mut().take();
+    }
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
     let (left, entered) = input::hover_changes(&old, &views);
     for v in left {
@@ -3424,6 +3829,16 @@ fn set_hovered(
     }
 }
 
+/// The link of `view`'s text at `(lx, ly)` (view coordinates), if any.
+fn link_at_local(view: &NshView, lx: f32, ly: f32) -> Option<nsh_core::TextLink> {
+    let s = view.state();
+    let text = s.text.as_ref()?;
+    if text.text.links.is_empty() {
+        return None;
+    }
+    crate::text::char_at(&s, lx, ly).and_then(|i| text.text.link_at(i).copied())
+}
+
 /// The link of `view`'s text under the mouse at `(x, y)` (root
 /// coordinates), if any.
 fn link_under(view: &NshView, x: f32, y: f32) -> Option<nsh_core::TextLink> {
@@ -3436,9 +3851,7 @@ fn link_under(view: &NshView, x: f32, y: f32) -> Option<nsh_core::TextLink> {
         return None;
     }
     let (lx, ly) = local(view, x, y);
-    let s = view.state();
-    let text = s.text.as_ref()?;
-    crate::text::char_at(&s, lx, ly).and_then(|i| text.text.link_at(i).copied())
+    link_at_local(view, lx, ly)
 }
 
 /// The pointer at `at` (root coordinates) is over `link` of a text view
@@ -3452,10 +3865,14 @@ fn hover_link(
     modifiers: Modifiers,
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
+    moved_event: bool,
 ) {
     let input = &surface.input;
     let same = input.link_hovered.borrow().as_ref().map(|(_, l)| l.node)
         == link.as_ref().map(|(_, l)| l.node);
+    if same && !moved_event {
+        return;
+    }
     let moved = same.then_some(EventKind::MouseMove);
     let old = if same {
         None
@@ -3576,9 +3993,42 @@ fn mouse_up(
 }
 
 /// Cancels tracked non-primary presses in `root` when its window loses
-/// activation (`WM_ACTIVATE` with `WA_INACTIVE`).
+/// activation (`WM_ACTIVATE` with `WA_INACTIVE`). Hover stays intact because
+/// Win32 continues delivering `WM_MOUSEMOVE` to inactive windows (matching
+/// macOS `ActiveAlways`).
 pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
     surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+}
+
+/// A hidden or minimized window no longer owns the pointer or retained hover.
+pub(crate) fn window_hidden(surface: &Surface, root: NodeId) {
+    surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+    if let Some(view) = root_view(surface, root) {
+        clear_root_pointer(
+            surface,
+            &view,
+            (-1.0, -1.0),
+            Modifiers::default(),
+            zero_pressure_pen(surface, root),
+        );
+    }
+}
+
+/// A window of the app's own is closing: clears retained pointer ownership
+/// and hover in its tree.
+pub(crate) fn window_closed(surface: &Surface, root: &NshView) {
+    surface
+        .input
+        .aux_clicks
+        .borrow_mut()
+        .cancel_surface(&root.id());
+    clear_root_pointer(
+        surface,
+        root,
+        (-1.0, -1.0),
+        Modifiers::default(),
+        zero_pressure_pen(surface, root.id()),
+    );
 }
 
 fn aux_click_down(surface: &Surface, key: Key, x: f32, y: f32, button: AuxClickButton) {
@@ -3729,15 +4179,27 @@ fn modifiers_changed(surface: &Surface, modifiers: Modifiers) {
 }
 
 /// The hosted item under the mouse is `item`: the one it left hears so,
-/// the one under it gets the move.
-fn set_hover_item(surface: &Rc<Surface>, item: Option<Item>, at: (f32, f32), modifiers: Modifiers) {
+/// the one under it gets the move (skipped for an unchanged item on a
+/// content-driven repick).
+fn set_hover_item(
+    surface: &Rc<Surface>,
+    item: Option<Item>,
+    at: (f32, f32),
+    modifiers: Modifiers,
+    move_same: bool,
+) {
     let old = std::mem::replace(&mut *surface.input.hover_item.borrow_mut(), item.clone());
+    let same = old
+        .as_ref()
+        .is_some_and(|o| item.as_ref().is_some_and(|i| i.same(o)));
     if let Some(old) = old
-        && !item.as_ref().is_some_and(|i| i.same(&old))
+        && !same
     {
         old.send(surface, PointerKind::Leave, at, 0, modifiers);
     }
-    if let Some(item) = item {
+    if let Some(item) = item
+        && (move_same || !same)
+    {
         item.send(surface, PointerKind::Move, at, 0, modifiers);
     }
 }
@@ -7302,6 +7764,1393 @@ mod tests {
             panic!("expected ContextMenu payload");
         };
         assert_eq!(ev.pointer_type, Some(nsh_core::PointerType::Mouse));
+
+        set_pen_sample(pen_id, None);
+        reset(&surface);
+    }
+
+    fn pump_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        let mut msg = MSG::default();
+        // SAFETY: pumps this test thread's own Win32 message queue.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn mouse_move_at(surface: &Rc<Surface>, x: f32, y: f32) {
+        pointer(
+            surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x,
+                y,
+                button: 0,
+                buttons: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+                time: 1.0,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+    }
+
+    fn hover_events(surface: &Surface) -> Vec<(NodeId, EventKind)> {
+        surface
+            .take_events()
+            .into_iter()
+            .filter(|(_, kind, _)| {
+                matches!(
+                    kind,
+                    EventKind::MouseEnter | EventKind::MouseLeave | EventKind::MouseMove
+                )
+            })
+            .map(|(id, kind, _)| (id, kind))
+            .collect()
+    }
+
+    #[test]
+    fn repick_deadline_keeps_scroll_debounce_across_batches() {
+        // Scroll steps arm and extend the 120 ms trailing debounce.
+        let at = repick_deadline(false, 0.0, 1000.0, true);
+        assert_eq!(at, 1000.0 + REPICK_MS);
+        let at2 = repick_deadline(true, at, 1050.0, true);
+        assert_eq!(at2, 1050.0 + REPICK_MS);
+        // Non-scroll batches while armed preserve the scroll deadline instead
+        // of pushing it out forever or firing early.
+        let mut deadline = at2;
+        for t in [1060.0, 1110.0, 1160.0] {
+            deadline = repick_deadline(true, deadline, t, false);
+        }
+        assert_eq!(deadline, at2);
+        // An unarmed non-scroll batch schedules immediately on the next turn.
+        assert_eq!(repick_deadline(false, 0.0, 2000.0, false), 2000.0);
+    }
+
+    #[test]
+    fn layout_and_style_mutations_repick_hover_and_cursor_under_resting_pointer() {
+        use nsh_core::{Color, EventMask, MountBatch, MountItem, ViewStyle};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+
+        let mut hover_mask = EventMask::default();
+        hover_mask.set(EventKind::MouseEnter, true);
+        hover_mask.set(EventKind::MouseLeave, true);
+        hover_mask.set(EventKind::MouseMove, true);
+
+        let style_a = ViewStyle {
+            cursor: nsh_core::Cursor::Pointer,
+            ..Default::default()
+        };
+        let style_b = ViewStyle {
+            cursor: nsh_core::Cursor::Crosshair,
+            ..Default::default()
+        };
+
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(0.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::ViewStyle {
+                    id: 2,
+                    style: Box::new(style_a),
+                },
+                MountItem::TrackStates {
+                    id: 2,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 2,
+                    events: hover_mask,
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: rect(120.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::ViewStyle {
+                    id: 3,
+                    style: Box::new(style_b.clone()),
+                },
+                MountItem::TrackStates {
+                    id: 3,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 3,
+                    events: hover_mask,
+                },
+            ],
+        });
+
+        let box_a = surface.view(2).unwrap();
+        let box_b = surface.view(3).unwrap();
+
+        // Rest mouse over box_a at (50, 20).
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert_ne!(box_a.state().states & HOVERED, 0);
+        assert_eq!(box_b.state().states & HOVERED, 0);
+        assert_eq!(cursor(&surface, 50.0, 20.0), Cursor::Hand);
+        let _ = surface.take_events();
+
+        // Swap box_a out and box_b under the stationary pointer without moving it.
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(240.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: rect(0.0, 0.0, 100.0, 40.0),
+                },
+            ],
+        });
+        assert!(surface.input.repick.get());
+        pump_messages();
+        assert!(!surface.input.repick.get());
+        assert_eq!(box_a.state().states & HOVERED, 0);
+        assert_ne!(box_b.state().states & HOVERED, 0);
+        assert_eq!(
+            hover_events(&surface),
+            vec![(2, EventKind::MouseLeave), (3, EventKind::MouseEnter)],
+            "repick must emit MouseLeave/MouseEnter without synthesizing MouseMove"
+        );
+        assert_eq!(cursor(&surface, 50.0, 20.0), Cursor::Crosshair);
+
+        // Hiding box_b clears hover and restores arrow cursor without motion.
+        let mut hidden_b = style_b.clone();
+        hidden_b.hidden = true;
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(hidden_b),
+            }],
+        });
+        pump_messages();
+        assert_eq!(box_b.state().states & HOVERED, 0);
+        assert_eq!(hover_events(&surface), vec![(3, EventKind::MouseLeave)]);
+        assert_eq!(cursor(&surface, 50.0, 20.0), Cursor::Arrow);
+
+        // Showing box_b again re-hovers it and restores its cursor.
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(style_b.clone()),
+            }],
+        });
+        pump_messages();
+        assert_ne!(box_b.state().states & HOVERED, 0);
+        assert_eq!(hover_events(&surface), vec![(3, EventKind::MouseEnter)]);
+        assert_eq!(cursor(&surface, 50.0, 20.0), Cursor::Crosshair);
+
+        // Pure background color change does not schedule a redundant repick.
+        let mut recolored_b = style_b;
+        recolored_b.background_color = Color::rgba(59, 130, 246, 255);
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(recolored_b),
+            }],
+        });
+        assert!(
+            !surface.input.repick.get(),
+            "pure visual color mutation must not arm a hover repick"
+        );
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn scroll_prunes_exited_hover_immediately_and_repicks_on_settle() {
+        use std::time::{Duration, Instant};
+
+        use nsh_core::{EventMask, MountBatch, MountItem, Size, StickyCell, ViewStyle};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+        surface.record_events();
+
+        let mut hover_mask = EventMask::default();
+        hover_mask.set(EventKind::MouseEnter, true);
+        hover_mask.set(EventKind::MouseLeave, true);
+
+        let row5_style = ViewStyle {
+            cursor: nsh_core::Cursor::Pointer,
+            ..Default::default()
+        };
+
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(0.0, 0.0, 280.0, 200.0),
+                },
+                MountItem::ScrollContent {
+                    id: 2,
+                    size: Size::new(Points(280.0), Points(1000.0)),
+                },
+                // Sticky header pinned at top (y = 0..40).
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: rect(0.0, 0.0, 280.0, 40.0),
+                },
+                MountItem::TrackStates {
+                    id: 3,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 3,
+                    events: hover_mask,
+                },
+                MountItem::StickyCells {
+                    id: 2,
+                    cells: vec![{
+                        let mut c = StickyCell::default();
+                        c.cell = 3;
+                        c.start = Points(0.0);
+                        c.end = Points(1000.0);
+                        c
+                    }],
+                },
+                // Row 1 (y = 40..80): BoxNone hover wrapper with plain child 5.
+                MountItem::Create {
+                    id: 4,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 4,
+                    frame: rect(0.0, 40.0, 280.0, 40.0),
+                },
+                MountItem::TrackStates {
+                    id: 4,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 4,
+                    events: hover_mask,
+                },
+                MountItem::Create {
+                    id: 5,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 4,
+                    child: 5,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 5,
+                    frame: rect(0.0, 0.0, 280.0, 40.0),
+                },
+                // Row 2 (y = 80..120): narrow wrapper (w=100) with stacked overflow children A & B at x=120..160.
+                MountItem::Create {
+                    id: 6,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 6,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 6,
+                    frame: rect(0.0, 80.0, 100.0, 40.0),
+                },
+                MountItem::Overflow {
+                    id: 6,
+                    extent: Some(rect(0.0, 0.0, 160.0, 40.0)),
+                },
+                MountItem::TrackStates {
+                    id: 6,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 6,
+                    events: hover_mask,
+                },
+                MountItem::Create {
+                    id: 7,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 6,
+                    child: 7,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 7,
+                    frame: rect(120.0, 0.0, 40.0, 20.0),
+                },
+                MountItem::Create {
+                    id: 8,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 6,
+                    child: 8,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 8,
+                    frame: rect(120.0, 20.0, 40.0, 20.0),
+                },
+                // Row 5 (y = 200..240): pointer cursor target scrolled under (50, 50).
+                MountItem::Create {
+                    id: 9,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 9,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 9,
+                    frame: rect(0.0, 200.0, 280.0, 40.0),
+                },
+                MountItem::ViewStyle {
+                    id: 9,
+                    style: Box::new(row5_style),
+                },
+                MountItem::TrackStates {
+                    id: 9,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 9,
+                    events: hover_mask,
+                },
+            ],
+        });
+
+        let scroll = surface.view(2).unwrap();
+        let sticky = surface.view(3).unwrap();
+        let row1 = surface.view(4).unwrap();
+        let row2 = surface.view(6).unwrap();
+        let row5 = surface.view(9).unwrap();
+        row1.state_mut().props.pointer_events = PointerEvents::BoxNone;
+
+        // 1. Hover Row 1 (BoxNone wrapper around child 5) at (50, 50).
+        mouse_move_at(&surface, 50.0, 50.0);
+        assert_ne!(row1.state().states & HOVERED, 0);
+        let _ = surface.take_events();
+
+        // Micro-scroll by 5pt keeps Row 1 hovered immediately.
+        crate::scroll::scroll_by(&surface, &scroll, 0.0, 5.0);
+        assert_ne!(
+            row1.state().states & HOVERED,
+            0,
+            "micro-scroll inside BoxNone wrapper's child must keep hover"
+        );
+        assert!(hover_events(&surface).is_empty());
+
+        // Scroll by 160pt (total 165pt): Row 1 leaves immediately, Row 5 waits
+        // for the 120 ms trailing repick.
+        crate::scroll::scroll_by(&surface, &scroll, 0.0, 160.0);
+        assert_eq!(
+            row1.state().states & HOVERED,
+            0,
+            "exited scrolled row must lose HOVERED immediately during scroll"
+        );
+        assert_eq!(row5.state().states & HOVERED, 0);
+        assert_eq!(hover_events(&surface), vec![(4, EventKind::MouseLeave)]);
+        assert!(surface.input.repick.get());
+
+        // Wait for the trailing repick timer to settle and pick Row 5.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while surface.input.repick.get() {
+            assert!(
+                Instant::now() < deadline,
+                "trailing scroll repick never fired"
+            );
+            pump_messages();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(
+            row5.state().states & HOVERED,
+            0,
+            "trailing repick must hover Row 5 after scroll settles"
+        );
+        assert_eq!(hover_events(&surface), vec![(9, EventKind::MouseEnter)]);
+        assert_eq!(cursor(&surface, 50.0, 50.0), Cursor::Hand);
+
+        // 2. Pinned sticky header stays hovered during scroll.
+        crate::scroll::scroll_by(&surface, &scroll, 0.0, -165.0);
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert_ne!(sticky.state().states & HOVERED, 0);
+        let _ = surface.take_events();
+        crate::scroll::scroll_by(&surface, &scroll, 0.0, 100.0);
+        assert_ne!(
+            sticky.state().states & HOVERED,
+            0,
+            "pinned sticky header must stay hovered while scrolling"
+        );
+        assert!(hover_events(&surface).is_empty());
+
+        // 3. Overflow sibling A -> B keeps wrapper hovered; scrolling past B clears immediately.
+        crate::scroll::scroll_by(&surface, &scroll, 0.0, -100.0);
+        mouse_move_at(&surface, 140.0, 90.0);
+        assert_ne!(row2.state().states & HOVERED, 0);
+        let _ = surface.take_events();
+        crate::scroll::scroll_by(&surface, &scroll, 0.0, 20.0);
+        assert_ne!(
+            row2.state().states & HOVERED,
+            0,
+            "scrolling from overflow child A onto sibling B must keep wrapper hovered"
+        );
+        assert!(hover_events(&surface).is_empty());
+        crate::scroll::scroll_by(&surface, &scroll, 0.0, 30.0);
+        assert_eq!(
+            row2.state().states & HOVERED,
+            0,
+            "scrolling past all overflow children must clear wrapper hover immediately"
+        );
+        assert_eq!(hover_events(&surface), vec![(6, EventKind::MouseLeave)]);
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn geometry_transitions_and_animated_values_repick_only_on_settle() {
+        use nsh_core::{
+            EventMask, LayoutAnimation, LayoutCurve, LayoutTransition, MountBatch, MountItem,
+            Style, StyleValue, Transform, ViewStyle,
+            animation::{AnimationOp, AnimationProp, Driver, Easing},
+        };
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+
+        let mut hover_mask = EventMask::default();
+        hover_mask.set(EventKind::MouseEnter, true);
+        hover_mask.set(EventKind::MouseLeave, true);
+
+        let btn2_style = ViewStyle {
+            cursor: nsh_core::Cursor::Pointer,
+            ..Default::default()
+        };
+
+        let make_transition_style = |prop: &str, tx: Option<f32>, opacity: f32, hand: bool| {
+            let mut style = Style::default();
+            style
+                .set("transitionProperty", StyleValue::Str(prop))
+                .unwrap();
+            style
+                .set("transitionDuration", StyleValue::Number(100.0))
+                .unwrap();
+            style
+                .set("transitionTimingFunction", StyleValue::Str("linear"))
+                .unwrap();
+            let mut vs = style.view;
+            if let Some(x) = tx {
+                let mut t = Transform::IDENTITY;
+                t.push(TransformKind::TranslateX, x);
+                vs.transform = t;
+            }
+            vs.opacity = opacity;
+            if hand {
+                vs.cursor = nsh_core::Cursor::Pointer;
+            }
+            Box::new(vs)
+        };
+
+        let mut anim_box_style = ViewStyle::default();
+        let mut anim_transform = Transform::IDENTITY;
+        anim_transform.push(TransformKind::TranslateX, 0.0);
+        anim_box_style.transform = anim_transform;
+        anim_box_style.cursor = nsh_core::Cursor::Pointer;
+
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                // A: LayoutAnimation row (item-1 at 0..100, item-2 at 100..200 with nested btn-2).
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(0.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: rect(100.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::TrackStates {
+                    id: 3,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 3,
+                    events: hover_mask,
+                },
+                MountItem::Create {
+                    id: 4,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 4,
+                    frame: rect(70.0, 10.0, 20.0, 20.0),
+                },
+                MountItem::ViewStyle {
+                    id: 4,
+                    style: Box::new(btn2_style),
+                },
+                MountItem::TrackStates {
+                    id: 4,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 4,
+                    events: hover_mask,
+                },
+                // B: CSS transform transition box (starts at translateX(120)).
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 10,
+                    frame: rect(0.0, 60.0, 100.0, 40.0),
+                },
+                MountItem::ViewStyle {
+                    id: 10,
+                    style: make_transition_style("transform", Some(120.0), 1.0, true),
+                },
+                MountItem::TrackStates {
+                    id: 10,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 10,
+                    events: hover_mask,
+                },
+                // C: AnimatedValue translateX (node 100) + opacity (node 101).
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 100,
+                    value: 120.0,
+                }),
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 101,
+                    value: 1.0,
+                }),
+                MountItem::Create {
+                    id: 20,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 20,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 20,
+                    frame: rect(0.0, 120.0, 100.0, 40.0),
+                },
+                MountItem::ViewStyle {
+                    id: 20,
+                    style: Box::new(anim_box_style),
+                },
+                MountItem::AnimationBindings {
+                    id: 20,
+                    bindings: vec![
+                        (AnimationProp::Transform(0), 100),
+                        (AnimationProp::Opacity, 101),
+                    ],
+                },
+                MountItem::TrackStates {
+                    id: 20,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 20,
+                    events: hover_mask,
+                },
+            ],
+        });
+        surface.write_animations();
+        pump_messages();
+
+        let item2 = surface.view(3).unwrap();
+        let btn2 = surface.view(4).unwrap();
+        let tbox = surface.view(10).unwrap();
+        let abox = surface.view(20).unwrap();
+
+        // --- A. LayoutAnimation: repick only once settled ---
+        mouse_move_at(&surface, 80.0, 20.0);
+        let _ = surface.take_events();
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::LayoutAnimation(LayoutAnimation {
+                    update: Some(LayoutTransition::new(LayoutCurve::Linear, 100.0)),
+                    ..Default::default()
+                }),
+                MountItem::Remove { id: 2 },
+                MountItem::Frame {
+                    id: 3,
+                    frame: rect(0.0, 0.0, 100.0, 40.0),
+                },
+            ],
+        });
+        // Flush the Remove's batch repick: item-2 is still at x=100, not hovered yet.
+        pump_messages();
+        assert_eq!(item2.state().states & HOVERED, 0);
+        assert_eq!(btn2.state().states & HOVERED, 0);
+        let _ = surface.take_events();
+
+        // Mid-animation at 50 ms (item-2 at x=50 overlaps (80, 20)): must NOT repick yet.
+        surface.step_frame_clients_at(1.0);
+        surface.step_frame_clients_at(1.05);
+        assert!(
+            !surface.input.repick.get(),
+            "LayoutAnimation must not arm hover repick mid-animation"
+        );
+        assert_eq!(item2.state().states & HOVERED, 0);
+        assert_eq!(btn2.state().states & HOVERED, 0);
+
+        // Settled at 150 ms: arms repick once, hovering item-2 and nested btn-2.
+        surface.step_frame_clients_at(1.15);
+        assert!(surface.input.repick.get());
+        pump_messages();
+        assert_ne!(item2.state().states & HOVERED, 0);
+        assert_ne!(btn2.state().states & HOVERED, 0);
+        assert_eq!(
+            hover_events(&surface),
+            vec![(3, EventKind::MouseEnter), (4, EventKind::MouseEnter)]
+        );
+        assert_eq!(cursor(&surface, 80.0, 20.0), Cursor::Hand);
+
+        // --- B. CSS transform transition vs pure opacity transition ---
+        mouse_move_at(&surface, 50.0, 80.0);
+        assert_eq!(tbox.state().states & HOVERED, 0);
+        assert_eq!(cursor(&surface, 50.0, 80.0), Cursor::Arrow);
+        let _ = surface.take_events();
+
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::ViewStyle {
+                id: 10,
+                style: make_transition_style("transform", Some(0.0), 1.0, true),
+            }],
+        });
+        assert!(
+            !surface.input.repick.get(),
+            "deferred transform transition must not arm repick in the batch"
+        );
+        surface.step_frame_clients_at(2.0);
+        surface.step_frame_clients_at(2.05);
+        assert!(
+            !surface.input.repick.get(),
+            "transform transition must not arm repick mid-animation"
+        );
+        surface.step_frame_clients_at(2.15);
+        assert!(surface.input.repick.get());
+        pump_messages();
+        assert_ne!(tbox.state().states & HOVERED, 0);
+        assert_eq!(hover_events(&surface), vec![(10, EventKind::MouseEnter)]);
+        assert_eq!(cursor(&surface, 50.0, 80.0), Cursor::Hand);
+
+        // Pure opacity transition must NEVER arm a repick, mid-flight or on settle.
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::ViewStyle {
+                id: 10,
+                style: make_transition_style("opacity", Some(0.0), 0.4, true),
+            }],
+        });
+        assert!(!surface.input.repick.get());
+        surface.step_frame_clients_at(3.0);
+        surface.step_frame_clients_at(3.05);
+        surface.step_frame_clients_at(3.15);
+        assert!(
+            !surface.input.repick.get(),
+            "pure opacity transition must not arm a hover repick on settle"
+        );
+
+        // --- C. AnimatedValue translateX timing vs opacity timing ---
+        mouse_move_at(&surface, 50.0, 140.0);
+        assert_eq!(abox.state().states & HOVERED, 0);
+        let _ = surface.take_events();
+
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Animation(AnimationOp::Start {
+                node: 100,
+                animation: 1,
+                driver: Driver::Timing {
+                    to: 0.0,
+                    duration_ms: 100.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            })],
+        });
+        surface.anim.borrow_mut().tick(4.0);
+        surface.write_animations();
+        surface.anim.borrow_mut().tick(4.05);
+        surface.write_animations();
+        assert!(
+            !surface.input.repick.get(),
+            "AnimatedValue translateX must not arm repick mid-animation"
+        );
+        surface.anim.borrow_mut().tick(4.15);
+        surface.write_animations();
+        assert!(surface.input.repick.get());
+        pump_messages();
+        assert_ne!(abox.state().states & HOVERED, 0);
+        assert_eq!(hover_events(&surface), vec![(20, EventKind::MouseEnter)]);
+        assert_eq!(cursor(&surface, 50.0, 140.0), Cursor::Hand);
+
+        // Pure opacity AnimatedValue timing must never arm a repick.
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Animation(AnimationOp::Start {
+                node: 101,
+                animation: 2,
+                driver: Driver::Timing {
+                    to: 0.3,
+                    duration_ms: 100.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            })],
+        });
+        surface.anim.borrow_mut().tick(5.0);
+        surface.write_animations();
+        surface.anim.borrow_mut().tick(5.05);
+        surface.write_animations();
+        surface.anim.borrow_mut().tick(5.15);
+        surface.write_animations();
+        assert!(
+            !surface.input.repick.get(),
+            "pure opacity AnimatedValue timing must not arm a hover repick"
+        );
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn repick_guards_skip_outside_pressed_hidden_sizing_and_other_window() {
+        use nsh_core::{EventMask, MountBatch, MountItem};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+
+        let mut hover_mask = EventMask::default();
+        hover_mask.set(EventKind::MouseEnter, true);
+        hover_mask.set(EventKind::MouseLeave, true);
+
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(200.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::TrackStates {
+                    id: 2,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 2,
+                    events: hover_mask,
+                },
+            ],
+        });
+        let target = surface.view(2).unwrap();
+
+        // 1. Pointer outside window (no `last` after Leave): never repicks.
+        mouse_move_at(&surface, 50.0, 20.0);
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Leave,
+                x: -1.0,
+                y: -1.0,
+                button: 0,
+                buttons: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+                time: 1.0,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(0.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        assert!(!surface.input.repick.get());
+        pump_messages();
+        assert_eq!(target.state().states & HOVERED, 0);
+
+        // Move target back out, rest pointer at (50, 20), press mouse button down.
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(200.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        mouse_move_at(&surface, 50.0, 20.0);
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Down,
+                x: 50.0,
+                y: 20.0,
+                button: 0,
+                buttons: 1,
+                pointer: 1,
+                touch: false,
+                pen: false,
+                time: 1.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        // 2. While pressed, moving a view under the pointer must not repick.
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(0.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        assert!(!surface.input.repick.get());
+        assert_eq!(target.state().states & HOVERED, 0);
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Up,
+                x: 50.0,
+                y: 20.0,
+                button: 0,
+                buttons: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+                time: 1.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+
+        // 3. Deactivation keeps hover under a resting pointer (matching macOS
+        //    ActiveAlways and Win32 inactive WM_MOUSEMOVE); hiding clears hover
+        //    and blocks subsequent commits from re-hovering stale coordinates.
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert_ne!(target.state().states & HOVERED, 0);
+        let _ = surface.take_events();
+        window_deactivated(&surface, ROOT_ID);
+        assert_ne!(
+            target.state().states & HOVERED,
+            0,
+            "deactivation must keep hover while the pointer has not left"
+        );
+        assert_eq!(surface.input.last.get(), Some((ROOT_ID, 50.0, 20.0)));
+        assert_eq!(hover_events(&surface), vec![]);
+
+        // Non-geometry commands (e.g. Focus) must not arm a repick.
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Command {
+                id: 2,
+                command: nsh_core::Command::Focus,
+            }],
+        });
+        assert!(!surface.input.repick.get());
+
+        window_hidden(&surface, ROOT_ID);
+        assert_eq!(target.state().states & HOVERED, 0);
+        assert_eq!(surface.input.last.get(), None);
+        assert_eq!(hover_events(&surface), vec![(2, EventKind::MouseLeave)]);
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(10.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        assert!(!surface.input.repick.get());
+        pump_messages();
+        assert_eq!(target.state().states & HOVERED, 0);
+        reset(&surface);
+
+        // 4. Hidden app window, move/size loop, window hide, and window close.
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
+        let win7 = crate::app_window::root_view(surface, 7).expect("window 7");
+        let win8 = crate::app_window::root_view(surface, 8).expect("window 8");
+        win7.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        win8.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let v7 = view(&win7, 70, ViewKind::View, rect(0.0, 0.0, 100.0, 40.0));
+        let v8 = view(&win8, 80, ViewKind::View, rect(0.0, 0.0, 100.0, 40.0));
+        for v in [&v7, &v8] {
+            track_states(surface, v, HOVERED);
+            {
+                let mut state = v.state_mut();
+                state.events.set(EventKind::MouseEnter, true);
+                state.events.set(EventKind::MouseLeave, true);
+            }
+            update_hover_tracking(surface, v);
+        }
+
+        // Hidden window (never shown -> `!is_paintable`): `pointer_root` refuses to repick.
+        {
+            let _guard = crate::app_window::enter(surface, 7);
+            mouse_move_at(surface, 20.0, 20.0);
+        }
+        assert!(
+            pointer_root(surface).is_none(),
+            "hidden window must not be eligible for repick"
+        );
+        content_moved(surface, None);
+        assert!(!surface.input.repick.get());
+
+        // Move/size loop active: `pointer_root` refuses to repick.
+        if let Some(shell) = crate::window::shell(hwnd7) {
+            shell.sizing.set(true);
+            assert!(pointer_root(surface).is_none());
+            shell.sizing.set(false);
+        }
+
+        // Hiding window 7 clears only window 7's hover and `last`.
+        assert_ne!(v7.state().states & HOVERED, 0);
+        window_hidden(surface, 7);
+        assert_eq!(v7.state().states & HOVERED, 0);
+        assert_eq!(surface.input.last.get(), None);
+
+        // Closing window 8 clears only window 8's hover, leaving window 7 intact.
+        {
+            let _guard = crate::app_window::enter(surface, 7);
+            mouse_move_at(surface, 20.0, 20.0);
+        }
+        assert_ne!(v7.state().states & HOVERED, 0);
+        window_closed(surface, &win8);
+        assert_ne!(
+            v7.state().states & HOVERED,
+            0,
+            "closing window 8 must not clear window 7's hover"
+        );
+        assert_eq!(surface.input.last.get(), Some((7, 20.0, 20.0)));
+
+        reset(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn multiple_mutations_coalesce_to_a_single_repick() {
+        use nsh_core::{EventMask, MountBatch, MountItem};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+
+        let mut hover_mask = EventMask::default();
+        hover_mask.set(EventKind::MouseEnter, true);
+        hover_mask.set(EventKind::MouseLeave, true);
+
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(200.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::TrackStates {
+                    id: 2,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 2,
+                    events: hover_mask,
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: rect(200.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::TrackStates {
+                    id: 3,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 3,
+                    events: hover_mask,
+                },
+            ],
+        });
+
+        mouse_move_at(&surface, 50.0, 20.0);
+        let _ = surface.take_events();
+        let gen_before = surface.input.repick_gen.get();
+
+        // Two back-to-back batches before the next turn coalesce into one repick.
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(0.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(200.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: rect(0.0, 0.0, 100.0, 40.0),
+                },
+            ],
+        });
+        assert_eq!(
+            surface.input.repick_gen.get(),
+            gen_before + 1,
+            "multiple batches before the next turn must coalesce into one repick"
+        );
+        pump_messages();
+        assert_eq!(
+            hover_events(&surface),
+            vec![(3, EventKind::MouseEnter)],
+            "coalesced repick must only hover the final target without intermediate flicker"
+        );
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn pen_hover_repicks_with_pen_metadata_and_skips_while_pressed_or_left() {
+        use nsh_core::{EventMask, MountBatch, MountItem, PointerType};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 200.0);
+        surface.record_events();
+
+        let mut hover_mask = EventMask::default();
+        hover_mask.set(EventKind::MouseEnter, true);
+        hover_mask.set(EventKind::MouseLeave, true);
+        hover_mask.set(EventKind::MouseMove, true);
+
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(200.0, 0.0, 100.0, 40.0),
+                },
+                MountItem::TrackStates {
+                    id: 2,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 2,
+                    events: hover_mask,
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: rect(200.0, 60.0, 100.0, 40.0),
+                },
+                MountItem::TrackStates {
+                    id: 3,
+                    states: HOVERED,
+                },
+                MountItem::Events {
+                    id: 3,
+                    events: hover_mask,
+                },
+            ],
+        });
+        let target = surface.view(2).unwrap();
+        let other = surface.view(3).unwrap();
+        let pen_id = 42;
+
+        // 1. Hovering a pen and moving a view under it repicks with PointerType::Pen,
+        //    pressure 0.0, and the cached tilt without synthesizing MouseMove.
+        set_pen_sample(
+            pen_id,
+            Some(PenSample {
+                pen: true,
+                pressure: Some(0.35),
+                tilt: (12.0, -7.0),
+                merged: Vec::new(),
+                eraser: false,
+                barrel: false,
+            }),
+        );
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 50.0,
+                y: 20.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 1.0,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        let _ = surface.take_events();
+        assert_eq!(target.state().states & HOVERED, 0);
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(0.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        assert!(surface.input.repick.get());
+        pump_messages();
+        assert_ne!(target.state().states & HOVERED, 0);
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1, "repick must not synthesize MouseMove");
+        let (id, kind, EventPayload::Mouse(ev)) = &events[0] else {
+            panic!("expected MouseEnter payload, got {events:?}");
+        };
+        assert_eq!((*id, *kind), (2, EventKind::MouseEnter));
+        assert_eq!(ev.pointer_type, PointerType::Pen);
+        assert_eq!(ev.pressure, 0.0);
+        assert_eq!((ev.tilt_x, ev.tilt_y), (12.0, -7.0));
+
+        // 2. While the pen tip is pressed (`Key::Pen`), `pointer_root` skips repick.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Down,
+                x: 50.0,
+                y: 20.0,
+                button: 0,
+                buttons: 1,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 2.0,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            },
+        );
+        assert!(pointer_root(&surface).is_none());
+        let _ = surface.take_events();
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 3,
+                frame: rect(0.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        assert!(!surface.input.repick.get());
+        assert_eq!(other.state().states & HOVERED, 0);
+
+        // 3. Pen Cancel clears active press, `last`, `last_pen`, `hover_target`, and
+        //    `HOVERED`, preventing subsequent commits from repicking.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Cancel,
+                x: -1.0,
+                y: -1.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 3.0,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        assert_eq!(target.state().states & HOVERED, 0);
+        assert_eq!(surface.input.last.get(), None);
+        assert!(surface.input.last_pen.get().is_none());
+        assert!(surface.input.hover_target.borrow().is_none());
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 3,
+                frame: rect(10.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        assert!(!surface.input.repick.get());
+        pump_messages();
+        assert_eq!(other.state().states & HOVERED, 0);
+
+        // 4. Pen Leave also clears `last`, `last_pen`, `hover_target`, and `HOVERED`
+        //    and blocks subsequent commits from repicking.
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 50.0,
+                y: 20.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 4.0,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        assert_ne!(other.state().states & HOVERED, 0);
+        assert!(surface.input.last_pen.get().is_some());
+        assert!(surface.input.hover_target.borrow().is_some());
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Leave,
+                x: -1.0,
+                y: -1.0,
+                button: 0,
+                buttons: 0,
+                pointer: pen_id,
+                touch: false,
+                pen: true,
+                time: 5.0,
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+        assert_eq!(other.state().states & HOVERED, 0);
+        assert_eq!(surface.input.last.get(), None);
+        assert!(surface.input.last_pen.get().is_none());
+        assert!(surface.input.hover_target.borrow().is_none());
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(20.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        assert!(!surface.input.repick.get());
+        pump_messages();
+        assert_eq!(target.state().states & HOVERED, 0);
 
         set_pen_sample(pen_id, None);
         reset(&surface);

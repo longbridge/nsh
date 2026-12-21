@@ -93,6 +93,7 @@ impl ScrollHost for Host<'_> {
         pin_sticky(self.surface, self.view);
         pin_descendant_bars(self.surface, self.view);
         crate::selectable_view::invalidate_cache(self.surface.key());
+        crate::input::content_moved(self.surface, Some(self.view));
         crate::text_input::focused_scrolled(self.surface);
         let scrolled =
             self.surface
@@ -121,6 +122,7 @@ impl ScrollHost for Host<'_> {
         pin_sticky(self.surface, self.view);
         pin_descendant_bars(self.surface, self.view);
         crate::selectable_view::invalidate_cache(self.surface.key());
+        crate::input::content_moved(self.surface, None);
     }
 
     fn redraw(&self) {

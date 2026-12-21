@@ -2,7 +2,7 @@
 //! line `nsh add` writes (from crates.io at the resolved version, from Git
 //! at the locked commit, or from a directory), and the crate's features.
 
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 use anyhow::{Context as _, bail};
 
@@ -195,7 +195,7 @@ fn toml_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// `dep:<name>`, in whichever form its manifest writes them.
 pub(crate) fn crate_features(dir: &Path) -> anyhow::Result<Vec<String>> {
     let manifest = dir.join("Cargo.toml");
-    let output = Command::new(rust_app::cargo())
+    let output = rust_app::cargo_command()
         .args([
             "metadata",
             "--no-deps",
