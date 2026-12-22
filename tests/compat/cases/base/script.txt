@@ -2246,15 +2246,18 @@ tap id:disable
 prop label:Previous accessibilityState {}
 # `renderItem` draws every item from its state: its kind and page, the
 # current one, what takes no press, the pages an ellipsis leaves out.
+# Near either end as many pages show as in the middle.
 expect previous 1 off
 expect page 1 now
 expect page 3
-expect 4-9999 hidden
+expect page 4
+expect 5-9999 hidden
 expect page 10000
 expect next 2
 tap text:page 10000
 expect page 10000 now
-expect 2-9997 hidden
+expect 2-9996 hidden
+expect page 9997
 expect next 10000 off
 expect previous 9999
 covers [nsh/base] Pagination
