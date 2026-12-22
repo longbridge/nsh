@@ -42,6 +42,9 @@ paragraph or before a soft break, it encodes the last space or tab so Markdown k
 does not turn the soft break into a hard break. These rules also apply to copied inline content.
 Explicit hard breaks and code keep their usual Markdown forms.
 
+Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
+space or tab at each end as `&#32;` or `&#9;`. This keeps the whitespace in both ATX and setext headings.
+
 ## Documents defined by the schema
 
 The kernel knows no node or mark by name. A document's types, their content (`"paragraph+"`, `"inline*"`,

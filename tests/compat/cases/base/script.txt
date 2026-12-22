@@ -5507,6 +5507,7 @@ expect Paragraph indentation: 4 true
 expect Paragraph trailing whitespace: 1 true
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
+expect Heading whitespace: heading 2 true
 expect Multiline heading: 1 heading 2 true
 expect List item blocks: 1 heading blockquote codeBlock bulletList
 expect Adjacent lists: 2 1 5
