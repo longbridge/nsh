@@ -3456,7 +3456,16 @@ final class Mounter {
         if (cached == null) return;
         image.requestedPx = 0;
         image.sharpening = false;
-        image.setImage(cached, 0);
+        sharpened(image, cached);
+    }
+
+    /**
+     * The shown image decoded again. One still smaller than asked for is all the decoder's budgets allow (a long
+     * SVG): it is not asked for again, and the very one shown is left alone, with its fade.
+     */
+    private static void sharpened(ImageBox image, Images.Image result) {
+        if (result != image.shown()) image.setImage(result, 0);
+        if (result.coarserThan(image.sharpenedSide)) image.sharpenedSide = Integer.MAX_VALUE;
     }
 
     private void cancelImage(ImageBox image) {
@@ -3484,7 +3493,7 @@ final class Mounter {
         int id = image.id;
         if (views.get(id) != image) return;
         if (sharpened) {
-            if (result != null) image.setImage(result, 0);
+            if (result != null) sharpened(image, result);
         } else if (result != null) {
             // React Native fades in images on Android (300 ms by default); the next frame of a pixel buffer stream,
             // which keeps the one shown until it arrives (`image`), replaces it without one.
