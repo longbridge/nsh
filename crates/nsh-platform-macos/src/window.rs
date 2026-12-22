@@ -66,7 +66,7 @@ use objc2_app_kit::{
     NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -1125,6 +1125,9 @@ fn apply(
     if let Some(shadow) = a.shadow {
         window.setHasShadow(shadow);
     }
+    if let Some(capture) = a.capture {
+        window.setSharingType(sharing_type(capture));
+    }
     if a.transparent.is_some() || a.backdrop.is_some() {
         let transparent = a.transparent.unwrap_or(held.transparent.get());
         let backdrop = match a.backdrop {
@@ -1139,6 +1142,17 @@ fn apply(
     }
     if let Some(progress) = a.progress {
         dock::set(surface.key(), id, progress);
+    }
+}
+
+/// The sharing type of a window that does (`capture`) or does not show in
+/// screen captures and recordings: `.none` leaves it out of what other
+/// processes read of the screen (screenshots, recordings, screen sharing).
+fn sharing_type(capture: bool) -> NSWindowSharingType {
+    if capture {
+        NSWindowSharingType::ReadOnly
+    } else {
+        NSWindowSharingType::None
     }
 }
 

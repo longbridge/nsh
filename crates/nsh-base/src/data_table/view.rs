@@ -922,24 +922,34 @@ fn edge(dt: Dt, props: DataTableProps, which: Region, in_row: bool) -> impl Into
     let shown = move || dt.has_fixed(which) && part_styled(props, DataTablePart::FixedEdge);
     when(shown, move || {
         let dt = left_dt.clone();
-        part(
-            view()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(1.0))
-                .left(move || {
-                    let g = dt.geo();
-                    Length::from(px(match (which, in_row) {
-                        (Region::End, true) => 0.0,
-                        (Region::End, false) => dt.region_left(Region::End),
-                        (_, true) => g.fixed - 1.0,
-                        (_, false) => g.lead + g.fixed - 1.0,
-                    }))
-                }),
-            props,
-            DataTablePart::FixedEdge,
-        )
+        let top_dt = dt.clone();
+        let height_dt = dt.clone();
+        let el = view().absolute().w(px(1.0)).left(move || {
+            let g = dt.geo();
+            Length::from(px(match (which, in_row) {
+                (Region::End, true) => 0.0,
+                (Region::End, false) => dt.region_left(Region::End),
+                (_, true) => g.fixed - 1.0,
+                (_, false) => g.lead + g.fixed - 1.0,
+            }))
+        });
+        let el = if in_row {
+            el.top_0().bottom_0()
+        } else {
+            // Keep the body's edge to the rows' vertical span so it stops at
+            // the last row instead of running across empty space below it.
+            el.top(move || {
+                let g = top_dt.geo();
+                on_pixel((-g.cy).max(0.0))
+            })
+            .h(move || {
+                let g = height_dt.geo();
+                let top = (-g.cy).max(0.0);
+                let bottom = (g.y.total - g.cy).clamp(0.0, g.y.viewport);
+                Length::from(px((bottom - top).max(0.0) as f32))
+            })
+        };
+        part(el, props, DataTablePart::FixedEdge)
     })
 }
 
@@ -1605,7 +1615,7 @@ fn cell(
         let text_dt = dt;
         let line_dt = text_dt.clone();
         let label = text(move || match (row.get(), def.get()) {
-            (Some(row), Some(def)) => text_dt.cell_text(row, def),
+            (Some(row), Some(def)) => text_dt.display_cell_text(row, def),
             _ => SharedString::default(),
         })
         .number_of_lines(1)
@@ -1876,7 +1886,30 @@ fn header_row(
             each(
                 list,
                 |def: &usize| *def,
-                move |def, _| title(titles_dt.clone(), def.get_untracked(), which, w, custom),
+                move |def, _| {
+                    let def = def.get_untracked();
+                    // The same definition index can name a different column
+                    // after a columns update. The title and its controls
+                    // capture these fields when built, not on every layout.
+                    let dt = titles_dt.clone();
+                    let identity = computed(move || {
+                        dt.layout_rev.get();
+                        dt.st.borrow().defs.get(def).map(|c| {
+                            (
+                                c.key.clone(),
+                                c.title.clone(),
+                                c.align,
+                                c.sortable,
+                                c.resizable,
+                            )
+                        })
+                    });
+                    let dt = titles_dt.clone();
+                    dynamic(move || {
+                        identity.get()?;
+                        Some(title(dt.clone(), def, which, w, custom))
+                    })
+                },
             )
         }))
 }

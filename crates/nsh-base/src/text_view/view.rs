@@ -2961,19 +2961,25 @@ impl Cx {
                 view().__fallback_image_button(&image.alt)
             };
             return match press {
-                Some(press) => wrapper
-                    .on_press(press)
-                    .when_some(link_menu, |v, menu| v.on_context_menu(menu))
+                Some(press) => {
                     // On its own, as wide as the text: the app's image
                     // sizes against this view, so a `w_full()` of its own
                     // fills the column and a `max_w(relative(1.0))` holds
                     // it to the column, as the document's own images are
                     // held (one of a fixed width keeps it, at the start).
-                    .when(matches!(flow, ImageFlow::Block), |v| v.w_full())
-                    .child(el)
-                    // The view taking the press is the image's anchor.
-                    .when_some(hint, |v, hint| v.child(hint.0))
-                    .into_element(),
+                    // Inline, shrink to fit up to the text's width.
+                    let wrapper = match flow {
+                        ImageFlow::Block => wrapper.w_full(),
+                        ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)),
+                    };
+                    wrapper
+                        .on_press(press)
+                        .when_some(link_menu, |v, menu| v.on_context_menu(menu))
+                        .child(el)
+                        // The view taking the press is the image's anchor.
+                        .when_some(hint, |v, hint| v.child(hint.0))
+                        .into_element()
+                }
                 None => el.into_element(),
             };
         }

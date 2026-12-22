@@ -26,8 +26,19 @@ what is ported. A module ported from one names its source in its module doc; kee
 | `details` | a foldable block (`details`): Tiptap's `details` / `detailsSummary` / `detailsContent`, the summary a block edited in place, the fold kept by the view (`extensions::kit::details_kit`, not in the starter) |
 | `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
 
+The starter schema requires a paragraph at the start of each list item. When the reader fills in an empty
+paragraph before another block, the writer puts that block on the indented line immediately below the marker.
+A blank line there would end the item.
+
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
 and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
+
+The Markdown writer uses backtick fences for code blocks. When a language contains a backtick, the writer uses
+character references to keep the language in one token without changing the fence or the code.
+
+At the start of a paragraph line, the writer encodes the first space or tab as `&#32;` or `&#9;`.
+The reference prevents Markdown from consuming the indentation or starting a new block. The same rule
+applies after soft and hard breaks and to inline content copied as Markdown. Code keeps its literal text.
 
 ## Documents defined by the schema
 
@@ -36,6 +47,11 @@ The kernel knows no node or mark by name. A document's types, their content (`"p
 are the schema's, written in Rust (`SchemaSpec`) or JSON (`SchemaSpec::from_json`). The first block type is the
 default one (what `Enter` creates, what fills required content). `starter` is a schema like any app's, not a part of
 the kernel; formats and commands take type names or types as parameters.
+
+When bold and italic start together, the Markdown writer opens the longer run first within the enclosing
+marks and keeps schema order for ties. Closing both and reopening bold would write `*****`, which can leave
+literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
+internal space or tab inside the reopened emphasis.
 
 ## Steps and transactions
 

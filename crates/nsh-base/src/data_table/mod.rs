@@ -368,9 +368,9 @@ pub struct DataTableColumnMove {
     pub key: SharedString,
     /// Where it was among the columns shown, from 0.
     pub from: u32,
-    /// Where it is now.
+    /// Where it is now among the columns shown, from 0.
     pub to: u32,
-    /// The `key`s of all the columns, in the order shown now.
+    /// The `key`s of all columns in their current order, including hidden ones.
     pub order: Vec<SharedString>,
 }
 
@@ -437,7 +437,8 @@ pub struct DataTableDump {
 #[derive(Clone, Copy, PartialEq, Props)]
 #[props(generic)]
 pub struct DataTableProps {
-    /// The columns, left to right. Fixed ones lead.
+    /// The columns, left to right within each fixed zone. Changing the key
+    /// sequence reorders them; other edits preserve the user's moves.
     #[prop(default)]
     pub columns: Prop<Vec<DataTableColumn>>,
     /// The rows: objects whose fields the columns' `key`s name, or arrays

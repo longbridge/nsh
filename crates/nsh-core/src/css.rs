@@ -780,7 +780,8 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
     if stops.is_empty() {
         return None;
     }
-    if stops.len() == 1 {
+    let single_stop = stops.len() == 1;
+    if single_stop {
         let only = stops[0];
         stops.push(only);
     }
@@ -791,7 +792,11 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
     }
     Some(Gradient {
         kind,
-        stops: interpolate_stops(stops, interpolation),
+        stops: if single_stop {
+            stops
+        } else {
+            interpolate_stops(stops, interpolation)
+        },
         repeating,
     })
 }
@@ -896,7 +901,15 @@ pub(crate) fn interpolate_stops(
     mut stops: Vec<ColorStop>,
     method: Interpolation,
 ) -> Vec<ColorStop> {
-    if method == Interpolation::SRGB || stops.windows(2).all(|w| w[0].color == w[1].color) {
+    if method == Interpolation::SRGB {
+        return stops;
+    }
+    // Equal chromatic stops with `longer hue` sweep 360° around the hue wheel
+    // (CSS Color 4), whereas achromatic stops keep the same color at the midpoint.
+    let needs_mix = |a: Color, b: Color| {
+        a != b || (method.hue == Some(HueMethod::Longer) && method.mix(a, b, 0.5) != a)
+    };
+    if stops.windows(2).all(|w| !needs_mix(w[0].color, w[1].color)) {
         return stops;
     }
     spread_positions(&mut stops);
@@ -917,7 +930,7 @@ pub(crate) fn interpolate_stops(
             }
             _ => None,
         };
-        let Some((from, to, fraction)) = place.filter(|_| stop.color != next.color) else {
+        let Some((from, to, fraction)) = place.filter(|_| needs_mix(stop.color, next.color)) else {
             continue;
         };
         let at = |t: f32| -> DefiniteLength {
@@ -1838,6 +1851,69 @@ mod tests {
         let g = gradient("conic-gradient(from 90deg, red, blue, red)").unwrap();
         assert_eq!(g.stops.len(), 3);
         assert!(gradient("linear-gradient(red)").unwrap().stops.len() == 2);
+    }
+
+    #[test]
+    fn longer_hue_gradient_with_equal_stops_sweeps_full_circle() {
+        // Equal chromatic stops with `longer hue` sweep 360° around the hue
+        // wheel, passing through the opposite hue at the midpoint.
+        let hsl = gradient("linear-gradient(in hsl longer hue, red, red)").unwrap();
+        assert!(hsl.stops.len() >= 5, "expected sampled hue sweep: {hsl:?}");
+        let mid = hsl
+            .stops
+            .iter()
+            .find(|s| s.position == Some(percentage(0.5).into()))
+            .expect("midpoint stop");
+        assert_eq!(mid.color, color("cyan").unwrap());
+
+        let oklch = gradient("conic-gradient(in oklch longer hue, red, red)").unwrap();
+        assert!(
+            oklch.stops.len() >= 5,
+            "expected sampled oklch sweep: {oklch:?}"
+        );
+        let oklch_mid = oklch
+            .stops
+            .iter()
+            .find(|s| s.position == Some(percentage(0.5).into()))
+            .expect("oklch midpoint stop");
+        assert_eq!(
+            oklch_mid.color,
+            color("color-mix(in oklch longer hue, red, red)").unwrap()
+        );
+
+        // An equal chromatic pair inside a multi-stop gradient also sweeps 360°.
+        let multi =
+            gradient("linear-gradient(in hsl longer hue, red 0%, red 50%, blue 100%)").unwrap();
+        let quarter = multi
+            .stops
+            .iter()
+            .find(|s| s.position == Some(percentage(0.25).into()))
+            .expect("quarter stop inside equal-color span");
+        assert_eq!(quarter.color, color("cyan").unwrap());
+
+        // Equal stops with `shorter hue`, achromatic stops, and single-stop
+        // solid gradients stay unsubdivided.
+        assert_eq!(
+            gradient("linear-gradient(in hsl shorter hue, red, red)")
+                .unwrap()
+                .stops
+                .len(),
+            2
+        );
+        assert_eq!(
+            gradient("linear-gradient(in hsl longer hue, gray, gray)")
+                .unwrap()
+                .stops
+                .len(),
+            2
+        );
+        assert_eq!(
+            gradient("linear-gradient(in hsl longer hue, red)")
+                .unwrap()
+                .stops
+                .len(),
+            2
+        );
     }
 
     #[test]

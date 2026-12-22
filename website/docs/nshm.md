@@ -263,6 +263,11 @@ Android manifest. Rust code uses `nsh_extra::location`: `available()`, `authoriz
 `request_authorization().await`, `current(LocationRequest).await`, and `watch(LocationRequest)`, whose `next().await`
 gives each position (dropping it stops it).
 
+A Rust host can supply a `LocationBackend` with `nsh_extra::location::set_backend(Some(backend))` for all apps in the
+process. The backend handles permission prompts and timeouts and reports positions through a `LocationSink`.
+Its `start` method returns a `LocationControl` for each stream. The module stops that stream after the first result
+for `current` or when the app stops or drops a watch. `set_backend(None)` restores the platform service for new reads.
+
 ### Photos
 
 `Photos` reads the user's photo library once the user allows it: the most recent photos, a thumbnail of each to show,
@@ -533,6 +538,12 @@ the photo library: `NSPhotoLibraryAddUsageDescription` in `ios.infoPlist`
 Rust code uses `nsh_extra::share`: `show(ShareRequest).await` resolves with a `ShareOutcome` (`action`, a
 `ShareAction`, and `target`) or a `ShareError` (`code`, `message`), and `available().await` tells whether a
 sheet shows here.
+
+A Rust host can supply a `ShareBackend` with `nsh_extra::share::set_backend(Some(backend))` for all apps in the
+process. The module checks the app's grants and content before calling the host. The host returns a
+`ShareFuture` that resolves when the user shares or dismisses the sheet, or the share fails.
+A later share in the same engine dismisses the earlier one and drops its pending future.
+`set_backend(None)` restores the platform sheet.
 
 | TS | Rust |
 |---|---|

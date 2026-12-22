@@ -328,6 +328,13 @@
 - **The host's own recognizer** (`nsh-extra`'s `speech::SpeechBackend`): an embedding app that recognizes speech
   its own way gives the module its recognizer with `nsh_extra::speech::set_backend`, process-wide; the apps'
   `Speech` sessions then reach it instead of the platform's recognizer, after the module's capability check.
+- **The host's share sheet.** `nsh_extra::share::set_backend` installs a process-wide `ShareBackend`. The module
+  checks grants and content before calling the host. The host returns a `ShareFuture` that resolves when the sheet
+  closes. A later share on the same engine dismisses the pending share and drops its future.
+- **The host's location service.** `nsh_extra::location::set_backend` installs a process-wide `LocationBackend`.
+  The host handles authorization and reports fixes or errors through a `LocationSink`. Each call to `start` returns
+  a `LocationControl` for that stream. The module stops it after the first result for `current`, or when the app
+  stops or drops the watch. Both setters take `None` to restore the platform default for new requests.
 - **The host's locale and text size** (`nsh_core::platform::HostEnvironment`): an embedding app that lets its users
   pick a language or a text size of its own gives them to its views in place of the system's: Rust `AppView::set_locale(Option<Locale>)`
   / `set_font_scale(Option<f32>)` (GPUI, AppKit, GTK, Win32; GPUI's take `cx`), Swift `NshAppView.locale` / `fontScale`
@@ -404,16 +411,16 @@
   `theme`, `light` and `dark` sections, values as CSS writes them; `components.md` "The theme"); it is parsed on the
   calling thread by `nsh_base::theme_overrides`, which keeps only the tokens the file sets, and a file that does not
   parse is an error (Swift throws `NshError`, Java an `IllegalArgumentException`, C returns it) that changes nothing.
-  The tokens go to the engine as host tokens (`EngineControl::set_tokens`, `Core::set_host_tokens`) and over the
-  app's theme as written, as CSS custom properties cascade (`Tokens::over`): they win over the app's tokens of the
-  same names, per appearance, the app's colors derived from them (`ring: var(--primary)`) follow them, a `var()`
-  they name and do not set is the app's token, the app's others stay, and classes naming the changed tokens
-  (`bg-primary`, `rounded-(--radius)`) are resolved again at once, as are Rust components reading `theme()`. Each
-  platform keeps them on its surface and starts every engine with them (`Engine::start_with`), so they are in the
-  first frame of every app loaded later, a development reload included; `None` / `nil` / `null` gives the app its
-  own theme back. One the file gives only in `light` (or `theme`) is that color in dark mode too, as in a theme
-  file, so an override that differs in dark mode names it in `dark`; one it gives only in `dark` keeps the app's
-  light color. GPUI's `AppView::set_theme` /
+  The tokens go to the engine as host tokens (`EngineControl::set_tokens`, `Core::set_host_tokens`) and over the app's
+  theme as written, as CSS custom properties cascade (`Tokens::over`): they win over the app's tokens of the same
+  names, per appearance, the app's colors and numbers derived from them (`ring: var(--primary)`,
+  `radius-sm: calc(var(--radius) - 4px)`) follow them, a `var()` they name and do not set is the app's token (in
+  `calc()` too), the app's others stay, and classes naming the changed tokens (`bg-primary`, `rounded-(--radius)`) are
+  resolved again at once, as are Rust components reading `theme()`. Each platform keeps them on its surface and starts
+  every engine with them (`Engine::start_with`), so they are in the first frame of every app loaded later, a
+  development reload included; `None` / `nil` / `null` gives the app its own theme back. One the file gives only in
+  `light` (or `theme`) is that color in dark mode too, as in a theme file, so an override that differs in dark mode
+  names it in `dark`; one it gives only in `dark` keeps the app's light color. GPUI's `AppView::set_theme` /
   `set_theme_json` (below) give a whole theme instead, the default's where the file is silent; GPUI's surface keeps
   the two apart and sends the overrides over the theme (`Tokens::over`), so each stays when the other changes.
 - **The iOS SDK** (`crates/xtask/src/ios.rs`): per platform slice (device, simulator, Catalyst) a static

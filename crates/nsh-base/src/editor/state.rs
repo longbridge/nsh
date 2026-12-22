@@ -729,6 +729,26 @@ impl State {
         }
     }
 
+    /// Every match replace all changes: the matches found, or, when the
+    /// limit cut the search off, all of them in the buffer (and the search
+    /// scope) found again without the limit.
+    pub(crate) fn matches_to_replace(&mut self) -> Vec<Range<usize>> {
+        let Some(search) = &self.search else {
+            return Vec::new();
+        };
+        if self.compiled.complete() {
+            return self.matches.clone();
+        }
+        let mut compiled = search::Compiled::default();
+        let Ok(found) = search::find_all(&self.buffer, search, &mut compiled, usize::MAX) else {
+            return Vec::new();
+        };
+        match &self.search_scope {
+            Some(scope) => search::within(found, scope.iter().map(|m| &m.range)),
+            None => found.to_vec(),
+        }
+    }
+
     /// The match the primary selection is on. The matches are sorted and
     /// do not overlap, so this is a binary search.
     pub(crate) fn current_match(&self) -> Option<usize> {
@@ -929,13 +949,16 @@ impl State {
 
     /// Folds every fold that can start (`true`), nested ones too, or
     /// unfolds everything.
-    pub(crate) fn fold_all(&mut self, fold: bool) {
+    pub(crate) fn fold_all(&mut self, fold: bool) -> bool {
         if fold {
             let ranges = self.fold_candidates().to_vec();
-            self.add_folds(ranges);
-        } else if !self.folded.is_empty() {
+            self.add_folds(ranges)
+        } else if self.folded.is_empty() {
+            false
+        } else {
             self.folded.clear();
             self.sync_folds();
+            true
         }
     }
 
@@ -1104,6 +1127,14 @@ impl State {
             Pt::new(x, self.display.row_top(row)),
             self.display.row_height(row),
         )
+    }
+
+    /// Where `line` is at the top of the viewport: the top of its first
+    /// row's text in the rows' box, past the blocks above it (a line a fold
+    /// hides: the fold's first row; past the last line: the last).
+    pub(crate) fn top_line_y(&self, line: usize) -> Points {
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        self.display.row_top(self.display.line_row(line))
     }
 
     /// How tall a page is in rows of a line's height: the viewport's
@@ -2513,6 +2544,26 @@ mod tests {
         );
         assert_eq!(rects[1].origin.x, px(0.0));
         assert_eq!(rects[1].size.width, px(48.0));
+    }
+
+    #[test]
+    fn replace_all_reaches_matches_past_the_limit() {
+        let lines = MATCH_LIMIT + 2_000;
+        let text = "x\n".repeat(lines);
+        let mut st = state(&text);
+        st.set_search(Some(EditorSearch::new("x".to_owned())));
+        assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(st.matches_to_replace().len(), lines);
+
+        // A search in a selection past the limit finds every match in it.
+        let from = (MATCH_LIMIT + 1_000) * 2;
+        st.selections = Selections::single(Selection::new(from, text.len()));
+        let mut scoped = EditorSearch::new("x".to_owned());
+        scoped.in_selection = true;
+        st.set_search(Some(scoped));
+        let ranges = st.matches_to_replace();
+        assert_eq!(ranges.len(), 1_000);
+        assert!(ranges.iter().all(|r| r.start >= from));
     }
 
     fn pairs(folds: &[FoldRange]) -> Vec<(usize, usize)> {
@@ -4029,6 +4080,20 @@ mod tests {
         // A press in the room is the block's: the state's rows say no
         // row's text is there.
         assert!(st.display.in_block_room(px(40.0)));
+    }
+
+    #[test]
+    fn a_lines_top_is_its_first_rows_text_past_the_blocks_above_it() {
+        let mut st = state("a\nb\nc\nd");
+        assert!(st.set_blocks(vec![EditorBlock::above("x", 2, px(30.0))]));
+        assert_eq!(st.top_line_y(1), px(20.0));
+        assert_eq!(st.top_line_y(2), px(70.0));
+        // A line a fold hides is at its fold's first row.
+        assert!(st.set_folds(vec![FoldRange { start: 0, end: 1 }]));
+        assert_eq!(st.top_line_y(1), st.top_line_y(0));
+        assert_eq!(st.top_line_y(0), px(0.0));
+        // Past the last line: the last.
+        assert_eq!(st.top_line_y(99), st.top_line_y(3));
     }
 
     #[test]

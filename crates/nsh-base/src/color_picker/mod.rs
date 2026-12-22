@@ -275,7 +275,7 @@ fn action(name: &str) -> AccessibilityActionDef {
 
 /// A grid of squares of `color` over its box, every other one: what shows
 /// through a translucent color.
-fn checkerboard(color: Prop<Option<Hsla>>, size: Prop<Points>) -> impl IntoElement {
+fn checkerboard(color: Prop<Option<Hsla>>, size: Prop<Points>, swatch: bool) -> impl IntoElement {
     when(
         move || color.get().is_some(),
         move || {
@@ -307,6 +307,7 @@ fn checkerboard(color: Prop<Option<Hsla>>, size: Prop<Points>) -> impl IntoEleme
             .absolute()
             .inset_0()
             .pointer_events(PointerEvents::None)
+            .when(swatch, |v| v.parent_corners().overflow_hidden())
             .on_layout(move |frame: &Bounds<Points>| area.set(frame.size))
         },
     )
@@ -923,6 +924,7 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
         .child(checkerboard(
             props.checkerboard_color,
             props.checkerboard_size,
+            false,
         ))
         .child(colors);
     let thumb = view()
@@ -1253,12 +1255,17 @@ pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl
                 .child(checkerboard(
                     props.checkerboard_color,
                     props.checkerboard_size,
+                    true,
                 ))
                 .child(
                     view()
                         .absolute()
                         .inset_0()
                         .pointer_events(PointerEvents::None)
+                        // The host clips to its outer corners. Its inset fill
+                        // needs the inner radius too, or a translucent border
+                        // reveals four flat chords on a circular swatch.
+                        .parent_corners()
                         .bg(move || AdaptiveColor::from(shown())),
                 ),
         })

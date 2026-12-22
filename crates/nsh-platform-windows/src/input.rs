@@ -77,6 +77,7 @@ use nsh_core::{
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use windows::Win32::Foundation::HWND;
 
 use crate::{
     surface::Surface,
@@ -1738,8 +1739,8 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
 }
 
 /// Clears hover, link hover, hosted-item hover and the remembered pointer
-/// position for `root` when the mouse or pen leaves it (or a pen loses
-/// capture).
+/// position for `root` when the mouse or pen leaves it, a pen loses capture,
+/// or its window deactivates or hides.
 fn leave(
     surface: &Rc<Surface>,
     root: &NshView,
@@ -4007,17 +4008,65 @@ fn mouse_up(
     }
 }
 
-/// Cancels tracked non-primary presses in `root` when its window loses
-/// activation (`WM_ACTIVATE` with `WA_INACTIVE`). Hover stays intact because
-/// Win32 continues delivering `WM_MOUSEMOVE` to inactive windows (matching
-/// macOS `ActiveAlways`).
-pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
+/// Cancels tracked non-primary presses, clears `alt_combo`, and clears retained
+/// pointer ownership and hover in `root` when its window loses activation
+/// (`WM_ACTIVATE` with `WA_INACTIVE`), unless activation moved to one of
+/// `host`'s own overlay popups (matching macOS `window_resigned_key`).
+pub(crate) fn window_deactivated(surface: &Surface, root: NodeId, host: HWND, activated: HWND) {
     surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+    surface.input.alt_combo.set(false);
+    if !activated.is_invalid() && crate::popup::is_popup_of_host(surface, host, activated) {
+        return;
+    }
+    if let Some(view) = root_view(surface, root) {
+        clear_root_pointer(
+            surface,
+            &view,
+            (-1.0, -1.0),
+            Modifiers::default(),
+            zero_pressure_pen(surface, root),
+        );
+    }
 }
 
-/// A hidden or minimized window no longer owns the pointer or retained hover.
+/// The application lost activation (`WM_ACTIVATEAPP` with `false`): clears
+/// `alt_combo`, any held drag-region press, tracked non-primary presses, and
+/// retained pointer ownership and hover across the main root and every
+/// secondary window root.
+pub(crate) fn app_deactivated(surface: &Surface) {
+    surface.input.alt_combo.set(false);
+    surface.input.window_press.borrow_mut().take();
+    let main_id = surface.root.id();
+    surface
+        .input
+        .aux_clicks
+        .borrow_mut()
+        .cancel_surface(&main_id);
+    clear_root_pointer(
+        surface,
+        &surface.root,
+        (-1.0, -1.0),
+        Modifiers::default(),
+        zero_pressure_pen(surface, main_id),
+    );
+    for root in crate::app_window::roots(surface) {
+        let id = root.id();
+        surface.input.aux_clicks.borrow_mut().cancel_surface(&id);
+        clear_root_pointer(
+            surface,
+            &root,
+            (-1.0, -1.0),
+            Modifiers::default(),
+            zero_pressure_pen(surface, id),
+        );
+    }
+}
+
+/// A hidden or minimized window no longer owns the pointer, retained hover, or
+/// an in-progress Alt shortcut sequence.
 pub(crate) fn window_hidden(surface: &Surface, root: NodeId) {
     surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+    surface.input.alt_combo.set(false);
     if let Some(view) = root_view(surface, root) {
         clear_root_pointer(
             surface,
@@ -6503,7 +6552,7 @@ mod tests {
         );
 
         send(PointerKind::Down, 20.0, 20.0, 4, 1 << 4);
-        window_deactivated(&surface, ROOT_ID);
+        window_deactivated(&surface, ROOT_ID, HWND::default(), HWND::default());
         send(PointerKind::Up, 20.0, 20.0, 4, 0);
         assert_eq!(
             summary(&surface),
@@ -8807,20 +8856,12 @@ mod tests {
             },
         );
 
-        // 3. Deactivation keeps hover under a resting pointer (matching macOS
-        //    ActiveAlways and Win32 inactive WM_MOUSEMOVE); hiding clears hover
-        //    and blocks subsequent commits from re-hovering stale coordinates.
+        // 3. Deactivation and hiding both clear hover (matching macOS
+        //    `window_resigned_key` / `window_hidden`) and block subsequent
+        //    commits from re-hovering stale coordinates.
         mouse_move_at(&surface, 50.0, 20.0);
         assert_ne!(target.state().states & HOVERED, 0);
         let _ = surface.take_events();
-        window_deactivated(&surface, ROOT_ID);
-        assert_ne!(
-            target.state().states & HOVERED,
-            0,
-            "deactivation must keep hover while the pointer has not left"
-        );
-        assert_eq!(surface.input.last.get(), Some((ROOT_ID, 50.0, 20.0)));
-        assert_eq!(hover_events(&surface), vec![]);
 
         // Non-geometry commands (e.g. Focus) must not arm a repick.
         surface.apply_for_test(&MountBatch {
@@ -8831,9 +8872,32 @@ mod tests {
         });
         assert!(!surface.input.repick.get());
 
+        window_deactivated(&surface, ROOT_ID, HWND::default(), HWND::default());
+        assert_eq!(
+            target.state().states & HOVERED,
+            0,
+            "deactivation must clear hover"
+        );
+        assert_eq!(surface.input.last.get(), None);
+        assert!(surface.input.hover_target.borrow().is_none());
+        assert_eq!(hover_events(&surface), vec![(2, EventKind::MouseLeave)]);
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(10.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        assert!(!surface.input.repick.get());
+        pump_messages();
+        assert_eq!(target.state().states & HOVERED, 0);
+
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert_ne!(target.state().states & HOVERED, 0);
+        let _ = surface.take_events();
         window_hidden(&surface, ROOT_ID);
         assert_eq!(target.state().states & HOVERED, 0);
         assert_eq!(surface.input.last.get(), None);
+        assert!(surface.input.hover_target.borrow().is_none());
         assert_eq!(hover_events(&surface), vec![(2, EventKind::MouseLeave)]);
         surface.apply_for_test(&MountBatch {
             items: vec![MountItem::Frame {
@@ -9528,5 +9592,479 @@ mod tests {
         );
 
         reset(&surface);
+    }
+
+    struct RecordingItem(Rc<RefCell<Vec<PointerKind>>>);
+
+    impl Hosted for RecordingItem {
+        fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+        fn pointer(&self, event: &ItemPointer) -> bool {
+            self.0.borrow_mut().push(event.kind);
+            true
+        }
+    }
+
+    fn hover_target(surface: &Rc<Surface>, parent: &NshView, id: NodeId) -> NshView {
+        let v = view(parent, id, ViewKind::View, rect(0.0, 0.0, 100.0, 100.0));
+        track_states(surface, &v, HOVERED);
+        {
+            let mut state = v.state_mut();
+            state.events.set(EventKind::MouseEnter, true);
+            state.events.set(EventKind::MouseLeave, true);
+            state.events.set(EventKind::AuxClick, true);
+        }
+        update_hover_tracking(surface, &v);
+        v
+    }
+
+    fn test_link(node: NodeId) -> nsh_core::TextLink {
+        let mut events = nsh_core::EventMask::default();
+        events.set(EventKind::MouseEnter, true);
+        events.set(EventKind::MouseLeave, true);
+        nsh_core::TextLink {
+            start: 0,
+            end: 4,
+            node,
+            events,
+            focus_stop: false,
+        }
+    }
+
+    #[test]
+    fn window_deactivated_clears_only_deactivated_window_hover_state() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
+        let win7 = crate::app_window::root_view(surface, 7).expect("window 7");
+        let win8 = crate::app_window::root_view(surface, 8).expect("window 8");
+        win7.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        win8.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+
+        let v7 = hover_target(surface, &win7, 70);
+        let v8 = hover_target(surface, &win8, 80);
+        let item7_log = Rc::new(RefCell::new(Vec::new()));
+        let item7: Rc<dyn Hosted> = Rc::new(RecordingItem(item7_log.clone()));
+        v7.set_native(&item7, rect(0.0, 0.0, 50.0, 50.0));
+        let item8_log = Rc::new(RefCell::new(Vec::new()));
+        let item8: Rc<dyn Hosted> = Rc::new(RecordingItem(item8_log.clone()));
+        v8.set_native(&item8, rect(0.0, 0.0, 50.0, 50.0));
+
+        let send_in = |win: NodeId, kind: PointerKind, x: f32, y: f32, button: u8, buttons: u8| {
+            let _guard = crate::app_window::enter(surface, win);
+            pointer(
+                surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 1.0,
+                    modifiers: Modifiers::default(),
+                    clicks: 1,
+                },
+            );
+        };
+
+        // Case 1: deactivating window 7 clears its hovered view, link, item, last, last_pen, hover_target, and alt_combo.
+        send_in(7, PointerKind::Move, 20.0, 20.0, 0, 0);
+        hover_link(
+            surface,
+            Some((v7.clone(), test_link(170))),
+            (20.0, 20.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        send_in(7, PointerKind::Down, 20.0, 20.0, 2, 1 << 2);
+        surface.input.last_pen.set(Some(PenPointer {
+            pressure: Some(0.5),
+            tilt: (3.0, -4.0),
+        }));
+        surface.input.alt_combo.set(true);
+        let _ = surface.take_events();
+        item7_log.borrow_mut().clear();
+
+        window_deactivated(surface, 7, hwnd7, HWND::default());
+
+        let v7_hovered = v7.state().states & HOVERED != 0;
+        let link7_cleared = surface.input.link_hovered.borrow().is_none();
+        let item7_cleared = surface.input.hover_item.borrow().is_none();
+        let item7_events = item7_log.borrow().clone();
+        let last_after_7 = surface.input.last.get();
+        let last_pen_after_7 = surface.input.last_pen.get();
+        let hover_target_after_7 = surface.input.hover_target.borrow().is_none();
+        let alt_after_7 = surface.input.alt_combo.get();
+        let events_after_7 = surface.take_events();
+        send_in(7, PointerKind::Up, 20.0, 20.0, 2, 0);
+        let aux_after_7 = surface
+            .take_events()
+            .into_iter()
+            .any(|(_, k, _)| k == EventKind::AuxClick);
+
+        // Case 2: deactivating window 7 preserves hover, link, item, last, and last_pen belonging to window 8.
+        let win8_pen = PenPointer {
+            pressure: Some(0.0),
+            tilt: (5.0, -3.0),
+        };
+        send_in(8, PointerKind::Move, 30.0, 30.0, 0, 0);
+        surface.input.last_pen.set(Some(win8_pen));
+        hover_link(
+            surface,
+            Some((v8.clone(), test_link(180))),
+            (30.0, 30.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        surface.input.hovered.borrow_mut().push(v7.clone());
+        let _ = surface.take_events();
+        item8_log.borrow_mut().clear();
+
+        window_deactivated(surface, 7, hwnd7, HWND::default());
+
+        let v8_still_hovered = v8.state().states & HOVERED != 0;
+        let link8_kept = surface
+            .input
+            .link_hovered
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, l)| l.node == 180);
+        let item8_kept = surface
+            .input
+            .hover_item
+            .borrow()
+            .as_ref()
+            .is_some_and(|item| item.view().id() == 80);
+        let item8_events = item8_log.borrow().clone();
+        let last_kept = surface.input.last.get();
+        let last_pen_kept = surface.input.last_pen.get();
+        let hover_target_kept = surface
+            .input
+            .hover_target
+            .borrow()
+            .as_ref()
+            .is_some_and(|v| v.id() == 80);
+        let events_scoped: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+
+        reset(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(!v7_hovered, "window 7 HOVERED must clear on deactivation");
+        assert!(
+            link7_cleared,
+            "window 7 link_hovered must clear on deactivation"
+        );
+        assert!(
+            item7_cleared,
+            "window 7 hover_item must clear on deactivation"
+        );
+        assert_eq!(item7_events, vec![PointerKind::Leave]);
+        assert_eq!(last_after_7, None);
+        assert_eq!(last_pen_after_7, None);
+        assert!(hover_target_after_7);
+        assert!(!alt_after_7, "alt_combo must clear on deactivation");
+        assert!(!aux_after_7, "aux_clicks must be cancelled on deactivation");
+        let leave_summary: Vec<_> = events_after_7
+            .iter()
+            .map(|(id, kind, p)| {
+                let meta = match p {
+                    EventPayload::Mouse(e) => Some((
+                        e.page_position.x.0,
+                        e.page_position.y.0,
+                        e.pointer_type,
+                        e.pressure,
+                        e.tilt_x,
+                        e.tilt_y,
+                    )),
+                    _ => None,
+                };
+                (*id, *kind, meta)
+            })
+            .collect();
+        assert_eq!(
+            leave_summary,
+            vec![
+                (
+                    70,
+                    EventKind::MouseLeave,
+                    Some((20.0, 20.0, nsh_core::PointerType::Pen, 0.0, 3.0, -4.0)),
+                ),
+                (
+                    170,
+                    EventKind::MouseLeave,
+                    Some((20.0, 20.0, nsh_core::PointerType::Pen, 0.0, 3.0, -4.0)),
+                ),
+            ]
+        );
+        assert!(
+            v8_still_hovered,
+            "window 8 HOVERED must survive window 7 deactivation"
+        );
+        assert!(
+            link8_kept,
+            "window 8 link_hovered must survive window 7 deactivation"
+        );
+        assert!(
+            item8_kept,
+            "window 8 hover_item must survive window 7 deactivation"
+        );
+        assert!(item8_events.is_empty());
+        assert_eq!(last_kept, Some((8, 30.0, 30.0)));
+        assert_eq!(last_pen_kept, Some(win8_pen));
+        assert!(hover_target_kept);
+        assert_eq!(events_scoped, vec![(70, EventKind::MouseLeave)]);
+    }
+
+    #[test]
+    fn window_hidden_clears_window_hover_link_aux_last_and_alt_combo() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let _hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let win7 = crate::app_window::root_view(surface, 7).expect("window 7");
+        win7.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+
+        let v7 = hover_target(surface, &win7, 70);
+        let send_in_7 = |kind: PointerKind, x: f32, y: f32, button: u8, buttons: u8| {
+            let _guard = crate::app_window::enter(surface, 7);
+            pointer(
+                surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 1.0,
+                    modifiers: Modifiers::default(),
+                    clicks: 1,
+                },
+            );
+        };
+
+        send_in_7(PointerKind::Move, 25.0, 15.0, 0, 0);
+        hover_link(
+            surface,
+            Some((v7.clone(), test_link(170))),
+            (25.0, 15.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        send_in_7(PointerKind::Down, 25.0, 15.0, 2, 1 << 2);
+        surface.input.last_pen.set(Some(PenPointer {
+            pressure: Some(0.0),
+            tilt: (4.0, -2.0),
+        }));
+        surface.input.alt_combo.set(true);
+        let _ = surface.take_events();
+
+        window_hidden(surface, 7);
+
+        let hovered = v7.state().states & HOVERED != 0;
+        let link_cleared = surface.input.link_hovered.borrow().is_none();
+        let last = surface.input.last.get();
+        let last_pen = surface.input.last_pen.get();
+        let hover_target_cleared = surface.input.hover_target.borrow().is_none();
+        let alt = surface.input.alt_combo.get();
+        let events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        send_in_7(PointerKind::Up, 25.0, 15.0, 2, 0);
+        let aux = surface
+            .take_events()
+            .into_iter()
+            .any(|(_, k, _)| k == EventKind::AuxClick);
+
+        reset(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(!hovered, "HOVERED must clear when window hides");
+        assert!(link_cleared, "link_hovered must clear when window hides");
+        assert_eq!(last, None);
+        assert_eq!(last_pen, None);
+        assert!(hover_target_cleared);
+        assert!(!alt, "alt_combo must clear when window hides");
+        assert!(!aux, "aux_clicks must be cancelled when window hides");
+        assert_eq!(
+            events,
+            vec![(70, EventKind::MouseLeave), (170, EventKind::MouseLeave)]
+        );
+    }
+
+    #[test]
+    fn app_deactivated_clears_hover_across_main_and_secondary_roots() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let _hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let win7 = crate::app_window::root_view(surface, 7).expect("window 7");
+        win7.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+
+        let v_main = hover_target(surface, &surface.root, 10);
+        let v7 = hover_target(surface, &win7, 70);
+        let send_in =
+            |win: Option<NodeId>, kind: PointerKind, x: f32, y: f32, button: u8, buttons: u8| {
+                let _guard = win.and_then(|id| crate::app_window::enter(surface, id));
+                pointer(
+                    surface,
+                    PointerEvent {
+                        kind,
+                        x,
+                        y,
+                        button,
+                        buttons,
+                        pointer: 1,
+                        touch: false,
+                        pen: false,
+                        time: 1.0,
+                        modifiers: Modifiers::default(),
+                        clicks: 1,
+                    },
+                );
+            };
+
+        // Main root link hover + window_press + secondary root hover/last/aux/alt_combo.
+        send_in(None, PointerKind::Move, 10.0, 10.0, 0, 0);
+        send_in(None, PointerKind::Down, 10.0, 10.0, 2, 1 << 2);
+        send_in(Some(7), PointerKind::Move, 20.0, 20.0, 0, 0);
+        send_in(Some(7), PointerKind::Down, 20.0, 20.0, 2, 1 << 2);
+        surface.input.last_pen.set(Some(PenPointer {
+            pressure: Some(0.0),
+            tilt: (1.0, 2.0),
+        }));
+        surface.input.hovered.borrow_mut().push(v_main.clone());
+        set_state(surface, &v_main, HOVERED, true);
+        hover_link(
+            surface,
+            Some((v_main.clone(), test_link(110))),
+            (10.0, 10.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        crate::chrome::set_window_press_for_test(surface, v_main.clone());
+        surface.input.alt_combo.set(true);
+        let _ = surface.take_events();
+
+        app_deactivated(surface);
+
+        let main_hovered_1 = v_main.state().states & HOVERED != 0;
+        let win7_hovered_1 = v7.state().states & HOVERED != 0;
+        let main_link_cleared = surface.input.link_hovered.borrow().is_none();
+        let last_1 = surface.input.last.get();
+        let last_pen_1 = surface.input.last_pen.get();
+        let hover_target_1 = surface.input.hover_target.borrow().is_none();
+        let window_press_cleared = surface.input.window_press.borrow().is_none();
+        let alt_1 = surface.input.alt_combo.get();
+        let events_1: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        send_in(None, PointerKind::Up, 10.0, 10.0, 2, 0);
+        send_in(Some(7), PointerKind::Up, 20.0, 20.0, 2, 0);
+        let aux_1 = surface
+            .take_events()
+            .into_iter()
+            .any(|(_, k, _)| k == EventKind::AuxClick);
+
+        // Also confirm secondary root link hover clears when app deactivates.
+        send_in(Some(7), PointerKind::Move, 15.0, 25.0, 0, 0);
+        hover_link(
+            surface,
+            Some((v7.clone(), test_link(170))),
+            (15.0, 25.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        let _ = surface.take_events();
+
+        app_deactivated(surface);
+
+        let win7_hovered_2 = v7.state().states & HOVERED != 0;
+        let win7_link_cleared = surface.input.link_hovered.borrow().is_none();
+        let events_2: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+
+        reset(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(
+            !main_hovered_1,
+            "main root HOVERED must clear on app deactivation"
+        );
+        assert!(
+            !win7_hovered_1,
+            "secondary root HOVERED must clear on app deactivation"
+        );
+        assert!(
+            main_link_cleared,
+            "main root link_hovered must clear on app deactivation"
+        );
+        assert_eq!(last_1, None);
+        assert_eq!(last_pen_1, None);
+        assert!(hover_target_1);
+        assert!(
+            window_press_cleared,
+            "window_press must clear on app deactivation"
+        );
+        assert!(!alt_1, "alt_combo must clear on app deactivation");
+        assert!(
+            !aux_1,
+            "aux_clicks must be cancelled across roots on app deactivation"
+        );
+        assert_eq!(
+            events_1,
+            vec![
+                (10, EventKind::MouseLeave),
+                (110, EventKind::MouseLeave),
+                (70, EventKind::MouseLeave),
+            ]
+        );
+        assert!(!win7_hovered_2);
+        assert!(win7_link_cleared);
+        assert_eq!(
+            events_2,
+            vec![(70, EventKind::MouseLeave), (170, EventKind::MouseLeave)]
+        );
     }
 }

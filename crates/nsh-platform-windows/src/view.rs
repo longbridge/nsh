@@ -1398,6 +1398,27 @@ impl NshView {
         self.changed();
     }
 
+    /// Moves `item` to the end of `self`'s hosted items (topmost in draw
+    /// order and first in hit testing) without clearing its placement.
+    #[cfg(feature = "dev")]
+    pub(crate) fn raise_native(&self, item: &Rc<dyn Hosted>) {
+        let moved = {
+            let mut s = self.state_mut();
+            let last = s.natives.len().saturating_sub(1);
+            match s.natives.iter().position(|n| Rc::ptr_eq(&n.item, item)) {
+                Some(i) if i < last => {
+                    let native = s.natives.remove(i);
+                    s.natives.push(native);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if moved {
+            self.changed();
+        }
+    }
+
     /// Stops hosting `item`.
     pub(crate) fn remove_native(&self, item: &Rc<dyn Hosted>) {
         self.state_mut()
@@ -1405,6 +1426,25 @@ impl NshView {
             .retain(|n| !Rc::ptr_eq(&n.item, item));
         item.placed(None);
         self.changed();
+    }
+
+    /// True when this view or any of its ancestors is hidden (`style.hidden`)
+    /// or concealed (for example a screen below the top of a stack).
+    #[cfg(feature = "dev")]
+    pub(crate) fn is_hidden(&self) -> bool {
+        let mut view = self.clone();
+        loop {
+            {
+                let s = view.state();
+                if s.style.hidden || s.concealed {
+                    return true;
+                }
+            }
+            match view.parent_view() {
+                Some(p) => view = p,
+                None => return false,
+            }
+        }
     }
 
     /// The transform from this view's coordinates to its root's (the
@@ -1420,6 +1460,28 @@ impl NshView {
                 return self.attached_root(&view).then_some(m);
             };
             let local = parent.state().child_matrix(&s);
+            drop(s);
+            m = Mat4::mul(&m, &local);
+            view = parent;
+        }
+    }
+
+    /// The layout transform from this view's coordinates to its root's (the
+    /// window's content, points), including frames, scroll offsets, sticky
+    /// shifts, RTL mirroring, and zoom, but excluding CSS and animated
+    /// transforms; `None` when it is not attached.
+    #[cfg(feature = "dev")]
+    pub(crate) fn to_root_layout(&self) -> Option<Mat4> {
+        let mut m = Mat4::new();
+        let mut view = self.clone();
+        loop {
+            let parent = view.parent_view();
+            let s = view.state();
+            let Some(parent) = parent else {
+                drop(s);
+                return self.attached_root(&view).then_some(m);
+            };
+            let local = parent.state().child_place(s.frame, s.shift);
             drop(s);
             m = Mat4::mul(&m, &local);
             view = parent;

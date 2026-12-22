@@ -189,6 +189,10 @@ impl VideoItem {
         if reopened || old.as_ref().is_none_or(|o| o.poster != p.poster) {
             self.show_poster(surface, p.poster.as_deref(), p.resize_mode);
         }
+        let rate = rate_update(reopened, old.as_ref().map(|o| o.rate), p.rate);
+        if rate.warn {
+            log::warn!(target: "js", "video: invalid playback rate {}, using 1.0", p.rate);
+        }
         let engine = self.engine.borrow().clone();
         if let Some(engine) = engine {
             // SAFETY: calls on a live engine, from the thread that made it.
@@ -196,10 +200,10 @@ impl VideoItem {
                 let _ = engine.SetMuted(p.muted);
                 let _ = engine.SetVolume(p.volume.clamp(0.0, 1.0) as f64);
                 let _ = engine.SetLoop(p.repeat);
-                // A rate of 0 would freeze the picture rather than pause it.
-                let rate = if p.rate > 0.0 { p.rate as f64 } else { 1.0 };
-                let _ = engine.SetDefaultPlaybackRate(rate);
-                let _ = engine.SetPlaybackRate(rate);
+                if let Some(rate) = rate.apply {
+                    let _ = engine.SetDefaultPlaybackRate(rate);
+                    let _ = engine.SetPlaybackRate(rate);
+                }
                 if toggled && p.paused {
                     let _ = engine.Pause();
                 } else if toggled && !self.status.failed.get() {
@@ -870,6 +874,44 @@ fn finite(x: f64) -> f64 {
     if x.is_finite() { x } else { 0.0 }
 }
 
+/// Playback-rate decision for one [`VideoItem::set`] call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RateUpdate {
+    /// Rate to apply to `IMFMediaEngine`, or `None` when the engine already
+    /// holds the effective rate.
+    apply: Option<f64>,
+    /// True when the caller supplied a new invalid rate and should be warned.
+    warn: bool,
+}
+
+/// Normalizes a requested playback rate for Media Foundation, returning
+/// `(effective_rate, valid)`. Non-finite or non-positive rates fall back to
+/// `1.0`: `0` would freeze the picture rather than pause it, and non-finite
+/// values are invalid for `IMFMediaEngine`.
+fn effective_rate(rate: f32) -> (f64, bool) {
+    if rate.is_finite() && rate > 0.0 {
+        (f64::from(rate), true)
+    } else {
+        (1.0, false)
+    }
+}
+
+/// Decides whether `IMFMediaEngine`'s playback rate needs updating and whether
+/// to log an invalid-rate warning. A freshly opened engine starts at `1.0`.
+fn rate_update(reopened: bool, old: Option<f32>, new: f32) -> RateUpdate {
+    let (rate, valid) = effective_rate(new);
+    let prev = if reopened {
+        1.0
+    } else {
+        old.map_or(1.0, |o| effective_rate(o).0)
+    };
+    let same_raw = old.is_some_and(|o| (o.is_nan() && new.is_nan()) || o == new);
+    RateUpdate {
+        apply: (rate != prev).then_some(rate),
+        warn: !valid && !same_raw,
+    }
+}
+
 fn load_payload(duration: f64, width: u32, height: u32) -> EventPayload {
     EventPayload::Map(vec![
         ("duration", PayloadValue::Number(finite(duration))),
@@ -1297,6 +1339,163 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_playback_rates() {
+        assert_eq!(effective_rate(0.5), (0.5, true));
+        assert_eq!(effective_rate(1.0), (1.0, true));
+        assert_eq!(effective_rate(2.0), (2.0, true));
+        assert_eq!(effective_rate(0.0), (1.0, false));
+        assert_eq!(effective_rate(-0.0), (1.0, false));
+        assert_eq!(effective_rate(-1.5), (1.0, false));
+        assert_eq!(effective_rate(f32::NAN), (1.0, false));
+        assert_eq!(effective_rate(f32::INFINITY), (1.0, false));
+        assert_eq!(effective_rate(f32::NEG_INFINITY), (1.0, false));
+    }
+
+    #[test]
+    fn plans_playback_rate_updates() {
+        // Fresh engine starts at 1.0: only non-default rates need COM calls.
+        assert_eq!(
+            rate_update(true, None, 1.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(true, None, 2.0),
+            RateUpdate {
+                apply: Some(2.0),
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(true, Some(2.0), 2.0),
+            RateUpdate {
+                apply: Some(2.0),
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(true, Some(2.0), 1.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+
+        // Unrelated prop updates skip redundant rate calls; valid changes apply.
+        assert_eq!(
+            rate_update(false, Some(2.0), 2.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(1.0), 2.0),
+            RateUpdate {
+                apply: Some(2.0),
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(2.0), 1.0),
+            RateUpdate {
+                apply: Some(1.0),
+                warn: false,
+            }
+        );
+
+        // Invalid rate from non-default resets to 1.0 and warns once.
+        assert_eq!(
+            rate_update(false, Some(2.0), 0.0),
+            RateUpdate {
+                apply: Some(1.0),
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(0.0), 0.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(0.0), -0.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(0.0), -1.0),
+            RateUpdate {
+                apply: None,
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(1.0), 0.0),
+            RateUpdate {
+                apply: None,
+                warn: true,
+            }
+        );
+
+        // Non-finite rates fall back to 1.0 and do not re-warn while unchanged.
+        assert_eq!(
+            rate_update(false, Some(2.0), f32::INFINITY),
+            RateUpdate {
+                apply: Some(1.0),
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(f32::INFINITY), f32::INFINITY),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(true, None, f32::NAN),
+            RateUpdate {
+                apply: None,
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(f32::NAN), f32::NAN),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(f32::NAN), -f32::NAN),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(2.0), f32::NAN),
+            RateUpdate {
+                apply: Some(1.0),
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(true, Some(0.0), 0.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+    }
+
+    #[test]
     fn seek_ignores_non_finite_seconds() {
         with_test_video(|_surface, item| {
             for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -1304,6 +1503,47 @@ mod tests {
                 item.seek(value);
                 assert!(item.status.ended.get(), "seek({value}) must return early");
             }
+        });
+    }
+
+    #[test]
+    fn set_handles_invalid_and_changed_playback_rates() {
+        with_test_video(|surface, item| {
+            let mut props = VideoProps {
+                paused: false,
+                rate: 1.0,
+                ..Default::default()
+            };
+            item.set(surface, &props, None);
+            assert!(item.status.playing.get());
+            assert_eq!(item.props.borrow().as_ref().map(|p| p.rate), Some(1.0));
+
+            for rate in [2.0, 0.0, -1.5, f32::INFINITY, f32::NEG_INFINITY, 1.5] {
+                props.rate = rate;
+                item.set(surface, &props, None);
+                assert!(item.status.playing.get());
+                assert_eq!(item.props.borrow().as_ref().map(|p| p.rate), Some(rate));
+            }
+
+            props.rate = f32::NAN;
+            item.set(surface, &props, None);
+            assert!(
+                item.props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.rate.is_nan())
+            );
+
+            props.volume = 0.5;
+            props.controls = true;
+            item.set(surface, &props, None);
+            assert!(item.status.playing.get());
+            assert!(
+                item.props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.rate.is_nan())
+            );
         });
     }
 }

@@ -749,14 +749,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     return Ok(());
                 }
-                let before = match self.nodes[parent as usize].list.as_ref() {
-                    // Below the sticky cells of a list in its parent's
-                    // viewport, which stay on top.
-                    Some(list) if list.parent && !list.sent_sticky.is_empty() => {
-                        self.below_sticky(parent, child)
-                    }
-                    _ => self.native_before_at(parent, child, pos),
-                };
+                let before = self.native_before_at(parent, child, pos);
                 // By the nodes' own ids (the ops may name an alias).
                 self.mount.push(MountItem::Insert {
                     parent: self.nodes[parent as usize].id,

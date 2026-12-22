@@ -305,7 +305,8 @@ pub(super) struct Overlays {
     /// The anchors of hints the pointer is on now: only an anchor with no
     /// hovered descendant anchor of its own shows its hint (a container's
     /// tooltip gives way to its child's, and comes back when the pointer
-    /// leaves the child).
+    /// leaves the child, or the child stops listening to it:
+    /// [`Core::sync_hovered_anchors`]).
     pub(super) hovered_anchors: Vec<Key>,
     /// Elements whose tooltip content has not yet been checked for hint
     /// overlay adoption ([`Core::adopt_hint_tooltips`]).
@@ -1052,6 +1053,7 @@ impl<M: TextEngine> Core<M> {
             || self.overlay_state.hints_dirty;
         if sync_hosts || sync_listeners {
             self.sync_overlay_listeners();
+            self.sync_hovered_anchors();
         }
         // Making a shown overlay's view, and hiding a hint that went out of
         // the view, are part of this pass: the flags they raise again are
@@ -1844,6 +1846,54 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+    }
+
+    /// The anchors the hints no longer listen on (their hints went out of
+    /// the view, a view around them hid, or they went) are no longer
+    /// hovered: the platform tells nothing more of them, not even that the
+    /// pointer left. As when it leaves one, the innermost hovered anchors
+    /// left, which the pointer is still on, wait to show their hints again.
+    fn sync_hovered_anchors(&mut self) {
+        if self.overlay_state.hovered_anchors.is_empty() {
+            return;
+        }
+        let hovered = std::mem::take(&mut self.overlay_state.hovered_anchors);
+        let count = hovered.len();
+        let still: Vec<Key> = hovered
+            .into_iter()
+            .filter(|&a| {
+                let listens = self
+                    .overlay_state
+                    .hinting
+                    .binary_search_by(|&(k, _)| k.cmp(&a))
+                    .is_ok();
+                listens && !self.hints_of(a).is_empty()
+            })
+            .collect();
+        self.overlay_state.hovered_anchors = still;
+        if self.overlay_state.hovered_anchors.len() == count {
+            return;
+        }
+        let back: Vec<Key> = self
+            .overlay_state
+            .hovered_anchors
+            .iter()
+            .copied()
+            .filter(|&a| {
+                !self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .any(|&d| d != a && self.is_ancestor(a, d))
+            })
+            .collect();
+        for a in back {
+            for key in self.hints_of(a) {
+                self.hint_wait(key);
+            }
+        }
+        // One shown at once (within the grace period) is placed in this pass.
+        self.sync_queued_overlays();
     }
 
     /// The pointer moved on from hint `key`'s anchor (it left it, or came
