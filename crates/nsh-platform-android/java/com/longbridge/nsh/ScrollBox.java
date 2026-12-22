@@ -1693,6 +1693,11 @@ final class ScrollBox extends FrameLayout implements Node {
         }
     }
 
+    /** How much larger the content shows than it is laid out. */
+    float zoom() {
+        return scroller instanceof ZScroll ? ((ZScroll) scroller).scale : 1;
+    }
+
     /** `zoomTo` (content point in dp). */
     void zoomTo(float scale, boolean hasCenter, float x, float y, boolean animated) {
         if (!(scroller instanceof ZScroll)) return;
@@ -1722,6 +1727,15 @@ final class ScrollBox extends FrameLayout implements Node {
         /** Panning at an edge, the drag outward is left to a scroll view around (a pager's next page). */
         private boolean yielding;
         private android.animation.ValueAnimator zoomAnimation;
+        /** The scale the last zoom ended at ({@link #zoomEnded}). */
+        private float endedScale = 1;
+        private final android.animation.AnimatorListenerAdapter zoomEnd = new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                // Not one stopped halfway: a touch or another zoom goes on from there.
+                if (zoomAnimation == animation && zoomAnimation.getAnimatedFraction() >= 1) zoomEnded();
+            }
+        };
 
         ZScroll(Context context) {
             super(context);
@@ -1857,6 +1871,13 @@ final class ScrollBox extends FrameLayout implements Node {
             }
         }
 
+        /** A pinch or a zoom command left the content at its scale: the images in it are decoded for it. */
+        private void zoomEnded() {
+            if (scale == endedScale) return;
+            endedScale = scale;
+            mounter.zoomEnded(content);
+        }
+
         private int clamp(int v, int max) {
             return Math.max(0, Math.min(max, v));
         }
@@ -1870,6 +1891,7 @@ final class ScrollBox extends FrameLayout implements Node {
             float toX = hasCenter ? x : fromX, toY = hasCenter ? y : fromY;
             if (!animated) {
                 place(to, toX, toY, w, h);
+                zoomEnded();
                 return;
             }
             float from = scale;
@@ -1880,6 +1902,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 float t = (float) a.getAnimatedValue();
                 place(from + (to - from) * t, fromX + (toX - fromX) * t, fromY + (toY - fromY) * t, w, h);
             });
+            zoomAnimation.addListener(zoomEnd);
             zoomAnimation.start();
         }
 
@@ -2040,6 +2063,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 zoomBack();
                 return;
             }
+            zoomEnded();
             int x = getScrollX(), y = getScrollY(), mx = maxX(), my = maxY();
             if (x < 0 || y < 0 || x > mx || y > my) {
                 glide.springBack(x, y, 0, mx, 0, my);
@@ -2067,6 +2091,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 float t = (float) a.getAnimatedValue();
                 place(from + (to - from) * t, px, py, fx, fy);
             });
+            zoomAnimation.addListener(zoomEnd);
             zoomAnimation.start();
         }
 
@@ -2097,6 +2122,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 else {
                     panning = false;
                     if (scale > maxZoom || scale < minZoom) zoomBack();
+                    else zoomEnded();
                 }
                 released();
             }
