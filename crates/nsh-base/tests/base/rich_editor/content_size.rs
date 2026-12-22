@@ -406,8 +406,7 @@ fn a_gap_on_the_content_part_spaces_the_blocks() {
         .collect();
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(px(600.0), px(500.0)),
-        context: EngineContext::default()
-            .with(Arc::new(session(json!({"type":"doc","content":content})))),
+        context: EngineContext::default().with(session(json!({"type":"doc","content":content}))),
         ..EngineConfig::new(nsh_testing::windowed_root::<GapProbe>())
     })
     .unwrap();
