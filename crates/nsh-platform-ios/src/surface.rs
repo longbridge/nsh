@@ -1090,10 +1090,17 @@ impl RootView {
     /// Before iOS 26 this is the docked keyboard's last notified frame
     /// instead ([`notified_guide`]).
     fn keyboard_guide(&self) -> CGRect {
-        if uses_keyboard_layout_guide(self.mtm()) {
-            return guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), self.bounds());
-        }
         let bounds = self.bounds();
+        if uses_keyboard_layout_guide(self.mtm()) {
+            let guide = guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), bounds);
+            return match self.window() {
+                Some(window) => guide_across_window(
+                    guide,
+                    self.convertRect_fromView(window.bounds(), Some(&window)),
+                ),
+                None => guide,
+            };
+        }
         let frame = self.ivars().keyboard_frame.get().and_then(|frame| {
             let window = self.window()?;
             let space = window.windowScene()?.screen().coordinateSpace();
@@ -1791,6 +1798,17 @@ fn guide_in_bounds(guide: CGRect, bounds: CGRect) -> CGRect {
     )
 }
 
+/// The docked keyboard's `guide` with the horizontal span of the `window`,
+/// which a docked keyboard covers. After a navigation transition brings the
+/// surface back, UIKit can leave the guide a screen to the side, at the
+/// right height, and it would seem not to cover the surface at all.
+fn guide_across_window(guide: CGRect, window: CGRect) -> CGRect {
+    CGRect::new(
+        CGPoint::new(window.origin.x, guide.origin.y),
+        CGSize::new(window.size.width, guide.size.height),
+    )
+}
+
 fn docked_guide_inset(bounds: CGRect, guide: CGRect, safe_bottom: f64) -> f32 {
     if guide.size.height > safe_bottom {
         bottom_overlap(bounds, guide)
@@ -1854,6 +1872,14 @@ mod tests {
         assert_eq!(target(inset_keys, 0.0, full), Some(272.0));
         assert_eq!(target(keys, 0.0, safe_area), Some(224.0));
         assert_eq!(target(rect(874.0, 178.0, 874.0, 224.0), 0.0, full), None);
+    }
+
+    #[test]
+    fn docked_guide_left_beside_the_surface_by_a_transition_still_insets_it() {
+        let iphone = rect(0.0, 0.0, 402.0, 874.0);
+        let inset = |guide| docked_guide_inset(iphone, guide_across_window(guide, iphone), 34.0);
+        assert_eq!(inset(rect(402.0, 545.0, 402.0, 329.0)), 329.0);
+        assert_eq!(inset(rect(402.0, 840.0, 402.0, 34.0)), 0.0);
     }
 
     #[test]
