@@ -2763,7 +2763,7 @@ where
 fn the_readers_folds_are_reported_and_a_new_value_folds_the_apps_again() {
     for echo in [false, true] {
         let mut app = start_sized::<FoldsAgain>(FoldsAgainProps { echo }, 400.0, 600.0);
-        app.wait(Duration::from_millis(300)).unwrap();
+        app.wait_for("id:read").unwrap();
         app.press("id:read").unwrap();
         see(&mut app, "Read 10-20");
         // The reader folds lines 0 to 5 too: reported, kept.
@@ -3134,7 +3134,7 @@ fn FoldingOff() -> impl IntoElement {
 #[test]
 fn folds_given_with_folding_off_wait_for_folding_and_a_new_text() {
     let mut app = start_sized::<FoldingOff>((), 400.0, 600.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    app.wait_for("id:read").unwrap();
     app.press("id:read").unwrap();
     see(&mut app, "Read none");
     assert!(app.shows("Changes 0"), "no fold was reported");
@@ -3286,7 +3286,7 @@ fn a_block_moved_across_the_top_line_keeps_it_at_the_top() {
     }
 
     let mut app = start_sized::<Held>((), 400.0, 600.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    wait_top_row(&mut app, "line 50");
     assert_eq!(top_row(&app), "line 50", "placed with the block above it");
     app.press("id:move").unwrap();
     app.wait(Duration::from_millis(300)).unwrap();
@@ -3340,7 +3340,7 @@ fn TypedThenView() -> impl IntoElement {
 #[test]
 fn echoing_typed_text_preserves_its_folds_and_scroll() {
     let mut app = start_sized::<TypedThenView>((), 400.0, 600.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    wait_top_row(&mut app, "alpha 0");
     app.type_text("id:editor", "x").unwrap();
     app.press("id:read").unwrap();
     see(&mut app, "Read \"xalpha 0\" 5-8");
@@ -3411,10 +3411,13 @@ fn SwapAndReveal() -> impl IntoElement {
 fn a_reveal_asked_with_a_new_text_wins_over_the_line_at_the_top() {
     for press in ["id:after-render", "id:in-handler"] {
         let mut app = start_sized::<SwapAndReveal>((), 400.0, 400.0);
-        app.wait(Duration::from_millis(300)).unwrap();
+        wait_top_row(&mut app, "alpha 50");
         assert_eq!(top_row(&app), "alpha 50");
         app.press(press).unwrap();
-        app.wait(Duration::from_millis(300)).unwrap();
+        app.wait_until("line 250 shows", Duration::from_secs(5), |s| {
+            s.texts().iter().any(|t| t.trim() == "beta 250")
+        })
+        .unwrap_or_else(|e| panic!("{press}: {e}"));
         let texts = app.screen().texts();
         assert!(
             texts.iter().any(|t| t.trim() == "beta 250"),
@@ -3478,7 +3481,7 @@ fn FoldKept() -> impl IntoElement {
 #[test]
 fn a_new_text_without_folds_keeps_the_folds_before_its_change() {
     let mut app = start_sized::<FoldKept>((), 400.0, 600.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    app.wait_for("id:fold").unwrap();
     app.press("id:fold").unwrap();
     app.press("id:read").unwrap();
     see(&mut app, "Read 10-20");
@@ -3552,7 +3555,7 @@ fn FoldsReported() -> impl IntoElement {
 #[test]
 fn the_reader_folding_what_a_new_text_unfolded_is_reported() {
     let mut app = start_sized::<FoldsReported>((), 400.0, 600.0);
-    app.wait(Duration::from_millis(300)).unwrap();
+    see(&mut app, "Reported 10-20");
     app.press("id:next").unwrap();
     see(&mut app, "Reported 10-20 | none");
     app.press("id:fold").unwrap();
@@ -4436,7 +4439,7 @@ fn FoldThenEdit() -> impl IntoElement {
 #[test]
 fn set_folds_reports_during_the_call_and_an_edit_moves_the_fold() {
     let mut app = start_sized::<FoldThenEdit>((), 400.0, 400.0);
-    app.wait(Duration::from_millis(100)).unwrap();
+    app.wait_for("id:fold-edit").unwrap();
     app.press("id:fold-edit").unwrap();
     see(&mut app, "1-3 edit 2-4 | 2-4");
 }
