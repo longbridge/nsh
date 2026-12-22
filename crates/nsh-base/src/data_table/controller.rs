@@ -2591,6 +2591,9 @@ fn settle(
 }
 
 #[cfg(test)]
+mod copy_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
