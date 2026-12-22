@@ -296,6 +296,7 @@ impl Ed {
         };
         ed.follow_props();
         ed.follow_composition();
+        ed.follow_layout();
         ed.follow_hooks();
         ed.follow_completion();
         ed.follow_definition();
@@ -505,6 +506,17 @@ impl Ed {
             if ed.composing.with_untracked(|c| *c != composing) {
                 untracked(|| ed.composing.set(composing));
             }
+        });
+    }
+
+    /// Highlights the lines a new layout (a font, wrapping, folds, blocks)
+    /// brings into view without a scroll, which may be past those
+    /// highlighted so far.
+    fn follow_layout(&self) {
+        let ed = self.clone();
+        effect(move || {
+            ed.text_rev.get();
+            untracked(|| ed.schedule_highlight());
         });
     }
 

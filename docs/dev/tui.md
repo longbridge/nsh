@@ -1162,8 +1162,9 @@ Editor, DiffView and TextView code blocks draw their language token colors at th
 ## Text fields
 
 `text_input.rs` keeps one `nsh_core::text_edit::Model` per Input. The core model owns the text, byte selection,
-character/word boundaries, replacement, deletion and undo history. The backend maps the terminal Key scheme to
-those operations and projects text to Cells. `InputValue` updates are accepted only when their edit count is at
+character/word boundaries, replacement, deletion and undo history, and zeroes the text it lets go (an edited or
+replaced text, dropped history, the whole model when the field goes), since a `masked` field holds a password. The
+backend maps the terminal Key scheme to those operations and projects text to Cells. `InputValue` updates are accepted only when their edit count is at
 least the local count; an equal value preserves the selection and undo history. Every local edit reports one
 `ChangeText` with the new count, including when the app has no change listener. Selection events use UTF-16
 positions; Cell columns and model byte offsets are never used as event offsets. Typed insertions and Backspace

@@ -1492,7 +1492,13 @@ impl Dv {
 
     fn bump(&self) {
         self.geo_pending.set(false);
-        self.rev.update(|r| *r += 1);
+        // From the effects that follow the props too, once they are done.
+        untracked(|| self.rev.update(|r| *r += 1));
+    }
+
+    /// The highlighting changed: the rows in view read it again.
+    fn bump_highlighting(&self) {
+        untracked(|| self.hl_rev.update(|r| *r += 1));
     }
 
     /// Keeps the parser and its task alive through prop and view updates.
@@ -1588,7 +1594,7 @@ impl Dv {
             if model_changed {
                 untracked(|| dv.texts_changed());
             } else if syntax_changed {
-                dv.hl_rev.update(|r| *r += 1);
+                dv.bump_highlighting();
             }
             if model_changed || dv.reported.get().is_none() {
                 dv.report_stats();
@@ -1617,7 +1623,7 @@ impl Dv {
         effect(move || {
             let decorations = dv.props.decorations.get();
             if dv.st.borrow_mut().set_decorations(decorations) {
-                dv.hl_rev.update(|r| *r += 1);
+                dv.bump_highlighting();
             }
         });
         let dv = self.clone();
@@ -1630,7 +1636,7 @@ impl Dv {
                 changed
             };
             if changed {
-                dv.hl_rev.update(|r| *r += 1);
+                dv.bump_highlighting();
                 untracked(|| dv.load_syntaxes());
             }
         });

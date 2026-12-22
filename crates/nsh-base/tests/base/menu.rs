@@ -1236,6 +1236,39 @@ fn the_arrow_keys_move_between_enabled_items_and_wrap_around() {
     }
 }
 
+/// A context menu whose trigger the app focuses.
+#[component]
+fn FocusedMenu() -> impl IntoElement {
+    let doc = element_ref();
+    view()
+        .pt(px(100.0))
+        .child(
+            view()
+                .test_id("focus")
+                .size(px(40.0))
+                .on_press(move |_: &()| doc.focus()),
+        )
+        .child(
+            context_menu()
+                .trigger(
+                    view()
+                        .element_ref(&doc)
+                        .focusable(true)
+                        .size(px(40.0))
+                        .child(text("Document")),
+                )
+                .child(menu_item().child(text("Rename"))),
+        )
+}
+
+#[test]
+fn shift_f10_opens_a_context_menu_on_android() {
+    let mut app = start_on(nsh_testing::windowed_root::<FocusedMenu>(), Os::Android);
+    app.app.press("id:focus").unwrap();
+    app.app.press_key("shift+f10").unwrap();
+    app.app.wait_for("Rename").unwrap();
+}
+
 #[test]
 fn escape_gives_the_focus_back_to_a_context_menus_trigger() {
     for os in [Os::Web, Os::Linux] {

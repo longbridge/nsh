@@ -73,7 +73,12 @@ keystroke, a paste, a command, an IME commit. `EditorState::apply_transaction` a
 Positions are ProseMirror's linear positions: a text counts its length, a leaf node one, a node with content its two
 boundaries. Text lengths are UTF-16 code units, as the platforms' text systems and JS count them (texts are stored as
 UTF-8; `model::utf16_to_byte` converts). Commands and the view move by grapheme clusters, never inside one, and never
-split a surrogate pair. A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
+split a surrogate pair. An exception is a Backspace key in a script typed a code point per key (Hebrew,
+Arabic, the Indic scripts from Devanagari to Sinhala, Thai, Lao, Tibetan, Myanmar, Khmer): it takes the
+code point before the caret alone (a vowel sign, a virama, the last letter of a conjunct) and leaves the
+rest of the cluster (`backspace_code_point`). What it leaves of a conjunct can join the consonant after the
+caret, and the caret is then inside that cluster. A deletion replayed from the sink still takes whole
+clusters. A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
 line wrap or a bidi boundary the caret shows. Positions shift with every change: anything that must outlive edits
 (comments, anchors, collaboration) keeps an id in a node's attributes or a mark, never a position, or maps its
 positions through each transaction's `mapping`.

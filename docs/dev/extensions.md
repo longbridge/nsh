@@ -119,6 +119,12 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
   packages, verifies it with the extension roots, checks `host`, `api` against the shipped (or running OTA) app's,
   `min_runtime`, capabilities; the chosen ones go to the engine as code entries `ext/<id>.js` (the chunk table, with a
   wider name rule) and their assets under `asset:/ext/<id>/…` (`AssetBase::Directories`).
+  Android reads its resources from the APK, so its launcher does the steps itself (`package.rs`, `extensions`): the
+  shipped `.nshpkg` files are copied to the cache directory once per install of the APK, and `NshView` looks
+  `ext/<id>/…` up in the extensions' directories before the app's assets.
+  Extensions installed at run time reach it through `MountSink::installed_extension_assets`, before the commit of the
+  turn that installed them; their directories come first, and the images of
+  extensions decoded so far are forgotten, as an upgraded one's have the same URIs.
 - `Extensions.activate(api)` imports each and calls its `activate` in a fixed order (by id), each in its own try: one
   that throws is reported and failed, the others run. The app decides when (after its registries exist), or never. If
   `activate(api)` returns a cleanup function (`() => void | Promise<void>`), `nsh/extensions` keeps it for runtime

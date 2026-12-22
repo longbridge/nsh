@@ -37,6 +37,11 @@ import android.view.ViewParent;
  * order. At the first or last stop they yield to Android's own focus and
  * default handling instead of wrapping, so an app never traps Tab.
  *
+ * <p>The Menu key and Shift+F10, when nothing in the app took them, ask
+ * the focused managed view for its context menu
+ * ({@link Mounter#contextKey}), as on Windows, Linux and the web. Where
+ * no view around it listens, Android gets the key.
+ *
  * <p>While no view of the app has the focus (the window's own root holds
  * it: at launch, and on the first key after a tap), an unmodified arrow key
  * that nothing in the app took and that Android has nowhere else to take
@@ -58,10 +63,10 @@ final class KeyDispatch {
     private final int fallback;
     /**
      * The keys whose press moved the managed focus (Tab, or an arrow into
-     * the app), by code: their releases are consumed too. Another key
-     * pressed meanwhile leaves them be.
+     * the app) or opened a context menu, by code: their releases are
+     * consumed too. Another key pressed meanwhile leaves them be.
      */
-    private final SparseBooleanArray moved = new SparseBooleanArray();
+    private final SparseBooleanArray taken = new SparseBooleanArray();
     /** A down reached native handling: the view whose pressed state a captured repeat/up must cancel. */
     private final SparseArray<View> nativeDown = new SparseArray<>();
     /** A native press already cancelled while its key stayed held: its real up is cancelled too. */
@@ -85,7 +90,7 @@ final class KeyDispatch {
                 // A fresh press: any lost release state of this code is stale.
                 nativeDown.remove(e.getKeyCode());
                 nativeCancelled.remove(e.getKeyCode());
-                moved.delete(e.getKeyCode());
+                taken.delete(e.getKeyCode());
                 if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
                     back.press(e.getDownTime());
                     backDown = new KeyEvent(e);
@@ -101,8 +106,15 @@ final class KeyDispatch {
             View focus = focus();
             int code = e.getKeyCode();
             if (isTab(e) && mounter.moveFocus(root, focus, !e.isShiftPressed())) {
-                moved.put(code, true);
+                taken.put(code, true);
                 return true;
+            }
+            if (asksContextMenu(e) && mounter.keyNode(focus, fallback) > 0) {
+                // A held key asks once; its repeats are part of the press.
+                if (e.getRepeatCount() > 0 ? taken.get(code) : mounter.contextKey(root, focus, e.getMetaState())) {
+                    taken.put(code, true);
+                    return true;
+                }
             }
             // An arrow with nothing of the app focused that Android has
             // nowhere else to take: its search from the window's root finds
@@ -111,13 +123,13 @@ final class KeyDispatch {
             if (ArrowEntry.enters(code, e.hasNoModifiers(), focus == null || focus == root,
                     () -> elsewhere(ArrowEntry.direction(code)))
                     && mounter.enterFocus(root)) {
-                moved.put(code, true);
+                taken.put(code, true);
                 return true;
             }
             // Not a move (a held arrow's repeat moves the focus Android's
             // way), or a Tab the stops yielded at an end: its release
             // belongs to Android too, not to an earlier move of this press.
-            moved.delete(code);
+            taken.delete(code);
             nativeCancelled.remove(e.getKeyCode());
             if (focus != null && focus != root && mounter.keyNode(focus, fallback) > 1
                     && nativeDown.get(e.getKeyCode()) == null) {
@@ -151,9 +163,9 @@ final class KeyDispatch {
             cancelNative(cancelled, e);
             return true;
         }
-        boolean movedFocus = moved.get(e.getKeyCode());
-        moved.delete(e.getKeyCode());
-        boolean result = consumed || movedFocus;
+        boolean wasTaken = taken.get(e.getKeyCode());
+        taken.delete(e.getKeyCode());
+        boolean result = consumed || wasTaken;
         View nativeView = nativeDown.get(e.getKeyCode());
         if (nativeView != null) {
             nativeDown.remove(e.getKeyCode());
@@ -219,7 +231,7 @@ final class KeyDispatch {
 
     /** The window lost its focus or goes away: no held key has a release here. */
     void focusLost() {
-        moved.clear();
+        taken.clear();
         nativeDown.clear();
         nativeCancelled.clear();
         back.reset();
@@ -299,6 +311,13 @@ final class KeyDispatch {
         return Native.keyDown(mounter.handle(), code, unicode, text, meta, scan,
                 e.getEventTime(), e.getRepeatCount() > 0, editing, node, fallback,
                 mounter.control(node), prevented, raw);
+    }
+
+    /** The Menu key or Shift+F10 ({@code nsh_core::input::opens_context_menu}). */
+    private static boolean asksContextMenu(KeyEvent e) {
+        if (e.isCtrlPressed() || e.isAltPressed() || e.isMetaPressed()) return false;
+        return e.getKeyCode() == KeyEvent.KEYCODE_MENU
+                || (e.getKeyCode() == KeyEvent.KEYCODE_F10 && e.isShiftPressed());
     }
 
     /** Plain Tab or Shift+Tab: the app's focus traversal, not Ctrl/Alt/Meta + Tab. */

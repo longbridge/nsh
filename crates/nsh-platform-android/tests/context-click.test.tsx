@@ -43,3 +43,30 @@ test("a right click opens a ContextMenu's system menu, which is chosen from", as
   await app.chooseMenuItem("Star");
   await app.waitFor("text:chose star");
 });
+
+test("Shift+F10 on a focused view tells the listener around it, with no pointer, at its bottom-start corner", async () => {
+  const app = await open("./ContextClick.tsx");
+  // Tab: the listener takes presses, so it is the first stop, then the child in it.
+  await app.keyboard.press("tab");
+  await app.keyboard.press("tab");
+  await app.keyboard.press("shift+f10");
+  await app.waitFor("text:listener menu null 0");
+  expect(app.texts().some((t) => t.includes("pressed"))).toBe(false);
+});
+
+test("Shift+F10 in a text field is the field's", async () => {
+  const app = await open("./ContextClick.tsx");
+  await app.press("id:field");
+  await app.keyboard.press("shift+f10");
+  await app.wait(500);
+  expect(app.texts().some((t) => t.includes("listener"))).toBe(false);
+});
+
+test("Shift+F10 on a focused ContextMenu trigger opens its system menu, which is chosen from", async () => {
+  const app = await open("./ContextKey.tsx");
+  await app.keyboard.press("tab");
+  await app.waitFor("text:note focused");
+  await app.keyboard.press("shift+f10");
+  await app.chooseMenuItem("Star");
+  await app.waitFor("text:chose star");
+});
