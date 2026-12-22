@@ -712,6 +712,15 @@ final class ModalHost {
             return handled;
         }
 
+        /** As {@link NshView#dispatchGenericMotionEvent}. */
+        @Override
+        public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+            if (mounter.wheel(this, e)) return true;
+            boolean handled = super.dispatchGenericMotionEvent(e);
+            mounter.wheelDispatched(e, handled);
+            return handled;
+        }
+
         @Override
         public boolean dispatchKeyEvent(KeyEvent e) {
             return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);

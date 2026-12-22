@@ -420,6 +420,28 @@ final class Native {
             int modifiers, int pointer);
 
     /**
+     * Which view hears a mouse wheel as {@code onWheel} ({@code nsh_core::input::WheelLatch}): {@code views} from the
+     * one under the pointer outwards, {@code kinds} 1 listens, 2 scrolls natively, {@code pan} the
+     * {@code panActivation} of the first that listens ({@link Mounter#panActivation}) or null; {@code alive}: the view
+     * that took the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
+     * never), along {@code scrolledHorizontal}. Returns the view, plus {@link #WHEEL_TAKEN} when it takes the wheel
+     * and nothing scrolls; -1 for none.
+     */
+    static native long wheelTarget(long handle, int[] views, int[] kinds, float[] pan, boolean horizontal,
+            boolean control, boolean alive, boolean scrolledHorizontal, long scrolled, long time);
+
+    /** See {@link #wheelTarget}. */
+    static final long WHEEL_TAKEN = 1L << 32;
+
+    /**
+     * {@code onWheel} of view {@code id}: the wheel turned by {@code dx}, {@code dy} notches (positive toward the
+     * end) at ({@code x}, {@code y}) in it and at ({@code pageX}, {@code pageY}) in its root view (dp);
+     * {@code modifiers} as {@link #mouse}'s.
+     */
+    static native void wheel(long handle, int id, float x, float y, float pageX, float pageY, float dx, float dy,
+            int modifiers);
+
+    /**
      * Press event {@code kind} ({@code onPress}, {@code onLongPress}, {@code onPressDown},
      * {@code onPressUp}) of node {@code id}: the touch at ({@code x}, {@code y}) in the pressed
      * view and at ({@code pageX}, {@code pageY}) in its root view (dp); {@code modifiers} as

@@ -4448,6 +4448,122 @@ final class Mounter {
                 (x - pageAt[0]) / d, (y - pageAt[1]) / d, modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
     }
 
+    // --- Mouse wheels --------------------------------------------------------
+
+    /** The view that took the last wheel as {@code onWheel}, and its id then (views are reused). */
+    private View wheelTaker;
+    private int wheelTakerId;
+    /** When a native view last scrolled by the wheel (ms), and along which axis. */
+    private long wheelScrolled = -1;
+    private boolean wheelScrolledHorizontal;
+
+    /**
+     * At a root (the surface, a modal), before it dispatches {@code e}: a mouse wheel turned over a view that listens
+     * to {@code onWheel}, or over a view inside one, tells it. Returns whether that view takes the wheel, so nothing
+     * scrolls; {@link #wheelDispatched} hears what the views did with the others.
+     */
+    boolean wheel(View root, android.view.MotionEvent e) {
+        long handle = handle();
+        if (handle == 0 || !isWheel(e)) return false;
+        // Android's axes: up and right are positive.
+        float dx = e.getAxisValue(android.view.MotionEvent.AXIS_HSCROLL);
+        float dy = -e.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL);
+        if (dx == 0 && dy == 0) return false;
+        View under = TouchTracker.deepest(root, e.getX(), e.getY());
+        int count = 0;
+        for (View v = under; v != null; v = outer(v, root)) if (v instanceof Node) count++;
+        int[] ids = new int[count], kinds = new int[count];
+        View[] views = new View[count];
+        float[] pan = null;
+        boolean listener = false;
+        int i = 0;
+        for (View v = under; v != null; v = outer(v, root)) {
+            if (!(v instanceof Node)) continue;
+            views[i] = v;
+            ids[i] = ((Node) v).nodeId();
+            if (scrollsItself(v, v == under)) kinds[i] |= 2;
+            if (wants(ids[i], Native.WHEEL)) {
+                kinds[i] |= 1;
+                if (!listener) pan = panActivation(ids[i]);
+                listener = true;
+            }
+            i++;
+        }
+        boolean alive = wheelTaker != null && wheelTaker.isShown() && wheelTaker.getRootView() == root.getRootView()
+                && ((Node) wheelTaker).nodeId() == wheelTakerId && wants(wheelTakerId, Native.WHEEL);
+        if (!alive) wheelTaker = null;
+        // Nobody listens: the scroll views' alone.
+        if (!listener && !alive) return false;
+        boolean horizontal = wheelHorizontal(e);
+        long to = Native.wheelTarget(handle, ids, kinds, pan, horizontal,
+                (e.getMetaState() & android.view.KeyEvent.META_CTRL_ON) != 0, alive,
+                wheelScrolledHorizontal, wheelScrolled, e.getEventTime());
+        if (to < 0) return false;
+        int id = (int) to;
+        boolean takes = (to & Native.WHEEL_TAKEN) != 0;
+        View v = alive && wheelTakerId == id ? wheelTaker : null;
+        for (int j = 0; j < count && v == null; j++) if (ids[j] == id) v = views[j];
+        if (v == null) return false;
+        wheelTaker = takes ? v : null;
+        wheelTakerId = id;
+        // As a hover's: in the view, and in the surface or the window of the modal the view is in.
+        View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
+        int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
+        v.getLocationOnScreen(at);
+        page.getLocationOnScreen(pageAt);
+        root.getLocationOnScreen(rootAt);
+        float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
+        Native.wheel(handle, id, (x - at[0]) / d, (y - at[1]) / d, (x - pageAt[0]) / d, (y - pageAt[1]) / d, dx, dy,
+                modifiers(e.getMetaState()));
+        return takes;
+    }
+
+    /** The views under the root got the wheel {@code e}: {@code handled} when one of them scrolled by it. */
+    void wheelDispatched(android.view.MotionEvent e, boolean handled) {
+        if (!handled || !isWheel(e)) return;
+        wheelScrolled = e.getEventTime();
+        wheelScrolledHorizontal = wheelHorizontal(e);
+    }
+
+    /** A mouse wheel, not a rotary encoder (a watch's crown), which goes to the focused view. */
+    private static boolean isWheel(android.view.MotionEvent e) {
+        return e.getActionMasked() == android.view.MotionEvent.ACTION_SCROLL
+                && e.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER);
+    }
+
+    /** Whether the scroll views take the wheel {@code e} sideways: Shift turns a vertical one. */
+    private static boolean wheelHorizontal(android.view.MotionEvent e) {
+        float dx = Math.abs(e.getAxisValue(android.view.MotionEvent.AXIS_HSCROLL));
+        float dy = Math.abs(e.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL));
+        return dx > dy || (dx == 0 && (e.getMetaState() & android.view.KeyEvent.META_SHIFT_ON) != 0);
+    }
+
+    private static View outer(View v, View root) {
+        ViewParent p = v.getParent();
+        return v != root && p instanceof View ? (View) p : null;
+    }
+
+    /**
+     * Whether {@code v} scrolls by a wheel over it: a scroll view, a multiline field and, where the pointer is on its
+     * own content ({@code under}), a web view or a native component that scrolls.
+     */
+    private static boolean scrollsItself(View v, boolean under) {
+        if (v instanceof ScrollBox) return true;
+        if (v instanceof InputBox) return ((InputBox) v).multiline();
+        return under && (v instanceof WebBox || (v instanceof ComponentBox && hostsScroll(v)));
+    }
+
+    private static boolean hostsScroll(View v) {
+        if (v.canScrollVertically(1) || v.canScrollVertically(-1) || v.canScrollHorizontally(1)
+                || v.canScrollHorizontally(-1)) return true;
+        if (!(v instanceof ViewGroup)) return false;
+        ViewGroup g = (ViewGroup) v;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            if (!(g.getChildAt(i) instanceof Node) && hostsScroll(g.getChildAt(i))) return true;
+        }
+        return false;
+    }
+
     /**
      * The keyboard asks for the context menu of {@code focus}, the focused view of the window {@code window} is the
      * root of: the nearest view from it outwards that listens to {@code onContextMenu} hears it, with no pointer, at
