@@ -1141,8 +1141,17 @@ fn presented(
                 Points::ZERO
             }
         };
+        // A list as wide as the trigger, unless the app's popup style
+        // sets a width (`gpui-component`'s `menu_width`, or `auto()` for
+        // its widest option); a calendar at least that wide. Set before
+        // the part takes the app's style, which then wins (#7287).
+        let sized = overlay()
+            .when(fit, |p| p.min_w(move || Length::from(least())))
+            .when(!fit, |p| {
+                p.w(move || Length::from(width.get().unwrap_or_default()))
+            });
         let popup = popup
-            .part(overlay())
+            .part(sized)
             // The trigger itself: in a TSX app the app's element, whose
             // box is what shows (not the slot's view, which a column
             // stretches).
@@ -1151,13 +1160,6 @@ fn presented(
             .align(frame.align)
             .offset(frame.offset)
             .margin(frame.margin)
-            // A list as wide as the trigger, unless the app's popup style
-            // sets a width (`gpui-component`'s `menu_width`); a calendar
-            // at least that wide.
-            .when(fit, |p| p.min_w(move || Length::from(least())))
-            .when(!fit, |p| {
-                p.w(move || Length::from(width.get().unwrap_or_default()))
-            })
             // A view inside over the trigger (a select's selected item);
             // on a side of it while there is none.
             .when_some(cover, |p, cover| {

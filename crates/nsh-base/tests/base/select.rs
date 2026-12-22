@@ -2614,3 +2614,54 @@ fn on_position_does_not_fire_in_sheet_presentation() {
     app.wait_for("text:Pos: Bottom 20,70 160x90 avail=390x774 held=true")
         .unwrap();
 }
+
+const WIDE: &str = "A much longer title than the trigger";
+
+/// #7287: a select whose popup is `w(auto())` on a 60 pt trigger.
+#[component]
+fn AutoWidthSelect() -> impl IntoElement {
+    view().flex_row().p_4().child(
+        select()
+            .items(|| vec![SelectItem::new("s", "S"), SelectItem::new("long", WIDE)])
+            .value(|| Some(SharedString::from("s")))
+            .default_open(true)
+            .accessibility_label("Size")
+            .popup_style(|s| s.w(auto()))
+            .trigger(view().w(px(60.0)).h(px(30.0)).child(text("S"))),
+    )
+}
+
+#[test]
+fn an_auto_width_list_is_as_wide_as_its_widest_option() {
+    for os in [Os::Windows, Os::MacOs, Os::Linux] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1000.0), px(700.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<AutoWidthSelect>())
+        };
+        config.environment.os = os;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        app.wait_for(&format!("role:option[{WIDE}]")).unwrap();
+        app.idle(Duration::from_millis(400)).unwrap();
+        let screen = app.screen();
+        let list = screen.layout("role:listbox").unwrap().unwrap().bounds;
+        let row = screen
+            .layout(&format!("role:option[{WIDE}]"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        // The title alone is about 278 pt wide (the issue's measure).
+        assert!(
+            list.size.width.0 > 250.0,
+            "{os:?}: the list fits the title: {list:?}"
+        );
+        assert!(
+            row.size.height.0 < 40.0,
+            "{os:?}: the long option stays on one line: {row:?}"
+        );
+        assert!(
+            row.origin.x.0 + row.size.width.0 <= list.origin.x.0 + list.size.width.0 + 0.5,
+            "{os:?}: the row is in the list: {row:?} {list:?}"
+        );
+    }
+}
