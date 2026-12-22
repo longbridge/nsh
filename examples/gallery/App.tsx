@@ -220,7 +220,9 @@ function DemoRow(props: { demo: DemoEntry; first: boolean }) {
 
 function Home() {
   return (
-    <NavPage title="Gallery" {...header} headerLargeTitle headerRight={<Toggles bar />} header={<PageHeader title="Gallery" root right={<Toggles />} />}>
+    // iOS 26 draws the large title under the bar's background, so the bar is
+    // clear at rest, over the page's same color, and filled once scrolled.
+    <NavPage title="Gallery" {...header} headerLargeTitle headerTransparent={platform.os === "ios"} headerBackgroundOnScroll headerRight={<Toggles bar />} header={<PageHeader title="Gallery" root right={<Toggles />} />}>
       <Scroll style={{ flex: 1, backgroundColor: colors.background }}>
         <View style={{ paddingTop: 12, paddingBottom: 40, gap: 28 }}>
           <Banner />
