@@ -521,7 +521,8 @@ impl Ed {
     }
 
     pub(crate) fn apply_pending_value(&self) {
-        self.apply_value(self.props.value.__get_pending());
+        let value = self.props.value.__take_pending();
+        self.apply_value(value);
     }
 
     fn apply_value(&self, value: Option<SharedString>) {

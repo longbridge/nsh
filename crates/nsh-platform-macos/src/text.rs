@@ -1492,8 +1492,14 @@ fn prepare_options(
     let max_line_height = lh.max(tallest);
     let string = engine.attributed_string_with_tallest(text, alignments, indent, tallest);
     let attributed: &CFAttributedString = &string;
-    // SAFETY: a valid attributed string.
-    let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    // The framesetter typesets with this typesetter. One made from the
+    // string shapes it for itself and again for the typesetter it hands
+    // out ([`Prepared::typesetter`], which `numberOfLines` and truncation
+    // ask for): a label whose value changes shaped every value twice.
+    // SAFETY: a valid attributed string; a valid typesetter.
+    let framesetter = unsafe {
+        CTFramesetter::with_typesetter(&CTTypesetter::with_attributed_string(attributed))
+    };
     let strut_style = text.paragraph_strut_or_first();
     let (strut_up, may_undermeasure_last_line) = if lh > 0.0 {
         let strut_font = engine.fonts.get(&strut_style);

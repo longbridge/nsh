@@ -1186,8 +1186,10 @@ mod tests {
             .expect("shifts and padding corpus entry");
         let units: Vec<u16> = t.text.encode_utf16().collect();
         let needle: Vec<u16> = "Water is ".encode_utf16().collect();
-        let first_cut = (MIN_UNITS..units.len())
-            .find(|&at| is_cut(&units, &t.spans, false, at))
+        let first_cut = paragraphs(&units)
+            .into_iter()
+            .map(|(_, _, end)| end as usize)
+            .find(|at| (MIN_UNITS..units.len()).contains(at))
             .expect("a paragraph boundary past MIN_UNITS");
         let unshifted_tail_end = (first_cut..units.len().saturating_sub(needle.len()))
             .find(|&at| units[at..].starts_with(&needle))

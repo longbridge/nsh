@@ -665,3 +665,48 @@ fn disabled_time_field_does_not_commit_on_blur_or_keep_pending_digit() {
     assert!(app.screen().shows("15"));
     assert_eq!(log(&app), "01:30:00 02:30:00 09:15:00");
 }
+
+/// A field at midnight with seconds on a 12-hour clock that keeps its own
+/// time.
+#[component]
+fn Midnight() -> impl IntoElement {
+    view().child(
+        time_field()
+            .accessibility_label("Alarm")
+            .precision(TimePrecision::Second)
+            .hour_cycle(HourCycle::H12),
+    )
+}
+
+/// A key that reaches the native input before the field's correction does:
+/// the platform drops the correction (it is based on fewer edits than the
+/// user made), so the edit is on the text the input still holds, not on the
+/// one the field sent (#7306).
+#[test]
+fn a_key_typed_before_the_correction_arrives_is_read_alone() {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<Midnight>());
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("label:Alarm").unwrap();
+    app.type_text("label:Alarm", "09").unwrap();
+    app.settle();
+    let holds = |app: &Headless| {
+        app.screen()
+            .input_field_text("label:Alarm")
+            .unwrap()
+            .map(str::to_owned)
+    };
+    assert_eq!(holds(&app).as_deref(), Some("09:00:00 AM"));
+
+    // The input still had "12:00:00 AM" and the two keys when "0" came.
+    let id = app.screen().id("label:Alarm").unwrap();
+    app.engine().control().dispatch_event(
+        id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "12:00:00 AM090".into(),
+            count: 1000,
+        },
+    );
+    app.settle();
+    assert_eq!(holds(&app).as_deref(), Some("09:00:00 AM"));
+}

@@ -293,10 +293,7 @@ export function ToggleDemo() {
             padding: inset,
             borderRadius: 9,
             borderCurve: "continuous",
-            borderWidth: 1,
-            borderColor: colors.border,
-            backgroundColor: colors.inset,
-            boxShadow: finish.track.boxShadow,
+            backgroundColor: colors.well,
           }}
         >
           {/* The thumb, in points: a terminal's Cells show the selected toggle as its own band instead. */}
@@ -350,13 +347,13 @@ export function ToggleDemo() {
           }
         }}
         style={{ flexDirection: "row", alignItems: "center", gap: 6, height: terminal ? undefined : pointer ? 28 : 36, paddingHorizontal: 8, borderRadius: 8, borderWidth: 1, borderColor: "transparent", ...transition() }}
-        pressedStyle={{ backgroundColor: alpha(colors.accent, 0.12), borderColor: alpha(colors.accent, 0.3) }}
+        pressedStyle={{ backgroundColor: alpha(colors.text, 0.08), borderColor: alpha(colors.text, 0.3) }}
         hoverStyle={props.on ? undefined : hovered()}
         focusVisibleStyle={focusRing(1)}
       >
         {/* A terminal's star is a glyph, filled when on. */}
         <If when={terminal}>
-          <Text style={{ color: props.on ? colors.accent : colors.muted }}>{props.on ? "★" : "☆"}</Text>
+          <Text style={{ color: props.on ? colors.text : colors.muted }}>{props.on ? "★" : "☆"}</Text>
         </If>
         <View style={{ display: terminal ? "none" : "flex", width: side, height: side, alignItems: "center", justifyContent: "center" }}>
           <View
