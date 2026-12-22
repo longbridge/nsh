@@ -1960,6 +1960,11 @@ impl Hosted for WebUnavailable {
 }
 
 #[cfg(test)]
+pub(crate) fn component_item_for_test(component: Box<dyn NativeComponent>) -> Rc<dyn Hosted> {
+    Rc::new(tests::item(Some(component)))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2307,7 +2312,7 @@ mod tests {
         }
     }
 
-    fn item(component: Option<Box<dyn NativeComponent>>) -> ComponentItem {
+    pub(super) fn item(component: Option<Box<dyn NativeComponent>>) -> ComponentItem {
         ComponentItem {
             surface: Weak::new(),
             id: 1,
