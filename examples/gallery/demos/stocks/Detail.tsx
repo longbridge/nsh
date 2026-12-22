@@ -180,7 +180,8 @@ const horizons = [5, 20, 60, 120];
 
 /**
  * Ranges over 5 to 120 days as dumbbells (low → high), the last price a
- * line across them and the previous close dashed.
+ * line across them and the previous close dashed. The lows and the highs are
+ * columns on either side, so no line crosses a figure.
  */
 function Ranges(props: { market: Market; stock: Stock }) {
   const rows = computed(() => {
@@ -224,18 +225,21 @@ function Ranges(props: { market: Market; stock: Stock }) {
   return (
     <Block title="Ranges" note="low → high · each second">
       <Canvas
-        style={{ height: horizons.length * 34 + 16 }}
+        style={{ height: horizons.length * 28 + 18 }}
         accessibilityLabel="Price ranges"
         draw={(cx, { width }) => {
           const r = rows();
           const q = untracked(() => props.stock.quote());
           const lo = Math.min(...r.map((x) => x.lo)), hi = Math.max(...r.map((x) => x.hi));
-          const left = 40, right = 6;
-          const X = (v: number) => left + ((v - lo) / (hi - lo || 1)) * (width - left - right);
           cx.font = "11px system-ui";
+          const wide = (figures: number[]) => Math.max(...figures.map((v) => cx.measureText(price(v, props.stock)).width));
+          // Past the days, the low's column and the dot's radius; short of the high's column.
+          const lows = 32 + wide(r.map((x) => x.lo));
+          const left = lows + 14, right = wide(r.map((x) => x.hi)) + 14;
+          const X = (v: number) => left + ((v - lo) / (hi - lo || 1)) * (width - left - right);
           cx.textBaseline = "middle";
           r.forEach((row, i) => {
-            const y = 10 + i * 34;
+            const y = 14 + i * 28;
             cx.fillStyle = colors.muted;
             cx.textAlign = "left";
             cx.fillText(`${row.n}d`, 0, y);
@@ -253,15 +257,11 @@ function Ranges(props: { market: Market; stock: Stock }) {
               cx.fill();
             }
             cx.fillStyle = colors.faint;
-            cx.textAlign = "left";
-            cx.fillText(price(row.lo, props.stock), X(row.lo) - 4, y + 13);
-            // Past the high's dot where there is room, so a short range's two prices never meet; else under it.
-            const hiLabel = price(row.hi, props.stock);
-            const beside = X(row.hi) + 10 + cx.measureText(hiLabel).width <= width;
-            cx.textAlign = beside ? "left" : "right";
-            cx.fillText(hiLabel, beside ? X(row.hi) + 10 : X(row.hi) + 4, beside ? y : y + 13);
+            cx.textAlign = "right";
+            cx.fillText(price(row.lo, props.stock), lows, y);
+            cx.fillText(price(row.hi, props.stock), width, y);
           });
-          const bottom = horizons.length * 34;
+          const bottom = horizons.length * 28;
           cx.strokeStyle = colors.faint;
           cx.lineWidth = 1;
           cx.setLineDash([3, 4]);
@@ -278,7 +278,7 @@ function Ranges(props: { market: Market; stock: Stock }) {
           cx.stroke();
           cx.fillStyle = colors.accent;
           cx.textAlign = "center";
-          cx.fillText(`last ${price(q.last, props.stock)}`, Math.max(left + 30, Math.min(width - 40, X(q.last))), bottom + 8);
+          cx.fillText(`last ${price(q.last, props.stock)}`, Math.max(30, Math.min(width - 30, X(q.last))), bottom + 10);
         }}
       />
     </Block>
