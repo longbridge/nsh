@@ -2586,6 +2586,7 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
         return false;
     };
     let plain = !(drawn.paints_selection_inline() && drawn.shows_selection())
+        && !state.clips_background_to_text()
         && state.anim().color.is_none()
         && state.live.as_ref().and_then(|l| l.text_color()).is_none();
     if !plain || !raster::show(layer, &raster) {
@@ -2653,7 +2654,39 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         .paints_selection_inline()
         .then(|| drawn.selected_range())
         .flatten();
+    if let Some((background, gradients)) = state.text_background() {
+        let size = CGSize::new(
+            state.frame.size.width.0 as CGFloat,
+            state.frame.size.height.0 as CGFloat,
+        );
+        paint_clipped_background(cx, text, drawn.content, background, gradients, size);
+    }
     paint(cx, &drawn.text, text, drawn.content, selected, color);
+}
+
+/// `backgroundClip: "text"`: paints the view's background (a box of
+/// `size`) inside the glyphs of `text`, laid out in `content`, under them.
+fn paint_clipped_background(
+    cx: &CGContext,
+    text: &CoreTextLayout,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    background: Color,
+    gradients: &[nsh_core::Gradient],
+    size: CGSize,
+) {
+    use nsh_platform_apple::background_clip;
+    let space = background_clip::text_to_view(CGRect::new(
+        CGPoint::new(content.origin.x.0 as CGFloat, content.origin.y.0 as CGFloat),
+        CGSize::new(
+            content.size.width.0 as CGFloat,
+            content.size.height.0 as CGFloat,
+        ),
+    ));
+    let glyphs = CGMutablePath::new();
+    for line in &text.lines {
+        background_clip::add_line_glyphs(&glyphs, &line.line, line.origin, space);
+    }
+    background_clip::paint(cx, &glyphs, background, gradients, size);
 }
 
 /// Removes `view`'s selection highlight layer without touching its text glyphs.

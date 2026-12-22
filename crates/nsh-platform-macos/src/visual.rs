@@ -615,9 +615,10 @@ pub(crate) fn opaque_background(background: Color, style: &ViewStyle, text: bool
     opaque(background)
         || (!text
             && style.effects.as_ref().is_some_and(|e| {
-                e.background_images
-                    .iter()
-                    .any(|g| g.stops.iter().all(|stop| opaque(stop.color)))
+                !e.background_clip_text
+                    && e.background_images
+                        .iter()
+                        .any(|g| g.stops.iter().all(|stop| opaque(stop.color)))
             }))
 }
 
@@ -811,6 +812,9 @@ impl Visual {
         let style = state.style();
         let text = kind == crate::decor::Kind::Text;
         let effects = style.effects.as_deref();
+        // `backgroundClip: "text"`: the gradients paint inside the text's
+        // glyphs (`text::paint`), not over the box.
+        let box_gradients = !text && !effects.is_some_and(|e| e.background_clip_text);
         self.set_foreground_blur(Some(view), layer, style, kind);
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
@@ -824,7 +828,7 @@ impl Visual {
         // An opaque fill or gradient (both above the shadows) hides the box.
         // (Text views draw no gradient layers.)
         let covered = filled
-            || !text
+            || box_gradients
                 && effects.is_some_and(|e| {
                     e.background_images
                         .iter()
@@ -838,10 +842,10 @@ impl Visual {
         let glass_layer = view.glass_layer();
         let paint = glass_layer.as_deref().unwrap_or(layer);
         self.set_insets(paint, inner, local, radii, border);
-        let gradients = if text {
-            &[][..]
-        } else {
+        let gradients = if box_gradients {
             effects.map_or(&[][..], |e| &e.background_images[..])
+        } else {
+            &[][..]
         };
         self.set_gradients(paint, gradients, local, radii);
         self.set_outline(layer, style, local, radii);
