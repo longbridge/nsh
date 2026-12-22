@@ -343,8 +343,9 @@ when you export and reimport Markdown.
 Adjacent lists stay separate when you export and reimport Markdown. Each ordered list keeps its starting number.
 For example, RichEditor can start one list with `1.` and the next with `5)`.
 
-RichEditor writes backticks in a code block's language as `&#96;` in Markdown.
-When you import it again, the block keeps its language and the following text stays outside the block.
+RichEditor writes backticks and ASCII whitespace in a code block's language as character references in Markdown.
+For example, it writes `Objective C` as `Objective&#32;C` and a backtick as `&#96;`.
+When you import the Markdown again, the block keeps its full language and the code stays unchanged.
 
 ## Commands
 

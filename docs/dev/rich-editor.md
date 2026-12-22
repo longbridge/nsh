@@ -33,8 +33,8 @@ A blank line there would end the item.
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
 and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
 
-The Markdown writer uses backtick fences for code blocks. When a language contains a backtick, the writer uses
-character references to keep the language in one token without changing the fence or the code.
+The Markdown writer uses backtick fences for code blocks. It writes backticks and ASCII whitespace in a
+language as character references. This keeps the language in one token and line endings out of the code.
 
 At the start of a paragraph line, the writer encodes the first space or tab as `&#32;` or `&#9;`.
 The reference prevents Markdown from consuming the indentation or starting a new block. The same rule

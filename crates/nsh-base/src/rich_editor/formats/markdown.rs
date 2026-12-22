@@ -2,7 +2,8 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
-//! Backticks in a code block's language are written as character references.
+//! Backticks and ASCII whitespace in a code block's language are written as
+//! character references.
 //! A character reference keeps the first space or tab on a paragraph
 //! line from turning its indentation into block syntax.
 //! A URL in a link label keeps the enclosing link's destination and title.
@@ -1336,7 +1337,7 @@ fn heading_needs_references(text: &str, level: u64) -> bool {
 /// splits off the language before decoding escapes and references, so
 /// keep whitespace in that token and protect literal escapes too.
 fn code_language(lang: &str) -> Cow<'_, str> {
-    if !lang.contains('`') {
+    if !lang.bytes().any(|b| b == b'`' || b.is_ascii_whitespace()) {
         return Cow::Borrowed(lang);
     }
     let mut out = String::with_capacity(lang.len() + 4);
@@ -1678,6 +1679,43 @@ mod tests {
             doc.child(0).attrs().get("language"),
             Some(&Value::from("a\\`&copy; b"))
         );
+    }
+
+    #[test]
+    fn whitespace_in_code_languages_stays_in_one_token() {
+        for (encoded, lang) in [
+            ("Objective&#32;C", "Objective C"),
+            ("&#9;one&#9;two&#32;", "\tone\ttwo "),
+            ("&#32;", " "),
+            ("a&#12;b", "a\x0cb"),
+            ("a&#92;*&#32;&#38;copy;", "a\\* &copy;"),
+        ] {
+            let md = format!("```{encoded}\nhello\n```\n");
+            let (doc, out) = round_trip(&md);
+            assert_eq!(
+                doc.child(0).attrs().get("language"),
+                Some(&Value::from(lang))
+            );
+            assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn line_endings_in_code_languages_stay_out_of_the_code() {
+        for (encoded, lang) in [
+            ("a&#10;b", "a\nb"),
+            ("a&#13;b", "a\rb"),
+            ("a&#13;&#10;b", "a\r\nb"),
+        ] {
+            let md = format!("~~~{encoded}\nhello\n~~~\n\n# After\n");
+            let (doc, _) = round_trip(&md);
+            assert_eq!(
+                doc.child(0).attrs().get("language"),
+                Some(&Value::from(lang))
+            );
+            assert_eq!(doc.child(0).text_content(), "hello");
+            assert_eq!(doc.child(1).ty().name(), "heading");
+        }
     }
 
     #[test]
