@@ -6848,6 +6848,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         font_scale: env.font_scale,
         font_curve: env.font_curve,
         reduce_motion: env.reduce_motion,
+        hardware_keyboard: env.hardware_keyboard(),
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
         keyboard_cues: env.keyboard_cues,

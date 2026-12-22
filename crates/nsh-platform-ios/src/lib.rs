@@ -74,6 +74,7 @@ mod file_drop;
 mod fps;
 mod gpu;
 mod haptics;
+mod hardware_keyboard;
 mod hero;
 mod image;
 mod input;

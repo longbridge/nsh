@@ -61,9 +61,10 @@ enum Part {
     VerticalSizeClass,
     ReservedRegions,
     InputModality,
+    HardwareKeyboard,
 }
 
-const PARTS: usize = 24;
+const PARTS: usize = 25;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -872,6 +873,9 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
     if changed(&|p| p.reduce_motion == next.reduce_motion) {
         writes.push((Part::ReduceMotion, boolean(next.reduce_motion)));
     }
+    if changed(&|p| p.hardware_keyboard() == next.hardware_keyboard()) {
+        writes.push((Part::HardwareKeyboard, boolean(next.hardware_keyboard())));
+    }
     if changed(&|p| p.pixel_ratio == next.pixel_ratio) {
         writes.push((Part::PixelRatio, number(next.pixel_ratio)));
     }
@@ -1357,6 +1361,14 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         Ts::value(
             "What the user last gave the surface input with (reactive): `\"keyboard\"`\nafter a key that is not a modifier alone, `\"pointer\"` after a mouse\nbutton, a pen or a finger went down, `null` before either; the input\n`focus-visible:` follows. The platform reports each input before it acts\non it, so a handler reads the input that caused its event: a menu that\ncloses on a choice gives the focus back to its trigger when the keyboard\nchose, and where the app wants it when a pointer did. On phones and\ntablets a finger is a pointer and a hardware keyboard's keys are the\nkeyboard; whether an on-screen keyboard's keys count is the platform's\n(a browser counts every `keydown`).",
             "Accessor<\"keyboard\" | \"pointer\" | null>",
+        ),
+    ),
+    (
+        "hardwareKeyboard",
+        Export::Value(|cx| accessor(cx, Part::HardwareKeyboard)),
+        Ts::value(
+            "Whether the user has a keyboard with keys to type on (reactive), besides\nthe screen's: on iOS and Android one attached or connected, followed as it\ncomes and goes; always true on a desktop, in a desktop browser and in a\nterminal, always false in a phone's or a tablet's browser, which cannot\ntell. With one, show which keys do what, let Return send, and give a field\nthe focus on your own: no on-screen keyboard comes up over the page.",
+            "Accessor<boolean>",
         ),
     ),
     (

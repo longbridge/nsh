@@ -41,6 +41,9 @@ pub struct Environment {
     pub font_curve: Option<[Points; 9]>,
     /// Less motion asked for.
     pub reduce_motion: bool,
+    /// A keyboard with keys is there to type on
+    /// ([`crate::platform::Environment::hardware_keyboard`]).
+    pub hardware_keyboard: bool,
     /// A screen reader runs.
     pub screen_reader: bool,
     /// The platform's screen readers follow active descendants
@@ -162,6 +165,7 @@ impl Default for Environment {
             font_scale: 1.0,
             font_curve: None,
             reduce_motion: false,
+            hardware_keyboard: false,
             screen_reader: false,
             reads_active_descendants: false,
             keyboard_cues: None,

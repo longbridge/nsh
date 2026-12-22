@@ -1358,6 +1358,24 @@ const choose = (item: string) => {
 };
 ```
 
+### hardwareKeyboard
+
+```ts
+const hardwareKeyboard: Accessor<boolean>;
+```
+
+Whether the user has a keyboard with keys to type on, reactive. On iOS and iPadOS it is `true` while one is connected (a Magic Keyboard, one over Bluetooth or USB), on Android while one is connected and not folded away; it follows as one comes and goes. On the desktops, in a desktop browser and in a terminal it is always `true`; in a phone's or a tablet's browser, which cannot tell, and on tvOS, `false`. Rust: `hardware_keyboard() -> bool`.
+
+It decides what a screen may do by itself: focus its field as it opens, where on a phone that would raise the on-screen keyboard over what the user came to read; send with Return, where the on-screen keyboard's Return starts a new line; and show shortcuts only to someone who can press them. For what the user is typing or pointing with right now, use [`inputModality`](#inputmodality).
+
+```tsx
+import { hardwareKeyboard, Text } from "nsh";
+
+<If when={hardwareKeyboard()}>
+  <Text>Return to send, Shift+Return for a new line</Text>
+</If>
+```
+
 ### shadersAvailable
 
 ```ts

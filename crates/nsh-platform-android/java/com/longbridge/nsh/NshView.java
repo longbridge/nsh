@@ -1300,6 +1300,9 @@ public class NshView extends FrameLayout {
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
             hostUiScale,
+            // `hardwareKeyboard()`: one with keys, and not folded away behind the screen.
+            c.keyboard != Configuration.KEYBOARD_NOKEYS && c.keyboard != Configuration.KEYBOARD_UNDEFINED
+                    && c.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO ? 1 : 0,
         };
         Native.environment(handle, withFontCurve(values, !ownScale), dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's

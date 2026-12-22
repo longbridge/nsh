@@ -107,6 +107,7 @@ struct EnvSignals {
     font_scale: Memo<f32>,
     font_scaling: Memo<crate::platform::FontScaling>,
     reduce_motion: Memo<bool>,
+    hardware_keyboard: Memo<bool>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
     pixel_ratio: Memo<f32>,
@@ -159,6 +160,7 @@ impl EnvSignals {
                     signal.with(|e| crate::platform::FontScaling::new(e.font_scale, e.font_curve))
                 }),
                 reduce_motion: part!(reduce_motion),
+                hardware_keyboard: part!(hardware_keyboard),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
                 pixel_ratio: part!(pixel_ratio),
@@ -456,6 +458,16 @@ pub fn reduce_motion() -> bool {
     env(|e| e.reduce_motion)
 }
 
+/// The user types on a keyboard with keys, not only on the screen's (TS:
+/// `hardwareKeyboard()`): one attached to a phone or tablet, folded out or
+/// connected over Bluetooth, followed as it comes and goes; always so on a
+/// desktop ([`crate::platform::Environment::hardware_keyboard`]). It tells
+/// whether to say which keys do what, whether Return sends a message, and
+/// whether taking the keyboard focus on its own brings the on-screen keyboard
+/// up.
+pub fn hardware_keyboard() -> bool {
+    env(|e| e.hardware_keyboard)
+}
 /// A screen reader runs (TS: `screenReaderEnabled()`).
 ///
 /// On Windows this is the system's screen reader flag
