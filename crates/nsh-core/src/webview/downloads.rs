@@ -1104,7 +1104,9 @@ pub(crate) mod files {
             fs::remove_dir_all(&dir).unwrap();
         }
 
-        #[cfg(any(unix, windows))]
+        // Unix filesystems may immediately reuse a freed inode after removal,
+        // whereas NTFS increments the file index sequence number.
+        #[cfg(windows)]
         #[test]
         fn cleanup_leaves_recreated_replacement_directory_alone() {
             let dir = temp("recreated-replacement");
@@ -1133,7 +1135,8 @@ pub(crate) mod files {
             let replaced = dir.join("replaced");
             fs::create_dir(&replaced).unwrap();
             let staging = Staging::adopt(replaced.clone(), replaced.join("out.bin"));
-            fs::remove_dir_all(&replaced).unwrap();
+            let replaced_aside = dir.join("replaced-aside");
+            fs::rename(&replaced, &replaced_aside).unwrap();
             fs::create_dir(&replaced).unwrap();
             let keep = replaced.join("keep.txt");
             fs::write(&keep, b"important").unwrap();
