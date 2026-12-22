@@ -1323,7 +1323,7 @@ fn ClippedFade() -> impl IntoElement {
                 .text_color(nsh_core::Color::TRANSPARENT)
                 .bg_linear_to_r()
                 .gradient_from(nsh_core::color::rgb(0xffffff))
-                .gradient_to(nsh_core::color::rgb(0xffffff).opacity(0.3))
+                .gradient_to(nsh_core::Color::TRANSPARENT)
                 .bg_clip_text(),
         )
         .child(text("ready"))
@@ -1337,8 +1337,10 @@ fn a_clipped_fade_dims_its_glyphs_without_surfaces() {
         .unwrap();
     draw_until(&mut view, &mut terminal, &rx, "ready");
     let buffer = terminal.backend().buffer();
-    assert!(!buffer[(0, 0)].modifier.contains(Modifier::DIM));
-    assert!(buffer[(19, 0)].modifier.contains(Modifier::DIM));
+    let dim = |x| buffer[(x, 0)].modifier.contains(Modifier::DIM);
+    assert!(!dim(0), "the start is bright");
+    let first = (0..20).find(|&x| dim(x)).expect("the fade dims");
+    assert!((first..20).all(dim), "and stays dim to its end");
 }
 
 #[component]

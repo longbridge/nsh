@@ -2255,6 +2255,16 @@ fn text(
                     }
                 }
             }
+            // The background shows in the glyph where the text's own color
+            // does not cover it (`backgroundClip: "text"`).
+            if let Some(clip) = &clip
+                && let Some(own) = view.animated.color.or(glyph.color())
+                && own.0 & 255 != 255
+                && let Some(style) = clip.style((start, end), i32::from(y), own, ground)
+            {
+                fg = style.fg.unwrap_or(Color::Reset);
+                modifier = (modifier - (Modifier::HIDDEN | Modifier::DIM)) | style.add_modifier;
+            }
             let range = glyph.range();
             // The focused link's characters are reversed, as a focused
             // control's label is.
@@ -2325,18 +2335,6 @@ fn text(
                     }
                 }
                 link = active.last().map(|(_, open)| open).or(outer_link);
-            }
-            // The background shows in the glyph where the text's own color
-            // does not cover it (`backgroundClip: "text"`). A run in reverse
-            // video for a background of its own keeps that one's color.
-            if let Some(clip) = &clip
-                && (ground.ramp.is_some() || glyph.background().is_none())
-                && let Some(own) = view.animated.color.or(glyph.color())
-                && own.0 & 255 != 255
-                && let Some(style) = clip.style((start, end), i32::from(y), own, ground)
-            {
-                fg = style.fg.unwrap_or(Color::Reset);
-                modifier = (modifier - (Modifier::HIDDEN | Modifier::DIM)) | style.add_modifier;
             }
             for (offset, cx) in (start..end).enumerate() {
                 let at = buffer.index_of(cx as u16, y);
@@ -3505,9 +3503,7 @@ fn has_box(tree: &Mounter, id: NodeId) -> bool {
             return false;
         }
         let widths = view.style.borders.widths.to_array();
-        if widths.iter().any(|w| *w > nsh_core::Points::ZERO)
-            || has_fill(view)
-        {
+        if widths.iter().any(|w| *w > nsh_core::Points::ZERO) || has_fill(view) {
             return true;
         }
         let Some(&first) = view.children.first() else {
@@ -3657,7 +3653,7 @@ fn mark_only(buffer: &Buffer, view: &NshView, visible: Rect, ground: Color) -> b
         .animated
         .background
         .unwrap_or(view.style.background_color);
-    if own.0 & 255 != 0 || view.input.is_some() || visible.is_empty() {
+    if (own.0 & 255 != 0 && !clips_background(view)) || view.input.is_some() || visible.is_empty() {
         return false;
     }
     let line = visible.width == 1 || visible.height == 1;
@@ -3779,7 +3775,7 @@ fn has_line(buffer: &Buffer, bounds: CellBounds, visible: Rect, edges: &Edges) -
 
 /// Whether `view`'s background fills its glyphs, not its box
 /// (`backgroundClip: "text"`).
-fn clips_background(view: &NshView) -> bool {
+pub(crate) fn clips_background(view: &NshView) -> bool {
     view.style
         .effects
         .as_deref()
@@ -3868,7 +3864,16 @@ impl ClipFill {
         ) {
             return Some(Style::new().fg(palette::convert(rgb, ground.depth)));
         }
-        // Few colors: as the terminal draws text of that color.
+        // Few colors: a glyph faded into its ground is faint, not the default
+        // foreground a near black is drawn in.
+        if rgb
+            .iter()
+            .zip(under)
+            .all(|(c, under)| c.abs_diff(under) <= 16)
+        {
+            return Some(Style::new().add_modifier(Modifier::DIM));
+        }
+        // Any other as the terminal draws text of that color.
         let [red, green, blue] = rgb;
         let color = nsh_core::Color(u32::from_be_bytes([red, green, blue, 255]));
         Some(ink(color, ground))
