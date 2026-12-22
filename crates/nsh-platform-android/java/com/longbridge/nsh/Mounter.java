@@ -1726,6 +1726,7 @@ final class Mounter {
             decor.boxShadowColors = fx.shadowColors;
             decor.gradients = fx.gradients;
             decor.masks = fx.masks;
+            decor.clipText = fx.clipText && v instanceof TextBox;
             decor.outlineWidth = fx.outlineWidth;
             decor.outlineColor = fx.outlineColor;
             decor.outlineStyle = fx.outlineStyle;

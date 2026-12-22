@@ -665,14 +665,14 @@ final class Decor extends Drawable {
             else backdrop.draw(canvas);
             canvas.restore();
         }
-        if (Color.alpha(fill) > 0) {
+        if (Color.alpha(fill) > 0 && !clipText) {
             Paint p = paint();
             p.setStyle(Paint.Style.FILL);
             p.setColor(fill);
             if (rounded()) canvas.drawPath(shape(b, 0, path()), p);
             else canvas.drawRect(b, p);
         }
-        drawGradients(canvas, b);
+        if (!clipText) drawGradients(canvas, b);
         drawInsetShadows(canvas, b);
         if (!bordersAbove) drawBorders(canvas);
         drawOutline(canvas, b);
@@ -1234,6 +1234,34 @@ final class Decor extends Drawable {
     /** The view draws the borders itself, above its content (images, like
      * Core Animation's layer border). */
     boolean bordersAbove;
+
+    /**
+     * `backgroundClip: "text"`: the fill and gradients are not drawn on the box but over the text's
+     * glyphs ({@link #drawClippedBackground}, from {@code TextBox.onDraw}).
+     */
+    boolean clipText;
+
+    /** Whether {@link #drawClippedBackground} has anything to paint into the glyphs. */
+    boolean clipsBackgroundToText() {
+        return clipText && (Color.alpha(fill) > 0 || gradients.length > 0);
+    }
+
+    private static final android.graphics.PorterDuffXfermode SRC_IN =
+            new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN);
+
+    /** The fill and gradients over the box, kept only where the layer below already drew (the glyphs). */
+    void drawClippedBackground(Canvas canvas) {
+        Rect b = getBounds();
+        Paint p = paint();
+        p.setXfermode(SRC_IN);
+        if (Color.alpha(fill) > 0) {
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(fill);
+            canvas.drawRect(b, p);
+        }
+        drawGradients(canvas, b);
+        p.setXfermode(null);
+    }
 
     void drawBorders(Canvas canvas) {
         if (!hasBorder()) return;

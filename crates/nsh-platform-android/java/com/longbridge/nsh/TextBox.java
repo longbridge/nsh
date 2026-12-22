@@ -800,6 +800,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
         return x1 > rx0 && x0 < rx1 && y1 > ry0 && y0 < ry1;
     }
 
+    /** Paints glyphs opaque, keeping their coverage: the shape `backgroundClip: "text"` fills. */
+    private static final android.graphics.ColorFilter GLYPH_COVERAGE =
+            new android.graphics.PorterDuffColorFilter(0xff000000, android.graphics.PorterDuff.Mode.SRC);
+
     @Override
     protected void onDraw(Canvas canvas) {
         if (layout == null) return;
@@ -826,6 +830,21 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     Math.max(shownHeight, layout.getLineTop(layout.getLineCount())) + em, null);
             drawText(canvas);
             canvas.drawColor(colored ? color : transitionColor, android.graphics.PorterDuff.Mode.SRC_IN);
+            canvas.restoreToCount(saved);
+        } else if (decor.clipsBackgroundToText()) {
+            // `backgroundClip: "text"`: the glyphs drawn into a layer, then the
+            // background (fill, gradients over the whole box) kept where they drew.
+            float em = layout.getPaint().getTextSize();
+            int saved = canvas.saveLayer(-em, -em, Math.max(contentWidth, layout.getWidth()) + em,
+                    Math.max(shownHeight, layout.getLineTop(layout.getLineCount())) + em, null);
+            // Glyphs cover as opaque whatever their color (typically transparent here).
+            android.text.TextPaint paint = layout.getPaint();
+            android.graphics.ColorFilter filter = paint.getColorFilter();
+            paint.setColorFilter(GLYPH_COVERAGE);
+            drawText(canvas);
+            paint.setColorFilter(filter);
+            canvas.translate(-contentX, -contentY);
+            decor.drawClippedBackground(canvas);
             canvas.restoreToCount(saved);
         } else {
             drawText(canvas);
