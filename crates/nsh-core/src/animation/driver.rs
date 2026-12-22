@@ -218,10 +218,17 @@ impl Running {
                 let linear = t_ms / duration_ms;
                 // A curve that overflows (`poly` of a negative power near
                 // 0) moves linearly there, keeping the duration.
-                let p = Some(ease(easing, linear))
-                    .filter(|p| p.is_finite())
-                    .unwrap_or(linear);
-                (self.from + (to - self.from) * p, 0.0, false)
+                let p = ease(easing, linear);
+                let (p, slope) = if p.is_finite() {
+                    (p, ease_slope(easing, linear))
+                } else {
+                    (linear, 1.0)
+                };
+                let travel = to - self.from;
+                // What replaces it on the way goes on as fast as it moves;
+                // one that ended is at rest.
+                let velocity = travel * slope / (duration_ms / 1000.0);
+                (self.from + travel * p, finite_or(velocity, 0.0), false)
             }
             Driver::Spring {
                 to,
@@ -538,7 +545,7 @@ pub fn sample_driver(driver: Driver, from: f32, step: f64, max: usize) -> Vec<f3
 
 /// Displacement and velocity of a damped spring after `t` seconds, from
 /// displacement `x0` and velocity `v0`.
-fn spring(x0: f32, v0: f32, k: f32, c: f32, m: f32, t: f32) -> (f32, f32) {
+pub(crate) fn spring(x0: f32, v0: f32, k: f32, c: f32, m: f32, t: f32) -> (f32, f32) {
     let (x0, v0, k, c, m, t) = (
         x0 as f64,
         v0 as f64,
@@ -593,6 +600,26 @@ pub(crate) fn ease(easing: Easing, p: f32) -> f32 {
             EaseMode::InOut => 1.0 - curve_in(curve, (1.0 - p) * 2.0) / 2.0,
         },
         Easing::Steps(count, position) => steps(count, position, p),
+    }
+}
+
+/// How steep `easing` is at `p`: how much its output grows per unit of its
+/// input. Not finite where the curve stands upright.
+fn ease_slope(easing: Easing, p: f32) -> f32 {
+    match easing {
+        Easing::Linear => 1.0,
+        Easing::EaseIn => cubic_bezier_slope(0.42, 0.0, 1.0, 1.0, p),
+        Easing::EaseOut => cubic_bezier_slope(0.0, 0.0, 0.58, 1.0, p),
+        Easing::EaseInOut => cubic_bezier_slope(0.42, 0.0, 0.58, 1.0, p),
+        Easing::Bezier(x1, y1, x2, y2) => cubic_bezier_slope(x1, y1, x2, y2, p),
+        Easing::Curve(curve, mode) => match mode {
+            EaseMode::In => curve_slope(curve, p),
+            EaseMode::Out => curve_slope(curve, 1.0 - p),
+            EaseMode::InOut if p < 0.5 => curve_slope(curve, p * 2.0),
+            EaseMode::InOut => curve_slope(curve, (1.0 - p) * 2.0),
+        },
+        // It stands still between its jumps.
+        Easing::Steps(..) => 0.0,
     }
 }
 
@@ -653,25 +680,75 @@ fn curve_in(curve: Curve, t: f32) -> f32 {
     }
 }
 
+/// The derivative of [`curve_in`].
+fn curve_slope(curve: Curve, t: f32) -> f32 {
+    use std::f32::consts::{LN_2, PI};
+    match curve {
+        Curve::Quad => 2.0 * t,
+        Curve::Cubic => 3.0 * t * t,
+        Curve::Poly(n) => n * t.powf(n - 1.0),
+        Curve::Sin => PI / 2.0 * (t * PI / 2.0).sin(),
+        Curve::Circle => t / (1.0 - t * t).max(0.0).sqrt(),
+        Curve::Exp => 10.0 * LN_2 * 2f32.powf(10.0 * (t - 1.0)),
+        Curve::Elastic(bounciness) => {
+            let p = bounciness * PI;
+            let (sin, cos) = (t * PI / 2.0).sin_cos();
+            let (wave, crest) = (t * p).sin_cos();
+            cos * cos * (1.5 * PI * sin * crest + p * cos * wave)
+        }
+        Curve::Back(s) => t * (3.0 * (s + 1.0) * t - 2.0 * s),
+        Curve::Bounce => {
+            let from = if t < 1.0 / 2.75 {
+                0.0
+            } else if t < 2.0 / 2.75 {
+                1.5
+            } else if t < 2.5 / 2.75 {
+                2.25
+            } else {
+                2.625
+            };
+            2.0 * 7.5625 * (t - from / 2.75)
+        }
+    }
+}
+
 /// CSS `cubic-bezier()`: solves x(t) = p for t, returns y(t).
 fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, p: f32) -> f32 {
+    let t = cubic_bezier_time(x1, x2, p);
+    bezier_axis(y1, y2, t)
+}
+
+/// The slope of CSS `cubic-bezier()` at `p`: how fast y grows with x there.
+fn cubic_bezier_slope(x1: f32, y1: f32, x2: f32, y2: f32, p: f32) -> f32 {
+    let t = cubic_bezier_time(x1, x2, p);
+    bezier_axis_slope(y1, y2, t) / bezier_axis_slope(x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0), t)
+}
+
+/// One coordinate of a cubic Bézier from 0 to 1 with control points `a` and
+/// `b`, at `t`.
+fn bezier_axis(a: f32, b: f32, t: f32) -> f32 {
+    let u = 1.0 - t;
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+
+/// The derivative of [`bezier_axis`].
+fn bezier_axis_slope(a: f32, b: f32, t: f32) -> f32 {
+    let u = 1.0 - t;
+    3.0 * u * u * a + 6.0 * u * t * (b - a) + 3.0 * t * t * (1.0 - b)
+}
+
+/// The t at which CSS `cubic-bezier()` with control points at `x1` and `x2`
+/// gets to x = `p`.
+fn cubic_bezier_time(x1: f32, x2: f32, p: f32) -> f32 {
     let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
-    let bez = |a: f32, b: f32, t: f32| {
-        let u = 1.0 - t;
-        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
-    };
-    let dx = |t: f32| {
-        let u = 1.0 - t;
-        3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2)
-    };
     // Newton first, bisection when the slope is too flat.
     let mut t = p;
     for _ in 0..8 {
-        let err = bez(x1, x2, t) - p;
+        let err = bezier_axis(x1, x2, t) - p;
         if err.abs() < 1e-6 {
-            return bez(y1, y2, t);
+            return t;
         }
-        let d = dx(t);
+        let d = bezier_axis_slope(x1, x2, t);
         if d.abs() < 1e-6 {
             break;
         }
@@ -680,7 +757,7 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, p: f32) -> f32 {
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
     t = p;
     for _ in 0..32 {
-        let x = bez(x1, x2, t);
+        let x = bezier_axis(x1, x2, t);
         if (x - p).abs() < 1e-6 {
             break;
         }
@@ -691,7 +768,7 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, p: f32) -> f32 {
         }
         t = (lo + hi) / 2.0;
     }
-    bez(y1, y2, t)
+    t
 }
 
 #[cfg(test)]
@@ -726,6 +803,58 @@ mod tests {
         let (v, t) = run(r, 2.0);
         assert_eq!(v, 100.0);
         assert!((0.29..0.33).contains(&t), "{t}");
+    }
+
+    #[test]
+    fn a_timing_tells_how_fast_it_moves() {
+        let mut easings = vec![
+            Easing::Linear,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::EaseInOut,
+            Easing::Bezier(0.16, 1.0, 0.3, 1.0),
+            Easing::Steps(3, StepPosition::JumpEnd),
+        ];
+        for curve in [
+            Curve::Quad,
+            Curve::Cubic,
+            Curve::Poly(4.0),
+            Curve::Sin,
+            Curve::Circle,
+            Curve::Exp,
+            Curve::Elastic(1.0),
+            Curve::Back(1.7),
+            Curve::Bounce,
+        ] {
+            for mode in [EaseMode::In, EaseMode::Out, EaseMode::InOut] {
+                easings.push(Easing::Curve(curve, mode));
+            }
+        }
+        for easing in easings {
+            let at = |ms: f64| {
+                let driver = Driver::Timing {
+                    to: 100.0,
+                    duration_ms: 400.0,
+                    easing,
+                    delay_ms: 50.0,
+                    frame_rate: None,
+                };
+                Running::new(1, driver, 20.0, 0.0)
+                    .starting_at(0.0)
+                    .step(ms / 1000.0)
+            };
+            for ms in [90.0, 170.0, 240.0, 330.0, 430.0] {
+                let measured = (at(ms + 2.0).0 - at(ms - 2.0).0) / 0.004;
+                let (_, velocity, _) = at(ms);
+                assert!(
+                    (velocity - measured).abs() < 2.0 + 0.02 * measured.abs(),
+                    "{easing:?} at {ms} ms: {velocity}, measured {measured}"
+                );
+            }
+            // It stands still while it waits, and once it is there.
+            assert_eq!(at(30.0), (20.0, 0.0, false));
+            assert_eq!(at(451.0), (100.0, 0.0, true));
+        }
     }
 
     #[test]
@@ -1066,7 +1195,7 @@ mod tests {
             };
             assert!(out_of_range(&driver), "{driver:?}");
             let mut r = Running::new(1, driver, 0.0, 0.0).starting_at(0.0);
-            assert_eq!(r.step(0.5), (0.5, 0.0, false), "{easing:?}");
+            assert_eq!(r.step(0.5), (0.5, 1.0, false), "{easing:?}");
             assert_eq!(r.step(1.0), (1.0, 0.0, true), "{easing:?}");
         }
         let decay = |velocity, deceleration, clamp, bounce| Driver::Decay {

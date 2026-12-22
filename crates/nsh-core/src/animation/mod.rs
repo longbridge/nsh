@@ -33,4 +33,7 @@ pub use self::{
         highest_frame_rate,
     },
 };
-pub(crate) use self::{driver::first_frame_stall, reach::Reach};
+pub(crate) use self::{
+    driver::{first_frame_stall, spring},
+    reach::Reach,
+};
