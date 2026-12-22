@@ -480,6 +480,10 @@ and Windows.
   logged once) and may need `WEBKIT_DISABLE_DMABUF_RENDERER=1`; on macOS and Windows clipping ancestors do not cut
   them. `baseUrl` for HTML, `scrollable` and `allowsBackForwardNavigationGestures` are not supported; failed
   loads report no `onError` on macOS and Windows.
+- **Overlays past an embedded surface** (`beyond.rs`) are drawn in a layer of their own, outside the root view's
+  pass: the root view's opacity and color filter do not reach them, a web view or other native component inside one
+  stays where the surface would put it, and a text field's input method candidates are placed against the surface's
+  bounds rather than the overlay's.
 - **Accessibility** (AccessKit 0.24, as GPUI Fast 0.1.14 uses it): the adapters pass on only `Click`, `Focus`,
   `SetValue` and `ScrollIntoView` everywhere, `Increment` / `Decrement` on macOS and `Expand` / `Collapse` on
   Windows; custom actions, `ShowContextMenu` and scroll actions are in the nodes but not called yet.

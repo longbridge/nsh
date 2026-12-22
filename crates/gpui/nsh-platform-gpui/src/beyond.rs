@@ -110,7 +110,9 @@ pub(crate) fn prepaint(
     surface.beyond.hitboxes.borrow_mut().clear();
     *surface.beyond.main.borrow_mut() = Some(hitbox.clone());
     // Only an embedded surface has overlays beyond its root view: a full
-    // window's pass looks at nothing more.
+    // window's pass looks at nothing more. Only the root view's direct
+    // children are looked at: the core mounts every anchored overlay there,
+    // and only those get `beyond_root`.
     let views: Vec<NshView> = match area {
         Some(_) => surface.root.with_children(|children| {
             children
