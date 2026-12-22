@@ -1024,7 +1024,21 @@ impl Listbox {
 /// changing (the list opening or closing, the focus moving) ends the
 /// string, as the components then start typeahead again.
 pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
+    bind_typeahead_when(active, || When::NotEditing, typed);
+}
+
+/// [`bind_typeahead`] taking the characters (and Space while a string is
+/// being typed) as `when` says: [`When::Always`] while a text input
+/// outside the list keeps editing under a list that takes its keys (a
+/// menu the pointer opened over a field), [`When::NotEditing`] otherwise.
+/// What `when` reads changing binds them again, with the string kept.
+pub(crate) fn bind_typeahead_when(
+    active: impl Fn() -> bool + 'static,
+    when: impl Fn() -> When + 'static,
+    typed: Rc<dyn Fn(char)>,
+) {
     let active = Rc::new(active);
+    let when = computed(when);
     let typing = signal(false);
     let pause = stored(None::<Spawned<()>>);
     {
@@ -1062,6 +1076,7 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
             let took = took.clone();
             on_key_char(
                 KeyOptions {
+                    when: when.get(),
                     repeat: false,
                     ..Default::default()
                 },
@@ -1081,7 +1096,7 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
         on_key_with(
             "space",
             KeyOptions {
-                when: When::NotEditing,
+                when: when.get(),
                 repeat: false,
                 // Over the focused control's press (a trigger's, an
                 // item's) and over the Space the components bind

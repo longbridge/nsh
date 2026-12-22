@@ -236,14 +236,37 @@ final class SystemUi {
             for (int k = 0; k < Math.min(texts.length, 3); k++) {
                 android.widget.Button button = shown.getButton(which[k]);
                 int color = styles[texts.length - 1 - k] == 2 && destructive != 0 ? destructive : buttonColor;
-                if (button != null && color != 0) button.setTextColor(color);
+                // All flat when any is in the app's colors, so the bar is all of one kind.
+                if (button != null && (buttonColor != 0 || destructive != 0)) appButton(button, color);
             }
         } else {
             // The sheet's cancel button.
             android.widget.Button button = shown.getButton(AlertDialog.BUTTON_NEGATIVE);
-            if (button != null && buttonColor != 0) button.setTextColor(buttonColor);
+            if (button != null && buttonColor != 0) appButton(button, buttonColor);
         }
         if (field != null) followTextField(shown, field, styles, required);
+    }
+
+    /**
+     * Draws an alert's {@code button} with the app's text {@code color} on a borderless background, so the text is on
+     * the alert's surface, the color it was chosen for: some device themes fill or outline the buttons in the user's
+     * accent color (a Motorola's pill), where the app's color may not be readable. A {@code color} of 0 keeps the
+     * theme's text color.
+     */
+    private static void appButton(android.widget.Button button, int color) {
+        if (color != 0) button.setTextColor(color);
+        android.util.TypedValue value = new android.util.TypedValue();
+        if (!button.getContext().getTheme().resolveAttribute(android.R.attr.selectableItemBackground, value, true)
+                || value.resourceId == 0) return;
+        // The padding is the style's: a borderless background has none of its own to put in its place.
+        int start = button.getPaddingStart(), top = button.getPaddingTop();
+        int end = button.getPaddingEnd(), bottom = button.getPaddingBottom();
+        button.setBackgroundTintList(null);
+        button.setBackgroundResource(value.resourceId);
+        button.setPaddingRelative(start, top, end, bottom);
+        // A filled button's style lifts it while pressed: a borderless one stays flat.
+        button.setStateListAnimator(null);
+        button.setElevation(0);
     }
 
     /**

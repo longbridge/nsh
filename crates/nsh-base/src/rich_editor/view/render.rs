@@ -2340,7 +2340,10 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                 // caret, select and open the link (`handleClickLink`). An
                 // app's `MarkView` of a mark here renders the piece itself,
                 // above, and owns its hint.
-                let hint = (!crate::terminal::is_terminal())
+                // `link({ hint: false })` leaves the hint to the app.
+                let hinted = crate::rich_editor::extensions::link::link_options(&rv.st.borrow())
+                    .is_none_or(|o| o.hint);
+                let hint = (hinted && !crate::terminal::is_terminal())
                     .then(|| link_destination(&marks))
                     .flatten()
                     .map(|(href, title)| {

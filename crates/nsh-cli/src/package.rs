@@ -571,11 +571,20 @@ pub(crate) struct AndroidConfig {
     #[serde(default)]
     pub(crate) manifest_placeholders: std::collections::BTreeMap<String, String>,
     /// Permissions the manifest declares besides the ones NSH declares
-    /// itself (`<uses-permission>`): a bare name (`ACCESS_NETWORK_STATE`)
-    /// is Android's, `android.permission.<name>`; a dotted one is written
-    /// as it is. Declaring a runtime permission does not grant it.
+    /// itself (`<uses-permission>`): each entry is either a permission name
+    /// (a bare name like `ACCESS_NETWORK_STATE` expands to
+    /// `android.permission.<name>`, a dotted one is written as it is) or an
+    /// object `{ name, maxSdkVersion?, usesPermissionFlags? }`. Declaring a
+    /// runtime permission does not grant it.
     #[serde(default)]
-    pub(crate) permissions: Vec<String>,
+    pub(crate) permissions: Vec<AndroidPermission>,
+    /// Canonical names of permissions in `permissions` that came from crates'
+    /// `[package.metadata.nsh.android]` rather than the app's own `nsh.json`,
+    /// mapped to the first crate that declared each one. Entries absent from
+    /// this map have explicit app provenance and take precedence over crates
+    /// and AAR libraries.
+    #[serde(skip)]
+    pub(crate) crate_permission_owners: std::collections::BTreeMap<String, String>,
     /// Elements of the manifest's `<queries>`: `<intent>`, `<package>` and
     /// `<provider>`, one balanced element each. The app's crates add theirs
     /// after the app's ([`crate::module_meta`]).
@@ -601,18 +610,35 @@ impl AndroidConfig {
         self.allow_backup.unwrap_or(true)
     }
 
-    /// `permissions`, checked and spelled out in full.
-    pub(crate) fn permissions(&self) -> anyhow::Result<Vec<String>> {
-        for name in &self.permissions {
-            if let Some(warning) = lower_case_android_warning(name, "nsh.json android.permissions")
+    /// `permissions`, checked, spelled out in full and deduplicated by name.
+    pub(crate) fn permissions(&self) -> anyhow::Result<Vec<AndroidPermission>> {
+        let mut out: Vec<AndroidPermission> = Vec::with_capacity(self.permissions.len());
+        for entry in &self.permissions {
+            let perm = entry.checked("nsh.json android.permissions")?;
+            if let Some(warning) =
+                lower_case_android_warning(&entry.name, "nsh.json android.permissions")
             {
                 ui::warn(warning);
             }
+            if let Some(existing) = out.iter_mut().find(|have| have.name == perm.name) {
+                if existing.uses_permission_flags != perm.uses_permission_flags {
+                    bail!(
+                        "nsh.json android.permissions: `{}` is declared twice with different \
+                         `usesPermissionFlags` ({} and {})",
+                        perm.name,
+                        describe_android_permission_flags(
+                            existing.uses_permission_flags.as_deref()
+                        ),
+                        describe_android_permission_flags(perm.uses_permission_flags.as_deref()),
+                    );
+                }
+                existing.max_sdk_version =
+                    widen_android_max_sdk(existing.max_sdk_version, perm.max_sdk_version);
+            } else {
+                out.push(perm);
+            }
         }
-        self.permissions
-            .iter()
-            .map(|name| android_permission(name, "nsh.json android.permissions"))
-            .collect()
+        Ok(out)
     }
 
     /// `targetSdk`, checked: no lower than the runtime's minimum.
@@ -698,6 +724,250 @@ pub(crate) fn lower_case_android_warning(name: &str, at: &str) -> Option<String>
              (`ACCESS_NETWORK_STATE`): Android ignores a name it does not know"
         )
     })
+}
+
+/// One `<uses-permission>` entry of `android.permissions` (`nsh.json` or
+/// `[package.metadata.nsh.android]`).
+///
+/// Accepts either a plain permission name string (`"CAMERA"` or
+/// `"android.permission.CAMERA"`) or an object carrying optional
+/// `<uses-permission>` XML attributes:
+/// `{ "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation", "maxSdkVersion": 30 }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AndroidPermission {
+    /// Permission name (bare `CAMERA` before normalization, or full
+    /// `android.permission.CAMERA`).
+    pub(crate) name: String,
+    /// Optional `android:maxSdkVersion` attribute (`>= 1`).
+    pub(crate) max_sdk_version: Option<u32>,
+    /// Optional `android:usesPermissionFlags` attribute (for example
+    /// `"neverForLocation"`).
+    pub(crate) uses_permission_flags: Option<String>,
+}
+
+impl AndroidPermission {
+    /// A plain permission with no extra XML attributes.
+    pub(crate) fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            max_sdk_version: None,
+            uses_permission_flags: None,
+        }
+    }
+
+    /// Validates and spells out this permission entry (`name`,
+    /// `maxSdkVersion`, `usesPermissionFlags`).
+    pub(crate) fn checked(&self, at: &str) -> anyhow::Result<Self> {
+        let name = android_permission(&self.name, at)?;
+        if let Some(0) = self.max_sdk_version {
+            bail!("{at}: `{name}` `maxSdkVersion` must be at least 1");
+        }
+        let uses_permission_flags = match self.uses_permission_flags.as_deref() {
+            Some(flags) => Some(android_uses_permission_flags(flags, &name, at)?),
+            None => None,
+        };
+        Ok(Self {
+            name,
+            max_sdk_version: self.max_sdk_version,
+            uses_permission_flags,
+        })
+    }
+
+    /// Stable string representation for build stamps: identical to `name`
+    /// when no optional attributes are set.
+    pub(crate) fn stamp(&self) -> String {
+        let mut out = self.name.clone();
+        if let Some(max_sdk) = self.max_sdk_version {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!(" maxSdkVersion={max_sdk}"));
+        }
+        if let Some(flags) = &self.uses_permission_flags {
+            let _ =
+                std::fmt::Write::write_fmt(&mut out, format_args!(" usesPermissionFlags={flags}"));
+        }
+        out
+    }
+}
+
+impl From<&str> for AndroidPermission {
+    fn from(name: &str) -> Self {
+        Self::new(name)
+    }
+}
+
+impl From<String> for AndroidPermission {
+    fn from(name: String) -> Self {
+        Self::new(name)
+    }
+}
+
+impl<'de> Deserialize<'de> for AndroidPermission {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = AndroidPermission;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a permission name string or an object with `name`")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(AndroidPermission::new(value))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(AndroidPermission::new(value))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut name: Option<String> = None;
+                let mut max_sdk_version: Option<Option<u32>> = None;
+                let mut uses_permission_flags: Option<Option<String>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => {
+                            if name.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            let value: serde_json::Value = map.next_value()?;
+                            let s = value.as_str().ok_or_else(|| {
+                                serde::de::Error::custom("invalid `name`: expected a string")
+                            })?;
+                            name = Some(s.to_owned());
+                        }
+                        "maxSdkVersion" => {
+                            if max_sdk_version.is_some() {
+                                return Err(serde::de::Error::duplicate_field("maxSdkVersion"));
+                            }
+                            // Read as `Value` first so a malformed cap fails at the
+                            // permission entry level rather than stripping only
+                            // `maxSdkVersion` and silently widening the permission.
+                            let value: serde_json::Value = map.next_value()?;
+                            let parsed = match value {
+                                serde_json::Value::Null => None,
+                                serde_json::Value::Number(n) => {
+                                    let level = n
+                                        .as_u64()
+                                        .and_then(|v| u32::try_from(v).ok())
+                                        .filter(|&v| v >= 1)
+                                        .ok_or_else(|| {
+                                            serde::de::Error::custom(
+                                                "invalid `maxSdkVersion`: expected a positive integer",
+                                            )
+                                        })?;
+                                    Some(level)
+                                }
+                                _ => {
+                                    return Err(serde::de::Error::custom(
+                                        "invalid `maxSdkVersion`: expected a positive integer",
+                                    ));
+                                }
+                            };
+                            max_sdk_version = Some(parsed);
+                        }
+                        "usesPermissionFlags" => {
+                            if uses_permission_flags.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "usesPermissionFlags",
+                                ));
+                            }
+                            // Read as `Value` first so a malformed flag attribute drops
+                            // the whole entry instead of silently clearing the flags.
+                            let value: serde_json::Value = map.next_value()?;
+                            let parsed = match value {
+                                serde_json::Value::Null => None,
+                                serde_json::Value::String(s) => Some(s),
+                                _ => {
+                                    return Err(serde::de::Error::custom(
+                                        "invalid `usesPermissionFlags`: expected a string",
+                                    ));
+                                }
+                            };
+                            uses_permission_flags = Some(parsed);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                let name = name.ok_or_else(|| serde::de::Error::missing_field("name"))?;
+                Ok(AndroidPermission {
+                    name,
+                    max_sdk_version: max_sdk_version.flatten(),
+                    uses_permission_flags: uses_permission_flags.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Canonical permission name for matching bare and full spellings before
+/// validation (`CAMERA` -> `android.permission.CAMERA`).
+pub(crate) fn canonical_android_permission(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains('.') {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(format!("android.permission.{name}"))
+    }
+}
+
+/// Widens two `android:maxSdkVersion` bounds: omitting the attribute means
+/// all API levels (the widest), otherwise the higher API level wins (matching
+/// Gradle and [`crate::android::library_manifest`]).
+pub(crate) fn widen_android_max_sdk(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    }
+}
+
+/// Human-readable description of an optional `usesPermissionFlags` value for
+/// conflict errors.
+pub(crate) fn describe_android_permission_flags(flags: Option<&str>) -> String {
+    match flags {
+        Some(flags) => format!("`{flags}`"),
+        None => "none".to_owned(),
+    }
+}
+
+/// Validates the structural syntax of an `android:usesPermissionFlags` value:
+/// one or more ASCII identifier flag tokens separated by `|` (for example
+/// `"neverForLocation"`). Rejects empty strings, empty segments, whitespace
+/// and XML metacharacters; `aapt2` validates the flag names themselves against
+/// the target Android SDK's `android.jar` when compiling the manifest.
+pub(crate) fn android_uses_permission_flags(
+    flags: &str,
+    permission: &str,
+    at: &str,
+) -> anyhow::Result<String> {
+    let token = |part: &str| {
+        let mut chars = part.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if flags.is_empty() || !flags.split('|').all(token) {
+        bail!(
+            "{at}: `{permission}` `usesPermissionFlags` `{flags}` is not a valid Android \
+             usesPermissionFlags token list (for example `neverForLocation`)"
+        );
+    }
+    Ok(flags.to_owned())
 }
 
 /// An `android.permissions` entry in full: a bare name is one of
@@ -1408,8 +1678,9 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         // the defaults'.
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let (mut config, mut ignored) =
-        parse_config(&text).with_context(|| format!("invalid {}", path.display()))?;
+    let (mut config, fields) =
+        parse_config_with_warnings(&text).with_context(|| format!("invalid {}", path.display()))?;
+    let mut ignored = Vec::new();
     crate::module_meta::keep_app_android_elements(
         &mut config.android.queries,
         &mut config.android.application,
@@ -1543,7 +1814,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         None => None,
     };
     crate::apple::keep_privacy_manifest(&mut config.ios.privacy_manifest, &mut ignored);
-    warn_ignored(&path, &ignored);
+    warn_ignored(&path, fields, &ignored);
     config.ios.launch_screen = config
         .ios
         .launch_screen
@@ -1755,14 +2026,45 @@ pub(crate) fn bundle_languages(
     list
 }
 
+struct IgnoredField {
+    path: String,
+    code: &'static str,
+    message: String,
+}
+
+#[cfg(test)]
+pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
+    let (config, fields) = parse_config_with_warnings(text)?;
+    Ok((config, fields.into_iter().map(|f| f.message).collect()))
+}
+
 /// `nsh.json`'s text as an [`AppConfig`], with what it left out: keys it
 /// does not know (`unknown key `updater.channel``) and values of a form it
 /// does not know (`build: invalid type: string "7", expected u32`), a newer
 /// NSH's or typos. Only text that is no JSON object is an error.
-pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
+fn parse_config_with_warnings(text: &str) -> anyhow::Result<(AppConfig, Vec<IgnoredField>)> {
     let mut value: serde_json::Value = serde_json::from_str(text)?;
     if !value.is_object() {
         bail!("expected an object");
+    }
+    // Give a missing appearance a path of its own. Do this only on the
+    // original input: a value removed below must not be reported twice.
+    for platform in ["ios", "android"] {
+        let Some(screen) = value
+            .get_mut(platform)
+            .and_then(|v| v.get_mut("launchScreen"))
+        else {
+            continue;
+        };
+        for field in ["background", "image"] {
+            if let Some(pair) = screen
+                .get_mut(field)
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                pair.entry("light").or_insert(serde_json::Value::Null);
+                pair.entry("dark").or_insert(serde_json::Value::Null);
+            }
+        }
     }
     let mut ignored = Vec::new();
     // Each round leaves out the value that failed, until the rest reads;
@@ -1773,7 +2075,11 @@ pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>
             serde_ignored::Deserializer::new(&value, &mut |key: serde_ignored::Path<'_>| {
                 let mut name = String::new();
                 key_name(&key, &mut name);
-                unknown.push(format!("unknown key `{name}`"));
+                unknown.push(IgnoredField {
+                    message: format!("unknown key `{name}`"),
+                    path: name,
+                    code: "nsh-unknown-key",
+                });
             }),
         );
         match read {
@@ -1786,7 +2092,12 @@ pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>
                 if !remove_at(&mut value, &at) {
                     return Err(e.into_inner().into());
                 }
-                ignored.push(format!("{at}: {}", e.into_inner()));
+                let path = at.to_string();
+                ignored.push(IgnoredField {
+                    message: format!("{path}: {}", e.into_inner()),
+                    path,
+                    code: "nsh-invalid-value",
+                });
             }
         }
     }
@@ -1845,9 +2156,9 @@ fn key_name(path: &serde_ignored::Path<'_>, out: &mut String) {
 
 /// Warns of what `nsh.json` left out, once per file: a command reads it
 /// several times.
-fn warn_ignored(path: &Path, ignored: &[String]) {
+fn warn_ignored(path: &Path, fields: Vec<IgnoredField>, ignored: &[String]) {
     static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-    if ignored.is_empty() {
+    if fields.is_empty() && ignored.is_empty() {
         return;
     }
     let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1855,10 +2166,17 @@ fn warn_ignored(path: &Path, ignored: &[String]) {
         return;
     }
     warned.push(path.to_owned());
+    let warn = |what: &str, field| {
+        crate::check::warn_manifest(
+            format!("nsh.json: {what}, ignored (one of a newer NSH, or a typo)"),
+            field,
+        );
+    };
+    for field in fields {
+        warn(&field.message, Some((field.path, field.code)));
+    }
     for what in ignored {
-        crate::ui::warn(format_args!(
-            "nsh.json: {what}, ignored (one of a newer NSH, or a typo)"
-        ));
+        warn(what, None);
     }
 }
 
@@ -2682,6 +3000,7 @@ fn package_android(
             library_cache: &library_cache,
             manifest_placeholders: Some(&config.android.manifest_placeholders),
             permissions: &permissions,
+            permission_owners: Some(&config.android.crate_permission_owners),
             queries: &config.android.queries,
             application: &config.android.application,
             schemes: &config.schemes,
@@ -4662,6 +4981,67 @@ mod tests {
     }
 
     #[test]
+    fn launch_screen_warnings_name_the_appearance_and_keep_valid_pairs() {
+        let (config, mut ignored) = parse_config(
+            r##"{
+                "ios": { "launchScreen": {
+                    "background": { "light": "#ffffff", "dark": "#181818", "drak": "#252525" },
+                    "image": { "light": "a.png", "dark": "b.png", "future": true }
+                } },
+                "android": { "launchScreen": {
+                    "background": { "light": "#ffffff", "drak": "#181818" },
+                    "image": "launch.png"
+                } }
+            }"##,
+        )
+        .unwrap();
+        let ios = config.ios.launch_screen.unwrap();
+        assert_eq!(
+            ios.background.unwrap().variants().1.unwrap().0,
+            [0x18, 0x18, 0x18, 255]
+        );
+        assert_eq!(ios.image.unwrap().variants().1.unwrap(), Path::new("b.png"));
+        let android = config.android.launch_screen.unwrap();
+        assert!(android.background.is_none());
+        assert!(android.image.is_some());
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            [
+                "android.launchScreen.background.dark: missing value",
+                "unknown key `android.launchScreen.background.drak`",
+                "unknown key `ios.launchScreen.background.drak`",
+                "unknown key `ios.launchScreen.image.future`",
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_screen_invalid_values_keep_their_own_errors() {
+        let (config, ignored) = parse_config(
+            r##"{ "ios": { "launchScreen": {
+                "background": { "light": "#ffffff", "dark": "not-a-color" },
+                "image": { "light": false, "dark": "b.png" }
+            } } }"##,
+        )
+        .unwrap();
+        assert_eq!(config.ios.launch_screen.unwrap(), Default::default());
+        assert_eq!(ignored.len(), 2, "{ignored:?}");
+        assert!(
+            ignored.iter().any(
+                |s| s.starts_with("ios.launchScreen.background.dark:") && s.contains("#rrggbb")
+            ),
+            "{ignored:?}"
+        );
+        assert!(
+            ignored
+                .iter()
+                .any(|s| s.starts_with("ios.launchScreen.image.light: invalid type")),
+            "{ignored:?}"
+        );
+    }
+
+    #[test]
     fn ios_device_capabilities_and_overrides() {
         let config = AppConfig::default();
         let device = info_plist("A", "com.a", "a", &config, "iphoneos").unwrap();
@@ -5723,8 +6103,8 @@ mod tests {
             ] } }))
             .unwrap(),
             [
-                "android.permission.ACCESS_NETWORK_STATE",
-                "com.example.permission.READ_ORDERS"
+                AndroidPermission::new("android.permission.ACCESS_NETWORK_STATE"),
+                AndroidPermission::new("com.example.permission.READ_ORDERS"),
             ]
         );
         // Only a name reaches the manifest: no markup, no empty part.
@@ -5745,6 +6125,164 @@ mod tests {
         assert!(lower_case_android_name("access_network_state"));
         assert!(!lower_case_android_name("ACCESS_NETWORK_STATE"));
         assert!(!lower_case_android_name("com.example.permission.read"));
+    }
+
+    #[test]
+    fn android_permissions_support_structured_xml_attributes() {
+        let permissions = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .permissions()
+        };
+        assert_eq!(
+            permissions(serde_json::json!({ "android": { "permissions": [
+                { "name": "BLUETOOTH", "maxSdkVersion": 30 },
+                { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+                "BLUETOOTH_CONNECT",
+                {
+                    "name": "android.permission.NEARBY_WIFI_DEVICES",
+                    "maxSdkVersion": 34,
+                    "usesPermissionFlags": "neverForLocation|futureFlag"
+                },
+                { "name": "CAMERA", "maxSdkVersion": null, "usesPermissionFlags": null }
+            ] } }))
+            .unwrap(),
+            [
+                AndroidPermission {
+                    name: "android.permission.BLUETOOTH".into(),
+                    max_sdk_version: Some(30),
+                    uses_permission_flags: None,
+                },
+                AndroidPermission {
+                    name: "android.permission.BLUETOOTH_SCAN".into(),
+                    max_sdk_version: None,
+                    uses_permission_flags: Some("neverForLocation".into()),
+                },
+                AndroidPermission::new("android.permission.BLUETOOTH_CONNECT"),
+                AndroidPermission {
+                    name: "android.permission.NEARBY_WIFI_DEVICES".into(),
+                    max_sdk_version: Some(34),
+                    uses_permission_flags: Some("neverForLocation|futureFlag".into()),
+                },
+                AndroidPermission::new("android.permission.CAMERA"),
+            ]
+        );
+
+        // Deduplicating inside nsh.json widens maxSdkVersion (unrestricted wins).
+        assert_eq!(
+            permissions(serde_json::json!({ "android": { "permissions": [
+                { "name": "BLUETOOTH", "maxSdkVersion": 30 },
+                { "name": "android.permission.BLUETOOTH", "maxSdkVersion": 32 },
+                { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 },
+                "android.permission.ACCESS_FINE_LOCATION"
+            ] } }))
+            .unwrap(),
+            [
+                AndroidPermission {
+                    name: "android.permission.BLUETOOTH".into(),
+                    max_sdk_version: Some(32),
+                    uses_permission_flags: None,
+                },
+                AndroidPermission::new("android.permission.ACCESS_FINE_LOCATION"),
+            ]
+        );
+
+        // Conflicting usesPermissionFlags for the same permission in nsh.json fail.
+        let err = permissions(serde_json::json!({ "android": { "permissions": [
+            { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+            "BLUETOOTH_SCAN"
+        ] } }))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("android.permission.BLUETOOTH_SCAN")
+                && err.contains("usesPermissionFlags"),
+            "{err}"
+        );
+
+        // Invalid attribute values are rejected cleanly.
+        let err = AndroidPermission {
+            name: "BLUETOOTH".into(),
+            max_sdk_version: Some(0),
+            uses_permission_flags: None,
+        }
+        .checked("nsh.json android.permissions")
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("maxSdkVersion"), "{err}");
+
+        for bad_flags in [
+            "",
+            "   ",
+            "never For Location",
+            "neverForLocation\" /><evil",
+            "|neverForLocation",
+            "neverForLocation|",
+            "a||b",
+            "123bad",
+            "never-for-location",
+        ] {
+            let err = permissions(serde_json::json!({ "android": { "permissions": [
+                { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": bad_flags }
+            ] } }))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("usesPermissionFlags"), "{bad_flags:?}: {err}");
+        }
+
+        // `parse_config` fails safe on malformed caps/flags: drops the entire
+        // invalid permission entry (never silently stripping `maxSdkVersion`
+        // or `usesPermissionFlags` and widening the permission), while still
+        // warning on unknown keys and keeping valid entries intact.
+        let (config, ignored) = parse_config(
+            r#"{
+                "android": {
+                    "permissions": [
+                        { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation", "max_sdk_version": 30 },
+                        { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": "30" },
+                        { "name": "ACCESS_COARSE_LOCATION", "maxSdkVersion": -1 },
+                        { "name": "BLUETOOTH", "maxSdkVersion": 0 },
+                        { "name": "NEARBY_WIFI_DEVICES", "usesPermissionFlags": true },
+                        { "name": 123 },
+                        { "maxSdkVersion": 30 },
+                        123,
+                        "BLUETOOTH_CONNECT"
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(
+            ignored
+                .iter()
+                .any(|w| w.contains("unknown key `android.permissions.0.max_sdk_version`")),
+            "{ignored:?}"
+        );
+        assert!(
+            ignored
+                .iter()
+                .any(|w| w.contains("invalid `maxSdkVersion`")),
+            "{ignored:?}"
+        );
+        assert!(
+            ignored
+                .iter()
+                .any(|w| w.contains("invalid `usesPermissionFlags`")),
+            "{ignored:?}"
+        );
+        let resolved = config.android.permissions().unwrap();
+        assert_eq!(
+            resolved,
+            [
+                AndroidPermission {
+                    name: "android.permission.BLUETOOTH_SCAN".into(),
+                    max_sdk_version: None,
+                    uses_permission_flags: Some("neverForLocation".into()),
+                },
+                AndroidPermission::new("android.permission.BLUETOOTH_CONNECT"),
+            ]
+        );
     }
 
     #[test]

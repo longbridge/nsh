@@ -18,6 +18,7 @@ import BaseDialog from "./base-dialog";
 import BaseDialogBackdrop from "./base-dialog-backdrop";
 import BaseDataTable from "./base-data-table";
 import BaseDataTableActivate from "./base-data-table-activate";
+import BaseDataTableScroll from "./base-data-table-scroll";
 import BaseDataTableFitGrow from "./base-data-table-fit-grow";
 import BaseDiff from "./base-diff";
 import BaseDock from "./base-dock";
@@ -29,7 +30,9 @@ import BaseEditor from "./base-editor";
 import BaseEditorFonts from "./base-editor-fonts";
 import BaseEditorBlocks from "./base-editor-blocks";
 import BaseEditorPaste from "./base-editor-paste";
+import BaseEditorViewState from "./base-editor-view-state";
 import BaseEditorProps from "./base-editor-props";
+import BaseEditorOffset from "./base-editor-offset";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
 import BaseHostProps from "./base-host-props";
@@ -130,6 +133,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-dialog-backdrop": BaseDialogBackdrop,
   "base-data-table": BaseDataTable,
   "base-data-table-activate": BaseDataTableActivate,
+  "base-data-table-scroll": BaseDataTableScroll,
   "base-data-table-fit-grow": BaseDataTableFitGrow,
   "base-diff": BaseDiff,
   "base-dock": BaseDock,
@@ -141,7 +145,9 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor-fonts": BaseEditorFonts,
   "base-editor-blocks": BaseEditorBlocks,
   "base-editor-paste": BaseEditorPaste,
+  "base-editor-view-state": BaseEditorViewState,
   "base-editor-props": BaseEditorProps,
+  "base-editor-offset": BaseEditorOffset,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
   "base-host-props": BaseHostProps,

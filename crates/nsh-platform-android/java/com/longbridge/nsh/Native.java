@@ -427,6 +427,9 @@ final class Native {
     static native void press(long handle, int id, int kind, float x, float y, float pageX, float pageY,
             int modifiers, int clicks);
 
+    /** {@code text} (and {@code html}, empty when none) dropped on view {@code id} at ({@code x}, {@code y}) of the surface (dp). */
+    static native void textDrop(long handle, int id, String text, String html, float x, float y);
+
     /**
      * An event with an object payload ({@code Double}, {@code Boolean} or
      * {@code String} values), or a single value when {@code keys} is null.

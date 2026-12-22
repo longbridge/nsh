@@ -214,6 +214,7 @@ let Some(doc) = open_window(
 | 外观 | `transparent` | 背景透明：只显示应用的视图。 |
 | | `backdrop` | 内容背后的系统材质：`"none"`、`"window"`、`"sidebar"`、`"popover"` 或 `"hud"`。各平台映射到自己的材质（macOS 的视觉效果材质，Windows 11 22H2 的 Mica 和 Acrylic）；更早的 Windows 和 Linux 上，窗口保留自身的背景。 |
 | | `shadow` | 窗口周围的系统阴影。 |
+| | `capture` | 它出现在屏幕截图和录屏中（`true`，默认）。`false` 让它不出现在截图、录屏和屏幕共享里，适合 HUD 或显示隐私内容的窗口：macOS 上是 `NSWindowSharingNone`，Windows 10 2004 及更高版本上是 `WDA_EXCLUDEFROMCAPTURE`。其他平台和更早的 Windows 上，窗口仍会出现在截图中。在 macOS 27.2 上，窗口改回 `true` 之后再设为 `false` 可能不生效：必须保持私密的窗口，应在打开时就设置 `capture: false`。 |
 | 任务栏 | `progress` | `{ value?, state? }` 或 `null`：任务栏按钮或 Dock 图标上的进度；`value` 从 0 到 1，`state` 为 `"normal"`、`"indeterminate"`、`"paused"` 或 `"error"`。 |
 
 做截图选区时，可以设置 `level: "screenSaver"`，并在 [`capabilities.windows.levels`](../docs/sandbox-and-capabilities.md#windows) 中列出 `"screenSaver"`。
@@ -589,7 +590,7 @@ Application.on("openFiles", ({ paths }) => {
 | --- | --- |
 | `name` | 系统对这种文件的称呼（`"Video"`），必填。 |
 | `extensions` | 扩展名，不带点（`["mp4", "mov"]`）。 |
-| `mimeTypes` | MIME 类型（`["video/mp4"]`）：Linux 按它们列出应用，Android 按它们把应用列入分享面板（可用 `image/*` 这样的通配）。 |
+| `mimeTypes` | MIME 类型（`["video/mp4"]`）：Linux 按它们列出应用，Android 按它们把应用列入分享面板和“打开方式”（可用 `image/*` 这样的通配）。 |
 | `contentTypes` | 统一类型标识符（`["public.movie"]`）：iOS 按它们列出应用。 |
 | `role` | `"viewer"`（默认）或 `"editor"`。 |
 
@@ -603,10 +604,10 @@ Application.on("openFiles", ({ paths }) => {
 | iOS、Mac Catalyst | `Info.plist` 中的 `CFBundleDocumentTypes`（按 `contentTypes`）；系统把文件的副本交给应用 |
 | Windows | 应用每次启动时写在 `HKEY_CURRENT_USER\\Software\\Classes` 下：每种类型一个 ProgID，列在各扩展名的 `OpenWithProgids` 中；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.fileTypeAssociation`）。带文件的第二次启动把文件交给正在运行的应用 |
 | Linux | 桌面条目的 `MimeType`，`Exec … %U`；应用只运行一份，第二次启动把文件交给正在运行的应用 |
-| Android | 分享面板：为 `mimeTypes` 声明 `SEND` 与 `SEND_MULTIPLE` intent filter；只有 `extensions` 的类型不会列出。`AppActivity` 把每个分享来的流复制到应用缓存，再把副本的路径交给应用 |
+| Android | 分享面板和“打开方式”（文件管理器、邮件附件、下载内容）：为 `mimeTypes` 声明 `SEND` 与 `SEND_MULTIPLE` intent filter，以及一个 `content:` URI 的 `VIEW` filter；只有 `extensions` 的类型不会列出。`AppActivity` 把每个分享或打开的流复制到应用缓存，再把副本的路径交给应用 |
 | Web | 不声明；它的包不包含 `fileTypes` |
 
-Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应用分享给它的文件：只接收这些类型的 `content://` 流，最多 16 个文件、
+Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应用分享给它或用它打开的文件：只接收这些类型的 `content://` 流，最多 16 个文件、
 每个 256 MiB（每次分享共 512 MiB）。应用已在运行时，分享会交给现有的 Activity（`singleTask`）。路径指向临时副本，Android 可能清理这些缓存；NSH 收到新分享时也会清理超过一周的副本。
 
 开启 [`singleInstance`](#单实例) 时，第二次启动还会以原样的参数报告 `secondInstance`。

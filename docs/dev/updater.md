@@ -79,7 +79,8 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    compressed: not the package's identity, which `TrustStore` revokes by), `size`, `minRuntime`, and the
    header's `requires` / `parts` when the package has any (`PackageAsset`, the same shape as
    `nsh_package::Requirements`; absent means none, so older manifests read as before). `platforms` may be empty: a
-   release can be a package alone.
+   release can be a package alone. `--previous-package <old.nshpkg>` (repeatable) adds `deltas`: zstd patches from
+   earlier packages (`nsh_updater::Delta`), whose `base` and `result` are the two packages' identities.
 3. `checkForPackage` offers it when its build is newer than the running one (the running package's, else
    `Config::build`) and the host meets the entry's needs (`Config::check_package` with
    `UpdaterHost::host_profile`, the profile the engine's download verification uses; one `HostProfile::check` for
@@ -92,7 +93,10 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    HTTP `Range`), checks size and SHA-256, verifies it with the roots as the launcher will (`UpdaterHost::verify_package`,
    the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime, and the
    nshm and parts it needs against the engine's host profile; nothing accepted), then renames it to `next.nshpkg`. Transport and HTTP failures keep the part for the next call; a refused
-   package (hash, size or verification failure) removes it.
+   package (hash, size or verification failure) removes it. When the entry offers a patch from a package the device
+   has, the patch downloads instead, is checked against the manifest and verified as a whole download; any failure
+   downloads the whole package. `downloadExtension` does the same. Packages above a size bound, and a device on the
+   shipped bundle, download whole.
 5. The launchers (`nsh-{macos,linux,windows,ios}-app`, Android's `AppActivity` through `Native.load`) call
    `nsh_engine::updates::launch` / `package_to_run` with the platform's host profile (`host_profile()`, from the UI
    sets it serves). A `trying.nshpkg` left by the last launch crashed: it is

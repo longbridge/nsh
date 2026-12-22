@@ -2,6 +2,9 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! Backticks in a code block's language are written as character references.
+//! A character reference keeps the first space or tab on a paragraph
+//! line from turning its indentation into block syntax.
 //! A URL in a link label keeps the enclosing link's destination and title.
 //! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
@@ -11,8 +14,12 @@
 //! character references and encloses destinations with spaces or other ASCII
 //! controls in angle brackets.
 //! The writer escapes plain URLs and email addresses so they stay unlinked.
+//! When bold and italic start together, the longer run opens first.
 //! Multiline headings use setext underlines where possible. A hard break
 //! at the end or in levels three to six reads back as a text newline.
+//! Adjacent lists of the same type use alternating markers so they
+//! read back as separate lists with their own starting numbers.
+//! A list item's first block can start just below its marker.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -22,8 +29,10 @@
 //! reads back as it was.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeSet, HashMap},
+    fmt::Write as _,
 };
 
 use markdown::mdast;
@@ -233,7 +242,7 @@ impl DocFormat for MarkdownFormat {
     fn is_lossless_for(&self, schema: &Schema) -> bool {
         // Underlines, custom nodes and attributes beyond those mapped have
         // no Markdown syntax; a schema without any of them still loses
-        // empty paragraphs and leading whitespace, which Markdown
+        // empty paragraphs and trailing whitespace, which Markdown
         // collapses, so no schema is lossless.
         let _ = schema;
         false
@@ -876,14 +885,22 @@ impl Writer<'_> {
         if fragment.child_count() > 0 && fragment.child(0).is_inline() {
             return self.inline(fragment, None);
         }
+        self.block_nodes(fragment.children())
+    }
+
+    fn block_nodes(&self, nodes: &[Node]) -> String {
         let mut parts = Vec::new();
-        for i in 0..fragment.child_count() {
-            parts.push(self.block(fragment.child(i)));
+        // Blank lines can separate items of one loose list. Only a
+        // change of marker separates adjacent lists of the same type.
+        for run in nodes.chunk_by(|a, b| a.ty() == b.ty()) {
+            for (i, node) in run.iter().enumerate() {
+                parts.push(self.block(node, i % 2 == 1));
+            }
         }
         parts.join("\n\n")
     }
 
-    fn block(&self, node: &Node) -> String {
+    fn block(&self, node: &Node, alternate_list_marker: bool) -> String {
         let n = self.names;
         let name = node.ty().name();
         if name == n.heading {
@@ -918,11 +935,12 @@ impl Writer<'_> {
                 .get(&n.code_language)
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let lang = code_language(lang);
             format!("{fence}{lang}\n{text}\n{fence}")
         } else if name == n.horizontal_rule {
             "---".into()
         } else if name == n.bullet_list || name == n.ordered_list || name == n.task_list {
-            self.list(node, name == n.ordered_list)
+            self.list(node, alternate_list_marker)
         } else if table_role(node.ty()) == Some(TableRole::Table) {
             self.table(node)
         } else if node.is_textblock() {
@@ -995,7 +1013,10 @@ impl Writer<'_> {
         (width? > 0).then(|| lines.join("\n"))
     }
 
-    fn list(&self, node: &Node, ordered: bool) -> String {
+    fn list(&self, node: &Node, alternate: bool) -> String {
+        let ordered = node.ty().name() == self.names.ordered_list;
+        let delimiter = if alternate { ')' } else { '.' };
+        let bullet = if alternate { "+ " } else { "- " };
         let start = node
             .attrs()
             .get(&self.names.list_start)
@@ -1008,9 +1029,9 @@ impl Writer<'_> {
         for i in 0..node.child_count() {
             let child = node.child(i);
             let marker = if ordered {
-                format!("{}. ", start + i as u64)
+                format!("{}{delimiter} ", start + i as u64)
             } else {
-                "- ".to_string()
+                bullet.to_string()
             };
             let indent = " ".repeat(marker.len());
             let marker = if child.ty().name() == self.names.task_item {
@@ -1023,10 +1044,24 @@ impl Writer<'_> {
             } else {
                 marker
             };
-            let body = self.blocks(node.child(i));
             let mut item = String::new();
-            for (j, line) in body.split('\n').enumerate() {
-                if j == 0 {
+            let blocks = child.content().children();
+            // The starter schema fills in a paragraph before a leading
+            // block. A blank line after a bare marker ends the item, so
+            // put the block on the very next line, indented as usual.
+            let body = if let [first, next, ..] = blocks
+                && child.ty().name() == self.names.list_item
+                && first.ty().name() == self.names.paragraph
+                && first.child_count() == 0
+                && next.ty().name() != self.names.paragraph
+            {
+                item.push_str(marker.trim_end());
+                self.block_nodes(&blocks[1..])
+            } else {
+                self.blocks(child)
+            };
+            for line in body.split('\n') {
+                if item.is_empty() {
                     item.push_str(&marker);
                 } else {
                     item.push('\n');
@@ -1067,6 +1102,16 @@ impl Writer<'_> {
                 .count();
             marks.retain(|m| !open[..keep].iter().any(|o| o.eq(m)));
             marks.splice(0..0, open[..keep].iter().cloned());
+            // Closing an enclosing link or strike can split a run of
+            // nested emphasis even though the next node continues it.
+            let reopen_emphasis = open
+                .get(keep)
+                .is_some_and(|m| m.ty.name() == n.link || m.ty.name() == n.strike)
+                && self.has_nested_emphasis(&open[keep + 1..])
+                && marks[keep..].iter().any(|m| {
+                    (m.ty.name() == n.strong || m.ty.name() == n.emphasis)
+                        && m.is_in_set(&open[keep..])
+                });
             // Close the open marks this child does not continue, from the
             // innermost, with trailing whitespace moved after them.
             if keep < open.len() {
@@ -1077,10 +1122,23 @@ impl Writer<'_> {
                 }
                 out.push_str(&ws);
             }
-            let content = if let Some(text) = child.text() {
+            let mut content = if let Some(text) = child.text() {
                 if code {
                     code_span(text)
                 } else {
+                    // Keep the reference outside any opening marks, like
+                    // the spaces below. Leave a blank line alone.
+                    let (text, line_start) = if line_start
+                        && heading_level.is_none()
+                        && let Some(reference) = text.chars().next().and_then(indent_reference)
+                        && (i + 1 < block.child_count()
+                            || !text.trim_start_matches([' ', '\t']).is_empty())
+                    {
+                        out.push_str(reference);
+                        (&text[1..], false)
+                    } else {
+                        (text, line_start)
+                    };
                     let linked = marks.iter().any(|m| m.ty.name() == n.link);
                     // A heading run that must stay on one line needs the
                     // same line ending references as a link label.
@@ -1113,6 +1171,16 @@ impl Writer<'_> {
                 String::new()
             };
             if keep < marks.len() {
+                // Keep an internal space inside the reopened run. Only
+                // the first character has to touch the delimiter.
+                if reopen_emphasis && content.starts_with([' ', '\t']) {
+                    let space = if content.starts_with(' ') {
+                        "&#32;"
+                    } else {
+                        "&#9;"
+                    };
+                    content.replace_range(..1, space);
+                }
                 // Leading whitespace stays outside the delimiters, which
                 // must touch the text to open. When nothing follows the
                 // whitespace (or the node has no Markdown form), skip
@@ -1120,6 +1188,7 @@ impl Writer<'_> {
                 let trimmed = content.trim_start_matches([' ', '\t']);
                 out.push_str(&content[..content.len() - trimmed.len()]);
                 if !trimmed.is_empty() {
+                    self.nest_emphasis(&mut marks, keep, &block.children()[i + 1..], &out);
                     for mark in &marks[keep..] {
                         // A `!` before a link's `[` would make it an image.
                         // `escape` sees one text node at a time, so such a
@@ -1144,6 +1213,56 @@ impl Writer<'_> {
         }
         out.push_str(&ws);
         out
+    }
+
+    fn has_nested_emphasis(&self, marks: &[Mark]) -> bool {
+        marks.len() >= 2
+            && marks.iter().any(|m| m.ty.name() == self.names.strong)
+            && marks.iter().any(|m| m.ty.name() == self.names.emphasis)
+    }
+
+    /// When strong and emphasis start together, open the longer run
+    /// first. Closing both and reopening strong would write `*****`.
+    fn nest_emphasis(&self, marks: &mut [Mark], keep: usize, rest: &[Node], before: &str) {
+        if !self.has_nested_emphasis(&marks[keep..]) {
+            return;
+        }
+        // Keep the asterisks together inside links and strikethrough.
+        // Their brackets or tildes separate the runs when they end.
+        // After a word, `~~***` cannot open strikethrough.
+        let mut start = keep;
+        for name in [&self.names.link, &self.names.strike] {
+            let Some(i) = marks[start..].iter().position(|m| m.ty.name() == name) else {
+                continue;
+            };
+            if name == &self.names.strike && start == 0 && before.ends_with(char::is_alphanumeric) {
+                marks[i..].rotate_left(1);
+            } else {
+                marks[start..=start + i].rotate_right(1);
+                start += 1;
+            }
+        }
+        let (outer, pair) = marks.split_at_mut(start);
+        let [first, second, ..] = pair else {
+            return;
+        };
+        for node in rest {
+            let next = node.marks();
+            if !outer.iter().all(|m| m.is_in_set(next)) || !second.is_in_set(next) {
+                break;
+            }
+            if !first.is_in_set(next) {
+                // A new link already separates the closing and opening
+                // stars. Wrapping it could put a closing star in a word.
+                if !next
+                    .iter()
+                    .any(|m| m.ty.name() == self.names.link && !m.is_in_set(outer))
+                {
+                    pair.swap(0, 1);
+                }
+                break;
+            }
+        }
     }
 
     fn open(&self, mark: &Mark) -> String {
@@ -1213,6 +1332,24 @@ fn heading_needs_references(text: &str, level: u64) -> bool {
             .any(|line| line.is_empty() || line.trim_ascii().len() != line.len())
 }
 
+/// A backtick fence cannot have a backtick in its info string. Markdown
+/// splits off the language before decoding escapes and references, so
+/// keep whitespace in that token and protect literal escapes too.
+fn code_language(lang: &str) -> Cow<'_, str> {
+    if !lang.contains('`') {
+        return Cow::Borrowed(lang);
+    }
+    let mut out = String::with_capacity(lang.len() + 4);
+    for c in lang.chars() {
+        if matches!(c, '`' | '\\' | '&') || c.is_ascii_whitespace() {
+            let _ = write!(out, "&#{};", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// A code span whose fence is longer than the backtick runs inside.
 fn code_span(text: &str) -> String {
     let fence = "`".repeat(longest_run(text, '`') + 1);
@@ -1248,6 +1385,16 @@ fn starts_character_reference(rest: &str) -> bool {
 }
 
 const LINE_FEED_REFERENCE: &str = "&#10;";
+
+/// A reference at the start of a paragraph line keeps its indentation
+/// from starting a code block or exposing a block marker.
+fn indent_reference(c: char) -> Option<&'static str> {
+    match c {
+        ' ' => Some("&#32;"),
+        '\t' => Some("&#9;"),
+        _ => None,
+    }
+}
 
 /// Literal line endings can split a label or title into blocks and are
 /// forbidden in destinations.
@@ -1371,6 +1518,16 @@ fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
     while i < chars.len() {
         let c = chars[i];
         if line_start {
+            // The writer handles the initial indentation before opening
+            // marks. A soft break can start another line within this node.
+            if i > 0
+                && let Some(reference) = indent_reference(c)
+            {
+                out.push_str(reference);
+                line_start = false;
+                i += 1;
+                continue;
+            }
             match c {
                 '#' | '>' | '-' | '+' | '=' => out.push('\\'),
                 d if d.is_ascii_digit() => {
@@ -1495,6 +1652,35 @@ mod tests {
     }
 
     #[test]
+    fn backticks_in_code_languages_keep_the_following_blocks_outside() {
+        for lang in ["foo`bar", "`first", "last`", "a``b", "`"] {
+            let md = format!("~~~{lang}\nhello\n~~~\n\n# After\n\nBody\n");
+            let (doc, _) = round_trip(&md);
+            assert_eq!(
+                doc.child(0).attrs().get("language"),
+                Some(&Value::from(lang))
+            );
+            assert_eq!(doc.child(1).ty().name(), "heading");
+            assert_eq!(doc.child(2).ty().name(), "paragraph");
+        }
+    }
+
+    #[test]
+    fn code_language_references_keep_the_fence_longer_than_the_code() {
+        let md = "````a&#96;b\n```\n~~~\n````\n\nAfter\n";
+        assert_eq!(round_trip(md).1, md);
+    }
+
+    #[test]
+    fn backticks_in_code_languages_preserve_literal_escapes() {
+        let (doc, _) = round_trip("~~~a&#92;`&amp;copy;&#32;b\nx\n~~~\n");
+        assert_eq!(
+            doc.child(0).attrs().get("language"),
+            Some(&Value::from("a\\`&copy; b"))
+        );
+    }
+
+    #[test]
     fn multiline_headings_keep_their_level_and_content() {
         for md in [
             "First\nsecond\nthird\n===\n",
@@ -1578,6 +1764,67 @@ mod tests {
         assert_eq!(out, "- a\n\n- b\n\n  - nested\n\n3. three\n4. four\n");
         assert_eq!(doc.child(0).ty().name(), "bulletList");
         assert_eq!(doc.child(1).attrs().get("start"), Some(&Value::from(3)));
+    }
+
+    #[test]
+    fn list_items_keep_their_first_block() {
+        for (md, kind) in [
+            ("- # Heading\n- next\n", "heading"),
+            ("- > quote\n- next\n", "blockquote"),
+            ("- ```rs\n  let x = 1;\n  ```\n- next\n", "codeBlock"),
+            ("- - nested\n- next\n", "bulletList"),
+            ("- 3. nested\n- next\n", "orderedList"),
+            ("- ***\n- next\n", "horizontalRule"),
+        ] {
+            let (doc, _) = round_trip(md);
+            let list = doc.child(0);
+            assert_eq!(list.child_count(), 2);
+            assert_eq!(list.child(0).child(1).ty().name(), kind);
+        }
+    }
+
+    #[test]
+    fn ordered_list_items_indent_the_first_block_to_the_marker_width() {
+        let md = "9. > quote\n10. # Heading\n\n    More\n\n11. next\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(doc.child(0).attrs().get("start"), Some(&Value::from(9)));
+        assert_eq!(
+            out,
+            "9.\n   > quote\n\n10.\n    # Heading\n\n    More\n\n11. next\n"
+        );
+    }
+
+    #[test]
+    fn nested_list_items_keep_their_first_block() {
+        let md = "-\n  -\n    # Heading\n\n  - next\n\n- last\n";
+        assert_eq!(round_trip(md).1, md);
+    }
+
+    #[test]
+    fn adjacent_ordered_lists_keep_their_starts() {
+        let md = "1. one\n\n5) five\n6) six\n\n1. restart\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(doc.child_count(), 3);
+        assert_eq!(doc.child(1).attrs().get("start"), Some(&Value::from(5)));
+        assert_eq!(out, md);
+    }
+
+    #[test]
+    fn adjacent_bullet_and_task_lists_stay_separate() {
+        for md in [
+            "- a\n\n+ b\n+ c\n\n- d\n",
+            "- [x] done\n\n+ [ ] next\n\n- [x] last\n",
+        ] {
+            let (doc, out) = round_trip(md);
+            assert_eq!(doc.child_count(), 3);
+            assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn adjacent_list_markers_are_local_to_each_container() {
+        let md = "- outer\n\n+ next\n\n  - nested\n\n  + another\n\nAfter\n\n- last\n";
+        assert_eq!(round_trip(md).1, md);
     }
 
     #[test]
@@ -1857,6 +2104,57 @@ mod tests {
     }
 
     #[test]
+    fn nested_emphasis_keeps_the_longer_mark_open() {
+        for (md, expected) in [
+            ("**_重要_：请保存**", "***重要*：请保存**"),
+            ("__*Note* to self__", "***Note* to self**"),
+            ("*__Note__: save*", "***Note**: save*"),
+            ("**_both_**", "***both***"),
+        ] {
+            let (_, out) = round_trip(md);
+            assert_eq!(out.trim_end(), expected);
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_spans_inline_nodes() {
+        for md in [
+            "[**_Note_: save**](/guide)",
+            "**_one [two](/guide) three_: save**",
+            "**_one ~~two~~ three_!**",
+            "**_one\\\ntwo_!**",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_respects_link_and_strike_boundaries() {
+        for md in [
+            "**_[first](/a) last_: save**",
+            "pre**_[Note](/a)\tanother_!**",
+            "pre[***Note***](/a)**next**",
+            "[***Note***](/a)[**ok**](/b)tail",
+            "~~***Note!***~~***next***",
+            "pre*__~~Note~~ another__!*",
+            "~~***Note***~~[**ok**](/b)tail",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_is_independent_of_schema_order() {
+        let mut spec = starter::schema_spec();
+        spec.marks.reverse();
+        let schema = Schema::new(spec).unwrap();
+        let f = MarkdownFormat::default();
+        let doc = f.parse(&schema, "*__Note__: save*").unwrap();
+        let out = f.serialize(&doc).unwrap();
+        assert!(doc.eq(&f.parse(&schema, &out).unwrap()), "{out:?}");
+    }
+
+    #[test]
     fn code_spans_preserve_surrounding_spaces() {
         for md in [
             "`  a  `\n",
@@ -2107,6 +2405,57 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_indentation_does_not_start_a_block() {
+        for md in [
+            "&#32;# Title",
+            "&#32; - item",
+            "&#32;  1. item",
+            "&#32;> quote",
+            "&#32;---",
+            "&#32;   plain text",
+            "&#9;code",
+        ] {
+            let (doc, out) = round_trip(md);
+            assert_eq!(doc.child(0).ty().name(), "paragraph");
+            assert_eq!(out.trim_end(), md);
+        }
+    }
+
+    #[test]
+    fn paragraph_indentation_survives_breaks_and_containers() {
+        for md in [
+            "first\n&#32;# second",
+            "first\\\n&#32;- second",
+            "first\\\n&#9;second",
+            "> &#32;# Title",
+            "- &#32;   **bold**",
+            "3. &#9;[label](/doc)",
+            "&#32;   ![map](/map.png)",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn paragraph_indentation_in_copied_inline_content() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let text = "  # Plan";
+        let fragment = Fragment::from(vec![schema.text(text, Vec::new())]);
+        let md = f.serialize_fragment(&fragment);
+        let blocks = f.parse_fragment(&schema, &md).unwrap();
+        assert_eq!(blocks.child(0).ty().name(), "paragraph");
+        assert_eq!(blocks.child(0).text_content(), text);
+    }
+
+    #[test]
+    fn paragraph_indentation_leaves_code_literal() {
+        for md in ["`first\n    second`\n", "```rs\n    code\n```\n"] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
     fn whitespace_moves_outside_marks() {
         let schema = starter::schema();
         let bold = schema.mark("bold", None).unwrap();
@@ -2197,7 +2546,7 @@ mod tests {
                     schema.text("hi", vec![bold.clone()]),
                 ]
             ),
-            "   **hi**\n"
+            "&#32;  **hi**\n"
         );
         assert_eq!(
             serialize_para(
@@ -2207,7 +2556,7 @@ mod tests {
                     schema.text(" hi", vec![bold.clone(), italic.clone()]),
                 ]
             ),
-            "   ***hi***\n"
+            "&#32;  ***hi***\n"
         );
         assert_eq!(
             serialize_para(
@@ -2217,7 +2566,7 @@ mod tests {
                     schema.text(" hi", vec![bold.clone()]),
                 ]
             ),
-            "    **hi**\n"
+            "&#32;   **hi**\n"
         );
         assert_eq!(
             serialize_para(
@@ -2227,7 +2576,7 @@ mod tests {
                     schema.text("hi", vec![italic.clone()]),
                 ]
             ),
-            "   *hi*\n"
+            "&#32;  *hi*\n"
         );
 
         // 3. An already-open mark keeps spanning a whitespace-only node (and moves

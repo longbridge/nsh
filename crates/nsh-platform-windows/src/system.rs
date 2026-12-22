@@ -390,6 +390,9 @@ fn preferred_languages(locale: Locale) -> Languages {
 /// (`active`), or another app's window was activated.
 pub(crate) fn app_activated(surface: &Surface, active: bool) {
     ACTIVE.with(|a| a.set(Some(active)));
+    if !active {
+        crate::input::app_deactivated(surface);
+    }
     lifecycle_changed(surface);
 }
 
@@ -1076,10 +1079,14 @@ pub(crate) fn clear(surface: &Surface) {
         *o = kept;
         removed
     });
+    let had_removed = !removed.is_empty();
     for overlay in removed {
         if let Some(root) = overlay_root(surface, &overlay.kind) {
             root.remove_native(&overlay.kind.item());
         }
+    }
+    if had_removed {
+        crate::access::system_dialog_cleared(surface);
     }
 }
 
@@ -1158,6 +1165,7 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
     });
     // Its keys (Return, Escape) are the window's, not a page's.
     crate::native::take_keyboard(surface, window);
+    crate::access::system_dialog_shown(surface, serial, d.focus.get());
     if env.reduce_motion {
         kind.opacity().set(1.0);
     } else {
@@ -1219,6 +1227,7 @@ fn remove_overlay(surface: &Rc<Surface>, serial: u64) {
     if crate::text_input::window_active_in(surface, window) {
         crate::keyboard::complete_activation(surface, window);
     }
+    crate::access::system_dialog_closed(surface, window);
 }
 
 /// Stops hosting overlay `serial` at once.
@@ -1813,8 +1822,11 @@ struct DialogItem {
     opacity: Cell<f32>,
     /// Answered: fading out, no more input.
     closing: Cell<bool>,
+    /// The dialog's title text, for UI Automation.
+    title: Option<String>,
+    /// The dialog's message text, for UI Automation.
+    message: Option<String>,
     /// The buttons' texts, in order.
-    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     labels: Vec<String>,
 }
 
@@ -1907,6 +1919,7 @@ impl DialogItem {
         if self.closing.replace(true) {
             return;
         }
+        crate::access::clear_sibling_cache();
         let (key, serial, id) = (self.key, self.serial, self.id);
         self.ui.invoke(move || {
             let Some(surface) = Surface::by_key(key) else {
@@ -1944,9 +1957,15 @@ impl DialogItem {
             VK_ESCAPE => return self.escape(),
             _ => return,
         };
-        self.focus.set(step_focus(&order, self.focus.get(), step));
+        let next = step_focus(&order, self.focus.get(), step);
+        let prev = self.focus.replace(next);
         self.keyboard.set(true);
         self.invalidate();
+        if prev != next
+            && let Some(surface) = Surface::by_key(self.key)
+        {
+            crate::access::system_dialog_focus_changed(&surface, self.serial, next);
+        }
     }
 }
 
@@ -2116,6 +2135,10 @@ impl Hosted for DialogItem {
         !self.closing.get()
     }
 
+    fn bypasses_box_only(&self) -> bool {
+        true
+    }
+
     fn pointer(&self, event: &ItemPointer) -> bool {
         if self.closing.get() {
             return true;
@@ -2237,9 +2260,144 @@ pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertD
         keyboard: Cell::new(false),
         opacity: Cell::new(0.0),
         closing: Cell::new(false),
+        title: dialog.title.clone(),
+        message: dialog.message.clone(),
         labels: buttons.iter().map(|b| b.text.clone()).collect(),
     });
     add_overlay(surface, serial, OverlayKind::Dialog(item));
+}
+
+/// Snapshot of an active drawn alert dialog or action sheet, for UI Automation.
+pub(crate) struct DialogAccess {
+    /// Window owning this dialog (`ROOT_ID`: the main window).
+    pub(crate) window: NodeId,
+    /// Unique serial identifying this dialog instance.
+    pub(crate) serial: u64,
+    /// True for an action sheet, false for a centered alert dialog.
+    pub(crate) sheet: bool,
+    /// Dialog title text.
+    pub(crate) title: Option<String>,
+    /// Dialog description/message text.
+    pub(crate) message: Option<String>,
+    /// Button labels, indexed by button index.
+    pub(crate) labels: Vec<String>,
+    /// Currently focused button index, if any.
+    pub(crate) focus: Option<usize>,
+    /// Button indices in visual / keyboard focus order.
+    pub(crate) order: Vec<usize>,
+    /// Laid-out card rectangles in window root points.
+    pub(crate) cards: Vec<Bounds<Points>>,
+    /// Laid-out title rectangle in window root points.
+    pub(crate) title_rect: Option<Bounds<Points>>,
+    /// Laid-out message rectangle in window root points.
+    pub(crate) message_rect: Option<Bounds<Points>>,
+    /// Laid-out button rectangles in window root points, indexed by button index.
+    pub(crate) buttons: Vec<Bounds<Points>>,
+}
+
+fn topmost_dialog_in(key: u64, window: NodeId) -> Option<Rc<DialogItem>> {
+    OVERLAYS.with(|overlays| {
+        overlays.borrow().iter().rev().find_map(|o| match &o.kind {
+            OverlayKind::Dialog(d) if o.key == key && d.window == window && !d.closing.get() => {
+                Some(d.clone())
+            }
+            _ => None,
+        })
+    })
+}
+
+fn dialog_if_active(key: u64, serial: u64) -> Option<Rc<DialogItem>> {
+    let window = OVERLAYS.with(|overlays| {
+        overlays.borrow().iter().find_map(|o| match &o.kind {
+            OverlayKind::Dialog(d) if o.key == key && o.serial == serial && !d.closing.get() => {
+                Some(d.window)
+            }
+            _ => None,
+        })
+    })?;
+    topmost_dialog_in(key, window).filter(|d| d.serial == serial)
+}
+
+fn dialog_snapshot(surface: &Surface, d: &DialogItem) -> DialogAccess {
+    let size = {
+        let root_size = window_root(surface, d.window)
+            .and_then(|r| {
+                r.try_state()
+                    .map(|s| (s.frame.size.width.0, s.frame.size.height.0))
+            })
+            .unwrap_or((0.0, 0.0));
+        if root_size.0 > 0.0 && root_size.1 > 0.0 {
+            root_size
+        } else {
+            let env = surface.environment.get();
+            (env.window.width.0, env.window.height.0)
+        }
+    };
+    let geometry = if size.0 > 0.0 && size.1 > 0.0 {
+        d.geometry(size)
+    } else {
+        d.layout
+            .borrow()
+            .as_ref()
+            .map(|l| l.geometry.clone())
+            .unwrap_or_default()
+    };
+    DialogAccess {
+        window: d.window,
+        serial: d.serial,
+        sheet: d.sheet,
+        title: d.title.clone(),
+        message: d.message.clone(),
+        labels: d.labels.clone(),
+        focus: d.focus.get(),
+        order: focus_order(d.styles.len(), d.cancel, d.sheet),
+        cards: geometry.cards,
+        title_rect: geometry.title,
+        message_rect: geometry.message,
+        buttons: geometry.buttons,
+    }
+}
+
+/// The active (topmost, non-closing) drawn dialog in `window`, for UI Automation.
+pub(crate) fn active_dialog(surface: &Surface, window: NodeId) -> Option<DialogAccess> {
+    let d = topmost_dialog_in(surface.key(), window)?;
+    Some(dialog_snapshot(surface, &d))
+}
+
+/// The drawn dialog `serial` if it is still the active (topmost, non-closing)
+/// dialog in its window, for UI Automation providers.
+pub(crate) fn dialog_access(surface: &Surface, serial: u64) -> Option<DialogAccess> {
+    let d = dialog_if_active(surface.key(), serial)?;
+    Some(dialog_snapshot(surface, &d))
+}
+
+/// Moves focus to button `index` of active drawn dialog `serial` (UIA `SetFocus`).
+pub(crate) fn focus_dialog_button(surface: &Rc<Surface>, serial: u64, index: usize) -> bool {
+    let Some(d) = dialog_if_active(surface.key(), serial) else {
+        return false;
+    };
+    if index >= d.labels.len() {
+        return false;
+    }
+    let prev = d.focus.replace(Some(index));
+    d.keyboard.set(true);
+    d.invalidate();
+    if prev != Some(index) {
+        crate::access::system_dialog_focus_changed(surface, serial, Some(index));
+    }
+    true
+}
+
+/// Invokes button `index` of active drawn dialog `serial` (UIA `IInvokeProvider`).
+pub(crate) fn invoke_dialog_button(surface: &Surface, serial: u64, index: usize) -> bool {
+    let Some(d) = dialog_if_active(surface.key(), serial) else {
+        return false;
+    };
+    if index >= d.labels.len() {
+        return false;
+    }
+    d.answer(index as i32);
+    true
 }
 
 /// Where a user presses to answer the newest dialog on `surface` (root

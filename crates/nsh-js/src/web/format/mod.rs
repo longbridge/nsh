@@ -384,26 +384,30 @@ fn number_format(cx: Ctx, options: Raw) -> R<number::Format> {
             more: priority != "lessPrecision",
         },
     };
+    // ECMA-402 GetBooleanOrStringNumberFormatOption: undefined -> default,
+    // boolean true -> "always", any falsy value -> false, then ToString with
+    // "true"/"false" falling back to the notation default.
+    let default_grouping = if compact {
+        Grouping::Min2
+    } else {
+        Grouping::Auto
+    };
     let grouping = get(cx, &o, "useGrouping")?;
     let grouping = if grouping.is_undefined() {
-        if compact {
-            Grouping::Min2
-        } else {
-            Grouping::Auto
-        }
+        default_grouping
     // SAFETY: an inline tag read.
-    } else if unsafe { qjs::JS_VALUE_GET_TAG(grouping.raw()) } == qjs::JS_TAG_BOOL {
-        if js::to_bool(cx, grouping.raw()) {
-            Grouping::Always
-        } else {
-            Grouping::Off
-        }
+    } else if unsafe { qjs::JS_VALUE_GET_TAG(grouping.raw()) } == qjs::JS_TAG_BOOL
+        && js::to_bool(cx, grouping.raw())
+    {
+        Grouping::Always
+    } else if !js::to_bool(cx, grouping.raw()) {
+        Grouping::Off
     } else {
         match js::to_string(cx, grouping.raw())?.as_str() {
             "always" => Grouping::Always,
             "min2" => Grouping::Min2,
-            "auto" | "true" | "false" => Grouping::Auto,
-            "" => Grouping::Off,
+            "auto" => Grouping::Auto,
+            "true" | "false" => default_grouping,
             other => {
                 return Err(js::range_error(
                     cx,
@@ -893,7 +897,9 @@ enum Defaults {
 /// formats as local time does. The system's as the C library computing
 /// them reads it ([`system_zone`]); where that is out of its sight
 /// (Windows, Android), the platform's report of the same setting
-/// ([`reported_zone_name`]); `None` for a zone without a name.
+/// ([`reported_zone_name`]); `None` for a zone without a name, where
+/// `resolvedOptions()` reports the current offset instead, local time
+/// only in the half of the year it was taken from.
 fn local_zone_name(cx: Ctx) -> R<Option<String>> {
     match system_zone() {
         SystemZone::Named(name) => Ok(Some(name)),

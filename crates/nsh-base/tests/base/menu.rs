@@ -480,7 +480,8 @@ fn FileMenu() -> impl IntoElement {
 }
 
 /// A search field over the File menu: the field edits while the pointer
-/// opens the menu. The text says the item chosen last.
+/// opens the menu, whose trigger takes no focus from it (`focusable(false)`,
+/// as a toolbar's button on macOS). The text says the item chosen last.
 #[component]
 fn FieldAndMenu() -> impl IntoElement {
     let chose = signal("none");
@@ -500,6 +501,7 @@ fn FieldAndMenu() -> impl IntoElement {
                 .trigger(
                     view()
                         .test_id("file")
+                        .focusable(false)
                         .w(px(80.0))
                         .h(px(30.0))
                         .child(text("File")),
@@ -525,17 +527,35 @@ fn a_menu_the_pointer_opens_over_an_editing_field_takes_the_arrows() {
         app.app.screen().input_text("id:search").unwrap(),
         Some("ab")
     );
-    // Letters still go to the field while the menu is open; Home goes in.
+    // Home goes in too.
     app.app.press("id:file").unwrap();
     app.app.wait_for("Open").unwrap();
-    app.app.type_text("id:search", "c").unwrap();
+    app.app.press_key("home").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
+#[test]
+fn a_menu_the_pointer_opens_over_an_editing_field_takes_the_letters() {
+    let mut app = start_with(nsh_testing::windowed_root::<FieldAndMenu>());
+    app.app.type_text("id:search", "ab").unwrap();
+    // While the menu is closed the field types what the keys type.
+    app.app.press_char("c").unwrap();
     assert_eq!(
         app.app.screen().input_text("id:search").unwrap(),
         Some("abc")
     );
-    app.app.press_key("home").unwrap();
+    // Open, a letter moves the focus to the item it starts, as the arrows
+    // enter the menu: the field keeps its text.
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.press_char("s").unwrap();
     app.app.press_key("enter").unwrap();
-    app.app.wait_for("text:chose:Open").unwrap();
+    app.app.wait_for("text:chose:Save").unwrap();
+    assert_eq!(
+        app.app.screen().input_text("id:search").unwrap(),
+        Some("abc")
+    );
 }
 
 /// A menu with a filter field of its own above its items.

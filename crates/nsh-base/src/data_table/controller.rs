@@ -10,7 +10,7 @@ use std::{
 };
 
 use nsh_core::{
-    PressEvent,
+    PressEvent, TextLineBreak,
     element::{ElementRef, Os},
     keymap::{Modifiers, When},
     prelude::*,
@@ -74,6 +74,10 @@ pub(crate) struct Geo {
 }
 
 impl Geo {
+    pub(super) fn scroll_offset(&self) -> Point<Points> {
+        point(px(self.cx as f32), px(self.cy as f32))
+    }
+
     /// The width the columns are shown in: the fixed ones and the view of
     /// the scrolling ones between them.
     pub(crate) fn columns_view(&self) -> f64 {
@@ -383,8 +387,8 @@ impl Dt {
 
     // Props to state.
 
-    /// The columns follow the app's `columns`: the widths a user dragged
-    /// and the order they moved to stay for the columns that stay.
+    /// Widths follow keys. A change in the app's key sequence replaces the
+    /// dragged order; edits to the same sequence leave it alone.
     fn sync_columns(&self) {
         let dt = self.clone();
         effect(move || {
@@ -657,6 +661,13 @@ impl Dt {
         })
     }
 
+    /// The single-line text drawn in a native cell: line breaks fold into
+    /// spaces so trailing lines are not silently dropped on a one-line row,
+    /// while `copy`, `dump` and `renderCell` still receive the raw text.
+    pub(crate) fn display_cell_text(&self, row: usize, def: usize) -> SharedString {
+        single_line(self.cell_text(row, def))
+    }
+
     /// A hash of every field of `row`, the ones no column shows too: what
     /// `renderCell` may read of the app's data (tracked).
     pub(crate) fn row_hash(&self, row: usize) -> u64 {
@@ -832,8 +843,10 @@ impl Dt {
 
     /// The rows in view (tracked).
     pub(crate) fn visible_rows(&self) -> Range<usize> {
-        let g = self.geo();
-        let rows = self.row_count();
+        Self::rows_in(&self.geo(), self.row_count())
+    }
+
+    fn rows_in(g: &Geo, rows: usize) -> Range<usize> {
         let rh = g.row_height as f64;
         let first = ((g.cy / rh).floor().max(0.0) as usize).min(rows);
         let last = (((g.cy + g.y.viewport) / rh).ceil().max(0.0) as usize).min(rows);
@@ -842,7 +855,10 @@ impl Dt {
 
     /// The display indexes of the scrolling columns in view (tracked).
     pub(crate) fn visible_cols(&self) -> Range<usize> {
-        let g = self.geo();
+        self.cols_in(&self.geo())
+    }
+
+    fn cols_in(&self, g: &Geo) -> Range<usize> {
         let st = self.st.borrow();
         let from = st.columns.fixed_width() + g.cx;
         st.columns.visible(from, from + g.x.viewport)
@@ -880,10 +896,12 @@ impl Dt {
 
     fn report(&self) {
         let dt = self.clone();
+        let reported = Cell::new(None);
         effect(move || {
-            let rows = dt.visible_rows();
-            let cols = dt.visible_cols();
+            let g = dt.geo();
             let total = dt.row_count();
+            let rows = Self::rows_in(&g, total);
+            let cols = dt.cols_in(&g);
             let loading = dt.props.loading.get();
             let has_more = dt.props.has_more.get();
             let threshold = dt.props.load_more_threshold.get() as usize;
@@ -905,6 +923,16 @@ impl Dt {
                     }
                     (rows_changed, cols_changed, load)
                 };
+                if dt.cx.has_listeners() && dt.viewport.get_untracked() != Size::default() {
+                    let now = (
+                        g.scroll_offset(),
+                        Size::new(px(g.x.total as f32), px(g.y.total as f32)),
+                        Size::new(px(g.x.viewport as f32), px(g.y.viewport as f32)),
+                    );
+                    if reported.replace(Some(now)) != Some(now) {
+                        dt.cx.emit(DataTableEvent::Scroll(now.0, now.1, now.2));
+                    }
+                }
                 if rows_changed {
                     dt.cx
                         .emit(DataTableEvent::VisibleRowsChange(range_of(&rows)));
@@ -1319,6 +1347,16 @@ impl Dt {
         }
     }
 
+    pub(crate) fn scroll_to_offset(&self, offset: Point<Points>, animated: bool) {
+        if !offset.x.0.is_finite() || !offset.y.0.is_finite() {
+            log::warn!("DataTable.scrollToOffset: both coordinates must be finite");
+            return;
+        }
+        let g = untracked(|| self.geo());
+        self.scroll_columns_to(&g, f64::from(offset.x.0), animated);
+        self.scroll_rows_to(&g, f64::from(offset.y.0), animated);
+    }
+
     pub(crate) fn scroll_to_row(&self, row: usize, animated: bool) {
         let g = untracked(|| self.geo());
         let rows = self.row_count();
@@ -1452,9 +1490,6 @@ impl Dt {
                 .then_some(content.clamp(0.0, (g.y.total - g.y.viewport).max(0.0))),
         );
         let y = self.offset_to(&g.y, g.cy, content, animated, self.anchor_y, self.scroll_y);
-        if !self.anchored {
-            self.anchor_y.set(Anchor::default());
-        }
         self.vscroll
             .scroll_to(Point { x: Points::ZERO, y }, animated);
     }
@@ -1484,7 +1519,17 @@ impl Dt {
         anchor: Signal<Anchor>,
         scroll: Signal<Points>,
     ) -> Points {
-        if !self.anchored || !axis.scaled() {
+        if !self.anchored {
+            // Keep the logical target alongside the rounded native offset,
+            // just as when a change in row count reprojects the offset.
+            if axis.scaled() {
+                let projection = axis.project(content);
+                anchor.set(projection);
+                return Points(projection.scroll as f32);
+            }
+            anchor.set(Anchor::default());
+        }
+        if !axis.scaled() {
             return axis.scroll_points(content);
         }
         let now = scroll.get_untracked();
@@ -2240,13 +2285,21 @@ impl Dt {
             widest += SORT_WIDTH;
         }
         let mut text = String::new();
+        let mut flat = String::new();
         let mut any = false;
         for row in from..to.max(from) {
             text.clear();
             self.write_cell(row, def, &mut text);
             if !text.is_empty() {
                 any = true;
-                widest = widest.max(measure_text(&css, &text).0);
+                let measured = if text.contains(TextLineBreak::is_mandatory) {
+                    flat.clear();
+                    flatten_line_breaks(&text, &mut flat);
+                    flat.as_str()
+                } else {
+                    text.as_str()
+                };
+                widest = widest.max(measure_text(&css, measured).0);
             }
         }
         Some(((widest + padding).ceil(), any))
@@ -2320,7 +2373,7 @@ impl Dt {
             }
             let order = st
                 .columns
-                .order()
+                .all()
                 .iter()
                 .map(|&d| st.defs[d].key.clone())
                 .collect();
@@ -2663,6 +2716,53 @@ mod tests {
         let at = Points(anchor.scroll as f32);
         let again = settle(&axis, content, 2.0, &mut anchor, at);
         assert_eq!(again, None, "once there, it stays");
+    }
+
+    #[test]
+    fn single_line_flattens_line_breaks_without_touching_plain_text() {
+        assert_eq!(single_line("plain text".into()), "plain text");
+        for br in ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            assert_eq!(single_line(format!("a{br}b").into()), "a b");
+        }
+        assert_eq!(single_line("a\r\n\u{2028}\u{85}b".into()), "a b");
+        assert_eq!(single_line("a\tb\u{a0}c".into()), "a\tb\u{a0}c");
+        assert_eq!(single_line("first\nsecond".into()), "first second");
+        assert_eq!(single_line("first\r\nsecond".into()), "first second");
+        assert_eq!(single_line("first\n\n\nsecond".into()), "first second");
+        assert_eq!(single_line("first \n second".into()), "first second");
+        assert_eq!(single_line("\n\nonly\r\n".into()), "only");
+    }
+}
+
+/// Collapses mandatory line breaks in `text` into single spaces for one-line
+/// display without allocating when `text` already fits on one line.
+pub(crate) fn single_line(text: SharedString) -> SharedString {
+    if !text.contains(TextLineBreak::is_mandatory) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    flatten_line_breaks(&text, &mut out);
+    out.into()
+}
+
+/// Appends `text` to `out` with line-break runs folded into single spaces.
+pub(crate) fn flatten_line_breaks(text: &str, out: &mut String) {
+    let mut broke = false;
+    for ch in text.chars() {
+        if TextLineBreak::is_mandatory(ch) {
+            broke = !out.is_empty();
+        } else {
+            if broke {
+                if !out.ends_with(' ') && ch != ' ' {
+                    out.push(' ');
+                } else if out.ends_with(' ') && ch == ' ' {
+                    broke = false;
+                    continue;
+                }
+                broke = false;
+            }
+            out.push(ch);
+        }
     }
 }
 

@@ -52,8 +52,9 @@ mod uia;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    Accessibility, AccessibilityRole as Role, AttributedText, Checked, EventKind, EventMask,
-    LiveRegion, MountBatch, MountItem, NodeId, ViewKind, ViewStyle,
+    Accessibility, AccessibilityCurrent, AccessibilityRole as Role, AttributedText, Checked,
+    EventKind, EventMask, LiveRegion, MountBatch, MountItem, NodeId, ROOT_ID, ViewKind, ViewStyle,
+    desktop::WindowControl,
 };
 use rustc_hash::FxHashMap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -72,6 +73,8 @@ pub(crate) struct Applied {
     text: Option<Arc<AttributedText>>,
     /// The document, its UTF-16 length, and selection an editor's keyboard sink stood for.
     editor: Option<(Arc<str>, u32, (u32, u32))>,
+    /// The alert text last resolved for this view (cleared when hidden or empty).
+    alert_said: Option<Box<str>>,
 }
 
 /// Whether `s` is an editor's keyboard sink ([`editor_text`]), without
@@ -306,8 +309,10 @@ struct Spec {
     expanded: Option<bool>,
     busy: bool,
     invalid: bool,
-    /// The current value of a range.
-    now: Option<f32>,
+    current: Option<AccessibilityCurrent>,
+    level: Option<u32>,
+    /// The minimum, maximum and current value of a range.
+    range: Option<(f64, f64, f64)>,
     /// Controlled elements (`accessibilityControls`).
     controls: Vec<NodeId>,
     live: LiveRegion,
@@ -408,7 +413,11 @@ pub(crate) fn part(s: &ViewState) -> Part {
     if s.concealed || s.style.hidden || a.hidden {
         return Part::Hidden;
     }
-    match control_for(a, s.kind, is_pressable(s.events)) {
+    match control_for(
+        a,
+        s.kind,
+        is_pressable(s.events) || s.props.window_control.is_some(),
+    ) {
         Some(c) => Part::Element(c),
         None => Part::Flat,
     }
@@ -603,6 +612,15 @@ pub(crate) fn range_of(a: &Accessibility, control: Control) -> Option<(f64, f64,
     Some((min, max.max(min), now.clamp(min, max.max(min))))
 }
 
+/// The live region setting of `a`: an alert defaults to assertive, as
+/// ARIA's `alert` implies.
+fn live_of(a: &Accessibility) -> LiveRegion {
+    match a.live_region {
+        LiveRegion::None if a.role == Role::Alert => LiveRegion::Assertive,
+        live => live,
+    }
+}
+
 fn spec_of(s: &ViewState) -> Spec {
     let a = &s.props.accessibility;
     let part = part(s);
@@ -624,10 +642,91 @@ fn spec_of(s: &ViewState) -> Spec {
         expanded: a.state.expanded,
         busy: a.state.busy,
         invalid: a.state.invalid,
-        now: a.value.as_ref().and_then(|v| v.now),
+        current: a.state.current,
+        level: a.level,
+        range: control.and_then(|c| range_of(a, c)),
         controls: a.controls.clone(),
-        live: a.live_region,
+        live: live_of(a),
     }
+}
+
+/// Whether `s` names itself through `accessibilityLabel` or its own text,
+/// rather than aggregating descendant content.
+fn has_own_name(s: &ViewState) -> bool {
+    s.props.accessibility.label.is_some() || s.text.is_some()
+}
+
+/// The exposed alert whose spoken text includes `view`: `view` itself when it
+/// is an alert, else the nearest unlabelled exposed alert around `view` whose
+/// `content_name` reaches `view`.
+fn alert_for(view: &NshView) -> Option<NshView> {
+    if view
+        .try_state()
+        .is_some_and(|s| part(&s) == Part::Element(Control::Alert))
+    {
+        return Some(view.clone());
+    }
+    // Only content views can contribute to an ancestor alert's `content_name`.
+    let is_content = view.try_state().is_some_and(|s| match part(&s) {
+        Part::Flat => true,
+        Part::Element(c) => c.is_content(),
+        Part::Hidden => false,
+    });
+    if !is_content {
+        return None;
+    }
+    let mut at = view.parent_view();
+    while let Some(v) = at {
+        let state = v.try_state()?;
+        match part(&state) {
+            Part::Element(Control::Alert) => {
+                let uses_content = !has_own_name(&state);
+                drop(state);
+                return uses_content.then_some(v);
+            }
+            Part::Hidden => return None,
+            // Controls are separate elements; `content_name` does not enter them.
+            Part::Element(c) if !c.is_content() => return None,
+            // An ancestor with its own label or text shadows its descendants in `content_name`.
+            _ if has_own_name(&state) => return None,
+            _ => {}
+        }
+        drop(state);
+        at = v.parent_view();
+    }
+    None
+}
+
+/// What an alert reads: its label (or its own text), else the texts and
+/// labels of its content; and how urgently.
+fn alert_text(alert: &NshView) -> Option<(String, LiveRegion)> {
+    let (own, live) = {
+        let s = alert.try_state()?;
+        let a = &s.props.accessibility;
+        let own = a
+            .label
+            .as_deref()
+            .map(str::to_owned)
+            .or_else(|| s.text.as_ref().map(|t| t.text.visible_text().into_owned()));
+        (own, live_of(a))
+    };
+    let text = match own {
+        Some(text) => text,
+        None => {
+            let mut name = String::new();
+            content_name(alert, &mut name);
+            name
+        }
+    };
+    let text = text.trim().to_owned();
+    (!text.is_empty()).then_some((text, live))
+}
+
+/// Whether `text` is worth reading: not empty, nor what was already said
+/// in the batch, nor what an alert deleted in the batch read (it moved).
+fn worth_reading(text: &str, said: &[String], gone: &[String]) -> bool {
+    let text = text.trim();
+    !text.is_empty() && !said.iter().chain(gone).any(|s| s.trim() == text)
 }
 
 /// The element that sets the live region `view` is in.
@@ -636,7 +735,7 @@ fn live_root(view: &NshView) -> Option<NshView> {
     while let Some(cur) = v {
         let live = cur
             .try_state()
-            .map_or(LiveRegion::None, |s| s.props.accessibility.live_region);
+            .map_or(LiveRegion::None, |s| live_of(&s.props.accessibility));
         if live != LiveRegion::None
             && let Ok(Some(e)) = exposed(&cur)
             && e == cur
@@ -656,7 +755,7 @@ pub(crate) fn live_region(view: &NshView) -> LiveRegion {
     while let Some(v) = at {
         let live = v
             .try_state()
-            .map_or(LiveRegion::None, |s| s.props.accessibility.live_region);
+            .map_or(LiveRegion::None, |s| live_of(&s.props.accessibility));
         if live != LiveRegion::None {
             return live;
         }
@@ -674,6 +773,18 @@ struct Pending {
     structure: bool,
     /// Views whose exposed state may have changed.
     dirty: Vec<NshView>,
+    /// Texts announced directly in this batch (`Command::Announce`).
+    said: Vec<String>,
+    /// Texts read by alerts deleted in this batch (for moved alerts).
+    gone: Vec<String>,
+}
+
+/// Notifications collected while comparing a batch's dirty views.
+#[derive(Default)]
+struct BatchEvents {
+    structure: bool,
+    alerts: Vec<NshView>,
+    live: Vec<(NshView, Option<NshView>, String, bool)>,
 }
 
 thread_local! {
@@ -716,20 +827,97 @@ pub(crate) fn prepare(batch: &MountBatch) {
         p.structure |= structure;
         if !listening {
             p.dirty.clear();
+            p.said.clear();
+            p.gone.clear();
         }
     });
+}
+
+/// `MountItem::Delete`: remembers what a deleted alert last read so an alert
+/// rebuilt elsewhere in the same batch is not announced again, even if its
+/// children were deleted first.
+pub(crate) fn deleted(view: &NshView) {
+    if !PENDING.with_borrow(|p| p.listening) {
+        return;
+    }
+    if let Some(text) = deleted_alert_text(view) {
+        PENDING.with_borrow_mut(|p| p.gone.push(text));
+    }
+}
+
+/// The text a deleted alert last read: its recorded announcement when it has
+/// one (independent of child deletion order), else its current alert text.
+fn deleted_alert_text(view: &NshView) -> Option<String> {
+    let (is_alert, last_said) = {
+        let s = view.try_state()?;
+        (
+            part(&s) == Part::Element(Control::Alert),
+            s.access.alert_said.as_deref().map(str::to_owned),
+        )
+    };
+    if !is_alert {
+        return None;
+    }
+    last_said.or_else(|| alert_text(view).map(|(text, _)| text))
+}
+
+/// Resolves queued alerts after a batch finishes, deduplicating them and
+/// skipping hidden alerts or texts already announced or moved in the batch.
+fn resolve_alerts(
+    alerts: &[NshView],
+    said: &[String],
+    gone: &[String],
+) -> Vec<(NshView, String, bool)> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for alert in alerts {
+        if seen.contains(alert) {
+            continue;
+        }
+        seen.push(alert.clone());
+        let is_alert = alert
+            .try_state()
+            .is_some_and(|s| part(&s) == Part::Element(Control::Alert));
+        if !is_alert || !matches!(exposed(alert), Ok(Some(ref e)) if e == alert) {
+            if let Some(mut s) = alert.try_state_mut() {
+                s.access.alert_said = None;
+            }
+            continue;
+        }
+        let Some((text, live)) = alert_text(alert) else {
+            if let Some(mut s) = alert.try_state_mut() {
+                s.access.alert_said = None;
+            }
+            continue;
+        };
+        if alert
+            .try_state()
+            .is_some_and(|s| s.access.alert_said.as_deref() == Some(text.as_str()))
+        {
+            continue;
+        }
+        if let Some(mut s) = alert.try_state_mut() {
+            s.access.alert_said = Some(text.clone().into_boxed_str());
+        }
+        if live != LiveRegion::None && worth_reading(&text, said, gone) {
+            out.push((alert.clone(), text, live == LiveRegion::Assertive));
+        }
+    }
+    out
 }
 
 /// A batch was applied: raises the events for what it changed.
 pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     uia::clear_sibling_cache();
-    let (structure, mut dirty) = PENDING.with_borrow_mut(|p| {
+    let (structure, mut dirty, said, gone) = PENDING.with_borrow_mut(|p| {
         if !p.listening {
-            return (false, Vec::new());
+            return (false, Vec::new(), Vec::new(), Vec::new());
         }
         (
             std::mem::take(&mut p.structure),
             std::mem::take(&mut p.dirty),
+            std::mem::take(&mut p.said),
+            std::mem::take(&mut p.gone),
         )
     });
     if dirty.is_empty() && !structure {
@@ -737,18 +925,32 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     }
     dirty.sort_by_key(|v| v.try_state().map_or(0, |s| s.id));
     dirty.dedup();
-    let mut structure = structure;
+    let mut events = BatchEvents {
+        structure,
+        ..Default::default()
+    };
     for view in &dirty {
-        structure |= update(surface, view);
+        update(Some(surface), view, &mut events);
     }
-    if structure {
+    for (alert, text, assertive) in resolve_alerts(&events.alerts, &said, &gone) {
+        uia::live_region_changed(surface, &alert);
+        uia::notify(surface, Some(&alert), &text, assertive);
+    }
+    for (view, root, said, assertive) in events.live {
+        if let Some(e) = root {
+            uia::live_region_changed(surface, &e);
+        }
+        uia::notify(surface, Some(&view), &said, assertive);
+    }
+    if events.structure {
         uia::structure_changed(surface);
     }
 }
 
-/// Compares what `view` exposes with what it exposed last and raises the
-/// changes; true when the tree's structure changed.
-fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
+/// Compares what `view` exposes with what it exposed last, raises immediate
+/// UIA property changes when `surface` is given, and records batch-level
+/// structure, alert, and live-region events in `out`.
+fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) {
     let (editor, rest) = {
         let mut s = view.state_mut();
         let s = &mut *s;
@@ -773,28 +975,44 @@ fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
         };
         s.access.editor = doc;
         let spec = spec_of(s);
+        if spec.part != Part::Element(Control::Alert) {
+            s.access.alert_said = None;
+        }
         let mut text_changed = false;
+        let mut text_appeared = false;
         let mut text = None;
         if let Some(drawn) = &s.text {
             let old = s.access.text.replace(drawn.text.clone());
-            if let Some(old) = old
-                && !Arc::ptr_eq(&old, &drawn.text)
-                && old.visible_text() != drawn.text.visible_text()
-            {
-                text_changed = true;
-                text = Some(drawn.text.visible_text().into_owned());
+            match old {
+                Some(old) => {
+                    if !Arc::ptr_eq(&old, &drawn.text)
+                        && old.visible_text() != drawn.text.visible_text()
+                    {
+                        text_changed = true;
+                        text = Some(drawn.text.visible_text().into_owned());
+                    }
+                }
+                None => {
+                    let visible = drawn.text.visible_text();
+                    if !visible.trim().is_empty() {
+                        text_appeared = true;
+                        text = Some(visible.into_owned());
+                    }
+                }
             }
         }
-        if s.access.spec.as_deref() == Some(&spec) && !text_changed {
+        if s.access.spec.as_deref() == Some(&spec) && !text_changed && !text_appeared {
             (editor, None)
         } else {
             let old = s.access.spec.replace(Box::new(spec.clone()));
-            (editor, Some((spec, old, text_changed, text)))
+            (editor, Some((spec, old, text_changed, text_appeared, text)))
         }
     };
     // An editor's document or selection moved: the sink's Text pattern
     // reads them, so it reports the change (the sink's own edits do not).
-    if let Some(((doc, _), text, selection)) = editor {
+    if let Some(surface) = surface
+        && let Some(((doc, _), text, selection)) = editor
+    {
         if text {
             uia::field_text_changed(surface, view, &doc);
         }
@@ -802,57 +1020,68 @@ fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
             uia::field_selection_changed(surface, view);
         }
     }
-    let Some((spec, old, text_changed, text)) = rest else {
-        return false;
+    let Some((spec, old, text_changed, text_appeared, text)) = rest else {
+        return;
     };
     let Some(old) = old else {
-        return false;
+        if spec.part == Part::Element(Control::Alert) {
+            out.alerts.push(view.clone());
+        } else if (text_appeared || spec.name.as_deref().is_some_and(|n| !n.trim().is_empty()))
+            && let Some(alert) = alert_for(view)
+        {
+            out.alerts.push(alert);
+        }
+        return;
     };
     let Ok(element) = exposed(view) else {
-        return old.part != spec.part;
+        out.structure |= old.part != spec.part;
+        return;
     };
-    let structure = old.part != spec.part;
-    match element {
-        Some(e) if e == *view => uia::changed(surface, view, &exposed_of(&old), &exposed_of(&spec)),
-        // Folded into an element: its name follows this one's text.
-        Some(e) if old.name != spec.name => uia::name_changed(surface, &e),
-        _ => {}
+    out.structure |= old.part != spec.part;
+    if let Some(surface) = surface {
+        match element {
+            Some(e) if e == *view => {
+                uia::changed(surface, view, &exposed_of(&old), &exposed_of(&spec))
+            }
+            // Folded into an element: its name follows this one's text.
+            Some(e) if old.name != spec.name => uia::name_changed(surface, &e),
+            _ => {}
+        }
     }
     let label_changed = old.name != spec.name;
-    // An alert that appears is read by itself, as on macOS and the web:
-    // its name, the label or else its texts. Its changes afterwards are
-    // the live region's (`#2816`), at the priority the app asks for.
-    if spec.part == Part::Element(Control::Alert)
-        && old.part != Part::Element(Control::Alert)
-        && let Some(said) = spec
-            .name
-            .as_deref()
-            .map(str::to_owned)
-            .filter(|said| !said.is_empty())
-    {
-        uia::notify(surface, Some(view), &said, true);
-    }
-    if label_changed || text_changed {
-        let live = live_region(view);
-        if live != LiveRegion::None {
-            let said = text.or_else(|| spec.name.as_deref().map(str::to_owned));
-            if let Some(said) = said.filter(|s| !s.is_empty()) {
-                // UIA's own live region event, which Narrator and NVDA
-                // read from the element, and the notification for clients
-                // that only follow those.
-                if let Some(e) = live_root(view) {
-                    uia::live_region_changed(surface, &e);
+    // An alert that appears or changes content is read whole after the
+    // batch finishes, using its label or aggregated child text. Labelled
+    // alerts keep per-child live updates for descendant text or label changes.
+    if spec.part == Part::Element(Control::Alert) && old.part != Part::Element(Control::Alert) {
+        out.alerts.push(view.clone());
+    } else if label_changed || text_changed {
+        if let Some(alert) = alert_for(view) {
+            out.alerts.push(alert);
+        } else {
+            let live = live_region(view);
+            if live != LiveRegion::None {
+                let said = text.or_else(|| spec.name.as_deref().map(str::to_owned));
+                if let Some(said) = said.filter(|s| !s.is_empty()) {
+                    // UIA's own live region event, which Narrator and NVDA
+                    // read from the element, and the notification for clients
+                    // that only follow those.
+                    out.live.push((
+                        view.clone(),
+                        live_root(view),
+                        said,
+                        live == LiveRegion::Assertive,
+                    ));
                 }
-                uia::notify(surface, Some(view), &said, live == LiveRegion::Assertive);
             }
         }
     }
-    structure
 }
 
 /// The states of a spec UIA raises changes for.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Exposed {
+    /// The exposed control type.
+    pub(crate) control: Option<Control>,
     /// The name.
     pub(crate) name: Option<Arc<str>>,
     /// The help text.
@@ -871,14 +1100,22 @@ pub(crate) struct Exposed {
     pub(crate) busy: bool,
     /// The content does not pass the app's checks.
     pub(crate) invalid: bool,
-    /// A range's value.
-    pub(crate) now: Option<f32>,
+    /// The element's `aria-current` state.
+    pub(crate) current: Option<AccessibilityCurrent>,
+    /// Heading or tree item level.
+    pub(crate) level: Option<u32>,
+    /// A range's minimum, maximum and current value.
+    pub(crate) range: Option<(f64, f64, f64)>,
     /// Controlled elements (`accessibilityControls`).
     pub(crate) controls: Vec<NodeId>,
 }
 
 fn exposed_of(s: &Spec) -> Exposed {
     Exposed {
+        control: match s.part {
+            Part::Element(c) => Some(c),
+            _ => None,
+        },
         name: s.name.clone(),
         help: s.help.clone(),
         description: s.description.clone(),
@@ -888,7 +1125,9 @@ fn exposed_of(s: &Spec) -> Exposed {
         expanded: s.expanded,
         busy: s.busy,
         invalid: s.invalid,
-        now: s.now,
+        current: s.current,
+        level: s.level,
+        range: s.range,
         controls: s.controls.clone(),
     }
 }
@@ -1033,7 +1272,65 @@ pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
 #[allow(dead_code, reason = "system.rs calls it for `Command::Announce`")]
 pub(crate) fn announce(surface: &Rc<Surface>, text: &str) {
     if clients_listening() {
+        PENDING.with_borrow_mut(|p| {
+            if p.listening {
+                p.said.push(text.to_owned());
+            }
+        });
         uia::notify(surface, None, text, false);
+    }
+}
+
+/// Drops cached UIA sibling lists after an overlay change.
+pub(crate) fn clear_sibling_cache() {
+    uia::clear_sibling_cache();
+}
+
+/// A drawn alert dialog or action sheet opened over `surface`: updates UIA
+/// structure and moves focus to its default button (or dialog).
+pub(crate) fn system_dialog_shown(surface: &Rc<Surface>, serial: u64, focus: Option<usize>) {
+    uia::clear_sibling_cache();
+    if !clients_listening() {
+        return;
+    }
+    uia::structure_changed(surface);
+    uia::system_dialog_focus_changed(surface, serial, focus);
+}
+
+/// Keyboard or UIA focus moved within an active drawn dialog.
+pub(crate) fn system_dialog_focus_changed(
+    surface: &Rc<Surface>,
+    serial: u64,
+    focus: Option<usize>,
+) {
+    if clients_listening() {
+        uia::system_dialog_focus_changed(surface, serial, focus);
+    }
+}
+
+/// A drawn alert dialog or action sheet closed in `window`: updates UIA
+/// structure and restores focus to any underlying dialog or view.
+pub(crate) fn system_dialog_closed(surface: &Rc<Surface>, window: NodeId) {
+    uia::clear_sibling_cache();
+    if !clients_listening() {
+        return;
+    }
+    uia::structure_changed(surface);
+    if let Some(next) = crate::system::active_dialog(surface, window) {
+        uia::system_dialog_focus_changed(surface, next.serial, next.focus);
+    } else if let Some(view) = focused_in(surface, window) {
+        uia::focus_changed(surface, &view);
+    }
+}
+
+/// All drawn dialogs of `surface` were cleared on shutdown.
+pub(crate) fn system_dialog_cleared(surface: &Surface) {
+    uia::clear_sibling_cache();
+    if !clients_listening() {
+        return;
+    }
+    if let Some(surface) = Surface::by_key(surface.key()) {
+        uia::structure_changed(&surface);
     }
 }
 
@@ -1085,10 +1382,26 @@ pub(crate) fn activate(surface: &Surface, view: &NshView) -> bool {
     action_or_press(surface, view, "activate", true)
 }
 
+/// Carries out the owning window's caption control action for a
+/// `windowControl` view, taking the same route as a pointer press.
+fn activate_window_control(surface: &Surface, view: &NshView, control: WindowControl) -> bool {
+    let window = crate::app_window::window_of(surface, view);
+    let hwnd = if window == ROOT_ID {
+        surface.hwnd()
+    } else {
+        let Some(hwnd) = crate::app_window::hwnd_of(surface, window) else {
+            return false;
+        };
+        hwnd
+    };
+    crate::chrome::window_control(surface, hwnd, control)
+}
+
 /// Sends the accessibility action `name` if the view declares it, else
-/// (with `press`) a press if it has press handlers.
+/// (with `press`) activates its `windowControl` or sends a press if it has
+/// press handlers.
 fn action_or_press(surface: &Surface, view: &NshView, name: &str, press: bool) -> bool {
-    let (id, has_action, pressable) = {
+    let (id, has_action, pressable, disabled, window_control) = {
         let s = view.state();
         (
             s.id,
@@ -1098,6 +1411,8 @@ fn action_or_press(surface: &Surface, view: &NshView, name: &str, press: bool) -
                 .iter()
                 .any(|a| &*a.name == name),
             s.events.contains(EventKind::Press),
+            s.props.accessibility.state.disabled,
+            s.props.window_control,
         )
     };
     if has_action {
@@ -1110,6 +1425,11 @@ fn action_or_press(surface: &Surface, view: &NshView, name: &str, press: bool) -
             )]),
         );
         true
+    } else if press
+        && !disabled
+        && let Some(control) = window_control
+    {
+        activate_window_control(surface, view, control)
     } else if press && pressable {
         surface.event(id, EventKind::Press, nsh_core::EventPayload::None);
         true
@@ -1624,5 +1944,466 @@ mod tests {
         };
         assert_eq!(toggled(&toggle), Some(Checked::True));
         assert_eq!(toggled(&with_role(Role::Button)), None);
+    }
+
+    #[test]
+    fn window_control_exposes_button_without_press_listener() {
+        let close = view(2, ViewKind::View, Accessibility::default());
+        close.state_mut().props.window_control = Some(WindowControl::Close);
+        assert_eq!(part(&close.state()), Part::Element(Control::Button));
+
+        close.state_mut().props.accessibility.accessible = Some(false);
+        assert_eq!(part(&close.state()), Part::Flat);
+
+        close.state_mut().props.accessibility.accessible = None;
+        close.state_mut().style.hidden = true;
+        assert_eq!(part(&close.state()), Part::Hidden);
+
+        close.state_mut().style.hidden = false;
+        close.state_mut().props.accessibility.role = Role::Link;
+        assert_eq!(part(&close.state()), Part::Element(Control::Hyperlink));
+    }
+
+    #[test]
+    fn activate_window_control_close_reports_close_button_reason_and_respects_guards() {
+        use nsh_core::desktop::CloseReason;
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_CLOSE};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+        let root = crate::app_window::root_view(surface, 7).unwrap();
+        let shell = crate::window::shell(hwnd).unwrap();
+
+        let control = view(20, ViewKind::View, Accessibility::default());
+        control.state_mut().props.window_control = Some(WindowControl::Close);
+        control.insert_before(&root, None);
+
+        assert!(activate(surface, &control));
+        let mut msg = MSG::default();
+        // SAFETY: reads queued WM_CLOSE on the test window owned by this thread.
+        let got =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool();
+        assert!(got);
+        assert_eq!(shell.take_close_reason(), CloseReason::CloseButton);
+
+        control.state_mut().props.accessibility.state.disabled = true;
+        assert!(!activate(surface, &control));
+        // SAFETY: verifies no extra WM_CLOSE was posted for a disabled control.
+        let got_disabled =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool();
+        assert!(!got_disabled);
+        assert!(!shell.close_caption.get());
+
+        control.state_mut().props.accessibility.state.disabled = false;
+        let mut attrs = shell.attrs();
+        attrs.closable = false;
+        shell.set(attrs);
+        assert!(!activate(surface, &control));
+        // SAFETY: verifies no WM_CLOSE was posted when closable is false.
+        let got_blocked =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool();
+        assert!(!got_blocked);
+        assert!(!shell.close_caption.get());
+
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn activate_window_control_maximize_honors_full_screen_and_attributes() {
+        use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+        let root = crate::app_window::root_view(surface, 7).unwrap();
+        let shell = crate::window::shell(hwnd).unwrap();
+
+        let control = view(20, ViewKind::View, Accessibility::default());
+        control.state_mut().props.window_control = Some(WindowControl::Maximize);
+        control.insert_before(&root, None);
+
+        let mut attrs = shell.attrs();
+        attrs.maximizable = false;
+        shell.set(attrs);
+        assert!(!activate(surface, &control));
+        // SAFETY: plain query on a live window handle.
+        assert!(!unsafe { IsZoomed(hwnd) }.as_bool());
+
+        attrs.maximizable = true;
+        shell.set(attrs);
+        crate::window::set_full_screen(hwnd, true);
+        assert!(crate::window::is_full_screen(hwnd));
+        assert!(!activate(surface, &control));
+        assert!(crate::window::is_full_screen(hwnd));
+        // SAFETY: plain query on a live window handle.
+        assert!(!unsafe { IsZoomed(hwnd) }.as_bool());
+
+        crate::window::set_full_screen(hwnd, false);
+        control.state_mut().props.window_control = Some(WindowControl::Minimize);
+        attrs.minimizable = false;
+        shell.set(attrs);
+        assert!(!activate(surface, &control));
+
+        attrs.minimizable = true;
+        shell.set(attrs);
+        assert!(activate(surface, &control));
+
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    fn set_text(v: &NshView, s: &str) {
+        crate::text::set(
+            v,
+            &Arc::new(AttributedText {
+                text: s.into(),
+                ..Default::default()
+            }),
+            &nsh_core::TextLayout(Arc::new(())),
+            Default::default(),
+        );
+    }
+
+    fn run_batch(
+        dirty: &[NshView],
+        said: &[String],
+        gone: &[String],
+    ) -> (Vec<(NshView, String, bool)>, BatchEvents) {
+        let mut events = BatchEvents::default();
+        for view in dirty {
+            update(None, view, &mut events);
+        }
+        let alerts = resolve_alerts(&events.alerts, said, gone);
+        (alerts, events)
+    }
+
+    #[test]
+    fn alert_defaults_to_assertive_live_region_and_respects_explicit_polite() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let alert = view(2, ViewKind::View, with_role(Role::Alert));
+        let child = text(4, "Upload failed");
+        alert.insert_before(&root, None);
+        child.insert_before(&alert, None);
+
+        assert_eq!(live_region(&alert), LiveRegion::Assertive);
+        assert_eq!(live_region(&child), LiveRegion::Assertive);
+        assert_eq!(live_root(&alert), Some(alert.clone()));
+        assert_eq!(live_root(&child), Some(alert.clone()));
+        assert_eq!(spec_of(&alert.state()).live, LiveRegion::Assertive);
+
+        alert.state_mut().props.accessibility.live_region = LiveRegion::Polite;
+        assert_eq!(live_region(&alert), LiveRegion::Polite);
+        assert_eq!(live_region(&child), LiveRegion::Polite);
+        assert_eq!(spec_of(&alert.state()).live, LiveRegion::Polite);
+    }
+
+    #[test]
+    fn alert_announces_child_text_on_first_mount_and_updates() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let alert = view(2, ViewKind::View, with_role(Role::Alert));
+        let first = text(4, "Upload failed");
+        let second = text(6, "Try again");
+        let button = pressable(8, Accessibility::default());
+        let retry = text(10, "Retry");
+        alert.insert_before(&root, None);
+        first.insert_before(&alert, None);
+        second.insert_before(&alert, None);
+        button.insert_before(&alert, None);
+        retry.insert_before(&button, None);
+
+        // First mount queues both alert and child texts, but emits one assertive announcement.
+        let (alerts, events) = run_batch(&[alert.clone(), first.clone(), second.clone()], &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload failed Try again".to_owned(), true)]
+        );
+        assert!(events.live.is_empty());
+
+        // Child text change re-announces the whole alert without duplicating per-child live events.
+        set_text(&second, "Check network");
+        let (alerts, events) = run_batch(std::slice::from_ref(&second), &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(
+                alert.clone(),
+                "Upload failed Check network".to_owned(),
+                true
+            )]
+        );
+        assert!(events.live.is_empty());
+
+        // Unrelated prop change on the alert does not re-announce.
+        alert.state_mut().props.accessibility.state.busy = true;
+        let (alerts, events) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert!(alerts.is_empty());
+        assert!(events.live.is_empty());
+
+        // Hidden alert stays quiet until shown again.
+        alert.state_mut().style.hidden = true;
+        set_text(&first, "Saved later");
+        let (alerts, _) = run_batch(&[alert.clone(), first.clone()], &[], &[]);
+        assert!(alerts.is_empty());
+
+        alert.state_mut().style.hidden = false;
+        let (alerts, _) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Saved later Check network".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn alert_skips_announcement_when_already_said_or_moved_in_batch() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let alert = view(2, ViewKind::View, with_role(Role::Alert));
+        let message = text(4, "Connection lost");
+        alert.insert_before(&root, None);
+        message.insert_before(&alert, None);
+
+        assert!(worth_reading("Connection lost", &[], &[]));
+        assert!(!worth_reading("   ", &[], &[]));
+        assert!(!worth_reading(
+            "Connection lost",
+            &["Connection lost".to_owned()],
+            &[]
+        ));
+        assert!(!worth_reading(
+            "Connection lost",
+            &[],
+            &[" Connection lost ".to_owned()]
+        ));
+
+        let (alerts, _) = run_batch(
+            &[alert.clone(), message.clone()],
+            &["Connection lost".to_owned()],
+            &[],
+        );
+        assert!(alerts.is_empty());
+
+        let moved = view(6, ViewKind::View, with_role(Role::Alert));
+        let moved_message = text(8, "Connection lost");
+        moved.insert_before(&root, None);
+        moved_message.insert_before(&moved, None);
+        let (alerts, _) = run_batch(
+            &[moved, moved_message],
+            &[],
+            &["Connection lost".to_owned()],
+        );
+        assert!(alerts.is_empty());
+    }
+
+    #[test]
+    fn labelled_alert_announces_changing_child_through_live_region_without_repeating_label() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let alert = view(
+            2,
+            ViewKind::View,
+            Accessibility {
+                role: Role::Alert,
+                live_region: LiveRegion::Polite,
+                ..labelled("Upload failed")
+            },
+        );
+        let child = text(4, "Retrying in 5s");
+        alert.insert_before(&root, None);
+        child.insert_before(&alert, None);
+
+        let (alerts, events) = run_batch(&[alert.clone(), child.clone()], &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload failed".to_owned(), false)]
+        );
+        assert!(events.live.is_empty());
+
+        set_text(&child, "Retrying in 4s");
+        let (alerts, events) = run_batch(std::slice::from_ref(&child), &[], &[]);
+        assert!(alerts.is_empty());
+        assert_eq!(
+            events.live,
+            vec![(
+                child.clone(),
+                Some(alert.clone()),
+                "Retrying in 4s".to_owned(),
+                false,
+            )]
+        );
+
+        set_text(&child, "Retrying in 3s");
+        let (alerts, events) = run_batch(std::slice::from_ref(&child), &[], &[]);
+        assert!(alerts.is_empty());
+        assert_eq!(
+            events.live,
+            vec![(
+                child,
+                Some(alert.clone()),
+                "Retrying in 3s".to_owned(),
+                false,
+            )]
+        );
+
+        alert.state_mut().props.accessibility.label = Some("Upload timed out".into());
+        let (alerts, events) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload timed out".to_owned(), false)]
+        );
+        assert!(events.live.is_empty());
+
+        alert.state_mut().props.accessibility.label = Some("  Upload timed out  ".into());
+        let (alerts, events) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert!(alerts.is_empty());
+        assert!(events.live.is_empty());
+    }
+
+    #[test]
+    fn unlabelled_alert_skips_unchanged_rerender_and_rereads_after_hiding_or_clearing() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let alert = view(2, ViewKind::View, with_role(Role::Alert));
+        let first = text(4, "Upload");
+        let second = text(6, "failed");
+        alert.insert_before(&root, None);
+        first.insert_before(&alert, None);
+        second.insert_before(&alert, None);
+
+        let (alerts, events) = run_batch(&[alert.clone(), first.clone(), second.clone()], &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload failed".to_owned(), true)]
+        );
+        assert!(events.live.is_empty());
+
+        // Re-rendering the children to the same combined trimmed text stays quiet.
+        set_text(&first, "Upload failed");
+        set_text(&second, "");
+        let (alerts, events) = run_batch(&[first.clone(), second.clone()], &[], &[]);
+        assert!(alerts.is_empty());
+        assert!(events.live.is_empty());
+
+        // Hiding clears the remembered text so showing it again re-announces.
+        alert.state_mut().style.hidden = true;
+        let (alerts, _) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert!(alerts.is_empty());
+
+        alert.state_mut().style.hidden = false;
+        let (alerts, _) = run_batch(std::slice::from_ref(&alert), &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload failed".to_owned(), true)]
+        );
+
+        // Clearing the alert text resets it so the same text announces again later.
+        set_text(&first, "");
+        let (alerts, _) = run_batch(std::slice::from_ref(&first), &[], &[]);
+        assert!(alerts.is_empty());
+
+        set_text(&first, "Upload failed");
+        let (alerts, _) = run_batch(std::slice::from_ref(&first), &[], &[]);
+        assert_eq!(alerts, vec![(alert, "Upload failed".to_owned(), true)]);
+    }
+
+    #[test]
+    fn deleted_alert_keeps_last_announced_text_when_children_deleted_first() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let alert = view(2, ViewKind::View, with_role(Role::Alert));
+        let message = text(4, "Connection lost");
+        alert.insert_before(&root, None);
+        message.insert_before(&alert, None);
+
+        let (alerts, _) = run_batch(&[alert.clone(), message.clone()], &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Connection lost".to_owned(), true)]
+        );
+
+        message.unparent();
+        assert!(alert_text(&alert).is_none());
+        let gone = deleted_alert_text(&alert).expect("deleted alert text");
+        assert_eq!(gone, "Connection lost");
+
+        let moved = view(6, ViewKind::View, with_role(Role::Alert));
+        let moved_message = text(8, "Connection lost");
+        moved.insert_before(&root, None);
+        moved_message.insert_before(&moved, None);
+        let (alerts, _) = run_batch(&[moved, moved_message], &[], &[gone]);
+        assert!(alerts.is_empty());
+    }
+
+    #[test]
+    fn spec_tracks_level_current_and_range_bounds() {
+        let heading = view(
+            2,
+            ViewKind::View,
+            Accessibility {
+                role: Role::Header,
+                level: Some(1),
+                ..Default::default()
+            },
+        );
+        let a = spec_of(&heading.state());
+        heading.state_mut().props.accessibility.level = Some(3);
+        let b = spec_of(&heading.state());
+        assert_ne!(a, b);
+        assert_eq!(a.level, Some(1));
+        assert_eq!(b.level, Some(3));
+
+        let nav = view(
+            4,
+            ViewKind::View,
+            Accessibility {
+                role: Role::Link,
+                state: AccessibilityState {
+                    current: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let a = spec_of(&nav.state());
+        nav.state_mut().props.accessibility.state.current = Some(AccessibilityCurrent::Page);
+        let b = spec_of(&nav.state());
+        assert_ne!(a, b);
+        assert_eq!(b.current, Some(AccessibilityCurrent::Page));
+
+        let slider = view(
+            6,
+            ViewKind::View,
+            Accessibility {
+                role: Role::Adjustable,
+                value: Some(AccessibilityValue {
+                    min: Some(0.0),
+                    max: Some(100.0),
+                    now: Some(50.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let a = spec_of(&slider.state());
+        slider.state_mut().props.accessibility.value = Some(AccessibilityValue {
+            min: Some(10.0),
+            max: Some(200.0),
+            now: Some(50.0),
+            ..Default::default()
+        });
+        let b = spec_of(&slider.state());
+        assert_ne!(a, b);
+        assert_eq!(a.range, Some((0.0, 100.0, 50.0)));
+        assert_eq!(b.range, Some((10.0, 200.0, 50.0)));
     }
 }

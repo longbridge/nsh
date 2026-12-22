@@ -882,7 +882,8 @@ impl<M: TextEngine> Core<M> {
         // regions, the JS children, what fills a slot.
         self.set_region_anchors(&out, &inst, state.anchor);
         if let Some(at) = placeholder {
-            inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, state.anchor));
+            let at_place = place(self.anchor_after(&out[at + 1..], &inst, state.anchor));
+            self.place_children(&mut out, at, &mut inst, at_place);
         }
         self.place_filled(&mut out, &mut inst, state.anchor, place);
         // In place: from the last, each before the next, from the anchor.
@@ -1142,7 +1143,8 @@ impl<M: TextEngine> Core<M> {
             };
             self.set_region_anchors(&out, &inst, tail_anchor);
             if let Some(at) = placeholder_at {
-                inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
+                let at_place = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
+                self.place_children(&mut out, at, &mut inst, at_place);
             }
             self.place_filled(&mut out, &mut inst, tail_anchor, place);
             let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());

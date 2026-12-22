@@ -1418,6 +1418,15 @@ struct Line {
     info: TextLine,
     /// Its runs in [`WinLayout::runs`].
     runs: std::ops::Range<usize>,
+    /// Inclusive-exclusive UTF-16 offset span across all non-sign stops on
+    /// this line (`min_index..max_index + 1`), or `0..0` when none exist.
+    stop_range: std::ops::Range<u32>,
+    /// Conservative vertical ink extent `(top, bottom)` in content
+    /// coordinates across the line box and every run's font extents/offsets.
+    ink_y: (f32, f32),
+    /// Largest font em size on the line (points), used as a conservative
+    /// overhang pad when culling off-clip lines.
+    max_em: f32,
 }
 
 /// An attachment as placed in a final layout.
@@ -3603,6 +3612,11 @@ impl DWriteTextEngine {
                 let mut right = f32::NEG_INFINITY;
                 let mut em = 0.0f32;
                 let mut cap_x = None;
+                let mut min_stop = u32::MAX;
+                let mut max_stop = 0u32;
+                let mut has_stop = false;
+                let mut ink_top = top;
+                let mut ink_bottom = top + ascent + descent;
                 while let Some((_, run, ink)) = runs.next_if(|(line, _, _)| *line == k) {
                     if let Some((a, b)) = ink {
                         left = left.min(a);
@@ -3612,15 +3626,41 @@ impl DWriteTextEngine {
                         em = run.font.size;
                         cap_x = Some(run.font.cap_x);
                     }
+                    if !run.sign {
+                        for &idx in run.indices.iter() {
+                            min_stop = min_stop.min(idx);
+                            max_stop = max_stop.max(idx);
+                            has_stop = true;
+                        }
+                    }
+                    let (ext_a, ext_d) = run.font.extents;
+                    let (mut max_up, mut max_down) = (0.0f32, 0.0f32);
+                    for offset in run.offsets.iter() {
+                        if offset.ascenderOffset > 0.0 {
+                            max_up = max_up.max(offset.ascenderOffset);
+                        } else if offset.ascenderOffset < 0.0 {
+                            max_down = max_down.max(-offset.ascenderOffset);
+                        }
+                    }
+                    ink_top = ink_top.min(run.baseline - ext_a - max_up);
+                    ink_bottom = ink_bottom.max(run.baseline + ext_d + max_down);
+                    if run.layers.is_some() {
+                        ink_top = ink_top.min(run.baseline - 2.0 * run.font.size);
+                        ink_bottom = ink_bottom.max(run.baseline + 2.0 * run.font.size);
+                    }
                     out.runs.push(Arc::new(run));
                 }
                 for (i, o) in objects.iter().enumerate() {
                     if let Some((line, x)) = o
                         && *line == k
+                        && let Some(a) = p.attachments.get(i)
                     {
-                        let w = p.attachments.get(i).map_or(0.0, |a| a.width);
+                        let idx = a.index + from.0;
+                        min_stop = min_stop.min(idx);
+                        max_stop = max_stop.max(idx);
+                        has_stop = true;
                         left = left.min(*x);
-                        right = right.max(*x + w);
+                        right = right.max(*x + a.width);
                     }
                 }
                 if left > right {
@@ -3634,6 +3674,11 @@ impl DWriteTextEngine {
                 }
                 let (cap_height, x_height) =
                     cap_x.unwrap_or((p.base_size * CAP_HEIGHT, p.base_size * X_HEIGHT));
+                let stop_range = if has_stop {
+                    min_stop..max_stop.saturating_add(1)
+                } else {
+                    0..0
+                };
                 out.lines.push(Line {
                     info: TextLine {
                         text: String::new(),
@@ -3649,6 +3694,9 @@ impl DWriteTextEngine {
                         x_height: Points(x_height),
                     },
                     runs: first..out.runs.len(),
+                    stop_range,
+                    ink_y: (ink_top, ink_bottom),
+                    max_em: em,
                 });
             }
             out
@@ -3994,6 +4042,12 @@ pub(crate) struct DrawnText {
     pub(crate) area_range: Cell<Option<(u32, u32)>>,
     /// The text shadow's effect, cached for the recording's settings.
     shadow: RefCell<Option<CachedShadow>>,
+    /// Cached `paint_overflow` keyed by `(frame.width.to_bits(), frame.height.to_bits())`
+    /// so repeated draw and damage queries stay O(1).
+    overflow: Cell<Option<((u32, u32), TextOverflow)>>,
+    /// Cached vertical reach `(above, below)` of underline / strikethrough
+    /// decorations relative to a line's baseline, for vertical line culling.
+    decoration_reach: Cell<Option<(f32, f32)>>,
 }
 
 struct CachedShadow {
@@ -4039,6 +4093,8 @@ pub(crate) fn set(
         selection,
         area_range: Cell::new(area_range),
         shadow: RefCell::new(None),
+        overflow: Cell::new(None),
+        decoration_reach: Cell::new(None),
     });
     if was != text.is_selectable() {
         // The I-beam.
@@ -4075,6 +4131,7 @@ thread_local! {
 /// updated ClearType, font-smoothing, or monitor settings.
 pub(crate) fn invalidate_rendering_params() {
     let _ = RENDERING_PARAMS.try_with(|m| m.borrow_mut().clear());
+    let _ = LIGHT_TEXT_PARAMS.try_with(|m| m.borrow_mut().clear());
     let _ = RENDERING_PARAMS_GENERATION.try_with(|g| g.set(g.get() + 1));
 }
 
@@ -4217,6 +4274,99 @@ struct Resources {
     brush: ID2D1SolidColorBrush,
 }
 
+/// How much of NSH's extra gamma (above the system's) and of the enhanced
+/// contrast text of `color` keeps. Windows itself draws light text on a
+/// dark background with more ink than dark text on light (about +15%
+/// grayscale, +20% ClearType at the system gamma of 1.8); NSH's gamma floor
+/// of 2.0 adds more on top, so light text on a dark background (a
+/// terminal's) looks bold next to other Windows apps. The extra eases off
+/// as the color gets light and is gone at 75% luminance, the light-on-dark
+/// factor Windows Terminal applies to enhanced contrast; the system gamma
+/// itself is kept, so light text stays as heavy as native apps draw it.
+fn light_text_contrast_scale(r: f32, g: f32, b: f32) -> f32 {
+    let luminance = 0.30 * r + 0.59 * g + 0.11 * b;
+    (4.0 * (0.75 - luminance)).clamp(0.0, 1.0)
+}
+
+thread_local! {
+    /// `params` with the gamma and enhanced contrast eased for light text, per
+    /// `(params, quantized scale)`; cleared with the rendering params.
+    static LIGHT_TEXT_PARAMS: RefCell<FxHashMap<(usize, u8), IDWriteRenderingParams>> =
+        RefCell::new(FxHashMap::default());
+}
+
+fn light_text_params(params: &IDWriteRenderingParams, level: u8) -> Option<IDWriteRenderingParams> {
+    let key = (params.as_raw() as usize, level);
+    if let Some(p) = LIGHT_TEXT_PARAMS.with_borrow(|m| m.get(&key).cloned()) {
+        return Some(p);
+    }
+    let scale = level as f32 / 8.0;
+    // SAFETY: COM calls on the live factory and params.
+    let custom: IDWriteRenderingParams = unsafe {
+        let contrast = params.GetEnhancedContrast() * scale;
+        let grayscale = params
+            .cast::<IDWriteRenderingParams1>()
+            .map_or(params.GetEnhancedContrast(), |p1| {
+                p1.GetGrayscaleEnhancedContrast()
+            })
+            * scale;
+        let grid_fit = params
+            .cast::<IDWriteRenderingParams2>()
+            .map_or(DWRITE_GRID_FIT_MODE_DEFAULT, |p2| p2.GetGridFitMode());
+        crate::gfx::dwrite()
+            .CreateCustomRenderingParams(
+                eased_gamma(params.GetGamma(), system_gamma(), scale),
+                contrast,
+                grayscale,
+                params.GetClearTypeLevel(),
+                params.GetPixelGeometry(),
+                params.GetRenderingMode(),
+                grid_fit,
+            )
+            .ok()?
+            .into()
+    };
+    LIGHT_TEXT_PARAMS.with_borrow_mut(|m| {
+        m.insert(key, custom.clone());
+    });
+    Some(custom)
+}
+
+/// The display gamma Windows itself renders text with (1.8 unless tuned).
+fn system_gamma() -> f32 {
+    // SAFETY: a COM call on the live free-threaded factory.
+    unsafe { crate::gfx::dwrite().CreateRenderingParams() }.map_or(1.8, |p| unsafe { p.GetGamma() })
+}
+
+/// `gamma` with `1 - scale` of its excess over the system's `system` taken
+/// off; never below the system gamma.
+fn eased_gamma(gamma: f32, system: f32, scale: f32) -> f32 {
+    system.min(gamma) + (gamma - system).max(0.0) * scale
+}
+
+/// Runs `draw` with `dc`'s text rendering params eased for text of
+/// `color` (see [`light_text_contrast_scale`]), then restores them.
+pub(crate) fn with_text_color<R>(
+    dc: &ID2D1DeviceContext,
+    color: &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    draw: impl FnOnce() -> R,
+) -> R {
+    let level = (light_text_contrast_scale(color.r, color.g, color.b) * 8.0).round() as u8;
+    if level >= 8 {
+        return draw();
+    }
+    // SAFETY: a COM call on the live context.
+    let current = unsafe { dc.GetTextRenderingParams() }.ok();
+    let Some(eased) = current.as_ref().and_then(|p| light_text_params(p, level)) else {
+        return draw();
+    };
+    // SAFETY: COM calls on the live context and params.
+    unsafe { dc.SetTextRenderingParams(&eased) };
+    let r = draw();
+    unsafe { dc.SetTextRenderingParams(current.as_ref()) };
+    r
+}
+
 thread_local! {
     static RESOURCES: RefCell<Option<Rc<Resources>>> = const { RefCell::new(None) };
 }
@@ -4278,6 +4428,76 @@ fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
             log::warn!("text: cannot make drawing resources: {err}");
             None
         }
+    }
+}
+
+/// Local vertical intervals (view coordinates, points) covered by the current
+/// visible window/clip and any partial-frame damage rects.
+struct YClip {
+    spans: [(f32, f32); 8],
+    len: usize,
+}
+
+impl YClip {
+    /// Computes local vertical intervals for `cx` when the current transform
+    /// is axis-aligned and the pass is bounded by a window. Returns `None`
+    /// during offscreen recordings or rotated/skewed transforms (draw all).
+    fn from_cx(cx: &DrawCx<'_>) -> Option<Self> {
+        let visible = cx.visible_window_bounds()?;
+        if !visible.top.is_finite() || !visible.bottom.is_finite() {
+            return None;
+        }
+        if !cx.transform.is_affine() {
+            return None;
+        }
+        let t = cx.transform.to_3x2();
+        if t.M12.abs() > 1e-5 || t.M21.abs() > 1e-5 || t.M22.abs() <= 1e-5 {
+            return None;
+        }
+        let map_y = |w0: f32, w1: f32| {
+            let a = (w0 - t.M32) / t.M22;
+            let b = (w1 - t.M32) / t.M22;
+            (a.min(b), a.max(b))
+        };
+        let mut spans = [(0.0f32, 0.0f32); 8];
+        let mut len = 0usize;
+        if let Some(damage) = cx.damage_rects() {
+            if damage.len() <= spans.len() {
+                for d in damage {
+                    let top = d.top.max(visible.top);
+                    let bottom = d.bottom.min(visible.bottom);
+                    if top < bottom {
+                        spans[len] = map_y(top, bottom);
+                        len += 1;
+                    }
+                }
+            } else {
+                let mut min_top = f32::INFINITY;
+                let mut max_bottom = f32::NEG_INFINITY;
+                for d in damage {
+                    let top = d.top.max(visible.top);
+                    let bottom = d.bottom.min(visible.bottom);
+                    if top < bottom {
+                        min_top = min_top.min(top);
+                        max_bottom = max_bottom.max(bottom);
+                    }
+                }
+                if min_top < max_bottom {
+                    spans[0] = map_y(min_top, max_bottom);
+                    len = 1;
+                }
+            }
+        } else if visible.top < visible.bottom {
+            spans[0] = map_y(visible.top, visible.bottom);
+            len = 1;
+        }
+        Some(Self { spans, len })
+    }
+
+    fn intersects(&self, top: f32, bottom: f32) -> bool {
+        self.spans[..self.len]
+            .iter()
+            .any(|&(y0, y1)| bottom >= y0 && top <= y1)
     }
 }
 
@@ -4366,9 +4586,10 @@ impl Painter<'_> {
             bidiLevel: bidi,
         };
         let brush = self.color(color);
+        let color_f = crate::render::color_f(color);
         // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
         // outlive it.
-        unsafe {
+        with_text_color(self.dc, &color_f, || unsafe {
             self.dc.DrawGlyphRun(
                 Vector2 { X: x, Y: y },
                 &run,
@@ -4376,7 +4597,7 @@ impl Painter<'_> {
                 brush,
                 DWRITE_MEASURING_MODE_NATURAL,
             )
-        };
+        });
     }
 
     /// Draws `layout`'s glyphs at `(ox, oy)`, colored by `text`'s spans (or
@@ -4389,6 +4610,22 @@ impl Painter<'_> {
         oy: f32,
         over: Option<Color>,
     ) {
+        self.paint_clipped(text, layout, ox, oy, over, None, (0.0, 0.0));
+    }
+
+    /// [`Self::paint`] skipping lines whose padded ink and decoration bounds
+    /// fall outside every interval of `y_clip`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_clipped(
+        &self,
+        text: &AttributedText,
+        layout: &WinLayout,
+        ox: f32,
+        oy: f32,
+        over: Option<Color>,
+        y_clip: Option<&YClip>,
+        deco_reach: (f32, f32),
+    ) {
         let default = ResolvedTextStyle::default();
         let style = |index: u32| {
             text.spans
@@ -4399,6 +4636,16 @@ impl Painter<'_> {
         // glyphs.
         let mut pieces = Vec::new();
         for line in &layout.lines {
+            if let Some(clip) = y_clip {
+                let glyph_pad = (line.max_em * 0.5).max(4.0);
+                let top = oy + line.ink_y.0 - glyph_pad - deco_reach.0;
+                let bottom = oy + line.ink_y.1 + glyph_pad + deco_reach.1;
+                if !clip.intersects(top, bottom) {
+                    continue;
+                }
+            }
+            #[cfg(test)]
+            LINES_DRAWN.with(|n| n.set(n.get() + 1));
             // Shift the whole line by one sub-pixel delta so its left edge
             // lands on a whole device pixel without disturbing spacing between
             // adjacent runs on the same line (font fallbacks, weight changes,
@@ -4836,13 +5083,109 @@ pub(crate) struct TextOverflow {
 /// unclipped text views widen their content clip, damage and layer bounds by
 /// this much (`overflow: hidden` still clips to the frame).
 pub(crate) fn paint_overflow(state: &ViewState) -> TextOverflow {
+    let Some(drawn) = &state.text else {
+        return TextOverflow::default();
+    };
+    let key = (
+        state.frame.size.width.0.to_bits(),
+        state.frame.size.height.0.to_bits(),
+    );
+    if let Some((cached_key, cached)) = drawn.overflow.get()
+        && cached_key == key
+    {
+        return cached;
+    }
     let mut out = decoration_overflow(state);
     // Glyphs under a tight `lineHeight` may reach above and below the frame
     // too.
     let (above, below) = vertical_overflow(state);
     out.top = out.top.max(above.ceil());
     out.bottom = out.bottom.max(below.ceil());
+    drawn.overflow.set(Some((key, out)));
     out
+}
+
+/// Maximum vertical reach `(above, below)` of underline / strikethrough
+/// decorations relative to a line's baseline, cached on `DrawnText` so
+/// vertical line culling never clips tall or offset decorations.
+fn decoration_reach(drawn: &DrawnText, layout: &WinLayout) -> (f32, f32) {
+    if let Some(cached) = drawn.decoration_reach.get() {
+        return cached;
+    }
+    let has_decoration = drawn.text.spans.iter().any(|s| {
+        !s.style.hidden
+            && s.start < s.end
+            && (s.style.decoration.underline || s.style.decoration.line_through)
+    });
+    if !has_decoration || layout.runs.is_empty() {
+        drawn.decoration_reach.set(Some((0.0, 0.0)));
+        return (0.0, 0.0);
+    }
+    let mut max_under_pos = 0.0_f32;
+    let mut min_under_pos = f32::INFINITY;
+    let mut max_under_t = 0.0_f32;
+    let mut max_strike_pos = 0.0_f32;
+    let mut min_strike_pos = f32::INFINITY;
+    let mut max_strike_t = 0.0_f32;
+    for run in &layout.runs {
+        max_under_pos = max_under_pos.max(run.font.underline.0);
+        min_under_pos = min_under_pos.min(run.font.underline.0);
+        max_under_t = max_under_t.max(run.font.underline.1);
+        max_strike_pos = max_strike_pos.max(run.font.strikethrough.0);
+        min_strike_pos = min_strike_pos.min(run.font.strikethrough.0);
+        max_strike_t = max_strike_t.max(run.font.strikethrough.1);
+    }
+    let (mut above, mut below) = (0.0_f32, 0.0_f32);
+    let mut add = |top_below_baseline: f32, raw_t: f32, deco_style: DecorationStyle| {
+        let t = (raw_t.max(0.0) + 0.5).max(1.0);
+        let (extra_above, extra_below) = match deco_style {
+            DecorationStyle::Solid | DecorationStyle::Dashed | DecorationStyle::Dotted => {
+                (0.0, 0.0)
+            }
+            DecorationStyle::Double => (t, t),
+            DecorationStyle::Wavy => {
+                let amp = (t * 1.5).max(2.0) + 0.5;
+                (amp, amp)
+            }
+        };
+        above = above.max((-(top_below_baseline - extra_above - 1.0)).max(0.0));
+        below = below.max((top_below_baseline + t + extra_below + 1.0).max(0.0));
+    };
+    for s in &drawn.text.spans {
+        if s.style.hidden || s.start >= s.end {
+            continue;
+        }
+        let d = s.style.decoration;
+        if d.underline {
+            let (auto_top, auto_t) = nsh_core::TextDecoration::auto_underline(
+                s.style.font_size.0,
+                s.style.decoration_thickness.map(|t| t.0),
+            );
+            let raw_t = s
+                .style
+                .decoration_thickness
+                .map_or(auto_t.max(max_under_t), |t| t.0);
+            match s.style.underline_offset {
+                Some(offset) => add(offset.0, raw_t, s.style.decoration_style),
+                None => {
+                    add(auto_top, raw_t, s.style.decoration_style);
+                    add(-max_under_pos, raw_t, s.style.decoration_style);
+                    if min_under_pos < max_under_pos {
+                        add(-min_under_pos, raw_t, s.style.decoration_style);
+                    }
+                }
+            }
+        }
+        if d.line_through {
+            let raw_t = s.style.decoration_thickness.map_or(max_strike_t, |t| t.0);
+            add(-max_strike_pos, raw_t, s.style.decoration_style);
+            if min_strike_pos < max_strike_pos {
+                add(-min_strike_pos, raw_t, s.style.decoration_style);
+            }
+        }
+    }
+    drawn.decoration_reach.set(Some((above, below)));
+    (above, below)
 }
 
 fn decoration_overflow(state: &ViewState) -> TextOverflow {
@@ -5023,8 +5366,10 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         return;
     };
     let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    let y_clip = YClip::from_cx(cx);
+    let y_clip = y_clip.as_ref();
     if drawn.text.has_backgrounds() {
-        layout.background_rects(&drawn.text, |x, y, w, h, r, color| {
+        layout.background_rects_clipped(&drawn.text, oy, y_clip, |x, y, w, h, r, color| {
             let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
                 rect: rect_f(ox + x, oy + y, w, h),
                 radiusX: r,
@@ -5039,7 +5384,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         let brush = cx.solid(selection_tint(&drawn.text));
         // Hidden characters show no highlight, as nothing of them shows.
         for shown in drawn.text.visible_ranges(range.0..range.1) {
-            layout.range_rects((shown.start, shown.end), |x, y, w, h| {
+            layout.range_rects_clipped((shown.start, shown.end), oy, y_clip, |x, y, w, h| {
                 // SAFETY: a COM call between BeginDraw and EndDraw.
                 unsafe { cx.dc.FillRectangle(&rect_f(ox + x, oy + y, w, h), brush) };
             });
@@ -5059,16 +5404,19 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         scale,
         px: 1.0 / scale,
     };
+    let deco = decoration_reach(drawn, layout);
     if let Some(shadow) = drawn.text.shadow
         && !shadow.color.is_transparent()
     {
         if shadow.radius <= Points::ZERO {
-            painter.paint(
+            painter.paint_clipped(
                 &drawn.text,
                 layout,
                 ox + shadow.offset_x.0,
                 oy + shadow.offset_y.0,
                 Some(shadow.color),
+                y_clip,
+                deco,
             );
         } else {
             draw_shadow(cx, &res, drawn, layout, shadow);
@@ -5080,7 +5428,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         .anim
         .color
         .or_else(|| state.live.as_ref()?.text_color());
-    painter.paint(&drawn.text, layout, ox, oy, color);
+    painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
 }
 
 /// Draws a blurred text shadow from a cached glyph recording through
@@ -5289,16 +5637,130 @@ fn forget_selected(view: &NshView) {
     });
 }
 
+/// Symmetric difference of two normalized UTF-16 selection ranges (`a < b`):
+/// at most two disjoint half-open ranges whose highlight state flipped.
+fn selection_delta(old: Option<(u32, u32)>, new: Option<(u32, u32)>) -> [Option<(u32, u32)>; 2] {
+    let old = old.filter(|(a, b)| a < b);
+    let new = new.filter(|(a, b)| a < b);
+    match (old, new) {
+        (None, None) => [None, None],
+        (Some(r), None) | (None, Some(r)) => [Some(r), None],
+        (Some((a1, b1)), Some((a2, b2))) if b1 <= a2 || b2 <= a1 => {
+            [Some((a1, b1)), Some((a2, b2))]
+        }
+        (Some((a1, b1)), Some((a2, b2))) => {
+            let left = (a1 != a2).then(|| (a1.min(a2), a1.max(a2)));
+            let right = (b1 != b2).then(|| (b1.min(b2), b1.max(b2)));
+            [left, right]
+        }
+    }
+}
+
+/// Invalidates only the local highlight rectangles whose selection state
+/// changed between `old` and `new`, falling back to `view.changed()` when a
+/// narrow rect cannot be trusted (no `WinLayout`, filters/effects, shader, or
+/// popup).
+fn invalidate_selection_delta(view: &NshView, old: Option<(u32, u32)>, new: Option<(u32, u32)>) {
+    let deltas = selection_delta(old, new);
+    if deltas[0].is_none() && deltas[1].is_none() {
+        return;
+    }
+    let mut rects = [None; 2];
+    let fallback = {
+        let state = view.state();
+        if state.style.effects.is_some() || state.shader.is_some() || view.in_popup() {
+            true
+        } else if let Some(drawn) = &state.text
+            && let Some(layout) = drawn.layout.downcast::<WinLayout>()
+        {
+            let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+            // Margin covers the 0.5 pt span-merge bridge in `range_rects` and
+            // subpixel AA along highlight edges at any DPI scale.
+            const MARGIN: f32 = 2.0;
+            let clip = state.clips();
+            let (vw, vh) = (state.frame.size.width.0, state.frame.size.height.0);
+            for (slot, delta) in rects.iter_mut().zip(deltas) {
+                let Some((da, db)) = delta else { continue };
+                let mut bounds: Option<(f32, f32, f32, f32)> = None;
+                for shown in drawn.text.visible_ranges(da..db) {
+                    layout.range_rects((shown.start, shown.end), |x, y, w, h| {
+                        let (l, t, r, b) = (ox + x, oy + y, ox + x + w, oy + y + h);
+                        bounds = Some(match bounds {
+                            Some((bl, bt, br, bb)) => (bl.min(l), bt.min(t), br.max(r), bb.max(b)),
+                            None => (l, t, r, b),
+                        });
+                    });
+                }
+                if let Some((l, t, r, b)) = bounds {
+                    let mut l = l - MARGIN;
+                    let mut t = t - MARGIN;
+                    let mut r = r + MARGIN;
+                    let mut b = b + MARGIN;
+                    if clip {
+                        l = l.max(0.0);
+                        t = t.max(0.0);
+                        r = r.min(vw);
+                        b = b.min(vh);
+                    }
+                    if r > l && b > t {
+                        *slot = Some(crate::geom::rect(l, t, r - l, b - t));
+                    }
+                }
+            }
+            false
+        } else {
+            true
+        }
+    };
+    if fallback {
+        view.changed();
+        return;
+    }
+    match rects {
+        [Some(a), Some(b)] => {
+            // Merge overlapping or vertically adjacent delta bands into one
+            // dirty rect so flip-sequential partial frames keep a single clip.
+            if a.top().0 <= b.bottom().0 + 2.0 && b.top().0 <= a.bottom().0 + 2.0 {
+                view.changed_rect(a.union(&b));
+            } else {
+                view.changed_rect(a);
+                view.changed_rect(b);
+            }
+        }
+        [Some(r), None] | [None, Some(r)] => view.changed_rect(r),
+        [None, None] => {}
+    }
+}
+
+/// Updates the selectable-view highlight range on `view` and invalidates only
+/// the changed selection band.
+pub(crate) fn set_area_range(view: &NshView, range: Option<(u32, u32)>) {
+    let range = range.filter(|(a, b)| a < b);
+    let old = {
+        let state = view.state();
+        let Some(drawn) = &state.text else {
+            return;
+        };
+        let prev = drawn.area_range.replace(range);
+        if prev == range {
+            return;
+        }
+        prev
+    };
+    invalidate_selection_delta(view, old, range);
+}
+
 /// Sets `view`'s selection (`None` or empty clears it).
 fn select(surface: u64, view: &NshView, range: Option<(u32, u32)>) {
     let Some(s) = view_selection(view) else {
         return;
     };
     let range = range.filter(|(a, b)| a < b);
-    if s.range.replace(range) == range {
+    let old = s.range.replace(range);
+    if old == range {
         return;
     }
-    view.changed();
+    invalidate_selection_delta(view, old, range);
     if range.is_some() {
         // One selection at a time, a selectable view's too.
         crate::selectable_view::clear();
@@ -5316,9 +5778,9 @@ fn select(surface: u64, view: &NshView, range: Option<(u32, u32)>) {
     if let Some((_, other)) = previous
         && other != *view
         && let Some(s) = view_selection(&other)
-        && s.range.take().is_some()
+        && let Some(prev_other) = s.range.take()
     {
-        other.changed();
+        invalidate_selection_delta(&other, Some(prev_other), None);
     }
 }
 
@@ -5846,13 +6308,32 @@ impl WinLayout {
 
     /// Calls `f(x, y, width, height, radius, color)` with the boxes
     /// (content coordinates) of the span backgrounds of `text`.
+    #[cfg(test)]
     fn background_rects(
         &self,
         text: &AttributedText,
+        f: impl FnMut(f32, f32, f32, f32, f32, Color),
+    ) {
+        self.background_rects_clipped(text, 0.0, None, f);
+    }
+
+    /// Calls `f(x, y, width, height, radius, color)` with the boxes
+    /// (content coordinates) of the span backgrounds of `text`, skipping
+    /// lines outside `y_clip` (view coordinates, shifted by `oy`).
+    fn background_rects_clipped(
+        &self,
+        text: &AttributedText,
+        oy: f32,
+        y_clip: Option<&YClip>,
         mut f: impl FnMut(f32, f32, f32, f32, f32, Color),
     ) {
         let mut pieces = Vec::new();
         for line in &self.lines {
+            if let Some(clip) = y_clip
+                && !clip.intersects(oy + line.ink_y.0 - 2.0, oy + line.ink_y.1 + 2.0)
+            {
+                continue;
+            }
             let runs = &self.runs[line.runs.clone()];
             let Some(baseline) = runs.first().map(|r| r.baseline) else {
                 continue;
@@ -5902,10 +6383,35 @@ impl WinLayout {
     /// coordinates) that highlight the characters of `range`: per line,
     /// the spans of selected glyphs and attachments, line high. The
     /// trimming ellipsis is never selected.
-    fn range_rects(&self, (a, b): (u32, u32), mut f: impl FnMut(f32, f32, f32, f32)) {
+    fn range_rects(&self, range: (u32, u32), f: impl FnMut(f32, f32, f32, f32)) {
+        self.range_rects_clipped(range, 0.0, None, f);
+    }
+
+    /// [`Self::range_rects`] skipping lines whose UTF-16 stop span does not
+    /// intersect `a..b` or whose vertical box lies outside `y_clip`.
+    fn range_rects_clipped(
+        &self,
+        (a, b): (u32, u32),
+        oy: f32,
+        y_clip: Option<&YClip>,
+        mut f: impl FnMut(f32, f32, f32, f32),
+    ) {
+        if a >= b {
+            return;
+        }
         let mut spans: Vec<(f32, f32)> = Vec::new();
         for line in &self.lines {
+            if line.stop_range.end <= a || line.stop_range.start >= b {
+                continue;
+            }
             let (y, h) = (line.info.y.0, line.info.height.0);
+            if let Some(clip) = y_clip
+                && !clip.intersects(oy + y - 2.0, oy + y + h + 2.0)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            RANGE_RECT_LINES.with(|n| n.set(n.get() + 1));
             spans.clear();
             for s in self.line_stops(line) {
                 if !s.sign && s.index >= a && s.index < b {
@@ -5957,6 +6463,28 @@ fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = Str
         .filter_map(move |r| r.string(data?).ok())
         .map(|s| s.chars().collect::<String>())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+thread_local! {
+    static LINES_DRAWN: Cell<usize> = const { Cell::new(0) };
+    static RANGE_RECT_LINES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn lines_drawn_count() -> usize {
+    LINES_DRAWN.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn range_rect_lines_count() -> usize {
+    RANGE_RECT_LINES.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_draw_counts() {
+    LINES_DRAWN.with(|n| n.set(0));
+    RANGE_RECT_LINES.with(|n| n.set(0));
 }
 
 #[cfg(test)]
@@ -7217,6 +7745,21 @@ mod tests {
             TextPosition::default()
         );
         assert!(engine.caret_rect(&other, p).is_none());
+    }
+
+    #[test]
+    fn light_text_keeps_the_system_gamma() {
+        assert_eq!(eased_gamma(2.0, 1.8, 0.0), 1.8);
+        assert_eq!(eased_gamma(2.0, 1.8, 1.0), 2.0);
+        assert_eq!(eased_gamma(2.2, 2.2, 0.0), 2.2);
+    }
+
+    #[test]
+    fn light_text_eases_gamma_and_contrast() {
+        assert_eq!(light_text_contrast_scale(0.0, 0.0, 0.0), 1.0);
+        assert_eq!(light_text_contrast_scale(1.0, 1.0, 1.0), 0.0);
+        let green = light_text_contrast_scale(0.42, 0.78, 0.42);
+        assert!(green > 0.0 && green < 1.0, "{green}");
     }
 
     #[test]
@@ -8663,5 +9206,148 @@ mod tests {
             ink > 20 && chromatic > 50,
             "♥\\uFE0F: ink={ink}, chromatic={chromatic}"
         );
+    }
+
+    #[test]
+    fn selection_delta_computes_exact_symmetric_difference() {
+        assert_eq!(selection_delta(None, None), [None, None]);
+        assert_eq!(selection_delta(Some((5, 5)), Some((5, 5))), [None, None]);
+        assert_eq!(selection_delta(None, Some((2, 8))), [Some((2, 8)), None]);
+        assert_eq!(selection_delta(Some((2, 8)), None), [Some((2, 8)), None]);
+        // Extending forward from anchor 2.
+        assert_eq!(
+            selection_delta(Some((2, 8)), Some((2, 14))),
+            [None, Some((8, 14))]
+        );
+        // Contracting back toward anchor 2.
+        assert_eq!(
+            selection_delta(Some((2, 14)), Some((2, 8))),
+            [None, Some((8, 14))]
+        );
+        // Extending backward from anchor 10.
+        assert_eq!(
+            selection_delta(Some((6, 10)), Some((1, 10))),
+            [Some((1, 6)), None]
+        );
+        // Flipping across anchor 10 (6..10 -> 10..15).
+        assert_eq!(
+            selection_delta(Some((6, 10)), Some((10, 15))),
+            [Some((6, 10)), Some((10, 15))]
+        );
+        // Disjoint jump (2..5 -> 20..25).
+        assert_eq!(
+            selection_delta(Some((2, 5)), Some((20, 25))),
+            [Some((2, 5)), Some((20, 25))]
+        );
+    }
+
+    #[test]
+    fn range_rects_stop_range_matches_full_scan_on_edge_cases() {
+        let engine = engine();
+        let brute_force = |l: &WinLayout, (a, b): (u32, u32)| -> Vec<(u32, u32, u32, u32)> {
+            let mut out = Vec::new();
+            let mut spans: Vec<(f32, f32)> = Vec::new();
+            for line in &l.lines {
+                let (y, h) = (line.info.y.0, line.info.height.0);
+                spans.clear();
+                for s in l.line_stops(line) {
+                    if !s.sign && s.index >= a && s.index < b {
+                        spans.push((s.x, s.x + s.width));
+                    }
+                }
+                spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+                let mut current: Option<(f32, f32)> = None;
+                for &(x0, x1) in &spans {
+                    current = match current {
+                        Some((c0, c1)) if x0 <= c1 + 0.5 => Some((c0, c1.max(x1))),
+                        Some((c0, c1)) => {
+                            out.push((c0.to_bits(), y.to_bits(), (c1 - c0).to_bits(), h.to_bits()));
+                            Some((x0, x1))
+                        }
+                        None => Some((x0, x1)),
+                    };
+                }
+                if let Some((c0, c1)) = current {
+                    out.push((c0.to_bits(), y.to_bits(), (c1 - c0).to_bits(), h.to_bits()));
+                }
+            }
+            out
+        };
+
+        let check = |name: &str, t: &AttributedText, width: Option<f32>, indent: Option<Points>| {
+            let mut options = nsh_core::TextOptions::default();
+            options.indent = indent;
+            let prepared =
+                engine.prepare_with(t, &nsh_core::AttachmentAlignments::default(), &options);
+            let size = engine.measure(&prepared, width.map(px));
+            let layout = engine.layout(&prepared, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            let len = t.text.encode_utf16().count() as u32;
+            let probes = [
+                (0, 0),
+                (0, 1),
+                (0, len),
+                (0, len + 5),
+                (len / 4, len / 2),
+                (len / 3, len),
+                (len.saturating_sub(3), len),
+                (len.saturating_sub(1), len + 2),
+                (len, len + 2),
+            ];
+            for r in probes {
+                let mut fast = Vec::new();
+                l.range_rects(r, |x, y, w, h| {
+                    fast.push((x.to_bits(), y.to_bits(), w.to_bits(), h.to_bits()));
+                });
+                assert_eq!(fast, brute_force(l, r), "{name} range={r:?}");
+            }
+        };
+
+        // Multi-line Latin + CJK + mixed RTL bidi.
+        let bidi = text(&[(
+            "Alpha beta gamma\nשלום עולם hello مرحبا 123\n中文测试文本换行排版验证\nFinal line here",
+            plain(14.0),
+        )]);
+        check("bidi_multiline", &bidi, Some(140.0), None);
+        check("bidi_indented", &bidi, Some(140.0), Some(Points(24.0)));
+
+        // Paragraph cut (tail ellipsis on multi-paragraph max_lines).
+        let mut pcut = text(&[(
+            "First paragraph\nSecond paragraph\nThird paragraph",
+            plain(14.0),
+        )]);
+        pcut.max_lines = 2;
+        pcut.ellipsize = EllipsizeMode::Tail;
+        check("paragraph_cut", &pcut, Some(220.0), None);
+
+        // Head & middle single-line cuts.
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut cut = text(&[(
+                "A very long single line of text that must be trimmed with an ellipsis",
+                plain(14.0),
+            )]);
+            cut.max_lines = 1;
+            cut.ellipsize = mode;
+            check(
+                &format!("cut_{mode:?}"),
+                &cut,
+                Some(120.0),
+                Some(Points(12.0)),
+            );
+        }
+
+        // Inline attachments.
+        let mut attached = text(&[("Before \u{FFFC} middle \u{FFFC} after", plain(14.0))]);
+        attached.attachments.push(nsh_core::TextAttachment {
+            index: 7,
+            width: Points(18.0),
+            height: Points(18.0),
+        });
+        attached.attachments.push(nsh_core::TextAttachment {
+            index: 16,
+            width: Points(18.0),
+            height: Points(18.0),
+        });
+        check("attachments", &attached, Some(110.0), None);
     }
 }

@@ -2299,3 +2299,134 @@ fn date_to_locale_methods_follow_ecma402_required_defaults_and_styles() {
         r#"["1/15/2026, 17",true,"2026","2026, 17:05:09",true,true,"17","2026","17",true,"TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","1/15/26","5:05 PM","1/15/26","5:05 PM","Invalid Date","Invalid Date"]"#
     );
 }
+
+#[test]
+fn remove_event_listener_ignores_nullish_protects_handlers_and_rejects_primitives() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+
+        // 1. removeEventListener with undefined must not remove `onabort`.
+        const ac1 = new AbortController();
+        ac1.signal.onabort = () => log.push("onabort-1");
+        ac1.signal.removeEventListener("abort", undefined);
+        ac1.abort();
+
+        // 2. Omitting callback must not permanently break reassigned `onabort`.
+        const ac2 = new AbortController();
+        ac2.signal.onabort = () => log.push("stale");
+        ac2.signal.removeEventListener("abort");
+        ac2.signal.onabort = () => log.push("onabort-2");
+        ac2.abort();
+
+        // 3. Passing null is also a no-op and preserves `onabort`.
+        const ac3 = new AbortController();
+        ac3.signal.onabort = () => log.push("onabort-3");
+        ac3.signal.removeEventListener("abort", null);
+        ac3.abort();
+
+        // 4. Setting `onabort = null` still removes the handler attribute.
+        const ac4 = new AbortController();
+        ac4.signal.onabort = () => log.push("removed");
+        ac4.signal.onabort = null;
+        ac4.abort();
+
+        // 5. Non-nullish primitive callbacks and non-EventTarget receivers throw TypeError.
+        const err = (f) => {
+            try {
+                f();
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+        const t = new EventTarget();
+        const errors = [
+            err(() => t.removeEventListener("x", 123)),
+            err(() => t.removeEventListener("x", "fn")),
+            err(() => t.removeEventListener("x", true)),
+            err(() => t.removeEventListener("x", Symbol("s"))),
+            err(() => EventTarget.prototype.removeEventListener.call({}, "x", null)),
+        ];
+
+        // 6. Normal function and EventListenerObject removal keeps working.
+        const fn = () => log.push("fn");
+        const obj = { handleEvent() { log.push("obj"); } };
+        t.addEventListener("ping", fn);
+        t.addEventListener("ping", obj, { capture: true });
+        t.removeEventListener("ping", fn);
+        t.removeEventListener("ping", obj, false);
+        t.dispatchEvent(new Event("ping"));
+        t.removeEventListener("ping", obj, true);
+        t.dispatchEvent(new Event("ping"));
+
+        globalThis.out = { log, errors };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"log":["onabort-1","onabort-2","onabort-3","obj"],"errors":["TypeError","TypeError","TypeError","TypeError","TypeError"]}"#
+    );
+}
+
+#[test]
+fn number_format_use_grouping_follows_ecma402_coercion() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const resolved = (opts) => new Intl.NumberFormat("en-US", opts).resolvedOptions().useGrouping;
+        const err = (opts) => {
+            try {
+                new Intl.NumberFormat("en-US", opts);
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+
+        globalThis.out = {
+            // Falsy values disable grouping (ECMA-402 GetBooleanOrStringNumberFormatOption step 4).
+            falsy: [false, null, 0, -0, NaN, 0n, ""].map((useGrouping) => {
+                const nf = new Intl.NumberFormat("en-US", { useGrouping });
+                return [nf.resolvedOptions().useGrouping, nf.format(10000)];
+            }),
+            // `true` selects "always"; `undefined` selects the notation fallback.
+            special: [
+                resolved({ useGrouping: true }),
+                resolved({ useGrouping: undefined }),
+                resolved({ notation: "compact", useGrouping: undefined }),
+            ],
+            // String "true"/"false" and boxed Boolean resolve to the notation fallback.
+            fallback: [
+                resolved({ useGrouping: "true" }),
+                resolved({ useGrouping: "false" }),
+                resolved({ notation: "compact", useGrouping: "true" }),
+                resolved({ notation: "compact", useGrouping: "false" }),
+                resolved({ notation: "compact", useGrouping: new Boolean(false) }),
+            ],
+            // Truthy objects stringify via ToString; explicit strings keep their mode.
+            strings: [
+                resolved({ useGrouping: "always" }),
+                resolved({ useGrouping: "auto" }),
+                resolved({ useGrouping: "min2" }),
+                resolved({ useGrouping: { toString() { return "always"; } } }),
+            ],
+            // Invalid truthy values (including an object whose toString() is "") throw RangeError;
+            // Symbols throw TypeError during ToString.
+            errors: [
+                err({ useGrouping: 1 }),
+                err({ useGrouping: "bogus" }),
+                err({ useGrouping: { toString() { return ""; } } }),
+                err({ useGrouping: Symbol("g") }),
+            ],
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"falsy":[[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"]],"special":["always","auto","min2"],"fallback":["auto","auto","min2","min2","min2"],"strings":["always","auto","min2","always"],"errors":["RangeError","RangeError","RangeError","TypeError"]}"#
+    );
+}

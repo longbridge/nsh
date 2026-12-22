@@ -960,7 +960,7 @@ opt-level = \"s\"
             self.write_web_lib(&self.workspace, &crate::web::described_app_sets())?;
             false
         };
-        let mut cmd = Command::new(cargo());
+        let mut cmd = cargo_command();
         // The C code of the dependencies (zstd) needs an `ar` that knows
         // WebAssembly objects.
         let ar = format!("AR_{}", WASM.replace('-', "_"));

@@ -276,9 +276,10 @@
   (`logo@3x.png` probes nothing and ships alone; an SVG, drawn for the screen at any ratio, ships no variants). The ones
   found join `Bundle::assets`, so the dev server, `out/assets`, every package, `.nshpkg` and the web package's asset map
   carry them, and the module gains `scales` (1 first) only when there is one: an app without variants bundles byte for
-  byte as before. Width and height still come from the imported file; a variant that cannot be read fails the build as
-  the imported file does, and one whose pixels are off that size times its scale by a pixel or more is warned about on
-  `nsh::build`.
+  byte as before. Width and height still come from the imported file (with EXIF orientation applied for JPEG, PNG and
+  WebP, and `irot` for HEIC, so rotated bitmaps lay out upright and match their variants); a variant that cannot be read
+  fails the build as the imported file does, and one whose pixels are off that size times its scale by a pixel or more
+  is warned about on `nsh::build`.
   Rust's `asset!` does the same for a crate image (`nsh-macros` `assets.rs`): `ImageAsset::scales` lists the siblings it
   finds (`assets!()` already ships the whole directory) and `include_bytes!`s them, so a changed variant rebuilds the
   crate. It reads each variant's size: one that cannot be read, or whose pixels are off, fails the build (a proc macro

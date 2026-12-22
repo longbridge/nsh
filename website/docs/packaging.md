@@ -414,10 +414,23 @@ others, for code of the app or an extension that calls Android itself: a bare na
 
 ```json
 {
-  "android": { "permissions": ["ACCESS_WIFI_STATE", "com.example.permission.READ_ORDERS"] }
+  "android": {
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "com.example.permission.READ_ORDERS",
+      { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+      { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 }
+    ]
+  }
 }
 ```
 
+An entry may be a string or an object with `name` and optional `<uses-permission>` attributes: `maxSdkVersion`
+(`android:maxSdkVersion`, a positive API level integer) and `usesPermissionFlags` (`android:usesPermissionFlags`, such as
+`"neverForLocation"`; NSH checks the flag token syntax, and `aapt2` validates the flag names against the target Android
+SDK when building). An entry in `nsh.json` takes precedence over crates and AAR libraries for that permission name
+(settling any `usesPermissionFlags` clash between them), while NSH's own built-in permissions (`INTERNET`,
+`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO` and `CAMERA`) always stay unconditional.
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
 (`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
 declares the same extra permissions as the packaged app.
@@ -1510,6 +1523,9 @@ middle of the screen, the same in both appearances or one for each:
 - `background` is `#rrggbb` or `#rrggbbaa`, or an object with `light` and `dark`.
 - `image` is a PNG relative to `nsh.json`, or an object with `light` and `dark`. It is drawn for 3x screens: the
   system shows it at a third of its size in pixels, so a 288×288 PNG is 96×96 points, centered.
+
+On iOS and Android, an object needs both `light` and `dark`. NSH warns about extra keys and ignores only those keys.
+If either value is missing or invalid, NSH names it in the warning and skips that pair.
 
 Both are compiled into the app's asset catalog with its icon and named in `UILaunchScreen`, which the app no longer
 sets in `ios.infoPlist`. A launch screen that matches the app's first frame (its background, the same image in the

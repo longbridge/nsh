@@ -245,7 +245,7 @@ impl Live {
             value: 0.0,
             timing: Timing::layout(&t),
         };
-        self.opacity = 0.0;
+        self.opacity = presence.opacity();
         self.extra = presence.extra();
         self.presence = Some(presence);
     }
@@ -2343,6 +2343,40 @@ mod tests {
         assert!(close(live.opacity(), 0.5));
         let step = live.step(2000.0, &mut frame, &mut style);
         assert!(step.removed && step.finished && !live.ticking());
+    }
+
+    #[test]
+    fn scale_appear_keeps_full_opacity_before_first_step() {
+        let t = LayoutTransition {
+            property: LayoutProperty::Scale,
+            delay_ms: 100.0,
+            ..LayoutTransition::new(LayoutCurve::Linear, 200.0)
+        };
+        let mut live = Live::default();
+        live.appear(t);
+        assert_eq!(live.opacity(), 1.0);
+        assert_eq!(live.extra().unwrap().scale, 0.01);
+
+        let (mut frame, mut style) = (Bounds::default(), Box::default());
+        live.step(0.0, &mut frame, &mut style);
+        assert_eq!(live.opacity(), 1.0);
+        assert_eq!(live.extra().unwrap().scale, 0.01);
+
+        // During delay, opacity remains 1.0 and scale stays at its start value.
+        live.step(50.0, &mut frame, &mut style);
+        assert_eq!(live.opacity(), 1.0);
+        assert_eq!(live.extra().unwrap().scale, 0.01);
+
+        // Halfway through the 200ms transition (at 100ms + 100ms), scale is 0.5 and opacity stays 1.0.
+        let step = live.step(200.0, &mut frame, &mut style);
+        assert!(!step.finished);
+        assert_eq!(live.opacity(), 1.0);
+        assert!(close(live.extra().unwrap().scale, 0.5));
+
+        let step = live.step(300.0, &mut frame, &mut style);
+        assert!(step.finished);
+        assert_eq!(live.opacity(), 1.0);
+        assert_eq!(live.extra(), None);
     }
 
     #[test]

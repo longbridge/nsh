@@ -231,8 +231,12 @@ In TSX and JSX, `nsh check` runs the runtime WGSL compiler on static [Shader](..
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` does not extend `./.nsh/tsconfig.json`. |
 | `nsh-nshm-requirement` | `nsh` | warning | `nsh.json` accepts versions of a Rust nshm older than the one that first offered what the app uses of it, by the nshm's [API record](./nshm.md#recording-its-api). |
 | `nsh-nshm-untagged` | `nsh` | warning | A Git nshm is locked at a commit other than the tag of its version, which hosts cannot tell apart. |
-| `nsh-warning` | `nsh` | warning | Another warning, such as a key of `nsh.json` that NSH ignores. |
+| `nsh-unknown-key` | `nsh` | warning | The `nsh.json` parser ignored a key it doesn't recognize. |
+| `nsh-invalid-value` | `nsh` | warning | The `nsh.json` parser ignored a value it couldn't read. |
+| `nsh-warning` | `nsh` | warning | Other warnings, including manifest warnings without a field path. |
 | `nsh-error` | `nsh` | error | What stopped the check, with the details below it (Cargo's errors for a crate that does not compile). |
+
+Both `nsh-unknown-key` and `nsh-invalid-value` include `"file": "nsh.json"` and the field's `path`, such as `web.connect[1]`. If your tool filters on `nsh-warning`, include these two codes as well.
 
 Codes and fields stay stable across releases; new codes and fields may be added.
 
@@ -371,6 +375,17 @@ Removes nshm from the app: from `nsh.json` `"dependencies"`, `nsh.lock` and the 
 nsh remove <NAME>...
 ```
 
+## nsh vendor
+
+Downloads the crates an app's Rust builds take from crates.io and Git into `.nsh/vendor` in the app's directory, as `cargo vendor` does. Later builds then need no network: pass `--offline` to any command.
+
+```sh
+nsh vendor [DIR]
+nsh build --offline
+```
+
+Run it with a network once, and again after changing the app's crates, its nshm or the nsh version. Keep `.nsh/vendor` with the app's source for a build sandbox with no network (Nix, a distribution's package build, air-gapped CI): it works from wherever the app is checked out. Rust nshm installed with `nsh add` must be in `~/.nsh/nshms` before an offline build. A TSX app with no Rust crates has nothing to vendor.
+
 ## nsh component
 
 Adds, removes or lists the runtimes installed next to an installed `nsh`: those of the platforms other than the one it runs on (`android`, `android-symbols`, `ios`, `web`, `gpui`, `tui`), and on Windows, Apple silicon Macs and Linux the linker `nsh package` uses (`windows-linker`, `macos-linker`, `linux-linker`). A command that needs one adds it itself the first time ([Installation](./installation.md#components)).
@@ -414,7 +429,7 @@ Creates an Ed25519 key pair: `<NAME>.secret` and `<NAME>.pub` (e.g. `nsh keygen 
 ### nsh update-manifest
 
 ```sh
-nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--base-url <URL>] [-o <DIR>]
+nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--previous-package <FILE.nshpkg>]... [--base-url <URL>] [-o <DIR>]
 ```
 
 Writes `latest.json` (and `latest.json.sig` with `--key`) for the archives `nsh package` made on each platform and,
@@ -425,6 +440,9 @@ with `--package`, a signed package of the app's code (`nsh publish`'s), which it
 `notes.<TAG>.md`; it needs an untagged `--notes` too.
 `--previous <ARCHIVE>` takes the previous release's archive of a platform and writes a patch from it beside the
 manifest (`<archive>.from-<version>.patch`): apps running that version download it instead of the whole archive.
+`--previous-package <FILE.nshpkg>` (with `--package`, repeatable) takes an earlier package of the app and writes a
+patch from it beside the manifest (`<package>.from-<build>-<id>.nshpatch`): apps that have that package download it
+instead of the whole package ([OTA Updates](/docs/ota-updates#smaller-downloads)).
 `--base-url <URL>` writes the archives', patches' and notes' URLs under it instead of next to the manifest; on GitHub
 pass the release's own `https://github.com/<owner>/<repo>/releases/download/<tag>`, so that publishing a newer release
 does not move them (see [App Updates](/docs/app-updates#publish-a-release)).

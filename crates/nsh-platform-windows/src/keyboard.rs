@@ -111,6 +111,13 @@ fn hosts_focus(state: &crate::view::ViewState) -> bool {
         || (state.kind == ViewKind::WebView && state.props.focusable != Some(false))
 }
 
+/// Whether `state` is a view whose hosted native item participates in
+/// keyboard focus (a web view or focusable native component with a hosted
+/// item).
+fn is_hosted(state: &crate::view::ViewState) -> bool {
+    hosts_focus(state) && !state.natives.is_empty()
+}
+
 /// Whether `view` has an area. `display: none` lays out each view it holds
 /// at no size and hides none of them, so without this Tab would stop at
 /// them and a focused one that hides would keep taking keys (as on macOS,
@@ -353,6 +360,20 @@ pub(crate) fn focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
         return None;
     }
     Some(view)
+}
+
+/// Whether the focused view of `window` hosts a native view (such as a web
+/// view or a focusable native component).
+pub(crate) fn focused_is_hosted(surface: &Surface, window: NodeId) -> bool {
+    focused_in(surface, window).is_some_and(|view| is_hosted(&view.state()))
+}
+
+/// Whether the keyboard focus in `window` is on a view covered by the
+/// newest modal over that window.
+pub(crate) fn focus_covered(surface: &Surface, window: NodeId) -> bool {
+    let focused =
+        crate::text_input::focused_in(surface, window).or_else(|| focused_in(surface, window));
+    focused.is_some_and(|view| !crate::navigation::in_focus_scope(surface, &view))
 }
 
 /// The focused custom view of the input window (or of any window when that
@@ -953,24 +974,41 @@ fn key_name(event: &KeyEvent) -> SharedString {
 /// lock held (AltGr's `@`, Shift's `A`). A Control/Alt/Windows combination
 /// that only makes a control character (`Ctrl+A`'s 0x01) is no key name:
 /// then the key without them is used (`a`), with Shift and Caps Lock kept
-/// (a shortcut reports the character it is on). A dead key has none (it
-/// composes with the next key), and neither has a key that types nothing.
+/// (a shortcut reports the character it is on). A dead key on any layer
+/// has none (it composes with the next key), and neither has a key that
+/// types nothing.
 fn logical_char(event: &KeyEvent) -> Option<char> {
-    if dead_key(event.vk) {
-        return None;
-    }
     // The source's own translation first: AltGr's `@`, Shift's `?` and
-    // Caps Lock's `A` are the character the key is, even though the
-    // modifiers held are Control and Alt. A Control/Alt combination that
-    // makes a control character (`Ctrl+A`'s 0x01) is not a key name: then
-    // the key without them (`a`), which is what a shortcut is on.
-    if let Some(c) = translated(event, &actual_state()) {
-        return Some(c);
+    // Caps Lock's `A` (including printable Shift/AltGr characters on a
+    // base dead key) are the character the key is, even though the
+    // modifiers held are Control and Alt. A dead key on any layer stops
+    // here (`None`) instead of falling back to another layer; only a
+    // non-character result (`Translation::None`, e.g. `Ctrl+A`'s 0x01)
+    // falls back to the modifier-stripped state and then `mapped_char`.
+    logical_char_from(
+        translation(event, &actual_state()),
+        || translation(event, &logical_state()),
+        || mapped_char(event.vk),
+    )
+}
+
+/// Resolves the logical character from the actual keyboard-state translation,
+/// falling back to the modifier-stripped logical state and unshifted VK map
+/// only when the prior step produced [`Translation::None`].
+fn logical_char_from(
+    actual: Translation,
+    logical: impl FnOnce() -> Translation,
+    mapped: impl FnOnce() -> Option<char>,
+) -> Option<char> {
+    match actual {
+        Translation::Char(c) => Some(c),
+        Translation::Dead => None,
+        Translation::None => match logical() {
+            Translation::Char(c) => Some(c),
+            Translation::Dead => None,
+            Translation::None => mapped().filter(|c| !c.is_control()),
+        },
     }
-    translated(event, &logical_state()).or_else(|| {
-        // A virtual key with no character (an arrow, a function key).
-        mapped_char(event.vk).filter(|c| !c.is_control())
-    })
 }
 
 /// Whether `event` is a shortcut, which does not show the focus
@@ -988,7 +1026,7 @@ pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
 /// Ctrl+Alt shortcut (left Alt, or a key with no AltGr character) is not.
 pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    if !(m.ctrl && m.alt && !m.meta) || dead_key(event.vk) {
+    if !(m.ctrl && m.alt && !m.meta) {
         return false;
     }
     let state = actual_state();
@@ -998,6 +1036,7 @@ pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
 
 /// What `ToUnicodeEx` produced for a key without changing the thread's
 /// keyboard state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Translation {
     None,
     Char(char),
@@ -1034,9 +1073,9 @@ fn translation(event: &KeyEvent, state: &[u8; 256]) -> Translation {
     }
 }
 
-/// `event`'s key translated with `state` (`ToUnicodeEx`): the first
-/// character, when the source writes one and it is printable. A dead key
-/// is never translated (`dead_key`) and written nothing.
+/// `event`'s key translated with `state` (`ToUnicodeEx` with
+/// [`NO_STATE_CHANGE`]): the first character, when the source writes one
+/// and it is printable; `None` for dead keys and non-character keys.
 fn translated(event: &KeyEvent, state: &[u8; 256]) -> Option<char> {
     match translation(event, state) {
         Translation::Char(c) => Some(c),
@@ -1167,10 +1206,13 @@ fn logical_state() -> [u8; 256] {
     state
 }
 
-/// Whether `vk` is a dead key (it composes with the next key on the
-/// current layout). `ToUnicodeEx` would then change the layout's pending
-/// dead key, so its callers do not ask it.
+/// Whether `vk` is a dead key on the active layout's unshifted layer
+/// (`MapVirtualKeyExW`). Tests use this to locate a host-layout dead key;
+/// runtime translation queries `ToUnicodeEx` with [`NO_STATE_CHANGE`] so
+/// Shift and AltGr layers are respected.
+#[cfg(test)]
 fn dead_key(vk: u16) -> bool {
+    // SAFETY: a plain query for this thread's active keyboard layout.
     let value = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_CHAR, Some(layout())) };
     value & 0x8000_0000 != 0
 }
@@ -1436,15 +1478,18 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     captured || typed_into
 }
 
-/// The focused custom view of the input window when it takes presses: a
-/// control Return and Space press ([`activate`]).
+/// The focused custom view of the input window when it takes presses and is
+/// inside the window's active modal scope: a control Return and Space press
+/// ([`activate`]). Hosted native views keep Return and Space for themselves.
 pub(crate) fn focused_control(surface: &Surface) -> Option<NshView> {
     let view = focused_in(surface, surface.input_root().id())?;
     let takes_presses = {
         let state = view.state();
-        state.events.contains(EventKind::Press) && !state.props.accessibility.state.disabled
+        state.events.contains(EventKind::Press)
+            && !state.props.accessibility.state.disabled
+            && !is_hosted(&state)
     };
-    takes_presses.then_some(view)
+    (takes_presses && crate::navigation::in_focus_scope(surface, &view)).then_some(view)
 }
 
 /// Return or Space press the focused control
@@ -2087,7 +2132,7 @@ mod tests {
         state[0xA5] = 0x80; // Right Alt
         set(&state);
         let right = crate::keymap::keystroke(&event).unwrap();
-        let types_text = translated(&event, &state).is_some() && !dead_key(event.vk);
+        let types_text = translated(&event, &state).is_some();
         state[0xA5] = 0;
         state[0xA4] = 0x80; // Left Alt
         set(&state);
@@ -2425,8 +2470,9 @@ mod tests {
     }
 
     /// AltGr (Windows reports it as Control+Alt) keeps the character the
-    /// source translates, when it has one; a control character is not the
-    /// key's name, so the key without Control/Alt is used.
+    /// source translates, when it has one; a dead key stays `Unidentified`,
+    /// and a control character is not the key's name, so the key without
+    /// Control/Alt is used.
     #[test]
     fn the_logical_key_prefers_the_sources_actual_character() {
         let mut event = key(0x41);
@@ -2441,11 +2487,16 @@ mod tests {
             // exercise here.
             return;
         }
-        let actual = translated(&event, &actual_state());
-        let base = translated(&event, &logical_state());
-        let expected = actual
-            .or(base)
-            .or_else(|| mapped_char(event.vk).filter(|c| !c.is_control()));
+        let actual = translation(&event, &actual_state());
+        let expected = match actual {
+            Translation::Char(c) => Some(c),
+            Translation::Dead => None,
+            Translation::None => match translation(&event, &logical_state()) {
+                Translation::Char(c) => Some(c),
+                Translation::Dead => None,
+                Translation::None => mapped_char(event.vk).filter(|c| !c.is_control()),
+            },
+        };
         let reported = core_event(&event, true, false);
         match expected {
             Some(character) => {
@@ -2453,7 +2504,7 @@ mod tests {
             }
             None => assert_eq!(reported.key.as_str(), "Unidentified"),
         }
-        if let Some(character) = actual {
+        if let Translation::Char(character) = actual {
             assert_eq!(
                 reported.key.as_str(),
                 character.to_string().as_str(),
@@ -2482,6 +2533,72 @@ mod tests {
         assert!(
             translated(&event, &state).is_none(),
             "{vk:#x} composed with itself: the dead key was stored"
+        );
+    }
+
+    /// Dead keys on any layer (`Translation::Dead`) never fall back to the
+    /// modifier-stripped logical state or unshifted VK map, while a printable
+    /// character on a Shift or AltGr layer (including on a base dead key) is
+    /// returned directly and only `Translation::None` falls back.
+    #[test]
+    fn logical_char_respects_dead_keys_on_every_layer() {
+        // Actual printable character wins without consulting fallbacks (e.g.
+        // Shift+^ -> '°' on German, or AltGr on a base dead key).
+        assert_eq!(
+            logical_char_from(
+                Translation::Char('°'),
+                || panic!("printable actual char must not consult logical state"),
+                || panic!("printable actual char must not consult mapped_char"),
+            ),
+            Some('°')
+        );
+
+        // Shift/AltGr-layer dead key never falls back to the unshifted base
+        // character or VK map.
+        assert_eq!(
+            logical_char_from(
+                Translation::Dead,
+                || panic!("actual dead key must not fall back to logical state"),
+                || panic!("actual dead key must not fall back to mapped_char"),
+            ),
+            None
+        );
+
+        // Control/Alt shortcut that produced no printable actual char falls
+        // back to the modifier-stripped logical translation (e.g. Ctrl+A).
+        assert_eq!(
+            logical_char_from(
+                Translation::None,
+                || Translation::Char('a'),
+                || panic!("logical char must not consult mapped_char"),
+            ),
+            Some('a')
+        );
+
+        // Shortcut on a dead key (e.g. Ctrl+<base dead key> or
+        // Ctrl+Shift+<Shift dead key>) never falls back to mapped_char.
+        assert_eq!(
+            logical_char_from(
+                Translation::None,
+                || Translation::Dead,
+                || panic!("logical dead key must not fall back to mapped_char"),
+            ),
+            None
+        );
+
+        // When neither ToUnicodeEx pass produces a character or dead key, a
+        // printable mapped_char is used and control characters are rejected.
+        assert_eq!(
+            logical_char_from(Translation::None, || Translation::None, || Some('a')),
+            Some('a')
+        );
+        assert_eq!(
+            logical_char_from(Translation::None, || Translation::None, || Some('\x01')),
+            None
+        );
+        assert_eq!(
+            logical_char_from(Translation::None, || Translation::None, || None),
+            None
         );
     }
 
