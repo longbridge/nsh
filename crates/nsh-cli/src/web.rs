@@ -172,7 +172,11 @@ pub(crate) fn package(
     // An app with Rust components of its own has a runtime built for it,
     // linkable as nsh's own, with a gate per UI set (`nsh_ui_set_*`).
     let (linked, glue, has_math, has_emoji) = {
-        let plan = GatePlan::of(built);
+        let plan = if shared {
+            GatePlan::of_shared(built)
+        } else {
+            GatePlan::of(built)
+        };
         if let Some(whole) = &plan.whole {
             ui::warn(whole);
         }
@@ -183,12 +187,13 @@ pub(crate) fn package(
         // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
         let has_emoji = exports.iter().any(|e| e == EMOJI_GATE)
             && (plan.main.iter().any(|g| g == EMOJI_GATE) || plan.lazy().contains(&EMOJI_GATE));
-        let (keep, lazy) = if shared {
-            shared_split(&exports)
+        let (split, glue) = if shared {
+            let (keep, lazy) = shared_split(&exports);
+            link(&linkable, &keep, &lazy, bindgen.as_ref())?
         } else {
-            app_split(built, &plan, &linkable, &exports)?
+            let app = app_split(built, &plan, &linkable, &exports)?;
+            link_app(&linkable, app, bindgen.as_ref())?
         };
-        let (split, glue) = link(&linkable, &keep, &lazy, bindgen.as_ref())?;
         for side in &split.sides {
             let file = side_file_name(&side.gates);
             let url = site.add(&format!("{file}.wasm"), &side.bytes)?;
@@ -392,6 +397,18 @@ fn shared_split(exports: &[String]) -> (Vec<&str>, Vec<&str>) {
     (keep, lazy)
 }
 
+/// What a runtime linked for an app is split into ([`app_split`]).
+struct AppSplit<'a> {
+    /// The exports the main module keeps.
+    keep: Vec<&'a str>,
+    /// The gates split off as side modules.
+    lazy: Vec<&'a str>,
+    /// Of `lazy`, the gates whose Rust code makes a shader view, when the
+    /// shader gate is in `lazy` too: the page loads its side module before
+    /// theirs ([`link_app`]).
+    with_shaders: Vec<&'a str>,
+}
+
 /// What a runtime linked for `built` (not a shared one) by `plan` keeps in
 /// its main module and splits off, of `exports`, those of `linkable`:
 /// every export but the gates, and the gates of `plan.main`; each gate a
@@ -405,12 +422,15 @@ fn shared_split(exports: &[String]) -> (Vec<&str>, Vec<&str>) {
 /// loads. A part of its own sets whose component it also makes by type
 /// ([`prune::made_by_type`]) stays in the main module, which has its code
 /// anyway, and registers before the app starts.
+///
+/// In a TSX app's runtime the shader gate also follows the Rust code of the
+/// app's own UI sets, which the plan cannot see ([`set_shaders`]).
 fn app_split<'a>(
     built: &Built,
     plan: &GatePlan,
     linkable: &[u8],
     exports: &'a [String],
-) -> anyhow::Result<(Vec<&'a str>, Vec<&'a str>)> {
+) -> anyhow::Result<AppSplit<'a>> {
     let app_part = |name: &str| plan.app_parts.iter().any(|g| g == name);
     let rust_part = |name: &str| built.rust_root && (rust_on_demand(name) || app_part(name));
     let mut keep: Vec<&str> = exports
@@ -462,12 +482,103 @@ fn app_split<'a>(
     } else if exports.iter().any(|e| e == APP_PARTS_GATE) {
         tsx_app_parts(plan, linkable, exports, &mut keep, &mut lazy)?;
     }
+    let with_shaders = if built.rust_root {
+        Vec::new()
+    } else {
+        set_shaders(linkable, exports, &mut keep, &mut lazy)?
+    };
     if !keep.contains(&SHADER_GATE) && !lazy.contains(&SHADER_GATE) {
-        keep.retain(|name| {
-            *name != "nsh_shader_pipeline_refused" && *name != "nsh_shader_first_frame"
-        });
+        keep.retain(|name| !SHADER_CALLBACKS.contains(name));
     }
-    Ok((keep, lazy))
+    Ok(AppSplit {
+        keep,
+        lazy,
+        with_shaders,
+    })
+}
+
+/// Places the shader gate of a TSX app's runtime for the Rust code of the
+/// app's own UI sets, whose shader views the bundle never spells: `keep`
+/// and `lazy` have the gate where the app's JS needs it. The earliest code
+/// that makes a shader view or a shader transition decides
+/// ([`prune::shader_users`]):
+///
+/// - the main module's: the gate joins it;
+/// - otherwise that of gates split off (a part a chunk imports, or one Rust
+///   code makes only by name): the gate is a side module they are returned
+///   for, loaded before them;
+/// - none: the gate stays where the JS needs it, or out.
+fn set_shaders<'a>(
+    linkable: &[u8],
+    exports: &'a [String],
+    keep: &mut Vec<&'a str>,
+    lazy: &mut Vec<&'a str>,
+) -> anyhow::Result<Vec<&'a str>> {
+    let own_set = |name: &&str| name.starts_with(UI_SET_GATE);
+    let Some(gate) = exports.iter().find(|e| *e == SHADER_GATE) else {
+        return Ok(Vec::new());
+    };
+    if keep.contains(&SHADER_GATE) || !keep.iter().chain(lazy.iter()).any(own_set) {
+        return Ok(Vec::new());
+    }
+    let others: Vec<&str> = lazy.iter().copied().filter(|g| *g != SHADER_GATE).collect();
+    let users = prune::shader_users(linkable, keep, &others)?;
+    if !users.main && users.gates.is_empty() {
+        return Ok(Vec::new());
+    }
+    if users.main {
+        lazy.retain(|g| *g != SHADER_GATE);
+        keep.push(gate);
+        return Ok(Vec::new());
+    }
+    if !lazy.contains(&SHADER_GATE) {
+        lazy.push(gate);
+    }
+    ui::debug(format!(
+        "web runtime: loads shaders with the parts of the app's UI sets that show them: {}",
+        users.gates.join(", ")
+    ));
+    Ok(users.gates)
+}
+
+/// [`link`]s an app's runtime as `app` splits it. The side module of each
+/// gate of [`AppSplit::with_shaders`] needs the shader gate's, as it needs
+/// those it imports from: the page instantiates it, and so runs its gate,
+/// only once shaders are registered.
+///
+/// Such a gate may have no side module, when the main module has its code
+/// anyway ([`prune::split::split`]): it registers before the app starts, so
+/// the shader gate joins the main module too.
+fn link_app(
+    linkable: &[u8],
+    app: AppSplit<'_>,
+    bindgen: Option<&BindgenRun>,
+) -> anyhow::Result<(prune::split::Split, Option<PathBuf>)> {
+    let AppSplit {
+        mut keep,
+        mut lazy,
+        with_shaders,
+    } = app;
+    let (mut split, glue) = link(linkable, &keep, &lazy, bindgen)?;
+    let has_side = |gate: &str| split.sides.iter().any(|s| s.gate.as_deref() == Some(gate));
+    if with_shaders.is_empty() || !has_side(SHADER_GATE) {
+        return Ok((split, glue));
+    }
+    if !with_shaders.iter().all(|gate| has_side(gate)) {
+        lazy.retain(|gate| *gate != SHADER_GATE);
+        keep.push(SHADER_GATE);
+        return link(linkable, &keep, &lazy, bindgen);
+    }
+    for side in &mut split.sides {
+        if side
+            .gate
+            .as_deref()
+            .is_some_and(|gate| with_shaders.contains(&gate))
+        {
+            side.needs.push(SHADER_GATE.to_owned());
+        }
+    }
+    Ok((split, glue))
 }
 
 /// The gate of a TSX app's runtime that tells it which parts of the app's
@@ -482,8 +593,8 @@ pub(crate) const APP_PARTS_GATE: &str = "nsh_feature_app_parts";
 /// off as side modules the page loads the first time one is made, with
 /// [`APP_PARTS_GATE`] in the main module; the others stay out, as before.
 /// An app whose Rust code makes none of them by name links nothing more.
-/// The parts of `nsh/base` and the shader gate still follow the app's
-/// imports ([`prune::unused_app_parts`]).
+/// The parts of `nsh/base` still follow the app's imports
+/// ([`prune::unused_app_parts`]).
 fn tsx_app_parts<'a>(
     plan: &GatePlan,
     linkable: &[u8],
@@ -609,6 +720,9 @@ fn rust_on_demand_parts(app_sets: &[AppSet]) -> Vec<String> {
 /// Shaders: the core's compiler of their sources and their translation to
 /// GLSL ES (`nsh-platform-web`'s `shader.rs`).
 const SHADER_GATE: &str = "nsh_feature_shader";
+/// What the page tells the runtime of the shader views it draws: exports
+/// only a runtime with shaders keeps.
+const SHADER_CALLBACKS: [&str; 2] = ["nsh_shader_pipeline_refused", "nsh_shader_first_frame"];
 /// The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`), which a font
 /// the app ships or registers needs ([`GatePlan::place_woff`]).
 const WOFF_GATE: &str = "nsh_feature_woff";
@@ -1213,8 +1327,21 @@ impl GatePlan {
         Self::with_sets(built, &described_app_sets())
     }
 
+    /// [`GatePlan::of`] for a shared runtime, which is split without reading
+    /// what the app's Rust code uses: any UI set of its own the app imports
+    /// needs shaders, as its components may make a shader view.
+    fn of_shared(built: &Built) -> Self {
+        Self::planned(built, &described_app_sets(), true)
+    }
+
     /// [`GatePlan::of`] for an app whose own UI sets are `app_sets`.
     fn with_sets(built: &Built, app_sets: &[AppSet]) -> Self {
+        Self::planned(built, app_sets, false)
+    }
+
+    /// [`GatePlan::with_sets`], where importing one of `app_sets` needs the
+    /// shader gate when `set_shaders`.
+    fn planned(built: &Built, app_sets: &[AppSet], set_shaders: bool) -> Self {
         let per_chunk = built.entry_native_use.as_ref().and_then(|entry| {
             let chunks: Option<Vec<(&str, &nsh_bundler::NativeUse)>> = built
                 .chunks
@@ -1238,7 +1365,7 @@ impl GatePlan {
             }
             let uses: Vec<&nsh_bundler::NativeUse> = built.native_use.iter().collect();
             let mut plan = Self {
-                main: linked_gates_of(built.native_use.as_ref(), app_sets),
+                main: gates_of(built.native_use.as_ref(), app_sets, set_shaders),
                 chunks: BTreeMap::new(),
                 whole,
                 unmatched,
@@ -1266,7 +1393,7 @@ impl GatePlan {
                 }
             }
         }
-        let mut main = linked_gates_of(Some(&first), app_sets);
+        let mut main = gates_of(Some(&first), app_sets, set_shaders);
         let mut unmatched = BTreeMap::new();
         unmatched_imports(entry, app_sets, &mut unmatched);
         let every: Vec<&nsh_bundler::NativeUse> = std::iter::once(entry)
@@ -1315,7 +1442,7 @@ impl GatePlan {
             if built.entry_imports.iter().any(|e| e == id) {
                 continue;
             }
-            let gates: Vec<String> = linked_gates_of(Some(uses), app_sets)
+            let gates: Vec<String> = gates_of(Some(uses), app_sets, set_shaders)
                 .into_iter()
                 .filter(|g| !main.contains(g))
                 .collect();
@@ -1473,11 +1600,11 @@ impl GatePlan {
 /// so a runtime never lacks what an app needs.
 /// An app's own UI sets (`nsh.json` `"rust"`) keep the gate of each one it
 /// imports ([`ui_set_gate`]).
-/// These are a native runner's gates ([`native_gates_of`]): a shader view
+/// A shader view
 /// the app's own Rust code mounts, which no import tells, the caller
 /// finds by reading that code (`crate::native_features::RustCodeUse`).
 pub(crate) fn linked_gates(uses: Option<&nsh_bundler::NativeUse>) -> Vec<String> {
-    native_gates_of(uses, &described_app_sets())
+    linked_gates_of(uses, &described_app_sets())
 }
 
 /// Why [`linked_gates`] keeps every gate for code that uses `uses`, when
@@ -1714,23 +1841,14 @@ pub(crate) fn app_sets_of<'a>(
         .collect()
 }
 
-/// The gates a web runtime links for an app whose own UI sets are
+/// The gates a runtime links for an app whose own UI sets are
 /// `app_sets`: each one it imports keeps its gate, or the gates of the
 /// parts it imports from ([`AppSet::gates_of`]), and keeping everything
-/// keeps all of them. A set it imports also keeps the shader gate: its
-/// Rust components may mount a shader view of their own, which the
-/// bundle's code never spells, and without the gate its layer encodes as
-/// `null` and the view draws nothing.
-fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -> Vec<String> {
-    gates_of(uses, app_sets, true)
-}
-
-/// [`linked_gates_of`] for a native runner, which keeps the shader gate
-/// only for what the bundle spells: the runner's `shader` feature is
-/// kept by the app's Rust code itself, which a package reads
-/// (`crate::native_features::RustCodeUse::shader`), so an app set that
-/// mounts no shader view does not link the GPU stack.
-pub(crate) fn native_gates_of(
+/// keeps all of them. A shader view a set's Rust components make, which the
+/// bundle's code never spells, is for the caller to find: a web runtime's
+/// code tells ([`set_shaders`]), and a package for the other platforms
+/// reads the app's Rust code (`crate::native_features::RustCodeUse::shader`).
+pub(crate) fn linked_gates_of(
     uses: Option<&nsh_bundler::NativeUse>,
     app_sets: &[AppSet],
 ) -> Vec<String> {
@@ -1738,7 +1856,7 @@ pub(crate) fn native_gates_of(
 }
 
 /// [`linked_gates_of`], whose imported app sets keep the shader gate when
-/// `set_shaders`.
+/// `set_shaders` ([`GatePlan::of_shared`]).
 fn gates_of(
     uses: Option<&nsh_bundler::NativeUse>,
     app_sets: &[AppSet],
@@ -1852,8 +1970,7 @@ fn gates_of(
                     // The app's own Rust components may call `nsh_core::element`'s audio or media-session APIs.
                     add(AUDIO_GATE.into());
                     add(MEDIA_SESSION_GATE.into());
-                    // They may also mount a shader view of their own
-                    // ([`linked_gates_of`]).
+                    // They may also mount a shader view of their own.
                     if set_shaders {
                         add("nsh_feature_shader".into());
                     }
@@ -2818,7 +2935,7 @@ mod tests {
         // Not known what a Rust app uses: every gate is the entry's.
         let plan = GatePlan::of(&built);
         assert!(plan.main.iter().any(|g| g == "nsh_part_plot"));
-        let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+        let AppSplit { keep, lazy, .. } = app_split(&built, &plan, &wasm, &exports).unwrap();
         assert_eq!(keep, ["a"]);
         assert_eq!(lazy, ["nsh_part_plot"]);
         // Its side modules wait for their first use, not for the start.
@@ -2849,7 +2966,7 @@ mod tests {
         for used in [false, true] {
             let wasm = prune::tests::module_linking(gate, "a", &ty, true, used);
             let exports = prune::exports(&wasm).unwrap();
-            let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+            let AppSplit { keep, lazy, .. } = app_split(&built, &plan, &wasm, &exports).unwrap();
             assert_eq!(keep, ["a"]);
             assert_eq!(lazy, if used { vec![gate] } else { vec![] });
         }
@@ -2918,7 +3035,7 @@ mod tests {
         let split = |wasm: &[u8]| {
             let mut exports = prune::exports(wasm).unwrap();
             exports.push(APP_PARTS_GATE.to_owned());
-            let (keep, lazy) = app_split(&tsx, &plan, wasm, &exports).unwrap();
+            let AppSplit { keep, lazy, .. } = app_split(&tsx, &plan, wasm, &exports).unwrap();
             let own = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect::<Vec<_>>();
             (own(keep), own(lazy))
         };
@@ -2940,7 +3057,7 @@ mod tests {
         // way to load it: nothing changes.
         let wasm = prune::tests::module_linking(gate, "a", &editor, true, true);
         let exports = prune::exports(&wasm).unwrap();
-        let (keep, lazy) = app_split(&tsx, &plan, &wasm, &exports).unwrap();
+        let AppSplit { keep, lazy, .. } = app_split(&tsx, &plan, &wasm, &exports).unwrap();
         assert_eq!(keep, ["a"]);
         assert!(lazy.is_empty());
     }
@@ -2958,13 +3075,13 @@ mod tests {
         // module's, and so is the gate, which registers it before the start.
         let wasm = prune::tests::module_linking(gate, "a", &make, true, true);
         let exports = prune::exports(&wasm).unwrap();
-        let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+        let AppSplit { keep, lazy, .. } = app_split(&built, &plan, &wasm, &exports).unwrap();
         assert_eq!(keep, ["a", gate]);
         assert!(lazy.is_empty());
         // Nothing makes it by type, nor anything by name: left out.
         let wasm = prune::tests::module_linking(gate, "a", &make, true, false);
         let exports = prune::exports(&wasm).unwrap();
-        let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+        let AppSplit { keep, lazy, .. } = app_split(&built, &plan, &wasm, &exports).unwrap();
         assert_eq!(keep, ["a"]);
         assert!(lazy.is_empty());
     }
@@ -2978,7 +3095,7 @@ mod tests {
         let exports = prune::exports(&wasm).unwrap();
         let built = crate::build::rust_root();
         let plan = GatePlan::of(&built);
-        let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+        let AppSplit { keep, lazy, .. } = app_split(&built, &plan, &wasm, &exports).unwrap();
         assert_eq!(keep, ["a"]);
         assert!(lazy.is_empty());
 
@@ -2986,7 +3103,7 @@ mod tests {
         let mut tsx = crate::build::rust_root();
         tsx.rust_root = false;
         let plan = GatePlan::of(&tsx);
-        let (keep, lazy) = app_split(&tsx, &plan, &wasm, &exports).unwrap();
+        let AppSplit { keep, lazy, .. } = app_split(&tsx, &plan, &wasm, &exports).unwrap();
         assert_eq!(keep, ["nsh_part_plot", "a"]);
         assert!(lazy.is_empty());
     }
@@ -2997,8 +3114,10 @@ mod tests {
         let mut built = crate::build::rust_root();
         let wasm = prune::tests::module_exporting(SHADER_GATE, callback, "no_shader_view");
         let exports = prune::exports(&wasm).unwrap();
-        let split =
-            |built: &Built| app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+        let split = |built: &Built| {
+            let split = app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+            (split.keep, split.lazy)
+        };
         let (keep, lazy) = split(&built);
         assert!(keep.is_empty() && lazy.is_empty(), "an unused Rust gate");
 
@@ -3035,7 +3154,8 @@ mod tests {
         let wasm = prune::tests::module_named(WOFF_GATE, "nsh_core::text::woff::decode");
         let exports = prune::exports(&wasm).unwrap();
         let split = |built: &Built| {
-            let (keep, lazy) = app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+            let AppSplit { keep, lazy, .. } =
+                app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
             (
                 keep.into_iter().map(str::to_owned).collect::<Vec<_>>(),
                 lazy.into_iter().map(str::to_owned).collect::<Vec<_>>(),
@@ -3159,7 +3279,8 @@ mod tests {
         let wasm = prune::tests::module_named(IMAGESIZE_GATE, "nsh_core::image::header::read_size");
         let exports = prune::exports(&wasm).unwrap();
         let split = |built: &Built| {
-            let (keep, lazy) = app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+            let AppSplit { keep, lazy, .. } =
+                app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
             (
                 keep.into_iter().map(str::to_owned).collect::<Vec<_>>(),
                 lazy.into_iter().map(str::to_owned).collect::<Vec<_>>(),
@@ -3250,30 +3371,232 @@ mod tests {
         assert!(gates.iter().any(|g| g == IMAGESIZE_GATE));
     }
 
-    /// An app set's Rust components may mount a shader view the bundle
-    /// never spells: a web runtime keeps the shader gate for any set the
-    /// app imports, a native runner only for what the bundle spells (the
-    /// package reads the app's Rust code for the rest).
+    /// The bundle never spells a shader view an app set's Rust components
+    /// make: the gates the imports tell are the same for every runtime, and
+    /// have the shader gate only for what the bundle spells. A shared
+    /// runtime, split without reading the Rust code, has it for any set.
     #[test]
-    fn only_a_web_runtime_keeps_the_shader_gate_for_an_app_set() {
-        let set = AppSet {
+    fn importing_an_app_set_keeps_the_shader_gate_only_in_a_shared_runtime() {
+        let sets = [AppSet {
             specifier: "app/ui".into(),
             ..AppSet::default()
-        };
-        let sets = [set];
-        let shader = "nsh_feature_shader".to_owned();
+        }];
+        let has = |gates: &[String]| gates.iter().any(|g| g == SHADER_GATE);
         let badge = uses(&[("app/ui", Some(&["Badge"]))]);
-        assert!(linked_gates_of(Some(&badge), &sets).contains(&shader));
-        let native = native_gates_of(Some(&badge), &sets);
-        assert!(!native.contains(&shader), "{native:?}");
-        // The rest of the set's gates are the same.
-        let mut web = linked_gates_of(Some(&badge), &sets);
-        web.retain(|g| *g != shader);
-        assert_eq!(native, web);
-        // A shader the bundle spells keeps it on both.
+        assert!(!has(&linked_gates_of(Some(&badge), &sets)));
         let drawn = uses(&[("app/ui", Some(&["Badge"])), ("nsh", Some(&["Shader"]))]);
-        assert!(native_gates_of(Some(&drawn), &sets).contains(&shader));
-        assert!(linked_gates_of(Some(&drawn), &sets).contains(&shader));
+        assert!(has(&linked_gates_of(Some(&drawn), &sets)));
+
+        let mut built = crate::build::rust_root();
+        built.rust_root = false;
+        built.entry_native_use = Some(badge.clone());
+        assert!(!has(&GatePlan::with_sets(&built, &sets).main));
+        let shared = GatePlan::planned(&built, &sets, true);
+        assert!(has(&shared.main));
+        let published = BTreeSet::from([SHADER_GATE.to_owned()]);
+        assert_eq!(shared.entry_sides(&published, false), [SHADER_GATE]);
+        // A chunk that imports the set brings it, unless the entry does.
+        built.entry_native_use = Some(uses(&[("nsh", Some(&["View"]))]));
+        let mut later = chunk("Later.js", "");
+        later.native_use = Some(badge);
+        built.chunks.push(later);
+        let shared = GatePlan::planned(&built, &sets, true);
+        assert!(!has(&shared.main));
+        assert!(has(&shared.chunks["Later.js"]));
+    }
+
+    /// What a runtime with the UI set `app/ui` in parts is split into, by
+    /// which of its code makes a shader view: `users` of `entry` (the code
+    /// every app links), `Main` (which the entry imports), `Later` (which
+    /// the chunk `Later.js` imports), `Named` (made only by name, by
+    /// `Main`) and `Unused` (nothing links it). `js` is what the entry and
+    /// the chunk import from `nsh`.
+    struct ShaderSplit {
+        /// Whether the main module has the shader gate, and the callbacks.
+        main: bool,
+        callbacks: bool,
+        /// The side modules, by gate, with those they need.
+        sides: BTreeMap<String, Vec<String>>,
+        /// What the page loads before the app starts and before `Later.js`.
+        entry: Vec<String>,
+        later: Vec<String>,
+    }
+
+    fn split_shaders(users: &[&str], js: [&str; 2]) -> ShaderSplit {
+        let sets = [AppSet {
+            specifier: "app/ui".to_owned(),
+            parts: ["Main", "Later", "Named", "Unused"]
+                .map(|name| part(name, &[name]))
+                .to_vec(),
+            ..AppSet::default()
+        }];
+        let mut tsx = crate::build::rust_root();
+        tsx.rust_root = false;
+        tsx.entry_native_use = Some(uses(&[
+            ("app/ui", Some(&["Main"])),
+            ("nsh", Some(&[js[0]])),
+        ]));
+        let mut later = chunk("Later.js", "");
+        later.native_use = Some(uses(&[
+            ("app/ui", Some(&["Later"])),
+            ("nsh", Some(&[js[1]])),
+        ]));
+        tsx.chunks.push(later);
+        let plan = GatePlan::with_sets(&tsx, &sets);
+
+        // Function 0 makes a shader view, functions 1 and 2 are the types of
+        // `Named` and `Unused`.
+        let mark = format!(
+            "nsh_core::shader::{}",
+            nsh_core::element::__private::SHADER_USE_MARKER
+        );
+        let type_id = |ty: &str| {
+            format!(
+                "nsh_core::element::component::{}::<app::{ty}>",
+                nsh_core::element::__private::TYPE_ID_MARKER
+            )
+        };
+        let calls = |name: &str, others: &[usize]| {
+            let mut calls = others.to_vec();
+            calls.extend(users.contains(&name).then_some(0));
+            calls
+        };
+        let gate = |name: &str| ui_set_part_gate("app/ui", name);
+        let wasm = prune::tests::module_calling(&[
+            (&mark, false, vec![]),
+            (&type_id("Named"), false, vec![]),
+            (&type_id("Unused"), false, vec![]),
+            ("entry", true, calls("entry", &[])),
+            (SHADER_CALLBACKS[0], true, vec![]),
+            (SHADER_CALLBACKS[1], true, vec![]),
+            (APP_PARTS_GATE, true, vec![]),
+            (SHADER_GATE, true, vec![]),
+            (&gate("Main"), true, calls("Main", &[1])),
+            (&gate("Later"), true, calls("Later", &[])),
+            (&gate("Named"), true, calls("Named", &[1])),
+            (&gate("Unused"), true, calls("Unused", &[2])),
+        ]);
+        let exports = prune::exports(&wasm).unwrap();
+        let app = app_split(&tsx, &plan, &wasm, &exports).unwrap();
+        let (split, _) = link_app(&wasm, app, None).unwrap();
+        let main = prune::exports(&split.main).unwrap();
+        let has = |name: &str| main.iter().any(|e| e == name);
+        assert!(has(&gate("Main")) && has(APP_PARTS_GATE));
+        let published: BTreeSet<String> =
+            split.sides.iter().filter_map(|s| s.gate.clone()).collect();
+        assert!(published.contains(&gate("Named")) && published.contains(&gate("Later")));
+        assert!(!has(&gate("Unused")) && !published.contains(&gate("Unused")));
+        let later = plan.chunk_sides(&published)["Later.js"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|gate| gate.as_str().unwrap().to_owned())
+            .collect();
+        ShaderSplit {
+            main: has(SHADER_GATE),
+            callbacks: SHADER_CALLBACKS.iter().all(|name| has(name)),
+            entry: plan.entry_sides(&published, false),
+            later,
+            sides: split.sides.into_iter().map(|s| (s.name, s.needs)).collect(),
+        }
+    }
+
+    const LATER: &str = "nsh_ui_set_app_ui__Later";
+    const NAMED: &str = "nsh_ui_set_app_ui__Named";
+
+    #[test]
+    fn shaders_are_left_out_when_no_linked_code_shows_one() {
+        // A part of the set the app does not link shows one: not the app's.
+        for users in [&[][..], &["Unused"]] {
+            let split = split_shaders(users, ["View", "View"]);
+            assert!(!split.main && !split.callbacks);
+            assert!(!split.sides.contains_key(SHADER_GATE));
+            assert!(split.sides.values().all(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    fn shaders_are_in_the_main_module_when_its_rust_code_shows_one() {
+        // Whatever else shows one: the earliest need decides.
+        for users in [
+            &["Main"][..],
+            &["entry"],
+            &["Main", "Later"],
+            &["Main", "Named"],
+            &["Main", "Later", "Named"],
+        ] {
+            for js in [["View", "View"], ["View", "Shader"]] {
+                let split = split_shaders(users, js);
+                assert!(split.main && split.callbacks, "{users:?}");
+                assert!(!split.sides.contains_key(SHADER_GATE), "{users:?}");
+                assert!(split.sides.values().all(Vec::is_empty), "{users:?}");
+                assert_eq!(split.later, [LATER]);
+            }
+        }
+    }
+
+    #[test]
+    fn shaders_load_before_the_split_off_parts_whose_rust_code_shows_one() {
+        for users in [&["Later"][..], &["Named"], &["Later", "Named"]] {
+            let split = split_shaders(users, ["View", "View"]);
+            // The entry does not load them, and the views still report.
+            assert!(!split.main && split.callbacks, "{users:?}");
+            assert!(split.entry.is_empty(), "{users:?}");
+            assert!(split.sides[SHADER_GATE].is_empty());
+            for (gate, name) in [(LATER, "Later"), (NAMED, "Named")] {
+                let needs: &[&str] = if users.contains(&name) {
+                    &[SHADER_GATE]
+                } else {
+                    &[]
+                };
+                assert_eq!(split.sides[gate], needs, "{users:?} {name}");
+            }
+            assert_eq!(split.later, [LATER]);
+        }
+    }
+
+    #[test]
+    fn shaders_the_js_shows_stay_where_it_needs_them() {
+        // The entry's JS: in the main module, whatever the Rust code does.
+        for users in [&[][..], &["Later"], &["Named"]] {
+            let split = split_shaders(users, ["Shader", "View"]);
+            assert!(split.main && split.callbacks);
+            assert!(split.sides.values().all(Vec::is_empty));
+        }
+        // The chunk's JS: with the chunk; a part that shows one of its own
+        // may be made before the chunk loads, and brings them too.
+        let split = split_shaders(&["Named"], ["View", "Shader"]);
+        assert!(!split.main && split.callbacks);
+        assert_eq!(split.later.len(), 2);
+        assert!(split.later.iter().any(|g| g == SHADER_GATE));
+        assert_eq!(split.sides[NAMED], [SHADER_GATE]);
+        assert!(split.sides[LATER].is_empty());
+    }
+
+    #[test]
+    fn shaders_join_the_main_module_with_a_part_that_gets_no_side_module() {
+        let mark = "nsh_core::shader::other";
+        for reached in [false, true] {
+            let wasm = prune::tests::module_calling(&[
+                (mark, false, vec![]),
+                ("entry", true, if reached { vec![3] } else { vec![] }),
+                (SHADER_GATE, true, vec![]),
+                (NAMED, true, vec![0]),
+                (LATER, true, vec![0]),
+            ]);
+            let app = AppSplit {
+                keep: vec!["entry"],
+                lazy: vec![NAMED, LATER, SHADER_GATE],
+                with_shaders: vec![NAMED, LATER],
+            };
+            let (split, _) = link_app(&wasm, app, None).unwrap();
+            let main = prune::exports(&split.main).unwrap();
+            // The page runs both gates before the app starts.
+            assert_eq!(main.iter().any(|e| e == NAMED), reached);
+            assert_eq!(main.iter().any(|e| e == SHADER_GATE), reached);
+            let later = split.sides.iter().find(|s| s.name == LATER).unwrap();
+            assert_eq!(later.needs.iter().any(|n| n == SHADER_GATE), !reached);
+        }
     }
 
     #[test]
@@ -3607,8 +3930,6 @@ mod tests {
         );
         assert!(gates.contains(&"nsh_ui_set_app_charts".to_owned()));
         assert!(!gates.contains(&"nsh_ui_set_app_storage".to_owned()));
-        // The set's Rust components may mount a shader view the bundle never spells.
-        assert!(gates.contains(&"nsh_feature_shader".to_owned()));
         // Not known: every set.
         let all = linked_gates_of(None, &sets);
         assert!(all.contains(&"nsh_ui_set_app_charts".to_owned()));
