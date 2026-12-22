@@ -374,26 +374,77 @@ function Shadows() {
             Text corners
           </Text>
         </Tile>
-        <Tile label="Gradient text" code='backgroundClip: "text"' note="A gradient fills the glyphs">
-          <Text
-            style={{
-              fontSize: 26,
-              fontWeight: "800",
-              letterSpacing: -0.5,
-              color: "transparent",
-              backgroundImage: "linear-gradient(90deg, #54aeff, #8250df, #fd8c73)",
-              backgroundClip: "text",
-            }}
-          >
-            Gradient
-          </Text>
-        </Tile>
         <Tile label="Elevation" code="elevation: 10" note="Android">
           <View android={{ elevation: 10 }} style={{ ...box(), borderRadius: 16, backgroundColor: colors.raised, boxShadow: "0 6px 10px rgb(0 0 0 / 0.5)" }}>
             <Label>Elevation</Label>
           </View>
         </Tile>
       </Grid>
+    </Card>
+  );
+}
+
+/** A message whose author's name is filled with a gradient, as chat apps color a role. */
+function Message(props: { initials: string; name: string; tint: string; color: string; gradient: string; time: string; children: string }) {
+  return (
+    <View style={{ flexDirection: "row", gap: 12 }}>
+      <View style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: props.tint }}>
+        <Text style={{ fontSize: 13, fontWeight: "600", color: props.color }}>{props.initials}</Text>
+      </View>
+      <View style={{ flex: 1, gap: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+          <Text style={{ fontSize: 15, fontWeight: "700", color: "transparent", backgroundImage: props.gradient, backgroundClip: "text" }}>{props.name}</Text>
+          <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.time}</Text>
+        </View>
+        <Text style={{ fontSize: 14, lineHeight: 20, color: colors.text }}>{props.children}</Text>
+      </View>
+    </View>
+  );
+}
+
+/**
+ * `backgroundClip: "text"`: the text's own `backgroundImage` fills its
+ * glyphs. The gradients run between the theme's colors through OkLCH, so
+ * the hues between them stay as vivid as the ends in either appearance.
+ */
+function GradientText() {
+  const cool = () => `linear-gradient(90deg in oklch, ${colors.info}, ${colors.danger})`;
+  const warm = () => `linear-gradient(90deg in oklch, ${colors.danger}, ${colors.warn})`;
+  const headline = { fontSize: 34, lineHeight: 40, fontWeight: "700", letterSpacing: -1, textAlign: "center" } as const;
+  return (
+    <Card icon="text" title="Gradient text" subtitle="backgroundImage · backgroundClip">
+      <View style={{ ...stage(), height: 168 }}>
+        <Text style={{ ...headline, color: colors.text }}>Write it once.</Text>
+        <Text style={{ ...headline, color: "transparent", backgroundImage: cool(), backgroundClip: "text" }}>Native everywhere.</Text>
+      </View>
+      <Grid>
+        <Tile label="Top to bottom" code="180deg" note="The text color, fading out">
+          <Text
+            style={{
+              fontSize: 56,
+              lineHeight: 64,
+              fontWeight: "700",
+              letterSpacing: -2,
+              fontVariant: ["tabular-nums"],
+              color: "transparent",
+              backgroundImage: `linear-gradient(180deg, ${colors.text} 30%, ${alpha(colors.text, 0.25)} 85%)`,
+              backgroundClip: "text",
+            }}
+          >
+            120
+          </Text>
+        </Tile>
+        <Tile label="Any script" code="90deg in oklch" note="Red to orange">
+          <Text style={{ fontSize: 34, lineHeight: 44, fontWeight: "700", color: "transparent", backgroundImage: warm(), backgroundClip: "text" }}>渐变文字</Text>
+        </Tile>
+      </Grid>
+      <View style={{ height: 1, backgroundColor: colors.line }} />
+      <Message initials="MC" name="Mira Chen" tint={tints.info} color={colors.info} gradient={cool()} time="09:41">
+        The role colors are in. Each name is one Text with its own gradient.
+      </Message>
+      <Message initials="JO" name="Jonas Okafor" tint={tints.warn} color={colors.warn} gradient={warm()} time="09:42">
+        Dark mode looks right too. The colors follow the theme.
+      </Message>
     </Card>
   );
 }
@@ -792,6 +843,6 @@ export function Styles() {
   const sections =
     platform.idiom === "terminal"
       ? [Borders, Layers, Numerals, RightToLeft]
-      : [Corners, LiquidGlass, ProgressiveBlur, Borders, Shadows, Layers, ClipPath, MaskFade, Transforms, Numerals, RightToLeft];
+      : [Corners, LiquidGlass, ProgressiveBlur, Borders, Shadows, GradientText, Layers, ClipPath, MaskFade, Transforms, Numerals, RightToLeft];
   return <DemoPage cards={sections} />;
 }
