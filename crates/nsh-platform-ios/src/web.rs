@@ -10,7 +10,8 @@ use std::{
 };
 
 use nsh_core::{
-    EventKind, EventMask, EventPayload, JsonValue, NodeId, PayloadValue, WebProps, WebSource,
+    Color, EventKind, EventMask, EventPayload, JsonValue, NodeId, PayloadValue, WebProps,
+    WebSource,
     web_resource::AppPage,
     webview::{WebViewOperation, WebViewRequest},
 };
@@ -25,7 +26,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
 };
-use objc2_ui_kit::{UIView, UIViewAutoresizing};
+use objc2_ui_kit::{UIColor, UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
 
 use crate::native_view::NshView;
@@ -489,6 +490,11 @@ pub(crate) struct WebHost {
     /// here.
     schemes: Option<nsh_platform_apple::web_scheme::SchemeServer>,
     props: WebProps,
+    /// The view's background, the page's until it paints.
+    background: Cell<Color>,
+    /// The `WKWebView`'s own background, kept while an opaque one of the
+    /// view replaces it.
+    own_background: RefCell<Option<Option<Retained<UIColor>>>>,
 }
 
 impl WebHost {
@@ -547,6 +553,65 @@ impl WebHost {
                 source: WebSource::Uri("".into()),
                 ..WebProps::default()
             },
+            background: Cell::new(Color::default()),
+            own_background: RefCell::new(None),
+        }
+    }
+
+    /// The view's background is `color`.
+    pub(crate) fn set_background(&self, color: Color) {
+        if self.background.replace(color) != color {
+            self.paint_background();
+        }
+    }
+
+    /// `ref.focus()`: hands the page the hardware keyboard, whose keys go to
+    /// what the page itself focused. Not again where it has it: WebKit's
+    /// inner view is then the first responder.
+    pub(crate) fn focus(&self) {
+        let Some(web) = &self.web else { return };
+        // SAFETY: a `WKWebView` is a `UIView`.
+        let ui: &UIView = unsafe { &*(Retained::as_ptr(web) as *const UIView) };
+        if !holds_first_responder(ui) {
+            ui.becomeFirstResponder();
+        }
+    }
+
+    /// `ref.blur()`: takes the keyboard from the page, if it has it.
+    pub(crate) fn blur(&self) {
+        let Some(web) = &self.web else { return };
+        // SAFETY: as in `focus`.
+        let ui: &UIView = unsafe { &*(Retained::as_ptr(web) as *const UIView) };
+        ui.endEditing(true);
+    }
+
+    /// An opaque background of the view shows until the page paints (and
+    /// behind pages without one of their own), as on Windows, Linux and
+    /// Android; with any other the `WKWebView` keeps its own.
+    fn paint_background(&self) {
+        let Some(web) = &self.web else { return };
+        let (r, g, b, a) = self.background.get().to_f64();
+        let color = (a >= 1.0).then(|| UIColor::colorWithRed_green_blue_alpha(r, g, b, 1.0));
+        let mut own = self.own_background.borrow_mut();
+        if color.is_none() && own.is_none() {
+            return;
+        }
+        // SAFETY: a `WKWebView` is a `UIView`; `underPageBackgroundColor`
+        // is there since iOS 15.0, the runtime's oldest, and `nil` gives it
+        // and the scroll view's color back to WebKit.
+        unsafe {
+            let ui: &UIView = &*(Retained::as_ptr(web) as *const UIView);
+            let scroll: Retained<AnyObject> = msg_send![web, scrollView];
+            if own.is_none() {
+                *own = Some(ui.backgroundColor());
+            }
+            ui.setOpaque(color.is_none());
+            match &color {
+                Some(color) => ui.setBackgroundColor(Some(color)),
+                None => ui.setBackgroundColor(own.take().flatten().as_deref()),
+            }
+            let _: () = msg_send![&scroll, setBackgroundColor: color.as_deref()];
+            let _: () = msg_send![web, setUnderPageBackgroundColor: color.as_deref()];
         }
     }
 
@@ -630,6 +695,7 @@ impl WebHost {
         };
         self.evaluations.set_web(Some(&web));
         self.web = Some(web);
+        self.paint_background();
     }
 
     pub(crate) fn configure(&mut self, p: WebProps) {
@@ -809,6 +875,14 @@ impl WebHost {
     pub(crate) fn web_request(&self, request: &WebViewRequest) {
         self.handler.web_request(request);
     }
+}
+
+fn holds_first_responder(view: &UIView) -> bool {
+    view.isFirstResponder()
+        || view
+            .subviews()
+            .iter()
+            .any(|child| holds_first_responder(&child))
 }
 
 impl Drop for WebHost {
