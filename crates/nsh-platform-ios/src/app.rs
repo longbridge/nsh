@@ -363,6 +363,16 @@ fn url_schemes(contexts: &NSSet<AnyObject>) {
 }
 
 fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
+    // The system takes the scene of an app in the background when it needs
+    // its memory, and connects another when the user comes back, while the
+    // process, the app and its window live on: the window goes to the new
+    // scene as it is, with what is presented over it.
+    if let Some(window) = window() {
+        hide_title(scene);
+        window.setWindowScene(Some(scene));
+        window.makeKeyAndVisible();
+        return;
+    }
     let Some((source, options)) = LAUNCH.lock().expect("launch lock").take() else {
         return log::error!("no app to launch");
     };
