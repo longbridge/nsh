@@ -1126,6 +1126,12 @@ what changed.
   in the same batch. An item that left the tree while others of its group stayed is neither a stop nor current until it is
   back (a component JS removed lives on while JS keeps its `ref`); meanwhile the group is put in order again after each
   round that puts a node in or takes one out, wherever.
+  An app that closes the focused item while it keeps the item's `ref`, and calls `focus()` on the next in the same turn,
+  sends that focus a round before the group makes the next item the stop, and AppKit refuses a focus to a view that is
+  not focusable yet. So once the commit's rounds are done the core repeats the last props a later round gave a focused
+  view right before its focus (`Core::ready_focused`, `core/focus.rs`; any view, not only a group's items): the commands
+  keep their order, and the later props stay where they are too. It covers what the view's own props change, not an
+  `onPress` added in a later round or a disabled ancestor enabled there.
   `Roving::current` is the current item's ref, tracked: `Tabs` points its indicator at it.
 - A part that follows another element (`Tabs`' indicator): a view with `View::follow(move || list.current())`, absolute
   in the list and first among its children (drawn behind the tabs), `pointer-events: none`. The core spans the
