@@ -198,8 +198,8 @@
   the vertically nearer text above or below in the column, but never a text below the end of the point's row, as
   the next row of a table whose wrapped cell makes this one taller); otherwise the horizontally nearest text on its row, above
   every text the first text's start, and between rows or below a column the vertically nearer edge in the point's
-  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`, runs
-  of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
+  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`
+  with the apostrophes inside them (`don't`), runs of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
   a whole text. Desktops select as their single texts do (drag, double click words, triple click paragraphs, drags go
   on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears; keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
