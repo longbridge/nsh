@@ -2378,7 +2378,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         android.graphics.Matrix m = new android.graphics.Matrix();
         for (View v = this; v != target; ) {
             View p = (View) v.getParent();
-            if (!Skew.matrix(v).isIdentity()) m.postConcat(Skew.matrix(v));
+            m.postConcat(Skew.matrix(v));
             m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
             v = p;
         }
@@ -2439,7 +2439,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             android.graphics.Matrix m = new android.graphics.Matrix();
             for (View v = view; v != to; ) {
                 View p = (View) v.getParent();
-                if (!Skew.matrix(v).isIdentity()) m.postConcat(Skew.matrix(v));
+                m.postConcat(Skew.matrix(v));
                 m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
                 v = p;
             }
