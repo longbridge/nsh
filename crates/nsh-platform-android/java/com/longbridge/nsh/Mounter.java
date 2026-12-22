@@ -693,6 +693,7 @@ final class Mounter {
                             ((TabBarComponent) ((ComponentBox) v).component).appearanceChanged();
                         }
                         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).appearanceChanged();
+                        if (v instanceof WebBox) ((WebBox) v).appearanceChanged();
                     }
                     applySystemBars();
                     break;
