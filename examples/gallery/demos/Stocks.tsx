@@ -89,7 +89,7 @@ function Breadth(props: { market: Market }) {
  * animation; the chevron turns natively). One row in the terminal, pause
  * a text button.
  */
-function MarketStrip(props: { market: Market }) {
+function MarketStrip(props: { market: Market; clock: boolean }) {
   const opened = signal(false);
   const turn = createAnimatedValue(0);
   const level = () => props.market.composite();
@@ -125,7 +125,9 @@ function MarketStrip(props: { market: Market }) {
             </View>
           </If>
         </View>
-        <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{time(props.market.clock())}</Text>
+        <If when={props.clock}>
+          <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{time(props.market.clock())}</Text>
+        </If>
         <If
           when={!terminal}
           else={<Button label={running() ? "Pause" : "Resume"} accessibilityLabel={running() ? "Pause the market" : "Resume the market"} variant="secondary" onPress={pause} />}
@@ -371,6 +373,8 @@ const TERMINAL_DETAIL = 48 * TERMINAL_COLUMN;
  * the list on desktops; leaving the demo stops the market. */
 export function Stocks() {
   const wide = computed(() => desktop() && !(terminal && paneWidth() < WATCHLIST + TERMINAL_DETAIL));
+  // A small window's list gives width to the stock beside it, whose header has the clock too.
+  const slim = computed(() => wide() && !terminal && paneWidth() < 860);
   const market = createMarket();
   market.start();
   cleanup(() => market.stop());
@@ -429,7 +433,7 @@ export function Stocks() {
   const shown = signal<Stock>(stocks[0]);
   const watchlist = () => (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
-      <MarketStrip market={market} />
+      <MarketStrip market={market} clock={!slim()} />
       <View style={terminal ? { paddingHorizontal: TERMINAL_COLUMN, paddingBottom: TERMINAL_ROW } : { paddingHorizontal: wide() ? 8 : 16, paddingBottom: 6 }}>
         {/* As wide as the rows' fills under it, so the track and the fills share their edges. */}
         <Segmented options={options} value={filter()} onChange={(f) => filter.set(f)} size="small" fill />
@@ -477,7 +481,7 @@ export function Stocks() {
     <View style={{ flex: 1 }}>
       {wide() ? (
         <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.background }}>
-          <View style={{ width: WATCHLIST, borderRightWidth: 1, borderRightColor: colors.line }}>{watchlist()}</View>
+          <View style={{ width: slim() ? 320 : WATCHLIST, borderRightWidth: 1, borderRightColor: colors.line }}>{watchlist()}</View>
           <View style={{ flex: 1 }}>
             {(() => {
               const stock = shown();

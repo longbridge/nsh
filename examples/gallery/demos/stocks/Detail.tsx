@@ -122,14 +122,15 @@ function Quote(props: { market: Market; stock: Stock; code?: boolean; onTrade?: 
         </If>
         <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>{time(props.market.clock())}</Text>
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: terminal ? TERMINAL_GAP : 6 }}>
+      {/* In a narrow pane the buttons go under the price. */}
+      <View style={{ flexDirection: "row", flexWrap: props.onTrade && !terminal ? "wrap" : "nowrap", alignItems: "center", gap: terminal ? TERMINAL_GAP : 6, rowGap: terminal ? undefined : 10 }}>
         <Text style={{ fontSize: 36, fontWeight: "600", letterSpacing: -1, color: toneOf(change()), fontVariant: ["tabular-nums"] }}>{p(q().last)}</Text>
         <If when={!terminal}>
           <View style={{ rotate: turn.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] }) }}>
             <Icon name="arrow-up" size={20} tint={toneOf(change())} />
           </View>
         </If>
-        <View style={terminal ? { flex: 1, flexDirection: "row", justifyContent: "flex-end", gap: TERMINAL_GAP } : props.onTrade ? { flex: 1, marginLeft: 6, gap: 1 } : { flex: 1, alignItems: "flex-end", gap: 1 }}>
+        <View style={terminal ? { flex: 1, flexDirection: "row", justifyContent: "flex-end", gap: TERMINAL_GAP } : props.onTrade ? { flex: 1, minWidth: 84, marginLeft: 6, gap: 1 } : { flex: 1, alignItems: "flex-end", gap: 1 }}>
           <Text style={{ fontSize: 15, fontWeight: "600", fontVariant: ["tabular-nums"], color: toneOf(change()) }}>{signed(percent(q()))}%</Text>
           <Text style={{ fontSize: 12, fontVariant: ["tabular-nums"], color: toneOf(change()) }}>{signed(change(), props.stock.tick < 0.01 ? 3 : 2)} today</Text>
         </View>
