@@ -468,11 +468,13 @@ impl<T: JsValue + Clone + PartialEq + 'static> JsValue for Renderer<T> {
             .host()
             .callback(value.raw())
             .ok_or_else(|| value.expected("a function"))?;
+        // Only a component's props have a host to render into.
+        let host = DECODING.with(Cell::get);
+        if host == 0 {
+            return Err(value.expected("a function in a component's props"));
+        }
         Ok(Self {
-            kind: Kind::JsData {
-                host: DECODING.with(Cell::get),
-                func,
-            },
+            kind: Kind::JsData { host, func },
         })
     }
 
@@ -606,6 +608,13 @@ impl PartialEq for RenderAt {
                 && a.prop == b.prop
                 && a.key == b.key
                 && a.inline == b.inline
+                && a.call == b.call
+                && (!a.call
+                    || match (&a.func, &b.func) {
+                        (Some(f), Some(g)) => Rc::ptr_eq(f, g),
+                        (None, None) => true,
+                        _ => false,
+                    })
                 && a.value.same(&*b.value))
     }
 }
