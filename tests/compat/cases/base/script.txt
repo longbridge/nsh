@@ -6127,6 +6127,15 @@ expect line 41
 tap id:reveal-patch
 expect Patch scrolled: 220
 expect b22
+# A card under row 39, between the row at the top of the revealed view (760)
+# and the line, is filled 100 ms after the reveal (200 points): the row at
+# the top does not move, so only aiming at the line again gets the view to
+# where the card's whole height puts it (row 40, 800 + 200, centered in
+# 100), not where the empty card did.
+tap id:reveal-late
+wait 600
+expect Late card
+expect Late scrolled: 960 1400
 covers [nsh/base] DiffView
 
 # base-rich-editor-content-size
