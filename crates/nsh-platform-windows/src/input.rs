@@ -2137,10 +2137,12 @@ fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<NshView>)
     let skipped = |view: &NshView| {
         let s = view.state();
         // A disabled view takes everything in it out of the order, as a
-        // browser's disabled `fieldset` does (#4612).
+        // browser's disabled `fieldset` does (#4612). `pointerEvents:
+        // "none"` keeps a text field in it, as in CSS: a RichEditor's
+        // keyboard sink is such a field (#7229).
         s.style.hidden
             || s.concealed
-            || s.props.pointer_events == PointerEvents::None
+            || (s.props.pointer_events == PointerEvents::None && s.kind != ViewKind::Input)
             || s.props.accessibility.state.disabled
     };
     let order = input::tab_order(
@@ -4722,6 +4724,34 @@ mod tests {
 
     /// A click on a text field starts a press on its `Input` when it
     /// listens (a combobox opens its list), never on a view around it.
+    /// A text field with `pointerEvents: "none"` (a RichEditor's keyboard
+    /// sink) stays a Tab stop, as in CSS (#7229); a custom view with it
+    /// does not, since the pointer could not reach it.
+    #[test]
+    fn tab_stops_keep_a_field_the_pointer_passes() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let stop = |id, y| {
+            let v = view(&surface.root, id, ViewKind::View, rect(0.0, y, 200.0, 40.0));
+            v.state_mut().events.set(EventKind::Press, true);
+            v
+        };
+        let before = stop(2, 0.0);
+        let sink = view(
+            &surface.root,
+            3,
+            ViewKind::Input,
+            rect(0.0, 50.0, 1.0, 20.0),
+        );
+        sink.state_mut().props.pointer_events = PointerEvents::None;
+        let passed = stop(4, 80.0);
+        passed.state_mut().props.pointer_events = PointerEvents::None;
+        let after = stop(5, 130.0);
+        let mut stops = Vec::new();
+        collect_stops(&surface.root, None, &mut stops);
+        assert_eq!(stops, vec![before, sink, after]);
+    }
+
     #[test]
     fn a_click_on_an_input_presses_only_the_input() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
