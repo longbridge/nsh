@@ -1492,8 +1492,14 @@ fn prepare_options(
     let max_line_height = lh.max(tallest);
     let string = engine.attributed_string_with_tallest(text, alignments, indent, tallest);
     let attributed: &CFAttributedString = &string;
-    // SAFETY: a valid attributed string.
-    let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    // The framesetter typesets with this typesetter. One made from the
+    // string shapes it for itself and again for the typesetter it hands
+    // out ([`Prepared::typesetter`], which `numberOfLines` and truncation
+    // ask for): a label whose value changes shaped every value twice.
+    // SAFETY: a valid attributed string; a valid typesetter.
+    let framesetter = unsafe {
+        CTFramesetter::with_typesetter(&CTTypesetter::with_attributed_string(attributed))
+    };
     let strut_style = text.paragraph_strut_or_first();
     let (strut_up, may_undermeasure_last_line) = if lh > 0.0 {
         let strut_font = engine.fonts.get(&strut_style);
@@ -1687,7 +1693,21 @@ impl TextEngine for CoreTextEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
-        let last = (prepared.max_lines > 0).then(|| prepared.last_line(prepared.max_lines, width));
+        // The frame typesets the string once, with the framesetter's own
+        // typesetter. Finding where `numberOfLines` cuts it asks the
+        // framesetter for a typesetter ([`Prepared::last_line`]), which
+        // CoreText builds anew, shaping the whole string a second time: a
+        // frame of no more lines than the limit is not cut, and a label
+        // whose value changes (a price in a one-line cell) is measured
+        // with one typesetting instead of two.
+        let framed = prepared.frame_size(width);
+        let within_limit = framed.as_ref().is_some_and(|(frame, _)| {
+            prepared.max_lines == 0
+                // SAFETY: `frame` is a live `CTFrame`.
+                || unsafe { frame.lines().count() } <= prepared.max_lines as CFIndex
+        });
+        let last = (!within_limit && prepared.max_lines > 0)
+            .then(|| prepared.last_line(prepared.max_lines, width));
         // Lines cut by `numberOfLines` are measured by CoreText alone (a
         // frame of them sets its last line apart from the rest), and laying
         // them out typesets all of the text again.
@@ -1696,7 +1716,7 @@ impl TextEngine for CoreTextEngine {
             location: 0,
             length: last.end,
         });
-        let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
+        let measured = if cut.is_none() { framed } else { None };
         let size = match measured {
             Some((frame, mut size)) => {
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
