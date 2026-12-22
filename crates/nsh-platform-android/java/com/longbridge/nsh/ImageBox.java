@@ -159,8 +159,6 @@ final class ImageBox extends View implements Node {
     boolean imageShown;
     /** The size the layout gave it, which a layout animation is still growing it to ({@link Mounter#sharpenImage}). */
     int laidWidth, laidHeight;
-    /** How much larger the zoomed scroll views around it show it, since their last zoom ended ({@link Mounter#zoomEnded}). */
-    float zoom = 1;
     /** The pending source load decodes the shown image again, larger ({@link Mounter#sharpenImage}). */
     boolean sharpening;
     /** The side the image was last decoded again at (0: it was not): decoded again only for a larger one. */

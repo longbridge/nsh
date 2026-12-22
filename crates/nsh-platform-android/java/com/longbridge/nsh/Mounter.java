@@ -3446,10 +3446,11 @@ final class Mounter {
         int side = sideFor(image, shown, width, height);
         // A zoom shows it larger still. That reads its bytes again, not worth a download: only an image of the app or
         // the device. Up to the pixels a bitmap may hold.
-        if (image.zoom > 1 && side > 0 && !image.uri.regionMatches(true, 0, "http", 0, 4)) {
+        float shownAt = zoomShown(image);
+        if (shownAt > 1 && side > 0 && !image.uri.regionMatches(true, 0, "http", 0, 4)) {
             int most = shown.vector ? 4096
                     : Math.max(shown.width, shown.height) / Images.pixelSample(shown.width, shown.height);
-            float zoom = Math.min(image.zoom, (float) most / side);
+            float zoom = Math.min(shownAt, (float) most / side);
             if (zoom > 1) {
                 width = Math.round(width * zoom);
                 height = Math.round(height * zoom);
@@ -3487,24 +3488,27 @@ final class Mounter {
         return CoverDecode.side(maxPx, width, height, shown.width, shown.height);
     }
 
-    /** A zoom of the scroll view with {@code content} ended: its images are decoded for the size they show at now. */
-    void zoomEnded(ViewGroup content) {
+    /**
+     * How much larger the zoomed scroll views around {@code image} show it. 1 while none of it is in sight: a page of
+     * photos holds the pixels of those looked at, not of all of them ({@link #zoomRested}).
+     */
+    private float zoomShown(ImageBox image) {
         float zoom = 1;
-        for (android.view.ViewParent p = content; p instanceof View; p = p.getParent()) {
+        for (android.view.ViewParent p = image.getParent(); p instanceof View; p = p.getParent()) {
             if (p instanceof ScrollBox) zoom *= ((ScrollBox) p).zoom();
         }
-        sharpenZoomed(content, zoom);
+        return zoom > 1 && image.getGlobalVisibleRect(sight) ? zoom : 1;
     }
 
-    private void sharpenZoomed(ViewGroup group, float zoom) {
-        for (int i = 0; i < group.getChildCount(); i++) {
-            View child = group.getChildAt(i);
-            if (child instanceof ImageBox) {
-                ((ImageBox) child).zoom = zoom;
-                sharpenImage((ImageBox) child);
-            } else if (child instanceof ViewGroup) {
-                sharpenZoomed((ViewGroup) child, child instanceof ScrollBox ? zoom * ((ScrollBox) child).zoom() : zoom);
-            }
+    /**
+     * The zoomed scroll view with {@code content} came to rest, after a zoom, a pan or a glide: the images now in
+     * sight are decoded for the size they show at.
+     */
+    void zoomRested(ViewGroup content) {
+        for (int i = 0; i < content.getChildCount(); i++) {
+            View child = content.getChildAt(i);
+            if (child instanceof ImageBox) sharpenImage((ImageBox) child);
+            else if (child instanceof ViewGroup) zoomRested((ViewGroup) child);
         }
     }
 
