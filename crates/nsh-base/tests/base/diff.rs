@@ -2411,7 +2411,7 @@ fn a_copy_across_a_soft_wrap_keeps_the_whitespace_it_broke_at() {
 /// A patch of 600 lines, every third one changed, one with a tab and wide
 /// characters, one long and one blank; and the code each side and the unified view
 /// show.
-fn long_patch() -> (String, [String; 3]) {
+fn sides_patch() -> (String, [String; 3]) {
     let mut patch = String::from("--- a/long.txt\n+++ b/long.txt\n@@ -1,600 +1,600 @@\n");
     let (mut old, mut new, mut both) = (Vec::new(), Vec::new(), Vec::new());
     for i in 1..=600 {
@@ -2439,6 +2439,12 @@ fn long_patch() -> (String, [String; 3]) {
     (patch, [old, new, both].map(|lines| lines.join("\n")))
 }
 
+/// Presses the mouse on `text` and drags it a little to the right.
+fn mouse(app: &mut Headless, text: &str) {
+    let by = point(px(12.0), Points::ZERO);
+    app.drag(text, by, Default::default()).unwrap();
+}
+
 /// The clipboard after the platform's copy.
 fn copy(app: &mut Headless) -> String {
     app.press_key("mod+c").unwrap();
@@ -2462,7 +2468,7 @@ fn assert_lines(copied: &str, code: &str, from: &str, to: &str) {
 /// line of the side they are in (#7353: 126 lines of 15,120).
 #[test]
 fn select_all_copies_the_lines_no_row_shows() {
-    let (patch, [old, new, both]) = long_patch();
+    let (patch, [old, new, both]) = sides_patch();
     for soft_wrap in [false, true] {
         for (layout, press, code) in [
             (DiffLayout::Split, "text:row 3 old", &old),
@@ -2477,7 +2483,7 @@ fn select_all_copies_the_lines_no_row_shows() {
             });
             see(&mut app, "row 3 new");
             assert_eq!(count(&app, "row 599"), 0, "few rows are mounted");
-            app.press(press).unwrap();
+            mouse(&mut app, press);
             app.press_key("mod+a").unwrap();
             assert_eq!(copy(&mut app), *code, "{layout:?} {press}");
             // It stays once the rows it was made on are gone.
@@ -2493,7 +2499,7 @@ fn select_all_copies_the_lines_no_row_shows() {
 /// over the rows that went, and a copy has them.
 #[test]
 fn a_selection_keeps_an_end_that_scrolled_out_of_view() {
-    let (patch, [old, _, both]) = long_patch();
+    let (patch, [old, _, both]) = sides_patch();
     for (layout, code) in [(DiffLayout::Split, &old), (DiffLayout::Unified, &both)] {
         let mut app = start(HarnessProps {
             patch: Some(patch.clone()),
@@ -2501,7 +2507,7 @@ fn a_selection_keeps_an_end_that_scrolled_out_of_view() {
             ..texts("", "")
         });
         see(&mut app, "row 3 old");
-        app.press("text:row 3 old").unwrap();
+        mouse(&mut app, "text:row 3 old");
         app.wheel("id:diff", point(Points::ZERO, px(3000.0)))
             .unwrap();
         assert_eq!(count(&app, "row 3 old"), 0, "its row went");
@@ -2512,7 +2518,7 @@ fn a_selection_keeps_an_end_that_scrolled_out_of_view() {
             .collect();
         let to = &shown[shown.len() / 2];
         app.hold_keys("shift", true).unwrap();
-        app.press(&format!("text:{to}")).unwrap();
+        mouse(&mut app, &format!("text:{to}"));
         app.hold_keys("shift", false).unwrap();
         assert_lines(&copy(&mut app), code, "row 3 old", to);
         // And back at the top, over what is mounted there again.

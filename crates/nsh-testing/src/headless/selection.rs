@@ -66,7 +66,7 @@ struct Text {
     /// It continues the text before it (`continuesText`).
     continues: bool,
     /// The line of the area's document it shows.
-    line: Option<u32>,
+    shows: Option<u32>,
 }
 
 impl Text {
@@ -114,7 +114,7 @@ impl Text {
             lines,
             marker: None,
             continues: false,
-            line: None,
+            shows: None,
         }
     }
 
@@ -171,7 +171,7 @@ impl SelectionTexts for Texts {
     }
 
     fn document_line(&self, i: usize) -> Option<u32> {
-        self.0[i].line
+        self.0[i].shows
     }
 
     fn range_bounds(&self, i: usize, range: Range<u32>) -> Option<Bounds<Points>> {
@@ -206,7 +206,7 @@ impl Headless {
                 .map(|(id, text, frame, marker)| Text {
                     marker,
                     continues: self.screen.continues_text(id),
-                    line: self.screen.document_line(id),
+                    shows: self.screen.document_line(id),
                     ..Text::new(id, text, frame)
                 })
                 .collect(),
