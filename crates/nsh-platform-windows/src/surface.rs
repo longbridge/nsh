@@ -1262,6 +1262,18 @@ impl Surface {
         }
     }
 
+    /// Updates the environment's network reachability without re-applying
+    /// appearance chrome.
+    pub(crate) fn set_network(&self, network: nsh_core::platform::Network) {
+        let mut env = self.environment.get();
+        if env.network == network {
+            return;
+        }
+        env.network = network;
+        self.environment.set(env);
+        self.control(|c| c.set_environment(env));
+    }
+
     /// The size and scale of the window the app shows: its primary window's,
     /// else this surface's ([`Self::window_environment`]).
     fn app_window(&self) -> (Size<Points>, f32) {
@@ -2386,6 +2398,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         let key = self.key;
+        crate::network::unwatch(key);
         crate::render::clear_surface_motion_caches(key);
         crate::canvas::cancel_offscreen(key);
         crate::text::clear_selected_for(key);

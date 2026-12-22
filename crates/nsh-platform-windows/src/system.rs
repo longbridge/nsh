@@ -64,6 +64,9 @@
 //!   `WM_POWERBROADCAST` with `PBT_APMRESUMEAUTOMATIC` ([`woke`]), which
 //!   top-level windows get on every resume (an embedded surface's root
 //!   window passes it on);
+//! - the network (`network()`): Windows' active internet connection profile
+//!   and cost (`Windows.Networking.Connectivity.NetworkInformation`,
+//!   [`crate::network`]), live;
 //! - the time zone (`localeSettings()`'s): the zone of the system's setting
 //!   (`GetDynamicTimeZoneInformation`, its Windows key name) by its IANA
 //!   name, which the ICU Windows ships knows
@@ -243,9 +246,23 @@ pub(crate) fn window_background(surface: &Surface) -> Color {
 /// Reads the environment and keeps it current (the window calls
 /// [`settings_changed`] when the system's settings change).
 pub(crate) fn watch_environment(surface: &Rc<Surface>) {
+    crate::network::watch(surface);
     refresh_accent();
     update(surface, settings());
     environment_applied(surface);
+}
+
+/// The device's network connection changed (`network()`): every surface on
+/// this thread updates its environment.
+pub(crate) fn network_changed() {
+    apply_network(crate::network::current());
+}
+
+/// Applies `network` to every live surface on this UI thread.
+pub(crate) fn apply_network(network: nsh_core::platform::Network) {
+    for surface in Surface::all() {
+        surface.set_network(network);
+    }
 }
 
 /// A system setting changed (`WM_SETTINGCHANGE`, `WM_THEMECHANGED`,
@@ -528,6 +545,7 @@ fn update(surface: &Surface, settings: Settings) {
     env.safe_area = Edges::default();
     env.keyboard_height = px(0.0);
     env.lifecycle = lifecycle(surface, env.lifecycle);
+    env.network = crate::network::current();
     surface.set_environment(env);
 }
 
