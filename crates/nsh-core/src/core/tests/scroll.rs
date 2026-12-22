@@ -4933,6 +4933,35 @@ fn a_scroll_by_command_is_one_relative_scroll_item() {
     }
 }
 
+/// A list keeps its rows in place itself: a `ScrollBy` moves nothing there
+/// and never reaches the platform.
+#[test]
+fn a_list_ignores_a_scroll_by_command() {
+    let mut c = core();
+    estimated_list(&mut c);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollBy {
+            x: px(0.0),
+            y: px(1000.0),
+        },
+    })
+    .unwrap();
+    let items = c.commit().map(|b| b.items).unwrap_or_default();
+    assert!(!items.iter().any(|i| matches!(
+        i,
+        MountItem::ScrollBy { .. }
+            | MountItem::Command {
+                command: Command::ScrollBy { .. },
+                ..
+            }
+    )));
+    let key = c.key(2).unwrap();
+    let list = c.nodes[key as usize].list.as_ref().unwrap();
+    assert_eq!((list.offset, list.settled()), (0.0, true));
+}
+
 /// The relative and the absolute scrolls an app asks of one view in one
 /// commit reach the platform in the order it asked them: the last absolute
 /// scroll wins over the relative ones before it, and the relative ones

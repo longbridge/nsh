@@ -730,7 +730,7 @@ impl<M: TextEngine> Core<M> {
                 Command::ScrollToIndex { .. } => continue,
                 // The view's own anchoring path (`ask_outer`) moves it:
                 // platforms keep a drag or a glide through it and never see
-                // the command. Other nodes have nothing to scroll.
+                // the command. A list ignores it: it anchors its own rows.
                 Command::ScrollBy { x, y } => {
                     let node = &self.nodes[key as usize];
                     if node.kind == Kind::Scroll

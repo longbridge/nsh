@@ -3214,7 +3214,8 @@ pub enum Command {
     /// Move a scroll view's content by a delta, as the core's own anchoring
     /// does (resolved by the core into `MountItem::ScrollBy`; never mounted
     /// as a command): a drag, a glide or an animation going on moves along
-    /// instead of ending, as a `ScrollTo` ends it.
+    /// instead of ending, as a `ScrollTo` ends it. A list ignores it: it
+    /// keeps its rows in place itself.
     ScrollBy {
         /// Horizontal distance (used by a horizontal scroll view).
         x: Points,
