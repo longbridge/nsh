@@ -1,6 +1,6 @@
-import { Canvas, computed, effect, signal, Text, untracked, View } from "nsh";
-import { LayoutAnimation } from "nsh";
-import { colors, Legend, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
+import { Canvas, computed, effect, LayoutAnimation, platform, signal, Text, untracked, View } from "nsh";
+import { Select } from "nsh/base";
+import { Chevron, colors, finish, focusRing, Legend, listboxProps, OptionRow, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
 import { compact, type Level, LEVELS, type Market, price, type Stock, toneOf } from "./market";
 import { alpha, Block, calm, grid, Head, hatch, SpringBar } from "./parts";
 
@@ -11,6 +11,10 @@ const SIZE_WIDTH = terminal ? 8 * TERMINAL_COLUMN : 64;
 const COLUMN_GAP = terminal ? TERMINAL_GAP : 10;
 /** Ticks either side of the mid price the depth chart spans. */
 const SPAN = LEVELS + 2;
+
+const levels = (count: number) => (count === 1 ? "1 level" : `${count} levels`);
+/** How many levels a side the book can show. */
+const DEPTHS = [1, 3, 5, LEVELS].map((count) => ({ value: String(count), title: levels(count) }));
 
 /** Sizes summed outward from the best price. */
 function cumulative(levels: Level[]) {
@@ -144,11 +148,12 @@ function LevelRow(props: { stock: Stock; level: () => Level | undefined; total: 
 }
 
 /**
- * Asks above bids, five levels or ten (the change animates the layout),
+ * Asks above bids, one to ten levels a side (the change animates the layout),
  * the bid / ask balance springing natively on top.
  */
 export function OrderBook(props: { market: Market; stock: Stock; first?: boolean }) {
   const depth = signal(5);
+  const open = signal(false);
   const book = () => props.market.book();
   const shown = computed(() => Array.from({ length: depth() }, (_, i) => i));
   const sums = computed(() => ({ bids: cumulative(book().bids), asks: cumulative(book().asks) }), { equals: false });
@@ -168,29 +173,52 @@ export function OrderBook(props: { market: Market; stock: Stock; first?: boolean
     const b = book();
     return b.asks[0] && b.bids[0] ? b.asks[0].price - b.bids[0].price : 0;
   };
-  const show = (levels: number) => {
+  const show = (count: number) => {
     LayoutAnimation.configureNext({
       duration: 360,
       update: { type: "spring", springDamping: 0.85 },
       create: { type: "easeInEaseOut", property: "opacity" },
       delete: { type: "easeInEaseOut", property: "opacity" },
     });
-    depth.set(levels);
+    depth.set(count);
   };
   return (
     <Block
       title="Order book"
       first={props.first}
-      note="levels"
       right={
-        <Segmented
-          size="small"
-          options={[
-            { value: "5", label: "5" },
-            { value: String(LEVELS), label: String(LEVELS) },
-          ]}
+        <Select
+          items={DEPTHS}
           value={String(depth())}
-          onChange={(levels) => show(Number(levels))}
+          onChange={({ value }) => value && show(Number(value))}
+          onOpenChange={({ open: next }) => open.set(next)}
+          accessibilityLabel="Levels shown"
+          align="end"
+          {...listboxProps({ minWidth: 128 })}
+          trigger={
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                height: terminal ? TERMINAL_ROW : platform.desktop ? 26 : 32,
+                paddingHorizontal: terminal ? 0 : 9,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                ...(terminal ? {} : { borderWidth: 1, borderColor: open() ? colors.faint : colors.border, backgroundColor: colors.raised, ...finish.raised }),
+              }}
+              hoverStyle={terminal ? undefined : { borderColor: colors.faint }}
+              activeStyle={{ opacity: 0.7 }}
+              focusVisibleStyle={focusRing()}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "500", color: colors.text, fontVariant: ["tabular-nums"] }}>{levels(depth())}</Text>
+              {/* In the terminal, room for the select's own `▾`. */}
+              <If when={terminal} else={<Chevron open={open()} />}>
+                <View style={{ width: TERMINAL_COLUMN + 1 }} />
+              </If>
+            </View>
+          }
+          renderItem={(item) => <OptionRow item={item} />}
         />
       }
     >
