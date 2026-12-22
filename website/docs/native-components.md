@@ -790,6 +790,57 @@ impl NativeComponent for ImageView {
 }
 ```
 
+## Registering on Android (Rust)
+
+On Android the component is a `View` made over JNI, registered on the `Components` of
+[the app's crate](#registering-from-the-apps-crate). To run an app of its own in it, such as a mini app, a component
+holds an `AppView`, the Rust side of an [`NshView`](./android.md#nshview):
+
+```rust
+use nsh::{
+    jni::{objects::GlobalRef, JNIEnv},
+    AppView, Bundle, ComponentContext, NativeComponent, SurfaceOptions,
+};
+use nsh_core::JsonValue;
+
+struct MiniApp {
+    app: AppView,
+}
+
+impl MiniApp {
+    fn new(context: &ComponentContext) -> nsh::jni::errors::Result<MiniApp> {
+        let options = SurfaceOptions::default();
+        // The mini app's `host.call("greet", { name })`.
+        options.host.handle("greet", |call| {
+            let name = call.data()["name"].as_str().unwrap_or_default().to_owned();
+            call.resolve(format!("hello {name}").into());
+        });
+        let app = context.with_env(|env| AppView::new(env, context.android_context().as_obj(), options))?;
+        Ok(MiniApp { app })
+    }
+}
+
+impl NativeComponent for MiniApp {
+    fn view(&self) -> &GlobalRef {
+        self.app.view()
+    }
+
+    fn set_prop(&mut self, _: &mut JNIEnv<'_>, name: &str, value: Option<&JsonValue>) {
+        if let ("bundle", Some(path)) = (name, value.and_then(|v| v.as_str())) {
+            match Bundle::read(path.as_ref()) {
+                Ok(bundle) => self.app.load(bundle),
+                Err(err) => log::error!("cannot read {path}: {err}"),
+            }
+        }
+    }
+}
+```
+
+`SurfaceOptions` also sets the mini app's limits, granted capabilities, data and cache directories and native
+components, and `AppView` has `run` (a Rust app's root), `set_theme_overrides`, `set_locale`, `set_font_scale` and
+`set_additional_safe_area_insets`. Make, use and drop it on the UI thread, where a component's methods run. Dropping it
+stops the app.
+
 ## Registering on GPUI (Rust)
 
 In a GPUI app the component is GPUI content: `render` returns the element to draw, laid out at the container's box and

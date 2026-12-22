@@ -1904,13 +1904,13 @@ pub trait Native: Send + Sync {
     }
     /// Turns a mouse wheel at `at` by `delta` points (positive: content moves
     /// up / left, as DOM's `deltaY`/`deltaX`), carrying any held modifier
-    /// keys ([`Native::hold_keys`]). Only asked when the platform has a mouse
-    /// ([`Native::mouse`]).
+    /// keys ([`Native::hold_keys`]). Only asked when a mouse can be here
+    /// ([`Native::plugs_mouse`]).
     fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
         let _ = (at, delta);
         Err(crate::failure::unsupported_here(
             "wheel",
-            "it runs headless and on Windows for now",
+            "it runs headless, on Windows and on Android for now",
         ))
     }
     /// The mouse's secondary button pressed and released at `at` (a
@@ -3590,10 +3590,10 @@ impl Agent {
     }
 
     fn wheel(&self, selector: &str, delta: Point<Points>) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to turn a wheel with: run the test headless as a \
-                 desktop (`platform`), or on Windows"
+                 desktop (`platform`), or on Windows or Android"
                     .into(),
             );
         }
@@ -6863,7 +6863,7 @@ mod tests {
             StepOutcome::Failed {
                 message: crate::failure::unsupported_here(
                     "wheel",
-                    "it runs headless and on Windows for now",
+                    "it runs headless, on Windows and on Android for now",
                 ),
             }
         );

@@ -1179,6 +1179,15 @@ pub trait MountSink: Send + 'static {
     fn load_chunk(&self, _id: &str) -> bool {
         false
     }
+
+    /// The asset directories of the extensions the app installed while it
+    /// runs (`Extensions.install`) are now `dirs`, all of them. A platform
+    /// reading `asset:/` images or media itself looks `ext/<id>/…` up there
+    /// before anywhere else, and forgets what it read of them. Called on the
+    /// engine thread before the commit of the turn, so the views an
+    /// extension adds find its files.
+    #[doc(hidden)]
+    fn installed_extension_assets(&self, _dirs: &[std::path::PathBuf]) {}
 }
 
 /// Receives what happens to a request started by [`Network::fetch`], in
@@ -2177,6 +2186,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
+    TrayMenu(u32, Box<dyn FnOnce() + Send>),
     Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
@@ -2442,6 +2452,13 @@ impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
         self.enqueue_event(id, event, payload, None);
+    }
+
+    /// Deliver the tray hook as a menu event, then let the platform show
+    /// the menu on the main thread after this turn's mount batch.
+    #[doc(hidden)]
+    pub fn prepare_tray_menu(&self, id: u32, ready: impl FnOnce() + Send + 'static) -> bool {
+        self.tx.send(Message::TrayMenu(id, Box::new(ready))).is_ok()
     }
 
     /// Retain the originating menu until the script has handled its selection.
@@ -4225,6 +4242,14 @@ impl<M: TextEngine + 'static> Driver<M> {
             return;
         };
         nsh_core::image::loader::loader().clear();
+        let installed: Vec<_> = dynamic
+            .extension_dirs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        self.sink.installed_extension_assets(&installed);
         let base = dynamic.base();
         self.image_context.asset_base = base.clone();
         self.state
@@ -6727,6 +6752,13 @@ fn handle<M: TextEngine>(
     let ui_scale = state.core.ui_scale();
     to_app_points(&mut message, ui_scale, &mut state.screen);
     match message {
+        Message::TrayMenu(id, ready) => {
+            let payload = EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]);
+            let event = Message::Event(nsh_core::ROOT_ID, EventKind::Menu, payload, None);
+            let running = handle(script, state, event);
+            state.core.queue_main_thread_task(ready);
+            return running;
+        }
         Message::Event(id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners

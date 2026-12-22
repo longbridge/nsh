@@ -2475,7 +2475,7 @@ fn leaf(
             effect(move || {
                 rv.doc_rev.get();
                 offset.get();
-                moved.update(|m| *m += 1);
+                untracked(|| moved.update(|m| *m += 1));
             });
         }
         cleanup(move || live.set(false));

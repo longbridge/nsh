@@ -365,7 +365,8 @@ view()
 
 ### Wheel
 
-`onWheel` hears a mouse wheel or touchpad scroll over a view, on macOS, Windows, Linux, the GPUI backend and the web
+`onWheel` hears a mouse wheel or touchpad scroll over a view, on macOS, Windows, Linux, the GPUI backend and the web,
+and the wheel of a mouse on Android, a tablet's or a Chromebook's
 (the DOM's `wheel`, GPUI's `ScrollWheelEvent`). The nearest view around the one under the pointer that listens hears
 it. When that view is nearer than every scroll view under the pointer, it takes the wheel: nothing scrolls, zooms or
 pinches natively, so a canvas inside a page can zoom on Control + wheel and pan otherwise. A listener whose

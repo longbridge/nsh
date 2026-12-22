@@ -173,13 +173,14 @@ function toolchainCargo(cwd) {
 }
 
 /**
- * The tag's player and demos. The deployment puts the one published with the
- * release (`nsh-web-play.tar.gz`) in the cache first; without it, they are
- * built here by the tag's own `cargo xtask web`.
+ * The tag's player and demos: the cached one, else the one published with the
+ * release (`nsh-web-play.tar.gz`), else built here by the tag's own
+ * `cargo xtask web`.
  */
 function releasePlayer(tag) {
   const dir = join(cache, tag, 'play');
   if (existsSync(join(dir, 'index.html'))) return dir;
+  if (publishedPlayer(tag, dir)) return dir;
   const checkout = join(work, `checkout-${tag}`);
   run('git', ['-C', root, 'worktree', 'add', '--detach', checkout, tag]);
   console.log(`[versions] building the player of ${tag}`);
@@ -189,7 +190,36 @@ function releasePlayer(tag) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(cache, tag), { recursive: true });
   cpSync(join(checkout, 'website', 'public', 'play'), dir, { recursive: true });
+  // The tag's target directory is gigabytes: building every release's player
+  // in one run fills the runner's disk unless each goes once copied.
+  run('git', ['-C', root, 'worktree', 'remove', '--force', checkout]);
   return dir;
+}
+
+/**
+ * The player published with the release, unpacked into `dir`; false when the
+ * release has none (or it can't be downloaded), so the tag's is built.
+ */
+function publishedPlayer(tag, dir) {
+  const download = join(work, `play-${tag}`);
+  rmSync(download, { recursive: true, force: true });
+  mkdirSync(download, { recursive: true });
+  const repo = process.env.GITHUB_REPOSITORY ?? 'longbridge/nsh';
+  const got = spawnSync('gh', ['release', 'download', tag, '-R', repo, '-p', 'nsh-web-play.tar.gz', '-D', download], {
+    stdio: 'inherit',
+  });
+  const archive = join(download, 'nsh-web-play.tar.gz');
+  if (got.status !== 0 || !existsSync(archive)) return false;
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const unpacked = spawnSync('tar', ['-xzf', archive, '-C', dir], { stdio: 'inherit' });
+  rmSync(download, { recursive: true, force: true });
+  if (unpacked.status !== 0 || !existsSync(join(dir, 'index.html'))) {
+    rmSync(dir, { recursive: true, force: true });
+    return false;
+  }
+  console.log(`[versions] using the player published with ${tag}`);
+  return true;
 }
 
 function build(version, copy, out) {
@@ -239,6 +269,9 @@ for (const version of order) {
   // The root's build owns `dist`: keep what Astro would clear of the others.
   build(version, copy, version === latest ? out : join(work, `out-${version}`));
   if (version !== latest) cpSync(join(work, `out-${version}`), out, { recursive: true });
+  // Each version's copy and output are done with once in `dist`.
+  rmSync(join(work, version), { recursive: true, force: true });
+  rmSync(join(work, `out-${version}`), { recursive: true, force: true });
   if (version !== 'main') {
     // Builds of an earlier site go; the player (keyed by the tag alone) stays.
     mkdirSync(join(cache, version), { recursive: true });
