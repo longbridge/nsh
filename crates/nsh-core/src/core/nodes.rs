@@ -713,7 +713,9 @@ impl<M: TextEngine> Core<M> {
 
     /// Rebuilds the text an input is measured with: what it shows while an
     /// input method composes, else its value, else its placeholder, else an
-    /// empty line.
+    /// empty line. When the input is already laid out and the new text leaves
+    /// every recorded layout measurement unchanged, layout stays clean and
+    /// only `onContentSizeChange` (if listened) is queued.
     pub(super) fn measure_input_now(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
         let (Some(input), Some(layout)) = (&node.input, node.layout) else {
@@ -721,6 +723,7 @@ impl<M: TextEngine> Core<M> {
         };
         let shown = input.composing.as_deref().unwrap_or(&input.value);
         let placeholder = shown.is_empty() && !input.config.placeholder.is_empty();
+        let multiline = input.config.multiline;
         let text = self.input_text(
             key,
             if placeholder {
@@ -734,12 +737,13 @@ impl<M: TextEngine> Core<M> {
         let cx = self.text_cx(layout);
         let same = cx.text.layout_eq(&text);
         let same_field = cx.field.as_ref().is_some_and(|f| f.text.layout_eq(&field));
+        let was_held = cx.held;
         let input = self.nodes[key as usize]
             .input
             .as_mut()
             .expect("input state");
         // A value that reads as the placeholder measures the same, but
-        // its content size is the value's: laid out again to report it.
+        // its content size is the value's: report it even when layout stands.
         if same && same_field && input.placeholder_measured == placeholder {
             return;
         }
@@ -752,6 +756,39 @@ impl<M: TextEngine> Core<M> {
         }
         if !same_field {
             cx.field = Some(Box::new(TextContext::new(Arc::new(field))));
+        }
+        let node = &self.nodes[key as usize];
+        let can_skip = same_field
+            && node.created
+            && node.input.as_ref().is_some_and(|i| i.content.is_some())
+            && self.layout.grid().is_none()
+            && !self.displays_none(key)
+            && !self.layout.dirty(layout)
+            && !was_held;
+        if can_skip {
+            let uniform_single_line = !multiline
+                && self.text_engine.uniform_input_line_height()
+                && self.layout.aligned(layout) == layout_tree::Aligned::Edges;
+            let unchanged = if same || uniform_single_line {
+                true
+            } else if self.layout.has_measured(layout) {
+                let prepared = self.measure_cache.prepared_layouts.len();
+                let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
+                let stands = self.layout.measures_as_before(layout, measure);
+                if self.measure_cache.resizing.is_none() {
+                    if let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) {
+                        cx.prepared = None;
+                    }
+                    self.measure_cache.prepared_layouts.truncate(prepared);
+                }
+                stands
+            } else {
+                false
+            };
+            if unchanged {
+                self.queue_input_content_size(key);
+                return;
+            }
         }
         self.layout.mark_dirty(layout);
         self.needs_layout = true;
