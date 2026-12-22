@@ -319,7 +319,9 @@ impl Mounter {
 
     /// Places the views whose frames waited and that can be seen now, where
     /// they are or where they go: left where it is, a view whose new frame is
-    /// out of sight would stay on screen over what took its place. A window's
+    /// out of sight would stay on screen over what took its place. Seen
+    /// counts what overflows a view, which moves with it: a label on a
+    /// zero-width anchor shows though the anchor has no area. A window's
     /// live resize changes the frame of every view of a long page on every
     /// size, and moving a view costs the main thread and Core Animation's
     /// commit whether it shows or not.
@@ -344,8 +346,8 @@ impl Mounter {
             .extract_if(.., |v| {
                 let id = v.id();
                 self.views.get(&id) != Some(v)
-                    || planned.shows(&planned_tree, &id)
-                    || sights.shows(&tree, &id)
+                    || planned.tree_shows(&planned_tree, &id)
+                    || sights.tree_shows(&tree, &id)
             })
             .collect();
         sights.clear();
@@ -507,7 +509,7 @@ impl Mounter {
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::mounted(surface.mtm, *id, *kind);
-                // `insert_view` disables autoresizing mask translation right
+                // `insert_view` sets autoresizing mask translation right
                 // before attaching a view to an `NSView` hierarchy. Setting it
                 // here eagerly allocates AppKit's ~448-byte `_NSViewLayoutAux`
                 // on every leaf `View` and `Text` even though leaves live only
@@ -590,6 +592,7 @@ impl Mounter {
                     crate::shader::deleted(surface, &view);
                     crate::gpu_view::deleted(surface, &view);
                     crate::scroll::deleted(&view);
+                    crate::image::deleted(&view);
                     // A view whose parent the batch deletes too stays in it:
                     // the subtree leaves the window with its root, in one
                     // `removeFromSuperview`, not one per view while still
@@ -1149,6 +1152,10 @@ impl crate::sight::Tree for MounterViews<'_> {
             .get(node)
             .map_or(((0.0, 0.0), 1.0, false), NshView::sight_content)
     }
+
+    fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
+        self.0.get(node)?.sight_overflow()
+    }
 }
 
 /// [`MounterViews`] with planned frames (placed or waiting to be placed) for
@@ -1187,6 +1194,10 @@ impl crate::sight::Tree for MounterPlanned<'_> {
     fn content(&self, node: &NodeId) -> ((f32, f32), f32, bool) {
         MounterViews(self.0).content(node)
     }
+
+    fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
+        MounterViews(self.0).overflow(node)
+    }
 }
 
 /// Frees the views the batch deleted over the frames after it, at most
@@ -1204,7 +1215,7 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
     }
     let released = released.clone();
     let after = surface.now();
-    surface.add_frame_callback(move |_, now| {
+    surface.add_release_callback(move |_, now| {
         // Not in the frame that applied the batch.
         if now <= after {
             return crate::surface::Next::At(after + 0.004);

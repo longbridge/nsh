@@ -450,6 +450,8 @@ impl<M: TextEngine> Core<M> {
         if from != NO_KEY {
             self.input_bar_moves(child);
             self.note_move(from, parent);
+        } else {
+            self.note_arrival(parent);
         }
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
@@ -749,14 +751,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     return Ok(());
                 }
-                let before = match self.nodes[parent as usize].list.as_ref() {
-                    // Below the sticky cells of a list in its parent's
-                    // viewport, which stay on top.
-                    Some(list) if list.parent && !list.sent_sticky.is_empty() => {
-                        self.below_sticky(parent, child)
-                    }
-                    _ => self.native_before_at(parent, child, pos),
-                };
+                let before = self.native_before_at(parent, child, pos);
                 // By the nodes' own ids (the ops may name an alias).
                 self.mount.push(MountItem::Insert {
                     parent: self.nodes[parent as usize].id,
@@ -813,6 +808,7 @@ impl<M: TextEngine> Core<M> {
             self.emit_screen_config(key);
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
+        self.note_departure(key);
         self.unlink_inner(key, emit_remove, false, true)
     }
 

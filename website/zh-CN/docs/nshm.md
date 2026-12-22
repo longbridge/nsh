@@ -231,6 +231,8 @@ if (await Location.available()) {
 
 该 feature 会在 iOS 和 macOS 应用的 `Info.plist` 中加入 `NSLocationWhenInUseUsageDescription`，为沙盒化的 macOS 应用加入定位 entitlement，并在 Android 清单中加入 `ACCESS_FINE_LOCATION` 和 `ACCESS_COARSE_LOCATION` 权限。Rust 代码使用 `nsh_extra::location`：`available()`、`authorization().await`、`request_authorization().await`、`current(LocationRequest).await`，以及 `watch(LocationRequest)`，它的 `next().await` 给出每个位置（丢弃即停止）。
 
+Rust 宿主可以通过 `nsh_extra::location::set_backend(Some(backend))` 为进程内的所有应用提供 `LocationBackend`。宿主负责请求授权和处理超时，通过 `LocationSink` 上报位置。`start` 为每次请求返回独立的 `LocationControl`。模块在 `current` 收到第一个结果后，或在应用停止或释放监听时，通过该句柄停止定位。`set_backend(None)` 让后续请求恢复使用平台定位服务。
+
 ### Photos
 
 `Photos` 在用户允许后读取用户的相册：最近的照片、每张用来显示的缩略图，以及用户选中的那张照片，后者和 `Picker.pickImages` 选出的图片一样交给应用。它用于一条最近照片，用户按一下就能添加；`Picker.pickImages` 不需要权限，仍是从整个相册里挑选的方式。
@@ -422,6 +424,8 @@ function ShareButton(props: { trip: string }) {
 这个 feature 不需要任何声明。iOS 上，应用说明了写入相册的理由时，面板才提供把图片存到“照片”：在 `ios.infoPlist` 中写 `NSPhotoLibraryAddUsageDescription`（[Info.plist 键与 entitlements](./packaging.md#infoplist-键与-entitlements)）。
 
 Rust 代码使用 `nsh_extra::share`：`show(ShareRequest).await` 以 `ShareOutcome`（`action` 是 `ShareAction`，以及 `target`）或 `ShareError`（`code`、`message`）结束，`available().await` 告诉这里能否显示面板。
+
+Rust 宿主可以通过 `nsh_extra::share::set_backend(Some(backend))` 为进程内的所有应用提供 `ShareBackend`。模块先检查应用的权限和分享内容，再调用宿主。宿主返回的 `ShareFuture` 在用户完成分享、取消分享或分享失败时给出结果。同一引擎里的新分享会取消上一次分享并释放仍在等待的 Future。`set_backend(None)` 恢复使用平台分享面板。
 
 | TS | Rust |
 |---|---|

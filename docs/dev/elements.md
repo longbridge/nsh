@@ -249,7 +249,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
   `scroll_event`, macOS `scroll_event` (momentum included; a gesture going on still ends), Windows `input::wheel`
   (`WM_MOUSEWHEEL` notches as lines of 16 points), GPUI `events.rs` (GPUI's `ScrollDelta` unit), the web `nsh.js`
-  `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height). iOS, Android and the terminal raise none.
+  `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height), Android `Mounter.wheel` (a mouse's `ACTION_SCROLL`
+  at the window's root, before a view gets it: notches as lines, `AXIS_VSCROLL` with its sign turned; `Native.wheelTarget`
+  routes it through the shared `WheelLatch`; a touchpad's two-finger scroll is a finger's drag there and raises none).
+  iOS and the terminal raise none.
 - **`onPinch`** (any element; GPUI's `PinchEvent` / `on_pinch`): a touchpad pinched over a view.
   `EventPayload::Pinch` / `PinchEvent { position, page_position, delta, phase, modifiers }`, `delta` the change of scale
   since the last event (a `Percentage`, as GPUI's), `phase` a `PinchPhase` (`"start"`, `"move"`, `"end"`, as touches').
@@ -306,7 +309,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   no view listens it is a touch as before.
   On touchscreens a menu belongs on `onLongPress`.
   Without a pointer: the keyboard's Menu key and Shift+F10 on the focused view (the web, Linux, `key_focus.rs`, Windows,
-  `keyboard.rs`, where a focused text field without a listener shows its edit menu, and the headless driver's `keyboard.press("shift+f10")` there) and a screen reader's "show menu" action (macOS `AXShowMenu` on a view that
+  `keyboard.rs`, where a focused text field without a listener shows its edit menu, Android, `KeyDispatch.java`, where
+  a key no view takes stays Android's, and the headless driver's `keyboard.press("shift+f10")` there) and a screen reader's "show menu" action (macOS `AXShowMenu` on a view that
   listens, VoiceOver's VO-Shift-M; Windows UI Automation's `ShowContextMenu`) raise it too, walking out from that
   view as a click does.
   The payload's `pointerType` (`PointerType`: `"mouse"`, `"pen"`, `"touch"`, the DOM's) is `null` then, and the
@@ -719,7 +723,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   wake with `app.wake()`. `network()` (`Environment::network`, `Network`: the default route's `NetworkKind`,
   expensive, constrained, iOS's `CellularData`) is the process's route, which each surface reports in its environment:
   iOS and macOS from one shared path monitor (`nsh_platform_apple::network`, iOS adding `CTCellularData`), Android
-  from one default-network callback (`NetworkState.java`), the web from `navigator.onLine` / `navigator.connection`;
+  from one default-network callback (`NetworkState.java`), Windows from `Windows.Networking.Connectivity.NetworkInformation`
+  (`nsh-platform-windows`'s `network.rs`), the web from `navigator.onLine` / `navigator.connection`;
   the other backends leave it `Unknown`, which counts as online. Headless tests change it with
   `app.setNetworkState`. `padding-bottom: env(keyboard-inset-height)` pads a view by the keyboard's height, animated with the keyboard
   natively, for content outside scroll views (message bars). Inputs inside a scroll view are kept clear of the keyboard natively (bottom inset + scroll to the
@@ -847,7 +852,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `"center"` (default), `"end"`; start and end follow the direction above and below); `offset` from the anchor; then
   moved along the side to stay inside the root view's safe area less `margin` (for the main root view's overlays, less
   what the software keyboard covers of its bottom too, placed again as the keyboard moves; or the area the platform
-  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; for any root view,
+  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; GPUI's for a surface embedded
+  in part of its window, the window; for any root view,
   `Core::set_root_overlay_area`: Windows' work area of the window's display, macOS's screen less the menu bar and the
   Dock unless the window is above them, below). An anchored overlay is laid out in
   that area rather than the whole root view, so content wider than it (a paragraph) wraps within it; in a terminal,
@@ -896,7 +902,7 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   terminal grid, which projects every overlay itself): the one thing a platform goes by. Such an overlay stays where it
   is in the tree, its frame in the root view's coordinates, so focus, keys, hit testing and accessibility are its
   window's; only where it is drawn moves (the web's top layer, the desktops' popup windows: `windows.md`, `macos.md`,
-  `linux.md`). A platform that cannot know where its window is (Wayland) gives a room instead
+  `linux.md`; GPUI's deferred layer over its window: `gpui.md`). A platform that cannot know where its window is (Wayland) gives a room instead
   (`Core::set_root_overlay_room(root, size)`): the core lays the overlays out in it, places each on its side of its
   anchor as if nothing were in the way (no flip, no slide), and the platform has the compositor place the popup against
   that anchor and says where it went (`Core::set_overlay_placed(id, origin, placement, size)`); the core takes that origin and
@@ -1013,6 +1019,13 @@ the history (the URL Android reports for it: `about:blank` or its base URL; a li
 Every other document gets it from `evaluateJavascript` in `onPageStarted`, which runs after the document's first
 scripts; run there for the `html` document, it landed in the blank document before it and never ran.
 
+A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
+sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key
+events. Android's `WebBox.sendInput` hands the WebView itself a finger's down and up (at `getScale()`, the pixels of a
+CSS pixel) and key events, past the window's dispatch, so the app's own touch and key handling never sees them. A key
+event carries the US key's Linux scan code (`WebKeys`): Chromium names `KeyboardEvent.code` by it and leaves it empty
+for an event without one. What no US key types is committed through the focused field's `InputConnection`.
+
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
 still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android and Windows
@@ -1021,13 +1034,12 @@ as the document starts and when the prop changes, never by keeping moves from th
 WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
 and trackpad scrolls from the page.
 
-Inside an app scroll view, a drag the page does not claim is that scroll view's, as WebKit
+Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
 views from a drag over a page that scrolls; over one with `scrollable={false}` it keeps them
-out only until the page's word: passive window listeners (`KEPT_DRAGS`) call
-`nshDrags.left()` when neither the `touchstart` nor the first `touchmove` was cancelled
-and the touch did not start in `touch-action: none`, and `WebBox` then lets the enclosing
-scroll view intercept, which cancels the page's touch.
+out only until the engine hands the drag to the page's viewport (`WebView.overScrollBy`),
+which happens when no inner scroll area, cancelled touch or `touch-action` took it.
+`WebBox` then lets the enclosing scroll view intercept, which cancels the page's touch.
 
 A page's own full-screen request (`element.requestFullscreen()`, a video's full-screen
 button) needs no prop or capability. iOS and macOS turn on `WKPreferences`'

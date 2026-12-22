@@ -83,7 +83,7 @@ pub fn App() -> impl IntoElement {
 | `injectedJavaScript` | `string` | | 每个页面加载完成后运行。 |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自己的脚本之前运行。Android 上 `html` 页面也是如此，但从 URL 加载的页面在开始加载时运行，可能晚于页面最早的脚本。 |
 | `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。 |
-| `scrollable` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。在 `Scroll` 中时，页面没有占用（`preventDefault`、`touch-action: none`）的拖动会滚动这个 `Scroll`，与 iOS 一致。 |
+| `scrollable` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。在 `Scroll` 中时，页面没有用到的拖动（页面自己的滚动区域在滚动，或用 `preventDefault`、`touch-action: none` 占用的除外）会滚动这个 `Scroll`，与 iOS 一致。 |
 | `userAgent` | `string` | | 浏览器的 user agent 字符串。 |
 | `incognito` | `boolean` | `false` | 页面的网站数据只与网页视图同存亡，各平台的做法见[下文](#网站数据)。在网页视图创建时读取。 |
 | `zoomable` | `boolean` | `false` | 用户可以双指缩放页面，也可以超出页面 viewport 的缩放限制：Android 上是内置缩放（不显示缩放按钮），iOS 上忽略 viewport 的缩放限制，macOS 上是放大。关闭时保持各平台自己的行为（Android 和 macOS 不缩放，iOS 在 viewport 允许的范围内缩放，Windows 可以缩放）。在网页视图创建时读取。 |
@@ -408,7 +408,7 @@ fn search(web: &ElementRef) {
 
 可信输入带有用户激活（它可以打开窗口、写入剪贴板、打开系统的文件面板，或按下页面的确认按钮），所以它是一项单独的能力：应用需要在 `nsh.json` 的 `capabilities` 中声明 `"webview": { "input": true }`（见 [`webview`](./sandbox-and-capabilities.md#webview)），没有声明任何能力的应用也一样，否则核心会丢弃这次调用。
 
-和点击一样，`sendInput` 会把键盘焦点交给网页视图，应用自己的 `Input` 随之失去焦点。页面按自己的节奏处理输入：点击的事件在下一次调用开始时可能仍在途中，所以点击后先等它生效（大约一帧）再输入。目前由 macOS 和 Windows 投递这些输入。Windows 上点击走 WebView2 自身的鼠标输入，文本和按键走浏览器的按键通道，`KeyboardEvent.code` 按美式键盘布局命名（美式键盘打不出的字符为空）。Linux（WebKitGTK 无法在不移动系统指针的前提下给页面可信输入）、iOS 和 Android 暂时忽略。
+和点击一样，`sendInput` 会把键盘焦点交给网页视图，应用自己的 `Input` 随之失去焦点。页面按自己的节奏处理输入：点击的事件在下一次调用开始时可能仍在途中，所以点击后先等它生效（大约一帧）再输入。目前由 macOS、Windows 和 Android 投递这些输入。Windows 上点击走 WebView2 自身的鼠标输入，文本和按键走浏览器的按键通道，`KeyboardEvent.code` 按美式键盘布局命名（美式键盘打不出的字符为空）。Android 上点击是手指的轻点（先有触摸事件，再有点击），点进输入框会像用户轻点一样弹出键盘；美式键盘打不出的字符按输入法上屏的方式提交（`code` 为空）。Linux（WebKitGTK 无法在不移动系统指针的前提下给页面可信输入）和 iOS 暂时忽略。
 
 在提供依赖它的功能之前，先确认它在当前环境下可用：`web_input_available()`（`WebView.inputAvailable()`）只有在平台会投递输入、并且应用拥有 `webview.input` 授权时才得到 `true`；在忽略这个调用的平台上，或者应用没有这项授权时，结果都是 `false`。
 

@@ -1568,6 +1568,9 @@ pub(super) struct Components {
     /// rows: only a watch whose elements share one of them (or an ancestor
     /// of one) looks again.
     pub(super) moved: Vec<NodeId>,
+    /// The parents nodes left, or came to from outside the tree, since: for
+    /// the watches that follow their elements' placement.
+    pub(super) relinked: Vec<NodeId>,
     /// The lists components place (the glue's, of `Items` props) -> the
     /// row function the component's view gave last, and the number of rows
     /// its wrappers last saw.
@@ -1828,6 +1831,7 @@ impl Default for Components {
             filling: None,
             flipping: false,
             moved: Vec::new(),
+            relinked: Vec::new(),
             lists: FxHashMap::default(),
             environment: Environment::default(),
             executor: Rc::new(Executor::default()),
@@ -2526,9 +2530,11 @@ impl<M: TextEngine> Core<M> {
             self.repick_images(ratio, environment.pixel_ratio);
         }
         // Frames and text measurements are rounded to device pixels.
+        let old_border_ratio = self.border_ratio();
         self.pixel_ratio_changed(environment.pixel_ratio);
         // On a grid surface, lengths and frames are put on its Cells.
         self.cell_changed(environment.cell, environment.dark);
+        self.resnap_borders(old_border_ratio);
         if changed {
             // What reads a part that changed runs again.
             self.components.runtime.set_environment(environment);

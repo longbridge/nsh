@@ -10,7 +10,7 @@ use std::{
 };
 
 use nsh_core::{
-    PressEvent,
+    PressEvent, TextLineBreak,
     element::{ElementRef, Os},
     keymap::{Modifiers, When},
     prelude::*,
@@ -387,8 +387,8 @@ impl Dt {
 
     // Props to state.
 
-    /// The columns follow the app's `columns`: the widths a user dragged
-    /// and the order they moved to stay for the columns that stay.
+    /// Widths follow keys. A change in the app's key sequence replaces the
+    /// dragged order; edits to the same sequence leave it alone.
     fn sync_columns(&self) {
         let dt = self.clone();
         effect(move || {
@@ -659,6 +659,13 @@ impl Dt {
             }
             d.cell(at, &column.key, def).text()
         })
+    }
+
+    /// The single-line text drawn in a native cell: line breaks fold into
+    /// spaces so trailing lines are not silently dropped on a one-line row,
+    /// while `copy`, `dump` and `renderCell` still receive the raw text.
+    pub(crate) fn display_cell_text(&self, row: usize, def: usize) -> SharedString {
+        single_line(self.cell_text(row, def))
     }
 
     /// A hash of every field of `row`, the ones no column shows too: what
@@ -2278,13 +2285,21 @@ impl Dt {
             widest += SORT_WIDTH;
         }
         let mut text = String::new();
+        let mut flat = String::new();
         let mut any = false;
         for row in from..to.max(from) {
             text.clear();
             self.write_cell(row, def, &mut text);
             if !text.is_empty() {
                 any = true;
-                widest = widest.max(measure_text(&css, &text).0);
+                let measured = if text.contains(TextLineBreak::is_mandatory) {
+                    flat.clear();
+                    flatten_line_breaks(&text, &mut flat);
+                    flat.as_str()
+                } else {
+                    text.as_str()
+                };
+                widest = widest.max(measure_text(&css, measured).0);
             }
         }
         Some(((widest + padding).ceil(), any))
@@ -2358,7 +2373,7 @@ impl Dt {
             }
             let order = st
                 .columns
-                .order()
+                .all()
                 .iter()
                 .map(|&d| st.defs[d].key.clone())
                 .collect();
@@ -2701,6 +2716,53 @@ mod tests {
         let at = Points(anchor.scroll as f32);
         let again = settle(&axis, content, 2.0, &mut anchor, at);
         assert_eq!(again, None, "once there, it stays");
+    }
+
+    #[test]
+    fn single_line_flattens_line_breaks_without_touching_plain_text() {
+        assert_eq!(single_line("plain text".into()), "plain text");
+        for br in ['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            assert_eq!(single_line(format!("a{br}b").into()), "a b");
+        }
+        assert_eq!(single_line("a\r\n\u{2028}\u{85}b".into()), "a b");
+        assert_eq!(single_line("a\tb\u{a0}c".into()), "a\tb\u{a0}c");
+        assert_eq!(single_line("first\nsecond".into()), "first second");
+        assert_eq!(single_line("first\r\nsecond".into()), "first second");
+        assert_eq!(single_line("first\n\n\nsecond".into()), "first second");
+        assert_eq!(single_line("first \n second".into()), "first second");
+        assert_eq!(single_line("\n\nonly\r\n".into()), "only");
+    }
+}
+
+/// Collapses mandatory line breaks in `text` into single spaces for one-line
+/// display without allocating when `text` already fits on one line.
+pub(crate) fn single_line(text: SharedString) -> SharedString {
+    if !text.contains(TextLineBreak::is_mandatory) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    flatten_line_breaks(&text, &mut out);
+    out.into()
+}
+
+/// Appends `text` to `out` with line-break runs folded into single spaces.
+pub(crate) fn flatten_line_breaks(text: &str, out: &mut String) {
+    let mut broke = false;
+    for ch in text.chars() {
+        if TextLineBreak::is_mandatory(ch) {
+            broke = !out.is_empty();
+        } else {
+            if broke {
+                if !out.ends_with(' ') && ch != ' ' {
+                    out.push(' ');
+                } else if out.ends_with(' ') && ch == ' ' {
+                    broke = false;
+                    continue;
+                }
+                broke = false;
+            }
+            out.push(ch);
+        }
     }
 }
 

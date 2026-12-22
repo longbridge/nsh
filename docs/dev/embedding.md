@@ -112,6 +112,9 @@
   engines serve, serialized as `HostProfile` is, so no model of it is kept in Swift or Java. Rust desktop apps use the platform
   crate itself: `nsh_platform_linux::AppView` (a GTK widget), `nsh_platform_macos::AppView` (an `NSView`) or
   `nsh_platform_windows::AppView` (a child window of the app's `HWND`, run by the app's message loop; `windows.md`).
+  Rust in an Android app embeds with `nsh::AppView` (`nsh-platform-android` `view.rs`), which makes an `NshView` and
+  hands its `SurfaceOptions` to the `Host` that view creates (`Native.create`'s `making`). Its device test is
+  `python3 crates/nsh-platform-android/tests/app-view/run.py`.
   An embedded macOS view draws no window background of its own: to show what is behind the window (a
   `macos={{ backdrop }}` with `behindWindow`, a translucent panel), the embedding app makes its `NSWindow`
   nonopaque with a clear `backgroundColor` itself. `AppOptions::transparent` supplies a custom `run_app` host's
@@ -328,6 +331,13 @@
 - **The host's own recognizer** (`nsh-extra`'s `speech::SpeechBackend`): an embedding app that recognizes speech
   its own way gives the module its recognizer with `nsh_extra::speech::set_backend`, process-wide; the apps'
   `Speech` sessions then reach it instead of the platform's recognizer, after the module's capability check.
+- **The host's share sheet.** `nsh_extra::share::set_backend` installs a process-wide `ShareBackend`. The module
+  checks grants and content before calling the host. The host returns a `ShareFuture` that resolves when the sheet
+  closes. A later share on the same engine dismisses the pending share and drops its future.
+- **The host's location service.** `nsh_extra::location::set_backend` installs a process-wide `LocationBackend`.
+  The host handles authorization and reports fixes or errors through a `LocationSink`. Each call to `start` returns
+  a `LocationControl` for that stream. The module stops it after the first result for `current`, or when the app
+  stops or drops the watch. Both setters take `None` to restore the platform default for new requests.
 - **The host's locale and text size** (`nsh_core::platform::HostEnvironment`): an embedding app that lets its users
   pick a language or a text size of its own gives them to its views in place of the system's: Rust `AppView::set_locale(Option<Locale>)`
   / `set_font_scale(Option<f32>)` (GPUI, AppKit, GTK, Win32; GPUI's take `cx`), Swift `NshAppView.locale` / `fontScale`

@@ -45,7 +45,7 @@ use std::{
 
 use nsh_core::{
     AccessibilityState, Checked, ContextMenuEvent, JsonValue, PointerType, TouchEvent, TouchPhase,
-    element::{OrderWatch, Style, watch_order},
+    element::{OrderWatch, Style, watch_placement},
     geometry::Axis,
     keymap::When,
     overlay::OverlayAnchor,
@@ -495,6 +495,9 @@ struct Entry {
     label: Prop<Option<SharedString>>,
     /// A list's rows: the entry stands for all of them, made or not.
     rows: Option<Rc<Rows>>,
+    /// Whether its node is out of the tree (JS keeps the `ref` of one it
+    /// removed): no item of the menu until it is back.
+    away: bool,
 }
 
 /// The rows of a [`MenuList`], which the menu's keys walk by index: the
@@ -805,7 +808,7 @@ impl Walk {
     }
 }
 
-/// A menu's items, kept in tree order (`watch_order`): items render in
+/// A menu's items, kept in tree order (`watch_placement`): items render in
 /// the order the core makes them, which conditions and groups change.
 #[derive(Clone)]
 struct Items {
@@ -899,18 +902,27 @@ impl Items {
         // the watch.
         let made = Rc::new(RefCell::new(None::<Items>));
         let me = made.clone();
-        let order = watch_order(
+        let order = watch_placement(
             move || listed.borrow().iter().map(|e| e.node).collect(),
-            move |order| {
+            move |order, away| {
                 let Some(items) = me.borrow().clone() else {
-                    return;
+                    return false;
                 };
                 {
                     let mut list = items.list.borrow_mut();
+                    let same = order.iter().enumerate().all(|(at, &i)| at == i)
+                        && list.iter().zip(away).all(|(e, &away)| e.away == away);
+                    if same {
+                        return false;
+                    }
+                    for (entry, &away) in list.iter_mut().zip(away) {
+                        entry.away = away;
+                    }
                     let mut taken: Vec<Option<Entry>> = list.drain(..).map(Some).collect();
                     list.extend(order.iter().filter_map(|&i| taken[i].take()));
                 }
                 items.focus_pending();
+                true
             },
         );
         let items = Self {
@@ -997,7 +1009,7 @@ impl Items {
             .list
             .borrow()
             .iter()
-            .filter(|e| e.level == level)
+            .filter(|e| e.level == level && !e.away)
             .cloned()
             .collect();
         let len = parts
@@ -1233,6 +1245,7 @@ impl Items {
             disabled,
             label,
             rows: None,
+            away: false,
         });
         key
     }
@@ -1257,6 +1270,7 @@ impl Items {
             disabled: Prop::from(false),
             label: Prop::new(None),
             rows: Some(rows),
+            away: false,
         });
     }
 
@@ -1857,18 +1871,20 @@ fn surface(
     let motion = SheetMotion::new(move || sheet && open.get(), || Placement::Bottom);
     // The sheet's panel, as `presence.popup()` is the popup.
     let panel_ref = element_ref();
+    // Whether the keyboard focus is in the popup or sheet: a field of the
+    // menu's own (a filter) keeps its arrows and letters; one outside it
+    // (the field the pointer left editing) does not.
+    let inside = signal(false);
+    {
+        let surface_ref = if sheet { panel_ref } else { presence.popup() };
+        surface_ref.on_focus_in(move || inside.set(true));
+        surface_ref.on_focus_out(move || inside.set(false));
+    }
     // A menu opened with no item focused (by the pointer, a tap) takes the
     // arrows, Home and End as well: a popup's, and a sheet's with a
     // hardware keyboard (an iPhone's, an Android tablet's), whose keys
     // act on the level it shows, as a select's sheet takes them.
     {
-        // Whether the keyboard focus is in the popup or sheet: a field of
-        // the menu's own (a filter) keeps its arrows; one outside it (the
-        // field the pointer left editing) does not.
-        let surface_ref = if sheet { panel_ref } else { presence.popup() };
-        let inside = signal(false);
-        surface_ref.on_focus_in(move || inside.set(true));
-        surface_ref.on_focus_out(move || inside.set(false));
         items.bind_entry_keys(
             move || {
                 open.get()
@@ -1884,8 +1900,9 @@ fn surface(
     }
     if !sheet {
         // Letters and digits move the focus by typeahead in the level the
-        // keys are in, as the desktops' menus do; a text field in the menu
-        // keeps them. Each opening starts again.
+        // keys are in, as the desktops' menus do, even while a field
+        // outside the menu keeps editing (as the arrows enter it); a text
+        // field in the menu keeps them. Each opening starts again.
         let typeahead = items.typeahead.clone();
         effect(move || {
             if open.get() {
@@ -1893,8 +1910,15 @@ fn surface(
             }
         });
         let typing = items.clone();
-        listbox::bind_typeahead(
+        listbox::bind_typeahead_when(
             move || presence.mounted() && open.get(),
+            move || {
+                if inside.get() {
+                    When::NotEditing
+                } else {
+                    When::Always
+                }
+            },
             Rc::new(move |c| typing.type_ahead(c)),
         );
     }
@@ -2698,7 +2722,7 @@ pub struct ContextMenuProps {
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What it is about: the secondary button on it (desktops), a finger
     /// held on it (touch screens), Shift+F10 or the Menu key while it has
-    /// the focus (the web, Linux) or a screen reader's "show menu" action (macOS,
+    /// the focus (the web, Linux, Windows, Android) or a screen reader's "show menu" action (macOS,
     /// Windows) opens the menu.
     pub trigger: Prop<Option<Slot>>,
     /// iOS and Android: the menu as data, for the system's own context
@@ -2741,7 +2765,7 @@ pub struct ContextMenuProps {
 /// other menu, the app's or the platform's (with `closeOnPressOutside`
 /// false it opens that menu, and another `ContextMenu`'s or this one's
 /// again at the pointer in place of this one). Shift+F10 or the Menu key on the focused
-/// trigger (the web, Linux) and a screen reader's "show menu" action (VoiceOver's
+/// trigger (the web, Linux, Windows, Android) and a screen reader's "show menu" action (VoiceOver's
 /// VO-Shift-M on macOS, UI Automation's `ShowContextMenu` on Windows) open
 /// it below the trigger with the keyboard focus on its first enabled item,
 /// as WAI-ARIA has it, and closing it gives the focus back to the trigger.

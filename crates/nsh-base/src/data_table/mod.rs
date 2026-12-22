@@ -151,6 +151,11 @@ pub struct DataTableColumn {
     /// A row or a rectangle spanning the column still includes it.
     #[prop(skip_none)]
     pub selectable: Option<bool>,
+    /// The cells of the column drawn by the app, in place of the table's
+    /// `renderCell` (a badge, a button). Without either, its cells show
+    /// their text natively.
+    #[prop(skip_none)]
+    pub render_cell: Option<Renderer<DataTableCell>>,
     /// It is not shown (default false): no title, cells or width, and no
     /// part in selection. Its `key`, width and place stay, so showing it
     /// again restores them. Group `span`s count the columns shown, so hide
@@ -368,9 +373,9 @@ pub struct DataTableColumnMove {
     pub key: SharedString,
     /// Where it was among the columns shown, from 0.
     pub from: u32,
-    /// Where it is now.
+    /// Where it is now among the columns shown, from 0.
     pub to: u32,
-    /// The `key`s of all the columns, in the order shown now.
+    /// The `key`s of all columns in their current order, including hidden ones.
     pub order: Vec<SharedString>,
 }
 
@@ -437,7 +442,8 @@ pub struct DataTableDump {
 #[derive(Clone, Copy, PartialEq, Props)]
 #[props(generic)]
 pub struct DataTableProps {
-    /// The columns, left to right. Fixed ones lead.
+    /// The columns, left to right within each fixed zone. Changing the key
+    /// sequence reorders them; other edits preserve the user's moves.
     #[prop(default)]
     pub columns: Prop<Vec<DataTableColumn>>,
     /// The rows: objects whose fields the columns' `key`s name, or arrays
@@ -559,7 +565,7 @@ pub struct DataTableProps {
     /// The cells of the app's own, drawn by `renderCell` where a column's
     /// cells are not just text (a badge, a button). It is called for the
     /// cells in view only, with the cell's text; the app looks up its own
-    /// data by `row`.
+    /// data by `row`. A column's own `renderCell` draws its cells instead.
     pub render_cell: Prop<Option<Renderer<DataTableCell>>>,
     /// A title drawn by the app, across its cell.
     pub render_header_cell: Prop<Option<Renderer<DataTableHeaderCell>>>,

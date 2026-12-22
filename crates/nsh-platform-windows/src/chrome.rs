@@ -50,8 +50,8 @@ use std::{
 use nsh_core::{
     Color, EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
-        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowKind,
-        WindowRequest, menu_icon,
+        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowControl,
+        WindowKind, WindowRequest, menu_icon,
     },
     geometry::{Edges, Points},
 };
@@ -300,12 +300,22 @@ pub(crate) fn choose_open_menu(surface: &Surface, path: &[String]) -> Result<(),
 /// Closes the app's open context menu with nothing chosen.
 #[cfg(feature = "dev")]
 pub(crate) fn close_open_menu(surface: &Surface) -> Result<(), String> {
-    if surface.chrome.tracked_popup.borrow().is_none() {
-        return Err("no context menu is open".into());
+    if surface.chrome.tracked_popup.borrow().is_some() {
+        // SAFETY: ends the menu this thread tracks.
+        let _ = unsafe { EndMenu() };
+        return Ok(());
     }
-    // SAFETY: ends the menu this thread tracks.
-    let _ = unsafe { EndMenu() };
-    Ok(())
+    let queued_edit_menu = surface
+        .chrome
+        .popup
+        .borrow()
+        .as_ref()
+        .is_some_and(|p| p.edit_menu);
+    if queued_edit_menu {
+        close_edit_menu(surface);
+        return Ok(());
+    }
+    Err("no context menu is open".into())
 }
 
 fn top_level(hwnd: HWND) -> bool {
@@ -686,6 +696,17 @@ pub(crate) fn close_edit_menu(surface: &Surface) {
     }
 }
 
+/// Whether an input's edit menu (`Command::OpenEditMenu`) is open or waiting
+/// to open (`nsh_testing::agent::Native::system_menu_open`).
+#[cfg(feature = "dev")]
+pub(crate) fn edit_menu_open(surface: &Surface) -> bool {
+    let c = &surface.chrome;
+    c.tracking_edit_menu.get()
+        || c.popup
+            .try_borrow()
+            .is_ok_and(|p| p.as_ref().is_some_and(|p| p.edit_menu))
+}
+
 fn popup_local(
     surface: &Surface,
     items: Vec<LocalItem>,
@@ -740,6 +761,13 @@ fn popup_local(
             tray: false,
         },
     );
+}
+
+/// A second activation while the menu loads its icons or tracks cannot
+/// open another menu, so it must not run another before-open handler.
+pub(crate) fn tray_menu_active(surface: &Surface) -> bool {
+    let c = &surface.chrome;
+    c.tray_menu.borrow().is_some() || c.popup.borrow().as_ref().is_some_and(|p| p.tray)
 }
 
 /// Shows the tray icon's menu at `at` (in screen pixels): its items are
@@ -837,10 +865,15 @@ pub(crate) fn tray_changed(surface: &Surface, items: &Arc<[MenuItem]>) {
     }
 }
 
-/// The app removed its tray icon: its open menu closes with nothing
+/// The app removed its tray icon: its waiting or open menu closes with nothing
 /// chosen, as its items are no longer the app's.
 pub(crate) fn tray_removed(surface: &Surface) {
-    if surface.chrome.tray_menu.borrow().is_some() {
+    let c = &surface.chrome;
+    if c.popup.borrow().as_ref().is_some_and(|p| p.tray) {
+        c.popup.take();
+        drop(c.popup_icons.take());
+    }
+    if c.tray_menu.borrow().is_some() {
         // SAFETY: ends the menu this thread tracks, the tray's.
         let _ = unsafe { EndMenu() };
     }
@@ -922,6 +955,44 @@ fn toggle_maximize(hwnd: HWND) {
     };
     // SAFETY: a plain call.
     let _ = unsafe { ShowWindow(hwnd, show) };
+}
+
+/// Carries out a window caption control action (`windowControl` view or
+/// hidden title-bar button) on `hwnd`, honoring the window's attributes and
+/// full-screen state. Returns `false` when the window has no shell or refuses
+/// the action.
+pub(crate) fn window_control(surface: &Surface, hwnd: HWND, control: WindowControl) -> bool {
+    let Some(shell) = crate::window::shell(hwnd) else {
+        return false;
+    };
+    let attrs = shell.attrs();
+    match control {
+        WindowControl::Minimize if attrs.minimizable => {
+            set_hover(surface, hwnd, 0);
+            // SAFETY: a plain call.
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            true
+        }
+        WindowControl::Maximize if attrs.can_maximize() && !crate::window::is_full_screen(hwnd) => {
+            // Maximizing or restoring moves the caption buttons out from under
+            // the cursor without delivering a non-client leave first; drop
+            // hover immediately.
+            set_hover(surface, hwnd, 0);
+            toggle_maximize(hwnd);
+            true
+        }
+        WindowControl::Close if attrs.closable => {
+            // SAFETY: posting to a live window so closing does not re-enter
+            // caller dispatch (including UIA Invoke).
+            if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+                shell.close_caption.set(true);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Window `hwnd` entered or left full screen: the menu bar and the title
@@ -1738,6 +1809,15 @@ fn is_button(code: u32) -> bool {
     matches!(code, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
 }
 
+fn button_control(code: u32) -> Option<WindowControl> {
+    match code {
+        HTMINBUTTON => Some(WindowControl::Minimize),
+        HTMAXBUTTON => Some(WindowControl::Maximize),
+        HTCLOSE => Some(WindowControl::Close),
+        _ => None,
+    }
+}
+
 fn set_hover(surface: &Surface, hwnd: HWND, code: u32) {
     if let Some(shell) = crate::window::shell(hwnd)
         && shell.hover.replace(code) != code
@@ -1858,28 +1938,10 @@ pub(crate) fn nc_mouse(
         }
         WM_NCRBUTTONUP => nc_context_menu_up(surface, hwnd),
         WM_NCLBUTTONUP if is_button(code) => {
-            if shell.pressed.replace(0) == code {
-                let attrs = shell.attrs();
-                match code {
-                    HTMINBUTTON if attrs.minimizable => {
-                        set_hover(surface, hwnd, 0);
-                        // SAFETY: a plain call.
-                        let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
-                    }
-                    HTMAXBUTTON if attrs.can_maximize() => {
-                        // Maximizing or restoring moves the caption buttons
-                        // out from under the cursor without delivering a
-                        // non-client leave first; drop hover immediately.
-                        set_hover(surface, hwnd, 0);
-                        toggle_maximize(hwnd);
-                    }
-                    HTCLOSE if attrs.closable => {
-                        shell.close_caption.set(true);
-                        // SAFETY: posting to a live window.
-                        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                    }
-                    _ => {}
-                }
+            if shell.pressed.replace(0) == code
+                && let Some(control) = button_control(code)
+            {
+                let _ = window_control(surface, hwnd, control);
             }
             crate::window::invalidate(hwnd);
             surface.invalidate();
@@ -1956,6 +2018,17 @@ fn hold_press(
         view,
     });
     Some(LRESULT(0))
+}
+
+#[cfg(test)]
+pub(crate) fn set_window_press_for_test(surface: &Surface, view: crate::view::NshView) {
+    *surface.input.window_press.borrow_mut() = Some(WindowPress {
+        hwnd: HWND::default(),
+        pixels: (0, 0),
+        at: (0.0, 0.0),
+        screen: LPARAM(0),
+        view,
+    });
 }
 
 /// Takes window `hwnd`'s held press, if any.
@@ -2999,7 +3072,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             let _ = SetForegroundWindow(hwnd);
         }
         #[cfg(feature = "dev")]
-        if actions.is_empty() {
+        if actions.is_empty() || edit_menu {
             *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
         }
         surface.chrome.tracking_app_popup.set(awaited);
@@ -3040,7 +3113,10 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
     {
         surface.chrome.tracked_popup.borrow_mut().take();
         if let Some((id, role)) = surface.chrome.test_choice.take() {
-            choose(surface, hwnd, id, role, area.as_ref());
+            match actions.get((id as usize).wrapping_sub(1)) {
+                Some(action) => action(surface),
+                None => choose(surface, hwnd, id, role, area.as_ref()),
+            }
         }
     }
     if let Some(entry) = entries.get(chosen.wrapping_sub(1)).copied() {
@@ -4444,6 +4520,73 @@ mod tests {
         assert!(!step.after_hold);
     }
 
+    #[nsh_core::prelude::component]
+    fn RefreshTray() -> impl nsh_core::prelude::IntoElement {
+        use nsh_core::element::desktop::{MenuItem, set_tray, tray};
+
+        set_tray(tray().menu([MenuItem::new("Old")]).on_menu_open(|| {
+            let opened = std::cell::Cell::new(false);
+            set_tray(
+                tray()
+                    .menu([MenuItem::new("Updated")])
+                    .on_menu_open(move || {
+                        if opened.replace(true) {
+                            set_tray(None);
+                        }
+                    }),
+            );
+        }));
+        nsh_core::prelude::view()
+    }
+
+    #[test]
+    fn tray_popup_waits_for_the_apps_update() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        surface.start(nsh_engine::EngineConfig::new(
+            nsh_core::element::Root::new::<RefreshTray>(|| ()),
+        ));
+        let drain = || {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            surface.control(|c| c.flush(move |_| tx.send(()).unwrap()));
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            surface.drain();
+        };
+        let activate = |x| {
+            crate::tray::message(
+                &surface,
+                app.hwnd(),
+                WPARAM(x),
+                LPARAM(WM_CONTEXTMENU as isize),
+            );
+        };
+        drain();
+        activate(42);
+        activate(99);
+        assert!(surface.chrome.popup.borrow().is_none());
+        drain();
+        // Inspect what WM_NSH_MENU will show without entering its modal loop.
+        let popup = surface.chrome.popup.take().expect("tray popup queued");
+        assert_eq!(popup.at, PopupAnchor::Screen(POINT { x: 42, y: 0 }));
+        assert!(matches!(&popup.items[0], MenuItem::Action(a) if a.label == "Updated"));
+
+        // Without another SetTray, the current menu still opens.
+        activate(42);
+        drain();
+        let unchanged = surface.chrome.popup.take().expect("tray popup queued");
+        assert_eq!(unchanged.items, popup.items);
+
+        // Removing the icon in the next handler cancels that opening.
+        activate(42);
+        drain();
+        assert!(surface.chrome.popup.borrow().is_none());
+        app.stop();
+        // SAFETY: the window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
     #[test]
     fn tray_popup_keeps_raw_screen_anchor_across_monitors_and_dpi() {
         use nsh_core::desktop::{MenuAction, MenuItem, Tray};
@@ -4504,6 +4647,7 @@ mod tests {
         }
 
         crate::tray::set(&surface, None);
+        assert!(surface.chrome.popup.borrow().is_none());
         app.stop();
         // SAFETY: both windows belong to this test thread.
         unsafe {
@@ -4559,6 +4703,16 @@ mod tests {
             assert!(queued.edit_menu);
             assert_eq!(queued.at, PopupAnchor::Screen(expected));
             assert_eq!(popup_screen_point(&surface, app_hwnd, queued.at), expected);
+        }
+        #[cfg(feature = "dev")]
+        {
+            assert!(edit_menu_open(&surface));
+            close_edit_menu(&surface);
+            assert!(!edit_menu_open(&surface));
+            surface.chrome.tracking_edit_menu.set(true);
+            assert!(edit_menu_open(&surface));
+            surface.chrome.tracking_edit_menu.set(false);
+            assert!(!edit_menu_open(&surface));
         }
 
         app.stop();

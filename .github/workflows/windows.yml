@@ -257,6 +257,10 @@ jobs:
             echo "CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang"
             echo "CXX_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang++"
             echo "AR_x86_64_pc_windows_gnullvm=llvm-ar"
+            # llvm-mingw defaults to _WIN32_WINNT 0x601 (Windows 7), which hides
+            # Windows 8+ APIs such as SystemTimeToTzSpecificLocalTimeEx that
+            # QuickJS (quickjs-jit 0.15.2) calls.
+            echo "CFLAGS_x86_64_pc_windows_gnullvm=-D_WIN32_WINNT=0x0A00"
             echo "BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm=--target=x86_64-w64-mingw32 -isystem $m/include"
           } >> "$GITHUB_ENV"
 

@@ -77,6 +77,7 @@ use nsh_core::{
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use windows::Win32::Foundation::HWND;
 
 use crate::{
     surface::Surface,
@@ -281,14 +282,26 @@ pub(crate) enum Cursor {
 }
 
 /// Which device a pointer is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Key {
     /// The mouse (or touchpad clicks).
+    #[default]
     Mouse,
     /// A finger, by its pointer id.
     Touch(u32),
     /// A pen, by its pointer id.
     Pen(u32),
+}
+
+impl Key {
+    /// Pointer metadata `(pointer, touch, pen)` matching [`PointerEvent`].
+    fn meta(self) -> (u32, bool, bool) {
+        match self {
+            Key::Mouse => (1, false, false),
+            Key::Touch(id) => (id, true, false),
+            Key::Pen(id) => (id, false, true),
+        }
+    }
 }
 
 /// The pointer input state of a surface.
@@ -336,8 +349,11 @@ pub(crate) struct Input {
     /// The link of a text the mouse is over, with its text view
     /// ([`hover_link`]).
     link_hovered: RefCell<Option<(NshView, nsh_core::TextLink)>>,
-    /// The hosted item under the mouse (it gets moves and a leave).
+    /// The hosted item under the mouse or pen (it gets moves and a leave).
     hover_item: RefCell<Option<Item>>,
+    /// The pointer device hovering [`Self::hover_item`], so its `Leave` event
+    /// preserves that pointer's identity.
+    hover_item_key: Cell<Key>,
     /// The [`crate::view::Hosted::raw`] items (web views) pointers went
     /// down on, with the buttons held: they get those pointers until
     /// released.
@@ -350,6 +366,9 @@ pub(crate) struct Input {
     /// in: keyboard scrolling and modifier-only `onMouseMove` updates only
     /// apply when the receiving window matches that root.
     last: Cell<Option<(NodeId, f32, f32)>>,
+    /// The pointer device of [`Self::last`] (mouse or pen), used by
+    /// content-driven hover repicks.
+    last_key: Cell<Key>,
     /// The pen state of the last mouse-style pointer event at [`Self::last`],
     /// `None` when the mouse moved last (used for modifier-only `onMouseMove`).
     last_pen: Cell<Option<PenPointer>>,
@@ -432,6 +451,7 @@ impl Item {
 
     /// Sends a pointer event at `(x, y)` (root coordinates) in the item's
     /// coordinates; true when it took it.
+    #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
         surface: &Rc<Surface>,
@@ -439,18 +459,21 @@ impl Item {
         (x, y): (f32, f32),
         clicks: u32,
         modifiers: Modifiers,
+        key: Key,
+        button: u8,
     ) -> bool {
         let (lx, ly) = local(self.view(), x, y);
+        let (pointer, touch, pen) = key.meta();
         let mut event = ItemPointer {
             kind,
             x: lx,
             y: ly,
             clicks,
             modifiers,
-            button: 0,
-            pointer: 1,
-            touch: false,
-            pen: false,
+            button,
+            pointer,
+            touch,
+            pen,
         };
         match self {
             Item::Hosted(_, native) => {
@@ -579,6 +602,8 @@ struct Pointer {
     key: Key,
     /// Touch identifier for JS.
     id: u32,
+    /// The button that started this press ([`PointerEvent::button`]).
+    button: u8,
     /// Behaves like a finger (delayed press-in, two-finger gestures).
     touch: bool,
     x: f32,
@@ -680,10 +705,12 @@ pub(crate) fn reset(surface: &Surface) {
     input.hover_target.borrow_mut().take();
     input.link_hovered.borrow_mut().take();
     input.hover_item.borrow_mut().take();
+    input.hover_item_key.set(Key::Mouse);
     input.raw.borrow_mut().clear();
     input.gestures.borrow_mut().clear();
     input.js_block.set(false);
     input.last.set(None);
+    input.last_key.set(Key::Mouse);
     input.last_pen.set(None);
     input.cursor_changed.set(false);
     input.repick.set(false);
@@ -777,6 +804,7 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     }
     if input.last.get().is_some_and(|(w, _, _)| w == view.id()) {
         input.last.set(None);
+        input.last_key.set(Key::Mouse);
         input.last_pen.set(None);
     }
     crate::text_input::removed(surface, view);
@@ -950,7 +978,15 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
             if p.item.as_ref().is_some_and(item_inside)
                 && let Some(item) = p.item.take()
             {
-                item.send(surface, PointerKind::Cancel, (p.x, p.y), 0, p.modifiers);
+                item.send(
+                    surface,
+                    PointerKind::Cancel,
+                    (p.x, p.y),
+                    0,
+                    p.modifiers,
+                    p.key,
+                    p.button,
+                );
             }
             let mut released = Vec::new();
             p.pressed.retain(|v| {
@@ -1008,6 +1044,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
         let at =
             last_in(surface, crate::app_window::window_of(surface, view)).unwrap_or((0.0, 0.0));
         for key in raw_keys {
+            let (pointer, touch, pen) = key.meta();
             raw_pointer(
                 surface,
                 key,
@@ -1017,12 +1054,9 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
                     y: at.1,
                     button: 0,
                     buttons: input.mouse_buttons.get(),
-                    pointer: match key {
-                        Key::Mouse => 1,
-                        Key::Touch(id) | Key::Pen(id) => id,
-                    },
-                    touch: matches!(key, Key::Touch(_)),
-                    pen: matches!(key, Key::Pen(_)),
+                    pointer,
+                    touch,
+                    pen,
                     time: surface.clock(),
                     modifiers: Modifiers::default(),
                     clicks: 0,
@@ -1066,7 +1100,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     if input.hover_item.borrow().as_ref().is_some_and(item_inside) {
         let at =
             last_in(surface, crate::app_window::window_of(surface, view)).unwrap_or((0.0, 0.0));
-        set_hover_item(surface, None, at, Modifiers::default(), true);
+        set_hover_item(surface, None, Key::Mouse, at, Modifiers::default(), true);
     }
 }
 
@@ -1170,7 +1204,15 @@ pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, comman
                     && responder.is_some_and(|r| holds(item.view(), r))
                 {
                     let item = item.clone();
-                    item.send(surface, PointerKind::Cancel, (p.x, p.y), 1, p.modifiers);
+                    item.send(
+                        surface,
+                        PointerKind::Cancel,
+                        (p.x, p.y),
+                        1,
+                        p.modifiers,
+                        p.key,
+                        p.button,
+                    );
                     crate::selectable_view::clear();
                     crate::text::clear_selected();
                     p.item = None;
@@ -1599,6 +1641,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     {
         surface.input.mouse_buttons.set(event.buttons);
         if !matches!(event.kind, PointerKind::Leave | PointerKind::Cancel) {
+            surface.input.last_key.set(key);
             surface.input.last_pen.set(pen);
         }
     }
@@ -1685,7 +1728,16 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                     }
                 }
             }
-            down(surface, key, x, y, time, event.clicks, event.modifiers);
+            down(
+                surface,
+                key,
+                event.button,
+                x,
+                y,
+                time,
+                event.clicks,
+                event.modifiers,
+            );
         }
         PointerKind::Move => {
             if hovers {
@@ -1738,8 +1790,8 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
 }
 
 /// Clears hover, link hover, hosted-item hover and the remembered pointer
-/// position for `root` when the mouse or pen leaves it (or a pen loses
-/// capture).
+/// position for `root` when the mouse or pen leaves it, a pen loses capture,
+/// or its window deactivates or hides.
 fn leave(
     surface: &Rc<Surface>,
     root: &NshView,
@@ -2136,10 +2188,12 @@ fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<NshView>)
     let skipped = |view: &NshView| {
         let s = view.state();
         // A disabled view takes everything in it out of the order, as a
-        // browser's disabled `fieldset` does (#4612).
+        // browser's disabled `fieldset` does (#4612). `pointerEvents:
+        // "none"` keeps a text field in it, as in CSS: a RichEditor's
+        // keyboard sink is such a field (#7229).
         s.style.hidden
             || s.concealed
-            || s.props.pointer_events == PointerEvents::None
+            || (s.props.pointer_events == PointerEvents::None && s.kind != ViewKind::Input)
             || s.props.accessibility.state.disabled
     };
     let order = input::tab_order(
@@ -2410,9 +2464,11 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn down(
     surface: &Rc<Surface>,
     key: Key,
+    button: u8,
     x: f32,
     y: f32,
     time: f64,
@@ -2430,7 +2486,15 @@ fn down(
     let mut item = None;
     if let Some(native) = hit.item.take() {
         let hosted = Item::Hosted(hit.view.clone(), native);
-        if hosted.send(surface, PointerKind::Down, (x, y), clicks, modifiers) {
+        if hosted.send(
+            surface,
+            PointerKind::Down,
+            (x, y),
+            clicks,
+            modifiers,
+            key,
+            button,
+        ) {
             item = Some(hosted);
         } else {
             // The item declined: the views below it get the press.
@@ -2460,6 +2524,7 @@ fn down(
         let mut p = Pointer {
             key,
             id,
+            button,
             touch,
             x,
             y,
@@ -2498,7 +2563,15 @@ fn down(
             None
         };
         if let Some(c) = candidate {
-            c.send(surface, PointerKind::Down, (x, y), clicks, modifiers);
+            c.send(
+                surface,
+                PointerKind::Down,
+                (x, y),
+                clicks,
+                modifiers,
+                key,
+                button,
+            );
             item = Some(c);
         }
     }
@@ -2576,11 +2649,18 @@ fn down(
         .iter()
         .find(|v| pinch.as_ref() == Some(*v) || crate::scroll::pinches(surface, v))
         .cloned();
+    // A pointer down that stops a glide or snap is no press, as a finger
+    // catching one on iOS.
+    let mut caught = false;
+    for v in views.iter().filter(|v| v.kind() == ViewKind::Scroll) {
+        caught |= crate::scroll::catch(surface, v);
+    }
+    let pressed = if caught { Vec::new() } else { pressed };
     // A text field takes its own clicks (focus, caret, selection drags);
     // the `Input` itself hears them as a press too (a combobox opens its
     // list), but no view around it does.
     let input_view = matches!(item, Some(Item::Input(_)));
-    let press = if native && !input_view {
+    let press = if (native && !input_view) || caught {
         None
     } else {
         let pressable = if input_view {
@@ -2595,6 +2675,7 @@ fn down(
     let mut p = Pointer {
         key,
         id,
+        button,
         touch,
         x,
         y,
@@ -2671,7 +2752,15 @@ fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
     p.time = time;
     p.velocity.add(time, point(Points(x), Points(y)));
     if let Some(item) = &p.item {
-        item.send(surface, PointerKind::Move, (x, y), 1, p.modifiers);
+        item.send(
+            surface,
+            PointerKind::Move,
+            (x, y),
+            1,
+            p.modifiers,
+            p.key,
+            p.button,
+        );
     }
     let moved = std::mem::replace(&mut p.moved, true);
     let (tx, ty) = (x - p.start.0, y - p.start.1);
@@ -2789,7 +2878,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
         } else {
             PointerKind::Up
         };
-        item.send(surface, kind, (p.x, p.y), 1, p.modifiers);
+        item.send(surface, kind, (p.x, p.y), 1, p.modifiers, p.key, p.button);
     }
     if p.reporting {
         let phase = if cancelled {
@@ -3450,6 +3539,7 @@ fn clear_root_pointer(
     let at = match surface.input.last.get() {
         Some((w, lx, ly)) if w == root_id => {
             surface.input.last.set(None);
+            surface.input.last_key.set(Key::Mouse);
             surface.input.last_pen.set(None);
             (lx, ly)
         }
@@ -3494,9 +3584,10 @@ fn clear_root_pointer(
         .is_some_and(|item| holds(root, item.view()))
     {
         if let Some(rc) = Surface::by_key(surface.key()) {
-            set_hover_item(&rc, None, fallback, modifiers, true);
+            set_hover_item(&rc, None, Key::Mouse, fallback, modifiers, true);
         } else {
             surface.input.hover_item.borrow_mut().take();
+            surface.input.hover_item_key.set(Key::Mouse);
         }
     }
 }
@@ -3638,7 +3729,7 @@ pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
             }
         });
         if leaves_item && let Some(rc) = Surface::by_key(surface.key()) {
-            set_hover_item(&rc, None, (x, y), modifiers, true);
+            set_hover_item(&rc, None, Key::Mouse, (x, y), modifiers, true);
         }
     }
     let t = surface.real_now_ms();
@@ -3790,7 +3881,8 @@ fn hover_in(
     // While this pointer is down, its moves go to what it pressed.
     if !pressed {
         let item = hit.and_then(|h| h.item.map(|n| Item::Hosted(h.view, n)));
-        set_hover_item(surface, item, (x, y), modifiers, real_move);
+        let hover_key = key.unwrap_or_else(|| input.last_key.get());
+        set_hover_item(surface, item, hover_key, (x, y), modifiers, real_move);
     }
 }
 
@@ -4000,17 +4092,65 @@ fn mouse_up(
     }
 }
 
-/// Cancels tracked non-primary presses in `root` when its window loses
-/// activation (`WM_ACTIVATE` with `WA_INACTIVE`). Hover stays intact because
-/// Win32 continues delivering `WM_MOUSEMOVE` to inactive windows (matching
-/// macOS `ActiveAlways`).
-pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
+/// Cancels tracked non-primary presses, clears `alt_combo`, and clears retained
+/// pointer ownership and hover in `root` when its window loses activation
+/// (`WM_ACTIVATE` with `WA_INACTIVE`), unless activation moved to one of
+/// `host`'s own overlay popups (matching macOS `window_resigned_key`).
+pub(crate) fn window_deactivated(surface: &Surface, root: NodeId, host: HWND, activated: HWND) {
     surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+    surface.input.alt_combo.set(false);
+    if !activated.is_invalid() && crate::popup::is_popup_of_host(surface, host, activated) {
+        return;
+    }
+    if let Some(view) = root_view(surface, root) {
+        clear_root_pointer(
+            surface,
+            &view,
+            (-1.0, -1.0),
+            Modifiers::default(),
+            zero_pressure_pen(surface, root),
+        );
+    }
 }
 
-/// A hidden or minimized window no longer owns the pointer or retained hover.
+/// The application lost activation (`WM_ACTIVATEAPP` with `false`): clears
+/// `alt_combo`, any held drag-region press, tracked non-primary presses, and
+/// retained pointer ownership and hover across the main root and every
+/// secondary window root.
+pub(crate) fn app_deactivated(surface: &Surface) {
+    surface.input.alt_combo.set(false);
+    surface.input.window_press.borrow_mut().take();
+    let main_id = surface.root.id();
+    surface
+        .input
+        .aux_clicks
+        .borrow_mut()
+        .cancel_surface(&main_id);
+    clear_root_pointer(
+        surface,
+        &surface.root,
+        (-1.0, -1.0),
+        Modifiers::default(),
+        zero_pressure_pen(surface, main_id),
+    );
+    for root in crate::app_window::roots(surface) {
+        let id = root.id();
+        surface.input.aux_clicks.borrow_mut().cancel_surface(&id);
+        clear_root_pointer(
+            surface,
+            &root,
+            (-1.0, -1.0),
+            Modifiers::default(),
+            zero_pressure_pen(surface, id),
+        );
+    }
+}
+
+/// A hidden or minimized window no longer owns the pointer, retained hover, or
+/// an in-progress Alt shortcut sequence.
 pub(crate) fn window_hidden(surface: &Surface, root: NodeId) {
     surface.input.aux_clicks.borrow_mut().cancel_surface(&root);
+    surface.input.alt_combo.set(false);
     if let Some(view) = root_view(surface, root) {
         clear_root_pointer(
             surface,
@@ -4186,29 +4326,32 @@ fn modifiers_changed(surface: &Surface, modifiers: Modifiers) {
     }
 }
 
-/// The hosted item under the mouse is `item`: the one it left hears so,
+/// The hosted item under the mouse or pen is `item`: the one it left hears so,
 /// the one under it gets the move (skipped for an unchanged item on a
 /// content-driven repick).
 fn set_hover_item(
     surface: &Rc<Surface>,
     item: Option<Item>,
+    key: Key,
     at: (f32, f32),
     modifiers: Modifiers,
     move_same: bool,
 ) {
     let old = std::mem::replace(&mut *surface.input.hover_item.borrow_mut(), item.clone());
+    let next_key = if item.is_some() { key } else { Key::Mouse };
+    let old_key = surface.input.hover_item_key.replace(next_key);
     let same = old
         .as_ref()
         .is_some_and(|o| item.as_ref().is_some_and(|i| i.same(o)));
     if let Some(old) = old
         && !same
     {
-        old.send(surface, PointerKind::Leave, at, 0, modifiers);
+        old.send(surface, PointerKind::Leave, at, 0, modifiers, old_key, 0);
     }
     if let Some(item) = item
         && (move_same || !same)
     {
-        item.send(surface, PointerKind::Move, at, 0, modifiers);
+        item.send(surface, PointerKind::Move, at, 0, modifiers, key, 0);
     }
 }
 
@@ -4666,6 +4809,34 @@ mod tests {
 
     /// A click on a text field starts a press on its `Input` when it
     /// listens (a combobox opens its list), never on a view around it.
+    /// A text field with `pointerEvents: "none"` (a RichEditor's keyboard
+    /// sink) stays a Tab stop, as in CSS (#7229); a custom view with it
+    /// does not, since the pointer could not reach it.
+    #[test]
+    fn tab_stops_keep_a_field_the_pointer_passes() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let stop = |id, y| {
+            let v = view(&surface.root, id, ViewKind::View, rect(0.0, y, 200.0, 40.0));
+            v.state_mut().events.set(EventKind::Press, true);
+            v
+        };
+        let before = stop(2, 0.0);
+        let sink = view(
+            &surface.root,
+            3,
+            ViewKind::Input,
+            rect(0.0, 50.0, 1.0, 20.0),
+        );
+        sink.state_mut().props.pointer_events = PointerEvents::None;
+        let passed = stop(4, 80.0);
+        passed.state_mut().props.pointer_events = PointerEvents::None;
+        let after = stop(5, 130.0);
+        let mut stops = Vec::new();
+        collect_stops(&surface.root, None, &mut stops);
+        assert_eq!(stops, vec![before, sink, after]);
+    }
+
     #[test]
     fn a_click_on_an_input_presses_only_the_input() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
@@ -5397,6 +5568,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             197.0,
             10.0,
             0.0,
@@ -5428,6 +5600,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             20.0,
             20.0,
             0.0,
@@ -5459,6 +5632,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             20.0,
             20.0,
             0.0,
@@ -5493,6 +5667,7 @@ mod tests {
         down(
             &surface,
             Key::Touch(1),
+            0,
             20.0,
             20.0,
             0.0,
@@ -5540,6 +5715,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             20.0,
             20.0,
             0.0,
@@ -5602,6 +5778,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             20.0,
             20.0,
             0.0,
@@ -5732,6 +5909,7 @@ mod tests {
             Pointer {
                 key: Key::Touch(1),
                 id: 1,
+                button: 0,
                 touch: true,
                 x: 10.0,
                 y: 10.0,
@@ -5781,6 +5959,7 @@ mod tests {
         down(
             &surface,
             Key::Touch(2),
+            0,
             100.0,
             70.0,
             0.01,
@@ -5823,6 +6002,7 @@ mod tests {
         down(
             &surface,
             Key::Touch(1),
+            0,
             20.0,
             20.0,
             0.0,
@@ -5913,6 +6093,7 @@ mod tests {
             let make = |key: Key, id: u32, target: NshView| Pointer {
                 key,
                 id,
+                button: 0,
                 touch: true,
                 x: 20.0,
                 y: 20.0,
@@ -6251,6 +6432,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             25.0,
             25.0,
             0.0,
@@ -6272,6 +6454,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             25.0,
             25.0,
             20.0,
@@ -6290,6 +6473,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             25.0,
             25.0,
             40.0,
@@ -6308,6 +6492,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             25.0,
             25.0,
             60.0,
@@ -6325,6 +6510,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             25.0,
             25.0,
             80.0,
@@ -6343,6 +6529,7 @@ mod tests {
         down(
             &surface,
             Key::Mouse,
+            0,
             25.0,
             25.0,
             100.0,
@@ -6496,7 +6683,7 @@ mod tests {
         );
 
         send(PointerKind::Down, 20.0, 20.0, 4, 1 << 4);
-        window_deactivated(&surface, ROOT_ID);
+        window_deactivated(&surface, ROOT_ID, HWND::default(), HWND::default());
         send(PointerKind::Up, 20.0, 20.0, 4, 0);
         assert_eq!(
             summary(&surface),
@@ -8800,20 +8987,12 @@ mod tests {
             },
         );
 
-        // 3. Deactivation keeps hover under a resting pointer (matching macOS
-        //    ActiveAlways and Win32 inactive WM_MOUSEMOVE); hiding clears hover
-        //    and blocks subsequent commits from re-hovering stale coordinates.
+        // 3. Deactivation and hiding both clear hover (matching macOS
+        //    `window_resigned_key` / `window_hidden`) and block subsequent
+        //    commits from re-hovering stale coordinates.
         mouse_move_at(&surface, 50.0, 20.0);
         assert_ne!(target.state().states & HOVERED, 0);
         let _ = surface.take_events();
-        window_deactivated(&surface, ROOT_ID);
-        assert_ne!(
-            target.state().states & HOVERED,
-            0,
-            "deactivation must keep hover while the pointer has not left"
-        );
-        assert_eq!(surface.input.last.get(), Some((ROOT_ID, 50.0, 20.0)));
-        assert_eq!(hover_events(&surface), vec![]);
 
         // Non-geometry commands (e.g. Focus) must not arm a repick.
         surface.apply_for_test(&MountBatch {
@@ -8824,9 +9003,32 @@ mod tests {
         });
         assert!(!surface.input.repick.get());
 
+        window_deactivated(&surface, ROOT_ID, HWND::default(), HWND::default());
+        assert_eq!(
+            target.state().states & HOVERED,
+            0,
+            "deactivation must clear hover"
+        );
+        assert_eq!(surface.input.last.get(), None);
+        assert!(surface.input.hover_target.borrow().is_none());
+        assert_eq!(hover_events(&surface), vec![(2, EventKind::MouseLeave)]);
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(10.0, 0.0, 100.0, 40.0),
+            }],
+        });
+        assert!(!surface.input.repick.get());
+        pump_messages();
+        assert_eq!(target.state().states & HOVERED, 0);
+
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert_ne!(target.state().states & HOVERED, 0);
+        let _ = surface.take_events();
         window_hidden(&surface, ROOT_ID);
         assert_eq!(target.state().states & HOVERED, 0);
         assert_eq!(surface.input.last.get(), None);
+        assert!(surface.input.hover_target.borrow().is_none());
         assert_eq!(hover_events(&surface), vec![(2, EventKind::MouseLeave)]);
         surface.apply_for_test(&MountBatch {
             items: vec![MountItem::Frame {
@@ -9230,6 +9432,1120 @@ mod tests {
         assert_eq!(target.state().states & HOVERED, 0);
 
         set_pen_sample(pen_id, None);
+        reset(&surface);
+    }
+
+    fn scroll_scene(paging: bool) -> (Rc<Surface>, NshView, NshView) {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        surface.record_events();
+        let scroll = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 300.0, 300.0),
+        );
+        {
+            let mut s = scroll.state_mut();
+            let st = s.scroll.as_mut().unwrap();
+            st.content = nsh_core::geometry::size(Points(300.0), Points(2000.0));
+            st.behavior.paging = paging;
+            s.events.set(EventKind::ScrollDragStart, true);
+            s.events.set(EventKind::ScrollDragEnd, true);
+            s.events.set(EventKind::MomentumStart, true);
+            s.events.set(EventKind::MomentumEnd, true);
+            s.events.set(EventKind::ScrollEnd, true);
+        }
+        let child = view(&scroll, 3, ViewKind::View, rect(0.0, 0.0, 300.0, 2000.0));
+        {
+            let mut s = child.state_mut();
+            s.events.set(EventKind::PressDown, true);
+            s.events.set(EventKind::PressUp, true);
+            s.events.set(EventKind::Press, true);
+            s.tracked = PRESSED;
+        }
+        (surface, scroll, child)
+    }
+
+    fn fling_vertical(surface: &Rc<Surface>, pointer_id: u32) {
+        down(
+            surface,
+            Key::Touch(pointer_id),
+            0,
+            50.0,
+            200.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        motion(surface, Key::Touch(pointer_id), 50.0, 170.0, 16.0);
+        motion(surface, Key::Touch(pointer_id), 50.0, 130.0, 32.0);
+        up(
+            surface,
+            Key::Touch(pointer_id),
+            Some((50.0, 90.0)),
+            48.0,
+            false,
+        );
+    }
+
+    #[test]
+    fn catching_a_gliding_scroll_stops_it_and_suppresses_press() {
+        for catch_key in [Key::Mouse, Key::Touch(2)] {
+            let (surface, scroll, child) = scroll_scene(false);
+            fling_vertical(&surface, 1);
+            let base = surface.clock();
+            surface.step_frame_clients_at(base + 0.05);
+            let caught_y = scroll.state().scroll.as_ref().unwrap().y.0;
+            assert!(caught_y > 110.0, "glide must advance offset: {caught_y}");
+            let _ = surface.take_events();
+
+            // Pointer down stops the glide in place without pressing the child.
+            down(
+                &surface,
+                catch_key,
+                0,
+                50.0,
+                50.0,
+                100.0,
+                1,
+                Modifiers::default(),
+            );
+            let down_events = surface.take_events();
+            let scroll_events: Vec<_> = down_events
+                .iter()
+                .filter(|(id, _, _)| *id == 2)
+                .map(|(_, kind, _)| *kind)
+                .collect();
+            assert_eq!(
+                scroll_events,
+                [EventKind::MomentumEnd, EventKind::ScrollEnd],
+                "catch_key={catch_key:?}"
+            );
+            assert!(
+                !down_events.iter().any(|(_, kind, _)| matches!(
+                    kind,
+                    EventKind::PressDown | EventKind::PressUp | EventKind::Press
+                )),
+                "caught pointer down must not press child: {down_events:?}"
+            );
+            assert_eq!(child.state().states & PRESSED, 0);
+
+            // Stepping frames after catching leaves the scroll offset stationary.
+            surface.step_frame_clients_at(base + 0.15);
+            assert_eq!(scroll.state().scroll.as_ref().unwrap().y.0, caught_y);
+
+            // Releasing the catching pointer still fires no press.
+            up(&surface, catch_key, Some((50.0, 50.0)), 120.0, false);
+            let up_events = surface.take_events();
+            assert!(
+                !up_events.iter().any(|(_, kind, _)| matches!(
+                    kind,
+                    EventKind::PressDown | EventKind::PressUp | EventKind::Press
+                )),
+                "caught release must not press child: {up_events:?}"
+            );
+
+            // A second click/tap once stopped fires the press normally.
+            down(
+                &surface,
+                catch_key,
+                0,
+                50.0,
+                50.0,
+                200.0,
+                1,
+                Modifiers::default(),
+            );
+            assert_ne!(child.state().states & PRESSED, 0);
+            up(&surface, catch_key, Some((50.0, 50.0)), 220.0, false);
+            let second_events = surface.take_events();
+            let press_events: Vec<_> = second_events
+                .iter()
+                .filter(|(id, kind, _)| {
+                    *id == 3
+                        && matches!(
+                            kind,
+                            EventKind::PressDown | EventKind::PressUp | EventKind::Press
+                        )
+                })
+                .map(|(_, kind, _)| *kind)
+                .collect();
+            assert_eq!(
+                press_events,
+                [EventKind::PressDown, EventKind::PressUp, EventKind::Press],
+                "catch_key={catch_key:?}"
+            );
+            assert!(
+                !second_events.iter().any(|(id, _, _)| *id == 2),
+                "idle press must not emit scroll events: {second_events:?}"
+            );
+
+            reset(&surface);
+        }
+    }
+
+    #[test]
+    fn catching_a_momentum_snap_stops_it_and_suppresses_press() {
+        let (surface, scroll, child) = scroll_scene(true);
+        fling_vertical(&surface, 1);
+        let base = surface.clock();
+        surface.step_frame_clients_at(base + 0.05);
+        let caught_y = scroll.state().scroll.as_ref().unwrap().y.0;
+        assert!(
+            caught_y > 110.0 && caught_y < 300.0,
+            "snap must be mid-flight: {caught_y}"
+        );
+        let _ = surface.take_events();
+
+        // Pointer down stops the momentum snap in place and suppresses press.
+        down(
+            &surface,
+            Key::Mouse,
+            0,
+            50.0,
+            50.0,
+            100.0,
+            1,
+            Modifiers::default(),
+        );
+        let down_events = surface.take_events();
+        let scroll_events: Vec<_> = down_events
+            .iter()
+            .filter(|(id, _, _)| *id == 2)
+            .map(|(_, kind, _)| *kind)
+            .collect();
+        assert_eq!(
+            scroll_events,
+            [EventKind::MomentumEnd, EventKind::ScrollEnd]
+        );
+        assert!(
+            !down_events.iter().any(|(_, kind, _)| matches!(
+                kind,
+                EventKind::PressDown | EventKind::PressUp | EventKind::Press
+            )),
+            "caught snap must not press child: {down_events:?}"
+        );
+        assert_eq!(child.state().states & PRESSED, 0);
+
+        // Advancing past the original snap duration keeps the caught offset.
+        surface.step_frame_clients_at(base + 0.50);
+        assert_eq!(scroll.state().scroll.as_ref().unwrap().y.0, caught_y);
+
+        up(&surface, Key::Mouse, Some((50.0, 50.0)), 120.0, false);
+        let up_events = surface.take_events();
+        assert!(
+            !up_events.iter().any(|(_, kind, _)| matches!(
+                kind,
+                EventKind::PressDown | EventKind::PressUp | EventKind::Press
+            )),
+            "caught snap release must not press child: {up_events:?}"
+        );
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn touch_catch_followed_by_drag_starts_a_new_scroll_drag() {
+        let (surface, scroll, child) = scroll_scene(false);
+        fling_vertical(&surface, 1);
+        let base = surface.clock();
+        surface.step_frame_clients_at(base + 0.05);
+        let caught_y = scroll.state().scroll.as_ref().unwrap().y.0;
+        assert!(caught_y > 110.0, "glide must advance offset: {caught_y}");
+        let _ = surface.take_events();
+
+        // Finger lands to catch the glide; candidates stay intact for a drag.
+        down(
+            &surface,
+            Key::Touch(2),
+            0,
+            50.0,
+            180.0,
+            100.0,
+            1,
+            Modifiers::default(),
+        );
+        let down_events = surface.take_events();
+        let scroll_events: Vec<_> = down_events
+            .iter()
+            .filter(|(id, _, _)| *id == 2)
+            .map(|(_, kind, _)| *kind)
+            .collect();
+        assert_eq!(
+            scroll_events,
+            [EventKind::MomentumEnd, EventKind::ScrollEnd]
+        );
+        assert_eq!(child.state().states & PRESSED, 0);
+        {
+            let pointers = surface.input.pointers.borrow();
+            assert_eq!(pointers.len(), 1);
+            assert!(pointers[0].press.is_none());
+            assert!(!pointers[0].candidates.is_empty());
+        }
+
+        // Dragging past PAN_SLOP immediately enters Mode::Scroll from the caught offset.
+        motion(&surface, Key::Touch(2), 50.0, 140.0, 116.0);
+        assert!(matches!(
+            surface.input.pointers.borrow()[0].mode,
+            Mode::Scroll(ref v, _) if *v == scroll
+        ));
+        assert!(
+            (scroll.state().scroll.as_ref().unwrap().y.0 - (caught_y + 40.0)).abs() < 0.01,
+            "drag must continue from caught offset"
+        );
+        let drag_start_events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter(|(id, _, _)| *id == 2)
+            .map(|(_, kind, _)| kind)
+            .collect();
+        assert_eq!(drag_start_events, [EventKind::ScrollDragStart]);
+
+        // Continuing the drag and releasing without velocity settles cleanly.
+        motion(&surface, Key::Touch(2), 50.0, 120.0, 132.0);
+        up(&surface, Key::Touch(2), Some((50.0, 120.0)), 300.0, false);
+        assert!(
+            (scroll.state().scroll.as_ref().unwrap().y.0 - (caught_y + 60.0)).abs() < 0.01,
+            "subsequent drag delta must apply cleanly"
+        );
+        let end_events = surface.take_events();
+        let scroll_end_events: Vec<_> = end_events
+            .iter()
+            .filter(|(id, _, _)| *id == 2)
+            .map(|(_, kind, _)| *kind)
+            .collect();
+        assert_eq!(
+            scroll_end_events,
+            [EventKind::ScrollDragEnd, EventKind::ScrollEnd]
+        );
+        assert!(
+            !end_events.iter().any(|(_, kind, _)| matches!(
+                kind,
+                EventKind::PressDown | EventKind::PressUp | EventKind::Press
+            )),
+            "catch-and-drag must never fire press: {end_events:?}"
+        );
+
+        reset(&surface);
+    }
+
+    struct RecordingItem(Rc<RefCell<Vec<PointerKind>>>);
+
+    impl Hosted for RecordingItem {
+        fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+        fn pointer(&self, event: &ItemPointer) -> bool {
+            self.0.borrow_mut().push(event.kind);
+            true
+        }
+    }
+
+    fn hover_target(surface: &Rc<Surface>, parent: &NshView, id: NodeId) -> NshView {
+        let v = view(parent, id, ViewKind::View, rect(0.0, 0.0, 100.0, 100.0));
+        track_states(surface, &v, HOVERED);
+        {
+            let mut state = v.state_mut();
+            state.events.set(EventKind::MouseEnter, true);
+            state.events.set(EventKind::MouseLeave, true);
+            state.events.set(EventKind::AuxClick, true);
+        }
+        update_hover_tracking(surface, &v);
+        v
+    }
+
+    fn test_link(node: NodeId) -> nsh_core::TextLink {
+        let mut events = nsh_core::EventMask::default();
+        events.set(EventKind::MouseEnter, true);
+        events.set(EventKind::MouseLeave, true);
+        nsh_core::TextLink {
+            start: 0,
+            end: 4,
+            node,
+            events,
+            focus_stop: false,
+        }
+    }
+
+    #[test]
+    fn window_deactivated_clears_only_deactivated_window_hover_state() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
+        let win7 = crate::app_window::root_view(surface, 7).expect("window 7");
+        let win8 = crate::app_window::root_view(surface, 8).expect("window 8");
+        win7.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        win8.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+
+        let v7 = hover_target(surface, &win7, 70);
+        let v8 = hover_target(surface, &win8, 80);
+        let item7_log = Rc::new(RefCell::new(Vec::new()));
+        let item7: Rc<dyn Hosted> = Rc::new(RecordingItem(item7_log.clone()));
+        v7.set_native(&item7, rect(0.0, 0.0, 50.0, 50.0));
+        let item8_log = Rc::new(RefCell::new(Vec::new()));
+        let item8: Rc<dyn Hosted> = Rc::new(RecordingItem(item8_log.clone()));
+        v8.set_native(&item8, rect(0.0, 0.0, 50.0, 50.0));
+
+        let send_in = |win: NodeId, kind: PointerKind, x: f32, y: f32, button: u8, buttons: u8| {
+            let _guard = crate::app_window::enter(surface, win);
+            pointer(
+                surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 1.0,
+                    modifiers: Modifiers::default(),
+                    clicks: 1,
+                },
+            );
+        };
+
+        // Case 1: deactivating window 7 clears its hovered view, link, item, last, last_pen, hover_target, and alt_combo.
+        send_in(7, PointerKind::Move, 20.0, 20.0, 0, 0);
+        hover_link(
+            surface,
+            Some((v7.clone(), test_link(170))),
+            (20.0, 20.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        send_in(7, PointerKind::Down, 20.0, 20.0, 2, 1 << 2);
+        surface.input.last_pen.set(Some(PenPointer {
+            pressure: Some(0.5),
+            tilt: (3.0, -4.0),
+        }));
+        surface.input.alt_combo.set(true);
+        let _ = surface.take_events();
+        item7_log.borrow_mut().clear();
+
+        window_deactivated(surface, 7, hwnd7, HWND::default());
+
+        let v7_hovered = v7.state().states & HOVERED != 0;
+        let link7_cleared = surface.input.link_hovered.borrow().is_none();
+        let item7_cleared = surface.input.hover_item.borrow().is_none();
+        let item7_events = item7_log.borrow().clone();
+        let last_after_7 = surface.input.last.get();
+        let last_pen_after_7 = surface.input.last_pen.get();
+        let hover_target_after_7 = surface.input.hover_target.borrow().is_none();
+        let alt_after_7 = surface.input.alt_combo.get();
+        let events_after_7 = surface.take_events();
+        send_in(7, PointerKind::Up, 20.0, 20.0, 2, 0);
+        let aux_after_7 = surface
+            .take_events()
+            .into_iter()
+            .any(|(_, k, _)| k == EventKind::AuxClick);
+
+        // Case 2: deactivating window 7 preserves hover, link, item, last, and last_pen belonging to window 8.
+        let win8_pen = PenPointer {
+            pressure: Some(0.0),
+            tilt: (5.0, -3.0),
+        };
+        send_in(8, PointerKind::Move, 30.0, 30.0, 0, 0);
+        surface.input.last_pen.set(Some(win8_pen));
+        hover_link(
+            surface,
+            Some((v8.clone(), test_link(180))),
+            (30.0, 30.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        surface.input.hovered.borrow_mut().push(v7.clone());
+        let _ = surface.take_events();
+        item8_log.borrow_mut().clear();
+
+        window_deactivated(surface, 7, hwnd7, HWND::default());
+
+        let v8_still_hovered = v8.state().states & HOVERED != 0;
+        let link8_kept = surface
+            .input
+            .link_hovered
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, l)| l.node == 180);
+        let item8_kept = surface
+            .input
+            .hover_item
+            .borrow()
+            .as_ref()
+            .is_some_and(|item| item.view().id() == 80);
+        let item8_events = item8_log.borrow().clone();
+        let last_kept = surface.input.last.get();
+        let last_pen_kept = surface.input.last_pen.get();
+        let hover_target_kept = surface
+            .input
+            .hover_target
+            .borrow()
+            .as_ref()
+            .is_some_and(|v| v.id() == 80);
+        let events_scoped: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+
+        reset(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(!v7_hovered, "window 7 HOVERED must clear on deactivation");
+        assert!(
+            link7_cleared,
+            "window 7 link_hovered must clear on deactivation"
+        );
+        assert!(
+            item7_cleared,
+            "window 7 hover_item must clear on deactivation"
+        );
+        assert_eq!(item7_events, vec![PointerKind::Leave]);
+        assert_eq!(last_after_7, None);
+        assert_eq!(last_pen_after_7, None);
+        assert!(hover_target_after_7);
+        assert!(!alt_after_7, "alt_combo must clear on deactivation");
+        assert!(!aux_after_7, "aux_clicks must be cancelled on deactivation");
+        let leave_summary: Vec<_> = events_after_7
+            .iter()
+            .map(|(id, kind, p)| {
+                let meta = match p {
+                    EventPayload::Mouse(e) => Some((
+                        e.page_position.x.0,
+                        e.page_position.y.0,
+                        e.pointer_type,
+                        e.pressure,
+                        e.tilt_x,
+                        e.tilt_y,
+                    )),
+                    _ => None,
+                };
+                (*id, *kind, meta)
+            })
+            .collect();
+        assert_eq!(
+            leave_summary,
+            vec![
+                (
+                    70,
+                    EventKind::MouseLeave,
+                    Some((20.0, 20.0, nsh_core::PointerType::Pen, 0.0, 3.0, -4.0)),
+                ),
+                (
+                    170,
+                    EventKind::MouseLeave,
+                    Some((20.0, 20.0, nsh_core::PointerType::Pen, 0.0, 3.0, -4.0)),
+                ),
+            ]
+        );
+        assert!(
+            v8_still_hovered,
+            "window 8 HOVERED must survive window 7 deactivation"
+        );
+        assert!(
+            link8_kept,
+            "window 8 link_hovered must survive window 7 deactivation"
+        );
+        assert!(
+            item8_kept,
+            "window 8 hover_item must survive window 7 deactivation"
+        );
+        assert!(item8_events.is_empty());
+        assert_eq!(last_kept, Some((8, 30.0, 30.0)));
+        assert_eq!(last_pen_kept, Some(win8_pen));
+        assert!(hover_target_kept);
+        assert_eq!(events_scoped, vec![(70, EventKind::MouseLeave)]);
+    }
+
+    #[test]
+    fn window_hidden_clears_window_hover_link_aux_last_and_alt_combo() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let _hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let win7 = crate::app_window::root_view(surface, 7).expect("window 7");
+        win7.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+
+        let v7 = hover_target(surface, &win7, 70);
+        let send_in_7 = |kind: PointerKind, x: f32, y: f32, button: u8, buttons: u8| {
+            let _guard = crate::app_window::enter(surface, 7);
+            pointer(
+                surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 1.0,
+                    modifiers: Modifiers::default(),
+                    clicks: 1,
+                },
+            );
+        };
+
+        send_in_7(PointerKind::Move, 25.0, 15.0, 0, 0);
+        hover_link(
+            surface,
+            Some((v7.clone(), test_link(170))),
+            (25.0, 15.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        send_in_7(PointerKind::Down, 25.0, 15.0, 2, 1 << 2);
+        surface.input.last_pen.set(Some(PenPointer {
+            pressure: Some(0.0),
+            tilt: (4.0, -2.0),
+        }));
+        surface.input.alt_combo.set(true);
+        let _ = surface.take_events();
+
+        window_hidden(surface, 7);
+
+        let hovered = v7.state().states & HOVERED != 0;
+        let link_cleared = surface.input.link_hovered.borrow().is_none();
+        let last = surface.input.last.get();
+        let last_pen = surface.input.last_pen.get();
+        let hover_target_cleared = surface.input.hover_target.borrow().is_none();
+        let alt = surface.input.alt_combo.get();
+        let events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        send_in_7(PointerKind::Up, 25.0, 15.0, 2, 0);
+        let aux = surface
+            .take_events()
+            .into_iter()
+            .any(|(_, k, _)| k == EventKind::AuxClick);
+
+        reset(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(!hovered, "HOVERED must clear when window hides");
+        assert!(link_cleared, "link_hovered must clear when window hides");
+        assert_eq!(last, None);
+        assert_eq!(last_pen, None);
+        assert!(hover_target_cleared);
+        assert!(!alt, "alt_combo must clear when window hides");
+        assert!(!aux, "aux_clicks must be cancelled when window hides");
+        assert_eq!(
+            events,
+            vec![(70, EventKind::MouseLeave), (170, EventKind::MouseLeave)]
+        );
+    }
+
+    #[test]
+    fn app_deactivated_clears_hover_across_main_and_secondary_roots() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let _hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let win7 = crate::app_window::root_view(surface, 7).expect("window 7");
+        win7.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+
+        let v_main = hover_target(surface, &surface.root, 10);
+        let v7 = hover_target(surface, &win7, 70);
+        let send_in =
+            |win: Option<NodeId>, kind: PointerKind, x: f32, y: f32, button: u8, buttons: u8| {
+                let _guard = win.and_then(|id| crate::app_window::enter(surface, id));
+                pointer(
+                    surface,
+                    PointerEvent {
+                        kind,
+                        x,
+                        y,
+                        button,
+                        buttons,
+                        pointer: 1,
+                        touch: false,
+                        pen: false,
+                        time: 1.0,
+                        modifiers: Modifiers::default(),
+                        clicks: 1,
+                    },
+                );
+            };
+
+        // Main root link hover + window_press + secondary root hover/last/aux/alt_combo.
+        send_in(None, PointerKind::Move, 10.0, 10.0, 0, 0);
+        send_in(None, PointerKind::Down, 10.0, 10.0, 2, 1 << 2);
+        send_in(Some(7), PointerKind::Move, 20.0, 20.0, 0, 0);
+        send_in(Some(7), PointerKind::Down, 20.0, 20.0, 2, 1 << 2);
+        surface.input.last_pen.set(Some(PenPointer {
+            pressure: Some(0.0),
+            tilt: (1.0, 2.0),
+        }));
+        surface.input.hovered.borrow_mut().push(v_main.clone());
+        set_state(surface, &v_main, HOVERED, true);
+        hover_link(
+            surface,
+            Some((v_main.clone(), test_link(110))),
+            (10.0, 10.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        crate::chrome::set_window_press_for_test(surface, v_main.clone());
+        surface.input.alt_combo.set(true);
+        let _ = surface.take_events();
+
+        app_deactivated(surface);
+
+        let main_hovered_1 = v_main.state().states & HOVERED != 0;
+        let win7_hovered_1 = v7.state().states & HOVERED != 0;
+        let main_link_cleared = surface.input.link_hovered.borrow().is_none();
+        let last_1 = surface.input.last.get();
+        let last_pen_1 = surface.input.last_pen.get();
+        let hover_target_1 = surface.input.hover_target.borrow().is_none();
+        let window_press_cleared = surface.input.window_press.borrow().is_none();
+        let alt_1 = surface.input.alt_combo.get();
+        let events_1: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+        send_in(None, PointerKind::Up, 10.0, 10.0, 2, 0);
+        send_in(Some(7), PointerKind::Up, 20.0, 20.0, 2, 0);
+        let aux_1 = surface
+            .take_events()
+            .into_iter()
+            .any(|(_, k, _)| k == EventKind::AuxClick);
+
+        // Also confirm secondary root link hover clears when app deactivates.
+        send_in(Some(7), PointerKind::Move, 15.0, 25.0, 0, 0);
+        hover_link(
+            surface,
+            Some((v7.clone(), test_link(170))),
+            (15.0, 25.0),
+            Modifiers::default(),
+            None,
+            None,
+            false,
+        );
+        let _ = surface.take_events();
+
+        app_deactivated(surface);
+
+        let win7_hovered_2 = v7.state().states & HOVERED != 0;
+        let win7_link_cleared = surface.input.link_hovered.borrow().is_none();
+        let events_2: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, _)| (id, kind))
+            .collect();
+
+        reset(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(
+            !main_hovered_1,
+            "main root HOVERED must clear on app deactivation"
+        );
+        assert!(
+            !win7_hovered_1,
+            "secondary root HOVERED must clear on app deactivation"
+        );
+        assert!(
+            main_link_cleared,
+            "main root link_hovered must clear on app deactivation"
+        );
+        assert_eq!(last_1, None);
+        assert_eq!(last_pen_1, None);
+        assert!(hover_target_1);
+        assert!(
+            window_press_cleared,
+            "window_press must clear on app deactivation"
+        );
+        assert!(!alt_1, "alt_combo must clear on app deactivation");
+        assert!(
+            !aux_1,
+            "aux_clicks must be cancelled across roots on app deactivation"
+        );
+        assert_eq!(
+            events_1,
+            vec![
+                (10, EventKind::MouseLeave),
+                (110, EventKind::MouseLeave),
+                (70, EventKind::MouseLeave),
+            ]
+        );
+        assert!(!win7_hovered_2);
+        assert!(win7_link_cleared);
+        assert_eq!(
+            events_2,
+            vec![(70, EventKind::MouseLeave), (170, EventKind::MouseLeave)]
+        );
+    }
+
+    struct PointerMetaItem {
+        raw: bool,
+        events: Rc<RefCell<Vec<ItemPointer>>>,
+    }
+
+    impl Hosted for PointerMetaItem {
+        fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+        fn raw(&self) -> bool {
+            self.raw
+        }
+
+        fn pointer(&self, event: &ItemPointer) -> bool {
+            self.events.borrow_mut().push(*event);
+            true
+        }
+    }
+
+    #[test]
+    fn hosted_item_receives_real_pointer_metadata_for_mouse_touch_and_pen() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let host = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 100.0, 100.0),
+        );
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let item: Rc<dyn Hosted> = Rc::new(PointerMetaItem {
+            raw: false,
+            events: log.clone(),
+        });
+        host.set_native(&item, rect(0.0, 0.0, 100.0, 100.0));
+
+        let send = |kind, x, y, button, buttons, pointer_id, touch, pen| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button,
+                    buttons,
+                    pointer: pointer_id,
+                    touch,
+                    pen,
+                    time: 1.0,
+                    modifiers: Modifiers::default(),
+                    clicks: 1,
+                },
+            );
+        };
+        let summary = || -> Vec<(PointerKind, u8, u32, bool, bool)> {
+            log.borrow_mut()
+                .drain(..)
+                .map(|e| (e.kind, e.button, e.pointer, e.touch, e.pen))
+                .collect()
+        };
+
+        // Mouse left press -> drag -> release.
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 1, false, false);
+        send(PointerKind::Move, 30.0, 25.0, 0, 1, 1, false, false);
+        send(PointerKind::Up, 30.0, 25.0, 0, 0, 1, false, false);
+        assert_eq!(
+            summary(),
+            vec![
+                (PointerKind::Down, 0, 1, false, false),
+                (PointerKind::Move, 0, 1, false, false),
+                (PointerKind::Up, 0, 1, false, false),
+            ]
+        );
+
+        // Touch contact press -> move -> release, multi-touch ids, and cancel.
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 42, true, false);
+        send(PointerKind::Move, 35.0, 25.0, 0, 1, 42, true, false);
+        send(PointerKind::Up, 35.0, 25.0, 0, 0, 42, true, false);
+        assert_eq!(
+            summary(),
+            vec![
+                (PointerKind::Down, 0, 42, true, false),
+                (PointerKind::Move, 0, 42, true, false),
+                (PointerKind::Up, 0, 42, true, false),
+            ]
+        );
+
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 42, true, false);
+        send(PointerKind::Down, 40.0, 40.0, 0, 1, 43, true, false);
+        send(PointerKind::Cancel, 20.0, 20.0, 0, 0, 42, true, false);
+        send(PointerKind::Up, 40.0, 40.0, 0, 0, 43, true, false);
+        assert_eq!(
+            summary(),
+            vec![
+                (PointerKind::Down, 0, 42, true, false),
+                (PointerKind::Down, 0, 43, true, false),
+                (PointerKind::Cancel, 0, 42, true, false),
+                (PointerKind::Up, 0, 43, true, false),
+            ]
+        );
+
+        // Pen press -> move -> release and cancel.
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 55, false, true);
+        send(PointerKind::Move, 30.0, 25.0, 0, 1, 55, false, true);
+        send(PointerKind::Up, 30.0, 25.0, 0, 0, 55, false, true);
+        assert_eq!(
+            summary(),
+            vec![
+                (PointerKind::Down, 0, 55, false, true),
+                (PointerKind::Move, 0, 55, false, true),
+                (PointerKind::Up, 0, 55, false, true),
+            ]
+        );
+
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 55, false, true);
+        send(PointerKind::Cancel, 20.0, 20.0, 0, 0, 55, false, true);
+        assert_eq!(
+            summary(),
+            vec![
+                (PointerKind::Down, 0, 55, false, true),
+                (PointerKind::Cancel, 0, 55, false, true),
+            ]
+        );
+
+        // Removing the hosted view while a touch is active cancels with its metadata.
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 44, true, false);
+        let _ = summary();
+        removed(&surface, &host);
+        assert_eq!(summary(), vec![(PointerKind::Cancel, 0, 44, true, false)]);
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn hosted_item_pen_hover_and_leave_preserve_pointer_metadata() {
+        use nsh_core::{MountBatch, MountItem};
+
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 200.0);
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(0.0, 0.0, 100.0, 100.0),
+                },
+            ],
+        });
+        let host = surface.view(2).unwrap();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let item: Rc<dyn Hosted> = Rc::new(PointerMetaItem {
+            raw: true,
+            events: log.clone(),
+        });
+        host.set_native(&item, rect(0.0, 0.0, 100.0, 100.0));
+
+        let send = |kind, x, y, pointer_id, pen| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button: 0,
+                    buttons: 0,
+                    pointer: pointer_id,
+                    touch: false,
+                    pen,
+                    time: 1.0,
+                    modifiers: Modifiers::default(),
+                    clicks: 0,
+                },
+            );
+        };
+        let summary = || -> Vec<(PointerKind, u8, u32, bool, bool)> {
+            log.borrow_mut()
+                .drain(..)
+                .map(|e| (e.kind, e.button, e.pointer, e.touch, e.pen))
+                .collect()
+        };
+
+        // 1. Pen hovering over a `raw() == true` item and moving off preserves pen metadata.
+        send(PointerKind::Move, 20.0, 20.0, 55, true);
+        send(PointerKind::Move, 150.0, 20.0, 55, true);
+        assert_eq!(
+            summary(),
+            vec![
+                (PointerKind::Move, 0, 55, false, true),
+                (PointerKind::Leave, 0, 55, false, true),
+            ]
+        );
+
+        // 2. Pen leaving the window (`clear_root_pointer`) sends Leave with the pen's metadata.
+        send(PointerKind::Move, 20.0, 20.0, 55, true);
+        send(PointerKind::Leave, -1.0, -1.0, 55, true);
+        assert_eq!(
+            summary(),
+            vec![
+                (PointerKind::Move, 0, 55, false, true),
+                (PointerKind::Leave, 0, 55, false, true),
+            ]
+        );
+
+        // 3. Mouse moving off after a pen hovered still leaves with the pen's key.
+        send(PointerKind::Move, 20.0, 20.0, 55, true);
+        send(PointerKind::Move, 150.0, 20.0, 1, false);
+        assert_eq!(
+            summary(),
+            vec![
+                (PointerKind::Move, 0, 55, false, true),
+                (PointerKind::Leave, 0, 55, false, true),
+            ]
+        );
+
+        // 4. Content-driven repick under a resting pen delivers Move and later Leave with pen metadata.
+        send(PointerKind::Move, 150.0, 20.0, 55, true);
+        assert!(summary().is_empty());
+        surface.apply_for_test(&MountBatch {
+            items: vec![MountItem::Frame {
+                id: 2,
+                frame: rect(120.0, 0.0, 100.0, 100.0),
+            }],
+        });
+        assert!(surface.input.repick.get());
+        pump_messages();
+        assert_eq!(summary(), vec![(PointerKind::Move, 0, 55, false, true)]);
+        send(PointerKind::Leave, -1.0, -1.0, 55, true);
+        assert_eq!(summary(), vec![(PointerKind::Leave, 0, 55, false, true)]);
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn native_component_button_only_populates_for_mouse_presses() {
+        use crate::native::{NativeComponent, Pointer as NativePointer, PointerKind as NativeKind};
+
+        struct RecordingComponent(Rc<RefCell<Vec<NativePointer>>>);
+
+        impl NativeComponent for RecordingComponent {
+            fn set_prop(&mut self, _: &str, _: Option<&serde_json::Value>) {}
+
+            fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
+                (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)
+            }
+
+            fn pointer(&mut self, event: &NativePointer) -> bool {
+                self.0.borrow_mut().push(*event);
+                true
+            }
+        }
+
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let host = view(
+            &surface.root,
+            2,
+            ViewKind::Native,
+            rect(0.0, 0.0, 100.0, 100.0),
+        );
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let item =
+            crate::native::component_item_for_test(Box::new(RecordingComponent(log.clone())));
+        host.set_native(&item, rect(0.0, 0.0, 100.0, 100.0));
+
+        let send = |kind, x, y, button, buttons, pointer_id, touch, pen| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button,
+                    buttons,
+                    pointer: pointer_id,
+                    touch,
+                    pen,
+                    time: 1.0,
+                    modifiers: Modifiers::default(),
+                    clicks: 1,
+                },
+            );
+        };
+        let summary = || -> Vec<(NativeKind, Option<MouseButton>)> {
+            log.borrow_mut()
+                .drain(..)
+                .map(|e| (e.kind, e.button))
+                .collect()
+        };
+
+        // Mouse left press: Down and Up carry Left, Move carries None.
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 1, false, false);
+        send(PointerKind::Move, 30.0, 20.0, 0, 1, 1, false, false);
+        send(PointerKind::Up, 30.0, 20.0, 0, 0, 1, false, false);
+        assert_eq!(
+            summary(),
+            vec![
+                (NativeKind::Down, Some(MouseButton::Left)),
+                (NativeKind::Move, None),
+                (NativeKind::Up, Some(MouseButton::Left)),
+            ]
+        );
+
+        // Touch press: Down, Move and Up must report button == None.
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 42, true, false);
+        send(PointerKind::Move, 30.0, 20.0, 0, 1, 42, true, false);
+        send(PointerKind::Up, 30.0, 20.0, 0, 0, 42, true, false);
+        assert_eq!(
+            summary(),
+            vec![
+                (NativeKind::Down, None),
+                (NativeKind::Move, None),
+                (NativeKind::Up, None),
+            ]
+        );
+
+        // Pen press: Down, Move, Up and Cancel must report button == None.
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 55, false, true);
+        send(PointerKind::Move, 30.0, 20.0, 0, 1, 55, false, true);
+        send(PointerKind::Up, 30.0, 20.0, 0, 0, 55, false, true);
+        assert_eq!(
+            summary(),
+            vec![
+                (NativeKind::Down, None),
+                (NativeKind::Move, None),
+                (NativeKind::Up, None),
+            ]
+        );
+
+        send(PointerKind::Down, 20.0, 20.0, 0, 1, 55, false, true);
+        send(PointerKind::Cancel, 20.0, 20.0, 0, 0, 55, false, true);
+        assert_eq!(
+            summary(),
+            vec![(NativeKind::Down, None), (NativeKind::Cancel, None)]
+        );
+
         reset(&surface);
     }
 }

@@ -545,6 +545,9 @@ const folded = new Map<string, EditorFoldRange[]>();
 <Button onPress={() => editor.foldLevel(2)}><Text>Fold the methods</Text></Button>
 ```
 
+Call `setFolds(ranges)` right after setting `value` to restore folds in the new text’s first frame.
+Pass an empty array to clear the folds. Call `revealLineAtTop(line)` to restore the top line.
+
 ## Breakpoints and context menus
 
 A press on a line number reports `onLineNumberPress({ line })`, the place for a breakpoint the app draws as a decoration.
@@ -595,7 +598,7 @@ it near the bottom of the window):
   trigger `"invoked"`.
 - The app answers with `presentCompletions(event.id, items)`. Each item is a language server's `CompletionItem` shape:
   `label`, and optionally `kind` (`"function"`, `"variable"`, `"class"`, ...), `detail`, `documentation`,
-  `insertText`, `filterText`, `sortText` and `range`. The answer to the latest request shows; an earlier one, or one
+  `insertText`, `filterText`, `sortText`, `range` and `additionalTextEdits`. The answer to the latest request shows; an earlier one, or one
   for a word the caret has left, is set aside.
 - Typing on filters the list in place: the query matches each item's `filterText` (else its label) as letters in
   order, in any case, words starting with the query first, then the closest matches, then by `sortText`. The matched
@@ -607,6 +610,12 @@ it near the bottom of the window):
 - Accepting replaces the item's `range` (else the query) with its `insertText` (else its label), as one step undo
   takes back, at the caret and at every other caret with the same text before it, and reports
   `onCompletionAccept({ item })`.
+- To add an import with a completion, put the replacements in `additionalTextEdits`. Each entry has the same
+  `{ range, text }` shape as `edit`. Use positions in the document at request time. The editor applies the extra
+  edits once across all carets. One Undo restores the original text and selections. All ranges must be valid,
+  disjoint and start at different positions. Otherwise the editor dismisses the item without changing the text
+  or firing `onCompletionAccept`. Typing filters these items in place. The editor shifts the ranges to follow what
+  you type and cancels acceptance if you edit inside an extra replacement.
 - An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
   `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
   `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its
@@ -727,6 +736,18 @@ app sizes it, and `scrollBeyondLastLine` lets the text scroll on past its last l
 default), not at all (`false`) or a number of rows. As the caret moves, `cursorSurroundingLines` rows stay in view
 around it. Dragging a selection past the editor's edges scrolls on, faster the farther out the pointer goes.
 
+`revealLineAtTop(line)` puts the zero-based line at the top. A hidden line puts the first line of its fold at the
+top. The editor clamps the position to the scroll range. The line stays at the top as layout settles, until the text
+changes or the reader or app scrolls.
+
+```tsx
+function openFile(file: { text: string; folds?: EditorFoldRange[]; line?: number }) {
+  value.set(file.text);
+  editor.setFolds(file.folds ?? []);
+  editor.revealLineAtTop(file.line ?? 0);
+}
+```
+
 In a container with rounded corners, or under bars floating over the editor, `scrollbarInset` keeps the scroll bars
 that far from the editor's edges, as a [scroll view's](./scroll.md) does; the text still scrolls under them. The
 vertical bar and the overview ruler keep within its top, bottom and right, the horizontal bar (without `softWrap`)
@@ -802,6 +823,7 @@ last one called wins, and `setScrollOffset` drops a waiting one.
 | `folds()` | `Promise<EditorFoldRange[]>`: the folded ranges, nested ones included. |
 | `setFolds(folds)` | Folds exactly `folds`. |
 | `scrollToLine(line)` | Scrolls line `line` into view, unfolding what hides it. |
+| `revealLineAtTop(line)` | Places line `line` at the top. |
 | `canUndo()`, `canRedo()` | `Promise<boolean>`: whether there is an edit to take back, or to do again. |
 | `caretBounds()` | `Promise<EditorBounds \| null>`: the primary caret's box, `{ bounds, pageBounds }`, in the editor (its scrolling applied) and in the root view; `null` before the editor is laid out. |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`: the boxes of `range`, one per row it covers. |

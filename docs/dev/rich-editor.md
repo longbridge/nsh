@@ -26,8 +26,19 @@ what is ported. A module ported from one names its source in its module doc; kee
 | `details` | a foldable block (`details`): Tiptap's `details` / `detailsSummary` / `detailsContent`, the summary a block edited in place, the fold kept by the view (`extensions::kit::details_kit`, not in the starter) |
 | `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
 
+The starter schema requires a paragraph at the start of each list item. When the reader fills in an empty
+paragraph before another block, the writer puts that block on the indented line immediately below the marker.
+A blank line there would end the item.
+
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
 and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
+
+The Markdown writer uses backtick fences for code blocks. When a language contains a backtick, the writer uses
+character references to keep the language in one token without changing the fence or the code.
+
+At the start of a paragraph line, the writer encodes the first space or tab as `&#32;` or `&#9;`.
+The reference prevents Markdown from consuming the indentation or starting a new block. The same rule
+applies after soft and hard breaks and to inline content copied as Markdown. Code keeps its literal text.
 
 ## Documents defined by the schema
 
@@ -36,6 +47,11 @@ The kernel knows no node or mark by name. A document's types, their content (`"p
 are the schema's, written in Rust (`SchemaSpec`) or JSON (`SchemaSpec::from_json`). The first block type is the
 default one (what `Enter` creates, what fills required content). `starter` is a schema like any app's, not a part of
 the kernel; formats and commands take type names or types as parameters.
+
+When bold and italic start together, the Markdown writer opens the longer run first within the enclosing
+marks and keeps schema order for ties. Closing both and reopening bold would write `*****`, which can leave
+literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
+internal space or tab inside the reopened emphasis.
 
 ## Steps and transactions
 
@@ -57,7 +73,12 @@ keystroke, a paste, a command, an IME commit. `EditorState::apply_transaction` a
 Positions are ProseMirror's linear positions: a text counts its length, a leaf node one, a node with content its two
 boundaries. Text lengths are UTF-16 code units, as the platforms' text systems and JS count them (texts are stored as
 UTF-8; `model::utf16_to_byte` converts). Commands and the view move by grapheme clusters, never inside one, and never
-split a surrogate pair. A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
+split a surrogate pair. An exception is a Backspace key in a script typed a code point per key (Hebrew,
+Arabic, the Indic scripts from Devanagari to Sinhala, Thai, Lao, Tibetan, Myanmar, Khmer): it takes the
+code point before the caret alone (a vowel sign, a virama, the last letter of a conjunct) and leaves the
+rest of the cluster (`backspace_code_point`). What it leaves of a conjunct can join the consonant after the
+caret, and the caret is then inside that cluster. A deletion replayed from the sink still takes whole
+clusters. A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
 line wrap or a bidi boundary the caret shows. Positions shift with every change: anything that must outlive edits
 (comments, anchors, collaboration) keeps an id in a node's attributes or a mark, never a position, or maps its
 positions through each transaction's `mapping`.

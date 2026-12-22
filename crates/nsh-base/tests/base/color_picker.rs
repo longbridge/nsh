@@ -1613,3 +1613,98 @@ fn terminal_color_area_and_slider_cancel_drag_and_drop_focus_when_disabled() {
     app.wait_for("text:OuterKeys [right, end]").unwrap();
     assert_eq!(ends(app.screen()).len(), 3);
 }
+
+#[component]
+fn StackedBorderedSwatches() -> impl IntoElement {
+    const IDS: [&str; 6] = [
+        "swatch-0", "swatch-1", "swatch-2", "swatch-3", "swatch-4", "swatch-5",
+    ];
+    let mut col = view().pl(px(10.2)).pt(px(10.0)).gap_3();
+    for (i, id) in IDS.into_iter().enumerate() {
+        let swatch = color_swatch()
+            .test_id(id)
+            .color(Some(rgb(0x268bd2).into()))
+            .size(px(26.0))
+            .rounded(px([13.0, 4.0, 0.0][i % 3]))
+            .border_1()
+            .border_color(rgb(0x93a1a1));
+        let swatch = if i % 2 == 0 {
+            swatch.checkerboard_color(Some(rgb(0xcccccc).into()))
+        } else {
+            swatch
+        };
+        col = col.child(swatch);
+    }
+    col
+}
+
+#[test]
+fn bordered_swatches_at_fractional_pixel_ratio_fill_flush_to_the_snapped_border() {
+    for ratio in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<StackedBorderedSwatches>())
+        };
+        config.environment.pixel_ratio = ratio;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.wait_for("id:swatch-5").unwrap();
+        app.settle();
+
+        let screen = app.screen();
+        let nodes = screen.layout_nodes();
+        let expected_px = if ratio == 2.0 { 2.0 } else { 1.0 };
+        for i in 0..6 {
+            let selector = format!("id:swatch-{i}");
+            let id = screen.id(&selector).unwrap();
+            let parent = nodes.iter().find(|n| n.id == id).unwrap().bounds;
+            let fill = nodes
+                .iter()
+                .filter(|n| n.parent == id)
+                .find(|n| {
+                    screen
+                        .view_style(&format!("view:{}", n.id))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.background_color == Some(0x268bd2ff))
+                })
+                .expect("inset fill child");
+            // An inset rectangle clipped only at the host's outer radius
+            // shows four flat chords through a translucent border.
+            let inner = px(([13.0, 4.0, 0.0][i % 3] - expected_px / ratio).max(0.0));
+            assert_eq!(fill.corners, [inner; 4], "{selector} fill at {ratio}");
+            if i % 2 == 0 {
+                let board = nodes
+                    .iter()
+                    .find(|n| n.parent == id && n.kind == nsh_core::ViewKind::Canvas)
+                    .expect("checkerboard");
+                assert!(board.clips);
+                assert_eq!(
+                    board.corners, [inner; 4],
+                    "{selector} checkerboard at {ratio}"
+                );
+            }
+            let child = fill.bounds;
+            for (edge, actual) in [
+                ("left", (child.origin.x.0 - parent.origin.x.0) * ratio),
+                ("top", (child.origin.y.0 - parent.origin.y.0) * ratio),
+                (
+                    "right",
+                    ((parent.origin.x.0 + parent.size.width.0)
+                        - (child.origin.x.0 + child.size.width.0))
+                        * ratio,
+                ),
+                (
+                    "bottom",
+                    ((parent.origin.y.0 + parent.size.height.0)
+                        - (child.origin.y.0 + child.size.height.0))
+                        * ratio,
+                ),
+            ] {
+                assert!(
+                    (actual - expected_px).abs() < 1.0e-2,
+                    "{selector} at ratio {ratio}: {edge} inset is {actual} px, expected {expected_px} px"
+                );
+            }
+        }
+    }
+}

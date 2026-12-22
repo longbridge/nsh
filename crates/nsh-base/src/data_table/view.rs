@@ -233,7 +233,13 @@ fn column_parts<E: Element>(
 pub(crate) fn render(dt: Dt) -> impl IntoElement {
     let props = dt.props;
     let layout = dt.clone();
-    let custom_cell = computed(move || props.render_cell.with(Option::is_some));
+    // A table renderer or a column's own: cells may be drawn by the app.
+    let custom_cell = computed(move || {
+        props.render_cell.with(Option::is_some)
+            || props
+                .columns
+                .with(|columns| columns.iter().any(|c| c.render_cell.is_some()))
+    });
     let custom_head = computed(move || props.render_header_cell.with(Option::is_some));
     // Which of the desktops' horizontal bar and the table's horizontal
     // scroll view the user moves, shared so the other follows without
@@ -1449,9 +1455,50 @@ fn next_cell_key() -> u64 {
     })
 }
 
-/// A cell of `row`: drawn by `renderCell` when it is given the hash of the
-/// row's fields (`body_row`), else its text.
+/// A cell of `row`, drawn by its column's `renderCell`, else the table's,
+/// else shown as native text. A recycled slot follows its current column.
+/// Tables without a renderer keep the native path without this binding.
 fn cell(
+    dt: Dt,
+    row: Memo<Option<usize>>,
+    def: Memo<Option<usize>>,
+    which: Region,
+    w: Windows,
+    row_hash: Option<Memo<u64>>,
+) -> impl IntoElement {
+    let Some(row_hash) = row_hash else {
+        return cell_content(dt, row, def, which, w, None).into_element();
+    };
+    let custom = {
+        let dt = dt.clone();
+        let props = dt.props;
+        computed(move || {
+            if props.render_cell.with(Option::is_some) {
+                return def.get().is_some();
+            }
+            dt.layout_rev.get();
+            def.get().is_some_and(|def| {
+                dt.st
+                    .borrow()
+                    .defs
+                    .get(def)
+                    .is_some_and(|column| column.render_cell.is_some())
+            })
+        })
+    };
+    let native_dt = dt.clone();
+    when(
+        move || custom.get(),
+        move || cell_content(dt.clone(), row, def, which, w, Some(row_hash)),
+    )
+    .otherwise(move || cell_content(native_dt.clone(), row, def, which, w, None))
+    .into_element()
+}
+
+/// A cell of `row`: drawn by `renderCell` when it is given the hash of the
+/// row's fields (`body_row`), else its native text. Only the custom path
+/// registers a view for forwarded presses and hovers.
+fn cell_content(
     dt: Dt,
     row: Memo<Option<usize>>,
     def: Memo<Option<usize>>,
@@ -1590,8 +1637,15 @@ fn cell(
         // row past that text.
         let key: SharedString = format!("cell:{}", next_cell_key()).into();
         Renderer::render_into(el, move || {
-            let render = props.render_cell.get()?;
             let (row, def) = (row.get()?, def.get()?);
+            render_dt.layout_rev.get();
+            let own = render_dt
+                .st
+                .borrow()
+                .defs
+                .get(def)
+                .and_then(|column| column.render_cell.clone());
+            let render = own.or_else(|| props.render_cell.get())?;
             let value = {
                 render_dt.data_rev.get();
                 let st = render_dt.st.borrow();
@@ -1615,7 +1669,7 @@ fn cell(
         let text_dt = dt;
         let line_dt = text_dt.clone();
         let label = text(move || match (row.get(), def.get()) {
-            (Some(row), Some(def)) => text_dt.cell_text(row, def),
+            (Some(row), Some(def)) => text_dt.display_cell_text(row, def),
             _ => SharedString::default(),
         })
         .number_of_lines(1)
@@ -1886,7 +1940,30 @@ fn header_row(
             each(
                 list,
                 |def: &usize| *def,
-                move |def, _| title(titles_dt.clone(), def.get_untracked(), which, w, custom),
+                move |def, _| {
+                    let def = def.get_untracked();
+                    // The same definition index can name a different column
+                    // after a columns update. The title and its controls
+                    // capture these fields when built, not on every layout.
+                    let dt = titles_dt.clone();
+                    let identity = computed(move || {
+                        dt.layout_rev.get();
+                        dt.st.borrow().defs.get(def).map(|c| {
+                            (
+                                c.key.clone(),
+                                c.title.clone(),
+                                c.align,
+                                c.sortable,
+                                c.resizable,
+                            )
+                        })
+                    });
+                    let dt = titles_dt.clone();
+                    dynamic(move || {
+                        identity.get()?;
+                        Some(title(dt.clone(), def, which, w, custom))
+                    })
+                },
             )
         }))
 }
