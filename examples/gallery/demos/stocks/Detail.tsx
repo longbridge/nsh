@@ -288,41 +288,13 @@ function Ranges(props: { market: Market; stock: Stock }) {
   );
 }
 
-/** Pauses and resumes the market. */
-function PauseButton(props: { market: Market }) {
-  const pause = () => (props.market.running() ? props.market.stop() : props.market.start());
-  if (terminal) {
-    return <Button label={props.market.running() ? "Pause" : "Resume"} accessibilityLabel={props.market.running() ? "Pause the market" : "Resume the market"} variant="secondary" onPress={pause} />;
-  }
-  return (
-    <Press
-      onPress={() => (props.market.running() ? props.market.stop() : props.market.start())}
-      hitSlop={6}
-      accessibilityLabel={props.market.running() ? "Pause the market" : "Resume the market"}
-      hoverStyle={props.market.running() ? finish.hover : { opacity: 0.94 }}
-      style={{
-        width: 32,
-        height: 32,
-        borderRadius: 16,
-        alignItems: "center",
-        justifyContent: "center",
-        borderWidth: 1,
-        ...(props.market.running() ? finish.pill : finish.accent),
-      }}
-    >
-      <Icon name={props.market.running() ? "pause" : "play"} size={13} tint={props.market.running() ? colors.muted : colors.onAccent} />
-    </Press>
-  );
-}
-
-/** A stock, pushed: its view under a header with the pause button. */
+/** A stock, pushed: its view under a header. */
 export function Detail(props: { market: Market; stock: Stock }) {
   return (
     <NavPage
       title={props.stock.code}
       {...header}
-      headerRight={<PauseButton market={props.market} />}
-      header={<PageHeader title={props.stock.code} right={<PauseButton market={props.market} />} />}
+      header={<PageHeader title={props.stock.code} />}
     >
       <StockView market={props.market} stock={props.stock} />
     </NavPage>
@@ -333,7 +305,7 @@ export function Detail(props: { market: Market; stock: Stock }) {
  * A stock: quote and chart on the first screen, then the book, depth, the
  * tape, the flow and the ranges, all live. Buy / Sell at the bottom open
  * the order ticket in a sheet. `wide` (the desktop layout, beside the
- * watchlist, whose strip has the pause button) heads it with the code,
+ * watchlist) heads it with the code,
  * draws the chart taller and, while `split` holds, puts the book, the
  * tape, depth and flow in a column right of the quote, chart and ranges;
  * while `pair` holds, the ranges over the depth and the book share a row.
