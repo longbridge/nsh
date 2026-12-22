@@ -838,7 +838,7 @@ fn over_input(area: &UIView, at: CGPoint) -> bool {
 }
 
 /// Whether `recognizer` is a scroll view's drag.
-fn is_scroll_pan(recognizer: &UIGestureRecognizer) -> bool {
+pub(crate) fn is_scroll_pan(recognizer: &UIGestureRecognizer) -> bool {
     recognizer.isKindOfClass(UIPanGestureRecognizer::class())
         && recognizer
             .view()

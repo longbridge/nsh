@@ -196,7 +196,7 @@ final class HeroFlight {
                     || (parent instanceof ViewGroup && ((ViewGroup) parent).getClipChildren())) {
                 if (!shown.intersect(0, 0, v.getWidth(), v.getHeight())) return false;
             }
-            Matrix m = v.getMatrix();
+            Matrix m = Skew.matrix(v);
             if (!m.isIdentity()) {
                 m.mapRect(bounds);
                 m.mapRect(shown);

@@ -1723,8 +1723,9 @@ impl IDWriteInlineObject_Impl for Placeholder_Impl {
 
 // --- The engine ---------------------------------------------------------------------------
 
-/// A span's line box: its primary font's ascent and descent (points) and
-/// its `lineHeight` (0: the font's).
+/// A span's line box: its primary font's ascent and descent (points),
+/// its `lineHeight` (0: the font's), and its `verticalAlign` baseline shift
+/// (points; positive raises).
 #[derive(Debug, Clone, Copy)]
 struct SpanBox {
     start: u32,
@@ -1732,14 +1733,22 @@ struct SpanBox {
     ascent: f32,
     descent: f32,
     line_height: f32,
+    baseline_shift: f32,
 }
 
 impl SpanBox {
-    /// Its extent above and below the baseline: the font's, with an
-    /// explicit line height spread evenly above and below (as Pango and
-    /// CSS do).
+    /// Its extent above and below the baseline: the font's, shifted by
+    /// `baseline_shift` when non-zero (matching CoreText and Android so a
+    /// small shifted span keeps a fixed `lineHeight` when it fits), else
+    /// with an explicit line height spread evenly above and below (as Pango
+    /// and CSS do).
     fn extents(&self) -> (f32, f32) {
-        if self.line_height > 0.0 {
+        if self.baseline_shift != 0.0 {
+            (
+                (self.ascent + self.baseline_shift).max(0.0),
+                (self.descent - self.baseline_shift).max(0.0),
+            )
+        } else if self.line_height > 0.0 {
             let half = (self.line_height - self.ascent - self.descent) / 2.0;
             (self.ascent + half, self.descent + half)
         } else {
@@ -1782,6 +1791,20 @@ struct Cut {
     pieces: Vec<Piece>,
     /// Its text.
     text: Vec<u16>,
+    /// Original UTF-16 offset where this cut begins (`0` for whole-layout cuts).
+    origin: u32,
+    /// The synthetic ellipsis's laid-out UTF-16 offset and baseline shift.
+    ellipsis: Option<(u32, f32)>,
+}
+
+/// Result of cutting a text for an ellipsis.
+enum LastLineCut {
+    /// `head` / `middle` cut replacing only the last visible line, plus the
+    /// line-box metrics of the ellipsis style.
+    Last(Cut, SpanBox),
+    /// Paragraph-end tail fallback replacing the whole layout (`None` when
+    /// only measuring).
+    Whole(Option<Cut>),
 }
 
 /// The paragraphs of `text` as `(start, content end, end)` UTF-16 ranges:
@@ -1921,14 +1944,14 @@ fn indented(text: &[u16], indent: f32) -> Indented {
     }
 }
 
-/// The original offset of each offset of a layout made of `pieces`: each
-/// piece's own offsets, and the character before it for what stands
-/// between pieces (a margin's paragraph starts right after it, and an
-/// ellipsis stands for the first character it cuts), as [`from_cut`].
-fn offset_map(pieces: &[Piece], len: usize) -> Vec<u32> {
-    let mut map = vec![0u32; len + 1];
+/// The original offset of each offset of a layout made of `pieces` starting
+/// at `origin`: each piece's own offsets, and the character before it for what
+/// stands between pieces (a margin's paragraph starts right after it, and an
+/// ellipsis stands for the first character it cuts), as [`from_cut_from`].
+fn offset_map_from(pieces: &[Piece], len: usize, origin: u32) -> Vec<u32> {
+    let mut map = vec![origin; len + 1];
     let mut next = 0usize;
-    let mut before = 0u32;
+    let mut before = origin;
     for &(s, e, at) in pieces {
         let (s, e, at) = (s as usize, e as usize, at as usize);
         map[next..at].fill(before);
@@ -1940,6 +1963,41 @@ fn offset_map(pieces: &[Piece], len: usize) -> Vec<u32> {
     }
     map[next.min(len)..].fill(before);
     map
+}
+
+/// The original offset of each offset of a layout made of `pieces`: each
+/// piece's own offsets, and the character before it for what stands
+/// between pieces (a margin's paragraph starts right after it, and an
+/// ellipsis stands for the first character it cuts), as [`from_cut`].
+fn offset_map(pieces: &[Piece], len: usize) -> Vec<u32> {
+    offset_map_from(pieces, len, 0)
+}
+
+/// True for paragraph separators handled by [`paragraphs`] and last-line cuts.
+fn is_para_sep(unit: u16) -> bool {
+    matches!(unit, 0x0A | 0x0D | 0x2029)
+}
+
+/// Cluster-safe UTF-16 boundaries in `units`, offset by `start`, keeping
+/// surrogate pairs and emoji sequences intact.
+fn cluster_bounds(units: &[u16], start: u32) -> Vec<u32> {
+    let mut bounds = Vec::with_capacity(units.len() + 1);
+    let mut i = 0usize;
+    while i < units.len() {
+        bounds.push(start + i as u32);
+        let (len, _) = emoji_cluster_utf16(&units[i..]);
+        i += len.max(1);
+    }
+    bounds.push(start + units.len() as u32);
+    bounds
+}
+
+/// True when `metrics` (the first `shown` lines of a layout with `total` lines)
+/// need truncation on the last visible line.
+fn needs_cut(metrics: &[DWRITE_LINE_METRICS], total: usize) -> bool {
+    metrics
+        .last()
+        .is_some_and(|last| total > metrics.len() || last.isTrimmed.as_bool())
 }
 
 /// True for the characters that end a line (DirectWrite gives them
@@ -2156,7 +2214,7 @@ pub struct Prepared {
     attachments: Vec<AttachmentBox>,
     no_wrap: bool,
     max_lines: u32,
-    /// `head` / `middle` ellipses are made by cutting the text (one line).
+    /// `head` / `middle` ellipses are made by cutting the last visible line.
     cut: bool,
     /// The content, kept to build DirectWrite state lazily on demand (and
     /// rebuild after `layout` releases it, e.g. on resize) and for cut layouts.
@@ -2341,6 +2399,15 @@ fn span_at(spans: &[TextSpan], index: u32) -> usize {
         .min(spans.len().saturating_sub(1))
 }
 
+/// The baseline shift (points; positive raises) of the span containing the
+/// UTF-16 offset `index` (the last one past the end).
+fn span_shift(spans: &[SpanBox], index: u32) -> f32 {
+    let i = spans
+        .partition_point(|s| s.end <= index)
+        .min(spans.len().saturating_sub(1));
+    spans.get(i).map_or(0.0, |s| s.baseline_shift)
+}
+
 /// Where the original offset `index` is in a layout made of `pieces`.
 fn to_cut(pieces: &[Piece], index: u32) -> Option<u32> {
     pieces
@@ -2349,10 +2416,10 @@ fn to_cut(pieces: &[Piece], index: u32) -> Option<u32> {
         .map(|&(s, _, at)| at + index - s)
 }
 
-/// The original offset of `index` in a layout made of `pieces`: an
-/// ellipsis between them stands for the first character cut.
-fn from_cut(pieces: &[Piece], index: u32) -> u32 {
-    let mut gap = 0;
+/// The original offset of `index` in a layout made of `pieces` starting at
+/// `origin`: an ellipsis between them stands for the first character cut.
+fn from_cut_from(pieces: &[Piece], index: u32, origin: u32) -> u32 {
+    let mut gap = origin;
     for &(s, e, at) in pieces {
         if index < at {
             return gap;
@@ -2363,6 +2430,12 @@ fn from_cut(pieces: &[Piece], index: u32) -> u32 {
         gap = e;
     }
     gap
+}
+
+/// The original offset of `index` in a layout made of `pieces`: an
+/// ellipsis between them stands for the first character cut.
+fn from_cut(pieces: &[Piece], index: u32) -> u32 {
+    from_cut_from(pieces, index, 0)
 }
 
 fn range(start: u32, end: u32) -> DWRITE_TEXT_RANGE {
@@ -2912,6 +2985,59 @@ impl DWriteTextEngine {
             && !lines[shown - 1].isTrimmed.as_bool()
     }
 
+    /// The line-box metrics of `style` for the UTF-16 range `start..end`.
+    fn span_box(&self, start: u32, end: u32, style: &ResolvedTextStyle) -> SpanBox {
+        let m = self.face(style).metrics;
+        let size = style.font_size.0;
+        SpanBox {
+            start,
+            end,
+            ascent: m.ascent * size,
+            descent: m.descent * size,
+            line_height: style.line_height.0,
+        }
+    }
+
+    /// The extents above and below the baseline of a last-line cut made from
+    /// `pieces` and an ellipsis with `ellipsis` metrics.
+    fn cut_line_box(p: &Prepared, pieces: &[Piece], ellipsis: SpanBox) -> (f32, f32) {
+        let (mut ascent, mut descent) = p.strut.unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY));
+        let (e_up, e_down) = ellipsis.extents();
+        ascent = ascent.max(e_up);
+        descent = descent.max(e_down);
+        let placeholders = |a: u32, b: u32| {
+            p.attachments
+                .iter()
+                .filter(|t| t.index >= a && t.index < b)
+                .count() as u32
+        };
+        for &(start, end, _) in pieces {
+            if start >= end {
+                continue;
+            }
+            let first = p.spans.partition_point(|s| s.end <= start);
+            for s in p.spans[first..].iter().take_while(|s| s.start < end) {
+                let (a, b) = (s.start.max(start), s.end.min(end));
+                if s.line_height <= 0.0 && placeholders(a, b) >= b - a {
+                    continue;
+                }
+                let (up, down) = s.extents();
+                ascent = ascent.max(up);
+                descent = descent.max(down);
+            }
+            for t in &p.attachments {
+                if t.index >= start && t.index < end {
+                    ascent = ascent.max(t.up);
+                    descent = descent.max(t.down);
+                }
+            }
+        }
+        if ascent == f32::NEG_INFINITY {
+            return p.base;
+        }
+        (ascent, descent)
+    }
+
     /// The extents above and below the baseline of the line of `p` from
     /// `start` to `end` (UTF-16): those of the spans in it (spans that only
     /// hold attachments there aside) and of its attachments.
@@ -2939,7 +3065,8 @@ impl DWriteTextEngine {
             let first = p.spans.partition_point(|s| s.end <= start);
             for s in p.spans[first..].iter().take_while(|s| s.start < end) {
                 let (a, b) = (s.start.max(start), s.end.min(end));
-                if s.line_height <= 0.0 && placeholders(a, b) >= b - a {
+                if (s.line_height <= 0.0 || s.baseline_shift != 0.0) && placeholders(a, b) >= b - a
+                {
                     continue;
                 }
                 let (up, down) = s.extents();
@@ -3237,48 +3364,154 @@ impl DWriteTextEngine {
             indents,
             pieces,
             text,
+            origin: 0,
+            ellipsis: Some((laid_end, style.baseline_shift.0)),
         })
     }
 
-    /// A layout of `p`'s single line with its middle or head cut out for
-    /// an ellipsis, as wide as fits in `width`; the pieces it is made of.
-    fn cut(&self, p: &Prepared, dw: &DWriteState, width: f32) -> Option<Cut> {
+    /// A single-line layout replacing the last visible line of `p` with its
+    /// head or middle cut out for an ellipsis to fit in `width` (`None`:
+    /// unbounded, keeping every cluster in the prefix and suffix slices).
+    /// Prefix lines `0..shown - 1` stay untouched in `dw.layout`.
+    fn cut_last(
+        &self,
+        p: &Prepared,
+        dw: &DWriteState,
+        metrics: &[DWRITE_LINE_METRICS],
+        width: Option<f32>,
+        build_fallback: bool,
+    ) -> Option<LastLineCut> {
+        let shown = metrics.len();
+        let last = metrics.last()?;
+        let prefix_laid_end = metrics[..shown - 1].iter().map(|l| l.length).sum::<u32>();
+        let last_orig_start = p.orig(prefix_laid_end);
+        let text_len = p.text.len() as u32;
+        let para_end = (last_orig_start as usize..p.text.len())
+            .find(|&i| is_para_sep(p.text[i]))
+            .map_or(text_len, |i| i as u32);
+        let mut last_para_end = text_len;
+        while last_para_end > 0 && is_para_sep(p.text[last_para_end as usize - 1]) {
+            last_para_end -= 1;
+        }
+        // Only a trailing empty line (no non-empty text past `para_end`, and
+        // the last shown line ends at a paragraph break untrimmed) falls back
+        // to the tail paragraph cut.
+        if last_para_end <= para_end && last.newlineLength > 0 && !last.isTrimmed.as_bool() {
+            if !build_fallback {
+                return Some(LastLineCut::Whole(None));
+            }
+            let laid_end = prefix_laid_end + last.length - last.newlineLength;
+            let cut = self.paragraph_cut(
+                p,
+                dw,
+                p.orig(laid_end),
+                width.unwrap_or(UNBOUNDED_WIDTH),
+                shown,
+            );
+            return Some(LastLineCut::Whole(cut));
+        }
+        let single_para = last_para_end <= para_end;
+        let (last_para_start, last_para_end) = if single_para {
+            (last_orig_start, para_end)
+        } else {
+            let start = (last_orig_start as usize..last_para_end as usize)
+                .rfind(|&i| is_para_sep(p.text[i]))
+                .map_or(last_orig_start, |i| i as u32 + 1);
+            (start, last_para_end)
+        };
         let t = &p.attributed;
         let format = &dw.format;
         let head = t.ellipsize == EllipsizeMode::Head;
-        // The leading margin the layout starts with (`textIndent`).
-        let shift = u32::from(dw.indents.first().is_some_and(|&(at, _)| at == 0));
-        // Character boundaries (UTF-16).
-        let mut bounds: Vec<u32> = Vec::with_capacity(t.text.len() + 1);
-        let mut at = 0u32;
-        for c in t.text.chars() {
-            bounds.push(at);
-            at += c.len_utf16() as u32;
-        }
-        bounds.push(at);
-        let chars = bounds.len() - 1;
+        // Preserve `textIndent` only when line `shown - 1` starts an indented paragraph.
+        let indent_obj = dw
+            .indents
+            .iter()
+            .find(|&&(at, _)| at == prefix_laid_end)
+            .map(|(_, obj)| obj);
+        let shift = u32::from(indent_obj.is_some());
+        let prefix_bounds = if single_para || !head {
+            cluster_bounds(
+                &p.text[last_orig_start as usize..para_end as usize],
+                last_orig_start,
+            )
+        } else {
+            Vec::new()
+        };
+        let suffix_bounds = if single_para {
+            Vec::new()
+        } else {
+            cluster_bounds(
+                &p.text[last_para_start as usize..last_para_end as usize],
+                last_para_start,
+            )
+        };
+        let (prefix_chars, suffix_chars) = if single_para {
+            let chars = prefix_bounds.len() - 1;
+            (chars, chars)
+        } else {
+            (
+                prefix_bounds.len().saturating_sub(1),
+                suffix_bounds.len() - 1,
+            )
+        };
         let style_at = |i: u32| {
             t.spans
                 .get(span_at(&t.spans, i))
                 .map_or_else(ResolvedTextStyle::default, |s| s.style)
         };
+        let is_attachment = |i: u32| t.attachments.iter().any(|a| a.index == i);
+        let cap = if single_para {
+            (para_end - last_orig_start) as usize
+        } else {
+            (para_end - last_orig_start + last_para_end - last_para_start) as usize
+        };
         let make = |keep: usize| {
-            let (mut pieces, ellipsis_at): (Vec<Piece>, u32) = if head {
-                (vec![(bounds[chars - keep], at, 1)], 0)
-            } else {
-                let front = keep.div_ceil(2);
-                let a = bounds[front];
+            let (pieces, ellipsis_at): (Vec<Piece>, u32) = if single_para {
+                if head {
+                    (
+                        vec![(prefix_bounds[prefix_chars - keep], para_end, 1 + shift)],
+                        shift,
+                    )
+                } else {
+                    let front = keep.div_ceil(2);
+                    let back = keep - front;
+                    let a = prefix_bounds[front] - last_orig_start;
+                    (
+                        vec![
+                            (last_orig_start, prefix_bounds[front], shift),
+                            (prefix_bounds[prefix_chars - back], para_end, shift + a + 1),
+                        ],
+                        shift + a,
+                    )
+                }
+            } else if head {
                 (
-                    vec![(0, a, 0), (bounds[chars - (keep - front)], at, a + 1)],
-                    a,
+                    vec![(suffix_bounds[suffix_chars - keep], last_para_end, 1 + shift)],
+                    shift,
+                )
+            } else {
+                let mut front = keep.div_ceil(2).min(prefix_chars);
+                let mut back = (keep - front).min(suffix_chars);
+                let rem = keep - front - back;
+                if front < prefix_chars {
+                    front += rem;
+                } else {
+                    back += rem;
+                }
+                let a = prefix_bounds[front] - last_orig_start;
+                (
+                    vec![
+                        (last_orig_start, prefix_bounds[front], shift),
+                        (
+                            suffix_bounds[suffix_chars - back],
+                            last_para_end,
+                            shift + a + 1,
+                        ),
+                    ],
+                    shift + a,
                 )
             };
-            // The margin stands in front of them, one unit.
-            for piece in &mut pieces {
-                piece.2 += shift;
-            }
-            let ellipsis_at = ellipsis_at + shift;
-            let mut text = Vec::with_capacity(keep * 2 + 1 + shift as usize);
+            let mut text = Vec::with_capacity(cap + 1 + shift as usize);
             if shift == 1 {
                 text.push(0xFFFC);
             }
@@ -3288,11 +3521,22 @@ impl DWriteTextEngine {
                 }
                 text.extend_from_slice(&p.text[s as usize..e as usize]);
             }
-            let first_cut = from_cut(&pieces, ellipsis_at);
-            let indents: Vec<(u32, IDWriteInlineObject)> = match shift {
-                1 => vec![(0, dw.indents[0].1.clone())],
-                _ => Vec::new(),
+            let first_cut = from_cut_from(&pieces, ellipsis_at, last_orig_start);
+            let ellipsis_style = if !is_attachment(first_cut) {
+                style_at(first_cut)
+            } else if let Some(i) = pieces
+                .iter()
+                .flat_map(|&(s, e, _)| s..e)
+                .find(|&i| !is_attachment(i))
+            {
+                style_at(i)
+            } else {
+                t.paragraph_strut_or_first()
             };
+            let ellipsis_box = self.span_box(0, 0, &ellipsis_style);
+            let indents: Vec<(u32, IDWriteInlineObject)> = indent_obj
+                .map(|obj| vec![(0, obj.clone())])
+                .unwrap_or_default();
             let placeholders: Vec<IDWriteInlineObject> = t
                 .attachments
                 .iter()
@@ -3304,13 +3548,14 @@ impl DWriteTextEngine {
                     .into()
                 })
                 .collect();
+            let ellipsis_shift = style_at(first_cut).baseline_shift.0;
             let layout = self.build(
                 t,
                 format,
                 &Block {
                     text: &text,
                     pieces: &pieces,
-                    ellipsis: Some((ellipsis_at, style_at(first_cut))),
+                    ellipsis: Some((ellipsis_at, ellipsis_style)),
                     placeholders: &placeholders,
                     indents: &indents,
                 },
@@ -3326,10 +3571,10 @@ impl DWriteTextEngine {
                     },
                     None::<&IDWriteInlineObject>,
                 );
-                let _ = layout.SetMaxWidth(width.max(0.0));
+                let _ = layout.SetMaxWidth(width.map_or(UNBOUNDED_WIDTH, |w| w.max(0.0)));
                 let mut m = DWRITE_TEXT_METRICS::default();
                 let _ = layout.GetMetrics(&mut m);
-                m.widthIncludingTrailingWhitespace <= width
+                width.is_none_or(|w| m.widthIncludingTrailingWhitespace <= w)
             };
             Some((
                 Cut {
@@ -3338,20 +3583,34 @@ impl DWriteTextEngine {
                     indents,
                     pieces,
                     text,
+                    origin: last_orig_start,
+                    ellipsis: Some((ellipsis_at, ellipsis_shift)),
                 },
+                ellipsis_box,
                 fits,
             ))
         };
-        // The most characters that fit with the ellipsis.
-        let (mut lo, mut hi) = (0usize, chars.saturating_sub(1));
+        let max_keep = if single_para {
+            prefix_chars.saturating_sub(1)
+        } else if head {
+            suffix_chars
+        } else {
+            prefix_chars + suffix_chars
+        };
+        if width.is_none() {
+            return make(max_keep)
+                .map(|(cut, ellipsis_box, _)| LastLineCut::Last(cut, ellipsis_box));
+        }
+        // The most clusters that fit with the ellipsis.
+        let (mut lo, mut hi) = (0usize, max_keep);
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
             match make(mid) {
-                Some((_, true)) => lo = mid,
+                Some((_, _, true)) => lo = mid,
                 _ => hi = mid - 1,
             }
         }
-        make(lo).map(|(cut, _)| cut)
+        make(lo).map(|(cut, ellipsis_box, _)| LastLineCut::Last(cut, ellipsis_box))
     }
 
     fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
@@ -3488,12 +3747,13 @@ impl DWriteTextEngine {
             };
             let layout = &dw.layout;
             let shown = self.configure_layout(p, layout, Some(size.width.0));
-            let metrics: Vec<DWRITE_LINE_METRICS> = p.transient.lines.borrow()[..shown].to_vec();
+            let (total, metrics) = {
+                let lines = p.transient.lines.borrow();
+                (lines.len(), lines[..shown].to_vec())
+            };
             let cut = if p.cut {
-                metrics
-                    .first()
-                    .is_some_and(|l| l.isTrimmed.as_bool())
-                    .then(|| self.cut(p, dw, size.width.0))
+                needs_cut(&metrics, total)
+                    .then(|| self.cut_last(p, dw, &metrics, Some(size.width.0), true))
                     .flatten()
             } else if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
                 // DirectWrite (as Pango) only trims a line its paragraph goes
@@ -3502,49 +3762,21 @@ impl DWriteTextEngine {
                 let laid_end = metrics.iter().map(|l| l.length).sum::<u32>()
                     - metrics.last().map_or(0, |l| l.newlineLength);
                 self.paragraph_cut(p, dw, p.orig(laid_end), size.width.0, shown)
+                    .map(|c| LastLineCut::Whole(Some(c)))
             } else {
                 None
             };
-            let (drawn, mut recording, text) = match &cut {
-                Some(c) => (
-                    &c.layout,
-                    Self::record(&c.layout, &c.placeholders, &c.indents),
-                    &c.text[..],
-                ),
-                None => (
-                    layout,
-                    Self::record(layout, &dw.placeholders, &dw.indents),
-                    p.laid(),
-                ),
-            };
-            // The original offset of each offset of the drawn text (the same
-            // offsets when nothing stands in it). A cut has a text of its own,
-            // whose offsets are not the layout's.
-            let drawn_map: std::borrow::Cow<'_, [u32]> = match &cut {
-                Some(c) => offset_map(&c.pieces, c.text.len()).into(),
-                None if !p.indented.map.is_empty() => p.indented.map.as_slice().into(),
-                _ => (&[][..]).into(),
-            };
-            let drawn_orig = |laid: u32| drawn_map.get(laid as usize).copied().unwrap_or(laid);
-            // Where each line's trailing whitespace and line break start, in
-            // the drawn layout's text (a cut one has its own).
-            let mut ends = Vec::new();
-            line_metrics(drawn, &mut ends);
-            let mut at = 0;
-            let ends: Vec<(u32, u32)> = ends
-                .iter()
-                .map(|l| {
-                    at += l.length;
-                    (at - l.trailingWhitespaceLength, at - l.newlineLength)
-                })
-                .collect();
             // The lines stacked from their spans, and their ranges in the
             // original text.
             let mut tops = Vec::with_capacity(shown);
             let mut origins = Vec::with_capacity(shown);
             let mut y = from.1;
             let mut start = 0;
-            for l in &metrics {
+            let prefix_len = match &cut {
+                Some(LastLineCut::Last(..)) => shown - 1,
+                _ => shown,
+            };
+            for l in &metrics[..prefix_len] {
                 let end = start + l.length;
                 // The line's range in the original text: its layout offsets
                 // leave out the margins a cut may have removed.
@@ -3558,267 +3790,396 @@ impl DWriteTextEngine {
                 y += a + d;
                 start = end;
             }
-            let line_of = |dwrite_baseline: f32| {
-                ((dwrite_baseline - PITCH_BASELINE) / PITCH)
-                    .round()
-                    .max(0.0) as usize
-            };
-            // DirectWrite's character trimming on an unwrapped line can end
-            // right after a space ("Cache layer …"). Strip trailing whitespace
-            // before any trimming sign and close the gap in line alignment.
-            if cut.is_none() && recording.runs.iter().any(|r| r.sign) {
-                let align = match p.attributed.align {
-                    TextAlign::Auto if p.attributed.rtl || p.rtl => 1.0f32,
-                    TextAlign::Justify if p.rtl => 1.0,
-                    TextAlign::Auto | TextAlign::Left | TextAlign::Justify => 0.0,
-                    TextAlign::Center => 0.5,
-                    TextAlign::Right => 1.0,
-                };
-                for line_idx in 0..shown {
-                    if !recording
-                        .runs
-                        .iter()
-                        .any(|r| r.sign && line_of(r.y) == line_idx)
-                    {
-                        continue;
-                    }
-                    let last_attachment_index = recording
-                        .objects
-                        .iter()
-                        .filter_map(|&(n, _, oy)| {
-                            let a = p.attachments.get(n)?;
-                            (line_of(oy + a.height) == line_idx).then_some(a.index)
-                        })
-                        .max();
-                    let mut non_sign: Vec<usize> = recording
-                        .runs
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, r)| {
-                            (!r.sign && line_of(r.y) == line_idx && !r.indices.is_empty())
-                                .then_some(i)
-                        })
-                        .collect();
-                    non_sign.sort_by_key(|&i| {
-                        recording.runs[i].indices.iter().copied().max().unwrap_or(0)
+            if let Some(LastLineCut::Last(c, ellipsis_box)) = &cut {
+                let (a, d) = Self::cut_line_box(p, &c.pieces, *ellipsis_box);
+                tops.push((0, c.text.len() as u32, y, a, d));
+                origins.push((c.origin + from.0, p.text.len() as u32 + from.0));
+            }
+            struct Pass<'a> {
+                layout: &'a IDWriteTextLayout,
+                placeholders: &'a [IDWriteInlineObject],
+                indents: &'a [(u32, IDWriteInlineObject)],
+                text: &'a [u16],
+                drawn_map: std::borrow::Cow<'a, [u32]>,
+                fixed_line: Option<usize>,
+                max_line: usize,
+                strip_trim_space: bool,
+                /// The cut's synthetic ellipsis offset and baseline shift.
+                ellipsis: Option<(u32, f32)>,
+            }
+            let mut passes: Vec<Pass<'_>> = Vec::with_capacity(2);
+            match &cut {
+                Some(LastLineCut::Whole(Some(c))) => {
+                    passes.push(Pass {
+                        layout: &c.layout,
+                        placeholders: &c.placeholders,
+                        indents: &c.indents,
+                        text: &c.text,
+                        drawn_map: offset_map_from(&c.pieces, c.text.len(), c.origin).into(),
+                        fixed_line: None,
+                        max_line: shown,
+                        strip_trim_space: false,
+                        ellipsis: c.ellipsis,
                     });
-                    let mut removed = 0.0f32;
-                    let mut cut_at: Option<u32> = None;
-                    for &run_idx in non_sign.iter().rev() {
-                        let raw = &mut recording.runs[run_idx];
-                        let mut keep = raw.indices.len();
-                        while keep > 0 {
-                            let idx = raw.indices[keep - 1];
-                            if last_attachment_index.is_some_and(|a| p.orig(idx) <= a) {
-                                break;
-                            }
-                            if !is_trim_space(text.get(idx as usize)) {
-                                break;
-                            }
-                            removed += raw.advances[keep - 1];
-                            cut_at = Some(idx);
-                            keep -= 1;
-                        }
-                        if keep < raw.indices.len() {
-                            raw.glyphs.truncate(keep);
-                            raw.advances.truncate(keep);
-                            raw.offsets.truncate(keep);
-                            raw.indices.truncate(keep);
-                        }
-                        if keep > 0 {
-                            break;
-                        }
-                    }
-                    if removed > 0.0 {
-                        let (non_sign_shift, sign_shift) = if p.rtl {
-                            (-removed * (1.0 - align), removed * align)
-                        } else {
-                            (removed * align, -removed * (1.0 - align))
-                        };
-                        for raw in &mut recording.runs {
-                            if line_of(raw.y) != line_idx {
-                                continue;
-                            }
-                            if raw.sign {
-                                raw.x += sign_shift;
-                                if let Some(at) = cut_at {
-                                    raw.indices.fill(at);
-                                }
-                            } else {
-                                raw.x += non_sign_shift;
-                            }
-                        }
-                        for &mut (n, ref mut ox, oy) in &mut recording.objects {
-                            if let Some(a) = p.attachments.get(n)
-                                && line_of(oy + a.height) == line_idx
-                            {
-                                *ox += non_sign_shift;
-                            }
-                        }
-                    }
                 }
-                recording.runs.retain(|r| !r.glyphs.is_empty());
+                Some(LastLineCut::Last(c, _)) => {
+                    if prefix_len > 0 {
+                        passes.push(Pass {
+                            layout,
+                            placeholders: &dw.placeholders,
+                            indents: &dw.indents,
+                            text: p.laid(),
+                            drawn_map: p.indented.map.as_slice().into(),
+                            fixed_line: None,
+                            max_line: prefix_len,
+                            strip_trim_space: true,
+                            ellipsis: None,
+                        });
+                    }
+                    passes.push(Pass {
+                        layout: &c.layout,
+                        placeholders: &c.placeholders,
+                        indents: &c.indents,
+                        text: &c.text,
+                        drawn_map: offset_map_from(&c.pieces, c.text.len(), c.origin).into(),
+                        fixed_line: Some(prefix_len),
+                        max_line: shown,
+                        strip_trim_space: false,
+                        ellipsis: c.ellipsis,
+                    });
+                }
+                None | Some(LastLineCut::Whole(None)) => {
+                    passes.push(Pass {
+                        layout,
+                        placeholders: &dw.placeholders,
+                        indents: &dw.indents,
+                        text: p.laid(),
+                        drawn_map: p.indented.map.as_slice().into(),
+                        fixed_line: None,
+                        max_line: shown,
+                        strip_trim_space: true,
+                        ellipsis: None,
+                    });
+                }
             }
-            // Runs by line, with the extent of their glyphs that are not
-            // trailing whitespace.
-            let has_vs_text = text.contains(&VS_TEXT);
-            let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
-            for mut raw in recording.runs {
-                let line = line_of(raw.y);
-                let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
-                    continue;
-                };
-                let (blank, newline) = ends.get(line).copied().unwrap_or((u32::MAX, u32::MAX));
-                if !raw.sign {
-                    // Line breaks have glyphs too, at the end in text order.
-                    let keep = raw
-                        .indices
-                        .iter()
-                        .rposition(|&i| i < newline && !is_break(text.get(i as usize)))
-                        .map_or(0, |k| k + 1);
-                    if keep == 0 {
-                        continue;
-                    }
-                    raw.glyphs.truncate(keep);
-                    raw.advances.truncate(keep);
-                    raw.offsets.truncate(keep);
-                    raw.indices.truncate(keep);
-                }
-                let font = self.font_info(&raw.face, raw.size);
-                if font.color
-                    && has_vs_text
-                    && raw.indices.iter().any(|&idx| cluster_has_vs15(text, idx))
-                {
-                    // Even when a character has no glyph in a non-color symbol
-                    // font (or the caller explicitly named a color font),
-                    // `U+FE0E` suppresses COLR color layers for its cluster so
-                    // Direct2D draws the monochrome outline in the span color.
-                    let rtl = raw.bidi % 2 == 1;
-                    let n = raw.glyphs.len();
-                    let mut pen = 0.0f32;
-                    let mut i = 0;
-                    while i < n {
-                        let vs15 = cluster_has_vs15(text, raw.indices[i]);
-                        let mut j = i + 1;
-                        while j < n && cluster_has_vs15(text, raw.indices[j]) == vs15 {
-                            j += 1;
-                        }
-                        let sub_x = if rtl { raw.x - pen } else { raw.x + pen };
-                        let mut sub_pen = 0.0f32;
-                        let mut ink: Option<(f32, f32)> = None;
-                        for (&w, &idx) in raw.advances[i..j].iter().zip(&raw.indices[i..j]) {
-                            let gx = if rtl {
-                                sub_x - sub_pen - w
-                            } else {
-                                sub_x + sub_pen
-                            };
-                            sub_pen += w;
-                            if raw.sign || idx < blank {
-                                ink = Some(
-                                    ink.map_or((gx, gx + w), |(a, b)| (a.min(gx), b.max(gx + w))),
-                                );
-                            }
-                        }
-                        pen += sub_pen;
-                        let layers = if vs15 {
-                            None
-                        } else {
-                            self.color_layers_slice(&raw, i..j)
-                        };
-                        let indices: Box<[u32]> = if drawn_map.is_empty() && from.0 == 0 {
-                            raw.indices[i..j].into()
-                        } else {
-                            raw.indices[i..j]
-                                .iter()
-                                .map(|&idx| drawn_orig(idx) + from.0)
-                                .collect()
-                        };
-                        runs.push((
-                            line,
-                            Run {
-                                font: font.clone(),
-                                x: sub_x,
-                                baseline: top + ascent,
-                                bidi: raw.bidi,
-                                glyphs: raw.glyphs[i..j].into(),
-                                advances: raw.advances[i..j].into(),
-                                offsets: raw.offsets[i..j].into(),
-                                indices,
-                                layers,
-                                sign: raw.sign,
-                            },
-                            ink,
-                        ));
-                        i = j;
-                    }
-                    continue;
-                }
-                let layers = if font.color {
-                    self.color_layers_slice(&raw, 0..raw.glyphs.len())
-                } else {
-                    None
-                };
-                let ink = {
-                    let rtl = raw.bidi % 2 == 1;
-                    let mut pen = 0.0;
-                    let mut ink: Option<(f32, f32)> = None;
-                    for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
-                        let x = if rtl { raw.x - pen - w } else { raw.x + pen };
-                        pen += w;
-                        if raw.sign || i < blank {
-                            ink = Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
-                        }
-                    }
-                    ink
-                };
-                let indices: Box<[u32]> = if drawn_map.is_empty() && from.0 == 0 {
-                    raw.indices.into()
-                } else {
-                    raw.indices
-                        .iter()
-                        .map(|&i| drawn_orig(i) + from.0)
-                        .collect()
-                };
-                runs.push((
-                    line,
-                    Run {
-                        font,
-                        x: raw.x,
-                        baseline: top + ascent,
-                        bidi: raw.bidi,
-                        glyphs: raw.glyphs.into(),
-                        advances: raw.advances.into(),
-                        offsets: raw.offsets.into(),
-                        indices,
-                        layers,
-                        sign: raw.sign,
-                    },
-                    ink,
-                ));
-            }
-            runs.sort_by_key(|(line, _, _)| *line);
+            let mut runs: Vec<(usize, Run, Ink)> = Vec::new();
             let mut out = WinLayout {
                 attachments: vec![None; p.attachments.len()],
                 ..WinLayout::default()
             };
             let mut objects = vec![None; p.attachments.len()];
-            for &(n, x, oy) in &recording.objects {
-                let Some(a) = p.attachments.get(n) else {
-                    continue;
+            let mut ends_buf = Vec::new();
+            for pass in &passes {
+                let mut recording = Self::record(pass.layout, pass.placeholders, pass.indents);
+                let drawn_orig =
+                    |laid: u32| pass.drawn_map.get(laid as usize).copied().unwrap_or(laid);
+                // Where each line's trailing whitespace and line break start, in
+                // the drawn layout's text (a cut one has its own).
+                ends_buf.clear();
+                line_metrics(pass.layout, &mut ends_buf);
+                let mut at = 0;
+                let ends: Vec<(u32, u32)> = ends_buf
+                    .iter()
+                    .map(|l| {
+                        at += l.length;
+                        (at - l.trailingWhitespaceLength, at - l.newlineLength)
+                    })
+                    .collect();
+                let line_of = |dwrite_baseline: f32| {
+                    pass.fixed_line.unwrap_or_else(|| {
+                        ((dwrite_baseline - PITCH_BASELINE) / PITCH)
+                            .round()
+                            .max(0.0) as usize
+                    })
                 };
-                // The placeholder stands on DirectWrite's baseline (its
-                // `GetMetrics`); the lines are stacked from their boxes.
-                let line = line_of(oy + a.height);
-                if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
-                    out.attachments[n] = Some((x, top + ascent - a.top));
-                    out.inline.push(Inline {
-                        index: a.index + from.0,
-                        x,
-                        width: a.width,
-                    });
-                    objects[n] = Some((line, x));
+                // DirectWrite's character trimming on an unwrapped line can end
+                // right after a space ("Cache layer …"). Strip trailing whitespace
+                // before any trimming sign and close the gap in line alignment.
+                if pass.strip_trim_space && recording.runs.iter().any(|r| r.sign) {
+                    let align = match p.attributed.align {
+                        TextAlign::Auto if p.attributed.rtl || p.rtl => 1.0f32,
+                        TextAlign::Justify if p.rtl => 1.0,
+                        TextAlign::Auto | TextAlign::Left | TextAlign::Justify => 0.0,
+                        TextAlign::Center => 0.5,
+                        TextAlign::Right => 1.0,
+                    };
+                    for line_idx in 0..pass.max_line {
+                        if !recording
+                            .runs
+                            .iter()
+                            .any(|r| r.sign && line_of(r.y) == line_idx)
+                        {
+                            continue;
+                        }
+                        let last_attachment_index = recording
+                            .objects
+                            .iter()
+                            .filter_map(|&(n, _, oy)| {
+                                let a = p.attachments.get(n)?;
+                                (line_of(oy + a.height) == line_idx).then_some(a.index)
+                            })
+                            .max();
+                        let mut non_sign: Vec<usize> = recording
+                            .runs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, r)| {
+                                (!r.sign && line_of(r.y) == line_idx && !r.indices.is_empty())
+                                    .then_some(i)
+                            })
+                            .collect();
+                        non_sign.sort_by_key(|&i| {
+                            recording.runs[i].indices.iter().copied().max().unwrap_or(0)
+                        });
+                        let mut removed = 0.0f32;
+                        let mut cut_at: Option<u32> = None;
+                        for &run_idx in non_sign.iter().rev() {
+                            let raw = &mut recording.runs[run_idx];
+                            let mut keep = raw.indices.len();
+                            while keep > 0 {
+                                let idx = raw.indices[keep - 1];
+                                if last_attachment_index.is_some_and(|a| p.orig(idx) <= a) {
+                                    break;
+                                }
+                                if !is_trim_space(pass.text.get(idx as usize)) {
+                                    break;
+                                }
+                                removed += raw.advances[keep - 1];
+                                cut_at = Some(idx);
+                                keep -= 1;
+                            }
+                            if keep < raw.indices.len() {
+                                raw.glyphs.truncate(keep);
+                                raw.advances.truncate(keep);
+                                raw.offsets.truncate(keep);
+                                raw.indices.truncate(keep);
+                            }
+                            if keep > 0 {
+                                break;
+                            }
+                        }
+                        if removed > 0.0 {
+                            let (non_sign_shift, sign_shift) = if p.rtl {
+                                (-removed * (1.0 - align), removed * align)
+                            } else {
+                                (removed * align, -removed * (1.0 - align))
+                            };
+                            for raw in &mut recording.runs {
+                                if line_of(raw.y) != line_idx {
+                                    continue;
+                                }
+                                if raw.sign {
+                                    raw.x += sign_shift;
+                                    if let Some(at) = cut_at {
+                                        raw.indices.fill(at);
+                                    }
+                                } else {
+                                    raw.x += non_sign_shift;
+                                }
+                            }
+                            for &mut (n, ref mut ox, oy) in &mut recording.objects {
+                                if let Some(a) = p.attachments.get(n)
+                                    && line_of(oy + a.height) == line_idx
+                                {
+                                    *ox += non_sign_shift;
+                                }
+                            }
+                        }
+                    }
+                    recording.runs.retain(|r| !r.glyphs.is_empty());
+                }
+                // Runs by line, with the extent of their glyphs that are not
+                // trailing whitespace.
+                let has_vs_text = pass.text.contains(&VS_TEXT);
+                let has_shift = p.spans.iter().any(|s| s.baseline_shift != 0.0);
+                for mut raw in recording.runs {
+                    let line = line_of(raw.y);
+                    if line >= pass.max_line {
+                        continue;
+                    }
+                    let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
+                        continue;
+                    };
+                    let end_idx = if pass.fixed_line.is_some() { 0 } else { line };
+                    let (blank, newline) =
+                        ends.get(end_idx).copied().unwrap_or((u32::MAX, u32::MAX));
+                    if !raw.sign {
+                        // Line breaks have glyphs too, at the end in text order.
+                        let keep = raw
+                            .indices
+                            .iter()
+                            .rposition(|&i| i < newline && !is_break(pass.text.get(i as usize)))
+                            .map_or(0, |k| k + 1);
+                        if keep == 0 {
+                            continue;
+                        }
+                        raw.glyphs.truncate(keep);
+                        raw.advances.truncate(keep);
+                        raw.offsets.truncate(keep);
+                        raw.indices.truncate(keep);
+                    }
+                    let font = self.font_info(&raw.face, raw.size);
+                    let shift_at = |laid_idx: u32| {
+                        if !has_shift || raw.sign {
+                            return 0.0;
+                        }
+                        if let Some((at, shift)) = pass.ellipsis
+                            && laid_idx == at
+                        {
+                            return shift;
+                        }
+                        span_shift(&p.spans, drawn_orig(laid_idx))
+                    };
+                    let split_vs15 = font.color
+                        && has_vs_text
+                        && raw
+                            .indices
+                            .iter()
+                            .any(|&idx| cluster_has_vs15(pass.text, idx));
+                    let first_shift = raw.indices.first().map_or(0.0, |&idx| shift_at(idx));
+                    let needs_shift_split = has_shift
+                        && !raw.sign
+                        && raw
+                            .indices
+                            .iter()
+                            .skip(1)
+                            .any(|&idx| shift_at(idx).to_bits() != first_shift.to_bits());
+                    if split_vs15 || needs_shift_split {
+                        // Split runs when either `U+FE0E` suppresses COLR color
+                        // layers for a cluster or adjacent spans carry different
+                        // `baseline_shift` values.
+                        let rtl = raw.bidi % 2 == 1;
+                        let n = raw.glyphs.len();
+                        let mut pen = 0.0f32;
+                        let mut i = 0;
+                        while i < n {
+                            let vs15 = split_vs15 && cluster_has_vs15(pass.text, raw.indices[i]);
+                            let shift = shift_at(raw.indices[i]);
+                            let mut j = i + 1;
+                            while j < n
+                                && (split_vs15 && cluster_has_vs15(pass.text, raw.indices[j]))
+                                    == vs15
+                                && shift_at(raw.indices[j]).to_bits() == shift.to_bits()
+                            {
+                                j += 1;
+                            }
+                            let sub_x = if rtl { raw.x - pen } else { raw.x + pen };
+                            let mut sub_pen = 0.0f32;
+                            let mut ink: Option<(f32, f32)> = None;
+                            for (&w, &idx) in raw.advances[i..j].iter().zip(&raw.indices[i..j]) {
+                                let gx = if rtl {
+                                    sub_x - sub_pen - w
+                                } else {
+                                    sub_x + sub_pen
+                                };
+                                sub_pen += w;
+                                if raw.sign || idx < blank {
+                                    ink =
+                                        Some(ink.map_or((gx, gx + w), |(a, b)| {
+                                            (a.min(gx), b.max(gx + w))
+                                        }));
+                                }
+                            }
+                            pen += sub_pen;
+                            let layers = if font.color && !vs15 {
+                                self.color_layers_slice(&raw, i..j)
+                            } else {
+                                None
+                            };
+                            let indices: Box<[u32]> = if pass.drawn_map.is_empty() && from.0 == 0 {
+                                raw.indices[i..j].into()
+                            } else {
+                                raw.indices[i..j]
+                                    .iter()
+                                    .map(|&idx| drawn_orig(idx) + from.0)
+                                    .collect()
+                            };
+                            runs.push((
+                                line,
+                                Run {
+                                    font: font.clone(),
+                                    x: sub_x,
+                                    baseline: top + ascent - shift,
+                                    bidi: raw.bidi,
+                                    glyphs: raw.glyphs[i..j].into(),
+                                    advances: raw.advances[i..j].into(),
+                                    offsets: raw.offsets[i..j].into(),
+                                    indices,
+                                    layers,
+                                    sign: raw.sign,
+                                },
+                                ink,
+                            ));
+                            i = j;
+                        }
+                        continue;
+                    }
+                    let layers = if font.color {
+                        self.color_layers_slice(&raw, 0..raw.glyphs.len())
+                    } else {
+                        None
+                    };
+                    let ink = {
+                        let rtl = raw.bidi % 2 == 1;
+                        let mut pen = 0.0;
+                        let mut ink: Option<(f32, f32)> = None;
+                        for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
+                            let x = if rtl { raw.x - pen - w } else { raw.x + pen };
+                            pen += w;
+                            if raw.sign || i < blank {
+                                ink =
+                                    Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
+                            }
+                        }
+                        ink
+                    };
+                    let indices: Box<[u32]> = if pass.drawn_map.is_empty() && from.0 == 0 {
+                        raw.indices.into()
+                    } else {
+                        raw.indices
+                            .iter()
+                            .map(|&i| drawn_orig(i) + from.0)
+                            .collect()
+                    };
+                    runs.push((
+                        line,
+                        Run {
+                            font,
+                            x: raw.x,
+                            baseline: top + ascent - first_shift,
+                            bidi: raw.bidi,
+                            glyphs: raw.glyphs.into(),
+                            advances: raw.advances.into(),
+                            offsets: raw.offsets.into(),
+                            indices,
+                            layers,
+                            sign: raw.sign,
+                        },
+                        ink,
+                    ));
+                }
+                for &(n, x, oy) in &recording.objects {
+                    let Some(a) = p.attachments.get(n) else {
+                        continue;
+                    };
+                    // The placeholder stands on DirectWrite's baseline (its
+                    // `GetMetrics`); the lines are stacked from their boxes.
+                    let line = line_of(oy + a.height);
+                    if line >= pass.max_line {
+                        continue;
+                    }
+                    if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
+                        out.attachments[n] = Some((x, top + ascent - a.top));
+                        out.inline.push(Inline {
+                            index: a.index + from.0,
+                            x,
+                            width: a.width,
+                        });
+                        objects[n] = Some((line, x));
+                    }
                 }
             }
+            runs.sort_by_key(|(line, _, _)| *line);
             let mut runs = runs.into_iter().peekable();
             for (k, (&(start, _end, top, ascent, descent), &(source, source_end))) in
                 tops.iter().zip(&origins).enumerate()
@@ -3880,11 +4241,16 @@ impl DWriteTextEngine {
                     }
                 }
                 if left > right {
+                    let hit_layout = match &cut {
+                        Some(LastLineCut::Whole(Some(c))) => &c.layout,
+                        Some(LastLineCut::Last(c, _)) if k + 1 == shown => &c.layout,
+                        _ => layout,
+                    };
                     let (mut px, mut py) = (0.0, 0.0);
                     let mut m = DWRITE_HIT_TEST_METRICS::default();
                     // SAFETY: a COM call with local out values.
                     let _ = unsafe {
-                        layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m)
+                        hit_layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m)
                     };
                     (left, right) = (px, px);
                 }
@@ -4032,6 +4398,7 @@ impl DWriteTextEngine {
                     ascent: m.ascent * size,
                     descent: m.descent * size,
                     line_height: s.style.line_height.0,
+                    baseline_shift: s.style.baseline_shift.0,
                 }
             })
             .collect();
@@ -4060,10 +4427,8 @@ impl DWriteTextEngine {
         };
         let paragraphs = t.text.contains(['\n', '\r', '\u{2029}']);
         let ellipsis = t.max_lines > 0 && t.ellipsize != EllipsizeMode::Clip;
-        let cut = matches!(t.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle)
-            && t.max_lines > 0
-            && (t.max_lines == 1 || t.no_wrap)
-            && !paragraphs;
+        let cut =
+            matches!(t.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle) && t.max_lines > 0;
         self.sweep_hot_reflow();
         Prepared {
             text,
@@ -4208,33 +4573,63 @@ impl DWriteTextEngine {
         };
         let layout = &dw.layout;
         let shown = self.configure_layout(p, layout, max_width);
-        let total = {
+        let (total, last_cut) = {
             let lines = p.transient.lines.borrow();
-            for h in Self::line_heights(p, &lines[..shown]) {
-                height += h;
-            }
-            lines.len()
-        };
-        let mut width = if shown < total {
-            let extra = if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
-                dw.ellipsis_width
+            let shown_metrics = &lines[..shown];
+            let total = lines.len();
+            let last_cut = if p.cut && needs_cut(shown_metrics, total) {
+                self.cut_last(p, dw, shown_metrics, max_width, false)
             } else {
-                0.0
+                None
             };
-            Self::lines_width(p, layout, shown, extra)
-        } else {
-            let m = Self::metrics(layout);
-            // DirectWrite's width spans all lines, trailing whitespace as aligned.
-            match pieces {
-                Some(mut acc) => {
-                    acc.push(
-                        p.rtl,
-                        (m.left, m.left + m.widthIncludingTrailingWhitespace),
-                        m.widthIncludingTrailingWhitespace,
-                    );
-                    acc.finish()
+            match &last_cut {
+                Some(LastLineCut::Last(cut, ellipsis_box)) => {
+                    for h in Self::line_heights(p, &shown_metrics[..shown - 1]) {
+                        height += h;
+                    }
+                    let (a, d) = Self::cut_line_box(p, &cut.pieces, *ellipsis_box);
+                    height += a + d;
                 }
-                None => m.widthIncludingTrailingWhitespace,
+                _ => {
+                    for h in Self::line_heights(p, shown_metrics) {
+                        height += h;
+                    }
+                }
+            }
+            (total, last_cut)
+        };
+        let mut width = match &last_cut {
+            Some(LastLineCut::Last(cut, _)) => {
+                let prefix = if shown > 1 {
+                    Self::lines_width(p, layout, shown - 1, 0.0)
+                } else {
+                    0.0
+                };
+                prefix.max(Self::metrics(&cut.layout).widthIncludingTrailingWhitespace)
+            }
+            Some(LastLineCut::Whole(_)) => Self::lines_width(p, layout, shown, dw.ellipsis_width),
+            None if shown < total => {
+                let extra = if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
+                    dw.ellipsis_width
+                } else {
+                    0.0
+                };
+                Self::lines_width(p, layout, shown, extra)
+            }
+            None => {
+                let m = Self::metrics(layout);
+                // DirectWrite's width spans all lines, trailing whitespace as aligned.
+                match pieces {
+                    Some(mut acc) => {
+                        acc.push(
+                            p.rtl,
+                            (m.left, m.left + m.widthIncludingTrailingWhitespace),
+                            m.widthIncludingTrailingWhitespace,
+                        );
+                        acc.finish()
+                    }
+                    None => m.widthIncludingTrailingWhitespace,
+                }
             }
         };
         if let Some(max) = max_width
@@ -5686,13 +6081,17 @@ pub(crate) fn vertical_overflow(state: &ViewState) -> (f32, f32) {
 
 fn layout_vertical_overflow(layout: &WinLayout, oy: f32, h: f32) -> (f32, f32) {
     let (mut above, mut below) = (0.0_f32, 0.0_f32);
-    for run in &layout.runs {
-        let baseline = oy + run.baseline;
+    for line in &layout.lines {
+        let line_baseline = oy + line.info.y.0 + line.info.ascender.0;
         // Only widen for lines whose baseline sits inside the frame, so a
-        // fixed-height box still clips extra lines that overflow it.
-        if baseline >= 0.0 && baseline <= h {
-            above = above.max((run.font.extents.0 - baseline).max(0.0));
-            below = below.max((baseline + run.font.extents.1 - h).max(0.0));
+        // fixed-height box still clips extra lines that overflow it, while
+        // shifted runs on a visible line keep their vertical reach.
+        if line_baseline >= 0.0 && line_baseline <= h {
+            for run in &layout.runs[line.runs.clone()] {
+                let baseline = oy + run.baseline;
+                above = above.max((run.font.extents.0 - baseline).max(0.0));
+                below = below.max((baseline + run.font.extents.1 - h).max(0.0));
+            }
         }
     }
     (above.ceil(), below.ceil())
@@ -6674,18 +7073,20 @@ impl WinLayout {
                 continue;
             }
             let runs = &self.runs[line.runs.clone()];
-            let Some(baseline) = runs.first().map(|r| r.baseline) else {
+            if runs.is_empty() {
                 continue;
-            };
+            }
+            let baseline = (line.info.y + line.info.ascender).0;
             pieces.clear();
             for run in runs {
                 let (ascent, descent) = run.font.extents;
+                let shift = baseline - run.baseline;
                 pieces.extend(run.boxes().map(|(x, width, index)| nsh_core::LinePiece {
                     x: Points(x),
                     width: Points(width),
                     background: text.background_at(index),
-                    ascent: Points(ascent),
-                    descent: Points(descent),
+                    ascent: Points(ascent + shift),
+                    descent: Points(descent - shift),
                 }));
             }
             // Attachments hold no glyphs: their room (a span's padding
@@ -6695,12 +7096,17 @@ impl WinLayout {
                 self.inline
                     .iter()
                     .filter(|a| range.contains(&a.index))
-                    .map(|a| nsh_core::LinePiece {
-                        x: Points(a.x),
-                        width: Points(a.width),
-                        background: text.background_at(a.index),
-                        ascent: Points(0.0),
-                        descent: Points(0.0),
+                    .map(|a| {
+                        let shift = text
+                            .span_at(a.index)
+                            .map_or(0.0, |s| s.style.baseline_shift.0);
+                        nsh_core::LinePiece {
+                            x: Points(a.x),
+                            width: Points(a.width),
+                            background: text.background_at(a.index),
+                            ascent: Points(shift),
+                            descent: Points(-shift),
+                        }
                     }),
             );
             pieces.sort_by(|a, b| a.x.0.total_cmp(&b.x.0));
@@ -7772,9 +8178,332 @@ mod tests {
             near(top + 30.0, up + down) && near(top, 0.0),
             "{top} {up} {down}"
         );
-        // Its middle above the baseline.
+        // Middle above the baseline.
         let (top, up, _) = place(nsh_core::VerticalAlign::Middle);
         assert!(top + 15.0 < up, "{top} {up}");
+    }
+
+    #[test]
+    fn baseline_shift_grows_the_line_of_a_shifted_run() {
+        let engine = engine();
+        let measure = |shift: f32, line_height: f32| {
+            let base = ResolvedTextStyle {
+                font_size: px(14.0),
+                line_height: px(line_height),
+                ..Default::default()
+            };
+            let t = text(&[
+                ("x", base),
+                (
+                    "2",
+                    ResolvedTextStyle {
+                        font_size: px(10.0),
+                        baseline_shift: px(shift),
+                        ..base
+                    },
+                ),
+                ("y", base),
+            ]);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let baseline = engine
+                .first_baseline(&prepared, size.width)
+                .expect("a first line");
+            let layout = engine.layout(&prepared, size);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            let baselines: Vec<f32> = win.runs.iter().map(|r| r.baseline).collect();
+            (size.height.0, baseline.0, baselines)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+
+        let (flat, flat_base, _) = measure(0.0, 0.0);
+        // A small superscript keeps the 10 pt run inside the 14 pt line.
+        let (small_h, small_base, small_runs) = measure(4.0, 0.0);
+        assert!(near(small_h, flat), "{small_h} vs {flat}");
+        assert!(near(small_base, flat_base), "{small_base} vs {flat_base}");
+        assert_eq!(small_runs.len(), 3, "{small_runs:?}");
+        assert!(near(small_runs[0], small_base), "{small_runs:?}");
+        assert!(near(small_runs[1], small_base - 4.0), "{small_runs:?}");
+        assert!(near(small_runs[2], small_base), "{small_runs:?}");
+
+        // Raised past ascent: line grows above and baseline moves down.
+        let (up_h, up_base, up_runs) = measure(12.0, 0.0);
+        assert!(up_h >= flat + 7.0, "{up_h} vs {flat}");
+        assert!(up_base > flat_base + 7.0, "{up_base} vs {flat_base}");
+        assert!(near(up_runs[1], up_base - 12.0), "{up_runs:?}");
+
+        // Lowered past descent: line grows below while baseline stays put.
+        let (down_h, down_base, down_runs) = measure(-9.0, 0.0);
+        assert!(down_h >= flat + 5.0, "{down_h} vs {flat}");
+        assert!(near(down_base, flat_base), "{down_base} vs {flat_base}");
+        assert!(near(down_runs[1], down_base + 9.0), "{down_runs:?}");
+
+        // A fixed line height keeps shifts that fit and grows for those
+        // that reach past it.
+        let (fit_h, _, _) = measure(4.0, 24.0);
+        assert!(near(fit_h, 24.0), "{fit_h}");
+        let (tall_up_h, _, _) = measure(20.0, 24.0);
+        assert!(tall_up_h > 24.0, "{tall_up_h}");
+        let (tall_down_h, _, _) = measure(-12.0, 24.0);
+        assert!(tall_down_h > 24.0, "{tall_down_h}");
+    }
+
+    #[test]
+    fn baseline_shift_splits_same_font_runs_ltr_and_rtl() {
+        let engine = engine();
+        let body = plain(14.0);
+        let shifted = |shift: f32| ResolvedTextStyle {
+            baseline_shift: px(shift),
+            ..body
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+
+        // Same font, size and weight across all three spans (LTR).
+        let ltr = text(&[("x", body), ("2", shifted(6.0)), ("y", body)]);
+        let (_, layout) = layout_of(&engine, &ltr, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(win.runs.len(), 3, "expected 3 split runs");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(near(win.runs[0].baseline, base));
+        assert!(near(win.runs[1].baseline, base - 6.0));
+        assert!(near(win.runs[2].baseline, base));
+        assert!(near(
+            win.runs[1].left(),
+            win.runs[0].left() + win.runs[0].width()
+        ));
+        assert!(near(
+            win.runs[2].left(),
+            win.runs[1].left() + win.runs[1].width()
+        ));
+
+        // Same font, size and weight across all three spans (RTL).
+        let rtl = text(&[
+            ("\u{05D0}\u{05D1}", body),
+            ("\u{05D2}", shifted(-5.0)),
+            ("\u{05D3}\u{05D4}", body),
+        ]);
+        let (_, layout) = layout_of(&engine, &rtl, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(win.runs.len(), 3, "expected 3 split RTL runs");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        let run_for = |offset: u32| {
+            win.runs
+                .iter()
+                .find(|r| r.indices.contains(&offset))
+                .expect("run for offset")
+        };
+        let (r0, r1, r2) = (run_for(0), run_for(2), run_for(3));
+        assert!(near(r0.baseline, base));
+        assert!(near(r1.baseline, base + 5.0));
+        assert!(near(r2.baseline, base));
+        assert!(r1.left() + r1.width() <= r0.left() + 0.02);
+        assert!(r2.left() + r2.width() <= r1.left() + 0.02);
+
+        // Same font, size and weight with differing non-zero shifts (LTR).
+        let diff_shifts = text(&[("x", shifted(6.0)), ("2", shifted(-5.0))]);
+        let (_, layout) = layout_of(&engine, &diff_shifts, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(
+            win.runs.len(),
+            2,
+            "expected 2 split runs for differing shifts"
+        );
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(near(win.runs[0].baseline, base - 6.0));
+        assert!(near(win.runs[1].baseline, base + 5.0));
+
+        // Superscript-sized "f" + shifted "i" stays split on installed fonts
+        // without calling `SetTypography` for `baseline_shift`.
+        for family in ["Calibri", "Georgia"] {
+            let fbody = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new(family)),
+                ..plain(16.0)
+            };
+            let fsup = ResolvedTextStyle {
+                font_size: px(11.0),
+                baseline_shift: px(6.0),
+                ..fbody
+            };
+            let lig = text(&[("f", fbody), ("i", fsup)]);
+            let (_, layout) = layout_of(&engine, &lig, None);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+            assert!(
+                win.runs.len() == 2
+                    && win.runs[0].indices.contains(&0)
+                    && win.runs[1].indices.contains(&1),
+                "{family}: expected f and superscript i in separate runs, got {} runs with indices {:?}",
+                win.runs.len(),
+                win.runs.iter().map(|r| &r.indices).collect::<Vec<_>>()
+            );
+            assert!(near(win.runs[0].baseline, base));
+            assert!(near(win.runs[1].baseline, base - 6.0));
+            // Same non-zero shift stays together in one run.
+            let lig_same = text(&[("fi", fsup)]);
+            let (_, layout) = layout_of(&engine, &lig_same, None);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            assert_eq!(
+                win.runs.len(),
+                1,
+                "{family}: expected fi within one shifted span to stay in one run, got {}",
+                win.runs.len()
+            );
+        }
+
+        // Keeping `baseline_shift` off `SetTypography` preserves identical
+        // `Segoe UI` kerning on `"Water is "` whether laid out alone or after
+        // a paragraph containing a shifted span.
+        let segoe = DWriteTextEngine::new("Segoe UI".into());
+        let segoe_body = ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new("Segoe UI")),
+            ..plain(15.0)
+        };
+        let segoe_sub = ResolvedTextStyle {
+            baseline_shift: px(-3.0),
+            ..segoe_body
+        };
+        let alone = text(&[("Water is ", segoe_body)]);
+        let after_shift = text(&[
+            ("H", segoe_body),
+            ("2", segoe_sub),
+            ("O\n", segoe_body),
+            ("Water is ", segoe_body),
+        ]);
+        let (_, alone_layout) = layout_of(&segoe, &alone, None);
+        let (_, after_layout) = layout_of(&segoe, &after_shift, None);
+        let alone_win = alone_layout.downcast::<WinLayout>().expect("WinLayout");
+        let after_win = after_layout.downcast::<WinLayout>().expect("WinLayout");
+        let tail_line = &after_win.lines[1];
+        assert_eq!(
+            alone_win.runs[0].advances,
+            after_win.runs[tail_line.runs.start].advances
+        );
+    }
+
+    #[test]
+    fn baseline_shift_moves_span_backgrounds_and_padding() {
+        let engine = engine();
+        let bg = |node, color| {
+            Some(nsh_core::TextBackground {
+                color: Color(color),
+                radius: px(2.0),
+                node,
+                top: Default::default(),
+                bottom: Default::default(),
+            })
+        };
+        let body = plain(14.0);
+        let up = ResolvedTextStyle {
+            font_size: px(10.0),
+            baseline_shift: px(6.0),
+            background: bg(1, 0xff00_00ff),
+            ..body
+        };
+        let normal = ResolvedTextStyle {
+            background: bg(2, 0x00ff_00ff),
+            ..body
+        };
+        // Shifted span starts the line; the unshifted span's background must
+        // stay anchored to the line baseline rather than the first run's.
+        let t = text(&[("sup", up), ("base", normal)]);
+        let (_, layout) = layout_of(&engine, &t, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        let mut rects = Vec::new();
+        win.background_rects(&t, |x, y, w, h, _, c| rects.push((x, y, w, h, c)));
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        let sup_rect = rects.iter().find(|r| r.4 == Color(0xff00_00ff)).unwrap();
+        let base_rect = rects.iter().find(|r| r.4 == Color(0x00ff_00ff)).unwrap();
+        let sup_run = &win.runs[0];
+        let base_run = &win.runs[1];
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        assert!(near(sup_run.baseline, base - 6.0));
+        assert!(near(base_run.baseline, base));
+        assert!(near(sup_rect.1, sup_run.baseline - sup_run.font.extents.0));
+        assert!(near(
+            sup_rect.3,
+            sup_run.font.extents.0 + sup_run.font.extents.1
+        ));
+        assert!(near(
+            base_rect.1,
+            base_run.baseline - base_run.font.extents.0
+        ));
+        assert!(near(
+            base_rect.3,
+            base_run.font.extents.0 + base_run.font.extents.1
+        ));
+
+        // Padded shifted span: `[U+FFFC]\u{2060}2\u{2060}[U+FFFC]`.
+        let mut padded = AttributedText::default();
+        padded.push("x", body);
+        let pad = nsh_core::geometry::size(px(5.0), px(0.0));
+        padded.push_attachment(pad, up);
+        padded.push("\u{2060}2\u{2060}", up);
+        padded.push_attachment(pad, up);
+        padded.push("y", body);
+        let (_, layout) = layout_of(&engine, &padded, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        let shifted_run = win
+            .runs
+            .iter()
+            .find(|r| (r.baseline - (base - 6.0)).abs() < 0.02)
+            .expect("shifted run");
+        let mut rects = Vec::new();
+        win.background_rects(&padded, |x, y, w, h, _, c| rects.push((x, y, w, h, c)));
+        assert_eq!(rects.len(), 1, "{rects:?}");
+        let (_, y, w, h, _) = rects[0];
+        assert!(
+            w > shifted_run.width() + 8.0,
+            "{w} vs {}",
+            shifted_run.width()
+        );
+        assert!(near(y, shifted_run.baseline - shifted_run.font.extents.0));
+        assert!(near(
+            h,
+            shifted_run.font.extents.0 + shifted_run.font.extents.1
+        ));
+    }
+
+    #[test]
+    fn baseline_shift_updates_ink_y_and_paragraph_cut_ellipsis() {
+        let engine = engine();
+        let body = plain(14.0);
+        let up = ResolvedTextStyle {
+            baseline_shift: px(14.0),
+            ..body
+        };
+        let t = text(&[("a", body), ("b", up)]);
+        let (_, layout) = layout_of(&engine, &t, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        let shifted = &win.runs[1];
+        assert!(
+            win.lines[0].ink_y.0 <= shifted.baseline - shifted.font.extents.0 + 0.02,
+            "{:?} vs {}",
+            win.lines[0].ink_y,
+            shifted.baseline - shifted.font.extents.0
+        );
+
+        // First paragraph is unshifted; second paragraph starts shifted.
+        // The ellipsis ending line 1 must stay on paragraph 1's baseline.
+        let mut cut_text = text(&[("First line\n", body), ("Second line", up)]);
+        cut_text.max_lines = 1;
+        cut_text.ellipsize = EllipsizeMode::Tail;
+        let (_, layout) = layout_of(&engine, &cut_text, Some(200.0));
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(win.lines.len(), 1);
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(
+            !win.runs.is_empty(),
+            "expected paragraph-cut runs including ellipsis"
+        );
+        for run in &win.runs {
+            assert!(
+                (run.baseline - base).abs() < 0.02,
+                "ellipsis or first line shifted: {} vs {base}",
+                run.baseline
+            );
+        }
     }
 
     /// The paragraph's fixed line height is its root strut's, not the line
@@ -7987,6 +8716,482 @@ mod tests {
             let shown = drawn(&t, &layout);
             assert_eq!(shown.starts_with("Start"), keeps_start, "{mode:?}: {shown}");
             assert_eq!(shown.ends_with(", end"), keeps_end, "{mode:?}: {shown}");
+        }
+    }
+
+    fn line_drawn(t: &AttributedText, l: &WinLayout, k: usize) -> String {
+        let units: Vec<u16> = t.text.encode_utf16().collect();
+        let mut seen = Vec::new();
+        for run in &l.runs[l.lines[k].runs.clone()] {
+            for &i in run.indices.iter() {
+                if seen.last() != Some(&i) {
+                    seen.push(i);
+                }
+            }
+        }
+        seen.iter()
+            .filter_map(|&i| units.get(i as usize))
+            .map(|&u| char::from_u32(u32::from(u)).unwrap_or('?'))
+            .collect()
+    }
+
+    fn line_indices(l: &WinLayout, k: usize) -> Vec<u32> {
+        l.runs[l.lines[k].runs.clone()]
+            .iter()
+            .flat_map(|r| r.indices.iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn multiline_head_and_middle_ellipses() {
+        let engine = engine();
+        let long = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma, end";
+        let width = px(150.0);
+        for max_lines in [2u32, 3] {
+            let mut full_t = text(&[(long, plain(14.0))]);
+            let full_p = engine.prepare(&full_t);
+            let full_size = engine.measure(&full_p, Some(width));
+            let full_layout = engine.layout(&full_p, full_size);
+            let full_win = full_layout.downcast::<WinLayout>().unwrap();
+            assert!(
+                full_win.lines.len() > max_lines as usize,
+                "fixture must exceed {max_lines} lines: {}",
+                full_win.lines.len()
+            );
+            let last = max_lines as usize - 1;
+            let last_orig_start = full_win.lines[last].info.start;
+            let text_len = long.encode_utf16().count() as u32;
+
+            for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+                full_t.max_lines = max_lines;
+                full_t.ellipsize = mode;
+                let p = engine.prepare(&full_t);
+                let size = engine.measure(&p, Some(width));
+                let layout = engine.layout(&p, size);
+                let l = layout.downcast::<WinLayout>().unwrap();
+                assert_eq!(
+                    l.lines.len(),
+                    max_lines as usize,
+                    "{mode:?} max={max_lines}"
+                );
+                // Prefix lines must match the uncut layout without reflowing.
+                for k in 0..last {
+                    assert_eq!(
+                        l.lines[k].info.start, full_win.lines[k].info.start,
+                        "{mode:?} max={max_lines} line={k}"
+                    );
+                    assert_eq!(
+                        l.lines[k].info.end, full_win.lines[k].info.end,
+                        "{mode:?} max={max_lines} line={k}"
+                    );
+                    assert_eq!(
+                        line_drawn(&full_t, l, k),
+                        line_drawn(&full_t, full_win, k),
+                        "{mode:?} max={max_lines} line={k}"
+                    );
+                    assert!(
+                        (l.lines[k].info.width - full_win.lines[k].info.width)
+                            .0
+                            .abs()
+                            < 0.01,
+                        "{mode:?} max={max_lines} line={k}"
+                    );
+                }
+                let last_info = &l.lines[last].info;
+                assert!(
+                    (last_info.x + last_info.width).0 <= width.0 + 1.0,
+                    "{mode:?} max={max_lines} {last_info:?}"
+                );
+                assert_eq!(
+                    (last_info.start, last_info.end),
+                    (last_orig_start, text_len),
+                    "{mode:?} max={max_lines}"
+                );
+                let indices = line_indices(l, last);
+                let last_text = line_drawn(&full_t, l, last);
+                assert!(
+                    last_text.ends_with(", end"),
+                    "{mode:?} max={max_lines}: {last_text:?}"
+                );
+                assert_eq!(
+                    indices[0], last_orig_start,
+                    "{mode:?} max={max_lines}: {indices:?}"
+                );
+                assert_eq!(
+                    *indices.last().unwrap(),
+                    text_len - 1,
+                    "{mode:?} max={max_lines}: {indices:?}"
+                );
+                assert!(
+                    indices.windows(2).any(|w| w[1] > w[0] + 1),
+                    "expected omitted gap in {mode:?} max={max_lines}: {indices:?}"
+                );
+                if mode == EllipsizeMode::Head {
+                    assert!(
+                        indices[1] > last_orig_start + 1,
+                        "head must omit start of last line: {indices:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        indices[1],
+                        last_orig_start + 1,
+                        "middle must keep start of last line: {indices:?}"
+                    );
+                }
+                // Hit testing and range_rects operate in original UTF-16 offsets.
+                let hit_y = (last_info.y + last_info.height * 0.5).0;
+                let hit_end = l.hit_test((last_info.x + last_info.width).0, hit_y);
+                assert_eq!(hit_end.offset, text_len, "{mode:?} max={max_lines}");
+                let hit_start = l.hit_test(last_info.x.0, hit_y);
+                assert_eq!(
+                    hit_start.offset, last_orig_start,
+                    "{mode:?} max={max_lines}"
+                );
+                let mut suffix_rects = Vec::new();
+                l.range_rects((text_len - 5, text_len), |x, y, w, h| {
+                    suffix_rects.push((x, y, w, h));
+                });
+                assert!(!suffix_rects.is_empty(), "{mode:?} max={max_lines}");
+                assert!(
+                    (suffix_rects[0].1 - last_info.y.0).abs() < 0.01,
+                    "{mode:?} max={max_lines}: {suffix_rects:?}"
+                );
+                let mut prefix_rects = Vec::new();
+                l.range_rects((0, 5), |x, y, w, h| {
+                    prefix_rects.push((x, y, w, h));
+                });
+                assert!(!prefix_rects.is_empty(), "{mode:?} max={max_lines}");
+                assert!(prefix_rects[0].1.abs() < 0.01, "{mode:?} max={max_lines}");
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_head_and_middle_multi_paragraph() {
+        let engine = engine();
+        let src = "First\nSecond paragraph content\nThird end";
+        let second_start = src.find("Second").unwrap() as u32;
+        let third_start = src.find("Third").unwrap() as u32;
+        let text_len = src.encode_utf16().count() as u32;
+
+        // Wide box: intervening paragraph(s) omitted without trimming kept paragraphs.
+        for max_lines in [1u32, 2] {
+            for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+                let mut t = text(&[(src, plain(14.0))]);
+                t.max_lines = max_lines;
+                t.ellipsize = mode;
+                let p = engine.prepare(&t);
+                let size = engine.measure(&p, Some(px(400.0)));
+                let layout = engine.layout(&p, size);
+                let l = layout.downcast::<WinLayout>().unwrap();
+                assert_eq!(
+                    l.lines.len(),
+                    max_lines as usize,
+                    "wide {mode:?} max={max_lines}"
+                );
+                let last = max_lines as usize - 1;
+                let indices = line_indices(l, last);
+                let last_text = line_drawn(&t, l, last);
+                assert!(
+                    last_text.ends_with("Third end"),
+                    "wide {mode:?} max={max_lines}: {last_text:?}"
+                );
+                assert!(
+                    indices.windows(2).all(|w| w[0] <= w[1]),
+                    "wide {mode:?} max={max_lines}: {indices:?}"
+                );
+                // The synthetic ellipsis glyph carries the start of the omitted range
+                // (which is a paragraph separator offset in multi-paragraph middle cuts).
+                let ellipsis_pos = if mode == EllipsizeMode::Head {
+                    0
+                } else if max_lines == 1 {
+                    "First".len()
+                } else {
+                    "Second paragraph content".len()
+                };
+                assert!(
+                    indices
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| k != ellipsis_pos)
+                        .all(|(_, &i)| !is_para_sep(src.as_bytes()[i as usize] as u16)),
+                    "no paragraph separator kept in cut line: {indices:?}"
+                );
+                if max_lines == 2 {
+                    assert_eq!(line_drawn(&t, l, 0), "First");
+                    assert_eq!(indices[0], second_start);
+                } else {
+                    assert_eq!(indices[0], 0);
+                }
+                if mode == EllipsizeMode::Head {
+                    assert_eq!(
+                        indices[1], third_start,
+                        "wide head max={max_lines}: {indices:?}"
+                    );
+                } else {
+                    let expected_prefix = if max_lines == 1 {
+                        "First"
+                    } else {
+                        "Second paragraph content"
+                    };
+                    assert!(
+                        last_text.starts_with(expected_prefix),
+                        "wide middle max={max_lines}: {last_text:?}"
+                    );
+                }
+                assert_eq!(*indices.last().unwrap(), text_len - 1);
+            }
+        }
+
+        // Unbounded width with max_lines < paragraph count matches laid-out height and content.
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(src, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let unbounded = engine.measure(&p, None);
+            let layout = engine.layout(&p, unbounded);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "unbounded {mode:?}");
+            assert!(
+                line_drawn(&t, l, 1).ends_with("Third end"),
+                "unbounded {mode:?}"
+            );
+        }
+
+        // Narrow box: trims within the remaining paragraph(s).
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(src, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(90.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "narrow {mode:?}");
+            let last_info = &l.lines[1].info;
+            assert!(
+                (last_info.x + last_info.width).0 <= 91.0,
+                "narrow {mode:?}: {last_info:?}"
+            );
+            let last_text = line_drawn(&t, l, 1);
+            assert!(last_text.ends_with("end"), "narrow {mode:?}: {last_text:?}");
+            if mode == EllipsizeMode::Middle {
+                assert!(
+                    last_text.starts_with("Second"),
+                    "narrow middle: {last_text:?}"
+                );
+            }
+        }
+
+        // Trailing newline: wide box at max_lines = 2 falls back to paragraph_cut.
+        let trailing = "First\nSecond\n";
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(trailing, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(200.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "trailing wide {mode:?}");
+            assert_eq!(line_drawn(&t, l, 0), "First");
+            let last_indices = line_indices(l, 1);
+            assert!(
+                last_indices.contains(&(trailing.len() as u32 - 1)),
+                "trailing wide fallback keeps tail ellipsis at trailing break: {last_indices:?}"
+            );
+        }
+
+        // Trailing newline on a trimmed line stays head/middle instead of tail fallback.
+        let trailing_long = "First\nSecond very long line\n";
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(trailing_long, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(80.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "trailing narrow {mode:?}");
+            let last_text = line_drawn(&t, l, 1);
+            assert!(
+                last_text.ends_with("line"),
+                "trailing narrow {mode:?}: {last_text:?}"
+            );
+            if mode == EllipsizeMode::Middle {
+                assert!(
+                    last_text.starts_with("Sec"),
+                    "trailing narrow middle: {last_text:?}"
+                );
+            }
+        }
+
+        // Trailing newline at max_lines = 1 still keeps the second paragraph.
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(trailing, plain(14.0))]);
+            t.max_lines = 1;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(200.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 1, "trailing max=1 {mode:?}");
+            let last_text = line_drawn(&t, l, 0);
+            assert!(
+                last_text.ends_with("Second"),
+                "trailing max=1 {mode:?}: {last_text:?}"
+            );
+            if mode == EllipsizeMode::Middle {
+                assert!(
+                    last_text.starts_with("First"),
+                    "trailing max=1 middle: {last_text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_head_and_middle_with_indent() {
+        let engine = engine();
+        let options = nsh_core::TextOptions::default().indent(Some(px(24.0)));
+        // Case A: indent applies to line 0 only (line 1 is a soft-wrapped continuation).
+        let wrapped = "Alpha beta gamma delta epsilon zeta eta theta iota kappa end";
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(wrapped, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare_with(&t, &Default::default(), &options);
+            let size = engine.measure(&p, Some(px(140.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "wrapped indent {mode:?}");
+            assert!(
+                l.lines[0].info.x.0 >= 23.0,
+                "line 0 indented: {:?}",
+                l.lines[0].info
+            );
+            assert!(
+                l.lines[1].info.x.0 < 1.0,
+                "line 1 flush: {:?}",
+                l.lines[1].info
+            );
+            assert!(
+                line_drawn(&t, l, 1).ends_with("end"),
+                "wrapped indent {mode:?}: {}",
+                line_drawn(&t, l, 1)
+            );
+            assert!(
+                (l.lines[1].info.x + l.lines[1].info.width).0 <= 141.0,
+                "wrapped indent {mode:?}: {:?}",
+                l.lines[1].info
+            );
+        }
+
+        // Case B: line 1 starts a new indented paragraph.
+        let paras = "First\nSecond long paragraph that must be truncated end";
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(paras, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare_with(&t, &Default::default(), &options);
+            let size = engine.measure(&p, Some(px(140.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "para indent {mode:?}");
+            assert!(
+                l.lines[0].info.x.0 >= 23.0,
+                "line 0 indented: {:?}",
+                l.lines[0].info
+            );
+            assert!(
+                l.lines[1].info.x.0 >= 23.0,
+                "line 1 indented: {:?}",
+                l.lines[1].info
+            );
+            assert!(
+                (l.lines[1].info.x + l.lines[1].info.width).0 <= 141.0,
+                "para indent {mode:?}: {:?}",
+                l.lines[1].info
+            );
+            let last_text = line_drawn(&t, l, 1);
+            assert!(
+                last_text.ends_with("end"),
+                "para indent {mode:?}: {last_text:?}"
+            );
+            if mode == EllipsizeMode::Middle {
+                assert!(
+                    last_text.starts_with("Second"),
+                    "para indent middle: {last_text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_head_and_middle_with_attachments() {
+        let engine = engine();
+        let style = plain(14.0);
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[("A ", style)]);
+            t.push_attachment(nsh_core::geometry::size(px(14.0), px(14.0)), style);
+            t.push("\nStart middle words ", style);
+            t.push_attachment(nsh_core::geometry::size(px(14.0), px(14.0)), style);
+            t.push(" more filler words that get cut out ", style);
+            t.push_attachment(nsh_core::geometry::size(px(14.0), px(14.0)), style);
+            t.push(" Z", style);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(160.0)));
+            let layout = engine.layout(&p, size);
+            let points = engine.attachments(&layout);
+            assert_eq!(points.len(), 3, "{mode:?}");
+            assert!(points[0].is_some(), "prefix attachment kept: {mode:?}");
+            assert!(points[1].is_none(), "cut attachment dropped: {mode:?}");
+            let end_pt = points[2].expect("suffix attachment kept");
+            let lines = engine.lines(&layout);
+            assert_eq!(lines.len(), 2, "{mode:?}");
+            assert!(
+                end_pt.y >= lines[1].y - px(1.0) && end_pt.y < lines[1].y + lines[1].height,
+                "suffix attachment on line 1: {end_pt:?} vs {:?}",
+                lines[1]
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_head_and_middle_large_suffix_font() {
+        let engine = engine();
+        let small = plain(14.0);
+        let large = plain(28.0);
+        let mut uniform_t = text(&[("First line\nSecond line", small)]);
+        uniform_t.max_lines = 2;
+        uniform_t.ellipsize = EllipsizeMode::Tail;
+        let uniform_h = engine
+            .measure(&engine.prepare(&uniform_t), Some(px(200.0)))
+            .height;
+
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[
+                ("First\nSecond line with plenty of small words ", small),
+                ("BIG", large),
+            ]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(160.0)));
+            let layout = engine.layout(&p, size);
+            let lines = engine.lines(&layout);
+            assert_eq!(lines.len(), 2, "{mode:?}");
+            assert!(
+                size.height > uniform_h + px(4.0),
+                "{mode:?}: measured height {size:?} should grow past uniform {uniform_h:?}"
+            );
+            assert!(
+                lines[1].height > lines[0].height + px(4.0),
+                "{mode:?}: line 1 should grow for large suffix: {lines:?}"
+            );
         }
     }
 
@@ -10114,7 +11319,7 @@ mod tests {
         pcut.ellipsize = EllipsizeMode::Tail;
         check("paragraph_cut", &pcut, Some(220.0), None);
 
-        // Head & middle single-line cuts.
+        // Head & middle single-line and multi-line cuts.
         for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
             let mut cut = text(&[(
                 "A very long single line of text that must be trimmed with an ellipsis",
@@ -10126,6 +11331,32 @@ mod tests {
                 &format!("cut_{mode:?}"),
                 &cut,
                 Some(120.0),
+                Some(Points(12.0)),
+            );
+
+            let mut multiline = cut.clone();
+            multiline.max_lines = 2;
+            check(
+                &format!("cut_multiline_{mode:?}"),
+                &multiline,
+                Some(120.0),
+                Some(Points(12.0)),
+            );
+
+            let mut multipara =
+                text(&[("First\nSecond paragraph content\nThird end", plain(14.0))]);
+            multipara.max_lines = 2;
+            multipara.ellipsize = mode;
+            check(
+                &format!("cut_multipara_wide_{mode:?}"),
+                &multipara,
+                Some(400.0),
+                Some(Points(12.0)),
+            );
+            check(
+                &format!("cut_multipara_narrow_{mode:?}"),
+                &multipara,
+                Some(90.0),
                 Some(Points(12.0)),
             );
         }

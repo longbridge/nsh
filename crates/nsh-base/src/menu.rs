@@ -2196,6 +2196,9 @@ fn surface(
                         }
                     })
                     .on_cancel(cancel.clone())
+                    // On its way out, Escape and back go to what is under
+                    // it, as with a popup's (`PopupPresence::part`).
+                    .closing(move || !open.get())
                     .child(when(
                         move || parts.grabber.get(),
                         move || parts.grabber_view(),

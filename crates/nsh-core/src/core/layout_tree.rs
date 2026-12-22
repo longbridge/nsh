@@ -1179,6 +1179,19 @@ impl<C> LayoutTree<C> {
             && n.aligned == Aligned::Edges
     }
 
+    /// Whether `node` has a recorded full layout and at least one recorded
+    /// leaf measurement since its cache was last cleared.
+    pub(crate) fn has_measured(&self, node: NodeId) -> bool {
+        let n = &self.nodes[key(node)];
+        n.last.is_some() && n.measured.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    /// Whether an ancestor's baseline alignment can read `node`'s first
+    /// baseline.
+    pub(crate) fn aligned(&self, node: NodeId) -> Aligned {
+        self.nodes[key(node)].aligned
+    }
+
     pub(crate) fn measures_as_before<M>(&mut self, node: NodeId, mut measure: M) -> bool
     where
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,

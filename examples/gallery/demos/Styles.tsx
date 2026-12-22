@@ -653,7 +653,7 @@ function Transforms() {
             <Label color={colors.accent}>X axis</Label>
           </View>
         </Tile>
-        <Tile label="Skew" code="skewX(-12deg)" note="iOS">
+        <Tile label="Skew" code="skewX(-12deg)">
           <View style={{ ...box(), borderRadius: 10, backgroundColor: tints.warn, borderWidth: 1, borderColor: colors.warn, transform: "skewX(-12deg)" }}>
             <Label color={colors.warn}>Skew</Label>
           </View>

@@ -1011,6 +1011,7 @@ fn presented(
 ) -> AnyElement {
     let open = presence.open.clone();
     let motion = SheetMotion::new(move || sheet && open(), || Placement::Bottom);
+    let is_open = presence.open.clone();
     // The popup waits for the trigger's first layout: open at first
     // (`defaultOpen`), it would be made before the trigger is (a slot is
     // filled after the first render) and placed against nothing.
@@ -1090,6 +1091,7 @@ fn presented(
         };
         if sheet {
             let dismiss = presence.dismiss.clone();
+            let is_open = is_open.clone();
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&motion.fade)
@@ -1112,6 +1114,9 @@ fn presented(
                 .bind_translate_y(&motion.y)
                 .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
                 .on_cancel(cancel)
+                // On its way out, Escape and back go to what is under it,
+                // as with a popup's (`PopupPresence::part`).
+                .closing(move || !is_open())
                 .children(content);
             return vec![backdrop.into_element(), panel.into_element()];
         }

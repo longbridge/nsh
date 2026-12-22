@@ -146,7 +146,7 @@ final class Frozen extends View {
             if (tw <= 0 || th <= 0) continue;
             Matrix m = new Matrix();
             for (View v = t; v != view; v = (View) v.getParent()) {
-                m.postConcat(v.getMatrix());
+                m.postConcat(Skew.matrix(v));
                 View parent = (View) v.getParent();
                 m.postTranslate(v.getLeft() - parent.getScrollX(), v.getTop() - parent.getScrollY());
             }
@@ -281,7 +281,7 @@ final class Frozen extends View {
             if (clip != null && !r.intersect(clip.left, clip.top, clip.right, clip.bottom)) return false;
             if (!(p instanceof View)) break;
             View parent = (View) p;
-            Matrix m = v.getMatrix();
+            Matrix m = Skew.matrix(v);
             if (!m.isIdentity()) {
                 up.postConcat(m);
                 m.mapRect(r);

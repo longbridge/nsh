@@ -2128,6 +2128,14 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         _ => {}
     }
     report(surface, view);
+    // Its motion ended in this frame past the end of content that shrank
+    // meanwhile: the next frame takes it back (`Phase::Idle` above).
+    let outside_rest = {
+        let state = view.state();
+        state.scroll.as_deref().is_some_and(|s| {
+            s.live.phase == Phase::Idle && rest_at(pos(s), limits(&state)).is_some()
+        })
+    };
     let (left, overlays) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
@@ -2171,10 +2179,12 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             s.live.spin = spin_angle(now - start);
             overlays = true;
         }
-        (
-            what_is_left(&s.live.phase, resampling, indicator, spinning),
-            overlays,
-        )
+        let left = if outside_rest {
+            Tick::Busy
+        } else {
+            what_is_left(&s.live.phase, resampling, indicator, spinning)
+        };
+        (left, overlays)
     };
     if overlays {
         update_overlays(view);

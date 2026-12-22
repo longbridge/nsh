@@ -1565,7 +1565,13 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("nsh-pin-own-crates-lock-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let repo = base.join("nsh-repo");
+        // Keep %20 literal in the repository name. On Unix a backslash is also
+        // part of the name.
+        let repo = base.join(if cfg!(unix) {
+            r"nsh%20re\po"
+        } else {
+            "nsh%20repo"
+        });
         fs::create_dir_all(repo.join("src")).unwrap();
         fs::write(
             repo.join("Cargo.toml"),
@@ -1598,12 +1604,7 @@ mod tests {
             "c2",
         ]);
         let c2 = git(&["rev-parse", "HEAD"]).trim().to_owned();
-        // Forward slashes: a backslash starts an escape in the manifest's strings.
-        let url = format!(
-            "{}{}",
-            if cfg!(windows) { "file:///" } else { "file://" },
-            repo.display().to_string().replace('\\', "/")
-        );
+        let url = url::Url::from_file_path(&repo).unwrap();
 
         // Case 1: inline `rev` rewritten by `with_nsh_rev` must also update Cargo.lock.
         let app_dir = base.join("app-inline");

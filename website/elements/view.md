@@ -327,7 +327,7 @@ presses of its own. See [text](./text.md#inline-views-and-images).
 - `filter` on views: iOS supports `opacity()`, `brightness()` up to 1 and `drop-shadow()` (images take every color
   filter and `blur()`); Android supports them all from API 31, and the color filters below it.
 - `backdropFilter: "blur(…)"` is a system material on iOS (an approximation) and needs API 31 on Android.
-- Android draws `translate`, `scale` and `rotate` transforms; skews (`skew()`, `skewX()`, `skewY()`) apply on the other platforms.
+- Android draws skews (`skew()`, `skewX()`, `skewY()`) from Android 10.
 - `borderCurve: "continuous"` (`.border_curve(BorderCurve::Continuous)`) draws corners that ease into the edges (as
   iOS app icons), on both platforms.
 - The `cursor` style applies where there is a pointer (Mac Catalyst, iPad with a pointer, desktops).
