@@ -816,6 +816,21 @@ final class TextBox extends android.view.ViewGroup implements Node {
         else if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
                 Math.min(areaEnd, layout.getText().length()));
         canvas.restoreToCount(clipped);
+        if (decor.clipsBackgroundToText()) {
+            // `backgroundClip: "text"`: the glyphs drawn into a layer, then the
+            // background (fill, gradients over the whole box) kept where they
+            // drew. The text draws over it in its own color, as in CSS.
+            float em = layout.getPaint().getTextSize();
+            int saved = canvas.saveLayer(-em, -em, Math.max(contentWidth, layout.getWidth()) + em,
+                    Math.max(shownHeight, layout.getLineTop(layout.getLineCount())) + em, null);
+            int lines = canvas.save();
+            if (cut) clipShown(canvas);
+            TextLayouts.drawCoverage(layout, canvas);
+            canvas.restoreToCount(lines);
+            canvas.translate(-contentX, -contentY);
+            decor.drawClippedBackground(canvas);
+            canvas.restoreToCount(saved);
+        }
         if (colored || transitioning) {
             // An animated `color`, or a transition of the text's color: the
             // text drawn as is into a layer, then painted over in the color

@@ -2253,7 +2253,7 @@ final class ScrollBox extends FrameLayout implements Node {
             // Inward: from this view down to its content, through the scroll and any zoom.
             for (View v = content; v != this; ) {
                 View p = (View) v.getParent();
-                if (!Skew.matrix(v).isIdentity()) m.postConcat(Skew.matrix(v));
+                m.postConcat(Skew.matrix(v));
                 m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
                 v = p;
             }
@@ -2262,7 +2262,7 @@ final class ScrollBox extends FrameLayout implements Node {
         } else {
             for (View v = this; v != to; ) {
                 View p = (View) v.getParent();
-                if (!Skew.matrix(v).isIdentity()) m.postConcat(Skew.matrix(v));
+                m.postConcat(Skew.matrix(v));
                 m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
                 v = p;
             }

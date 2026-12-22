@@ -481,7 +481,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             if (child != next && (depth < from || child.getVisibility() != View.VISIBLE)) continue;
             int save = canvas.save();
             canvas.translate(child.getLeft() - group.getScrollX(), child.getTop() - group.getScrollY());
-            if (!Skew.matrix(child).isIdentity()) canvas.concat(Skew.matrix(child));
+            android.graphics.Matrix matrix = Skew.matrix(child);
+            if (!matrix.isIdentity()) canvas.concat(matrix);
             if (child.getAlpha() < 1) canvas.saveLayerAlpha(null, Math.round(child.getAlpha() * 255));
             if (child == next) {
                 if (depth + 2 < chain.size()) behind(canvas, chain, depth + 1, capture, from);

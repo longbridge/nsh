@@ -211,7 +211,7 @@ final class TouchTracker {
         View p = (View) parent;
         if (!toRoot(p, transform)) return false;
         transform.preTranslate(view.getLeft() - p.getScrollX(), view.getTop() - p.getScrollY());
-        if (!Skew.matrix(view).isIdentity()) transform.preConcat(Skew.matrix(view));
+        transform.preConcat(Skew.matrix(view));
         return true;
     }
 

@@ -556,7 +556,9 @@ impl Visual {
         let inner: &[&BoxShadow] = if text { &[] } else { &inner };
         let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
         self.set_insets(&paint, inner, local, radii, border);
-        let gradients = if text {
+        // `backgroundClip: "text"`: the gradients paint inside the text's
+        // glyphs (`text_view.rs`), not over the box.
+        let gradients = if text || effects.is_some_and(|e| e.background_clip_text) {
             &[][..]
         } else {
             effects.map_or(&[][..], |e| &e.background_images[..])
