@@ -3219,6 +3219,17 @@ pub enum Command {
         /// Animate the change.
         animated: bool,
     },
+    /// Move a scroll view's content by a delta, as the core's own anchoring
+    /// does (resolved by the core into `MountItem::ScrollBy`; never mounted
+    /// as a command): a drag, a glide or an animation going on moves along
+    /// instead of ending, as a `ScrollTo` ends it. A list ignores it: it
+    /// keeps its rows in place itself.
+    ScrollBy {
+        /// Horizontal distance (used by a horizontal scroll view).
+        x: Points,
+        /// Vertical distance (used by a vertical scroll view).
+        y: Points,
+    },
     /// Animate the layout changes of the next commit. On the root, all of
     /// them; on a node, with its `update`, only the frames that node's
     /// change moves (`ElementRef::animate_layout`, `core/layout_scope.rs`).
