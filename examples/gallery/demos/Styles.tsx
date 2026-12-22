@@ -374,6 +374,20 @@ function Shadows() {
             Text corners
           </Text>
         </Tile>
+        <Tile label="Gradient text" code='backgroundClip: "text"' note="A gradient fills the glyphs">
+          <Text
+            style={{
+              fontSize: 26,
+              fontWeight: "800",
+              letterSpacing: -0.5,
+              color: "transparent",
+              backgroundImage: "linear-gradient(90deg, #54aeff, #8250df, #fd8c73)",
+              backgroundClip: "text",
+            }}
+          >
+            Gradient
+          </Text>
+        </Tile>
         <Tile label="Elevation" code="elevation: 10" note="Android">
           <View android={{ elevation: 10 }} style={{ ...box(), borderRadius: 16, backgroundColor: colors.raised, boxShadow: "0 6px 10px rgb(0 0 0 / 0.5)" }}>
             <Label>Elevation</Label>

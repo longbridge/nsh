@@ -12,7 +12,6 @@ import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.style.AbsoluteSizeSpan;
-import android.text.style.ForegroundColorSpan;
 import android.text.style.LeadingMarginSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
@@ -747,7 +746,7 @@ final class TextLayouts {
             }
             int f = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
             s.setSpan(new AbsoluteSizeSpan(Math.round(size)), start, end, f);
-            s.setSpan(new ForegroundColorSpan(color), start, end, f);
+            s.setSpan(new RunColor(color), start, end, f);
             s.setSpan(new FontSpan(typeface, spacing, features), start, end, f);
             if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
             runStarts[runs] = start;
@@ -1302,6 +1301,40 @@ final class TextLayouts {
             paint.setColor(0);
             paint.clearShadowLayer();
             paint.bgColor = 0;
+        }
+    }
+
+    /** Every run draws opaque, without its shadow ({@link #drawCoverage}). Drawing is on the main thread only. */
+    private static boolean coverage;
+
+    /**
+     * Draws the glyphs of {@code layout} opaque whatever their color (a transparent one too), without shadows or
+     * hidden runs: the shape `backgroundClip: "text"` fills. Not a color filter on the layout's paint: TextLine draws
+     * with a recycled copy of it, and {@code Paint.set} does not copy which filter the native paint has, so
+     * only the first text would get it.
+     */
+    static void drawCoverage(Layout layout, android.graphics.Canvas canvas) {
+        coverage = true;
+        try {
+            layout.draw(canvas);
+        } finally {
+            coverage = false;
+        }
+    }
+
+    /** A run's color, but as {@link #drawCoverage} draws. */
+    private static final class RunColor extends android.text.style.CharacterStyle
+            implements android.text.style.UpdateAppearance {
+        private final int color;
+
+        RunColor(int color) {
+            this.color = color;
+        }
+
+        @Override
+        public void updateDrawState(TextPaint paint) {
+            paint.setColor(coverage ? 0xff000000 : color);
+            if (coverage) paint.clearShadowLayer();
         }
     }
 

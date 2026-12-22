@@ -709,14 +709,14 @@ final class Decor extends Drawable {
             else backdrop.draw(canvas);
             canvas.restore();
         }
-        if (Color.alpha(fill) > 0) {
+        if (Color.alpha(fill) > 0 && !clipText) {
             Paint p = paint();
             p.setStyle(Paint.Style.FILL);
             p.setColor(fill);
             if (rounded()) canvas.drawPath(shape(b, 0, path()), p);
             else canvas.drawRect(b, p);
         }
-        drawGradients(canvas, b);
+        if (!clipText) drawGradients(canvas, b);
         drawInsetShadows(canvas, b);
         if (!bordersAbove) drawBorders(canvas);
         drawOutline(canvas, b);
@@ -1278,6 +1278,41 @@ final class Decor extends Drawable {
     /** The view draws the borders itself, above its content (images, like
      * Core Animation's layer border). */
     boolean bordersAbove;
+
+    /**
+     * `backgroundClip: "text"`: the fill and gradients are not drawn on the box but over the text's
+     * glyphs ({@link #drawClippedBackground}, from {@code TextBox.onDraw}).
+     */
+    boolean clipText;
+
+    /** Whether {@link #drawClippedBackground} has anything to paint into the glyphs. */
+    boolean clipsBackgroundToText() {
+        return clipText && (Color.alpha(fill) > 0 || gradients.length > 0);
+    }
+
+    private static Paint srcIn;
+
+    /**
+     * The fill and gradients over the box, kept only where the layer below already drew (the glyphs), in a layer of
+     * their own: they blend among themselves first, and glyphs reaching past the box are cleared there.
+     */
+    void drawClippedBackground(Canvas canvas) {
+        if (srcIn == null) {
+            srcIn = new Paint();
+            srcIn.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN));
+        }
+        Rect b = getBounds();
+        int saved = canvas.saveLayer(null, srcIn);
+        if (Color.alpha(fill) > 0) {
+            Paint p = paint();
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(fill);
+            if (rounded()) canvas.drawPath(shape(b, 0, path()), p);
+            else canvas.drawRect(b, p);
+        }
+        drawGradients(canvas, b);
+        canvas.restoreToCount(saved);
+    }
 
     void drawBorders(Canvas canvas) {
         if (!hasBorder()) return;

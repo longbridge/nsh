@@ -3187,6 +3187,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Draws the background (color and gradients) only inside the glyphs of
+    /// its text (`backgroundClip: "text"`); with a transparent text color,
+    /// `.bg_linear(..)` becomes the text's gradient.
+    fn bg_clip_text(mut self) -> Self {
+        self.style()
+            .value(StyleKey::BackgroundClip, PropertyValue::Bool(true));
+        self
+    }
+
     /// How it blends with what is behind it.
     fn mix_blend_mode(mut self, mode: BlendMode) -> Self {
         self.style()

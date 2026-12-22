@@ -2586,6 +2586,7 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
         return false;
     };
     let plain = !(drawn.paints_selection_inline() && drawn.shows_selection())
+        && !state.clips_background_to_text()
         && state.anim().color.is_none()
         && state.live.as_ref().and_then(|l| l.text_color()).is_none();
     if !plain || !raster::show(layer, &raster) {
@@ -2653,7 +2654,48 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         .paints_selection_inline()
         .then(|| drawn.selected_range())
         .flatten();
+    if let Some((background, gradients)) = state.text_background() {
+        let size = CGSize::new(
+            state.frame.size.width.0 as CGFloat,
+            state.frame.size.height.0 as CGFloat,
+        );
+        paint_clipped_background(
+            cx,
+            &drawn.text,
+            text,
+            drawn.content,
+            background,
+            gradients,
+            size,
+        );
+    }
     paint(cx, &drawn.text, text, drawn.content, selected, color);
+}
+
+/// `backgroundClip: "text"`: paints the view's background (a box of
+/// `size`) inside the glyphs of `text`, laid out in `content`, under them.
+fn paint_clipped_background(
+    cx: &CGContext,
+    attributed: &AttributedText,
+    text: &CoreTextLayout,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    background: Color,
+    gradients: &[nsh_core::Gradient],
+    size: CGSize,
+) {
+    use nsh_platform_apple::background_clip;
+    let space = background_clip::text_to_view(CGRect::new(
+        CGPoint::new(content.origin.x.0 as CGFloat, content.origin.y.0 as CGFloat),
+        CGSize::new(
+            content.size.width.0 as CGFloat,
+            content.size.height.0 as CGFloat,
+        ),
+    ));
+    let glyphs = CGMutablePath::new();
+    for line in &text.lines {
+        background_clip::add_line_glyphs(&glyphs, attributed, &line.line, line.origin, space);
+    }
+    background_clip::paint(cx, &glyphs, background, gradients, size);
 }
 
 /// Removes `view`'s selection highlight layer without touching its text glyphs.
@@ -5853,6 +5895,101 @@ mod tests {
         assert!(
             italic - upright > 2.0,
             "upright {upright:.2}, italic {italic:.2}"
+        );
+    }
+
+    /// `backgroundClip: "text"` paints where the glyphs draw and nowhere
+    /// else: leaning glyphs lean once, and a hidden run shows nothing.
+    #[test]
+    fn a_clipped_background_stays_inside_the_glyphs() {
+        use objc2_core_foundation::{CGFloat, CGSize};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        const RED: nsh_core::Color = nsh_core::Color(0xff0000ff);
+        let style = |italic: bool, hidden: bool| ResolvedTextStyle {
+            font_size: Points(32.0),
+            color: RED,
+            italic,
+            hidden,
+            ..ResolvedTextStyle::default()
+        };
+        let mut text = AttributedText::default();
+        text.push("Fjord 斜体 ", style(true, false));
+        text.push("HIDDEN", style(false, true));
+        text.push(" end", style(false, false));
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let layout = layout
+            .downcast::<super::CoreTextLayout>()
+            .expect("CoreText");
+        let content =
+            nsh_core::Bounds::new(nsh_core::geometry::point(Points(10.0), Points(4.0)), size);
+        let (w, h) = (
+            size.width.0.ceil() as usize + 20,
+            size.height.0.ceil() as usize + 8,
+        );
+        // Each pixel's alpha in what `draw` draws, in a y-down context.
+        let alpha = |draw: &dyn Fn(&CGContext)| -> Vec<u8> {
+            // SAFETY: a constant of CoreGraphics; CoreGraphics allocates
+            // the pixels (null data) and frees them with the context.
+            let cx = unsafe {
+                let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .expect("a bitmap context");
+            CGContext::translate_ctm(Some(&cx), 0.0, h as CGFloat);
+            CGContext::scale_ctm(Some(&cx), 1.0, -1.0);
+            draw(&cx);
+            let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+            // SAFETY: the context's `stride * h` bytes, which it keeps.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    stride * h,
+                )
+            };
+            (0..h)
+                .flat_map(|y| (0..w).map(move |x| pixels[y * stride + x * 4 + 3]))
+                .collect()
+        };
+        let glyphs = alpha(&|cx| super::paint(cx, &text, layout, content, None, None));
+        let clipped = alpha(&|cx| {
+            let size = CGSize::new(w as CGFloat, h as CGFloat);
+            super::paint_clipped_background(cx, &text, layout, content, RED, &[], size);
+        });
+        // Antialiasing and font smoothing differ by a pixel at the edges.
+        let near = |x: usize, y: usize| {
+            (y.saturating_sub(1)..(y + 2).min(h))
+                .any(|y| (x.saturating_sub(1)..(x + 2).min(w)).any(|x| glyphs[y * w + x] > 0))
+        };
+        let outside: Vec<(usize, usize)> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .filter(|&(x, y)| clipped[y * w + x] > 64 && !near(x, y))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{} pixels outside the glyphs, the first at {:?}",
+            outside.len(),
+            outside[0]
+        );
+        let solid = |alpha: &[u8]| alpha.iter().filter(|&&a| a > 200).count();
+        assert!(
+            solid(&clipped) * 2 > solid(&glyphs) && solid(&clipped) > 0,
+            "{} of {} pixels filled",
+            solid(&clipped),
+            solid(&glyphs)
         );
     }
 

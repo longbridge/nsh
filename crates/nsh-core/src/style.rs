@@ -2519,6 +2519,7 @@ style_keys! {
     ZIndex = "zIndex": Layout "number" "Order among siblings (stable); also the native stacking order.",
     BoxShadow = "boxShadow": View "string | BoxShadowLayer[]" "CSS `box-shadow`: offsets, blur, spread and color, several separated by commas, `inset` for inner shadows; or its layers (`[{ x: 0, y: 6, blur: 18, color: \"#0000004d\" }]`), which take numbers, not strings. A layer without a color is the text color (CSS's `currentColor`).",
     BackgroundImage = "backgroundImage": View "string" "CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas.",
+    BackgroundClip = "backgroundClip": View "\"border-box\" | \"text\"" "Where `backgroundImage` and `backgroundColor` are drawn: `\"border-box\"` (the default) fills the view, `\"text\"` fills only the glyphs of its text, so with `color: \"transparent\"` a gradient becomes the text's color.",
     Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
@@ -4099,6 +4100,11 @@ impl StyleKey {
                 Some("hidden") => true,
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
+            K::BackgroundClip => PropertyValue::Bool(match keyword(value)? {
+                None | Some("border-box") => false,
+                Some("text") => true,
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
             K::Visibility => PropertyValue::Bool(match keyword(value)? {
                 None | Some("visible") => false,
                 Some("hidden") | Some("collapse") => true,
@@ -5136,6 +5142,10 @@ impl Style {
             (K::BackgroundImage, V::Gradients(list)) => {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.background_images = list);
+            }
+            (K::BackgroundClip, V::Bool(v)) => {
+                let v = *v;
+                self.edit_effects(|e| e.background_clip_text = v);
             }
             (K::MaskImage, V::Gradients(list)) => {
                 let list = list.to_vec();
@@ -6984,6 +6994,19 @@ mod tests {
             s.set("fontStyle", StyleValue::Str("oblique")),
             Err(StyleError::InvalidValue)
         );
+    }
+
+    #[test]
+    fn background_clip_text_parses() {
+        let mut s = Style::default();
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        assert!(s.view.effects.as_ref().unwrap().background_clip_text);
+        s.set("backgroundClip", StyleValue::Str("border-box")).unwrap();
+        assert!(s.view.effects.as_ref().is_none_or(|e| !e.background_clip_text));
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        s.set("backgroundClip", StyleValue::Null).unwrap();
+        assert!(s.view.effects.as_ref().is_none_or(|e| !e.background_clip_text));
+        assert!(s.set("backgroundClip", StyleValue::Str("padding")).is_err());
     }
 
     #[test]
