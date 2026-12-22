@@ -54,7 +54,7 @@ use windows::{
                 D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
                 D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
-                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1Brush,
                 ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             DirectWrite::{
@@ -5440,6 +5440,9 @@ impl YClip {
 struct Painter<'a> {
     dc: &'a ID2D1DeviceContext,
     brush: &'a ID2D1SolidColorBrush,
+    /// `backgroundClip: "text"`: the view's background brush, which glyphs
+    /// draw with in place of their colors.
+    fill: Option<&'a ID2D1Brush>,
     res: &'a Resources,
     /// Context world transform, to snap glyph baselines and decorations to
     /// device pixels under axis-aligned transforms.
@@ -5505,7 +5508,7 @@ impl Painter<'_> {
         y: f32,
         color: Color,
     ) {
-        if glyphs.is_empty() || color.is_transparent() {
+        if glyphs.is_empty() || (self.fill.is_none() && color.is_transparent()) {
             return;
         }
         let run = DWRITE_GLYPH_RUN {
@@ -5520,6 +5523,20 @@ impl Painter<'_> {
             isSideways: false.into(),
             bidiLevel: bidi,
         };
+        if let Some(fill) = self.fill {
+            // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
+            // outlive it.
+            unsafe {
+                self.dc.DrawGlyphRun(
+                    Vector2 { X: x, Y: y },
+                    &run,
+                    None,
+                    fill,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                )
+            };
+            return;
+        }
         let brush = self.color(color);
         let color_f = crate::render::color_f(color);
         // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
@@ -6333,9 +6350,11 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         return;
     }
     let Some(res) = resources(cx.gfx) else { return };
+    let clip_fill = crate::decor::text_clip_brush(cx, state);
     let brush = cx.solid(Color::BLACK).clone();
     let scale = cx.scale.max(0.01);
-    let painter = Painter {
+    let mut painter = Painter {
+        fill: None,
         dc: cx.dc,
         brush: &brush,
         res: &res,
@@ -6367,6 +6386,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         .anim
         .color
         .or_else(|| state.live.as_ref()?.text_color());
+    painter.fill = clip_fill.as_ref();
     painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
 }
 
@@ -6388,6 +6408,7 @@ fn draw_shadow(
             || shadow.text_params != cx.text_params
     }) {
         let painter = Painter {
+            fill: None,
             dc: &res.recorder,
             brush: &res.brush,
             res,
@@ -10359,6 +10380,7 @@ mod tests {
                 M32: m32,
             };
             let painter = Painter {
+                fill: None,
                 dc: &gfx.dc,
                 brush: &brush,
                 res: &res,
@@ -10373,6 +10395,7 @@ mod tests {
                 "scale={scale} m32={m32} y={y}: dev_y={dev_y}"
             );
             let x_painter = Painter {
+                fill: None,
                 transform: Matrix3x2 {
                     M31: m32,
                     M32: 0.0,
@@ -10388,6 +10411,7 @@ mod tests {
             );
         }
         let rotated = Painter {
+            fill: None,
             dc: &gfx.dc,
             brush: &brush,
             res: &res,
@@ -10460,6 +10484,7 @@ mod tests {
                         255, 255, 255, 255,
                     ))));
                     let painter = Painter {
+                        fill: None,
                         dc: &gfx.dc,
                         brush: &brush,
                         res: &res,
@@ -11473,6 +11498,7 @@ mod tests {
                     255, 255, 255, 255,
                 ))));
                 let painter = Painter {
+                    fill: None,
                     dc: &gfx.dc,
                     brush: &brush,
                     res: &res,
