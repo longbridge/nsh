@@ -614,7 +614,7 @@ NSH 会自动让获得焦点的输入框保持可见：键盘出现时，输入�
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | 拖动内容时是否收起键盘。iOS 上 `"interactive"` 让键盘随手指下移；Android 上它与 `"on-drag"` 相同。 |
+| `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | 拖动内容时是否收起键盘。`"interactive"` 时，手指碰到键盘后键盘随手指上下移动，松手后收起或回到原位（iOS 以及 Android 11 及以上；更早的 Android 上与 `"on-drag"` 相同）。 |
 | `keyboardShouldPersistTaps` | `.keyboard_taps(KeyboardTaps::Handled)` | `"never" \| "always" \| "handled"` | `"never"` | 键盘弹出时点击的行为。 |
 
 `keyboardShouldPersistTaps`：

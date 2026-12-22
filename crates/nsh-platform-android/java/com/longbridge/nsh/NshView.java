@@ -117,6 +117,15 @@ public class NshView extends FrameLayout {
         return handled;
     }
 
+    /** A mouse wheel goes to the {@code onWheel} listener that takes it, before any view scrolls. */
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        if (mounter.wheel(this, e)) return true;
+        boolean handled = super.dispatchGenericMotionEvent(e);
+        mounter.wheelDispatched(e, handled);
+        return handled;
+    }
+
     /**
      * A hardware keyboard's keys go to the app's shortcuts ({@code nsh/keymap}) and the focused
      * view's {@code captureKeys} rules before it gets them: a key a binding or a capture takes is
@@ -183,7 +192,7 @@ public class NshView extends FrameLayout {
     private ErrorListener errorListener;
     /** Where `asset:/…` files come from: an http base, a directory, or APK assets. */
     private volatile String assetHttp;
-    private volatile File assetDir;
+    private volatile File[] assetDirs;
     private volatile String assetApk;
     /** Directories holding the files of the running app's extensions ({@code ext/<id>/…}), beside the app's; or null. */
     private volatile File[] extensionAssets;
@@ -206,7 +215,16 @@ public class NshView extends FrameLayout {
      * @param trace log per-commit timings
      */
     public NshView(Context context, boolean trace) {
-        this(context, trace, new File(context.getFilesDir(), "nsh"), new File(context.getCacheDir(), "nsh"));
+        this(context, trace, 0);
+    }
+
+    /** The view of a Rust {@code AppView}, which is {@code making} it with options of its own (0: none). */
+    NshView(Context context, long making) {
+        this(context, false, making);
+    }
+
+    private NshView(Context context, boolean trace, long making) {
+        this(context, trace, new File(context.getFilesDir(), "nsh"), new File(context.getCacheDir(), "nsh"), making);
     }
 
     /**
@@ -214,6 +232,10 @@ public class NshView extends FrameLayout {
      * download in {@code cacheDir}.
      */
     NshView(Context context, boolean trace, File dataDir, File cacheDir) {
+        this(context, trace, dataDir, cacheDir, 0);
+    }
+
+    private NshView(Context context, boolean trace, File dataDir, File cacheDir, long making) {
         super(context);
         density = getResources().getDisplayMetrics().density;
         TextLayouts.cacheDir = context.getCacheDir();
@@ -257,7 +279,7 @@ public class NshView extends FrameLayout {
         // directory unless the development host's test session says.
         // ... and the images they download in <cacheDir>/<app id>/images: nsh
         // in the cache directory.
-        handle = Native.create(this, density, trace, dataDir.getPath(), cacheDir.getPath());
+        handle = Native.create(this, density, trace, dataDir.getPath(), cacheDir.getPath(), making);
         if (Native.perfMonitorAtLaunch()) setMeasuring(true);
         String[] rustComponents = Native.componentNames(handle);
         if (rustComponents != null) {
@@ -514,7 +536,7 @@ public class NshView extends FrameLayout {
             assetHttp = null;
             assetApk = null;
             extensionAssets = null;
-            assetDir = new File(file.getParentFile(), "assets");
+            assetDirs = new File[] {new File(file.getParentFile(), "assets")};
             Native.load(handle, code, false, map, capabilities, app, null, null);
             return true;
         } catch (Exception e) {
@@ -545,7 +567,7 @@ public class NshView extends FrameLayout {
             // Null when the app takes no updates: the shipped bundle runs.
             String updater = readAssetText(dir + "/assets/nsh-updater.json");
             assetHttp = null;
-            assetDir = null;
+            assetDirs = null;
             assetApk = dir + "/assets/";
             extensionAssets = null;
             String extensions = null;
@@ -572,7 +594,7 @@ public class NshView extends FrameLayout {
      */
     public void runRustApp(String dir) {
         assetHttp = null;
-        assetDir = null;
+        assetDirs = null;
         assetApk = dir + "/assets/";
         extensionAssets = null;
         Native.runRust(handle);
@@ -643,12 +665,30 @@ public class NshView extends FrameLayout {
         file.delete();
     }
 
+    /** Where a Rust {@code AppView}'s apps have their assets: the dev server's {@code http}, or {@code dirs} in order. */
+    void useAssets(String http, String[] dirs) {
+        File[] files = dirs == null ? null : new File[dirs.length];
+        for (int i = 0; files != null && i < files.length; i++) files[i] = new File(dirs[i]);
+        assetHttp = http;
+        assetApk = null;
+        assetDirs = files;
+        extensionAssets = null;
+    }
+
+    /** The asset directory that has {@code path}, the last one when none does; null without any. */
+    private File assetDirectory(String path) {
+        File[] dirs = assetDirs;
+        if (dirs == null || dirs.length == 0) return null;
+        for (File dir : dirs) if (new File(dir, path).exists()) return dir;
+        return dirs[dirs.length - 1];
+    }
+
     /** Called by {@code Native.runPackage} before the package starts. */
     void usePackageAssets(String dir) {
         assetHttp = null;
         assetApk = null;
         extensionAssets = null;
-        assetDir = new File(dir);
+        assetDirs = new File[] {new File(dir)};
     }
 
     /**
@@ -880,7 +920,7 @@ public class NshView extends FrameLayout {
             int slash = rest.indexOf('/');
             assetHttp = "http://" + (slash >= 0 ? rest.substring(0, slash) : rest) + "/assets/";
         }
-        assetDir = null;
+        assetDirs = null;
         assetApk = null;
         extensionAssets = null;
         return Native.connectDevServer(handle, url);
@@ -1101,7 +1141,7 @@ public class NshView extends FrameLayout {
         if (insets != null) {
             int[] bars = SafeInsets.from(insets);
             int keyboardBottom = Build.VERSION.SDK_INT >= 30
-                    ? insets.getInsets(WindowInsets.Type.ime()).bottom
+                    ? mounter.keyboardHeight(this, insets)
                     : 0;
             int[] gaps = gaps();
             int gapLeft = gaps[0], gapTop = gaps[1], gapRight = gaps[2], gapBottom = gaps[3];
@@ -1816,7 +1856,7 @@ public class NshView extends FrameLayout {
         String path = uri.startsWith("asset:/") ? uri.substring(7) : uri;
         try {
             String http = assetHttp;
-            File dir = assetDir;
+            File dir = assetDirectory(path);
             String apk = assetApk;
             if (http != null) return Net.readDevServer(http + path);
             File extension = extensionAsset(path);
@@ -1848,7 +1888,7 @@ public class NshView extends FrameLayout {
         }
         String path = uri.substring(7);
         String http = assetHttp;
-        File dir = assetDir;
+        File dir = assetDirectory(path);
         String apk = assetApk;
         File extension = extensionAsset(path);
         if (http != null) {
