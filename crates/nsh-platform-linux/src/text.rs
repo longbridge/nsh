@@ -2595,6 +2595,9 @@ pub(crate) struct DrawnText {
     pub(crate) layout: TextLayout,
     /// The render node, built on first draw.
     node: OnceCell<Option<gsk::RenderNode>>,
+    /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`,
+    /// built on first draw.
+    mask: OnceCell<Option<gsk::RenderNode>>,
     /// Selection geometry reused across redraws, including selectable views.
     selection_rects: RefCell<Vec<Bounds<Points>>>,
     /// The selection of selectable text, kept across new content.
@@ -2632,6 +2635,7 @@ pub(crate) fn set(
         content,
         layout: layout.clone(),
         node: OnceCell::new(),
+        mask: OnceCell::new(),
         selection_rects: RefCell::new(Vec::new()),
         selection,
     });
@@ -2685,6 +2689,35 @@ pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
         let offset = s.style.underline_offset.map_or(font, |o| o.0);
         most.max(offset.max(0.0) + thickness)
     })
+}
+
+/// Paints the view's background (`paint`) inside its text's glyphs only,
+/// as CSS `background-clip: text` does.
+pub(crate) fn draw_clipped_background(
+    snapshot: &gtk::Snapshot,
+    state: &ViewState,
+    paint: impl FnOnce(&gtk::Snapshot),
+) {
+    let Some(drawn) = &state.text else { return };
+    let mask = drawn.mask.get_or_init(|| {
+        let layout = drawn.layout.downcast::<LinuxLayout>()?;
+        // The glyphs' coverage, whatever their color: the usual
+        // `color: transparent` would leave nothing of them.
+        let mut text = (*drawn.text).clone();
+        text.shadow = None;
+        for span in &mut text.spans {
+            span.style.color = nsh_core::Color(0x000000ff);
+        }
+        build(&text, layout, drawn.content)
+    });
+    if let Some(mask) = mask {
+        // The mask first, then what it masks.
+        snapshot.push_mask(gsk::MaskMode::Alpha);
+        snapshot.append_node(mask);
+        snapshot.pop();
+        paint(snapshot);
+        snapshot.pop();
+    }
 }
 
 pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
@@ -4773,6 +4806,91 @@ mod tests {
             assert_eq!(selected(&view), (Some((0, 4)), true, true, true));
             select(&view, None);
             assert_eq!(selected(&view), (None, false, false, false));
+            window.destroy();
+        });
+    }
+
+    /// `backgroundClip: "text"` paints the gradient inside the glyphs of a
+    /// transparent text, and nothing of the box around them.
+    #[test]
+    fn background_clip_text_fills_only_the_glyphs() {
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            let window = gtk::Window::new();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.surface().is_some()));
+            let view = NshView::new(1, nsh_core::ViewKind::Text);
+            window.set_child(Some(&view));
+            let style = ResolvedTextStyle {
+                font_size: Points(40.0),
+                color: nsh_core::Color(0),
+                ..ResolvedTextStyle::default()
+            };
+            let t = text(&[("MW", style)]);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            // Room around the text, which must stay clear.
+            let content = Bounds::new(nsh_core::geometry::point(Points(10.0), Points(10.0)), size);
+            set(&view, &Arc::new(t), &layout, content);
+            let (w, h) = (size.width.0 + 20.0, size.height.0 + 20.0);
+            let draw = |clip: bool| {
+                let mut s = nsh_core::Style::default();
+                s.set(
+                    "backgroundImage",
+                    nsh_core::StyleValue::Str("linear-gradient(#00ff00, #00ff00)"),
+                )
+                .unwrap();
+                if clip {
+                    s.set("backgroundClip", nsh_core::StyleValue::Str("text"))
+                        .unwrap();
+                }
+                {
+                    let mut state = view.state_mut();
+                    state.style = Box::new(s.view);
+                    state.frame = crate::gtk_test::frame(0.0, 0.0, w, h);
+                }
+                let snapshot = gtk::Snapshot::new();
+                view.draw(&snapshot);
+                let renderer = gsk::CairoRenderer::new().upcast::<gsk::Renderer>();
+                renderer.realize(window.surface().as_ref()).unwrap();
+                let bounds = gtk::graphene::Rect::new(0.0, 0.0, w.ceil(), h.ceil());
+                let texture = renderer.render_texture(snapshot.to_node().unwrap(), Some(&bounds));
+                renderer.unrealize();
+                let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
+                downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                let (bytes, stride) = downloader.download_bytes();
+                (
+                    bytes.to_vec(),
+                    stride,
+                    texture.width() as usize,
+                    texture.height() as usize,
+                )
+            };
+            // Unclipped, the gradient fills the whole box.
+            let (box_bytes, ..) = draw(false);
+            assert_eq!(&box_bytes[..4], &[0, 255, 0, 255]);
+            let (bytes, stride, tw, th) = draw(true);
+            let px = |x: usize, y: usize| &bytes[y * stride + x * 4..][..4];
+            // The box's corner, outside every glyph, is untouched.
+            assert_eq!(px(0, 0), &[0, 0, 0, 0]);
+            assert_eq!(px(tw - 1, th - 1), &[0, 0, 0, 0]);
+            let mut green = 0;
+            for y in 0..th {
+                for x in 0..tw {
+                    let [r, g, b, a] = <[u8; 4]>::try_from(px(x, y)).unwrap();
+                    // Only the gradient's color shows, at the glyphs' coverage.
+                    assert_eq!((r, b), (0, 0), "at {x},{y}");
+                    assert_eq!(g, a, "at {x},{y}");
+                    if a == 255 {
+                        green += 1;
+                    }
+                }
+            }
+            // Solid glyph insides take the gradient's color.
+            assert!(green > 50, "{green} glyph pixels");
+            // And far from all of the box.
+            assert!(green < tw * th / 2, "{green} of {}", tw * th);
             window.destroy();
         });
     }
