@@ -966,6 +966,11 @@ Things that were found the hard way. Read the section of the area you change bef
   the first stop on screen (`ArrowEntry`, #2361). An embedded `NshView` can have host views beside it and host scroll
   views around it, which Android's handling of an unconsumed arrow reaches (`focusSearch` from `NshView`, a host
   `ScrollView`'s `arrowScroll`): `KeyDispatch.elsewhere` asks the same and leaves such an arrow to the host.
+- **A screen's header keeps the old display density.** A `Toolbar` reads its insets, its title's margins and its
+  navigation button's size from the theme in pixels when it is made, and has no way to read them again. The activity
+  keeps its views when the density changes (Settings' display size, a window moved to another display), so
+  `StackBox.ScreenBox` makes the toolbar again and applies its last configuration to it; a screen out of the window
+  does so as it comes back. `tests/header-density/run.py` checks it on a device or emulator.
 - **Android, a GPU view's `TextureView` window, replaced**: Android destroys a `TextureView`'s `SurfaceTexture` when
   the app goes to the background or the view leaves its window, and makes a new one when it shows. A hand-rolled render
   thread that kept the old window, or set the new one up on a stale surface, left half the screen black after the app
