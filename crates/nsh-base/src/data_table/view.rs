@@ -685,19 +685,18 @@ fn projected_vertical_bar(dt: Dt) -> impl IntoElement {
         },
         move || {
             let bar = element_ref();
-            let target = Rc::new(Cell::new(None::<Points>));
+            let targets = Rc::new(RefCell::new(BarTargets::default()));
             let sync_dt = dt.clone();
-            let sync_target = target.clone();
+            let sync_targets = targets.clone();
             effect(move || {
                 let g = sync_dt.geo();
                 let y = g.y.scroll_points(g.cy);
-                if sync_target.replace(Some(y)) == Some(y) {
-                    return;
+                if sync_targets.borrow_mut().issue(y) {
+                    bar.scroll_to(Point { x: Points::ZERO, y }, false);
                 }
-                bar.scroll_to(Point { x: Points::ZERO, y }, false);
             });
             let mount_dt = dt.clone();
-            let mount_target = target.clone();
+            let mount_targets = targets.clone();
             let layout_dt = dt.clone();
             let height_dt = dt.clone();
             let scroll_dt = dt.clone();
@@ -708,7 +707,7 @@ fn projected_vertical_bar(dt: Dt) -> impl IntoElement {
                 .on_layout(move |_: &Bounds<Points>| {
                     let g = untracked(|| mount_dt.geo());
                     let y = g.y.scroll_points(g.cy);
-                    mount_target.set(Some(y));
+                    mount_targets.borrow_mut().issue(y);
                     bar.scroll_to(Point { x: Points::ZERO, y }, false);
                 })
                 .absolute()
@@ -720,10 +719,7 @@ fn projected_vertical_bar(dt: Dt) -> impl IntoElement {
                 .on_scroll(move |e: &ScrollEvent| {
                     // Programmatic following must not feed rounding back into
                     // the document's position, including when the bar is hidden.
-                    if target
-                        .get()
-                        .is_some_and(|y| (e.offset.y - y).0.abs() <= 0.5)
-                    {
+                    if targets.borrow_mut().echoed(e.offset.y) {
                         return;
                     }
                     let g = untracked(|| scroll_dt.geo());
@@ -742,6 +738,42 @@ fn projected_vertical_bar(dt: Dt) -> impl IntoElement {
                 )
         },
     )
+}
+
+/// The offsets the projected bar was sent to and has not reported yet.
+/// Reports arrive in order but late: one of an earlier target can follow a
+/// newer `scroll_to`, and must not move the table back as if dragged.
+#[derive(Default)]
+struct BarTargets(std::collections::VecDeque<Points>);
+
+impl BarTargets {
+    /// Most targets a platform can leave unreported (it may coalesce them,
+    /// or clamp one so its report differs).
+    const MAX: usize = 8;
+
+    /// Records a target the bar is sent to; false when it is the last one.
+    fn issue(&mut self, y: Points) -> bool {
+        if self.0.back() == Some(&y) {
+            return false;
+        }
+        if self.0.len() == Self::MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back(y);
+        true
+    }
+
+    /// Whether a report at `y` is a target's: it and the targets before it
+    /// are done.
+    fn echoed(&mut self, y: Points) -> bool {
+        let Some(i) = self.0.iter().position(|t| (y - *t).0.abs() <= 0.5) else {
+            return false;
+        };
+        // The last target stays: its view may report it again.
+        let keep = i + 1 == self.0.len();
+        self.0.drain(..if keep { i } else { i + 1 });
+        true
+    }
 }
 
 // The body.

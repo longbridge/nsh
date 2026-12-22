@@ -4869,3 +4869,170 @@ fn a_first_zoom_scale_follows_the_zoom_limits_of_a_page_in_a_pager() {
         .collect();
     assert_eq!(order, ["behavior", "zoom"]);
 }
+
+/// `ElementRef::scroll_by` moves a scroll view through the core's own
+/// anchoring: the platform gets a relative `ScrollBy` item (which keeps a
+/// drag or a glide going) and never the command; the asks of one commit are
+/// one scroll, counted once.
+#[test]
+fn a_scroll_by_command_is_one_relative_scroll_item() {
+    let ask = |c: &mut Core<FakeEngine>, id: NodeId, dx: f32, dy: f32| {
+        c.apply(Op::Command {
+            id,
+            command: Command::ScrollBy {
+                x: px(dx),
+                y: px(dy),
+            },
+        })
+        .unwrap();
+    };
+    // Every relative scroll of the batch, whichever node it is for.
+    let scrolls = |batch: &MountBatch| -> Vec<(NodeId, f32, f32)> {
+        assert!(
+            !batch.items.iter().any(|i| matches!(
+                i,
+                MountItem::Command {
+                    command: Command::ScrollBy { .. },
+                    ..
+                }
+            )),
+            "the command is never mounted"
+        );
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ScrollBy { id, dx, dy } => Some((*id, dx.0, dy.0)),
+                _ => None,
+            })
+            .collect()
+    };
+    for horizontal in [false, true] {
+        let mut c = padded_scroll(horizontal, 900.0, Vec::new());
+        c.commit().unwrap();
+        let key = c.key(2).unwrap();
+        let issued = |c: &Core<FakeEngine>| c.nodes[key as usize].scroll.as_ref().unwrap().issued;
+        // Only the distance along the view's axis counts.
+        let along = |v: f32| {
+            if horizontal { (2, v, 0.0) } else { (2, 0.0, v) }
+        };
+        let start = issued(&c);
+        ask(&mut c, 2, 30.0, 30.0);
+        assert_eq!(scrolls(&c.commit().unwrap()), [along(30.0)]);
+        assert_eq!(issued(&c), start + 1);
+        // Two asks of one commit sum.
+        ask(&mut c, 2, 20.0, 20.0);
+        ask(&mut c, 2, -5.0, -5.0);
+        assert_eq!(scrolls(&c.commit().unwrap()), [along(15.0)]);
+        assert_eq!(issued(&c), start + 2);
+        // A view that does not scroll has nothing to move.
+        ask(&mut c, 3, 10.0, 10.0);
+        let batch = c.commit();
+        assert!(batch.is_none_or(|b| scrolls(&b).is_empty()));
+        assert_eq!(issued(&c), start + 2);
+    }
+}
+
+/// A list keeps its rows in place itself: a `ScrollBy` moves nothing there
+/// and never reaches the platform.
+#[test]
+fn a_list_ignores_a_scroll_by_command() {
+    let mut c = core();
+    estimated_list(&mut c);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollBy {
+            x: px(0.0),
+            y: px(1000.0),
+        },
+    })
+    .unwrap();
+    let items = c.commit().map(|b| b.items).unwrap_or_default();
+    assert!(!items.iter().any(|i| matches!(
+        i,
+        MountItem::ScrollBy { .. }
+            | MountItem::Command {
+                command: Command::ScrollBy { .. },
+                ..
+            }
+    )));
+    let key = c.key(2).unwrap();
+    let list = c.nodes[key as usize].list.as_ref().unwrap();
+    assert_eq!((list.offset, list.settled()), (0.0, true));
+}
+
+/// The relative and the absolute scrolls an app asks of one view in one
+/// commit reach the platform in the order it asked them: the last absolute
+/// scroll wins over the relative ones before it, and the relative ones
+/// after it add to it.
+#[test]
+fn scroll_by_and_scroll_to_of_one_commit_keep_their_order() {
+    let ask = |c: &mut Core<FakeEngine>, command: Command| {
+        c.apply(Op::Command { id: 2, command }).unwrap();
+    };
+    let by = |dy: f32| Command::ScrollBy {
+        x: px(0.0),
+        y: px(dy),
+    };
+    let to = |y: f32| Command::ScrollTo {
+        x: px(0.0),
+        y: px(y),
+        animated: false,
+    };
+    // Where the view ends up when the platform applies the batch in order.
+    let ends_at = |batch: &MountBatch| -> f32 {
+        batch.items.iter().fold(0.0, |offset, item| match item {
+            MountItem::ScrollBy { id: 2, dy, .. } => offset + dy.0,
+            MountItem::Command {
+                id: 2,
+                command: Command::ScrollTo { y, .. },
+            } => y.0,
+            _ => offset,
+        })
+    };
+    let mut c = padded_scroll(false, 900.0, Vec::new());
+    c.commit().unwrap();
+    ask(&mut c, by(30.0));
+    ask(&mut c, to(200.0));
+    assert_eq!(ends_at(&c.commit().unwrap()), 200.0);
+    ask(&mut c, to(200.0));
+    ask(&mut c, by(30.0));
+    assert_eq!(ends_at(&c.commit().unwrap()), 230.0);
+    ask(&mut c, by(10.0));
+    ask(&mut c, to(100.0));
+    ask(&mut c, by(-20.0));
+    assert_eq!(ends_at(&c.commit().unwrap()), 80.0);
+}
+
+/// A batch without a `ScrollBy` goes out in the order it always had: the
+/// scroll of a list in its parent's viewport comes last, so an app's own
+/// `ScrollTo` of the view asked before it does not win over it.
+#[test]
+fn a_batch_without_scroll_by_sends_the_scroll_of_a_list_in_the_viewport_last() {
+    let mut c = core();
+    page(&mut c, 100.0, &[100]);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(200.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.apply(Op::Command {
+        id: 4,
+        command: Command::ScrollToIndex {
+            index: 15,
+            animated: false,
+            view_position: crate::geometry::Percentage(0.0),
+            view_offset: px(0.0),
+        },
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    // The header and 15 rows of 50 are above the row.
+    assert_eq!(page_scrolls(&batch).last(), Some(&(true, 850.0)));
+}

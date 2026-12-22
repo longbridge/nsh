@@ -1126,6 +1126,12 @@ what changed.
   in the same batch. An item that left the tree while others of its group stayed is neither a stop nor current until it is
   back (a component JS removed lives on while JS keeps its `ref`); meanwhile the group is put in order again after each
   round that puts a node in or takes one out, wherever.
+  An app that closes the focused item while it keeps the item's `ref`, and calls `focus()` on the next in the same turn,
+  sends that focus a round before the group makes the next item the stop, and AppKit refuses a focus to a view that is
+  not focusable yet. So once the commit's rounds are done the core repeats the last props a later round gave a focused
+  view right before its focus (`Core::ready_focused`, `core/focus.rs`; any view, not only a group's items): the commands
+  keep their order, and the later props stay where they are too. It covers what the view's own props change, not an
+  `onPress` added in a later round or a disabled ancestor enabled there.
   `Roving::current` is the current item's ref, tracked: `Tabs` points its indicator at it.
 - A part that follows another element (`Tabs`' indicator): a view with `View::follow(move || list.current())`, absolute
   in the list and first among its children (drawn behind the tabs), `pointer-events: none`. The core spans the
@@ -1271,8 +1277,9 @@ for one with no looks. The state's classes are important (`!`) over the part's `
 style comes after the part's (`Style::then`), applied with `Element::state_inline_style`, which follows the typed
 styles a Rust app's state style has even when the part's has none. Closing a desktop menu closes its submenus, and
 closing a submenu its own, each with its exit. A sheet (`Sheet`, menus on touch screens, the dropdowns' sheets) keeps
-`SheetMotion`; a dropdown's sheet on its way out takes no attempt to close it either (its backdrop or back pressed
-again sends no second `onCancel`). A searchable list (`Select`'s, `Combobox`'s) keeps its query and rows until its popup
+`SheetMotion`; a dropdown's sheet on its way out takes no attempt to close it either (its backdrop pressed again sends no
+second `onCancel`), and a menu's or a dropdown's sheet and a compact dock's drawer are `closing` too, so Escape and back
+go to what is under them. A searchable list (`Select`'s, `Combobox`'s) keeps its query and rows until its popup
 or sheet is gone, and each opening starts from the default query again. A panel that reaches the bottom of the screen
 (those sheets, `Sheet`'s side drawers, `DockArea`'s compact panels) ends above the software keyboard
 (`popup::keyboard_lift`: the keyboard's height past the bottom safe area, which the app's panel pads as without a
@@ -1407,7 +1414,8 @@ platform animation, closing or swipe of its own, reaching under Android's status
 platform: screen readers and the keyboard focus keep to it as to a `Dialog` (the newest modal is the focus scope), and
 it closes through its own `onCancel`. On the web the embedding player reports that root's presentation size
 independently of the app, so both the backdrop and panel follow `dialogs: "viewport"`. SheetMotion retains ownership of
-entering, leaving and controlled close requests.
+entering, leaving and controlled close requests; the web root hears that the sheet is on its way out
+(`ModalConfig::closing`), so the sheet has no browser history entry while it slides ([web.md](web.md)).
 
 `Sheet` opts into downward dragging with `closeOnSwipe` (default false, bottom side). Its pan updates
 `SheetMotion.drag_y` on the platform's animation graph; a clamped fraction of the measured panel height drives both

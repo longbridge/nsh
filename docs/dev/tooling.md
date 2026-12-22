@@ -1042,8 +1042,10 @@ the header's back button (the bar button carrying the back chevron's mask); dial
 The system's appearance is the simulator's: the CLI switches it (`simctl ui appearance`) and restores it after the
 app; the screen keeps its device's size. Android (`nsh-platform-android`, feature `dev`; `TestAgent.java`;
 `nsh-cli/src/test_android.rs`): the CLI installs the host on the device `--device` or `ANDROID_SERIAL` names, else the
-first one `adb devices` lists (`android::device`), and starts it per
-`open` with the dev server's port forwarded (`adb reverse`) and a data directory of its own in the host's cache
+first one `adb devices` lists (`android::device`). Local Android Emulator tests (`emulator-<port>`) reach the
+loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
+`127.0.0.1`. The route selects the test APK's network security configuration and is part of its build stamp.
+Each `open` starts the host with a data directory of its own in the host's cache
 (`dataDir`, emptied as it starts and kept when Android restores the activity after killing its process). As `nsh run --target android` does for a TSX app, it passes the variables of its
 environment that the app's `capabilities.process.env` declares as `nsh.env.<name>` string extras
 (`run::android_app_env`; values quoted for the device's shell, which `adb shell` hands the command line), and
@@ -1286,7 +1288,8 @@ program that describes them, builds the hosts and runners with them, and does ev
   starts it). None of them, nor `describe`, links nsh-js, QuickJS, rolldown or the bundler: a Rust app compiles none of
   them to build, run or package it; `nsh test` runs the crates' `cargo test` and TypeScript tests, so its runner links QuickJS (not the bundler). `RustApp::runtime`, `android` and `web` build those
   instead; `nsh package` ships no bundle (`build::rust_root`: the crates' assets only); `nsh run` runs the desktops'
-  runner in debug in place (`NSH_APP_DIR`: its `nsh` directory, and the app's logs on stderr), Catalyst's in an app
+  runner in debug in place (`NSH_APP_DIR`: its `nsh` directory, and the app's logs on stderr; a release build ignores
+  it), Catalyst's in an app
   bundle (`NSH_DEVELOPMENT`), and installs a package on the simulator and Android; on the web a dev session without
   builds serves the page. A crate change ends the command with `Restart` (`RustApp::watch`). `nsh build` writes what
   it ships besides its runners (`app.json` and the crates' assets); `.nsh/types` is written for it only when it has a

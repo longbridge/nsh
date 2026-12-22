@@ -2301,6 +2301,9 @@ pub struct Core<M: TextEngine> {
     /// Lists whose laid-out content size changed and need an
     /// `onContentSizeChange` check at the end of the commit (reused buffer).
     list_content_changed: Vec<NodeId>,
+    /// Inputs whose text or composition changed without triggering a relayout
+    /// and need an `onContentSizeChange` check in this commit (reused buffer).
+    input_content_changed: Vec<NodeId>,
     /// Cell geometry by recycling slot, reused within one list update.
     cells_scratch: Vec<Option<lists::CellGeometry>>,
     /// The list cells whose content waits for the app's render functions

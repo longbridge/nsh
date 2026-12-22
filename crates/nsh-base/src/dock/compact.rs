@@ -270,7 +270,9 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 .on_cancel(move || match a.drag.with_untracked(|d| d.is_some()) {
                     true => a.cancel_drag(),
                     false => close(),
-                });
+                })
+                // On its way out, Escape and back go to what is under it.
+                .closing(move || !info.with(|i| i.as_ref().is_some_and(|i| i.open)));
             let header = dynamic(move || {
                 let info = info.get()?;
                 a.props

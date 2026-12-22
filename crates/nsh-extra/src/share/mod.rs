@@ -8,20 +8,23 @@
 //! by absolute path; a JS call also checks each file as
 //! `fs/promises` reads it, `System::readable_file`), and the platform shows
 //! its share sheet: iOS's `UIActivityViewController`, macOS'
-//! `NSSharingServicePicker`, Android's chooser over `Intent.ACTION_SEND`,
-//! the browser's `navigator.share`. The share ends once: shared (with the
-//! target the user chose, where the platform names it), dismissed, or why
-//! it could not share ([`ShareError`]). One share is open per engine: a
-//! new one answers the one still open as dismissed at once. iOS and macOS
-//! show the new sheet in the earlier one's place, while on Android and the
-//! web the earlier sheet stays until the user closes it (a browser refuses
-//! the new share meanwhile).
+//! `NSSharingServicePicker`, Windows' `DataTransferManager`, Android's
+//! chooser over `Intent.ACTION_SEND`, the browser's `navigator.share`. The
+//! share ends once: shared (with the target the user chose, where the
+//! platform names it), dismissed, or why it could not share
+//! ([`ShareError`]). One share is open per engine: a new one answers the
+//! one still open as dismissed at once. iOS, macOS and Windows show the new
+//! sheet in the earlier one's place, while on Android and the web the
+//! earlier sheet stays until the user closes it (a browser refuses the new
+//! share meanwhile).
 //!
 //! What `shared` means is as much as the platform knows: on iOS the target
 //! finished sharing; on macOS the service reported it finished, or it
 //! reported nothing and the user came back to the window from it (with a
-//! mail draft still open, too); Android tells only which app the user
-//! chose; the web, that `navigator.share` resolved.
+//! mail draft still open, too); on Windows the system reported
+//! `ShareCompleted`, or the user chose a target and returned to the window
+//! (or the window closed); Android tells only which app the user chose; the
+//! web, that `navigator.share` resolved.
 //!
 //! The `share` capability guards it when the app declares capabilities:
 //! `Share.show` throws `ERR_ACCESS_DENIED` without it (checked against the
@@ -38,13 +41,14 @@
 //! Each platform is one file of this directory, on the platform crates'
 //! extension points: `ios.rs` (UIKit, presented over the surface's top
 //! controller, a popover at the anchor's view on an iPad), `macos.rs`
-//! (AppKit's share menu below the anchor's view), `android.rs` (the
-//! chooser started for a result, the chosen app heard through a broadcast,
-//! files served as `content:` URIs of the app's own storage), `web.rs`
-//! (`navigator.share`, through wasm-bindgen). Elsewhere there is no share
-//! sheet: [`available`] is false and a share fails with
-//! `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. That is Windows, Linux, GPUI,
-//! the terminal host on every OS, and headless runs without the fake.
+//! (AppKit's share menu below the anchor's view), `winrt.rs` (Windows'
+//! `DataTransferManager` bound to the surface's visible top-level `HWND`),
+//! `android.rs` (the chooser started for a result, the chosen app heard
+//! through a broadcast, files served as `content:` URIs of the app's own
+//! storage), `web.rs` (`navigator.share`, through wasm-bindgen). Elsewhere
+//! there is no share sheet: [`available`] is false and a share fails with
+//! `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. That is Linux, GPUI, the terminal
+//! host on every OS, and headless runs without the fake.
 //!
 //! Headless runs (`nsh test`) use the module's fake share sheet, which the
 //! test answers through `nsh/test`'s `app.fake("nsh-extra/share", method,
@@ -67,6 +71,9 @@ mod macos;
 // Its answers are tested on every target.
 #[cfg(any(target_arch = "wasm32", test))]
 mod web;
+// Its pure helpers and watchdog state machine are tested on every target.
+#[cfg(any(target_os = "windows", test))]
+mod winrt;
 
 use std::{
     collections::HashMap,
@@ -96,11 +103,14 @@ use self::macos as platform;
     target_os = "ios",
     target_os = "macos",
     target_os = "android",
+    target_os = "windows",
     target_arch = "wasm32"
 )))]
 use self::none as platform;
 #[cfg(target_arch = "wasm32")]
 use self::web as platform;
+#[cfg(target_os = "windows")]
+use self::winrt as platform;
 pub(crate) use self::{fake::FakeShare, js::Share};
 
 /// The most bytes of text (and of a title) one share carries.
@@ -293,7 +303,10 @@ impl ShareSheet {
 
     /// The text a platform that shares one string shares: the text and
     /// the URL, on lines of their own (Android's `EXTRA_TEXT`).
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "windows", test)),
+        allow(dead_code)
+    )]
     pub(crate) fn combined_text(&self) -> Option<String> {
         match (&self.text, &self.url) {
             (Some(text), Some(url)) if !text.is_empty() => Some(format!("{text}\n{url}")),
@@ -326,8 +339,9 @@ fn common_type(a: &str, b: &str) -> String {
 pub enum ShareAction {
     /// The user shared: the target finished (iOS), the service reported
     /// it finished or the user came back from one that reported nothing
-    /// (macOS), the user chose an app (Android), `navigator.share`
-    /// resolved (the web).
+    /// (macOS), the system reported `ShareCompleted` or the user returned
+    /// after choosing a target (Windows), the user chose an app (Android),
+    /// `navigator.share` resolved (the web).
     Shared,
     /// The user closed the share sheet without sharing (or another share
     /// replaced it).
@@ -353,7 +367,8 @@ pub struct ShareOutcome {
     pub action: ShareAction,
     /// The target the user chose, where the platform names it (iOS's
     /// activity type, `com.apple.UIKit.activity.Mail`; Android's package;
-    /// macOS's service title); `None` elsewhere and when dismissed.
+    /// macOS's service title; Windows' application name or
+    /// `AppUserModelId`); `None` elsewhere and when dismissed.
     pub target: Option<String>,
 }
 
@@ -491,7 +506,10 @@ impl Reply {
     }
 
     /// Whether the share was answered (or replaced).
-    #[cfg_attr(not(any(target_os = "ios", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "ios", target_os = "macos", target_os = "windows")),
+        allow(dead_code)
+    )]
     pub(crate) fn is_answered(&self) -> bool {
         self.0
             .sender
@@ -561,8 +579,8 @@ fn in_terminal() -> bool {
 
 /// Whether the system's share sheet shows here (TS: `Share.available()`):
 /// a [`ShareBackend`] or the platform provides one (iOS, Android, macOS with
-/// AppKit, browsers with `navigator.share`) and the app's capabilities grant
-/// `share`. In a task.
+/// AppKit, Windows with `DataTransferManager`, browsers with
+/// `navigator.share`) and the app's capabilities grant `share`. In a task.
 pub async fn available() -> bool {
     if nsh_core::element::access().is_some_and(|access| !access.allows_share()) {
         return false;
@@ -640,6 +658,7 @@ fn show_platform(sheet: ShareSheet, reply: Reply) {
         target_os = "ios",
         target_os = "macos",
         target_os = "android",
+        target_os = "windows",
         target_arch = "wasm32"
     ))]
     drop(nsh_core::element::spawn(platform::show(sheet, reply)));
@@ -649,14 +668,15 @@ fn show_platform(sheet: ShareSheet, reply: Reply) {
         target_os = "ios",
         target_os = "macos",
         target_os = "android",
+        target_os = "windows",
         target_arch = "wasm32"
     )))]
     platform::show(sheet, reply);
 }
 
-/// Where NSH shows no share sheet: Windows, Linux, the terminal host on
-/// every OS ([`in_terminal`]) and headless runs (whose shares the fake
-/// answers when the test installs it, [`FakeShare`]).
+/// Where NSH shows no share sheet: Linux, the terminal host on every OS
+/// ([`in_terminal`]) and headless runs (whose shares the fake answers when
+/// the test installs it, [`FakeShare`]).
 mod none {
     use super::{Reply, ShareError, ShareSheet};
 
@@ -665,6 +685,7 @@ mod none {
             target_os = "ios",
             target_os = "macos",
             target_os = "android",
+            target_os = "windows",
             target_arch = "wasm32"
         ),
         allow(dead_code)
