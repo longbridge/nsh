@@ -1097,6 +1097,58 @@ mod tests {
         }
     }
 
+    /// A grown text whose earlier paragraphs contain `baseline_shift` spans
+    /// must lay out an unshifted trailing `"Water is "` tail identically to
+    /// typesetting the whole text alone (calling `SetTypography` on shifted
+    /// spans alters OpenType `kern` for subsequent paragraphs in `Segoe UI`).
+    #[test]
+    fn a_grown_text_with_baseline_shift_sets_unshifted_tails_as_whole() {
+        // Pin Segoe UI so the `Wa` kerning pair is exercised on non-en-US
+        // Windows hosts whose system UI font differs from CI's.
+        let (cached, whole) = (
+            DWriteTextEngine::new("Segoe UI".into()),
+            DWriteTextEngine::new("Segoe UI".into()),
+        );
+        let (_, t, alignments) = corpus(2200)
+            .into_iter()
+            .find(|(name, _, _)| *name == "shifts and padding")
+            .expect("shifts and padding corpus entry");
+        let units: Vec<u16> = t.text.encode_utf16().collect();
+        let needle: Vec<u16> = "Water is ".encode_utf16().collect();
+        let first_cut = (MIN_UNITS..units.len())
+            .find(|&at| is_cut(&units, &t.spans, false, at))
+            .expect("a paragraph boundary past MIN_UNITS");
+        let unshifted_tail_end = (first_cut..units.len().saturating_sub(needle.len()))
+            .find(|&at| units[at..].starts_with(&needle))
+            .map(|at| at + needle.len())
+            .expect("unshifted Water is tail after shifted paragraph");
+        for k in 36..40 {
+            let (align, width, (writing_direction, rtl), indent) = setting(k);
+            let t = AttributedText {
+                align,
+                writing_direction,
+                rtl,
+                ..t.clone()
+            };
+            let mut reused = 0;
+            for (step, end) in [
+                first_cut,
+                unshifted_tail_end,
+                (first_cut + 60).min(units.len()),
+                units.len(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (t, alignments) = prefix(&t, &units, &alignments, end as u32);
+                let at = format!("shifts and padding, setting {k}, step {step}, {end} units");
+                let p = check_grown(&cached, &whole, &t, &alignments, indent, width, &at);
+                reused += seams(&p).len();
+            }
+            assert!(reused > 0, "setting {k}: nothing reused");
+        }
+    }
+
     /// A long text seen first is typeset whole and only recorded, and so is
     /// the same text prepared again; once it grows past its last finished
     /// paragraph (its unfinished end may change), those become a piece,

@@ -2216,11 +2216,9 @@ pub struct DWriteTextEngine {
     faces: RefCell<FxHashMap<FaceKey, Rc<Face>>>,
     /// Fonts runs are set in, by face and size.
     fonts: RefCell<FxHashMap<(usize, u32), Arc<FontInfo>>>,
-    /// Typographies by variant, explicit feature settings, and normalized
-    /// baseline shift bits (distinct instances keep DirectWrite from
-    /// coalescing ligatures across `baseline_shift` boundaries).
+    /// Typographies by variant and explicit feature settings.
     typographies: RefCell<
-        FxHashMap<(nsh_core::FontVariant, nsh_core::FontFeatureSettings, u32), IDWriteTypography>,
+        FxHashMap<(nsh_core::FontVariant, nsh_core::FontFeatureSettings), IDWriteTypography>,
     >,
     /// The registered fonts as of [`FONT_GENERATION`].
     custom: RefCell<(u64, Option<IDWriteFontCollection>)>,
@@ -2496,12 +2494,7 @@ impl DWriteTextEngine {
     }
 
     fn typography(&self, style: &ResolvedTextStyle) -> Option<IDWriteTypography> {
-        let shift_bits = if style.baseline_shift.0 == 0.0 {
-            0
-        } else {
-            style.baseline_shift.0.to_bits()
-        };
-        let key = (style.font_variant, style.font_feature_settings, shift_bits);
+        let key = (style.font_variant, style.font_feature_settings);
         if let Some(t) = self.typographies.borrow().get(&key) {
             return Some(t.clone());
         }
@@ -2634,9 +2627,7 @@ impl DWriteTextEngine {
                 };
                 let _ = layout.SetFontCollection(collection.as_ref(), r);
                 set_font_style(r, style, false);
-                if (style.font_variant.0 != 0
-                    || style.font_feature_settings != Default::default()
-                    || style.baseline_shift != Points::ZERO)
+                if (style.font_variant.0 != 0 || style.font_feature_settings != Default::default())
                     && let Some(typography) = self.typography(style)
                 {
                     let _ = layout.SetTypography(&typography, r);
@@ -7168,46 +7159,47 @@ mod tests {
         assert!(r1.left() + r1.width() <= r0.left() + 0.02);
         assert!(r2.left() + r2.width() <= r1.left() + 0.02);
 
-        // Probe "f" + shifted "i" ligature behavior on installed fonts.
+        // Same font, size and weight with differing non-zero shifts (LTR).
+        let diff_shifts = text(&[("x", shifted(6.0)), ("2", shifted(-5.0))]);
+        let (_, layout) = layout_of(&engine, &diff_shifts, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(
+            win.runs.len(),
+            2,
+            "expected 2 split runs for differing shifts"
+        );
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(near(win.runs[0].baseline, base - 6.0));
+        assert!(near(win.runs[1].baseline, base + 5.0));
+
+        // Superscript-sized "f" + shifted "i" stays split on installed fonts
+        // without calling `SetTypography` for `baseline_shift`.
         for family in ["Calibri", "Georgia"] {
             let fbody = ResolvedTextStyle {
                 font_family: Some(nsh_core::FontFamily::new(family)),
                 ..plain(16.0)
             };
-            let fup = ResolvedTextStyle {
+            let fsup = ResolvedTextStyle {
+                font_size: px(11.0),
                 baseline_shift: px(6.0),
                 ..fbody
             };
-            let fdown = ResolvedTextStyle {
-                baseline_shift: px(-5.0),
-                ..fbody
-            };
-            // 0 -> non-zero boundary.
-            let lig = text(&[("f", fbody), ("i", fup)]);
+            let lig = text(&[("f", fbody), ("i", fsup)]);
             let (_, layout) = layout_of(&engine, &lig, None);
             let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
             assert!(
                 win.runs.len() == 2
                     && win.runs[0].indices.contains(&0)
                     && win.runs[1].indices.contains(&1),
-                "{family}: expected f and shifted i in separate runs, got {} runs with indices {:?}",
+                "{family}: expected f and superscript i in separate runs, got {} runs with indices {:?}",
                 win.runs.len(),
                 win.runs.iter().map(|r| &r.indices).collect::<Vec<_>>()
             );
-            // Non-zero -> different non-zero boundary.
-            let lig_diff = text(&[("f", fup), ("i", fdown)]);
-            let (_, layout) = layout_of(&engine, &lig_diff, None);
-            let win = layout.downcast::<WinLayout>().expect("WinLayout");
-            assert!(
-                win.runs.len() == 2
-                    && win.runs[0].indices.contains(&0)
-                    && win.runs[1].indices.contains(&1),
-                "{family}: expected differently shifted f and i in separate runs, got {} runs with indices {:?}",
-                win.runs.len(),
-                win.runs.iter().map(|r| &r.indices).collect::<Vec<_>>()
-            );
+            assert!(near(win.runs[0].baseline, base));
+            assert!(near(win.runs[1].baseline, base - 6.0));
             // Same non-zero shift stays together in one run.
-            let lig_same = text(&[("fi", fup)]);
+            let lig_same = text(&[("fi", fsup)]);
             let (_, layout) = layout_of(&engine, &lig_same, None);
             let win = layout.downcast::<WinLayout>().expect("WinLayout");
             assert_eq!(
@@ -7217,6 +7209,35 @@ mod tests {
                 win.runs.len()
             );
         }
+
+        // Keeping `baseline_shift` off `SetTypography` preserves identical
+        // `Segoe UI` kerning on `"Water is "` whether laid out alone or after
+        // a paragraph containing a shifted span.
+        let segoe = DWriteTextEngine::new("Segoe UI".into());
+        let segoe_body = ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new("Segoe UI")),
+            ..plain(15.0)
+        };
+        let segoe_sub = ResolvedTextStyle {
+            baseline_shift: px(-3.0),
+            ..segoe_body
+        };
+        let alone = text(&[("Water is ", segoe_body)]);
+        let after_shift = text(&[
+            ("H", segoe_body),
+            ("2", segoe_sub),
+            ("O\n", segoe_body),
+            ("Water is ", segoe_body),
+        ]);
+        let (_, alone_layout) = layout_of(&segoe, &alone, None);
+        let (_, after_layout) = layout_of(&segoe, &after_shift, None);
+        let alone_win = alone_layout.downcast::<WinLayout>().expect("WinLayout");
+        let after_win = after_layout.downcast::<WinLayout>().expect("WinLayout");
+        let tail_line = &after_win.lines[1];
+        assert_eq!(
+            alone_win.runs[0].advances,
+            after_win.runs[tail_line.runs.start].advances
+        );
     }
 
     #[test]
