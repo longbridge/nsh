@@ -4449,6 +4449,35 @@ final class Mounter {
     }
 
     /**
+     * The keyboard asks for the context menu of {@code focus}, the focused view of the window {@code window} is the
+     * root of: the nearest view from it outwards that listens to {@code onContextMenu} hears it, with no pointer, at
+     * its bottom-start corner ({@code nsh_core::input::context_menu_anchor}), as a click there finds its listener
+     * ({@link #contextClick}). Returns whether one did.
+     */
+    boolean contextKey(View window, View focus, int meta) {
+        long handle = handle();
+        if (handle == 0) return false;
+        for (View v = focus; v != null && v != window; ) {
+            if (v instanceof Node) {
+                int id = ((Node) v).nodeId();
+                if (wants(id, Native.CONTEXT_MENU) && keyEnabled(id)) {
+                    View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
+                    float x = rtl ? v.getWidth() : 0, y = v.getHeight(), d = density;
+                    int[] at = new int[2], pageAt = new int[2];
+                    v.getLocationOnScreen(at);
+                    page.getLocationOnScreen(pageAt);
+                    Native.mouse(handle, id, Native.CONTEXT_MENU, x / d, y / d, (x + at[0] - pageAt[0]) / d,
+                            (y + at[1] - pageAt[1]) / d, modifiers(meta), -1);
+                    return true;
+                }
+            }
+            ViewParent p = v.getParent();
+            v = p instanceof View ? (View) p : null;
+        }
+        return false;
+    }
+
+    /**
      * At a root (the surface, a modal), before it dispatches {@code e}: a tap that only dismisses the keyboard
      * reaches the views and JS responders as a cancel, so nothing inside (a responder, a web view) acts on it.
      * Returns the event to dispatch, a new one to recycle when it is not {@code e}.

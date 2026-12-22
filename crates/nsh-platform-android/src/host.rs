@@ -1804,7 +1804,7 @@ fn pointer_type(kind: jint) -> nsh_core::PointerType {
 
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
 /// `onMouseMove` or `onMouseLeave`, or the `onContextMenu` of its secondary
-/// button.
+/// button or of the keyboard.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_mouse(
@@ -1846,7 +1846,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
             position,
             page,
             modifiers,
-            Some(pointer_type(pointer)),
+            // -1: the keyboard asked.
+            (pointer >= 0).then(|| pointer_type(pointer)),
         ))
     } else {
         // Android's hover events only come with no button down.

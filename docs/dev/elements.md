@@ -306,7 +306,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   no view listens it is a touch as before.
   On touchscreens a menu belongs on `onLongPress`.
   Without a pointer: the keyboard's Menu key and Shift+F10 on the focused view (the web, Linux, `key_focus.rs`, Windows,
-  `keyboard.rs`, where a focused text field without a listener shows its edit menu, and the headless driver's `keyboard.press("shift+f10")` there) and a screen reader's "show menu" action (macOS `AXShowMenu` on a view that
+  `keyboard.rs`, where a focused text field without a listener shows its edit menu, Android, `KeyDispatch.java`, where
+  a key no view takes stays Android's, and the headless driver's `keyboard.press("shift+f10")` there) and a screen reader's "show menu" action (macOS `AXShowMenu` on a view that
   listens, VoiceOver's VO-Shift-M; Windows UI Automation's `ShowContextMenu`) raise it too, walking out from that
   view as a click does.
   The payload's `pointerType` (`PointerType`: `"mouse"`, `"pen"`, `"touch"`, the DOM's) is `null` then, and the
