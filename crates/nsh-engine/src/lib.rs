@@ -3157,7 +3157,7 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
     // that comes within microseconds. The next one here is a display frame
     // or a timer away, milliseconds: an app animating from JS spent a third
     // of this thread's time on it. A select of one channel waits at once.
-    let mut select = crossbeam_channel::Select::new_biased();
+    let mut select = crossbeam_channel::Select::new();
     select.recv(rx);
     loop {
         let selected = match driver.deadline() {
