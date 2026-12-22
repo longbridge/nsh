@@ -1099,6 +1099,9 @@ browsers' touches into what phones report:
   lands on their entry, the rest goes after it when it lands above (`settleStep`); the player's own steps still on
   their way are told apart. A page that intercepts its own cross-document navigation keeps them waiting until the next
   press. Without the Navigation API the steps go at once.
+  A modal still mounted only for its component's own exit motion (a `Sheet` sliding out) has no entry any more, as a
+  dismissed one: an address pushed in the turn that closes it takes its entry over, and the browser's back goes to what
+  is under it. Escape stays with it until it is gone.
   Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
   which going back passes over (`history.back()` again) as if the app had been left from its first page. A reload, or a
   return to the site from another document, keeps the browser's forward history. In an

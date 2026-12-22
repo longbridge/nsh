@@ -132,7 +132,10 @@ fn the_browsers_codes_mean_the_modules() {
 
 /// Where no platform reports a position (the tests' host, but on macOS,
 /// where the test binary has no usage description), every read fails with
-/// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` at once.
+/// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` at once. Unpackaged Windows binaries
+/// report `available() == true` because WinRT geolocation requires no
+/// manifest entry.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn without_a_platform_a_read_fails_at_once() {
     assert!(!super::available());
@@ -149,6 +152,7 @@ fn without_a_platform_a_read_fails_at_once() {
 }
 
 /// Polls `future` to its end on this thread (it must not wait on another).
+#[cfg(not(target_os = "windows"))]
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

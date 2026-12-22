@@ -57,6 +57,7 @@ mod media_session;
 mod mount;
 mod native;
 mod navigation;
+mod network;
 mod notifications;
 mod picker;
 mod popup;

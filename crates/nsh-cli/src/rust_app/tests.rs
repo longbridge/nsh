@@ -528,6 +528,93 @@ fn rust_runners_turn_on_every_feature_in_development_and_used_ones_in_packages()
     assert!(super::rust_runner_features(Platform::Tui, false, unused).is_empty());
 }
 
+/// A Rust app has no bundle, which does not keep `shader` (and with it
+/// Windows' `dxcompiler.dll`): its runner has it when its code spells a
+/// shader or one of its crates turns the feature on (#7318).
+#[test]
+fn a_rust_app_keeps_the_shader_compiler_only_with_its_runner_s_shaders() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-dxc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let native = dir.join("native");
+    let app = app(&dir, &[("app-native", native.clone())], None);
+    let ws = app.workspace.clone();
+    let write = |path: PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    // Stand-ins of nsh's crates, so that Cargo resolves with no registry.
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n{rest}")
+    };
+    let krate = |name: &str, rest: &str| {
+        write(ws.join(name).join("Cargo.toml"), &package(name, rest));
+        write(ws.join(name).join("lib.rs"), "");
+    };
+    let lib = "[lib]\npath = \"lib.rs\"\n\n";
+    krate("nsh-engine", &format!("{lib}[features]\nshader = []\n"));
+    let features: String = super::rust_app_platform_features("nsh-platform-windows")
+        .into_iter()
+        .chain(["webview"])
+        .map(|f| match f {
+            "shader" => "shader = [\"nsh-engine/shader\"]\n".to_owned(),
+            f => format!("{f} = []\n"),
+        })
+        .collect();
+    krate(
+        "nsh-platform-windows",
+        &format!(
+            "{lib}[features]\n{features}\n[dependencies]\nnsh-engine = {{ path = \"../nsh-engine\" }}\n"
+        ),
+    );
+    write(
+        ws.join("rust-windows/Cargo.toml"),
+        &package(
+            &app.bin("rust-windows"),
+            "[lib]\npath = \"lib.rs\"\n\n[dependencies]\napp-native = { path = \"../../../native\" }\n\
+             nsh-platform-windows = { path = \"../nsh-platform-windows\", default-features = false }\n",
+        ),
+    );
+    write(ws.join("rust-windows/lib.rs"), "");
+    write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"rust-windows\"]\n",
+    );
+    let keeps = |platform_features: &str, code: &str| {
+        write(
+            native.join("Cargo.toml"),
+            &package(
+                "app-native",
+                &format!(
+                    "[target.'cfg(windows)'.dependencies]\nnsh-platform-windows = {{ path = \"../.nsh/rust/nsh-platform-windows\", \
+                     default-features = false, features = [{platform_features}] }}\n"
+                ),
+            ),
+        );
+        write(native.join("src/lib.rs"), code);
+        crate::windows::keeps_shader(
+            Some(&app),
+            &crate::package::AppConfig::default(),
+            &crate::build::rust_root(),
+        )
+    };
+    let plain = "fn view() -> View { text(\"hi\") }";
+    assert!(!keeps("\"svg\", \"net\"", plain));
+    assert!(keeps("\"svg\", \"net\"", "shader().source(SOURCE)"));
+    assert!(keeps("\"shader\"", plain));
+    // What Cargo cannot resolve keeps it.
+    assert!(keeps("\"no-such-feature\"", plain));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_tree_line_tells_a_package_s_features() {
+    let tree = "app v0.0.0 (/a|b/app)|\nnsh-engine v0.10.0 (/a|b/nsh-engine)|net,shader (*)\n\
+                nsh-core v0.10.0|shader-x\n";
+    assert!(super::tree_has_feature(tree, "nsh-engine", "shader"));
+    assert!(!super::tree_has_feature(tree, "nsh-core", "shader"));
+    assert!(!super::tree_has_feature(tree, "app", "shader"));
+}
+
 #[test]
 fn rust_code_names_keep_the_features_they_need() {
     let case = |w: &str| super::code_name_features(w).to_vec();

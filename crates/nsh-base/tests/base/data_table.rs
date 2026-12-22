@@ -1576,26 +1576,34 @@ fn web_desktop_wheel_offsets_are_not_amplified_by_the_table_extent() {
         .lock()
         .unwrap()
         .expect("the table's vertical hit layer");
+    // The engine runs on a thread of its own here: the bar that follows a
+    // scroll could report after the next one, and take the table back. In a
+    // browser the engine handles each report as it is read.
+    let settle = |app: &mut Headless| assert!(app.settle(), "the scroll is handled");
     // Wheel input has no drag-start event. Forty CSS pixels must show row
     // 1, regardless of the table's 68-million-pixel logical extent.
     app.engine()
         .control()
         .scroll(id, point(px(0.0), px(40.0)), 0);
     app.wait_for("First row 1").unwrap();
+    settle(&mut app);
     // A quarter-pixel tail accumulates until the next row, without a
     // scaled jump to row 26 (the old desktop proportional mapping).
     app.engine()
         .control()
         .scroll(id, point(px(0.0), px(67.75)), 0);
     app.wait_for("Offset 67.75").unwrap();
+    settle(&mut app);
     // An invalid coordinate rejects the whole request, leaving the anchor intact.
     app.press_key("f5").unwrap();
     app.wait_for("Offset 67.75").unwrap();
     app.wait_for("First row 1").unwrap();
+    settle(&mut app);
     app.engine()
         .control()
         .scroll(id, point(px(0.0), px(68.0)), 0);
     app.wait_for("First row 2").unwrap();
+    settle(&mut app);
 
     let control = app.engine().control();
     control.dispatch_event(
@@ -1607,16 +1615,19 @@ fn web_desktop_wheel_offsets_are_not_amplified_by_the_table_extent() {
     control.scroll(id, bottom, 0);
     app.wait_for("First row 1999980").unwrap();
     app.wait_for("Offset 67999328").unwrap();
+    settle(&mut app);
     control.dispatch_event(
         id,
         nsh_core::EventKind::ScrollDragEnd,
         nsh_core::EventPayload::Scroll(bottom),
     );
     app.wait_for("First row 1999980").unwrap();
+    settle(&mut app);
     // Releasing the bar preserves the last row, then local input starts
     // there. No programmatic recenter is needed at either endpoint.
     control.scroll(id, point(px(0.0), bottom.y - px(34.0)), 0);
     app.wait_for("First row 1999979").unwrap();
+    settle(&mut app);
     control.dispatch_event(
         id,
         nsh_core::EventKind::ScrollDragStart,
@@ -1624,6 +1635,7 @@ fn web_desktop_wheel_offsets_are_not_amplified_by_the_table_extent() {
     );
     control.scroll(id, Point::default(), 0);
     app.wait_for("First row 0").unwrap();
+    settle(&mut app);
     control.dispatch_event(
         id,
         nsh_core::EventKind::ScrollDragEnd,

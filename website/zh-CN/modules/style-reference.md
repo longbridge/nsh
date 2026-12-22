@@ -354,7 +354,7 @@ const angle = createAnimatedValue(0);
 ```
 
 > [!NOTE]
-> Android 不绘制斜切：`skew()`、`skewX()` 和 `skewY()` 在 Android 上不会让视图斜切。
+> Android 从 Android 10 起绘制 `skew()`、`skewX()` 和 `skewY()`。
 
 ### 滤镜与混合
 

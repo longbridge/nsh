@@ -3501,14 +3501,14 @@ pub trait Styled: Sized {
         })
     }
 
-    /// Slants vertical edges by `angle` (iOS; Android has no skew).
+    /// Slants vertical edges by `angle` (on Android, from Android 10).
     fn skew_x(self, angle: impl IntoReactive<Radians>) -> Self {
         transform_with(self, angle, |a: Radians| {
             (TransformKind::SkewX, a.to_degrees())
         })
     }
 
-    /// Slants horizontal edges by `angle` (iOS).
+    /// Slants horizontal edges by `angle` (on Android, from Android 10).
     fn skew_y(self, angle: impl IntoReactive<Radians>) -> Self {
         transform_with(self, angle, |a: Radians| {
             (TransformKind::SkewY, a.to_degrees())

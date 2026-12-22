@@ -20,12 +20,13 @@ workspace = true
 default = []
 # `Camera`: photos taken with the system's camera (iOS, Android).
 camera = ["dep:tokio"]
-# `Location`: the device's position (macOS, iOS, Android, the web).
+# `Location`: the device's position (macOS, iOS, Android, Windows, the web).
 location = [
   "dep:dispatch2",
   "dep:objc2",
   "dep:objc2-foundation",
   "dep:objc2-core-location",
+  "dep:windows",
   "dep:wasm-bindgen",
   "dep:js-sys",
   "dep:web-sys",
@@ -99,14 +100,17 @@ objc2-core-location = { workspace = true, optional = true }
 nsh-platform-android.workspace = true
 ndk-context.workspace = true
 
-# Speech's recognizer on Windows: WinRT's dictation.
+# Location and Speech on Windows: WinRT's geolocation and dictation.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, optional = true, features = [
+  "Devices_Enumeration",
+  "Devices_Geolocation",
   "Foundation",
   "Foundation_Collections",
   "Globalization",
   "Media_Devices",
   "Media_SpeechRecognition",
+  "Win32_System_WinRT",
 ] }
 
 # Speech's recognizer on the web: the browser's Web Speech API; Location's

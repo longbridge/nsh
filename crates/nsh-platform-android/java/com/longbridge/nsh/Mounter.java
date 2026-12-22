@@ -157,7 +157,7 @@ final class Mounter {
 
     /** Properties that animations can override, as last set by a style. */
     private static final class Dynamic {
-        float opacity = 1, tx, ty, sx = 1, sy = 1, rotate, rotateX, rotateY, perspective;
+        float opacity = 1, tx, ty, sx = 1, sy = 1, rotate, rotateX, rotateY, perspective, skew;
         int background;
         /** Border colors. */
         int[] borderColors = new int[4];
@@ -1311,6 +1311,7 @@ final class Mounter {
             if (t.property == 1) {
                 v.setScaleX(sx * f);
                 v.setScaleY(sy * f);
+                Skew.moved(v);
             } else {
                 v.setAlpha(alpha * f);
             }
@@ -1365,6 +1366,7 @@ final class Mounter {
                     float bx = look.scaleX(mirror != 0 ? -sx : sx);
                     v.setScaleX((mirror != 0 ? -bx : bx) * f);
                     v.setScaleY(look.scaleY(sy) * f);
+                    Skew.moved(v);
                 } else {
                     v.setAlpha(look.alpha(alpha) * f);
                 }
@@ -1673,6 +1675,7 @@ final class Mounter {
         d.rotateX = b.getFloat();
         d.rotateY = b.getFloat();
         d.perspective = b.getFloat();
+        d.skew = b.getFloat();
         boolean hasTint = b.getInt() != 0;
         int tint = b.getInt();
         float elevation = b.getFloat();
@@ -1770,7 +1773,7 @@ final class Mounter {
         final float[] borderWidths = new float[4];
         /** The clip path on screen (mid-transition included), or null. */
         final float[] clipPath;
-        final float opacity, tx, ty, sx, sy, rotate;
+        final float opacity, tx, ty, sx, sy, rotate, skew;
 
         Snapshot(View v, Decor decor, Dynamic d) {
             fill = decor != null ? decor.fill : 0;
@@ -1787,6 +1790,7 @@ final class Mounter {
             sx = d.sx;
             sy = d.sy;
             rotate = d.rotate;
+            skew = d.skew;
         }
     }
 
@@ -1864,6 +1868,7 @@ final class Mounter {
             now.rotateX = to.rotateX;
             now.rotateY = to.rotateY;
             now.perspective = to.perspective;
+            now.skew = transform ? from.skew + (to.skew - from.skew) * t : to.skew;
             now.background = decor != null ? decor.fill : to.background;
             // The frame's border colors are what the decor now carries; a
             // fresh Dynamic's all-transparent array would have applyDynamic
@@ -2229,6 +2234,7 @@ final class Mounter {
         Decor backface = decor(v);
         if (backface != null) backface.applyBackface(v);
         Decor decor = decor(v);
+        if (decor != null) Skew.set(v, decor, look.skew(d.skew));
         int fill = look.fill(d.background);
         if (decor != null) {
             boolean changed = decor.fill != fill;
@@ -2805,15 +2811,25 @@ final class Mounter {
             case 5:
             case 6:
                 transform(v, prop, value);
+                Skew.moved(v);
                 break;
             case 8:
             case 9: {
                 transform(v, prop, value);
                 Decor decor = decor(v);
                 if (decor != null) decor.applyBackface(v);
+                Skew.moved(v);
                 break;
             }
-            case 10: setPerspective(v, value); break;
+            case 10:
+                setPerspective(v, value);
+                Skew.moved(v);
+                break;
+            case 13: {
+                Decor decor = decor(v);
+                if (decor != null) Skew.set(v, decor, value);
+                break;
+            }
             case 7: {
                 Decor decor = decor(v);
                 int color = Float.floatToRawIntBits(value);
