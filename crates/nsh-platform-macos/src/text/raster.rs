@@ -120,6 +120,11 @@ pub(crate) struct Rasters(FxHashMap<NodeId, Raster>, Vec<Moved>);
 pub(crate) type Moved = (NodeId, Raster, usize);
 
 impl Rasters {
+    /// Whether it painted nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty() && self.1.is_empty()
+    }
+
     /// The raster of `id`'s text, if it was painted for `text` and
     /// `layout`.
     pub(crate) fn take(
@@ -221,6 +226,8 @@ pub(crate) struct State {
     atlases: FxHashMap<usize, AtlasUse>,
     /// Counts the batches that painted texts.
     batches: u64,
+    /// When the last batch came ([`now`]), for [`State::compaction_due`].
+    last_batch: u64,
 }
 
 /// A text in an atlas, as [`State::homes`] knows it.
@@ -255,8 +262,12 @@ const MOVE_SPARSE: usize = 4;
 /// again into a new one ([`State::moves`]).
 const MOVE_WASTE: usize = 256 << 10;
 
-/// At most this many texts a batch moves.
+/// At most this many texts a batch (or a [`compact`] pass) moves.
 const MOVE_MAX: usize = 64;
+
+/// Once no batch came for this long, the texts that stay in sparse atlases
+/// are painted again whatever the atlases' age ([`compact`]).
+pub(crate) const COMPACT_QUIET: Duration = QUIET;
 
 /// What [`State::moves`] paints again: a text, unchanged.
 struct Move {
@@ -354,25 +365,17 @@ impl State {
     }
 
     /// The texts to paint again: those of the atlases few of whose texts
-    /// are still there after [`MOVE_AGE`] batches.
+    /// are still there after `age` batches ([`MOVE_AGE`] while batches
+    /// come, none once they keep quiet).
     ///
     /// A layer showing its place in an atlas holds all of it: one text that
     /// stays while the batch's others change or go keeps the whole surface
     /// (up to 2048 × 2048 pixels, 16 MiB) for as long as it shows. Painted
     /// again together, the texts that stay fill an atlas of their own, and
     /// the old one goes back to the pool once their layers show the new.
-    fn moves(&mut self) -> Vec<Move> {
-        let batch = self.batches;
-        let sparse: FxHashSet<(usize, u64)> = self
-            .atlases
-            .iter()
-            .filter(|(_, a)| {
-                batch.saturating_sub(a.batch) >= MOVE_AGE
-                    && a.live * MOVE_SPARSE <= a.area
-                    && a.area - a.live >= MOVE_WASTE
-            })
-            .map(|(key, a)| (*key, a.batch))
-            .collect();
+    fn moves(&mut self, age: u64) -> Vec<Move> {
+        let sparse: FxHashSet<(usize, u64)> =
+            self.sparse(age).map(|(key, a)| (*key, a.batch)).collect();
         if sparse.is_empty() {
             return Vec::new();
         }
@@ -401,6 +404,31 @@ impl State {
             self.leave(id);
         }
         moves
+    }
+
+    /// The atlases at least `age` batches old that hold at most a
+    /// [`MOVE_SPARSE`]th of their pixels in texts, and [`MOVE_WASTE`] unused.
+    fn sparse(&self, age: u64) -> impl Iterator<Item = (&usize, &AtlasUse)> {
+        let batch = self.batches;
+        self.atlases.iter().filter(move |(_, a)| {
+            batch.saturating_sub(a.batch) >= age
+                && a.live * MOVE_SPARSE <= a.area
+                && a.area - a.live >= MOVE_WASTE
+        })
+    }
+
+    /// When [`compact`] has texts to move ([`State::compaction_due_at`]).
+    pub(crate) fn compaction_due(&self) -> Option<Duration> {
+        self.compaction_due_at(now())
+    }
+
+    /// When [`compact`] has texts to move at `now` ([`now`]): `None` if no
+    /// atlas is sparse, else how long until no batch came for
+    /// [`COMPACT_QUIET`] (zero once none did).
+    fn compaction_due_at(&self, now: u64) -> Option<Duration> {
+        self.sparse(0).next()?;
+        let quiet = Duration::from_nanos(now.saturating_sub(self.last_batch));
+        Some(COMPACT_QUIET.saturating_sub(quiet))
     }
 
     /// The texts of `atlases` that painted (`rasters`) are there now.
@@ -456,10 +484,33 @@ fn surface_key(surface: &IOSurfaceRef) -> usize {
 /// same view size are skipped so partial color redraws keep their backing
 /// store.
 pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
+    state.last_batch = now();
     let rasters = paint_batch(batch, scale, state);
     // The texts the batch replaces or deletes let go of their surfaces once
     // the main thread has applied it: [`POOL`] looks at them when the
     // batches keep quiet.
+    POOL.batch(now(), collect_after);
+    rasters
+}
+
+/// Paints again, into atlases of their own, the texts that stay in sparse
+/// atlases ([`State::moves`]) once no batch came for [`COMPACT_QUIET`]
+/// ([`State::compaction_due`]): while batches come, an atlas waits
+/// [`MOVE_AGE`] of them, which never come once the load stops, and a few
+/// texts that stay on screen would keep whole atlases for as long as they
+/// show. The rasters carry only those moved ([`Rasters::take_moved`]),
+/// [`MOVE_MAX`] at most: the caller asks again until none is.
+pub(crate) fn compact(scale: CGFloat, state: &mut State) -> Rasters {
+    if !(scale.is_finite() && scale > 0.0) {
+        return Rasters::default();
+    }
+    let moves = state.moves(0);
+    if moves.is_empty() {
+        return Rasters::default();
+    }
+    let rasters = paint(Vec::new(), moves, per_thread(state), scale, state);
+    // The old atlases go back to the pool once the main thread shows the
+    // new ones: the pool looks at them when this keeps quiet too.
     POOL.batch(now(), collect_after);
     rasters
 }
@@ -570,7 +621,7 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
         }
     }
     state.batches += 1;
-    let moves = state.moves();
+    let moves = state.moves(MOVE_AGE);
     let jobs: Vec<Job<'_>> = texts
         .into_iter()
         .filter_map(|(id, i)| {
@@ -626,6 +677,17 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
     if jobs.is_empty() && moves.is_empty() {
         return Rasters::default();
     }
+    paint(jobs, moves, per_thread, scale, state)
+}
+
+/// Paints `jobs` and `moves` (texts that stay, into atlases of their own).
+fn paint(
+    jobs: Vec<Job<'_>>,
+    moves: Vec<Move>,
+    per_thread: usize,
+    scale: CGFloat,
+    state: &mut State,
+) -> Rasters {
     // Most of a batch's texts share a few atlas surfaces: Core Animation's
     // commit pays per distinct picture a layer shows (about 15µs each), not
     // per pixel, so a page of 240 short texts commits a handful.
@@ -1687,8 +1749,9 @@ mod tests {
     use objc2_quartz_core::CALayer;
 
     use super::{
-        super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, MOVE_AGE, POOL, Place, Pool, QUIET, RETRIES,
-        Raster, Rasters, SURFACE_STEP_X, State, prerender, stepped, surface_key,
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, COMPACT_QUIET, MOVE_AGE, POOL, Place, Pool,
+        QUIET, RETRIES, Raster, Rasters, SURFACE_STEP_X, State, compact, prerender, stepped,
+        surface_key,
     };
 
     /// What the probe layer paints.
@@ -2116,6 +2179,69 @@ mod tests {
                 .take_moved()
                 .is_empty()
         );
+        drop(kept);
+    }
+
+    /// Once no batch came for `COMPACT_QUIET`, the texts that stay in a
+    /// sparse atlas move without waiting for `MOVE_AGE` batches, which
+    /// never come once the load stops; a full atlas stays as it is.
+    #[test]
+    fn texts_that_stay_in_a_sparse_atlas_move_once_the_batches_keep_quiet() {
+        let engine = CoreTextEngine::default();
+        let scale: CGFloat = 2.0;
+        let mut items = Vec::new();
+        let mut texts = Vec::new();
+        for id in 100..160 {
+            let (item, size) = text_item(&engine, id);
+            items.push(MountItem::Frame {
+                id,
+                frame: Bounds::new(Point::default(), size),
+            });
+            items.push(item.clone());
+            texts.push(item);
+        }
+        let mut state = State::default();
+        let mut first = prerender(&MountBatch { items }, scale, &mut state);
+        assert_eq!(state.compaction_due_at(u64::MAX), None, "a full atlas");
+        let kept: Vec<Raster> = texts[..2]
+            .iter()
+            .map(|item| {
+                let MountItem::Text {
+                    id, text, layout, ..
+                } = item
+                else {
+                    unreachable!()
+                };
+                first.take(*id, text, layout).expect("a raster")
+            })
+            .collect();
+        drop(first);
+        let old = surface_key(&kept[0].surface);
+        let deletes = (102..160).map(|id| MountItem::Delete { id }).collect();
+        assert!(
+            prerender(&MountBatch { items: deletes }, scale, &mut state)
+                .take_moved()
+                .is_empty()
+        );
+        let last = state.last_batch;
+        assert_eq!(state.compaction_due_at(last), Some(COMPACT_QUIET));
+        let quiet = last + COMPACT_QUIET.as_nanos() as u64;
+        assert_eq!(state.compaction_due_at(quiet), Some(Duration::ZERO));
+        let mut moved = compact(scale, &mut state).take_moved();
+        moved.sort_unstable_by_key(|(id, _, _)| *id);
+        let ids: Vec<nsh_core::NodeId> = moved.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(ids, vec![100, 101]);
+        for (id, raster, from) in &moved {
+            assert_eq!(*from, old);
+            assert_ne!(surface_key(&raster.surface), old, "a new surface");
+            let MountItem::Text { text, layout, .. } = &texts[(*id - 100) as usize] else {
+                unreachable!()
+            };
+            assert!(raster.shows(text, layout));
+        }
+        // Moved once: the new atlas holds only them.
+        assert_eq!(state.compaction_due_at(u64::MAX), None);
+        assert!(compact(scale, &mut state).is_empty());
         drop(kept);
     }
 
