@@ -327,7 +327,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   each batch places those that can be seen where they are or where they go (`Mounter::place_shown`; where they go is
   the frames the layout gave, `view::Planned`: left in place, a view leaving the screen would stay over what took its place) and
   the resize's end places the rest (`viewDidEndLiveResize`). Moving a view costs the main thread and Core Animation's
-  commit whether it shows or not.
+  commit whether it shows or not. A view with no width or no height is placed at once: its own box never counts as
+  seen, but what overflows it can show (the labels `PlotAxis` anchors to boxes of no width).
   A text's content layer keeps its picture through another size that still covers it (`text::draws_the_same`,
   `kCAGravityBottomLeft`, the visual top left under the flipped host layer); a picture drawn in a layer smaller than its
   box (`DrawnText::cut`), whether still waiting to be placed or at the start of a `LayoutAnimation`, draws again as it

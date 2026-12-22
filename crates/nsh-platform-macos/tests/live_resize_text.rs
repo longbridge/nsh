@@ -11,6 +11,9 @@
 //! what it holds would show there, over the view in that place (a virtual
 //! list's new cell over its first row), until the drag ends.
 //!
+//! A box with no width or no height is placed at once too: it never counts
+//! as seen itself, but what overflows it shows.
+//!
 //! AppKit views live on the main thread, so this test runs without
 //! libtest's harness, on the process's own.
 
@@ -69,6 +72,11 @@ mod macos {
                         move || narrow.get(),
                         || view().test_id("narrow").child(text("Narrow")),
                     ))
+                    // Boxes with no width or height, whose content overflows
+                    // them and shows.
+                    .child(anchor("no-width", 0.0, 20.0, false))
+                    .child(anchor("no-height", 20.0, 0.0, false))
+                    .child(anchor("no-width-moved", 0.0, 20.0, true))
                     // Below the window's bottom edge: out of sight.
                     .child(when(
                         move || narrow.get(),
@@ -84,6 +92,70 @@ mod macos {
                         },
                     ))
             })
+    }
+
+    /// A box `w` by `h` at the window's bottom edge, holding a larger one.
+    fn anchor(id: &'static str, w: f32, h: f32, moved: bool) -> View {
+        let anchor = view()
+            .test_id(id)
+            .absolute()
+            .left(px(50.0))
+            .bottom(px(60.0))
+            .w(px(w))
+            .h(px(h))
+            .child(
+                view()
+                    .absolute()
+                    .w(px(40.0))
+                    .h(px(20.0))
+                    .child(text("Over")),
+            );
+        if moved {
+            anchor.translate_x(px(1.0))
+        } else {
+            anchor
+        }
+    }
+
+    /// Content that shows through a box with no width or height follows the
+    /// window during the drag, not only at its end.
+    fn drag_with_empty_boxes(mtm: MainThreadMarker) {
+        let host = AppView::new(mtm, AppOptions::default());
+        host.load(Root::of::<Responsive>().into());
+        let app = NSApplication::sharedApplication(mtm);
+        let shown = || {
+            app.windows()
+                .iter()
+                .find(|w| w.title().to_string() == TITLE && w.isVisible())
+        };
+        until("the window's showing", || shown().is_some());
+        let window = shown().expect("the window");
+        let content = window.contentView().expect("the window's content");
+        let ids = ["no-width", "no-height", "no-width-moved"];
+        until("the mount", || {
+            ids.iter()
+                .all(|id| find(&content, id).is_some_and(|v| v.frame().origin.y > 0.0))
+        });
+        let tops = || ids.map(|id| find(&content, id).expect(id).frame().origin.y);
+        let before = tops();
+        live_resize(&content, true);
+        window.setContentSize(NSSize::new(400.0, 400.0));
+        for _ in 0..25 {
+            NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.02));
+        }
+        let during = tops();
+        live_resize(&content, false);
+        host.stop();
+        window.close();
+        println!("before {before:?} during {during:?}");
+        for ((id, before), during) in ids.iter().zip(before).zip(during) {
+            assert_eq!(
+                during,
+                before + 100.0,
+                "{id} follows the window during the drag"
+            );
+        }
+        println!("live_resize_text: empty boxes: ok");
     }
 
     fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -189,5 +261,6 @@ mod macos {
         let mtm = MainThreadMarker::new().expect("the main thread");
         NSApplication::sharedApplication(mtm).finishLaunching();
         drag_across_breakpoint(mtm);
+        drag_with_empty_boxes(mtm);
     }
 }

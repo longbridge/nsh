@@ -663,9 +663,13 @@ impl Mounter {
                 // answer from anything they contain. Not a view never
                 // placed: left at its parent's origin, what it holds would
                 // show over the view there (a virtual list's new cell over
-                // its first row) until the resize ends.
+                // its first row) until the resize ends. Nor a box with no
+                // area: it never counts as seen, but what overflows it
+                // shows, as in CSS (a chart's axis labels).
                 if self.live_resize
                     && view.placed_once()
+                    && frame.size.width.0 > 0.0
+                    && frame.size.height.0 > 0.0
                     && self.layout_animation.is_none()
                     && matches!(view.kind(), ViewKind::View | ViewKind::Text)
                     && view.state().live.is_none()
