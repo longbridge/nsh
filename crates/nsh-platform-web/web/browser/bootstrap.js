@@ -4387,15 +4387,17 @@
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
 			},
-			render(id, prop, key, value, spread, inline, func) {
+			render(id, prop, key, value, spread, inline, func, call) {
 				const current = state(id);
 				if (!current) return;
 				const isInline = Boolean(inline);
+				let given;
+				if (typeof func === "function" && call) [given, func] = [func, void 0];
 				const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : void 0;
 				if (held?.value && held.inline === isInline) return held.value.set(value);
 				reactive.runWithOwner(current.owner, () => reactive.protect(() => {
 					this.unrender(id, prop, key);
-					const render = typeof func === "function" ? func : current.props[prop];
+					const render = typeof func === "function" ? func : given ?? current.props[prop];
 					if (typeof render !== "function") return;
 					return reactive.root((dispose) => {
 						const signal = typeof func === "function" ? reactive.signal(value) : void 0;

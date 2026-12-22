@@ -445,6 +445,223 @@ fn a_hidden_table_keeps_its_rows() {
     app.wait_for("AAPL").unwrap();
 }
 
+/// Columns draw their cells with their own renderers; keys change which
+/// columns have one, the columns and row data.
+#[component]
+fn SelectiveCells() -> impl IntoElement {
+    let mode = signal(0);
+    let note = signal("old");
+    let pressed = signal(String::from("none"));
+    let hovered = signal(String::from("none"));
+    let selected = signal(None::<DataTableSelection>);
+    let table = component_ref::<nsh_base::DataTable>();
+    for (key, value) in [("f5", 1), ("f6", 2), ("f7", 3), ("f8", 4), ("f9", 0)] {
+        on_key(key, move |_| mode.set(value));
+    }
+    on_key("f10", move |_| note.set("new"));
+    on_key("f4", move |_| {
+        table.api::<DataTableApi>().unwrap().scroll_to_row(80, None);
+    });
+    let draw = Renderer::new(move |cell: &DataTableCell| {
+        let label = format!(
+            "Custom {}:{} {} {}",
+            cell.key,
+            cell.row,
+            cell.text,
+            note.get_untracked()
+        );
+        let row = cell.row;
+        let key = cell.key.clone();
+        let hover_key = key.clone();
+        view()
+            .test_id(&format!("custom-{}-{row}", cell.key))
+            .h_full()
+            .on_press(move || pressed.set(format!("{key}:{row}")))
+            .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
+                hovered.set(format!("{hover_key}:{row}"))
+            })
+            .child(text(label))
+    });
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(160.0))
+                .cell_selectable(true)
+                .row_header(false)
+                .columns(move || {
+                    let mut symbol = column("symbol");
+                    symbol.fixed = true.into();
+                    symbol.render_cell = (!matches!(mode.get(), 1..=3)).then(|| draw.clone());
+                    let mut last = column("last");
+                    last.render_cell = (mode.get() == 2).then(|| draw.clone());
+                    let mut change = column("change");
+                    change.fixed = nsh_base::data_table::ColumnFixed::Right;
+                    symbol.hidden = mode.get() == 4;
+                    if mode.get() == 4 {
+                        vec![change, symbol, last]
+                    } else {
+                        vec![symbol, last, change]
+                    }
+                })
+                .data(move || {
+                    DataTableRows::new(100)
+                        .texts("symbol", (0..100).map(|r| format!("stock{r}")))
+                        .texts("last", (0..100).map(|r| format!("price{r}\nvalue")))
+                        .numbers("change", (0..100).map(|r| r as f64))
+                        .texts("note", std::iter::repeat_n(note.get(), 100))
+                })
+                .on_selection_change(move |s: &Option<DataTableSelection>| selected.set(*s)),
+        )
+        .child(text(move || format!("Pressed {}", pressed.get())))
+        .child(text(move || format!("Hovered {}", hovered.get())))
+        .child(text(move || format!("Selection {:?}", selected.get())))
+}
+
+#[test]
+fn only_rendered_columns_call_the_renderer_and_forward_input() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        SelectiveCells,
+    >()));
+    app.wait_for("Custom symbol:0 stock0 old").unwrap();
+    app.wait_for("price0 value").unwrap();
+    assert!(!app.screen().matches("id:custom-last-0").unwrap());
+    app.hover("id:custom-symbol-0").unwrap();
+    app.wait_for("Hovered symbol:0").unwrap();
+    app.press("id:custom-symbol-0").unwrap();
+    app.wait_for("Pressed symbol:0").unwrap();
+    app.wait_for("Selection None").unwrap();
+    app.press("text:price0 value").unwrap();
+    app.wait_for(
+        "Selection Some(DataTableSelection { row: Some(0), column: Some(1), range: None })",
+    )
+    .unwrap();
+}
+
+#[test]
+fn column_render_changes_keep_native_and_custom_content_in_sync() {
+    let mut app = start::<SelectiveCells>();
+    app.wait_for("Custom symbol:0 stock0 old").unwrap();
+    app.press_key("f5").unwrap();
+    app.wait_for("text:stock0").unwrap();
+    assert!(!app.screen().matches("id:custom-symbol-0").unwrap());
+    app.press_key("f6").unwrap();
+    app.wait_for("id:custom-last-0").unwrap();
+    assert!(!app.screen().matches("text:price0 value").unwrap());
+    app.press_key("f7").unwrap();
+    app.wait_for("text:price0 value").unwrap();
+    assert!(!app.screen().matches("id:custom-last-0").unwrap());
+    app.press_key("f9").unwrap();
+    app.wait_for("Custom symbol:0 stock0 old").unwrap();
+    app.press_key("f10").unwrap();
+    app.wait_for("Custom symbol:0 stock0 new").unwrap();
+    app.wait_for("price0 value").unwrap();
+    app.press_key("f4").unwrap();
+    app.wait_for("Custom symbol:80 stock80 new").unwrap();
+    app.wait_for("price80 value").unwrap();
+    assert!(!app.screen().matches("id:custom-last-80").unwrap());
+}
+
+#[test]
+fn hidden_and_reordered_columns_keep_their_render_choice() {
+    let mut app = start::<SelectiveCells>();
+    app.wait_for("Custom symbol:0 stock0 old").unwrap();
+    app.press_key("f8").unwrap();
+    app.wait_for("price0 value").unwrap();
+    assert!(!app.screen().matches("id:custom-symbol-0").unwrap());
+    assert!(!app.screen().matches("id:custom-last-0").unwrap());
+    app.press_key("f9").unwrap();
+    app.wait_for("Custom symbol:0 stock0 old").unwrap();
+    app.wait_for("price0 value").unwrap();
+}
+
+/// Horizontal slots alternate between custom and native columns.
+#[component]
+fn SelectiveColumnSlots() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    on_key("f5", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .scroll_to_column("c19".into(), None)
+    });
+    on_key("f6", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .scroll_to_column("c0".into(), None)
+    });
+    let draw = Renderer::new(|cell: &DataTableCell| {
+        assert_eq!(cell.column % 2, 1, "native columns never call a renderer");
+        text(format!("Rendered {} {}", cell.key, cell.text))
+    });
+    let mut rows = DataTableRows::new(1);
+    let mut columns = Vec::new();
+    for i in 0..20 {
+        let key = format!("c{i}");
+        rows = rows.texts(&key, [format!("value{i}")]);
+        let mut column = column(&key);
+        column.render_cell = (i % 2 == 1).then(|| draw.clone());
+        columns.push(column);
+    }
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .columns(columns)
+        .data(rows)
+}
+
+#[test]
+fn horizontal_slots_switch_content_paths_for_the_current_column() {
+    let mut app = start::<SelectiveColumnSlots>();
+    app.wait_for("value0").unwrap();
+    app.wait_for("Rendered c1 value1").unwrap();
+    app.press_key("f5").unwrap();
+    app.wait_for("value18").unwrap();
+    app.wait_for("Rendered c19 value19").unwrap();
+    app.press_key("f6").unwrap();
+    app.wait_for("value0").unwrap();
+    app.wait_for("Rendered c1 value1").unwrap();
+}
+
+/// The table's renderer draws the cells of columns without their own.
+#[component]
+fn ColumnRendererOverTable() -> impl IntoElement {
+    let mut symbol = column("symbol");
+    symbol.render_cell = Some(Renderer::new(|cell: &DataTableCell| {
+        text(format!("Own {}", cell.text))
+    }));
+    quotes_table()
+        .columns(vec![
+            symbol,
+            column("last"),
+            column("change"),
+            column("open"),
+        ])
+        .render_cell(|cell: &DataTableCell| text(format!("Table {}", cell.text)))
+}
+
+#[test]
+fn a_column_renderer_draws_its_cells_and_the_table_renderer_the_rest() {
+    let mut app = start::<ColumnRendererOverTable>();
+    for text in [
+        "Own AAPL",
+        "Table 231.5",
+        "Table 1.2",
+        "Own MSFT",
+        "Table -0.4",
+    ] {
+        app.wait_for(text).unwrap();
+    }
+}
+
+#[test]
+fn columns_without_a_renderer_show_native_text() {
+    let mut app = start::<SelectiveColumnSlots>();
+    app.wait_for("value0").unwrap();
+    assert!(!app.screen().matches("Rendered c0 value0").unwrap());
+}
+
 /// A table showing column `a` whose cells the app draws from its own rows:
 /// the note of the row, a field no column shows. `id:swap` changes the notes
 /// alone.
