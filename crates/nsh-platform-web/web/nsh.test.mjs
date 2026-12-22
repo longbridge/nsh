@@ -7592,6 +7592,80 @@ test("a push in the turn that pops a page with an address of its own takes its e
   assert.deepEqual(entries().map((e) => e.url), ["https://a.test/inbox", "https://a.test/inbox?tab=all", "https://a.test/inbox?sheet=2"]);
 });
 
+/** `historyPlayer` with a sheet shown (a modal that slides in and out
+ * itself, `ModalConfig::closing`), its back depth and backs the real ones. */
+function sheetPlayer(t) {
+  const harness = historyPlayer(t);
+  const { player, calls } = harness;
+  const root = { _id: 1, _kind: "root", _events: new Set(), children: [] };
+  const sheet = { _id: 2, _kind: "modal", parentNode: root, isConnected: true, contains: (el) => el === sheet };
+  root.children.push(sheet);
+  player.root = root;
+  player.views = new Map([[1, root], [2, sheet]]);
+  player.placeModal = () => {};
+  delete player.backDepth;
+  delete player.back;
+  const closing = (on) => player.op_mc(["mc", 2, "none", false, on]);
+  closing(false);
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]], "the sheet's entry");
+  return { ...harness, root, sheet, closing };
+}
+
+test("a push in the turn a sheet starts to slide out takes its entry over, and its end takes nothing away", (t) => {
+  const { player, calls, sheet, closing, at, entries, user } = sheetPlayer(t);
+  inOneTurn(player, () => {
+    closing(true);
+    player.setPageUrl("?item=1", true);
+  });
+  assert.deepEqual(calls.splice(0), [["replace", 0, 1, "https://a.test/inbox?item=1"]]);
+  // The slide ended: the dialog goes.
+  sheet._leaving = true;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  assert.equal(at(), 1);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/inbox", "https://a.test/inbox?item=1"]);
+  user(-1);
+  assert.deepEqual(calls.splice(0), [["event", "onUrlScheme", { url: "https://a.test/inbox", page: true, change: "back" }]]);
+});
+
+test("a sheet opened again on its way out has an entry again", (t) => {
+  const { calls, closing, player } = sheetPlayer(t);
+  closing(true);
+  assert.deepEqual(calls.filter(([kind]) => kind !== "event"), [["go", -1]]);
+  calls.splice(0);
+  closing(false);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]]);
+  assert.equal(player.historyDepth, 1);
+});
+
+test("the browser's back passes over a sheet sliding out, Escape does not", (t) => {
+  const { player, calls, root, sheet, closing, user } = sheetPlayer(t);
+  // A stack with a page over its first, under the sheet.
+  const stack = { _id: 3, _kind: "stack", parentNode: root, children: [], contains: () => false };
+  stack.children.push({ _id: 4, _kind: "screen" }, { _id: 5, _kind: "screen" });
+  // And one in the sheet, whose page goes with it.
+  const inner = { _id: 6, _kind: "stack", parentNode: sheet, children: [], contains: () => false };
+  inner.children.push({ _id: 7, _kind: "screen" }, { _id: 8, _kind: "screen" });
+  player.views.set(3, stack).set(6, inner);
+  player.stackShown = () => true;
+  const popped = [];
+  player.goBack = (screen) => {
+    popped.push(screen._id);
+    screen._popping = true;
+  };
+  assert.equal(player.backDepth(), 3);
+  player.syncHistory();
+  closing(true);
+  assert.equal(player.backDepth(), 1, "the page under it alone");
+  calls.splice(0);
+  assert.equal(player.back(), true);
+  assert.deepEqual(popped, [], "Escape is the sheet's until it is gone");
+  assert.deepEqual(calls.splice(0), [["event", "onRequestClose", { reason: "cancel" }]]);
+  user(-1);
+  assert.deepEqual(popped, [5]);
+});
+
 test("a push in the turn that pops two pages, or one the user went back onto, waits for the back over their entries, then makes its own", (t) => {
   const { player, calls, app, at, user } = historyPlayer(t);
   app.depth = 2;

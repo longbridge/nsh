@@ -1474,16 +1474,20 @@ final class Decor extends Drawable {
     float originX = 0.5f, originY = 0.5f;
     boolean originXFraction = true, originYFraction = true;
     boolean backfaceHidden;
+    /** {@link Skew#of}, and the view it is of. */
+    float skew;
+    View skewed;
 
     /** Sets the pivot of `view`'s transform to the origin (after a resize too). */
     void applyPivot(View view) {
         boolean center = originXFraction && originYFraction && originX == 0.5f && originY == 0.5f;
         if (center) {
             if (Build.VERSION.SDK_INT >= 28 && view.isPivotSet()) view.resetPivot();
-            return;
+        } else {
+            view.setPivotX(originXFraction ? originX * view.getWidth() : originX);
+            view.setPivotY(originYFraction ? originY * view.getHeight() : originY);
         }
-        view.setPivotX(originXFraction ? originX * view.getWidth() : originX);
-        view.setPivotY(originYFraction ? originY * view.getHeight() : originY);
+        Skew.moved(view);
     }
 
     /** `visibility: hidden`. */

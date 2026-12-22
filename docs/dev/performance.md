@@ -4,6 +4,47 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Skip unchanged `<Input>` relayout on typing and IME composition (`nsh-core`
+`core/{input,nodes,text_measure,layout_tree,commit,mount,mod,config}.rs`, 2026-12-22, Apple M1 Max, release with
+`lto = "thin"`, against `cdffde3ad`):
+
+- `Core::measure_input_now` previously marked the input's layout dirty and set `self.needs_layout = true` on every
+  text/composition edit, triggering a full `relayout` pass (`relayout_boundaries`, `layout_main`, `emit_frames`,
+  `sync_culled`, `update_lists(true)`, `place_followers(true)`, `place_overlays`) on every keystroke even when the
+  input's dimensions and baseline did not change. `Core::input_composing` also forced a relayout on composition end
+  solely to re-report `onContentSizeChange`.
+- When an input is already created, laid out, visible, clean, off a terminal grid, and its `field` style sample is
+  unchanged (`same_field`), `measure_input_now` now skips `mark_dirty` and `needs_layout = true` immediately for
+  unchanged-text placeholder flips and non-baseline single-line inputs on `uniform_input_line_height()` engines, and
+  otherwise replays Taffy's recorded queries via `LayoutTree::measures_as_before` (releasing `cx.prepared` and
+  truncating `measure_cache.prepared_layouts` immediately when not resizing). `measure_leaf_size` clears phantom
+  `scrollable_overflow_rect` on input leaves and restores assigned positive heights in `PerformLayout` so fixed-height
+  inputs skip shaping the edited value in `measure_content` while preserving CSS Flexbox §4.5 `SizingMode::ContentSize`
+  automatic min-size checks. Inputs with `EventKind::ContentSizeChange` (including IME `settle`) queue into
+  `Core::input_content_changed` and flush via `Core::flush_input_content_sizes` before `flush_text`.
+
+`cargo test --release -p nsh-core --lib bench_input_typing_relayout -- --ignored --nocapture --test-threads=1`
+(1280×800 chat-like tree with a 40-item sidebar, 8-button toolbar, 2,000-row culled `<Scroll>`, and composer `<Input>`;
+three alternating rounds of saved baseline and optimized binaries, min–max of round medians):
+
+| Workload (2,000-row culled tree + composer `<Input>`) | Before | After | Speedup (median) | `layouts/iter` |
+|---|---:|---:|---:|---:|
+| `single_line_auto_uniform` (single-line, uniform line height) | 76.47–78.49 µs | 0.58–0.59 µs | 132.7× | 12.00 → 0.00 |
+| `single_line_fixed_height` (single-line, fixed `height: 36`, non-uniform) | 76.03–79.58 µs | 0.67–0.74 µs | 109.8× | 9.00 → 0.00 |
+| `single_line_auto_non_uniform` (single-line, auto height, non-uniform) | 76.38–80.67 µs | 0.82–0.86 µs | 93.8× | 12.00 → 0.00 |
+| `multiline_at_max_height` (multiline clamped at `maxHeight`) | 77.26–78.75 µs | 1.19–1.27 µs | 65.5× | 12.00 → 0.00 |
+| `multiline_same_line` (multiline typing on line 1, `flex-1 min-w-0`) | 77.19–78.40 µs | 4.80–5.15 µs | 16.0× | 12.00 → 0.59 |
+| `multiline_wrap_control` (control: multiline 1↔2 line wrap) | 77.61–77.82 µs | 79.18–81.25 µs | 0.97× | 14.00 → 14.00 |
+
+`single_line_input_typing_skips_relayout_across_sizing_modes`,
+`single_line_input_relayouts_when_non_uniform_line_height_grows`,
+`multiline_input_skips_unchanged_and_max_height_relayouts_and_grows_or_shrinks_on_wrap`,
+`skipped_relayout_still_reports_content_size_change_and_ime_settle`,
+`baseline_aligned_input_relayouts_when_baseline_changes_and_skips_when_unchanged`,
+`input_font_placeholder_and_multiline_prop_changes_still_relayout`, and
+`shrinking_fixed_height_input_relayouts_when_auto_min_size_grows` pin all sizing modes, fallback height/baseline shifts,
+`onContentSizeChange` / IME settle delivery, and post-commit `cx.prepared` release invariants.
+
 Windows drag-selection caching, delta damage, line culling, and rounded-interior partial clips (`nsh-platform-windows`
 `{selectable_view,text,mount,scroll,transition,animation,surface,render,render/corner_clip}.rs`, 2026-12-20, Windows 11
 x86_64, release, against `6e0bae860`):

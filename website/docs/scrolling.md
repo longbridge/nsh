@@ -633,6 +633,8 @@ Two props decide how scrolling and taps interact with the keyboard:
 - `"handled"`: a tap on something that handles it (a button) goes through and the keyboard stays; a tap on empty space hides it. Usually the right choice for forms.
 - `"always"`: the keyboard stays up through every tap.
 
+On iOS with a hardware keyboard, no software keyboard is on screen to hide: the same taps end the input's editing, and what is under them acts at once, `"never"` included.
+
 Both are decided natively when the tap or drag happens, without waiting for your code. To hide the keyboard from code, call `dismiss_keyboard()` in Rust or `Keyboard.dismiss()` from [`nsh`](../modules/nsh.md#keyboard-and-keyboardframe) in TSX.
 
 ## Views floating over a scroll view

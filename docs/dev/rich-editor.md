@@ -74,11 +74,16 @@ Positions are ProseMirror's linear positions: a text counts its length, a leaf n
 boundaries. Text lengths are UTF-16 code units, as the platforms' text systems and JS count them (texts are stored as
 UTF-8; `model::utf16_to_byte` converts). Commands and the view move by grapheme clusters, never inside one, and never
 split a surrogate pair. An exception is a Backspace key in a script typed a code point per key (Hebrew,
-Arabic, the Indic scripts from Devanagari to Sinhala, Thai, Lao, Tibetan, Myanmar, Khmer): it takes the
-code point before the caret alone (a vowel sign, a virama, the last letter of a conjunct) and leaves the
-rest of the cluster (`backspace_code_point`). What it leaves of a conjunct can join the consonant after the
-caret, and the caret is then inside that cluster. A deletion replayed from the sink still takes whole
-clusters. A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
+Arabic and the scripts beside them up to U+08FF, the Indic scripts from Devanagari to Sinhala, Thai, Lao,
+Tibetan, Myanmar, Khmer): it takes the code point before the caret alone (a vowel sign, a virama, the last
+letter of a conjunct) and leaves the rest of the cluster (`backspace_len`, which judges a cluster by its
+first code point). What it leaves of a conjunct can join the consonant after the caret, and the caret is
+then inside that cluster. A deletion the platform makes in the sink is replayed as the Backspaces that
+take as much (`replayed_backspaces`, `exact_deletion`), so an on-screen keyboard that takes a vowel sign
+leaves its letter too. They are counted in the textblock's text before the caret when that ends with the
+text deleted, since the sink can start inside a cluster of it, and in the sink's text otherwise, as for
+a range iOS announces away from the caret; the last of them takes the rest of a cluster that goes whole.
+A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
 line wrap or a bidi boundary the caret shows. Positions shift with every change: anything that must outlive edits
 (comments, anchors, collaboration) keeps an id in a node's attributes or a mark, never a position, or maps its
 positions through each transaction's `mapping`.
@@ -237,7 +242,9 @@ while the app asks for either, turns them off there, and the iOS input reloads a
 drawn: the iOS sink gives no rect for its text, which is not where the editor draws it; the keyboard's bar offers
 the correction. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
 that scrolls a field into view as it focuses it (a browser) finds it, and scrolling the selection into view
-(`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), and a caret the
+(`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes
+are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), except that a deletion is replayed as the
+Backspaces that take the text deleted, not as one per grapheme, and a caret the
 platform moves in the sink without a key (an input method that puts its caret between the brackets it typed) moves
 the editor's by as much, within the textblock and over text the document shows the same way. The sink is emptied
 when the caret moves and once it holds 256 bytes; on iOS it is set to the text of the caret's textblock before it
