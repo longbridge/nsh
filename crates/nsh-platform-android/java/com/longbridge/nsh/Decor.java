@@ -1246,21 +1246,28 @@ final class Decor extends Drawable {
         return clipText && (Color.alpha(fill) > 0 || gradients.length > 0);
     }
 
-    private static final android.graphics.PorterDuffXfermode SRC_IN =
-            new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN);
+    private static Paint srcIn;
 
-    /** The fill and gradients over the box, kept only where the layer below already drew (the glyphs). */
+    /**
+     * The fill and gradients over the box, kept only where the layer below already drew (the glyphs), in a layer of
+     * their own: they blend among themselves first, and glyphs reaching past the box are cleared there.
+     */
     void drawClippedBackground(Canvas canvas) {
+        if (srcIn == null) {
+            srcIn = new Paint();
+            srcIn.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN));
+        }
         Rect b = getBounds();
-        Paint p = paint();
-        p.setXfermode(SRC_IN);
+        int saved = canvas.saveLayer(null, srcIn);
         if (Color.alpha(fill) > 0) {
+            Paint p = paint();
             p.setStyle(Paint.Style.FILL);
             p.setColor(fill);
-            canvas.drawRect(b, p);
+            if (rounded()) canvas.drawPath(shape(b, 0, path()), p);
+            else canvas.drawRect(b, p);
         }
         drawGradients(canvas, b);
-        p.setXfermode(null);
+        canvas.restoreToCount(saved);
     }
 
     void drawBorders(Canvas canvas) {
