@@ -15,6 +15,7 @@
 //! controls in angle brackets.
 //! The writer escapes plain URLs and email addresses so they stay unlinked.
 //! When bold and italic start together, the longer run opens first.
+//! Headings use character references for leading and trailing spaces and tabs.
 //! Multiline headings use setext underlines where possible. A hard break
 //! at the end or in levels three to six reads back as a text newline.
 //! Adjacent lists of the same type use alternating markers so they
@@ -913,18 +914,32 @@ impl Writer<'_> {
             let mut title = self.inline(node.content(), Some(level));
             // ATX headings end at the first line break. Setext headings
             // can span lines and express the first two levels.
-            if level <= 2 && title.contains('\n') {
+            let setext = level <= 2 && title.contains('\n');
+            if !setext {
+                // A final run of hashes after a space or tab closes an ATX
+                // heading. Escaping the first hash keeps the whole run as text.
+                let end = title.trim_end_matches([' ', '\t']);
+                let before = end.trim_end_matches('#');
+                if before.len() < end.len() && before.ends_with([' ', '\t']) {
+                    title.insert(before.len(), '\\');
+                }
+            }
+            // Both forms trim whitespace. Protect just the outermost
+            // space or tab after the inline writer has closed the marks.
+            for (space, reference) in [(' ', "&#32;"), ('\t', "&#9;")] {
+                if title.starts_with(space) {
+                    title.replace_range(..1, reference);
+                }
+                if title.ends_with(space) {
+                    title.replace_range(title.len() - 1.., reference);
+                }
+            }
+            if setext {
                 title.push_str(if level == 1 { "\n===" } else { "\n---" });
-                return title;
+                title
+            } else {
+                format!("{} {title}", "#".repeat(level as usize))
             }
-            // A final run of hashes after a space or tab closes an ATX
-            // heading. Escaping the first hash keeps the whole run as text.
-            let end = title.trim_end_matches([' ', '\t']);
-            let before = end.trim_end_matches('#');
-            if before.len() < end.len() && before.ends_with([' ', '\t']) {
-                title.insert(before.len(), '\\');
-            }
-            format!("{} {title}", "#".repeat(level as usize))
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
         } else if name == n.code_block {
@@ -1733,6 +1748,32 @@ mod tests {
     }
 
     #[test]
+    fn headings_keep_leading_and_trailing_whitespace() {
+        for md in [
+            "# &#32;# Plan\n",
+            "## Plan&#9;\n",
+            "### &#9;  Plan  &#32;\n",
+            "#### &#32;**Plan**&#9;\n",
+            "##### &#9;[Plan](/plan)&#32;\n",
+            "###### &#32;\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
+    fn multiline_headings_keep_leading_and_trailing_whitespace() {
+        for md in [
+            "&#32;First\\\nsecond&#9;\n===\n",
+            "### &#32;First&#10;second&#9;\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+        let (_, out) = round_trip("> &#9;**First**\n> second&#32;\n> ---\n");
+        assert_eq!(out, "> ## &#9;**First**&#10;second&#32;\n");
+    }
+
+    #[test]
     fn headings_keep_literal_trailing_hashes() {
         for (md, expected) in [
             ("# Version \\#\n", "# Version \\#\n"),
@@ -1752,10 +1793,8 @@ mod tests {
 
     #[test]
     fn heading_hashes_before_trailing_whitespace_are_escaped() {
-        let schema = starter::schema();
-        let f = MarkdownFormat::default();
-        let doc = f.parse(&schema, "# Version &#35;&#32;&#9;\n").unwrap();
-        assert_eq!(f.serialize(&doc).unwrap(), "# Version \\# \t\n");
+        let (_, out) = round_trip("# Version &#35;&#32;&#9;\n");
+        assert_eq!(out, "# Version \\# &#9;\n");
     }
 
     #[test]

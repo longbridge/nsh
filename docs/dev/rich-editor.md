@@ -40,6 +40,9 @@ At the start of a paragraph line, the writer encodes the first space or tab as `
 The reference prevents Markdown from consuming the indentation or starting a new block. The same rule
 applies after soft and hard breaks and to inline content copied as Markdown. Code keeps its literal text.
 
+Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
+space or tab at each end as `&#32;` or `&#9;`. This keeps the whitespace in both ATX and setext headings.
+
 ## Documents defined by the schema
 
 The kernel knows no node or mark by name. A document's types, their content (`"paragraph+"`, `"inline*"`,
