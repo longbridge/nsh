@@ -3686,6 +3686,14 @@ final class Mounter {
                 // `Command::PerfMonitor`: the app turns the performance monitor on or off (`setFpsEnabled`).
                 host.setMeasuring(b.getInt() != 0);
                 break;
+            case 75: {
+                // `Command::SendInput`: trusted input for a web view's page (`sendInput`).
+                int what = b.getInt();
+                float x = b.getFloat(), y = b.getFloat();
+                String text = (String) objects[b.getInt()];
+                if (v instanceof WebBox) ((WebBox) v).sendInput(what, x, y, text);
+                break;
+            }
             case 1:
                 blurPending(id, v);
                 if (v instanceof InputBox) {
