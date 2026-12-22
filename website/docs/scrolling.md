@@ -624,7 +624,7 @@ Two props decide how scrolling and taps interact with the keyboard:
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | Whether dragging the content hides the keyboard. `"interactive"` lets the keyboard follow the finger down on iOS; on Android it behaves like `"on-drag"`. |
+| `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | Whether dragging the content hides the keyboard. With `"interactive"` the keyboard follows the finger once the finger reaches it, down and up again, and goes away or comes back when the finger lifts (iOS, Android 11 and later; on Android before 11 it behaves like `"on-drag"`). |
 | `keyboardShouldPersistTaps` | `.keyboard_taps(KeyboardTaps::Handled)` | `"never" \| "always" \| "handled"` | `"never"` | What a tap does while the keyboard is up. |
 
 `keyboardShouldPersistTaps`:
