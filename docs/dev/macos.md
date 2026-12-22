@@ -157,7 +157,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   sublayers (`cell_box`) without inserting an `NSView` (deferring both backing layers and
   `setTranslatesAutoresizingMaskIntoConstraints(false)` / `_NSViewLayoutAux` until a view is actually attached;
   mixing with a non-leaf sibling materializes them together in z-order). A box draws a solid background, one corner
-  radius, and a solid border of one color around square corners (`decor::BoxBorder`: a plain layer per side), so a row
+  radius, and one solid side or two facing ones around square corners (`decor::BoxBorder`: a plain layer per side), so a row
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
   that a view or text a leaf's layer cannot show goes in as a view at once. Native, web and video holders keep mask
   translation on so Auto Layout can size their hosted views from the holder's frame (#7199).

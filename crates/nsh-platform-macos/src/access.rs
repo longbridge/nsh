@@ -307,8 +307,10 @@ pub(crate) fn controls(children: Option<Retained<NSArray>>) -> Retained<NSArray>
                 continue;
             }
             let content = child.downcast_ref::<NSView>().filter(|view| {
-                NshView::from_ns(view)
-                    .is_some_and(|v| v.try_state().is_some_and(|s| is_content(&s)))
+                NshView::from_ns(view).is_some_and(|v| {
+                    v.try_state()
+                        .is_some_and(|s| is_content(&s) || (v.is_leaf_layer() && is_plain(&s)))
+                })
             });
             match content {
                 Some(view) => gather(view.accessibilityChildren(), out),
@@ -424,6 +426,15 @@ fn is_content(s: &ViewState) -> bool {
     s.access()
         .and_then(|a| a.spec.as_ref())
         .is_some_and(|spec| !spec.hidden && spec.role.is_content())
+}
+
+/// True when the view of `s` is no element. AppKit lists the elements
+/// inside such a view in its place, but a leaf (#2066) is listed itself
+/// ([`with_leaves`]).
+fn is_plain(s: &ViewState) -> bool {
+    s.access()
+        .and_then(|a| a.spec.as_ref())
+        .is_none_or(|spec| spec.role == Ax::Generic)
 }
 
 /// The name of a view that folds its content and has no label of its own,
@@ -547,9 +558,6 @@ struct AxState {
     invalid: bool,
     /// A tree item's depth below the top (AppKit's disclosure level).
     disclosure: Option<u32>,
-    /// The children are hidden as a group (`grouped`, or the view is
-    /// hidden): the view answers none ([`hides_children`]).
-    grouped: bool,
     /// The value's lower and upper bounds.
     range: (Option<u64>, Option<u64>),
 }
@@ -1251,22 +1259,23 @@ fn update(view: &NshView) -> bool {
         }
         let live_region = a.live_region;
         let old = s.access.as_deref_mut().and_then(|acc| acc.spec.take());
-        let previous = s.access().filter(|_| ASKED.get()).map(|acc| acc.ax.clone());
+        let asked = ASKED.get();
+        let access = s.access_mut();
+        let previous = asked.then(|| access.ax.clone());
+        // Before AppKit's setters: a client they tell of the change reads
+        // the new description ([`reached`], [`invalid`]).
+        access.spec = Some(Box::new(spec.clone()));
+        access.pending = !asked;
         (spec, old, live_region, previous)
     };
     // Release `view`'s state borrow before mutating AppKit accessibility
     // properties: active accessibility clients can query `ViewObj` methods
     // synchronously from inside AppKit's setters and notifications.
-    if ASKED.get() {
-        let default_ax = AxState::default();
-        let written = apply(view.ns(), &spec, previous.as_ref().unwrap_or(&default_ax));
-        let mut s = view.state_mut();
-        let access = s.access_mut();
-        access.ax = written;
-        access.pending = false;
+    if let Some(previous) = previous {
+        let written = apply(view.ns(), &spec, &previous);
+        view.state_mut().access_mut().ax = written;
     } else {
         table::invalidate();
-        view.state_mut().access_mut().pending = true;
     }
     let appeared = appears(old.as_deref(), &spec);
     if spec.role == Ax::Alert {
@@ -1274,8 +1283,7 @@ fn update(view: &NshView) -> bool {
     }
     let label_changed = old.is_some_and(|o| o.label != spec.label);
     let is_text = view.state().text.is_some();
-    let label = spec.label.clone();
-    view.state_mut().access_mut().spec = Some(Box::new(spec));
+    let label = spec.label;
     if appeared {
         read_when_applied(view.clone());
     } else if label_changed && !is_text {
@@ -1333,7 +1341,6 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         .level
         .filter(|_| spec.role == Ax::TreeItem)
         .map(|l| l.saturating_sub(1));
-    let grouped = spec.grouped || spec.hidden;
 
     // The role group: a different role is a different kind of element.
     if was.element != element
@@ -1410,7 +1417,6 @@ fn apply(view: &NSView, spec: &Spec, was: &AxState) -> AxState {
         expanded,
         invalid,
         disclosure,
-        grouped,
         range: (min, max),
     }
 }

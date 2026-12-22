@@ -1091,9 +1091,10 @@ impl BoxPaint {
     }
 }
 
-/// A border a leaf's box draws: solid sides of one color around square
-/// corners (a row's `border-b`, a table's rules), each a plain layer filled
-/// with the color. A ring's shape layer costs Core Animation a path to
+/// A border a leaf's box draws: one solid side, or two facing ones, of one
+/// color (a row's `border-b`, a table's rules), each a plain layer filled
+/// with the color. Sides that meet are one shape, as two layers would show
+/// a seam between device pixels. A ring's shape layer costs Core Animation a path to
 /// encode and rasterize, and its view a backing layer and an `NSView` in
 /// the hierarchy; a page of ruled rows has one of each per row.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1124,6 +1125,10 @@ fn plain_border(style: &ViewStyle, in_front: bool) -> Option<BoxBorder> {
         return None;
     }
     let widths = b.widths.to_array().map(|w| w.0.max(0.0));
+    let [top, right, bottom, left] = widths.map(|w| w > 0.0);
+    if (top || bottom) && (left || right) {
+        return None;
+    }
     let mut colors = (0..4).filter(|&i| widths[i] > 0.0).map(|i| b.colors[i]);
     let color = colors.next()?;
     colors.all(|c| c == color).then_some(BoxBorder {
@@ -1154,14 +1159,15 @@ impl BoxSides {
             return self.clear();
         };
         let [top, right, bottom, left] = b.widths;
-        // Top and bottom take the corners: no pixel is painted twice, which
-        // a translucent color would show.
-        let inner = (h - top - bottom).max(0.0);
+        // Facing sides share a box smaller than both: no pixel is painted
+        // twice, which a translucent color would show.
+        let (top, left) = (top.min(h), left.min(w));
+        let (bottom, right) = (bottom.min(h - top), right.min(w - left));
         let sides = [
-            (0.0, 0.0, w, top.min(h)),
-            (w - right.min(w), top, right.min(w), inner),
-            (0.0, h - bottom.min(h), w, bottom.min(h)),
-            (0.0, top, left.min(w), inner),
+            (0.0, 0.0, w, top),
+            (w - right, 0.0, right, h),
+            (0.0, h - bottom, w, bottom),
+            (0.0, 0.0, left, h),
         ];
         let color = cg_color(b.color);
         let mut used = 0;
@@ -1973,7 +1979,9 @@ mod tests {
         for widths in [
             [0.0, 0.0, 1.0, 0.0],
             [1.0, 0.0, 0.0, 0.0],
-            [1.0, 2.0, 3.0, 4.0],
+            [2.0, 0.0, 3.0, 0.0],
+            [0.0, 1.0, 0.0, 4.0],
+            [8.0, 0.0, 9.0, 0.0],
         ] {
             let s = ruled(widths);
             assert!(boxable(&s), "{widths:?}");
@@ -2021,6 +2029,7 @@ mod tests {
             s.borders.widths.top = px(1.0);
             s.borders.colors[0] = Color(0xff0000ff);
         });
+        not("sides that meet", &|s| s.borders.widths.left = px(1.0));
         // A side that draws nothing has no say.
         let mut s = ruled(row);
         s.style_box_mut().borders.colors[0] = Color(0xff0000ff);

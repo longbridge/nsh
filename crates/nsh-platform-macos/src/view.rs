@@ -1900,6 +1900,7 @@ define_class!(
         #[unsafe(method_id(accessibilityActionNames))]
         fn accessibility_action_names(&self) -> Retained<NSArray<NSString>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 // SAFETY: NSView's own action names, from its role and
                 // accessibility properties.
                 let names: Retained<NSArray<NSString>> =
@@ -1968,6 +1969,7 @@ define_class!(
         #[unsafe(method_id(accessibilitySelectedChildren))]
         fn accessibility_selected_children(&self) -> Option<Retained<NSArray>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 match crate::access::active_descendant(&NshView(self.retain())) {
                     Some(active) => Some(NSArray::from_retained_slice(&[active])),
                     // SAFETY: NSView's own answer.
@@ -1980,6 +1982,7 @@ define_class!(
         #[unsafe(method_id(accessibilityLinkedUIElements))]
         fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 match crate::access::controlled(&NshView(self.retain())) {
                     Some(linked) => Some(linked),
                     // SAFETY: NSView's own answer.
