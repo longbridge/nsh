@@ -161,7 +161,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private Integer selectionColor;
     /** The selection (UTF-16 offsets), or -1 when there is none. */
     private int selStart = -1, selEnd = -1;
-    private android.view.ActionMode mode;
+    android.view.ActionMode mode;
     private SelectionHandle startHandle, endHandle;
     private android.graphics.Paint highlightPaint;
     // Made at first use, like the paints and paths below: most texts are

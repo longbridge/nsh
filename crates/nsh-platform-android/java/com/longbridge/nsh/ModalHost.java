@@ -728,7 +728,7 @@ final class ModalHost {
 
         @Override
         public boolean dispatchKeyShortcutEvent(KeyEvent e) {
-            return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e);
+            return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e) || mounter.selectionShortcut(e);
         }
 
         @Override

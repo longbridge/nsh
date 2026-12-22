@@ -77,7 +77,7 @@ final class SelectableView implements SelectionHandle.Owner {
     private Integer handleColor;
     /** A dragged handle passed the other: each marks the other end until the finger lifts. */
     private boolean swapped;
-    private android.view.ActionMode mode;
+    android.view.ActionMode mode;
     /** The app's items of the menu (`selectionMenu`), after the system's. */
     MenuEntry[] menu = new MenuEntry[0];
 
