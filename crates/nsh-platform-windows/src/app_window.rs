@@ -1020,7 +1020,7 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     }
     let scale = crate::window::dpi(window.hwnd) as f32 / 96.0;
     window.pixels.set(pixels);
-    // Minimized: the root keeps its size.
+    // An empty client area leaves the root at its last size.
     if pixels.0 == 0 || pixels.1 == 0 {
         return;
     }
@@ -1511,8 +1511,14 @@ pub(crate) fn handle(
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
             if let Some(window) = &window {
-                let minimized = wparam.0 == SIZE_MINIMIZED as usize;
-                let paintable = !minimized && crate::window::is_paintable(hwnd);
+                // A minimized window can have a nonempty client rect. Keep
+                // the last layout for the first frame drawn on restore.
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    release_surface(window);
+                    surface.visibility_changed();
+                    return Some(Some(LRESULT(0)));
+                }
+                let paintable = crate::window::is_paintable(hwnd);
                 let pixels = client_pixels(hwnd);
                 if paintable
                     && window.prepared_size.take() == Some(pixels)
@@ -1527,10 +1533,7 @@ pub(crate) fn handle(
                     fill_background(surface, id, hwnd);
                 }
                 resize_to(surface, window, pixels);
-                if minimized {
-                    release_surface(window);
-                    surface.visibility_changed();
-                } else if paintable {
+                if paintable {
                     // Drawn now, so that it never shows stretched or stale
                     // pixels while it is resized or restored from minimize.
                     paint(surface, window);
@@ -3439,6 +3442,36 @@ pub(crate) mod tests {
         // SAFETY: the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
         assert!(scrolled, "End found no scroll view in the window");
+    }
+
+    #[test]
+    fn minimized_app_window_ignores_a_nonempty_client_rect() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let id = 41;
+        let (hwnd, _) = make_test_window(surface, id);
+        let window = get(surface, id).unwrap();
+        // Keep the HWND hidden and give the root a different size so this
+        // exercises a nonzero minimized rect on every Windows version.
+        let (width, height) = client_pixels(hwnd);
+        assert!(width > 0 && height > 0);
+        resize_to(surface, &window, (width + 100, height + 100));
+        let layout = window.reported.get().unwrap();
+
+        let size = |kind: u32| {
+            let _ = handle(surface, id, hwnd, WM_SIZE, WPARAM(kind as usize), LPARAM(0));
+        };
+        size(SIZE_MINIMIZED);
+        assert_eq!(window.reported.get(), Some(layout));
+        assert_eq!(window.pixels.get(), (width + 100, height + 100));
+
+        size(SIZE_RESTORED);
+        assert_eq!(window.pixels.get(), (width, height));
+        assert_ne!(window.reported.get(), Some(layout));
+
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 
     /// Minimizing an `AppWindow` releases its swap chain on `WM_SIZE(SIZE_MINIMIZED)`,
