@@ -16,6 +16,7 @@ pub(crate) struct StatusBarEntry(u64);
 pub(crate) struct StatusBars {
     base: StatusBarSetting,
     stack: Vec<(u64, StatusBarSetting)>,
+    full_screen: bool,
     next: u64,
     /// Changed since the last commit.
     dirty: bool,
@@ -45,6 +46,12 @@ impl StatusBars {
         }
     }
 
+    /// Hides every system bar, over the settings, or gives them back.
+    pub(crate) fn set_full_screen(&mut self, full_screen: bool) {
+        self.dirty |= self.full_screen != full_screen;
+        self.full_screen = full_screen;
+    }
+
     pub(crate) fn remove(&mut self, entry: StatusBarEntry) {
         self.stack.retain(|(id, _)| *id != entry.0);
         self.dirty = true;
@@ -62,8 +69,9 @@ impl StatusBars {
             .fold(self.base, |below, (_, s)| s.over(below));
         let config = StatusBarConfig {
             style: merged.style.unwrap_or_default(),
-            hidden: merged.hidden.unwrap_or(false),
+            hidden: self.full_screen || merged.hidden.unwrap_or(false),
             animated: merged.animated.unwrap_or(false),
+            full_screen: self.full_screen,
         };
         (self.shown != Some(config)).then(|| {
             self.shown = Some(config);

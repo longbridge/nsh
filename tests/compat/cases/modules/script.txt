@@ -389,6 +389,12 @@ expect Orientation: not called
 tap id:turn
 expect Orientation: done, sideways refused: TypeError
 covers [nsh/mobile] ScreenOrientation
+# mod-system-bars
+tap id:case-mod-system-bars
+expect System bars: not called
+tap id:bars
+expect System bars: done
+covers [nsh/mobile] SystemBars
 # mod-hardware-keyboard
 tap id:case-mod-hardware-keyboard
 expect Hardware keyboard: false

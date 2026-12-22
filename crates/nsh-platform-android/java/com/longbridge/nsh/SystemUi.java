@@ -110,6 +110,23 @@ final class SystemUi {
         to.hide(WindowInsets.Type.navigationBars());
     }
 
+    /** The navigation bar while {@code window} is on top; hidden, a swipe from the edge shows it for a moment. */
+    static void navigationBar(Window window, boolean hidden) {
+        if (window == null) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = window.getInsetsController();
+            if (c == null) return;
+            if (hidden) {
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsets.Type.navigationBars());
+            } else {
+                c.show(WindowInsets.Type.navigationBars());
+            }
+        } else {
+            LegacySystemBars.navigationBar(window.getDecorView(), hidden);
+        }
+    }
+
     /**
      * Hides the status and navigation bars of {@code root}'s window while a page holds the screen
      * ({@code element.requestFullscreen()} in a web view); a swipe from the edge shows them for a moment, as in a

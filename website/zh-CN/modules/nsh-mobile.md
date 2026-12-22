@@ -1,6 +1,6 @@
 ---
 title: nsh/mobile
-description: iOS 和 Android 的 API：系统标签栏 TabBar、触感反馈 Haptics、屏幕方向 ScreenOrientation、系统设置中本应用的页面 AppSettings、iOS 的 InputAccessoryView、Android 的 BackHandler，以及 isAvailable。
+description: iOS 和 Android 的 API：系统标签栏 TabBar、触感反馈 Haptics、屏幕方向 ScreenOrientation、系统栏 SystemBars、系统设置中本应用的页面 AppSettings、iOS 的 InputAccessoryView、Android 的 BackHandler，以及 isAvailable。
 order: 12.2
 ---
 
@@ -13,6 +13,7 @@ order: 12.2
 | `TabBar` | 系统标签栏 | iOS、Android |
 | [`Haptics`](#haptics) | 设备触感反馈 | iOS、Android、macOS |
 | [`ScreenOrientation`](#screenorientation) | 把屏幕固定在某个方向 | iOS、Android |
+| [`SystemBars`](#systembars) | 内容铺满屏幕时隐藏系统栏 | iOS、Android |
 | [`AppSettings`](#appsettings) | 系统设置里本应用的页面 | iOS、Android |
 | [`InputAccessoryView`](#inputaccessoryview) | 键盘上方的工具栏 | iOS |
 | [`BackHandler`](#backhandler) | 返回键 | Android |
@@ -27,6 +28,7 @@ import {
   InputAccessoryView,
   isAvailable,
   ScreenOrientation,
+  SystemBars,
   TabBar,
 } from "nsh/mobile";
 import type { TabBarItem, TabBarProps } from "nsh/mobile";
@@ -516,4 +518,43 @@ fn player() -> impl IntoElement {
 }
 ```
 
-状态栏在 iOS 和 Android 上都由 `nsh/base` 中[页面和对话框](./nsh-base.md#status-bar)的 `statusBar` 设置。
+## SystemBars
+
+在 iOS 和 Android 上可用；在其他平台上，调用什么也不做。
+
+```ts
+const SystemBars: {
+  hide(): void;
+  show(): void;
+};
+```
+
+内容铺满屏幕时（视频、远程桌面）隐藏四周的系统栏，直到调用 `show()`。
+
+| 成员 | Rust | 说明 |
+|---|---|---|
+| `hide()` | `hide_system_bars()` | Android：隐藏状态栏和导航栏，从边缘滑动时短暂显示。iOS：隐藏状态栏，并在没有触摸时隐藏主屏幕指示条。安全区域随隐藏的内容变化。 |
+| `show()` | `show_system_bars()` | 重新显示，由当前页面和应用决定样子。 |
+
+它属于应用而不是组件，并优先于 `nsh/base` 中[页面和对话框](./nsh-base.md#status-bar)的 `statusBar`（平时状态栏由后者设置）：由某个界面隐藏时，请在 `onCleanup` 里恢复。
+
+```tsx tabs
+import { onCleanup } from "nsh";
+import { SystemBars } from "nsh/mobile";
+
+function Player() {
+  SystemBars.hide();
+  onCleanup(() => SystemBars.show());
+  return <Movie />;
+}
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+fn player() -> impl IntoElement {
+    hide_system_bars();
+    on_cleanup(show_system_bars);
+    movie()
+}
+```

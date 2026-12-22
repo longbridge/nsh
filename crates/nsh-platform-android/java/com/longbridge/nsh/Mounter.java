@@ -101,6 +101,8 @@ final class Mounter {
      */
     private int barStyle = -1;
     private boolean barHidden;
+    /** The navigation bar is hidden too: the app fills the screen ({@code SystemBars.hide}). */
+    private boolean barsHidden;
     /**
      * The activity's system bars are the app's (an app on its own, {@link NshView#ownSystemBars}): their default
      * follows the app's appearance. Embedded in another app's activity, its bars stay the host's until the app asks.
@@ -127,6 +129,7 @@ final class Mounter {
         }
         if (barStyle >= 0 || ownsSystemBars) SystemUi.statusBar(context, style, barHidden, night);
         for (ModalHost m : shownModals) m.systemBars(style, dialogBarHidden(), night);
+        if (barsHidden) navigationBar();
     }
 
     /**
@@ -144,6 +147,13 @@ final class Mounter {
             Decor decor = decor(views.valueAt(i));
             if (decor != null && decor.glass != null) decor.glass.setNight(night);
         }
+    }
+
+    /** Hides the navigation bar, or shows it again, in the windows on top of each other. */
+    private void navigationBar() {
+        android.app.Activity activity = SystemUi.activity(context);
+        if (activity != null) SystemUi.navigationBar(activity.getWindow(), barsHidden);
+        for (ModalHost m : shownModals) m.navigationBar(barsHidden);
     }
 
     /** Dark appearance as shown: the app's, else the system's. */
@@ -3485,6 +3495,7 @@ final class Mounter {
                 shownModals.remove(modal);
                 shownModals.add(modal);
                 modal.statusBar(Math.max(barStyle, 0), dialogBarHidden(), night());
+                if (barsHidden) modal.navigationBar(true);
             } else {
                 modal.dismiss();
                 shownModals.remove(modal);
@@ -4441,12 +4452,16 @@ final class Mounter {
                 int style = b.getInt();
                 boolean hidden = b.getInt() != 0;
                 b.getInt(); // animated: the system animates bar changes
+                boolean bars = b.getInt() != 0;
+                boolean navigation = barsHidden != bars;
                 barStyle = style;
                 barHidden = hidden;
+                barsHidden = bars;
                 // Applied as a page's full screen ends (webFullScreen).
                 if (fullScreenWeb != null) break;
                 SystemUi.statusBar(context, style, hidden, night());
                 for (ModalHost m : shownModals) m.statusBar(style, hidden, night());
+                if (navigation) navigationBar();
                 break;
             }
             case 12: {

@@ -37,6 +37,7 @@ mod picker;
 mod process;
 mod screen_orientation;
 mod storage;
+mod system_bars;
 mod updater;
 mod url_scheme;
 mod websocket;
@@ -119,6 +120,7 @@ pub fn registries() -> &'static [Registry] {
             .module::<android::BackHandler>()
             .module::<haptics::Haptics>()
             .module::<screen_orientation::ScreenOrientation>()
+            .module::<system_bars::SystemBars>()
             .module::<app_settings::AppSettings>();
         let mut os = Registry::runtime("os");
         os.module::<os::Os>();

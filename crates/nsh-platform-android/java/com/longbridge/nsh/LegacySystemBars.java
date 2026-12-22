@@ -70,6 +70,13 @@ final class LegacySystemBars {
         decor.setSystemUiVisibility(decor.getSystemUiVisibility() | flags & mask);
     }
 
+    /** The navigation bar of {@code decor}'s window, hidden or shown (below API 30). */
+    static void navigationBar(View decor, boolean hidden) {
+        int bar = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+        int flags = decor.getSystemUiVisibility();
+        decor.setSystemUiVisibility(hidden ? flags | bar : flags & ~bar);
+    }
+
     /**
      * Hides both bars of {@code root}'s window, a swipe showing them for a moment (below API 30). Returns the flags
      * {@link #restoreBars} puts back.

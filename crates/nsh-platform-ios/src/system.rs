@@ -326,6 +326,11 @@ pub fn prefers_status_bar_hidden() -> bool {
     STATUS_BAR.get().hidden
 }
 
+/// Whether the app fills the screen, for `prefersHomeIndicatorAutoHidden`.
+pub(crate) fn prefers_home_indicator_auto_hidden() -> bool {
+    STATUS_BAR.get().full_screen
+}
+
 /// How status bar changes animate, for `preferredStatusBarUpdateAnimation`.
 pub fn status_bar_animation() -> UIStatusBarAnimation {
     if STATUS_BAR.get().animated {
@@ -343,6 +348,7 @@ pub(crate) fn set_status_bar(config: StatusBarConfig, view: &UIView) {
         let mut controller = window.rootViewController();
         while let Some(c) = controller {
             c.setNeedsStatusBarAppearanceUpdate();
+            c.setNeedsUpdateOfHomeIndicatorAutoHidden();
             controller = c.presentedViewController();
         }
     };

@@ -3102,6 +3102,59 @@ fn a_lock_decides_the_orientations_over_the_page_shown() {
     }
 }
 
+const SYSTEM_BARS: &str = r#"import { mount, View } from "nsh";
+import { SystemBars } from "nsh/mobile";
+
+let hidden = false;
+mount(() => (
+  <View
+    onPress={() => {
+      hidden = !hidden;
+      if (hidden) SystemBars.hide();
+      else SystemBars.show();
+    }}
+  />
+));
+"#;
+
+/// `SystemBars` hides every bar, and gives them back as they were.
+#[test]
+fn an_app_that_fills_the_screen_hides_the_system_bars() {
+    let (engine, rx) = start(SYSTEM_BARS);
+    let bars = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::StatusBar(config),
+        } => Some((config.hidden, config.full_screen)),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let trigger = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the trigger");
+    for expected in [(true, true), (false, false)] {
+        engine
+            .control()
+            .dispatch_event(trigger, EventKind::Press, EventPayload::None);
+        let batches = until(&rx, |batch| {
+            batch.items.iter().any(|item| bars(item).is_some())
+        });
+        let sent: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(bars)
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
+}
+
 const BACK: &str = r#"import { mount, signal, Text } from "nsh";
 import { BackHandler } from "nsh/mobile";
 

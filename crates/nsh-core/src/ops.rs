@@ -3825,6 +3825,10 @@ pub struct StatusBarConfig {
     pub hidden: bool,
     /// Animate the change.
     pub animated: bool,
+    /// The app fills the screen ([`crate::element::hide_system_bars`]): the
+    /// status bar is hidden, and with it Android's navigation bar and iOS's
+    /// home indicator.
+    pub full_screen: bool,
 }
 
 /// A status bar setting: what it sets; the fields it leaves out keep the
