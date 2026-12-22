@@ -119,6 +119,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     private void open() {
         release();
         framed = false;
+        videoWidth = videoHeight = 0;
         posterVisible = posterSource != null;
         showPoster();
         if (source == null) return;
@@ -137,6 +138,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             videoWidth = w;
             videoHeight = h;
             fit();
+            keepAwake();
         });
         p.setOnCompletionListener(mp -> {
             if (mp != player || silenced) return;
@@ -146,7 +148,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
                 mp.start();
             } else {
                 // It stopped: the other apps' audio may play again.
-                updateFocus();
+                playingChanged();
             }
         });
         p.setOnInfoListener((mp, what, extra) -> {
@@ -200,7 +202,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         applySpeed(p);
         removeCallbacks(progress);
         if (!paused) postDelayed(progress, (long) progressInterval);
-        updateFocus();
+        playingChanged();
     }
 
     /** Sets `rate` on a player that plays: setting a speed starts playback. */
@@ -312,7 +314,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             player.release();
             player = null;
         }
-        updateFocus();
+        playingChanged();
     }
 
     /**
@@ -325,6 +327,22 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build();
+    }
+
+    /** The player may have started or stopped. */
+    private void playingChanged() {
+        updateFocus();
+        keepAwake();
+    }
+
+    /**
+     * Keeps the screen on while a picture plays, as {@code VideoView} does and AVPlayer by default: the user watches
+     * it without touching the screen. {@code MediaPlayer} does it itself only for a {@code SurfaceHolder}. The window
+     * heeds a view it shows, so a video on a covered page or in an app in the background keeps nothing on.
+     */
+    private void keepAwake() {
+        MediaPlayer p = player;
+        texture.setKeepScreenOn(p != null && prepared && videoWidth > 0 && p.isPlaying());
     }
 
     /**
@@ -371,6 +389,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             // Lost for a while (a call, a navigation prompt): back on GAIN.
             p.pause();
         }
+        keepAwake();
     }
 
     private void abandonFocus() {
@@ -399,7 +418,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             p.setVolume(0, 0);
             if (p.isPlaying()) p.pause();
         }
-        updateFocus();
+        playingChanged();
     }
 
     void destroy() {
@@ -454,7 +473,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             paused = false;
             removeCallbacks(progress);
             post(progress);
-            updateFocus();
+            playingChanged();
         }
     }
 
@@ -462,7 +481,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     public void pause() {
         if (player != null && prepared) player.pause();
         paused = true;
-        updateFocus();
+        playingChanged();
     }
 
     @Override

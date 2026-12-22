@@ -145,3 +145,4 @@ web; a relative path plays only on the web, as the page's.
   `Info.plist` includes `UIBackgroundModes: ["audio"]` (set through `ios.infoPlist` in `nsh.json` for packaged apps).
   Switching back to `"default"` restores the system's automatic background playback policy.
 - Android plays with MediaPlayer on a TextureView, with a MediaController for `controls`.
+  The screen stays on while a video plays.
