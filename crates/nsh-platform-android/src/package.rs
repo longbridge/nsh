@@ -273,7 +273,19 @@ pub(crate) fn extensions(
         return;
     }
     // Before the engine starts: it may read assets (fonts) at once.
-    let set = env.with_local_frame(4 + dirs.len() as i32, |env| {
+    if let Err(err) = set_asset_dirs(env, host, "useExtensionAssets", &dirs) {
+        log::error!("cannot set the extensions' assets: {err}");
+    }
+}
+
+/// Hands the view the directories of extensions' assets through its `method`.
+pub(crate) fn set_asset_dirs(
+    env: &mut JNIEnv<'_>,
+    host: &crate::host::Host,
+    method: &str,
+    dirs: &[&std::path::Path],
+) -> jni::errors::Result<()> {
+    env.with_local_frame(4 + dirs.len() as i32, |env| {
         let array = env.new_object_array(dirs.len() as i32, "java/lang/String", JObject::null())?;
         for (i, dir) in dirs.iter().enumerate() {
             let dir = env.new_string(dir.to_string_lossy())?;
@@ -281,15 +293,12 @@ pub(crate) fn extensions(
         }
         env.call_method(
             host.view.as_obj(),
-            "useExtensionAssets",
+            method,
             "([Ljava/lang/String;)V",
             &[JValue::Object(&array)],
         )
         .map(drop)
-    });
-    if let Err(err) = set {
-        log::error!("cannot set the extensions' assets: {err}");
-    }
+    })
 }
 
 /// Frees a package that will not run.

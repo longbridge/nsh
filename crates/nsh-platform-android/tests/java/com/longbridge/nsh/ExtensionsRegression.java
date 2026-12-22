@@ -43,25 +43,26 @@ public final class ExtensionsRegression extends Instrumentation {
 
     /** Runs the app in a new surface until its extension's tool and picture show; what the app heard of them. */
     private Object launch(HostActivity host) throws Exception {
-        CompletableFuture<Object> activated = new CompletableFuture<>(), image = new CompletableFuture<>();
+        CompletableFuture<Object> done = new CompletableFuture<>();
         runOnMainSync(() -> {
             if (host.surface != null) host.surface.destroy();
             host.root.removeAllViews();
             host.surface = new NshView(host);
-            host.surface.setErrorListener(message -> activated.completeExceptionally(new AssertionError(message)));
-            host.surface.handle("activated", (data, reply) -> activated.complete(data));
-            host.surface.handle("image", (data, reply) -> image.complete(data));
+            host.surface.setErrorListener(message -> done.completeExceptionally(new AssertionError(message)));
+            host.surface.handle("done", (data, reply) -> done.complete(data));
             host.root.addView(host.surface, new FrameLayout.LayoutParams(-1, -1));
             host.surface.loadAssetBundle("nsh");
         });
-        Map<?, ?> said = (Map<?, ?>) activated.get(10, TimeUnit.SECONDS);
-        require(said.get("label"), "A tool from an extension");
-        require(image.get(10, TimeUnit.SECONDS), "loaded");
+        Map<?, ?> said = (Map<?, ?>) done.get(20, TimeUnit.SECONDS);
+        require(said.get("error"), null);
+        require(said.get("shipped"), "A tool from an extension: 128");
+        require(said.get("installed"), "A tool installed later: 64");
+        require(said.get("upgraded"), "A tool installed later: 32");
         return said;
     }
 
     private static void require(Object actual, Object expected) {
-        if (!expected.equals(actual)) throw new AssertionError("read " + actual + ", expected " + expected);
+        if (!java.util.Objects.equals(actual, expected)) throw new AssertionError("read " + actual + ", expected " + expected);
     }
 
     /** A window open before the surface comes. */

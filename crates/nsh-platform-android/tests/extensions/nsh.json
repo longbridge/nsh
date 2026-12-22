@@ -1,5 +1,5 @@
 {
   "name": "Extensions",
   "id": "com.longbridge.nsh.extensionchecks",
-  "capabilities": { "host": ["activated", "image"] }
+  "capabilities": { "host": ["done"] }
 }
