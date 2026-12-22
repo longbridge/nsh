@@ -2156,14 +2156,14 @@ define_text_view!(
         }
 
         #[unsafe(method(scrollRectToVisible:))]
-        fn scroll_rect_to_visible(&self, rect: NSRect) -> bool {
+        fn scroll_rect_to_visible(&self, rect: NSRect) -> objc2::runtime::Bool {
             if let Some(input) = self.ivars().get().and_then(|cx| cx.input.upgrade()) {
                 match input.insertion_scroll.get() {
                     InsertionScroll::Fitting(height) if rect.origin.y + rect.size.height > height => {
                         input.insertion_scroll.set(InsertionScroll::Deferred);
-                        return false;
+                        return objc2::runtime::Bool::NO;
                     }
-                    InsertionScroll::Deferred => return false,
+                    InsertionScroll::Deferred => return objc2::runtime::Bool::NO,
                     _ => {}
                 }
             }
