@@ -3322,7 +3322,7 @@ final class Mounter {
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
         // A covering image decodes for its view's shape (`CoverDecode.side`), the other modes do not.
-        boolean sameDecode = (mode == 0) == (image.resizeMode == 0);
+        boolean sameDecode = CoverDecode.fills(mode) == CoverDecode.fills(image.resizeMode);
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
         boolean same = sameDecode
@@ -3387,9 +3387,9 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image, int maxPx) {
-        // A covering image fills its box, so it decodes for the box's shape, not just its longer side.
+        // An image that fills its box decodes for the box's shape, not just its longer side.
         Box.Frame f = Box.frame(image);
-        boolean cover = image.resizeMode == 0 && maxPx > 0;
+        boolean cover = CoverDecode.fills(image.resizeMode) && maxPx > 0;
         int coverWidth = cover ? f.right - f.left : 0, coverHeight = cover ? f.bottom - f.top : 0;
         if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
