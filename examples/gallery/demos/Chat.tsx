@@ -544,10 +544,12 @@ export function Chat() {
               const s = scenarios.find((x) => x.id === f().id)!;
               return (
                 <View style={{ width: "47%", flexGrow: 1 }}>
-                  <Appear index={i() + 1}>
-                    <Press onPress={() => play(s.id)} accessibilityLabel={s.chip}>
+                  <Appear index={i() + 1} flex>
+                    <Press onPress={() => play(s.id)} accessibilityLabel={s.chip} style={{ flexGrow: 1 }}>
                       <View
                         style={{
+                          // As tall as its neighbor, whose title may take two lines.
+                          flexGrow: 1,
                           minHeight: 104,
                           padding: 12,
                           gap: 8,
@@ -747,12 +749,13 @@ export function Chat() {
           </View>
         </View>
 
-        {/* Suggestions while the conversation is empty (a terminal lists
-            them in the empty state instead, one per row). */}
-        <If when={!messages().length && !terminal}>
+        {/* While the conversation is empty, the suggestions its cards do not
+            show (the desktop layout lists them all beside it, a terminal in
+            the empty state, one per row). */}
+        <If when={!messages().length && !wide && !terminal}>
           <Scroll horizontal scrollbar={false} keyboardShouldPersistTaps="handled" style={{ flexGrow: 0 }}>
             <View style={{ flexDirection: "row", gap: 8, paddingHorizontal: 16, paddingVertical: 8 }}>
-              <Each of={chips}>
+              <Each of={chips.filter((c) => !featured.some((f) => f.id === c.id))}>
                 {(chip) => (
                   <Press onPress={() => play(chip().id)} hitSlop={4} accessibilityLabel={chip().label}>
                     <View
