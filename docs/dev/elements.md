@@ -851,7 +851,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `"center"` (default), `"end"`; start and end follow the direction above and below); `offset` from the anchor; then
   moved along the side to stay inside the root view's safe area less `margin` (for the main root view's overlays, less
   what the software keyboard covers of its bottom too, placed again as the keyboard moves; or the area the platform
-  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; for any root view,
+  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; GPUI's for a surface embedded
+  in part of its window, the window; for any root view,
   `Core::set_root_overlay_area`: Windows' work area of the window's display, macOS's screen less the menu bar and the
   Dock unless the window is above them, below). An anchored overlay is laid out in
   that area rather than the whole root view, so content wider than it (a paragraph) wraps within it; in a terminal,
@@ -900,7 +901,7 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   terminal grid, which projects every overlay itself): the one thing a platform goes by. Such an overlay stays where it
   is in the tree, its frame in the root view's coordinates, so focus, keys, hit testing and accessibility are its
   window's; only where it is drawn moves (the web's top layer, the desktops' popup windows: `windows.md`, `macos.md`,
-  `linux.md`). A platform that cannot know where its window is (Wayland) gives a room instead
+  `linux.md`; GPUI's deferred layer over its window: `gpui.md`). A platform that cannot know where its window is (Wayland) gives a room instead
   (`Core::set_root_overlay_room(root, size)`): the core lays the overlays out in it, places each on its side of its
   anchor as if nothing were in the way (no flip, no slide), and the platform has the compositor place the popup against
   that anchor and says where it went (`Core::set_overlay_placed(id, origin, placement, size)`); the core takes that origin and
