@@ -296,7 +296,7 @@ they reach, so making one component by name does not keep every part. The `nsh_f
 back end) goes the same way when no code reachable from the other exports (and the part gates that stay) makes a shader view
 or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the function every `shader()`-like
 constructor and `transition_shader` calls, kept by a test in `nsh-core`). A TSX app's runtime has it where the app's
-JS shows a shader, and also where the Rust code of the app's own UI sets does (`web::set_shaders`): in the main module
+JS shows a shader, and also where the Rust code of the app's own UI sets does (`web::place_shader_gate`): in the main module
 when code linked there does, otherwise as a side module loaded before the parts that do, and not at all when nothing
 does. A runtime with every
 component (the website's, the development host's) serves every app.

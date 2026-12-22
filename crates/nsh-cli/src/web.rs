@@ -424,7 +424,7 @@ struct AppSplit<'a> {
 /// anyway, and registers before the app starts.
 ///
 /// In a TSX app's runtime the shader gate also follows the Rust code of the
-/// app's own UI sets, which the plan cannot see ([`set_shaders`]).
+/// app's own UI sets, which the plan cannot see ([`place_shader_gate`]).
 fn app_split<'a>(
     built: &Built,
     plan: &GatePlan,
@@ -485,7 +485,7 @@ fn app_split<'a>(
     let with_shaders = if built.rust_root {
         Vec::new()
     } else {
-        set_shaders(linkable, exports, &mut keep, &mut lazy)?
+        place_shader_gate(linkable, exports, &mut keep, &mut lazy)?
     };
     if !keep.contains(&SHADER_GATE) && !lazy.contains(&SHADER_GATE) {
         keep.retain(|name| !SHADER_CALLBACKS.contains(name));
@@ -508,7 +508,7 @@ fn app_split<'a>(
 ///   code makes only by name): the gate is a side module they are returned
 ///   for, loaded before them;
 /// - none: the gate stays where the JS needs it, or out.
-fn set_shaders<'a>(
+fn place_shader_gate<'a>(
     linkable: &[u8],
     exports: &'a [String],
     keep: &mut Vec<&'a str>,
@@ -1599,10 +1599,9 @@ impl GatePlan {
 /// name, an `import()` of a computed specifier) keeps everything,
 /// so a runtime never lacks what an app needs.
 /// An app's own UI sets (`nsh.json` `"rust"`) keep the gate of each one it
-/// imports ([`ui_set_gate`]).
-/// A shader view
-/// the app's own Rust code mounts, which no import tells, the caller
-/// finds by reading that code (`crate::native_features::RustCodeUse`).
+/// imports ([`ui_set_gate`]). A shader view the app's own Rust code mounts,
+/// which no import tells, the caller finds by reading that code
+/// (`crate::native_features::RustCodeUse`).
 pub(crate) fn linked_gates(uses: Option<&nsh_bundler::NativeUse>) -> Vec<String> {
     linked_gates_of(uses, &described_app_sets())
 }
@@ -1846,7 +1845,7 @@ pub(crate) fn app_sets_of<'a>(
 /// parts it imports from ([`AppSet::gates_of`]), and keeping everything
 /// keeps all of them. A shader view a set's Rust components make, which the
 /// bundle's code never spells, is for the caller to find: a web runtime's
-/// code tells ([`set_shaders`]), and a package for the other platforms
+/// code tells ([`place_shader_gate`]), and a package for the other platforms
 /// reads the app's Rust code (`crate::native_features::RustCodeUse::shader`).
 pub(crate) fn linked_gates_of(
     uses: Option<&nsh_bundler::NativeUse>,
