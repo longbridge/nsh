@@ -1693,21 +1693,7 @@ impl TextEngine for CoreTextEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
-        // The frame typesets the string once, with the framesetter's own
-        // typesetter. Finding where `numberOfLines` cuts it asks the
-        // framesetter for a typesetter ([`Prepared::last_line`]), which
-        // CoreText builds anew, shaping the whole string a second time: a
-        // frame of no more lines than the limit is not cut, and a label
-        // whose value changes (a price in a one-line cell) is measured
-        // with one typesetting instead of two.
-        let framed = prepared.frame_size(width);
-        let within_limit = framed.as_ref().is_some_and(|(frame, _)| {
-            prepared.max_lines == 0
-                // SAFETY: `frame` is a live `CTFrame`.
-                || unsafe { frame.lines().count() } <= prepared.max_lines as CFIndex
-        });
-        let last = (!within_limit && prepared.max_lines > 0)
-            .then(|| prepared.last_line(prepared.max_lines, width));
+        let last = (prepared.max_lines > 0).then(|| prepared.last_line(prepared.max_lines, width));
         // Lines cut by `numberOfLines` are measured by CoreText alone (a
         // frame of them sets its last line apart from the rest), and laying
         // them out typesets all of the text again.
@@ -1716,7 +1702,7 @@ impl TextEngine for CoreTextEngine {
             location: 0,
             length: last.end,
         });
-        let measured = if cut.is_none() { framed } else { None };
+        let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
         let size = match measured {
             Some((frame, mut size)) => {
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
