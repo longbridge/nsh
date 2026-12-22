@@ -649,7 +649,12 @@ impl State {
                 }
                 self.folds_edited(span.first, span.old_count, span.new_count);
             }
-            None => self.relayout(),
+            None => {
+                self.relayout();
+                if let Some(h) = &mut self.highlighter {
+                    h.reset(&self.buffer);
+                }
+            }
         }
         self.tag_reach.adjust(&mut self.diagnostics, changes);
         if let Some(scope) = &mut self.search_scope {
@@ -662,8 +667,8 @@ impl State {
         self.sync_labels();
     }
 
-    /// Lays everything out and highlights again (a new text, font or
-    /// language).
+    /// Lays everything out again (a new text, font or tab size). The
+    /// highlighting stays: it follows the text, not its layout.
     pub(crate) fn relayout(&mut self) {
         // The folds past the text's lines (a new text) go.
         let lines = self.buffer.line_count();
@@ -685,9 +690,6 @@ impl State {
         self.label_widths.clear();
         self.labels_dirty = true;
         self.sync_labels();
-        if let Some(h) = &mut self.highlighter {
-            h.reset(&self.buffer);
-        }
         self.fold_candidates = None;
     }
 
@@ -4606,6 +4608,17 @@ mod tests {
         assert!(mid_content.spans.iter().skip(1).any(|s| s.token.is_some()
             && s.token != Some(Token::Comment)
             && s.font.as_ref() == Some(&menlo)));
+    }
+
+    #[test]
+    fn laying_the_same_text_out_again_keeps_its_tokens() {
+        use crate::editor::EditorToken;
+
+        let mut st = state("ab cd\n");
+        set_line_tokens(&mut st, vec![(0, vec![(0..2, EditorToken::Keyword)])]);
+        st.relayout();
+        let tokens = st.highlighter.as_ref().and_then(|h| h.tokens(0));
+        assert_eq!(tokens.map(<[_]>::len), Some(1));
     }
 
     #[test]
