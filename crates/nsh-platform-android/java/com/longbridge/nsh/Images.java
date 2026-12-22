@@ -63,6 +63,17 @@ final class Images {
         private int owners;
         private long lease;
 
+        /**
+         * Whether its source has more pixels to show {@code side} pixels long (an SVG's shorter side) than it was
+         * decoded with.
+         */
+        boolean coarserThan(int side) {
+            boolean bitmap = content instanceof Bitmap;
+            int w = bitmap ? ((Bitmap) content).getWidth() : ((android.graphics.drawable.Drawable) content).getIntrinsicWidth();
+            int h = bitmap ? ((Bitmap) content).getHeight() : ((android.graphics.drawable.Drawable) content).getIntrinsicHeight();
+            return vector ? Math.min(w, h) < side : Math.max(w, h) < Math.min(side, Math.max(width, height));
+        }
+
         Image retain() {
             if (cacheKey != null) {
                 if (owners == 0) {
