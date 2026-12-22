@@ -3,11 +3,11 @@
 //! ([`decode_animation_op`], as `nsh/animated` encodes them) and JSON
 //! ([`to_json`]).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use nsh_core::{
     Color, Command, EventKind, LayoutAnimation, NodeId, Op, Prop, Style, StyleDecl, StyleError,
-    StylePatch, StyleValue, TransformKind, TransformProperty,
+    StyleKey, StylePatch, StyleValue, TransformKind, TransformProperty,
     animation::{AnimationOp, AnimationProp, Driver, Easing, Extrapolate, MathOp, Operand, Output},
     geometry::{Percentage, Points, point},
     js::{
@@ -15,7 +15,7 @@ use nsh_core::{
         protocol::*,
     },
 };
-use rquickjs::{Array, Atom, Ctx, Exception, Object, Type, Value};
+use rquickjs::{Array, Atom, Ctx, Exception, Object, Type, Value, qjs};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dom::{MAX_ARRAY_ITEMS, MAX_DEPTH};
@@ -755,6 +755,65 @@ impl<'js> StyleEntries<'js> {
     }
 }
 
+/// The style properties the names met so far mean, so that a style set
+/// again on every frame does not read and match each of its names again.
+/// Only names of properties are kept, so there are at most as many as
+/// [`StyleKey`]s.
+#[derive(Default)]
+pub(crate) struct StyleNames {
+    /// By the address of the name's string, which is its atom: one name is
+    /// one string. Each is held (owned), so no other takes its address.
+    keys: RefCell<FxHashMap<usize, (qjs::JSValue, StyleKey)>>,
+}
+
+impl StyleNames {
+    /// The property named `name`, the string of a key's atom, as the
+    /// context of `name` knows it.
+    fn find(name: &rquickjs::String<'_>) -> rquickjs::Result<Option<StyleKey>> {
+        // SAFETY: the context's state, a shared reference to one part of it
+        // that no JS runs under; null in a context without the natives.
+        let names = unsafe {
+            let state = crate::state::state(name.ctx().as_raw().as_ptr());
+            (!state.is_null()).then(|| &(*state).style_names)
+        };
+        match names {
+            Some(names) => names.key(name),
+            None => Self::parse(name),
+        }
+    }
+
+    fn parse(name: &rquickjs::String<'_>) -> rquickjs::Result<Option<StyleKey>> {
+        let text = name.clone().to_cstring()?;
+        Ok(std::str::from_utf8(c_bytes(&text))
+            .ok()
+            .and_then(StyleKey::parse))
+    }
+
+    fn key(&self, name: &rquickjs::String<'_>) -> rquickjs::Result<Option<StyleKey>> {
+        let raw = name.as_value().as_raw();
+        // SAFETY: a live string's address, not read.
+        let at = unsafe { qjs::JS_VALUE_GET_PTR(raw) } as usize;
+        if let Some((_, key)) = self.keys.borrow().get(&at) {
+            return Ok(Some(*key));
+        }
+        let key = Self::parse(name)?;
+        if let Some(key) = key {
+            // SAFETY: a live string; the reference taken goes in `free_all`.
+            let held = unsafe { qjs::JS_DupValue(name.ctx().as_raw().as_ptr(), raw) };
+            self.keys.borrow_mut().insert(at, (held, key));
+        }
+        Ok(key)
+    }
+
+    /// Frees the names held, as the context goes.
+    pub(crate) fn free_all(&mut self, cx: *mut qjs::JSContext) {
+        for (_, (name, _)) in self.keys.take() {
+            // SAFETY: the reference `key` took; no JS runs from here on.
+            unsafe { qjs::JS_FreeValue(cx, name) };
+        }
+    }
+}
+
 /// The properties of a style: an object, or (React Native style) an array
 /// of styles, possibly nested, merged left to right; falsy entries are
 /// skipped. A property set by a later style replaces it whole. The arrays
@@ -786,7 +845,9 @@ fn style_entries<'js>(
         // read (a style of one object, or an array's first) are not
         // looked up.
         let first = out.list.is_empty();
-        for prop in obj.props::<Atom<'js>, Value<'js>>() {
+        let props = obj.props::<Atom<'js>, Value<'js>>();
+        out.list.reserve(props.len());
+        for prop in props {
             let (key, value) = prop?;
             if first {
                 out.push(key, value);
@@ -808,17 +869,36 @@ fn decode_style<'js>(
     budget: &mut u32,
     mut animated: Option<&mut Vec<Value<'js>>>,
 ) -> rquickjs::Result<StylePatch> {
-    let mut patch = StylePatch::default();
+    let mut patch = StylePatch::__with_capacity(entries.len());
     for (key, value) in entries {
         // `undefined` sets nothing (`color: active ? c : undefined`): the
         // class's value, or the default, stays, as in a spread object.
         if value.is_undefined() {
             continue;
         }
+        let text = key.to_js_string()?;
+        // Most values are numbers and strings, which every property takes
+        // the same way: only the others need the key's text.
+        if matches!(value.type_of(), Type::Int | Type::Float | Type::String)
+            && let Some(key) = StyleNames::find(&text)?
+        {
+            let string;
+            let v = match value.as_number() {
+                Some(n) => StyleValue::Number(n as f32),
+                None => {
+                    string = value.into_string().expect("string").to_cstring()?;
+                    StyleValue::Str(utf8(&string)?)
+                }
+            };
+            if patch.__set_key(style, key, v).is_err() {
+                warnings.warn(format!("invalid value for style `{}`: {v:?}", key.name()));
+            }
+            continue;
+        }
         // The key's text, borrowed: all of it (a NUL is part of the
         // name), invalid UTF-8 (a lone surrogate) read as U+FFFD, a name
         // no property has.
-        let text = key.to_js_string()?.to_cstring()?;
+        let text = text.to_cstring()?;
         let name = String::from_utf8_lossy(c_bytes(&text));
         let key: &str = &name;
         if (key == "boxShadow" || key == "textShadow")
@@ -1939,6 +2019,78 @@ mod tests {
             style("[{ borderTopWidth: 5 }, { padding: 4, borderWidth: 2 }]"),
             longhand_last
         );
+    }
+
+    #[test]
+    fn a_style_name_is_held_once_however_often_it_is_set() {
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        cx.with(|cx| {
+            let mut names = StyleNames::default();
+            for i in 0..100 {
+                // New objects, their keys made from new strings.
+                let style: Value = cx
+                    .eval(format!(
+                        "({{ ['le' + 'ft']: {i}, color: 'red', x{i}: 1, 7: 1 }})"
+                    ))
+                    .unwrap();
+                let mut entries = StyleEntries::default();
+                style_entries(&style, &mut entries, 0, &mut { MAX_ARRAY_ITEMS }).unwrap();
+                let keys: Vec<Option<StyleKey>> = entries
+                    .list
+                    .iter()
+                    .map(|(name, _)| names.key(&name.to_js_string().unwrap()).unwrap())
+                    .collect();
+                // An index comes first; what is no property is not kept.
+                assert_eq!(
+                    keys,
+                    [None, Some(StyleKey::Left), Some(StyleKey::Color), None]
+                );
+                assert_eq!(names.keys.borrow().len(), 2);
+            }
+            names.free_all(cx.as_raw().as_ptr());
+        });
+    }
+
+    #[test]
+    fn a_host_decodes_styles_set_again_as_the_first_time() {
+        let host = crate::Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.styles = [
+                { left: 1.5, color: "red", margin: 4, marginTop: 2, translate: "3px 4px" },
+                [{ opacity: 0.5, left: 3 }, { left: "10%", display: "flex" }],
+            ];
+            "#,
+        )
+        .unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host's live context.
+            let cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new(raw).unwrap()) };
+            for i in 0..2 {
+                let value: Value = cx.eval(format!("styles[{i}]")).unwrap();
+                let source: String = cx.eval(format!("JSON.stringify(styles[{i}])")).unwrap();
+                for _ in 0..3 {
+                    let mut warnings = Warnings::deferred();
+                    let (_, patch, _) = decode_style_prop(&value, &mut warnings).unwrap();
+                    // [`style`] decodes in a context that keeps no names.
+                    assert_eq!(patch, style(&source));
+                    assert_eq!(warnings.deferred.unwrap(), Vec::<String>::new());
+                }
+            }
+            let bad: Value = cx.eval("({ left: 'wide', nope: 1 })").unwrap();
+            for _ in 0..2 {
+                let mut warnings = Warnings::deferred();
+                decode_style_prop(&bad, &mut warnings).unwrap();
+                assert_eq!(
+                    warnings.deferred.unwrap(),
+                    [
+                        "invalid value for style `left`: Str(\"wide\")",
+                        "unsupported style property `nope`"
+                    ]
+                );
+            }
+        });
     }
 
     #[test]

@@ -3153,17 +3153,23 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
 /// Runs the engine's loop until it stops.
 #[cfg(not(target_arch = "wasm32"))]
 fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>) {
+    // `recv` spins and yields for a while before each wait, for a message
+    // that comes within microseconds. The next one here is a display frame
+    // or a timer away, milliseconds: an app animating from JS spent a third
+    // of this thread's time on it. A select of one channel waits at once.
+    let mut select = crossbeam_channel::Select::new_biased();
+    select.recv(rx);
     loop {
-        let message = match driver.deadline() {
-            Some(deadline) => match rx.recv_deadline(deadline) {
-                Ok(message) => Some(message),
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
-            },
-            None => match rx.recv() {
-                Ok(message) => Some(message),
-                Err(_) => return,
-            },
+        let selected = match driver.deadline() {
+            Some(deadline) => select.select_deadline(deadline).ok(),
+            None => Some(select.select()),
+        };
+        let message = match selected.map(|selected| selected.recv(rx)) {
+            Some(Ok(message)) => Some(message),
+            // Disconnected.
+            Some(Err(_)) => return,
+            // The deadline passed.
+            None => None,
         };
         let running = with_autorelease_pool(|| {
             let started = driver.state.perf.is_some().then(Instant::now);

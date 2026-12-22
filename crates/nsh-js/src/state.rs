@@ -21,6 +21,7 @@ use crate::{
 pub(crate) struct State {
     pub(crate) graph: Graph,
     pub(crate) dom: Dom,
+    pub(crate) style_names: crate::protocol::StyleNames,
     pub(crate) env: Env,
     /// `nsh/i18n`: the app's translations.
     pub(crate) i18n: crate::i18n::I18n,
@@ -88,6 +89,7 @@ pub(crate) fn install(
         let state = Box::into_raw(Box::new(State {
             graph,
             dom,
+            style_names: Default::default(),
             env: Env::default(),
             i18n: Default::default(),
             components: Components::default(),
@@ -155,6 +157,7 @@ pub(crate) fn uninstall(cx: &Ctx<'_>) {
         state.components.free_all(raw);
         state.env.free_all(raw);
         state.dom.free_all(raw);
+        state.style_names.free_all(raw);
         crate::reactive::free_all(&mut state.graph, raw);
     }
 }

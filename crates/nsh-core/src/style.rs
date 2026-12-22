@@ -3040,6 +3040,25 @@ impl StylePatch {
         value: StyleValue<'_>,
     ) -> Result<(), StyleError> {
         let key = StyleKey::parse(key).ok_or(StyleError::UnknownProperty)?;
+        self.__set_key(style, key, value)
+    }
+
+    /// An empty patch with room for `n` declarations.
+    #[doc(hidden)]
+    pub fn __with_capacity(n: usize) -> Self {
+        StylePatch {
+            decls: Vec::with_capacity(n),
+        }
+    }
+
+    /// [`Self::set`] of a property whose name was read before.
+    #[doc(hidden)]
+    pub fn __set_key(
+        &mut self,
+        style: &mut Style,
+        key: StyleKey,
+        value: StyleValue<'_>,
+    ) -> Result<(), StyleError> {
         if matches!(value, StyleValue::Null) && self.has_shorthand_of(key) {
             return Ok(());
         }
