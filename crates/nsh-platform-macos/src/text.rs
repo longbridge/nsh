@@ -55,8 +55,8 @@ use objc2_quartz_core::CAShapeLayer;
 mod raster;
 
 pub(crate) use raster::{
-    Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, prerender,
-    trim_idle as trim_raster_pool,
+    Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, compact as compact_rasters,
+    prerender, trim_idle as trim_raster_pool,
 };
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features.
