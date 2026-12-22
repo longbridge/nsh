@@ -3409,8 +3409,9 @@ fn retag_in_place_preserves_order_and_avoids_shifts() {
 
 /// What the first commit mounts and reports for node 3 in a row, a `tag`:
 /// made one, or a view that becomes one in the same batch. `rare`: it has
-/// set one of the properties few nodes set before.
-fn mounted_as(tag: Tag, retagged: bool, rare: bool) -> (Vec<String>, String) {
+/// set one of the properties few nodes set before. `rtl`: the row lays out
+/// from right to left.
+fn mounted_as(tag: Tag, retagged: bool, rare: bool, rtl: bool) -> (Vec<String>, String) {
     let mut c = core();
     c.set_environment(crate::element::Environment {
         web_views: false,
@@ -3423,7 +3424,16 @@ fn mounted_as(tag: Tag, retagged: bool, rare: bool) -> (Vec<String>, String) {
                 id: 2,
                 tag: Tag::View,
             },
-            style_op(2, &[("height", StyleValue::Number(50.0))]),
+            style_op(
+                2,
+                &[
+                    ("height", StyleValue::Number(50.0)),
+                    (
+                        "direction",
+                        StyleValue::Str(if rtl { "rtl" } else { "ltr" }),
+                    ),
+                ],
+            ),
             Op::Insert {
                 parent: ROOT_ID,
                 child: 2,
@@ -3523,11 +3533,12 @@ fn a_retagged_view_mounts_what_a_node_made_of_its_kind_does() {
         Tag::ScreenTransition,
         Tag::GpuView,
     ] {
-        for rare in [false, true] {
-            let (made, retagged) = (mounted_as(tag, false, rare), mounted_as(tag, true, rare));
+        for (rare, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+            let made = mounted_as(tag, false, rare, rtl);
+            let retagged = mounted_as(tag, true, rare, rtl);
             if made != retagged {
                 differ.push(format!(
-                    "{tag:?} (rare: {rare})\n  made:     {made:?}\n  retagged: {retagged:?}"
+                    "{tag:?} (rare: {rare}, rtl: {rtl})\n  made:     {made:?}\n  retagged: {retagged:?}"
                 ));
             }
         }

@@ -101,8 +101,10 @@ impl<M: TextEngine> Core<M> {
             .role = role;
         let layout = node.layout.expect("a shader has a layout");
         // A screen's effect takes no space: the surface is its box. A style
-        // set on the view it was before stands, as one set after would.
-        let unstyled = crate::style::unstyled_layout();
+        // set on the view it was before stands, as one set after would; the
+        // direction is its parent's, not a style.
+        let mut unstyled = crate::style::unstyled_layout();
+        unstyled.direction = self.layout.style(layout).direction;
         if matches!(role, R::Screen | R::ScreenTransition) && *self.layout.style(layout) == unstyled
         {
             let mut style = unstyled;
