@@ -8,14 +8,15 @@
 //! Also checked: removing and restoring the mask image, a container that
 //! appears (a clip path) while a mask image is set and stays after it goes
 //! (it must not keep the old gradient as its own mask), a view with both
-//! effects, and a text view, which always masks its corners.
+//! effects, a polygon clip path whose fill rule changes, and a text view,
+//! which always masks its corners.
 
 use std::{
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
-use nsh_core::{ClipInset, GlassEffect, prelude::*};
+use nsh_core::{ClipInset, ClipPath, GlassEffect, canvas::FillRule, prelude::*};
 use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::AnyClass},
@@ -55,6 +56,21 @@ fn boxed() -> View {
         .child(view().size_full().bg(rgb(0xff0000)))
 }
 
+/// The box with a second square 20 points inside it, both clockwise:
+/// `EvenOdd` leaves the inner one out.
+fn frame(rule: FillRule) -> ClipPath {
+    let square = |inset: f32| {
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)].map(|(x, y)| {
+            let offset = |f: f32| px(inset * (1.0 - 2.0 * f));
+            (
+                point(percentage(x), percentage(y)),
+                point(offset(x), offset(y)),
+            )
+        })
+    };
+    ClipPath::polygon(rule, square(0.0).into_iter().chain(square(20.0)))
+}
+
 #[component]
 fn Scene() -> impl IntoElement {
     let phase = signal(0u32);
@@ -77,6 +93,22 @@ fn Scene() -> impl IntoElement {
                 .glass_effect(GlassEffect::Regular)
                 .rounded_tl(px(18.0))
                 .rounded_br(px(9.0)),
+        )
+        // A polygon: phase 1 changes only its fill rule.
+        .child(
+            view()
+                .test_id("hole")
+                .absolute()
+                .w(px(WIDTH as f32))
+                .h(px(HEIGHT as f32))
+                .clip_path(move || {
+                    frame(if phase.get() == 0 {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    })
+                })
+                .child(view().size_full().bg(rgb(0xff0000))),
         )
         // A fixed mask image.
         .child(
@@ -289,6 +321,12 @@ pub(super) fn run() {
     }
     step(&root, 0);
 
+    // The polygon's hole shows nothing, its rim shows the child.
+    let hole = layer_of(&root, "hole");
+    let (rim, middle) = ((10, HEIGHT / 2), (WIDTH / 2, HEIGHT / 2));
+    let red = red_at(&hole, &[rim, middle]);
+    assert!(red[0] > 200 && red[1] < 20, "hole, evenodd: red {red:?}");
+
     // A mask image: the layer's mask is the corner shape, with the gradient
     // as its mask, rather than the bare gradient.
     let faded = layer_of(&root, "faded");
@@ -307,6 +345,8 @@ pub(super) fn run() {
     assert_corner_clips(&toggle, "toggle, on");
     assert_fade(&toggle, true, "toggle, on");
     step(&root, 1);
+    let red = red_at(&hole, &[rim, middle]);
+    assert!(red[0] > 200 && red[1] > 200, "hole, nonzero: red {red:?}");
     let (mask, inner) = chain(&toggle);
     assert!(
         mask.is_some(),

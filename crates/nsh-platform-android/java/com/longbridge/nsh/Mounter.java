@@ -1763,7 +1763,14 @@ final class Mounter {
         }
         if (v instanceof ImageBox) ((ImageBox) v).setTint(hasTint ? tint : 0);
         applyDynamic(v, d);
-        if (from != null) transition(v, id, decor, from, d, fx);
+        if (from != null) {
+            transition(v, id, decor, from, d, fx);
+        } else {
+            // One still running would write its shape's numbers under the
+            // kind of clip path just set.
+            ValueAnimator running = transitions.get(id);
+            if (running != null) running.cancel();
+        }
         if (keyframesChanged) keyframes(v, id, fx);
         Decor.owner(v).invalidate();
     }
