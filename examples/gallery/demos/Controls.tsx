@@ -2083,11 +2083,11 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 height: pointer ? 46 : 56,
                 borderRadius: radius.control,
                 borderWidth: 1,
-                borderColor: open() ? colors.faint : colors.border,
-                backgroundColor: colors.raised,
+                borderColor: open() ? colors.faint : colors.fieldBorder,
+                backgroundColor: colors.field,
                 // Room for the date picker's ` ▾ ` over the field's end in the terminal.
                 paddingEnd: terminal ? 3 * TERMINAL_COLUMN : 0,
-                ...finish.raised,
+                ...finish.field,
                 transitionProperty: "border-color",
                 transitionDuration: reduceMotion() ? 0 : 120,
               }}
