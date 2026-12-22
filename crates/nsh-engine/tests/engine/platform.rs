@@ -1654,9 +1654,13 @@ fn rust_components_in_js_windows_read_their_window() {
     assert!(!seen.iter().any(|t| t.starts_with("main ")), "{seen:?}");
 }
 
+/// A window an app opened: its id, its root node and what it set
+/// `close_on_press` to.
+type OpenedWindow = (String, nsh_core::NodeId, Option<bool>);
+
 /// Starts `app`, whose windows each show a `ClosePresses` and count the
 /// close presses their JS listener hears (`js <window id> <count>`), and
-/// gives the windows' nodes by id with what each set `close_on_press` to.
+/// gives the windows.
 /// `ready` is the text that shows last.
 fn windows_hearing_close_presses(
     app: &str,
@@ -1664,7 +1668,7 @@ fn windows_hearing_close_presses(
 ) -> (
     Engine,
     crossbeam_channel::Receiver<nsh_core::MountBatch>,
-    Vec<(String, nsh_core::NodeId, Option<bool>)>,
+    Vec<OpenedWindow>,
 ) {
     use nsh_core::desktop::DesktopCommand;
     let (engine, rx) = crate::components::start_with(
@@ -1677,7 +1681,7 @@ fn windows_hearing_close_presses(
         None,
         None,
     );
-    let mut windows: Vec<(String, nsh_core::NodeId, Option<bool>)> = Vec::new();
+    let mut windows: Vec<OpenedWindow> = Vec::new();
     let mut shown = false;
     for b in crate::components::until(&rx, |_| false) {
         shown |= crate::components::shows(&b, ready);
