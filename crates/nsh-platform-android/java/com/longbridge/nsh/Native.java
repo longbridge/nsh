@@ -148,9 +148,10 @@ final class Native {
 
     /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
-     * not on disk), each in a directory named by its id.
+     * not on disk), each in a directory named by its id. {@code making}: the Rust {@code AppView} that makes the view,
+     * whose options it takes (0: none).
      */
-    static native long create(NshView view, float density, boolean trace, String dataDir, String cacheDir);
+    static native long create(NshView view, float density, boolean trace, String dataDir, String cacheDir, long making);
 
     static native void destroy(long handle);
 

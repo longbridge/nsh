@@ -139,9 +139,13 @@ pub(crate) struct Host {
 
 impl Host {
     /// The display's density: pixels per point.
-    #[cfg(feature = "dev")]
     pub(crate) fn density(&self) -> f32 {
         self.density.get()
+    }
+
+    /// The channel with the apps this surface runs.
+    pub(crate) fn channel(&self) -> nsh_engine::HostChannel {
+        self.host.clone()
     }
 
     /// Whether the native animation graph runs an animation that ends by
@@ -194,7 +198,7 @@ impl Host {
     /// The embedding app's theme overrides (`None`: the app's own theme):
     /// sent to the running app at once, and to every app loaded later
     /// before its first frame.
-    fn set_host_tokens(&self, tokens: Option<nsh_engine::Tokens>) {
+    pub(crate) fn set_host_tokens(&self, tokens: Option<nsh_engine::Tokens>) {
         *self.host_tokens.lock().expect("tokens") = tokens.clone();
         if let Some(control) = self.control() {
             control.set_tokens(tokens);
@@ -721,7 +725,14 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
     trace: jboolean,
     support_dir: JString<'_>,
     cache_dir: JString<'_>,
+    making: jlong,
 ) -> jlong {
+    // SAFETY: 0, or the `Making` on the stack of the `AppView::new` that is
+    // making this view, on this thread, until its constructor returns.
+    let mut making = unsafe { (making as *mut crate::view::Making).as_mut() };
+    let options = making.as_mut().and_then(|making| making.options.take());
+    let of_rust = options.is_some();
+    let options = options.unwrap_or_default();
     crate::context::init(&mut env, &view);
     #[cfg(feature = "websocket")]
     init_tls_verifier(&mut env, &view);
@@ -732,6 +743,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         .get_string(&support_dir)
         .ok()
         .map(|dir| std::path::PathBuf::from(String::from(dir)));
+    let support_dir = options.support_dir.or(support_dir);
     let cache_dir = (!cache_dir.is_null())
         .then(|| env.get_string(&cache_dir).ok())
         .flatten()
@@ -748,7 +760,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
     let host = Arc::new(Host {
         view,
         density: Density::new(density),
-        trace: trace != 0,
+        trace: trace != 0 || options.trace,
         engine: Mutex::new(None),
         web_generation: AtomicU64::new(0),
         answers: Mutex::new(None),
@@ -780,23 +792,25 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         ui: Mutex::new(ui),
         gpu_views: Mutex::default(),
         epoch: Instant::now(),
-        granted: Mutex::new(None),
-        limits: Mutex::new(nsh_engine::Limits::default()),
-        content_culling: AtomicBool::new(true),
-        runtime: Mutex::new(None),
+        granted: Mutex::new(options.granted),
+        limits: Mutex::new(options.limits),
+        content_culling: AtomicBool::new(options.content_culling),
+        runtime: Mutex::new(options.runtime),
         support_dir,
-        storage: Mutex::new(None),
+        storage: Mutex::new(options.storage),
         access: Mutex::new(Arc::default()),
         host_tokens: Mutex::new(None),
         early_events: Mutex::default(),
         fonts: Mutex::new(Vec::new()),
         inline_images: Mutex::default(),
         flattener: Arc::default(),
-        cache: Mutex::default(),
+        cache: Mutex::new(options.cache),
         system_cache_dir: cache_dir,
         image_cache: Mutex::new(None),
-        host: nsh_engine::HostChannel::new(),
-        components: Mutex::new(crate::component::HostComponents::new()),
+        host: options.host,
+        components: Mutex::new(crate::component::HostComponents::new(
+            of_rust.then_some(options.components),
+        )),
         keymap: Mutex::default(),
         wheel: Mutex::default(),
         fps: Mutex::new(None),
@@ -805,6 +819,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         #[cfg(feature = "dev")]
         test_model: Mutex::new(None),
     });
+    if let Some(making) = making {
+        making.host = Some(host.clone());
+    }
     Box::into_raw(Box::new(host)) as jlong
 }
 
