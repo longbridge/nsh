@@ -2201,7 +2201,7 @@ mod tests {
         mod hidden_preedit {
             use std::cell::Cell;
 
-            use gtk4::{gdk, glib, prelude::*, subclass::prelude::*};
+            use gtk4::{gdk, glib, subclass::prelude::*};
 
             #[derive(Default)]
             pub(super) struct Imp {
