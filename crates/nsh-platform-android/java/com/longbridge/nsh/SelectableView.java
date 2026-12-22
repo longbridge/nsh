@@ -21,7 +21,7 @@ import android.view.ViewGroup;
  * the selection; the handles ({@link SelectionHandle}) move its ends, each
  * change with the text handles' tick; the floating toolbar copies,
  * selects all or shares; a touch elsewhere ends it. One selection per
- * surface: a text's own ({@link TextBox}) or an area's.
+ * surface. A `selectable` text outside an area is an area of one text.
  */
 final class SelectableView implements SelectionHandle.Owner {
     // `nativeGesture`'s kinds (`selectable_view.rs`).
@@ -251,13 +251,15 @@ final class SelectableView implements SelectionHandle.Owner {
         if (texts.isEmpty()) return false;
         if (handle == 0) handle = nativeCreate();
         nativeSetTexts(handle, this, contents(), keys(), continues(), frames(), chromeTexts(), chromeFrames());
-        if (mounter.selectedText != null) mounter.selectedText.clearSelection();
         if (mounter.selectedArea != null && mounter.selectedArea != this) mounter.selectedArea.clear();
         mounter.selectedArea = this;
         mounter.keepSelection();
         mounter.updateBack();
-        observer = view.getViewTreeObserver();
-        observer.addOnPreDrawListener(follow);
+        // A long press while there is a selection starts another one: it is followed already.
+        if (observer == null) {
+            observer = view.getViewTreeObserver();
+            observer.addOnPreDrawListener(follow);
+        }
         return true;
     }
 
