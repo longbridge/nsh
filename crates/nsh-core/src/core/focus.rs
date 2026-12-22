@@ -294,7 +294,9 @@ impl<M: TextEngine> Core<M> {
     /// is not focusable yet (a group's next stop, until the group hears that
     /// the one before left). The commands keep their order, and the later
     /// props stay: the views they name (`Accessibility::controls`) may be made
-    /// only after the focus.
+    /// only after the focus. The copy names such a view too early, so a
+    /// platform looks it up when the batch is done or when asked, and skips
+    /// one that is not there.
     pub(super) fn ready_focused(&mut self) {
         let mut at = 0;
         while let Some(item) = self.mount.get(at) {
