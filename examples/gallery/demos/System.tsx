@@ -315,7 +315,7 @@ function FramesAndTimers() {
         <Caption label="Share of 120 fps" note={running() ? `${Math.round((fps() / 120) * 100)}%` : "–"} />
         <Meter value={running() ? fps() / 120 : 0} tone="up" marker={0.5} />
       </View>
-      <Button label={running() ? "Stop counting frames" : "Count frames"} icon={running() ? "pause" : "play"} onPress={toggle} />
+      <Button variant="secondary" label={running() ? "Stop counting frames" : "Count frames"} icon={running() ? "pause" : "play"} onPress={toggle} />
       <Row>
         <View style={{ flex: 1, gap: 2 }}>
           <Text style={{ fontSize: 15, color: colors.text }}>Performance monitor</Text>

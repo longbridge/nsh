@@ -770,7 +770,7 @@ export function EditorDemo() {
                 {tab.panel === "editor" ? fileOf(language()) : `Problems ${problems().length}`}
               </Text>
               <If when={tab.active}>
-                <View style={{ pointerEvents: "none" }} class="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-brand" />
+                <View style={{ pointerEvents: "none" }} class="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-foreground" />
               </If>
             </View>
           )}
