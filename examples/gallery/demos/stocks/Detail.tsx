@@ -278,7 +278,8 @@ function Ranges(props: { market: Market; stock: Stock }) {
           cx.stroke();
           cx.fillStyle = colors.accent;
           cx.textAlign = "center";
-          cx.fillText(`last ${price(q.last, props.stock)}`, Math.max(30, Math.min(width - 30, X(q.last))), bottom + 10);
+          // No figure: drawn once a second, it would disagree with the live price above.
+          cx.fillText("last", Math.max(12, Math.min(width - 12, X(q.last))), bottom + 10);
         }}
       />
     </Block>
