@@ -614,6 +614,12 @@ Things that were found the hard way. Read the section of the area you change bef
   return early on an unchanged value, `setCameraDistance` does not: it invalidates the view on every call. Animated
   values and transitions write a view's whole transform each frame, so `Mounter.setPerspective` sets it only when it
   moves (it was a fifth of the UI thread's time on the gallery's Animations demo).
+- **Android, ripples without bounds need a background above them**: a `RippleDrawable` with no mask is drawn past its
+  view, by projecting its render node onto the nearest background above it. Boxes, texts and images draw their
+  decoration themselves, without a `View` background (`Decor.decorate`), so such a ripple would land on a view further
+  up, under the fill of the box it is in. `Decor.UNBOUNDED_RIPPLE` gives the nearest one above the ripple its
+  background back, and a box that holds native views keeps its own, for their ripples. What a view shows under its
+  content is `Decor.under(view)`, not `getBackground()`.
 - **Android, transforms animated every frame and accessibility**: View's transform setters report a subtree change to
   accessibility whenever the value moves, so a transform set every frame keeps a screen reader receiving content
   changes (and `uiautomator dump` never finds the window idle) for as long as a spinner turns. The platform's own

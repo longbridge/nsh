@@ -29,7 +29,10 @@ final class ImageBox extends View implements Node {
     // children, only inside it (`Decor.drawClipped`, `Decor.clipsOut`).
     @Override
     public void draw(android.graphics.Canvas canvas) {
-        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+        decor.drawClipped(canvas, this, () -> {
+            decor.drawUnder(canvas, this);
+            super.draw(canvas);
+        });
     }
 
     /** `pointerEvents` (`Box`'s codes): none and box-none let touches through to the views below (#6144). */
@@ -107,7 +110,7 @@ final class ImageBox extends View implements Node {
         this.callback = callback;
         this.placeholderCallback = placeholderCallback;
         decor.bordersAbove = true;
-        setBackground(decor);
+        decor.decorate(this);
     }
 
     Mounter mounter;
@@ -312,7 +315,7 @@ final class ImageBox extends View implements Node {
 
     @Override
     protected boolean verifyDrawable(Drawable who) {
-        return (current != null && who == current.content) || super.verifyDrawable(who);
+        return who == decor || (current != null && who == current.content) || super.verifyDrawable(who);
     }
 
     @Override
