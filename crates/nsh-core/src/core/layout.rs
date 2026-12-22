@@ -927,14 +927,7 @@ impl<M: TextEngine> Core<M> {
     /// one by one as the layout reaches each. Texts with a layout already
     /// or far from the screen (estimated, `cull.rs`) are left to the
     /// layout, which may not need to prepare them.
-    ///
-    /// A text takes the typesetting state an equal text of this commit
-    /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
-    /// still to be prepared make one request, and share the state the
-    /// batch returns for it.
     pub(super) fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
-        /// Below this many, the batch costs more than it saves.
-        const MIN_BATCH: usize = 8;
         let mut found = Vec::new();
         for &root in roots {
             self.layout.each_dirty_context(root, |node, cx| {
@@ -952,6 +945,19 @@ impl<M: TextEngine> Core<M> {
         // Nested boundaries reach a text twice.
         found.sort_unstable_by_key(|&node| u64::from(node));
         found.dedup();
+        self.prepare_texts(found);
+    }
+
+    /// Prepares `found`, distinct text blocks about to be measured, as one
+    /// batch, unless they are few: those are prepared as they are measured.
+    ///
+    /// A text takes the typesetting state an equal text of this commit
+    /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
+    /// still to be prepared make one request, and share the state the
+    /// batch returns for it.
+    pub(super) fn prepare_texts(&mut self, found: Vec<LayoutId>) {
+        /// Below this many, the batch costs more than it saves.
+        const MIN_BATCH: usize = 8;
         if found.len() < MIN_BATCH {
             return;
         }
