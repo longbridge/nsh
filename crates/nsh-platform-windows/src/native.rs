@@ -370,6 +370,10 @@ pub struct Pointer {
     pub ctrl: bool,
     /// Alt held.
     pub alt: bool,
+    /// The contact: fingers down at the same time have ids of their own.
+    pub id: u32,
+    /// A finger rather than the mouse or a pen.
+    pub touch: bool,
 }
 
 impl Pointer {
@@ -394,6 +398,8 @@ impl Pointer {
             shift: event.modifiers.shift,
             ctrl: event.modifiers.ctrl,
             alt: event.modifiers.alt,
+            id: event.pointer,
+            touch: event.touch,
         }
     }
 }
