@@ -3,7 +3,7 @@ import { createAnimatedValue } from "nsh";
 import { Dialog, NavPage } from "nsh/base";
 import { safeAreaInsets } from "nsh";
 import { Icon } from "../../icons";
-import { backdrop, Button, colors, finish, header, PageHeader, Press, Sheet, Stat, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
+import { backdrop, Button, colors, finish, header, hovered, PageHeader, Press, radius, Sheet, Stat, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
 import { Depth, OrderBook } from "./Book";
 import { Chart } from "./Chart";
 import { compact, type Market, percent, price, sectors, type Stock, signed, time, toneOf } from "./market";
@@ -167,7 +167,8 @@ function Quote(props: { market: Market; stock: Stock; code?: boolean; onTrade?: 
             role="button"
             accessibilityLabel={more() ? "Fewer figures" : "More figures"}
             hitSlop={8}
-            style={{ width: 28, height: 28, marginTop: 6, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.raised }}
+            style={{ width: 28, height: 28, marginTop: 6, borderRadius: radius.control, borderCurve: "continuous", alignItems: "center", justifyContent: "center" }}
+            hoverStyle={hovered()}
           >
             <Icon name={more() ? "chevron-up" : "chevron-down"} size={16} tint={colors.muted} />
           </Press>
