@@ -1277,10 +1277,13 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         }
     };
     // The hovered row's parts stay on it as the rows or the scales change
-    // (at once: a domain's move carries them with the marks). Over a
-    // radial mark or across, they follow the pointer instead.
+    // (at once: a domain's move carries them with the marks). If the row is
+    // gone or no longer placed, clear the hover so callers and overlays do not
+    // stay pinned to a stale out-of-range index.
     effect(move || {
+        let len = data.with(|rows| rows.len());
         rows_at.with(|_| ());
+        hits.with(|_| ());
         marks.with(|all| {
             for mark in all {
                 let _ = mark.points.try_get();
@@ -1289,13 +1292,18 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         let Some(index) = hovered.get_untracked() else {
             return;
         };
-        if hover_axis.get_untracked() != Axis::X || hits.with_untracked(|all| !all.is_empty()) {
+        let is_radial = hits.with_untracked(|all| !all.is_empty());
+        let at = rows_at
+            .with_untracked(|rows| rows.get(index as usize).copied())
+            .filter(|at| at.is_finite());
+        if (index as usize) >= len || (!is_radial && at.is_none()) {
+            untracked(move || follow(None, None, keyed.get()));
             return;
         }
-        let Some(at) = rows_at
-            .with_untracked(|rows| rows.get(index as usize).copied())
-            .filter(|at| at.is_finite())
-        else {
+        if hover_axis.get_untracked() != Axis::X || is_radial {
+            return;
+        }
+        let Some(at) = at else {
             return;
         };
         place.row_at(at);
@@ -1310,10 +1318,27 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         });
     });
     let interactive = props.interactive;
+    let root_ref = element_ref();
     // The keyboard (`keys.rs`): the same hover, a row at a time, while the
     // plot has the focus.
     let focused = signal(false);
     let pointer_over = stored(false);
+    // Turning interactive off clears any active hover and keyboard focus so
+    // callers receive `HoverChange(None)` and stale state does not linger.
+    effect(move || {
+        if !interactive.get() {
+            untracked(move || {
+                pointer_over.replace(false);
+                if focused.get() {
+                    focused.set(false);
+                    root_ref.blur();
+                }
+                if hovered.get().is_some() {
+                    follow(None, None, false);
+                }
+            });
+        }
+    });
     // Where a radial mark has row `i`'s slice: the parts go to its middle,
     // as the pointer there would put them.
     let radial = move || hits.with_untracked(|all| !all.is_empty());
@@ -1437,6 +1462,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     let scrubs = interactive.get_untracked() && !is_desktop();
 
     view()
+        .element_ref(&root_ref)
         .accessible(true)
         .role(AccessibilityRole::Image)
         .optional_label(props.accessibility_label)
@@ -1455,7 +1481,13 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             // Screen readers step through the rows as the arrow keys do.
             Some(actions) => root
                 .focusable(move || interactive.get())
-                .on_focus(move || focused.set(true))
+                .on_focus(move || {
+                    if !interactive.get_untracked() {
+                        root_ref.blur();
+                        return;
+                    }
+                    focused.set(true);
+                })
                 .on_blur(move || {
                     focused.set(false);
                     // The keys' hover goes with the focus; the pointer's
