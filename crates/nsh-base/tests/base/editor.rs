@@ -4439,7 +4439,7 @@ fn FoldThenEdit() -> impl IntoElement {
 #[test]
 fn set_folds_reports_during_the_call_and_an_edit_moves_the_fold() {
     let mut app = start_sized::<FoldThenEdit>((), 400.0, 400.0);
-    app.wait(Duration::from_millis(100)).unwrap();
+    app.wait_for("id:fold-edit").unwrap();
     app.press("id:fold-edit").unwrap();
     see(&mut app, "1-3 edit 2-4 | 2-4");
 }
