@@ -1175,7 +1175,7 @@ fn run_android(
         work,
         &runtime,
         &abis,
-        Some(&AndroidHostConfig {
+        AndroidHost::App(&AndroidHostConfig {
             package,
             label: dev_host_name(&config),
             icon: config
@@ -1250,13 +1250,30 @@ pub(crate) struct AndroidHostConfig<'a> {
     pub(crate) uses_cleartext_traffic: bool,
 }
 
-/// Whether the Android development host allows cleartext HTTP to any host
-/// (`android:usesCleartextTraffic="true"`). Without an app config (the shared
-/// test host, which connects only to `127.0.0.1` via `adb reverse`) or when
-/// `nsh.json` leaves `android.usesCleartextTraffic` false, cleartext is
-/// limited to `127.0.0.1`.
-fn android_host_cleartext(app: Option<&AndroidHostConfig<'_>>) -> bool {
-    app.is_some_and(|app| app.uses_cleartext_traffic)
+/// A run uses the app's settings. A shared test host has no app settings
+/// and its server address depends on the device.
+#[derive(Clone, Copy)]
+pub(crate) enum AndroidHost<'a> {
+    App(&'a AndroidHostConfig<'a>),
+    Test(crate::android::DevRoute),
+}
+
+impl<'a> AndroidHost<'a> {
+    fn app(self) -> Option<&'a AndroidHostConfig<'a>> {
+        match self {
+            Self::App(config) => Some(config),
+            Self::Test(_) => None,
+        }
+    }
+
+    fn cleartext(self) -> crate::android::Cleartext {
+        use crate::android::{Cleartext, DevRoute};
+        match self {
+            Self::App(config) if config.uses_cleartext_traffic => Cleartext::Any,
+            Self::App(_) => Cleartext::Dev(DevRoute::Reverse),
+            Self::Test(route) => Cleartext::Dev(route),
+        }
+    }
 }
 
 /// Merge once so the build stamp and the APK use the same entries. The
@@ -1277,8 +1294,9 @@ fn android_host_manifest(
 fn android_host_version(
     mut version: String,
     android: &crate::package::AndroidConfig,
-    app: Option<&AndroidHostConfig<'_>>,
+    host: AndroidHost<'_>,
 ) -> String {
+    let app = host.app();
     let package = app.map_or(BUNDLE_ID, |app| app.package);
     if package != BUNDLE_ID {
         version.push_str(&format!("\npackage {package}"));
@@ -1342,13 +1360,8 @@ fn android_host_version(
     if !schemes.is_empty() {
         version.push_str(&format!("\nschemes {}", schemes.join(" ")));
     }
-    // Always recorded so toggling `android.usesCleartextTraffic` and upgrading
-    // from an older dev host without this line both rebuild the APK.
-    version.push_str(if android_host_cleartext(app) {
-        "\ncleartext any"
-    } else {
-        "\ncleartext loopback"
-    });
+    version.push_str("\ncleartext ");
+    version.push_str(host.cleartext().stamp());
     version
 }
 
@@ -1407,21 +1420,21 @@ fn android_icon_version(icon: crate::android::Icon<'_>) -> String {
 /// Builds the Android development host (when its runtime changed) into
 /// `work` and installs it on device `serial` (when the device does not have
 /// this build). It takes the runtime's libraries for `abis` (empty: every
-/// one the runtime has), the Java libraries of the app's `nsh.json`
-/// (`app`; `None` for the shared test host, which runs many apps) before
-/// its crates'.
+/// one the runtime has). For a run, the Java libraries of the app's
+/// `nsh.json` precede those of its crates.
 pub(crate) fn install_android_host(
     sdk: &crate::android::Sdk,
     serial: &str,
     work: &Path,
     runtime: &Path,
     abis: &[String],
-    app: Option<&AndroidHostConfig<'_>>,
+    host: AndroidHost<'_>,
 ) -> anyhow::Result<()> {
     use crate::android::{self, Apk, Signing};
     let apk_path = work.join("android/NshDev.apk");
     fs::create_dir_all(apk_path.parent().context("apk dir")?)?;
     let stamp = work.join("android/runtime.stamp");
+    let app = host.app();
     let package = app.map_or(BUNDLE_ID, |app| app.package);
     // Apps can share the same host package on a device. Its install time
     // tells whether the host there is still the one this app installed.
@@ -1444,8 +1457,7 @@ pub(crate) fn install_android_host(
     let placeholders = app.map(|_| &manifest.manifest_placeholders);
     // The manifest's intent filters: another app's schemes need a new host.
     let schemes = app.map_or(&[][..], |app| app.schemes);
-    let cleartext = android_host_cleartext(app);
-    let version = android_host_version(runtime_version(runtime, abis)?, &manifest, app);
+    let version = android_host_version(runtime_version(runtime, abis)?, &manifest, host);
     let built =
         apk_path.exists() && fs::read_to_string(&stamp).ok().as_deref() == Some(version.as_str());
     if !built {
@@ -1463,7 +1475,7 @@ pub(crate) fn install_android_host(
                 screen_orientation,
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
-                cleartext,
+                cleartext: host.cleartext(),
                 backup: true,
                 extract_native_libs,
                 notifications: true,
@@ -3116,9 +3128,11 @@ mod tests {
     use clap::ValueEnum as _;
 
     use super::{
+        AndroidHost::{App, Test},
         HostWindow, SimulatorWindow, Target, android_app_env, android_env_extras, open_args,
         shell_quote, simctl_app_env, simctl_child_env,
     };
+    use crate::android::DevRoute;
 
     /// `nsh run` brings the simulators' window to the front; `nsh test`
     /// opens it without activating it (`open -g`), so the keyboard stays
@@ -4051,7 +4065,7 @@ mod tests {
         let mut app = AndroidConfig::default();
         let stamp = |app: &AndroidConfig| {
             let merged = super::android_host_manifest(Some(app), &meta).unwrap();
-            super::android_host_version("runtime".into(), &merged, None)
+            super::android_host_version("runtime".into(), &merged, Test(DevRoute::Reverse))
         };
         let base = stamp(&app);
         app.permissions.push("WAKE_LOCK".into());
@@ -4096,7 +4110,7 @@ mod tests {
             });
         let stamp_attr = |app: &AndroidConfig| {
             let merged = super::android_host_manifest(Some(app), &attr_meta).unwrap();
-            super::android_host_version("runtime".into(), &merged, None)
+            super::android_host_version("runtime".into(), &merged, Test(DevRoute::Reverse))
         };
         let mut attr_app = AndroidConfig::default();
         let crate_only = stamp_attr(&attr_app);
@@ -4201,17 +4215,32 @@ mod tests {
         let loopback_cfg = config(false);
         let any_cfg = config(true);
 
-        assert!(!super::android_host_cleartext(None));
-        assert!(!super::android_host_cleartext(Some(&loopback_cfg)));
-        assert!(super::android_host_cleartext(Some(&any_cfg)));
+        use crate::android::Cleartext;
+        assert_eq!(
+            Test(DevRoute::Reverse).cleartext(),
+            Cleartext::Dev(DevRoute::Reverse)
+        );
+        assert_eq!(
+            Test(DevRoute::Emulator).cleartext(),
+            Cleartext::Dev(DevRoute::Emulator)
+        );
+        assert_eq!(
+            App(&loopback_cfg).cleartext(),
+            Cleartext::Dev(DevRoute::Reverse)
+        );
+        assert_eq!(App(&any_cfg).cleartext(), Cleartext::Any);
 
         let base = "classes.dex:100:1";
-        let shared_stamp = super::android_host_version(base.to_owned(), &android, None);
+        let shared_stamp =
+            super::android_host_version(base.to_owned(), &android, Test(DevRoute::Reverse));
         let loopback_stamp =
-            super::android_host_version(base.to_owned(), &android, Some(&loopback_cfg));
-        let any_stamp = super::android_host_version(base.to_owned(), &android, Some(&any_cfg));
+            super::android_host_version(base.to_owned(), &android, App(&loopback_cfg));
+        let any_stamp = super::android_host_version(base.to_owned(), &android, App(&any_cfg));
 
         assert_eq!(shared_stamp, loopback_stamp);
+        let emulator_stamp =
+            super::android_host_version(base.to_owned(), &android, Test(DevRoute::Emulator));
+        assert_ne!(shared_stamp, emulator_stamp);
         assert_ne!(loopback_stamp, any_stamp);
         // Both differ from an older stamp that recorded no cleartext policy,
         // so upgrading from an older dev host rebuilds the APK.
@@ -4234,21 +4263,22 @@ mod tests {
             schemes: &[],
             uses_cleartext_traffic: false,
         };
-        let shared = super::android_host_version("runtime-v1".to_owned(), &android, None);
+        let shared =
+            super::android_host_version("runtime-v1".to_owned(), &android, Test(DevRoute::Reverse));
         let unset =
-            super::android_host_version("runtime-v1".to_owned(), &android, Some(&host(None)));
+            super::android_host_version("runtime-v1".to_owned(), &android, App(&host(None)));
         assert_eq!(unset, shared);
         assert!(!unset.contains("screenOrientation"), "{unset}");
 
         let landscape = super::android_host_version(
             "runtime-v1".to_owned(),
             &android,
-            Some(&host(Some("landscape"))),
+            App(&host(Some("landscape"))),
         );
         let sensor_landscape = super::android_host_version(
             "runtime-v1".to_owned(),
             &android,
-            Some(&host(Some("sensorLandscape"))),
+            App(&host(Some("sensorLandscape"))),
         );
         assert_ne!(landscape, unset);
         assert_ne!(landscape, sensor_landscape);
@@ -4286,7 +4316,7 @@ mod tests {
             uses_cleartext_traffic: false,
         };
         let stamp = |config: &super::AndroidHostConfig<'_>| {
-            super::android_host_version("runtime-v1".to_owned(), &android, Some(config))
+            super::android_host_version("runtime-v1".to_owned(), &android, App(config))
         };
         let default = stamp(&host(super::APP_NAME, None));
         assert!(!default.contains("\nlabel "), "{default}");
@@ -4316,10 +4346,10 @@ mod tests {
             uses_cleartext_traffic: false,
         };
         let base = "runtime-v1".to_owned();
-        let shared = super::android_host_version(base.clone(), &android, None);
-        let unset = super::android_host_version(base.clone(), &android, Some(&host(None)));
-        let enabled = super::android_host_version(base.clone(), &android, Some(&host(Some(true))));
-        let disabled = super::android_host_version(base, &android, Some(&host(Some(false))));
+        let shared = super::android_host_version(base.clone(), &android, Test(DevRoute::Reverse));
+        let unset = super::android_host_version(base.clone(), &android, App(&host(None)));
+        let enabled = super::android_host_version(base.clone(), &android, App(&host(Some(true))));
+        let disabled = super::android_host_version(base, &android, App(&host(Some(false))));
         assert_eq!(unset, shared);
         assert!(!unset.contains("extractNativeLibs"), "{unset}");
         assert!(enabled.contains("\nextractNativeLibs true\n"), "{enabled}");
