@@ -264,6 +264,19 @@ view()
 
 在 iOS 上，文本元素不绘制渐变。
 
+### 渐变文字
+
+`backgroundClip: "text"` 只在字形内部绘制背景。文字颜色设为透明时，渐变就成了文字的颜色。Rust 中用 `.bg_clip_text()`，class 写法是 `bg-clip-text`：
+
+```tsx
+<Text style={{ color: "transparent", backgroundImage: "linear-gradient(90deg, #54aeff, #8250df)", backgroundClip: "text" }}>
+  Gradient
+</Text>
+<Text class="bg-clip-text text-transparent bg-linear-to-r from-sky-500 to-purple-600">Gradient</Text>
+```
+
+GPUI 无法用渐变填充字形：文字以渐变的第一个可见颜色绘制，背后不画渐变框。Web 与 CSS 行为一致；其他平台目前仍把背景画成方框。
+
 ## 滤镜与混合
 
 | 属性 | 取值 | Rust |

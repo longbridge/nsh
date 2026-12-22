@@ -722,6 +722,10 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
             let images: Vec<String> = effects.background_images.iter().map(gradient).collect();
             let _ = write!(css, "background-image:{};", images.join(","));
         }
+        if effects.background_clip_text {
+            // `-webkit-` for WebKit, which still needs the prefix.
+            css.push_str("background-clip:text;-webkit-background-clip:text;");
+        }
         if !effects.filters.is_empty() {
             let _ = write!(css, "filter:{};", filters(&effects.filters));
         }
@@ -2573,6 +2577,26 @@ mod tests {
             assert!(!layers.update(&mut out, &fill(2, x, Number(1.0), 0.0)));
         }
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn background_clip_text_clips_to_glyphs() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "backgroundImage",
+                nsh_core::StyleValue::Str("linear-gradient(to right, red, blue)"),
+            )
+            .unwrap();
+        assert!(!view_css(&style.view).0.contains("background-clip"));
+        style
+            .set("backgroundClip", nsh_core::StyleValue::Str("text"))
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("background-clip:text;-webkit-background-clip:text;"),
+            "{css}"
+        );
     }
 
     #[test]
