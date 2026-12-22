@@ -1450,6 +1450,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     capabilities: JString<'_>,
     app: JString<'_>,
     updater: JString<'_>,
+    extensions: JString<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1485,16 +1486,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
         Err(err) => return log::error!("cannot load the bundle: {err}"),
     };
     // A packaged app (`AppActivity`) runs a newer signed package of its code
-    // it downloaded instead.
+    // it downloaded instead, and its extensions beside either.
     #[cfg(feature = "js")]
-    if bytecode != 0
-        && !updater.is_null()
-        && let Some(run) = crate::package::downloaded(&mut env, host, &mut bundle, &updater)
-    {
-        return host.load(run);
+    if bytecode != 0 && !updater.is_null() {
+        if let Some(run) = crate::package::downloaded(&mut env, host, &mut bundle, &updater) {
+            bundle = run;
+        }
+        crate::package::extensions(&mut env, host, &mut bundle, &extensions);
     }
     #[cfg(not(feature = "js"))]
-    let _ = updater;
+    let _ = (updater, extensions);
     host.load(bundle);
 }
 

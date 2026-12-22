@@ -252,8 +252,12 @@ final class Native {
      */
     static native boolean pixels(long handle, String uri, android.graphics.Bitmap bitmap, int sample);
 
-    /** {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}); null for none. */
-    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater);
+    /**
+     * {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}),
+     * {@code updater}: its {@code nsh-updater.json}, {@code extensions}: the directory of the extensions it ships
+     * ({@code *.nshpkg}); null for none.
+     */
+    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater, String extensions);
 
     static native boolean connectDevServer(long handle, String url);
 
