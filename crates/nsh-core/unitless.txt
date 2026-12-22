@@ -171,6 +171,9 @@ input::Pinch::at ->                                              # a scale facto
 input::Press.long_delay                                          # time (milliseconds)
 input::Press::new(long_delay)                                    # time (milliseconds)
 input::TOUCHPAD_IDLE                                             # time (milliseconds)
+input::TapCounter::press(interval)                               # time (milliseconds)
+input::TapCounter::press(time)                                   # time (milliseconds)
+input::TapCounter::tapped(time)                                  # time (milliseconds)
 input::VELOCITY_WINDOW                                           # time (milliseconds)
 input::VelocityTracker::add(time)                                # time (milliseconds)
 input::VelocityTracker::velocity ->                              # a rate or a physical constant of an animation
