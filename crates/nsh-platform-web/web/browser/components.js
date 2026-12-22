@@ -90,15 +90,19 @@ export function createComponents(invoke, values, reactive, dom) {
     // `func`: a function the component holds itself, called once per key
     // with props reading the latest value, which later renders set in place.
     // `spread`: the value (an array) is the function's arguments (an `InContext`'s).
-    render(id, prop, key, value, spread, inline, func) {
+    // `call`: with `func`, call it again for each value, as a prop's (a
+    // function given in data, a table column's `renderCell`).
+    render(id, prop, key, value, spread, inline, func, call) {
       const current = state(id);
       if (!current) return;
       const isInline = Boolean(inline);
+      let given;
+      if (typeof func === "function" && call) [given, func] = [func, undefined];
       const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : undefined;
       if (held?.value && held.inline === isInline) return held.value.set(value);
       reactive.runWithOwner(current.owner, () => reactive.protect(() => {
         this.unrender(id, prop, key);
-        const render = typeof func === "function" ? func : current.props[prop];
+        const render = typeof func === "function" ? func : given ?? current.props[prop];
         if (typeof render !== "function") return;
         return reactive.root(dispose => {
           const signal = typeof func === "function" ? reactive.signal(value) : undefined;
