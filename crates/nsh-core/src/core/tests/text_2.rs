@@ -3560,6 +3560,47 @@ fn equal_texts_in_a_commit_share_one_typesetting() {
     assert_eq!(engine.prepares(), rows);
 }
 
+/// The cells of a page shown again, each of a width its style gives it,
+/// take the sizes and layouts kept from the time it was shown before: none
+/// is prepared, in a batch or alone. In another width all are, in a batch.
+#[test]
+fn cells_shown_again_prepare_nothing() {
+    let mut c = Core::new(
+        FakeEngine {
+            batches: true,
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    let page = |c: &mut Core<FakeEngine>, first: u32, class: &str| {
+        let labels: Vec<String> = (0..12).map(|i| format!("label {i}")).collect();
+        rows_of(c, first, &labels);
+        let cells = (0..12).map(|i| class_op(first + 1 + 2 * i, class));
+        apply(c, cells.collect());
+        let sizes: Vec<_> = text_sizes(c.commit().unwrap())
+            .into_iter()
+            .map(|(_, size)| size)
+            .collect();
+        let remove = Op::Remove {
+            parent: ROOT_ID,
+            child: first,
+        };
+        apply(c, vec![remove]);
+        c.commit();
+        sizes
+    };
+    let first = page(&mut c, 100, "w-20 px-2");
+    assert_eq!(first.len(), 12);
+    assert_eq!(*c.text_engine.batched.borrow(), [12]);
+    let prepares = c.text_engine.prepares.get();
+    assert_eq!(page(&mut c, 200, "w-20 px-2"), first);
+    assert_eq!(*c.text_engine.batched.borrow(), [12]);
+    assert_eq!(c.text_engine.prepares.get(), prepares);
+    page(&mut c, 300, "w-40 px-2");
+    assert_eq!(*c.text_engine.batched.borrow(), [12, 12]);
+}
+
 /// Texts changed together (a list's rows taking other items) are prepared
 /// in one batch before their new sizes are looked at, and are laid out as
 /// an engine preparing each on its own lays them out. A text whose size is

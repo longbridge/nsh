@@ -924,9 +924,11 @@ impl<M: TextEngine> Core<M> {
     /// Prepares the texts under `roots` that are about to be measured for
     /// the first time, together ([`TextEngine::prepare_batch`]): a page of
     /// new texts is prepared on several threads where the engine can, not
-    /// one by one as the layout reaches each. Texts with a layout already
-    /// or far from the screen (estimated, `cull.rs`) are left to the
-    /// layout, which may not need to prepare them.
+    /// one by one as the layout reaches each. Texts with a layout already,
+    /// those whose size is kept for the width their style gives them (the
+    /// cells of a page shown again) or far from the screen (estimated,
+    /// `cull.rs`) are left to the layout, which may not need to prepare
+    /// them.
     pub(super) fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
         let mut found = Vec::new();
         for &root in roots {
@@ -937,6 +939,11 @@ impl<M: TextEngine> Core<M> {
                     && t.cache.is_none()
                     && !t.deferred
                     && !t.text.text.is_empty()
+                    && !styled_content_width(self.layout.style(node)).is_some_and(|width| {
+                        self.measure_cache
+                            .get(t.layout_hash, Some(Points(width)))
+                            .is_some()
+                    })
                 {
                     found.push(node);
                 }
