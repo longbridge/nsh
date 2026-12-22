@@ -1811,27 +1811,31 @@ impl Dialog {
     }
 }
 
-/// An orientation of the screen ([`Dialog::supported_orientations`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An orientation of the screen ([`Dialog::supported_orientations`],
+/// [`lock_orientation`](super::lock_orientation)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, super::PropEnum)]
 pub enum Orientation {
     /// Upright.
     Portrait,
     /// Upside down.
+    #[prop(rename = "portrait-upside-down")]
     PortraitUpsideDown,
     /// Either landscape.
     Landscape,
     /// Landscape with the device turned clockwise from upright, its home
     /// side on the left: UIKit's `landscapeLeft`, Android's reverse
     /// landscape.
+    #[prop(rename = "landscape-left")]
     LandscapeLeft,
     /// Landscape with the device turned counterclockwise from upright, its
     /// home side on the right: UIKit's `landscapeRight`, Android's
     /// landscape.
+    #[prop(rename = "landscape-right")]
     LandscapeRight,
 }
 
 impl Orientation {
-    fn bits(self) -> u8 {
+    pub(crate) fn bits(self) -> u8 {
         use crate::ModalConfig as M;
         match self {
             Orientation::Portrait => M::PORTRAIT,

@@ -382,6 +382,17 @@ expect Haptics: not called
 tap id:play
 expect Haptics: done, loud refused: TypeError
 covers [nsh/mobile] Haptics
+# mod-screen-orientation
+tap id:case-mod-screen-orientation
+# every call goes through; an orientation it does not know throws.
+expect Orientation: not called
+tap id:turn
+expect Orientation: done, sideways refused: TypeError
+covers [nsh/mobile] ScreenOrientation
+# mod-hardware-keyboard
+tap id:case-mod-hardware-keyboard
+expect Hardware keyboard: false
+covers [nsh] hardwareKeyboard
 # mod-storage
 tap id:case-mod-storage
 # a key set twice keeps its last value, and a missing key reads null.

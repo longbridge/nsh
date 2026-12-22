@@ -14,21 +14,35 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Sends the orientations of the page that decides them when they
-    /// changed (once per commit): the last to get its setting of those in
+    /// The orientations the app locks the screen to
+    /// ([`crate::element::lock_orientation`]; 0: none), over the pages'.
+    pub(super) fn lock_orientation(&mut self, bits: u8) {
+        self.orientation_lock = bits;
+        self.sync_orientations();
+    }
+
+    /// Sends the orientations the app locked the screen to, else those of
+    /// the page that decides them, when they changed (once per commit). The
+    /// page is the last to get its setting of those in
     /// the tree and displayed, so a page kept in a tab that is not shown
     /// (`display: none`) does not decide while another tab is. Pages with a
     /// setting are few, and the walk is up their ancestors only.
     pub(super) fn sync_orientations(&mut self) {
-        if self.orientation_pages.is_empty() && self.orientations_shown == 0 {
+        if self.orientation_pages.is_empty()
+            && self.orientation_lock == 0
+            && self.orientations_shown == 0
+        {
             return;
         }
-        let bits = self
-            .orientation_pages
-            .iter()
-            .rev()
-            .find(|&&(key, _)| self.displayed_in_tree(key))
-            .map_or(0, |&(_, bits)| bits);
+        let bits = if self.orientation_lock != 0 {
+            self.orientation_lock
+        } else {
+            self.orientation_pages
+                .iter()
+                .rev()
+                .find(|&&(key, _)| self.displayed_in_tree(key))
+                .map_or(0, |&(_, bits)| bits)
+        };
         if bits != self.orientations_shown {
             self.orientations_shown = bits;
             self.commands

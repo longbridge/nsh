@@ -282,6 +282,9 @@ pub(crate) enum Action {
     SharedSettled(NodeId),
     /// The start of the next display frame resolves the slot.
     Frame(AnswerSlot<Instant>),
+    /// The orientations the screen may take whatever the page shown says
+    /// ([`crate::ModalConfig::PORTRAIT`] bits; 0: the pages' again).
+    LockOrientation(u8),
     /// Sets the app's appearance.
     Appearance(crate::platform::Appearance),
     /// Sets the app's design tokens.

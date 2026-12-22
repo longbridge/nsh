@@ -188,6 +188,7 @@ impl<M: TextEngine> Core<M> {
             status_bar_nodes: Vec::new(),
             status_bars_moved: false,
             orientation_pages: Vec::new(),
+            orientation_lock: 0,
             orientations_shown: 0,
             pointer_none_classes: 0,
             pointer_pending: Vec::new(),

@@ -134,6 +134,14 @@ pub(crate) fn haptic(haptic: crate::Haptic) -> Action {
     Action::Command(ROOT_ID, Command::Haptic(haptic))
 }
 
+/// Holds the screen to `orientations` over the pages' (none: the pages'
+/// again).
+pub(crate) fn lock_orientation(
+    orientations: impl IntoIterator<Item = super::Orientation>,
+) -> Action {
+    Action::LockOrientation(orientations.into_iter().fold(0, |bits, o| bits | o.bits()))
+}
+
 /// Turns the performance monitor on or off.
 pub(crate) fn perf_monitor(enabled: bool) -> Action {
     Action::Command(ROOT_ID, Command::PerfMonitor(enabled))

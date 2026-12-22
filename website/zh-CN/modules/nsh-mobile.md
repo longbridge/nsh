@@ -1,6 +1,6 @@
 ---
 title: nsh/mobile
-description: iOS 和 Android 的 API：系统标签栏 TabBar、触感反馈 Haptics、系统设置中本应用的页面 AppSettings、iOS 的 InputAccessoryView、Android 的 BackHandler，以及 isAvailable。
+description: iOS 和 Android 的 API：系统标签栏 TabBar、触感反馈 Haptics、屏幕方向 ScreenOrientation、系统设置中本应用的页面 AppSettings、iOS 的 InputAccessoryView、Android 的 BackHandler，以及 isAvailable。
 order: 12.2
 ---
 
@@ -12,6 +12,7 @@ order: 12.2
 |---|---|---|
 | `TabBar` | 系统标签栏 | iOS、Android |
 | [`Haptics`](#haptics) | 设备触感反馈 | iOS、Android、macOS |
+| [`ScreenOrientation`](#screenorientation) | 把屏幕固定在某个方向 | iOS、Android |
 | [`AppSettings`](#appsettings) | 系统设置里本应用的页面 | iOS、Android |
 | [`InputAccessoryView`](#inputaccessoryview) | 键盘上方的工具栏 | iOS |
 | [`BackHandler`](#backhandler) | 返回键 | Android |
@@ -25,6 +26,7 @@ import {
   Haptics,
   InputAccessoryView,
   isAvailable,
+  ScreenOrientation,
   TabBar,
 } from "nsh/mobile";
 import type { TabBarItem, TabBarProps } from "nsh/mobile";
@@ -468,6 +470,49 @@ fn save_button() -> impl IntoElement {
             });
         });
     })
+}
+```
+
+## ScreenOrientation
+
+在 iOS 和 Android 上可用；在其他平台上，调用会立即返回，什么也不做。
+
+```ts
+const ScreenOrientation: {
+  lock(
+    orientations: ("portrait" | "portrait-upside-down" | "landscape" | "landscape-left" | "landscape-right")[],
+  ): void;
+  unlock(): void;
+};
+```
+
+把屏幕固定在给定的方向，当前不在其中时会转过去，直到 `unlock()`：应用平时随设备旋转，而游戏或远程画面显示时横着铺满手机。如果只针对一个页面，用 [`NavPage`](../elements/nav-stack.md#navpage-props) 的 `supportedOrientations`，它随页面结束。
+
+| 成员 | Rust | 说明 |
+|---|---|---|
+| `lock(orientations)` | `lock_orientation([Orientation::Landscape])` | 把屏幕固定在 `orientations`，优先于显示中的页面的要求。`"landscape"` 包含左右两个横向。再次 `lock` 会取代之前的。空列表等于 `unlock()`。 |
+| `unlock()` | `unlock_orientation()` | 把方向交还给显示中的页面（它的 `supportedOrientations`），否则交还给应用和设备。 |
+
+锁定属于应用，不属于某个组件：在哪个界面设置，就在那里的 `onCleanup` 中解除。应用结束时它也结束。传入不认识的名称会抛出 `TypeError`。最终由系统决定：分屏或窗口中的应用保持原来的方向，Android 16 在大屏（平板、展开的折叠屏）上忽略它，iOS 只接受应用 `Info.plist` 中列出的方向。
+
+```tsx tabs
+import { onCleanup } from "nsh";
+import { ScreenOrientation } from "nsh/mobile";
+
+function Player() {
+  ScreenOrientation.lock(["landscape"]);
+  onCleanup(() => ScreenOrientation.unlock());
+  return <Movie />;
+}
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+fn player() -> impl IntoElement {
+    lock_orientation([Orientation::Landscape]);
+    on_cleanup(unlock_orientation);
+    movie()
 }
 ```
 

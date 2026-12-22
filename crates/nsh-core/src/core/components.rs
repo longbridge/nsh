@@ -9831,6 +9831,7 @@ impl<M: TextEngine> Core<M> {
             } => self.drop_answered(session, target, ask, takes),
             Action::SharedSettled(id) => self.settle_shared(id),
             Action::Frame(answer) => self.wait_frame(answer),
+            Action::LockOrientation(bits) => self.lock_orientation(bits),
             Action::Appearance(appearance) => self.set_appearance(appearance),
             Action::Tokens(tokens) => self.set_tokens(tokens),
             Action::Translations(translations) => self.set_translations(translations),
