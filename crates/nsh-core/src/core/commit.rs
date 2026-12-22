@@ -373,6 +373,7 @@ impl<M: TextEngine> Core<M> {
             self.send_fitted();
         }
         self.lap(Phase::Layout);
+        self.flush_input_content_sizes();
         self.flush_text();
         self.lap(Phase::Text);
         // What this turn's status bar settings add up to, once.
