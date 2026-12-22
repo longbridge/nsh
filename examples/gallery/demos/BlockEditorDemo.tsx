@@ -381,7 +381,7 @@ function Sample(props: { id: string }) {
   const dot = () => <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: alpha(colors.text, 0.55) }} />;
   const number = (n: number) => <Text style={{ width: 10, fontSize: 10, fontWeight: "600", color: colors.muted }}>{`${n}.`}</Text>;
   const box = (on: boolean) => (
-    <View style={{ width: 10, height: 10, borderRadius: 3, borderWidth: 1, borderColor: on ? colors.accent : alpha(colors.text, 0.35), backgroundColor: on ? colors.accent : undefined }} />
+    <View style={{ width: 10, height: 10, borderRadius: 3, borderWidth: 1, borderColor: on ? colors.text : alpha(colors.text, 0.35), backgroundColor: on ? colors.accent : undefined }} />
   );
   switch (props.id) {
     case "h1":
@@ -518,7 +518,7 @@ function SlashMenu(props: { shift: number; items: Block[]; index: number; onPick
                 // The pointer moves the highlight, as the arrows do: one row is lit, not a hovered one and a chosen one.
                 <View onMouseMove={(e) => i() !== props.index && props.onHover(i(), e.pagePosition)}>
                   <If when={startsGroup(props.items, i())}>
-                    <Text style={{ height: HEADING, paddingHorizontal: 8, paddingTop: 8, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, color: colors.muted }}>{block().group.toUpperCase()}</Text>
+                    <Text style={{ height: HEADING, paddingHorizontal: 8, paddingTop: 8, fontSize: 11, fontWeight: "600", color: colors.muted }}>{block().group}</Text>
                   </If>
                   <Button
                     role="option"

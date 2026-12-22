@@ -1343,12 +1343,44 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         move || field.is_some() && lb.searchable.get() && crate::terminal::is_terminal(),
         crate::terminal::rule_line,
     );
+    // The other platforms' rows tell no width either: a row of no height,
+    // styled as an item and holding the widest title, does. A popup whose
+    // width is `auto()` is then as wide as that title; one of a set width
+    // (the trigger's, by default) wraps it out of sight.
+    let sizer = (!is_terminal() && !sheet).then(|| {
+        // The longest title by characters: no text shaped per item, so a
+        // list of thousands costs no frame.
+        let title = move || {
+            lb.items.with(|items| {
+                items
+                    .iter()
+                    .max_by_key(|i| i.title.chars().count())
+                    .map(|i| i.title.clone())
+                    .unwrap_or_default()
+            })
+        };
+        view()
+            .flex_col()
+            .h(px(0.0))
+            .overflow_hidden()
+            .accessible(false)
+            .accessibility_elements_hidden(true)
+            .child(
+                view()
+                    .flex_shrink(0.0)
+                    .app_class(parts.item_class)
+                    .inline_style(move || parts.item_style.get())
+                    .child(text(title)),
+            )
+            .into_element()
+    });
     let mut content = vec![
         search.into_element(),
         rule.into_element(),
         list.into_element(),
         empty.into_element(),
     ];
+    content.extend(sizer);
     if let Some(footer) = parts.footer {
         let part = when(
             move || footer.content.with(Option::is_some),

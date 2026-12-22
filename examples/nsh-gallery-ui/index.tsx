@@ -389,7 +389,7 @@ export function Stat(props: { label: string; value: string; tone?: Tone; width?:
           color: props.tone ? toneColor(props.tone) : colors.text,
           fontVariant: ["tabular-nums"],
           numberOfLines: props.truncate ? 1 : undefined,
-          paddingRight: props.truncate && !terminal ? 8 : undefined,
+          paddingEnd: props.truncate && !terminal ? 8 : undefined,
         }}
       >
         {props.value}

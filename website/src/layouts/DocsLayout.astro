@@ -6,7 +6,7 @@ import Toc, { type Heading } from '../components/Toc.astro';
 import SiteFooter from '../components/SiteFooter.astro';
 import { EDIT_BASE, type Lang } from '../lib/site';
 import { chromeLang, direction, isMachine, label, machineLocales, ui } from '../lib/locales';
-import { SECTIONS, pages, type Page } from '../lib/sections';
+import { GROUPS, SECTIONS, pages, type Page } from '../lib/sections';
 
 export interface Props {
   page: Page;
@@ -49,6 +49,8 @@ const t = isZh
   : { prev: 'Previous', next: 'Next', edit: 'Edit this page on GitHub', markdown: 'View as Markdown', pager: 'Pagination' };
 const prevLabel = machine ? ui(locale, 'prev') : t.prev;
 const nextLabel = machine ? ui(locale, 'next') : t.next;
+// Where the page is within its section, as the sidebar groups it.
+const kicker = page.group && GROUPS[page.group] && label(GROUPS[page.group], locale);
 const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.label, locale);
 ---
 
@@ -66,7 +68,7 @@ const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.l
       )}
       <article class="doc-content" data-pagefind-body>
         <header class="doc-header">
-          <p class="doc-header__kicker" data-pagefind-ignore>{label(section.label, locale)}</p>
+          {kicker && <p class="doc-header__kicker" data-pagefind-ignore>{kicker}</p>}
           <h1 data-pagefind-meta="title">{page.title}</h1>
         </header>
         <div class="doc-body">

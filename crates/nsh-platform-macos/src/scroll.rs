@@ -4175,6 +4175,30 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
     emit(surface, view, EventKind::ScrollEnd);
 }
 
+/// Puts `view` into an active momentum coast started `elapsed_ms` ago at
+/// `speed_y` points per millisecond, for deterministic unit tests.
+#[cfg(test)]
+pub(crate) fn test_start_momentum_coast(
+    surface: &Surface,
+    view: &NshView,
+    elapsed_ms: f64,
+    speed_y: f32,
+) {
+    let from = current(view);
+    set_phase(
+        view,
+        Phase::Coast {
+            start: now(surface) - elapsed_ms,
+            x: Motion::Still(from.x),
+            y: Motion::Glide {
+                from: from.y,
+                speed: speed_y,
+            },
+            momentum: true,
+        },
+    );
+}
+
 // The keyboard.
 
 /// Points an arrow key scrolls, as browsers do.

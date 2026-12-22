@@ -140,12 +140,12 @@ function Reactions() {
                 class="flex-row items-center gap-1 rounded-full border px-2 active:opacity-70"
                 style={{
                   height: 26,
-                  borderColor: r().mine ? alpha(colors.accent, 0.45) : colors.border,
-                  backgroundColor: r().mine ? alpha(colors.accent, 0.12) : colors.surface,
+                  borderColor: r().mine ? alpha(colors.text, 0.4) : colors.border,
+                  backgroundColor: r().mine ? alpha(colors.text, 0.08) : colors.surface,
                 }}
               >
                 <Text style={{ fontSize: 14 }}>{r().emoji}</Text>
-                <Text style={{ fontSize: 12, fontWeight: "600", color: r().mine ? colors.accent : colors.muted, fontVariant: ["tabular-nums"] }}>{r().count}</Text>
+                <Text style={{ fontSize: 12, fontWeight: "600", color: r().mine ? colors.text : colors.muted, fontVariant: ["tabular-nums"] }}>{r().count}</Text>
               </View>
             )}
           </Each>

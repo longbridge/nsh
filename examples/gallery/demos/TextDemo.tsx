@@ -77,7 +77,7 @@ function Inline() {
           <If when={!terminal}>
             <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.up }} />
           </If>
-          <Text style={{ color: colors.up, fontSize: 11, fontWeight: "700", letterSpacing: 0.5 }}>LIVE</Text>
+          <Text style={{ color: colors.up, fontSize: 11, fontWeight: "600" }}>Live</Text>
         </View>
         {" and a button inside the sentence "}
         <Press onPress={() => likes.set(likes() + 1)} style={{ verticalAlign: "middle" }} scale={0.9} accessibilityLabel="Like" hitSlop={10}>

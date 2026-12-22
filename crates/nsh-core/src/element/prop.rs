@@ -170,13 +170,16 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
         self.node.with_untracked::<T, R>("a prop", f)
     }
 
-    /// Reads a live parent binding before its value reaches the instance.
+    /// Updates the instance's prop from its live parent binding and returns
+    /// the value without subscribing.
     #[doc(hidden)]
-    pub fn __get_pending(&self) -> T {
+    pub fn __take_pending(&self) -> T {
         if let Origin::Held(Some(source)) = self.origin
             && source.is_live()
         {
-            return source.with_untracked::<T, _>("a prop binding", T::clone);
+            let value = source.with_untracked::<T, _>("a prop binding", T::clone);
+            self.node.set::<T>(value.clone());
+            return value;
         }
         self.get_untracked()
     }
