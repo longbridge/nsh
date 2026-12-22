@@ -376,6 +376,27 @@ impl Native for AndroidNative {
         Ok(())
     }
 
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        let (dx, dy) = (self.px(delta.x.0), self.px(delta.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "wheel",
+                "(Lcom/longbridge/nsh/NshView;FFFF)V",
+                &[
+                    JValue::Object(view),
+                    JValue::Float(x),
+                    JValue::Float(y),
+                    JValue::Float(dx),
+                    JValue::Float(dy),
+                ],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
         // The content moves towards its end as the finger moves the other
         // way.

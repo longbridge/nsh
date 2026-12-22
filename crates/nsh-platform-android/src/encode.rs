@@ -1232,6 +1232,26 @@ pub(crate) fn kind_from(index: i32) -> Option<nsh_core::EventKind> {
         .copied()
 }
 
+/// The `panActivation` Java keeps (`Mounter.panActivation`), as it was
+/// encoded: its four offsets, its way and its edge (which the way follows).
+pub(crate) fn pan_activation(v: [f32; 6]) -> nsh_core::PanActivation {
+    let offset = |v: f32| (!v.is_nan()).then_some(nsh_core::Points(v));
+    nsh_core::PanActivation {
+        active_offset_x: offset(v[0]),
+        active_offset_y: offset(v[1]),
+        fail_offset_x: offset(v[2]),
+        fail_offset_y: offset(v[3]),
+        direction: match v[4] as i32 {
+            0 => Some(PanDirection::Left),
+            1 => Some(PanDirection::Right),
+            2 => Some(PanDirection::Up),
+            3 => Some(PanDirection::Down),
+            _ => None,
+        },
+        edge: None,
+    }
+}
+
 fn view_style(e: &mut Encoded, s: &ViewStyle) {
     e.int(argb(s.background_color));
     let radii = s.radii();

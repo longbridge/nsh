@@ -117,6 +117,15 @@ public class NshView extends FrameLayout {
         return handled;
     }
 
+    /** A mouse wheel goes to the {@code onWheel} listener that takes it, before any view scrolls. */
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        if (mounter.wheel(this, e)) return true;
+        boolean handled = super.dispatchGenericMotionEvent(e);
+        mounter.wheelDispatched(e, handled);
+        return handled;
+    }
+
     /**
      * A hardware keyboard's keys go to the app's shortcuts ({@code nsh/keymap}) and the focused
      * view's {@code captureKeys} rules before it gets them: a key a binding or a capture takes is

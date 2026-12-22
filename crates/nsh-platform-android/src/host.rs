@@ -123,6 +123,8 @@ pub(crate) struct Host {
     /// The app's keyboard shortcuts, and the keys consumed by them or by
     /// a capture rule, matched on the UI thread.
     pub(crate) keymap: Mutex<crate::keymap::KeymapState>,
+    /// The view a mouse wheel's notches stay on while they keep coming.
+    wheel: Mutex<nsh_core::input::WheelLatch<NodeId>>,
     /// The performance monitor while it runs (`Native.perfMonitor`), used
     /// on the UI thread; each engine started meanwhile records its commits
     /// in it.
@@ -794,6 +796,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         host: nsh_engine::HostChannel::new(),
         components: Mutex::new(crate::component::HostComponents::new()),
         keymap: Mutex::default(),
+        wheel: Mutex::default(),
         fps: Mutex::new(None),
         #[cfg(feature = "dev")]
         dev: Mutex::new(None),
@@ -1859,6 +1862,112 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
     };
     if let Some(control) = host.control() {
         control.dispatch_event(id as NodeId, kind, payload);
+    }
+}
+
+/// Which view hears a mouse wheel, and whether it takes it (see
+/// `Native.wheelTarget`): the rules every backend follows
+/// ([`nsh_core::input::wheel_listener`], [`nsh_core::input::WheelLatch`]).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_wheelTarget(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    views: JIntArray<'_>,
+    kinds: JIntArray<'_>,
+    pan: JFloatArray<'_>,
+    horizontal: jboolean,
+    control: jboolean,
+    alive: jboolean,
+    scrolled_horizontal: jboolean,
+    scrolled: jlong,
+    time: jlong,
+) -> jlong {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let count = env.get_array_length(&views).unwrap_or(0) as usize;
+    let (mut ids, mut flags) = (vec![0; count], vec![0; count]);
+    if env.get_int_array_region(&views, 0, &mut ids).is_err()
+        || env.get_int_array_region(&kinds, 0, &mut flags).is_err()
+    {
+        return -1;
+    }
+    let activation = (!pan.is_null())
+        .then(|| {
+            let mut v = [0f32; 6];
+            env.get_float_array_region(&pan, 0, &mut v).ok()?;
+            Some(encode::pan_activation(v))
+        })
+        .flatten();
+    let (horizontal, time) = (horizontal != 0, time as f64);
+    // Notches a scroll view moved by stay with it while they keep coming.
+    let scrolling = scrolled >= 0
+        && nsh_core::input::latch_holds(
+            scrolled_horizontal != 0,
+            scrolled as f64,
+            horizontal,
+            time,
+        );
+    let routed = host.wheel.lock().expect("wheel").route(
+        // Android reports a wheel's notches alone; a touchpad's scroll comes
+        // as a finger's drag.
+        nsh_core::input::WheelStep::Discrete {
+            horizontal,
+            precise: false,
+            time,
+        },
+        true,
+        scrolling,
+        |_| alive != 0,
+        || {
+            let (view, takes) = nsh_core::input::wheel_listener(
+                ids.iter().zip(&flags),
+                |(_, kind)| *kind & 1 != 0,
+                |(_, kind)| *kind & 2 != 0,
+            )?;
+            let along = nsh_core::input::wheel_along(activation, horizontal, control != 0);
+            Some((*view.0 as NodeId, takes && along))
+        },
+    );
+    match routed {
+        Some((id, takes)) => i64::from(id) | i64::from(takes) << 32,
+        None => -1,
+    }
+}
+
+/// `onWheel` of view `id` (see `Native.wheel`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_wheel(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    x: jfloat,
+    y: jfloat,
+    page_x: jfloat,
+    page_y: jfloat,
+    dx: jfloat,
+    dy: jfloat,
+    modifiers: jint,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let event = nsh_core::WheelEvent::new(
+        point(px(x), px(y)),
+        point(px(page_x), px(page_y)),
+        nsh_core::WheelDelta::Lines(point(dx, dy)),
+        nsh_core::keymap::Modifiers {
+            ctrl: modifiers & 1 != 0,
+            alt: modifiers & 2 != 0,
+            shift: modifiers & 4 != 0,
+            cmd: modifiers & 8 != 0,
+            alt_graph: false,
+        },
+    );
+    if let Some(control) = host.control() {
+        control.dispatch_event(id as NodeId, EventKind::Wheel, EventPayload::Wheel(event));
     }
 }
 
