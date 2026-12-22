@@ -311,6 +311,11 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   (`DispatchQueue::main`), and the main thread applies every queued batch in order (`surface.rs`, `mount.rs`).
   While native animations or the platform's own (a scroll glide, a zoom) run, batches are spread over frames so a
   scroll's frames are not delayed (`FRAME_BATCHES`), always in order; a resize applies the waiting ones first.
+  Two things that use frames do not make batches wait, as a window that does not show gets no display frames and
+  every held batch then waited for the deadline timer (`LATE`): freeing the views a batch deleted
+  (`release_later`, `Surface::add_release_callback`), and an image whose wait for its size ended because it got one
+  in its batch or was deleted (`image::SizeWait`). An image that still has no size holds batches until the next
+  frame loads it at its natural size, as before.
   Dispatched closures must be `Send`, so they find their surface by key in a thread-local map; no globals are shared
   between surfaces.
 - **Resizes are shown at once** (`Surface::await_layout`, the one place the main thread waits for the engine): when the
