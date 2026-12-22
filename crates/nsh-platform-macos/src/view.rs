@@ -1218,10 +1218,7 @@ define_class!(
                     msg_send![super(self), scrollWheel: event]
                 },
                 // Scrolls move views: a frame for the performance monitor.
-                Some(surface) => surface.measure(true, || {
-                    crate::input::event(&surface, event);
-                    surface.revisit_if_moved();
-                }),
+                Some(surface) => surface.measure(true, || crate::input::event(&surface, event)),
                 // SAFETY: NSResponder's own handling (passes it up).
                 None => unsafe { msg_send![super(self), scrollWheel: event] },
             }
@@ -2251,12 +2248,7 @@ impl ViewObj {
                     | NSEventType::RightMouseDragged
                     | NSEventType::OtherMouseDragged
             );
-            surface.measure(drag, || {
-                crate::input::event(&surface, event);
-                if drag {
-                    surface.revisit_if_moved();
-                }
-            });
+            surface.measure(drag, || crate::input::event(&surface, event));
         }
     }
 
