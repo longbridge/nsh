@@ -281,7 +281,7 @@
    -------------------------------------------------------------------- */
 
 :is([data-slot="tabs-list"], [data-slot="toggle-group"][data-variant="segmented"]) {
-  @apply inline-flex h-9 w-fit flex-nowrap items-center justify-center gap-0.5 rounded-lg bg-(--nsh-gallery-well) p-0.5 text-muted-foreground;
+  @apply inline-flex h-9 w-fit flex-nowrap items-center justify-center gap-0.5 rounded-lg bg-(--segment-track) p-0.5 text-muted-foreground;
   &[data-size="sm"] { @apply h-8; }
   &[data-size="xs"] { @apply h-7 rounded-[6px]; }
 }

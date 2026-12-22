@@ -56,7 +56,7 @@ export function listboxPopupStarting(): ViewStyle | undefined {
  * row's content once per item and the highlight moves without drawing.
  */
 export const optionClass =
-  "group rounded-[7px] border border-transparent transition-colors duration-100 motion-reduce:transition-none focus:bg-brand-tint active:opacity-70 disabled:opacity-50";
+  "group rounded-[7px] border border-transparent transition-colors duration-100 motion-reduce:transition-none focus:bg-accent active:opacity-70 disabled:opacity-50";
 
 /**
  * What a select's or combobox's list takes besides its items (spread it):
@@ -585,7 +585,7 @@ export function CalendarItem(props: CalendarItemProps) {
           <View
             class={
               `${props.item.today ? quietFill : "group-disabled:bg-transparent"} transition-colors duration-100 motion-reduce:transition-none ` +
-              `group-hover:${quietFill} group-aria-selected:bg-primary group-data-range-middle:bg-transparent group-data-range-preview-middle:bg-transparent border border-transparent group-focus-visible:border-brand/30 group-focus-visible:bg-brand-tint group-aria-selected:group-focus-visible:bg-primary group-data-range-middle:group-focus-visible:bg-brand-tint group-data-range-preview-middle:group-focus-visible:bg-brand-tint`
+              `group-hover:${quietFill} group-aria-selected:bg-primary group-data-range-middle:bg-transparent group-data-range-preview-middle:bg-transparent border border-transparent group-focus-visible:border-brand/30 group-focus-visible:bg-accent group-aria-selected:group-focus-visible:bg-primary group-data-range-middle:group-focus-visible:bg-accent group-data-range-preview-middle:group-focus-visible:bg-accent`
             }
             style={{ width: cell, height: cell, borderRadius: cellRadius(), alignItems: "center", justifyContent: "center" }}
           >

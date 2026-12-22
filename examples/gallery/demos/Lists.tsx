@@ -502,9 +502,9 @@ function More() {
                     <Tab selected={range() === label()} onPress={() => range.set(label())} style={tabPress.style} activeStyle={tabPress.activeStyle}>
                       <View
                         style={{
-                          height: 36,
-                          paddingHorizontal: 14,
-                          borderRadius: 18,
+                          height: 32,
+                          paddingHorizontal: 12,
+                          borderRadius: radius.control,
                           justifyContent: "center",
                           backgroundColor: range() === label() ? colors.light : colors.raised,
                           ...(range() === label() ? finish.light : finish.raised),

@@ -76,7 +76,7 @@ The values below are the dark theme's.
   site's flat card fill (`--finish-card-bg`), an inner top highlight and a soft shadow;
   insets (code, the demo stage, the search field, keys) are
   recessed; raised controls (secondary buttons) have a top highlight. A
-  segmented control or tab strip is a sunk well (`--nsh-gallery-well`) with
+  segmented control or tab strip is a track (`--segment-track`) with
   a thumb lighter than it in both themes (`finish-thumb`). Navigation stays quiet: the
   current nav and sidebar item is one soft tint (`--nav-active`), with no
   border, shadow or accent bar; scroll areas use thin overlay scrollbars.

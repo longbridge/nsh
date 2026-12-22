@@ -709,7 +709,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               <Icon name={props.icon} size={16} tint={colors.muted} />
             </View>
             <View style={{ ...centered, opacity: t }}>
-              <Icon name={props.icon} size={16} tint={colors.onAccent} />
+              <Icon name={props.icon} size={16} tint={colors.onLight} />
             </View>
           </View>
           <Text style={{ fontSize: size.label, fontWeight: "600", color: colors.text }}>{props.name}</Text>
@@ -2204,7 +2204,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     // A new day's times settle in.
     const t = settleOn(day);
     const free = () => (day() ? SLOTS.filter((_, i) => !slotTaken(day()!, i)).length : 0);
-    /** A time's chip: raised while free, in the accent while chosen (faded), struck through while taken. */
+    /** A time's chip: raised while free, tinted with a strong edge while chosen, struck through while taken. */
     const chip = (on: boolean) => ({
       // A terminal's chips are as wide as their text, two Cells apart.
       width: terminal ? undefined : pointer ? 62 : ("31.5%" as const),
@@ -2214,7 +2214,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
       borderRadius: radius.control,
       borderWidth: 1,
       borderColor: on ? colors.text : colors.border,
-      backgroundColor: on ? alpha(colors.text, 0.08) : colors.raised,
+      backgroundColor: on ? alpha(colors.text, 0.08) : colors.inset,
       boxShadow: on ? "none" : finish.raised.boxShadow,
       transitionProperty: "transform, border-color, background-color, box-shadow",
       transitionDuration: reduceMotion() ? 0 : 150,
@@ -2457,6 +2457,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
         {/* As wide as their labels with a pointer; sharing the row on a touch screen. */}
         <View style={{ flexDirection: "row", gap: size.gap, marginTop: size.padding, alignSelf: pointer ? "flex-start" : "stretch" }}>
           <Button
+            variant="secondary"
             label={running() ? "Pause" : sent() >= 100 ? "Send again" : "Send"}
             size={size.switch}
             flex={pointer ? undefined : 1}
@@ -2541,6 +2542,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
         </View>
         <View style={{ flexDirection: "row", marginTop: size.padding, alignSelf: pointer ? "flex-start" : "stretch" }}>
           <Button
+            variant="secondary"
             label={running() ? "Uploading…" : all() ? "Upload again" : "Upload all"}
             size={size.switch}
             flex={pointer ? undefined : 1}

@@ -128,7 +128,7 @@ function Buttons() {
         onPress={() => count.set(count() + 1)}
         class={`h-11 flex-row items-center justify-center rounded-[10px] border ${finish.light} transition duration-150 active:scale-[0.97] active:opacity-90`}
       >
-        <Text class="text-[15px] font-semibold text-on-brand">Pressed {count()}×</Text>
+        <Text class="text-[15px] font-semibold text-primary-foreground">Pressed {count()}×</Text>
       </View>
       <View class="flex-row gap-2">
         <View

@@ -39,7 +39,7 @@ export const commandClasses = {
   /** A row: quiet until hovered, tinted while highlighted, dimmed while disabled. */
   item:
     "group rounded-md border border-transparent transition-colors duration-100 motion-reduce:transition-none " +
-    "hover:bg-hover focus:bg-brand-tint active:opacity-70 disabled:opacity-50",
+    "hover:bg-hover focus:bg-accent active:opacity-70 disabled:opacity-50",
 };
 
 /**

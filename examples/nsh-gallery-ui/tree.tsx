@@ -20,7 +20,7 @@ import { colors, TERMINAL_COLUMN, TERMINAL_GAP, terminal } from "./theme";
  */
 export const treeItemClass =
   "group rounded-md transition-colors duration-150 motion-reduce:transition-none hover:bg-hover active:opacity-70 " +
-  "selected:bg-brand-tint focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:opacity-50";
+  "selected:bg-foreground/10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:opacity-50";
 
 /** How far each level is indented, in points. */
 export const treeIndent = 14;

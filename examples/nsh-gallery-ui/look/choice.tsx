@@ -216,7 +216,7 @@ export function choiceTileLook(on: Live<boolean>, o?: ChoiceTileOptions): Choice
         borderCurve: "continuous",
         borderWidth: 1,
         borderColor: on ? colors.text : colors.border,
-        backgroundColor: on ? alpha(colors.text, 0.08) : colors.raised,
+        backgroundColor: on ? alpha(colors.text, 0.08) : colors.inset,
         boxShadow: on ? "none" : finish.raised.boxShadow,
         transitionProperty: "transform, border-color, background-color, box-shadow",
         transitionDuration: reduceMotion() ? 0 : 150,

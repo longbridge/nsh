@@ -131,7 +131,7 @@ function StatusBarCard() {
           <Text style={{ fontSize: 13, color: foreground() === "light" ? "#ffffff" : "#111214", fontFamily: mono }}>
             {`statusBar: { foreground: "${foreground()}", hidden: ${barHidden()} }`}
           </Text>
-          <Button label="Close" onPress={() => open.set(false)} />
+          <Button variant="secondary" label="Close" onPress={() => open.set(false)} />
         </View>
       </Dialog>
     </Card>

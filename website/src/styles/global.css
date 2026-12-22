@@ -48,6 +48,9 @@
   --brand-contrast: var(--nsh-gallery-on-brand);
   --brand-line: color-mix(in srgb, var(--foreground) 26%, transparent);
 
+  /* A segmented control's track. The page here is darker than the gallery's, so the track is a step lighter than it. */
+  --segment-track: #1c1f27;
+
   --data-1: color-mix(in srgb, var(--nsh-gallery-info) 65%, var(--background));
   --data-2: var(--nsh-gallery-info);
   --data-3: var(--nsh-gallery-info);
@@ -223,6 +226,7 @@ html.light {
   --doc-link: #4b7a1a;
   --doc-link-hover: #3b6c06;
   --important: #4b7a1a;
+  --segment-track: var(--nsh-gallery-well);
 }
 /* Over the gallery theme's light tokens, which load after this file. */
 html.light:root {
