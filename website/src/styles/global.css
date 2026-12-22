@@ -311,6 +311,8 @@ html:is([lang^="ar"], [lang^="hi"]) :is(body, h1, h2, h3, h4, .doc-content h2, .
    parts stay left to right. */
 html[dir="rtl"] :is(pre, .code-tabs, .demo, .phone, kbd) { direction: ltr; }
 html[dir="rtl"] code { direction: ltr; unicode-bidi: isolate; }
+/* Inline code that wraps keeps its edge and corners on each line. */
+code { -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1); }
 
 :is(table, kbd, time, .num) { font-variant-numeric: tabular-nums; }
