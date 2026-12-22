@@ -1,6 +1,7 @@
 //! Typing and text, as ProseMirror behaves: insertion at the caret, typing
 //! over selections, stored marks, mark inclusivity at mark boundaries,
-//! deletion by grapheme cluster, UTF-16 positions, input method
+//! deletion by grapheme cluster (Backspace by code point in scripts typed
+//! a code point per key), UTF-16 positions, input method
 //! composition, the keyboard's corrections and capitals, the placeholder,
 //! read-only editors and typing over a selected atom.
 
@@ -347,6 +348,71 @@ fn backspace_deletes_a_letter_with_its_combining_mark() {
     keys(&mut app, &["backspace"]);
     see(&mut app, &tree(r#"doc(paragraph("a"))"#));
     see(&mut app, "Sel 2-2");
+}
+
+/// A Tamil vowel sign is its own key: Backspace takes it and leaves the
+/// consonant, as text fields on GTK, Chromium, Android and Windows do, and
+/// Delete and the arrows keep to the whole cluster.
+#[test]
+fn backspace_takes_a_tamil_vowel_sign_and_leaves_its_consonant() {
+    let mut app = start(paragraphs(&["aகி"]));
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    keys(&mut app, &["left"]);
+    see(&mut app, "Sel 2-2");
+    keys(&mut app, &["end", "backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("aக"))"#));
+    see(&mut app, "Sel 3-3");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("a"))"#));
+    see(&mut app, "Sel 2-2");
+}
+
+#[test]
+fn delete_takes_a_tamil_cluster_whole() {
+    let mut app = start(paragraphs(&["கிa"]));
+    focus(&mut app);
+    keys(&mut app, &["home", "delete"]);
+    see(&mut app, &tree(r#"doc(paragraph("a"))"#));
+    see(&mut app, "Sel 1-1");
+}
+
+/// A Malayalam conjunct (KA, virama, KA) and an Arabic letter with a
+/// haraka each lose one code point per Backspace.
+#[test]
+fn backspace_takes_one_code_point_of_a_conjunct_and_of_a_haraka() {
+    let mut app = start(paragraphs(&["ക്ക"]));
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("ക്"))"#));
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("ക"))"#));
+
+    let mut app = start(paragraphs(&["بَ"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("ب"))"#));
+    see(&mut app, "Sel 2-2");
+}
+
+/// What a Backspace leaves of a conjunct joins the consonant after the
+/// caret (Devanagari TA and its virama, then RA), so the caret is inside a
+/// cluster: the next Backspace still takes one code point, the virama.
+#[test]
+fn backspace_takes_one_code_point_where_a_conjunct_joins_the_next_consonant() {
+    let mut app = start(paragraphs(&["सत्कर"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "left"]);
+    see(&mut app, "Sel 5-5");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("सत्र"))"#));
+    see(&mut app, "Sel 4-4");
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &tree(r#"doc(paragraph("सतर"))"#));
+    see(&mut app, "Sel 3-3");
 }
 
 #[test]
@@ -805,6 +871,21 @@ fn on_ios_a_deletion_in_the_sink_takes_whole_graphemes() {
     sink_text(&mut app, "ae\u{301}");
     see(&mut app, &doc("ae\u{301}"));
     see(&mut app, "Sel 4-4");
+    sink_text(&mut app, "a");
+    see(&mut app, &doc("a"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// The replay of a sink deletion counts graphemes, so a Tamil cluster the
+/// platform took whole goes whole, though a Backspace key would take its
+/// vowel sign alone.
+#[test]
+fn on_ios_a_deletion_in_the_sink_takes_a_tamil_cluster_whole() {
+    let mut app = start_on(paragraphs(&["aகி"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right", "right"]);
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("aகி"));
     sink_text(&mut app, "a");
     see(&mut app, &doc("a"));
     see(&mut app, "Sel 2-2");

@@ -2233,6 +2233,9 @@ impl Rv {
     /// to the platform's editing (ProseMirror leaves them to the
     /// browser's): the grapheme before or after the caret, the word with
     /// Control (Option on Apple's), the rest of the line with Command.
+    /// Backspace takes the code point before the caret alone from a cluster
+    /// of a script whose keyboards build it key by key
+    /// ([`backspace_code_point`]).
     fn delete_by_key(&self, event: &KeyEvent) -> bool {
         let dir = match event.key.as_str() {
             "Backspace" => -1,
@@ -2260,6 +2263,14 @@ impl Rv {
                 .map(|(pos, _)| pos)
         } else if (apple && event.alt) || (!apple && event.ctrl) {
             self.word_step(&doc, head, dir)
+        } else if dir < 0
+            // A deletion the platform made in the sink is replayed as one
+            // Backspace per grapheme of the text it took: those take whole
+            // clusters.
+            && !self.in_sink_edit.get()
+            && let Some(len) = backspace_code_point(&inline_text(at.parent()), head - start)
+        {
+            Some(head - len)
         } else {
             self.char_step(&doc, sel, dir).map(|s| s.head())
         };
@@ -5363,6 +5374,57 @@ fn next_boundary(text: &str, off: usize) -> Option<usize> {
 
 fn prev_boundary(text: &str, off: usize) -> Option<usize> {
     boundaries(text).into_iter().rev().find(|b| *b < off)
+}
+
+/// The UTF-16 length of the code point before `off` (UTF-16) when
+/// Backspace takes it alone: one of a cluster of several whose script is
+/// typed a code point per key, so that Backspace undoes one key (a Tamil
+/// vowel sign, a virama, an Arabic haraka) and leaves the letter, as text
+/// fields on GTK, Chromium, Android and Windows do there. `off` is the end
+/// of that cluster, or inside it: what such a Backspace leaves of a
+/// conjunct joins the consonant after the caret. `None` for every other
+/// cluster, which goes whole: a Latin letter with its combining mark, an
+/// emoji sequence, a flag.
+fn backspace_code_point(text: &str, off: usize) -> Option<usize> {
+    let mut end = 0;
+    for g in text.graphemes(true) {
+        let start = end;
+        end += g.encode_utf16().count();
+        if end < off {
+            continue;
+        }
+        let mut chars = g.chars();
+        let first = chars.next()?;
+        chars.next()?;
+        if !backspace_by_code_point(first) {
+            return None;
+        }
+        let mut at = start;
+        let before = g.chars().find(|c| {
+            at += c.len_utf16();
+            at >= off
+        })?;
+        return (at == off).then(|| before.len_utf16());
+    }
+    None
+}
+
+/// Whether a cluster that starts with `c` loses one code point per
+/// Backspace: Hebrew, Arabic and the scripts beside them up to U+08FF, the
+/// Indic scripts from Devanagari to Sinhala, Thai, Lao, Tibetan, Myanmar
+/// and Khmer. A subset of the scripts Pango sets
+/// `backspace_deletes_character` for (every base character but Latin,
+/// Cyrillic, Greek, Kana, Hangul, emoji and math).
+fn backspace_by_code_point(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0590..=0x08FF      // Hebrew, Arabic, Syriac, Thaana, N'Ko, Samaritan, Mandaic
+            | 0x0900..=0x0DFF // Devanagari to Sinhala
+            | 0x0E00..=0x0EFF // Thai, Lao
+            | 0x0F00..=0x0FFF // Tibetan
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+    )
 }
 
 /// The words of `text` (UTF-16 ranges).
