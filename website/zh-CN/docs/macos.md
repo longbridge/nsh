@@ -229,6 +229,8 @@ view.load(Bundle::source(code).into());
 
 `AppOptions::handoff` 把应用用 [`UrlScheme.setUrl`](../modules/nsh.md#handoff) 设置的地址交给系统，Handoff 可以在用户的其他设备上接着打开它。应用自己 scheme 的地址需要在 Info.plist 的 `NSUserActivityTypes` 中声明 `<bundle id>.url`。应用包声明了这个类型时（`nsh.json` 的 `"handoff": true`），`run_app` 会打开它。
 
+打包后的应用在 macOS 还在启动它时就开始运行代码，所以启动应用的链接（应用声明的 scheme、Web 链接或它打开的文档）可能在应用的代码运行之后、甚至首次渲染之后才到达，和运行中打开的链接一样。请在 [`UrlScheme.on("open")`](../modules/nsh.md#urlscheme)（文件用 [`Application.on("openFiles")`](../modules/nsh-desktop.md#打开文件)）里打开它，而不是在启动时读取 `UrlScheme.url()`。
+
 `AppOptions::notifications` 把进程的[通知](../modules/nsh.md#notifications)交给视图运行的应用：横幅、点击和角标都归它。默认关闭，这时嵌入应用的通知是 `unavailable`，你的应用的通知仍归你；`run_app` 会打开它。
 
 `AppOptions::login_item` 让 `run_app` 运行的应用拥有[登录项](../modules/nsh-desktop.md#登录时打开)：应用包的登录项
