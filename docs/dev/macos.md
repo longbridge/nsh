@@ -324,7 +324,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   `Mounter::revisit`), not by `needsDisplayOnBoundsChange`: Core Animation draws every marked layer, seen or not, so
   each resize would draw again all the text a long page had ever shown.
   During a live resize, the new frames of plain views (`View`, `Text`) out of sight wait in `Mounter::unplaced`:
-  each batch places those that can be seen where they are or where they go (`Mounter::place_shown`; where they go is
+  each batch places those that can be seen, with what overflows them, where they are or where they go (`Mounter::place_shown`; where they go is
   the frames the layout gave, `view::Planned`: left in place, a view leaving the screen would stay over what took its place) and
   the resize's end places the rest (`viewDidEndLiveResize`). Moving a view costs the main thread and Core Animation's
   commit whether it shows or not.
