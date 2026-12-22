@@ -185,6 +185,8 @@ public class NshView extends FrameLayout {
     private volatile String assetHttp;
     private volatile File assetDir;
     private volatile String assetApk;
+    /** Directories holding the files of the running app's extensions ({@code ext/<id>/…}), beside the app's; or null. */
+    private volatile File[] extensionAssets;
     private TextView status;
     private View errorView;
 
@@ -511,8 +513,9 @@ public class NshView extends FrameLayout {
             String app = readText(new File(file.getParentFile(), "app.json"));
             assetHttp = null;
             assetApk = null;
+            extensionAssets = null;
             assetDir = new File(file.getParentFile(), "assets");
-            Native.load(handle, code, false, map, capabilities, app, null);
+            Native.load(handle, code, false, map, capabilities, app, null, null);
             return true;
         } catch (Exception e) {
             reportError("cannot read bundle " + file + ": " + e);
@@ -544,7 +547,15 @@ public class NshView extends FrameLayout {
             assetHttp = null;
             assetDir = null;
             assetApk = dir + "/assets/";
-            Native.load(handle, code, true, null, capabilities, app, updater);
+            extensionAssets = null;
+            String extensions = null;
+            try {
+                if (updater != null) extensions = shippedExtensions(dir);
+            } catch (Exception e) {
+                // Those already installed still run.
+                android.util.Log.e("nsh", "cannot read the app's extensions: " + e);
+            }
+            Native.load(handle, code, true, null, capabilities, app, updater, extensions);
             return true;
         } catch (Exception e) {
             reportError("cannot read the app bundle: " + e);
@@ -563,6 +574,7 @@ public class NshView extends FrameLayout {
         assetHttp = null;
         assetDir = null;
         assetApk = dir + "/assets/";
+        extensionAssets = null;
         Native.runRust(handle);
     }
 
@@ -577,10 +589,65 @@ public class NshView extends FrameLayout {
         Native.runPackage(handle, taken);
     }
 
+    /** Called by {@code Native.load} before an app with extensions starts: where their files are. */
+    void useExtensionAssets(String[] dirs) {
+        File[] files = new File[dirs.length];
+        for (int i = 0; i < dirs.length; i++) files[i] = new File(dirs[i]);
+        extensionAssets = files;
+    }
+
+    /** The file of an extension at {@code path} of the assets, or null: the app's own. */
+    private File extensionAsset(String path) {
+        File[] dirs = extensionAssets;
+        if (dirs == null || !path.startsWith("ext/")) return null;
+        for (File dir : dirs) {
+            File file = new File(dir, path);
+            if (file.isFile()) return file;
+        }
+        return null;
+    }
+
+    /**
+     * The extensions the app in {@code dir} of the APK ships ({@code dir/assets/extensions}), as files the launcher
+     * reads: copied once per install of the APK into the cache directory. Null when it ships none.
+     */
+    private String shippedExtensions(String dir) throws Exception {
+        String from = dir + "/assets/extensions";
+        String[] names = getContext().getAssets().list(from);
+        if (names == null || names.length == 0) return null;
+        long installed = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0).lastUpdateTime;
+        File all = new File(getContext().getCacheDir(), "nsh-extensions");
+        File copy = new File(all, installed + "/" + dir);
+        if (copy.isDirectory()) return copy.getPath();
+        File[] old = all.listFiles();
+        if (old != null) for (File f : old) if (!f.getName().equals(Long.toString(installed))) deleteAll(f);
+        // Whole or not at all: the launcher reads a directory with the final name.
+        File part = new File(all, installed + "/" + dir + ".part");
+        deleteAll(part);
+        if (!part.mkdirs()) throw new java.io.IOException("cannot create " + part);
+        for (String name : names) {
+            if (!name.endsWith(".nshpkg")) continue;
+            try (InputStream in = getContext().getAssets().open(from + "/" + name);
+                    java.io.OutputStream out = new java.io.FileOutputStream(new File(part, name))) {
+                byte[] buf = new byte[64 * 1024];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            }
+        }
+        if (!part.renameTo(copy)) throw new java.io.IOException("cannot rename " + part);
+        return copy.getPath();
+    }
+
+    private static void deleteAll(File file) {
+        File[] files = file.listFiles();
+        if (files != null) for (File f : files) deleteAll(f);
+        file.delete();
+    }
+
     /** Called by {@code Native.runPackage} before the package starts. */
     void usePackageAssets(String dir) {
         assetHttp = null;
         assetApk = null;
+        extensionAssets = null;
         assetDir = new File(dir);
     }
 
@@ -815,6 +882,7 @@ public class NshView extends FrameLayout {
         }
         assetDir = null;
         assetApk = null;
+        extensionAssets = null;
         return Native.connectDevServer(handle, url);
     }
 
@@ -1751,6 +1819,12 @@ public class NshView extends FrameLayout {
             File dir = assetDir;
             String apk = assetApk;
             if (http != null) return Net.readDevServer(http + path);
+            File extension = extensionAsset(path);
+            if (extension != null) {
+                try (InputStream in = new FileInputStream(extension)) {
+                    return Net.readAll(in);
+                }
+            }
             if (dir != null) {
                 try (InputStream in = new FileInputStream(new File(dir, path))) {
                     return Net.readAll(in);
@@ -1776,8 +1850,11 @@ public class NshView extends FrameLayout {
         String http = assetHttp;
         File dir = assetDir;
         String apk = assetApk;
+        File extension = extensionAsset(path);
         if (http != null) {
             player.setDataSource(getContext(), android.net.Uri.parse(http + path));
+        } else if (extension != null) {
+            player.setDataSource(extension.getPath());
         } else if (dir != null) {
             player.setDataSource(new File(dir, path).getPath());
         } else if (apk != null) {
