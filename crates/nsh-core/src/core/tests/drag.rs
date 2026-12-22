@@ -218,8 +218,15 @@ fn a_finger_drags_after_a_long_press_but_on_a_desktop() {
     // Held first: a drag.
     send(&mut c, TouchPhase::Start, Touch, 10.0);
     clock.advance_to(crate::time::now() + std::time::Duration::from_millis(600));
+    let tapped = |c: &Core<FakeEngine>| {
+        c.commands
+            .iter()
+            .any(|(_, command)| matches!(command, Command::Haptic(_)))
+    };
+    assert!(!tapped(&c));
     send(&mut c, TouchPhase::Move, Touch, 60.0);
     assert_eq!(data(&c, 2), ["dragging"]);
+    assert!(tapped(&c));
     send(&mut c, TouchPhase::End, Touch, 60.0);
     drag_events(&mut c);
     // On a desktop any press drags past the slop.

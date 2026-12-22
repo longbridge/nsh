@@ -102,7 +102,7 @@ app's: `data-dragging:` styles the source while it is dragged and `data-drag-ove
 
 A drag starts once a pointer moved 4 points from where it pressed (a mouse, a trackpad, a pen; on a desktop any
 press), and once a finger moved after a long press, so a click on the source is still a press, a context menu still
-opens and a swipe over a list still scrolls it. The press under the drag then ends without its `onPress`, and the
+opens and a swipe over a list still scrolls it. A finger's drag starts with a light haptic on iOS and Android. The press under the drag then ends without its `onPress`, and the
 scroll views around stop taking the gesture.
 
 The innermost destination under the pointer that takes the value is the one the drag is over. Releasing over it drops
