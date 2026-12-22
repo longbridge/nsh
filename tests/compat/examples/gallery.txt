@@ -252,7 +252,7 @@ prop label:"Draggable card" accessibilityLabel Draggable card
 back
 tap text:Collapsing header
 expect 160 entries, by week
-expect WEEK 1
+expect Week 1
 expect Recent
 # Platform.
 back
