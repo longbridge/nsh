@@ -77,44 +77,42 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn create(&mut self, id: NodeId, tag: Tag) -> Result<(), ApplyError> {
         let kind = Kind::of(tag);
         let key = self.alloc(id, kind)?;
-        let mut custom_layout = None;
-        if let Some(role) = shader_role(tag) {
-            self.nodes[key as usize]
-                .rare
-                .as_deref_mut()
-                .and_then(|r| r.shader.as_mut())
-                .expect("a shader node")
-                .role = role;
-            if matches!(
-                role,
-                crate::shader::ShaderRole::Screen | crate::shader::ShaderRole::ScreenTransition
-            ) {
-                // A screen's effect takes no space: the surface is its box.
-                let mut style = crate::style::unstyled_layout();
-                style.position = taffy::Position::Absolute;
-                style.size = taffy::Size {
-                    width: taffy::Dimension::length(0.0),
-                    height: taffy::Dimension::length(0.0),
-                };
-                custom_layout = Some(style);
-            }
-        }
-        let context = leaf_context(kind);
-        let layout = match custom_layout {
-            Some(style) => match context {
-                Some(context) => self.layout.new_leaf_with_context(style, context),
-                None => self.layout.new_leaf(style),
-            },
-            None => self.layout.new_default_leaf(context),
-        };
+        let layout = self.layout.new_default_leaf(leaf_context(kind));
         self.layout.set_tag(layout, key);
         self.nodes[key as usize].layout = Some(layout);
+        self.take_shader_role(key, tag);
         self.sync_grid_role(key);
         self.became(key);
-        if kind == Kind::WebView && !self.components.environment.web_views {
-            self.web_view_unavailable(id);
-        }
         Ok(())
+    }
+
+    /// Shader node `key`, just made or retagged a `tag`, draws as that
+    /// element does.
+    fn take_shader_role(&mut self, key: Key, tag: Tag) {
+        use crate::shader::ShaderRole as R;
+        let Some(role) = shader_role(tag) else {
+            return;
+        };
+        let node = &mut self.nodes[key as usize];
+        node.rare
+            .as_deref_mut()
+            .and_then(|r| r.shader.as_mut())
+            .expect("a shader node")
+            .role = role;
+        let layout = node.layout.expect("a shader has a layout");
+        // A screen's effect takes no space: the surface is its box. A style
+        // set on the view it was before stands, as one set after would.
+        let unstyled = crate::style::unstyled_layout();
+        if matches!(role, R::Screen | R::ScreenTransition) && *self.layout.style(layout) == unstyled
+        {
+            let mut style = unstyled;
+            style.position = taffy::Position::Absolute;
+            style.size = taffy::Size {
+                width: taffy::Dimension::length(0.0),
+                height: taffy::Dimension::length(0.0),
+            };
+            self.layout.set_style(layout, style);
+        }
     }
 
     /// A web view on a platform that shows none fails at once (`onError`
@@ -401,6 +399,9 @@ impl<M: TextEngine> Core<M> {
         {
             self.overlay_made(key, layout);
         }
+        if kind == Kind::WebView && !self.components.environment.web_views {
+            self.web_view_unavailable(self.nodes[key as usize].id);
+        }
         self.sync_reclaim_self(key);
         self.sync_layout_style(key);
     }
@@ -508,16 +509,22 @@ impl<M: TextEngine> Core<M> {
         node.list = fresh.list;
         node.input = fresh.input;
         node.root = fresh.root;
+        // Its classes say what it tracks once it has some.
+        if node.classes.is_none() {
+            node.tracked = fresh.tracked;
+        }
         let fresh = fresh.rare.map(|r| *r).unwrap_or_default();
         if node.rare.is_some()
             || fresh.image.is_some()
             || fresh.control.is_some()
             || fresh.component.is_some()
+            || fresh.shader.is_some()
         {
             let rare = node.rare_mut();
             rare.image = fresh.image;
             rare.control = fresh.control;
             rare.component = fresh.component;
+            rare.shader = fresh.shader;
         }
         let layout = node.layout.expect("a view has a layout");
         // What it passes on follows its kind (a text passes on its color,
@@ -525,6 +532,7 @@ impl<M: TextEngine> Core<M> {
         self.repass(key);
         self.note_explicit_anchor_id(id, false);
         self.layout.set_node_context(layout, leaf_context(kind));
+        self.take_shader_role(key, tag);
         self.became(key);
         // A native component made in its place reads its style's accent.
         self.sync_accent(key);
