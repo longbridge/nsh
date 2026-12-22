@@ -1998,10 +1998,11 @@ impl<M: TextEngine> Core<M> {
         let id = self.nodes[key as usize].id;
         let skips = self.hint_skips_delay(key);
         let in_view = self.overlay_is_in_view(key);
+        let beside_popup = self.hint_anchor_has_popup(key);
         let Some(state) = self.overlay_mut(key) else {
             return;
         };
-        if !in_view || state.hinted || state.waiting.is_some() {
+        if !in_view || state.hinted || state.waiting.is_some() || beside_popup {
             return;
         }
         if skips {
@@ -2011,6 +2012,22 @@ impl<M: TextEngine> Core<M> {
         let delay = state.config.hint.unwrap_or(HINT_DELAY);
         state.waiting = Some(HintTimer(act_after(&executor, id, delay, Action::Hint(id))));
         self.sync_active_hint(key);
+    }
+
+    /// Whether a popup is open against the view hint `key` follows (a menu
+    /// and its button): the hint would cover the popup.
+    fn hint_anchor_has_popup(&self, key: Key) -> bool {
+        let Some(anchor) = self.hint_anchor(key) else {
+            return false;
+        };
+        let is_anchor = |id: Option<NodeId>| id.and_then(|id| self.key(id).ok()) == Some(anchor);
+        self.overlay_state.shown_overlays.iter().any(|&k| {
+            self.overlay(k).is_some_and(|s| {
+                s.config.hint.is_none()
+                    && s.host.is_some()
+                    && (is_anchor(s.explicit_anchor) || is_anchor(s.explicit_trigger))
+            })
+        })
     }
 
     /// Whether hint `key` shows at once as the pointer comes to its anchor,
