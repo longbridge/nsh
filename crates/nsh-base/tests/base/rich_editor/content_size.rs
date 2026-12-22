@@ -413,8 +413,8 @@ fn a_gap_on_the_content_part_spaces_the_blocks() {
     .unwrap();
     app.wait_for("Third").unwrap();
     let step = |screen: &Screen| Some(top_of(screen, "Second")? - top_of(screen, "First")?);
-    let before = step(&app.screen()).unwrap();
-    let first = top_of(&app.screen(), "First").unwrap();
+    let before = step(app.screen()).unwrap();
+    let first = top_of(app.screen(), "First").unwrap();
     app.press("id:space").unwrap();
     app.wait_until(
         "the blocks 24 points further apart",
@@ -423,7 +423,7 @@ fn a_gap_on_the_content_part_spaces_the_blocks() {
     )
     .unwrap();
     assert!(
-        (top_of(&app.screen(), "First").unwrap() - first).abs() < 1.0,
+        (top_of(app.screen(), "First").unwrap() - first).abs() < 1.0,
         "the gap is between the blocks, not around them"
     );
 }
