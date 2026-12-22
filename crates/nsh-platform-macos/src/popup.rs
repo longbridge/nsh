@@ -291,9 +291,23 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         .as_deref()
         .and_then(|v| v.downcast_ref::<NSTextView>())
         .map(|t| t.selectedRange());
+    // The field a field editor edits, which the panel edits again with its
+    // own; any other view itself.
+    let keeps = focused.as_ref().map(|v| {
+        v.downcast_ref::<NSTextView>()
+            .and_then(|t| t.delegate())
+            .and_then(|field| field.downcast::<NSView>().ok())
+            .unwrap_or_else(|| v.clone())
+    });
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
     REFOCUSING.set(focused.is_some());
     place(&popup);
+    // AppKit focuses the panel's first key view as it is ordered in unless
+    // it is told which view to focus: the one that keeps the focus, else the
+    // host, which takes none, so an overlay opening focuses nothing.
+    popup
+        .panel
+        .setInitialFirstResponder(Some(keeps.as_deref().unwrap_or(&popup.host)));
     sync_pointer(&popup, NSEvent::mouseLocation());
     // A child window stays above its parent and moves with it.
     // SAFETY: both windows are AppKit's, alive while this runs.

@@ -2148,7 +2148,8 @@ pub enum KeyboardDismissMode {
     /// As soon as a drag starts.
     #[prop(rename = "on-drag")]
     OnDrag,
-    /// Follows the finger while dragging down (iOS).
+    /// Follows the finger once a drag reaches the keyboard, and goes away or
+    /// comes back when it lifts (iOS, Android 11 on; before, as `OnDrag`).
     Interactive,
 }
 

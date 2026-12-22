@@ -53,6 +53,11 @@ final class InputBox extends FrameLayout implements Node {
     /** The text as last reported or set. */
     private String known = "";
     private boolean multiline;
+
+    boolean multiline() {
+        return multiline;
+    }
+
     /** Not `readOnly`: the user (and `insertText`) can edit it. */
     private boolean editable = true;
     /** What return does (`submitBehavior`, resolved by the core; encode.rs's codes). */

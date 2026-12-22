@@ -10,9 +10,15 @@ import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
@@ -707,6 +713,72 @@ final class WebBox extends WidgetBox {
         if (processGone && !revive()) return;
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The document navigated");
         web.loadUrl(url, headers);
+    }
+
+    /**
+     * Command 75 of `Mounter.command` ({@code sendInput}): input for the page as the user's own, so its events are
+     * trusted. {@code what}: 0 a tap at ({@code x}, {@code y}) of the viewport, in CSS pixels, 1 {@code text} typed,
+     * 2 Enter, 3 Tab, 4 Escape, 5 Backspace. It goes to the page's view, not through the window: the app's own
+     * touch and key handling never sees it. The web view takes the focus, as it does when the user taps it.
+     */
+    void sendInput(int what, float x, float y, String text) {
+        if (disposed || processGone) return;
+        if (!web.hasFocus()) web.requestFocus();
+        switch (what) {
+            case 0: tap(x, y); break;
+            case 1: type(text); break;
+            case 2: key(KeyEvent.KEYCODE_ENTER, 0); break;
+            case 3: key(KeyEvent.KEYCODE_TAB, 0); break;
+            case 4: key(KeyEvent.KEYCODE_ESCAPE, 0); break;
+            case 5: key(KeyEvent.KEYCODE_DEL, 0); break;
+            default: break;
+        }
+    }
+
+    /** A finger down and up at a point of the viewport. */
+    @SuppressWarnings("deprecation") // getScale: onScaleChanged, its replacement, does not tell the first scale.
+    private void tap(float x, float y) {
+        // Pixels per CSS pixel: the display's density at the page's own scale.
+        float scale = web.getScale();
+        long now = SystemClock.uptimeMillis();
+        for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
+            MotionEvent e = MotionEvent.obtain(now, now, action, x * scale, y * scale, 0);
+            e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            web.onTouchEvent(e);
+            e.recycle();
+        }
+    }
+
+    /**
+     * Types {@code text} into what has the page's focus: each character on the US layout's key for it, and what no
+     * US key types ({@code é}, CJK, emoji) on no key, as an input method commits it.
+     */
+    private void type(String text) {
+        KeyCharacterMap layout = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        for (int i = 0; i < text.length(); ) {
+            int c = text.codePointAt(i);
+            i += Character.charCount(c);
+            KeyEvent key = c == '\r' ? null : WebKeys.typing(layout, c);
+            if (c == '\r') {
+                // A CR LF is one line break.
+                if (i >= text.length() || text.charAt(i) != '\n') key(KeyEvent.KEYCODE_ENTER, 0);
+            } else if (key != null) {
+                key(key.getKeyCode(), key.getMetaState());
+            } else {
+                // The connection of the page's focused field (WebView keeps one); none: nothing takes text.
+                InputConnection field = web.onCreateInputConnection(new EditorInfo());
+                if (field != null) field.commitText(new String(Character.toChars(c)), 1);
+            }
+        }
+    }
+
+    /** A key's down and up, with its scan code: WebView names {@code KeyboardEvent.code} by it. */
+    private void key(int code, int meta) {
+        long now = SystemClock.uptimeMillis();
+        for (int action : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+            web.dispatchKeyEvent(new KeyEvent(now, now, action, code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD,
+                    WebKeys.scanCode(code), 0, InputDevice.SOURCE_KEYBOARD));
+        }
     }
 
     /** Starts a request without exposing a page-to-native bridge. */

@@ -2,7 +2,7 @@
 
 Read [rust.md](rust.md) first. This page goes family by family: the real constructor, the props and events that matter,
 one snippet, and what trips people up. Full prop tables and Rust examples are at
-`https://nsh.dev/elements/{name}.md` (`website/elements/` in an NSH checkout).
+`https://nsh.dev/elements/{kebab-case-name}.md` (`website/elements/` in an NSH checkout).
 Check the project’s resolved crate source when its version differs from the site.
 
 Host elements come from `nsh_core::prelude`: `view`, `text`, `scroll`, `image`, `svg`, `list`, `canvas`,

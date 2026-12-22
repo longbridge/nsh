@@ -5040,6 +5040,8 @@ covers [props] Editor.renderBlock
 
 # base-editor-view-state
 tap id:case-base-editor-view-state
+# Shown before the tap: the case before has a view named `measure` too.
+expect Reports: 52-60
 # The text opens with the app's folds and its line at the top.
 tap id:measure
 expect Top: 50 Folds: 52-60

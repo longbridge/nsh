@@ -182,6 +182,27 @@ final class TestAgent {
         });
     }
 
+    /**
+     * The mouse's wheel turned over {@code x}, {@code y} in the window so that a scroll view moves by {@code dx},
+     * {@code dy} pixels toward its end: the notches Android's scroll views turn into that distance.
+     */
+    static void wheel(NshView host, float x, float y, float dx, float dy) {
+        onMain(() -> {
+            View window = target(host);
+            android.view.ViewConfiguration c = android.view.ViewConfiguration.get(host.getContext());
+            MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
+            at.x = x;
+            at.y = y;
+            at.setAxisValue(MotionEvent.AXIS_HSCROLL, dx / c.getScaledHorizontalScrollFactor());
+            at.setAxisValue(MotionEvent.AXIS_VSCROLL, -dy / c.getScaledVerticalScrollFactor());
+            long now = SystemClock.uptimeMillis();
+            MotionEvent e = mouseEvent(now, MotionEvent.ACTION_SCROLL, at, 0);
+            window.dispatchGenericMotionEvent(e);
+            e.recycle();
+            return null;
+        });
+    }
+
     private static void hoverEvent(View window, int action, float x, float y) {
         MotionEvent e = mouseEvent(SystemClock.uptimeMillis(), action, x, y, 0);
         window.dispatchGenericMotionEvent(e);
@@ -193,14 +214,18 @@ final class TestAgent {
      * the gesture that went down at {@code down}.
      */
     private static MotionEvent mouseEvent(long down, int action, float x, float y, int buttons) {
-        MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
-        // The first pointer's id: the default, -1, is none, which a VelocityTracker refuses.
-        pointer.id = 0;
-        pointer.toolType = MotionEvent.TOOL_TYPE_MOUSE;
         MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
         at.x = x;
         at.y = y;
         at.pressure = buttons != 0 ? 1 : 0;
+        return mouseEvent(down, action, at, buttons);
+    }
+
+    private static MotionEvent mouseEvent(long down, int action, MotionEvent.PointerCoords at, int buttons) {
+        MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
+        // The first pointer's id: the default, -1, is none, which a VelocityTracker refuses.
+        pointer.id = 0;
+        pointer.toolType = MotionEvent.TOOL_TYPE_MOUSE;
         return MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1, new MotionEvent.PointerProperties[] {pointer},
                 new MotionEvent.PointerCoords[] {at}, 0, buttons, 1, 1, 0, 0,
                 android.view.InputDevice.SOURCE_MOUSE, 0);
