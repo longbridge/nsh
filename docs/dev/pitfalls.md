@@ -1120,6 +1120,13 @@ Things that were found the hard way. Read the section of the area you change bef
   `NSMenuItem.h`); `chrome::set_icon` sets it, by `msg_send!` behind `respondsToSelector:` as objc2-app-kit has no
   binding and older systems no property.
 
+- **macOS 27.2 will not take a window out of captures a second time**: for an app started by LaunchServices or
+  launchd (not one run from a shell), once `NSWindow.sharingType` has left its default `.readOnly`, the getter reads
+  `.none` from then on, and after `.none` → `.readOnly`, WindowServer refuses `.none` again (`kCGWindowSharingState`
+  stays 1; even SkyLight's own setter returns success and changes nothing). So `capture: false` at open and a single
+  `true` → `false` work, but `false` → `true` → `false` leaves the window in captures. Read `kCGWindowSharingState`
+  (`CGWindowListCopyWindowInfo`), not the getter, to know where a window is (`tests/native/window_capture.rs`).
+
 - **TextKit 2 has no rect for text it has not laid out**: an `NSTextView` lays out only the text near its visible part,
   and `firstRectForCharacterRange:actualRange:` answers `NSZeroRect` for the rest, so input methods open their
   candidates at the screen's bottom-left corner (macOS 27.2, a standalone probe). A point-wide input, as the editors'

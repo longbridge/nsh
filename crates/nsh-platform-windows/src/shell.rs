@@ -70,6 +70,8 @@ pub(crate) struct Attrs {
     pub(crate) transparent: bool,
     pub(crate) backdrop: Backdrop,
     pub(crate) shadow: bool,
+    /// It shows in screen captures and recordings.
+    pub(crate) capture: bool,
     pub(crate) progress: Option<WindowProgress>,
 }
 
@@ -99,6 +101,7 @@ impl Default for Attrs {
             transparent: false,
             backdrop: Backdrop::None,
             shadow: true,
+            capture: true,
             progress: None,
         };
         attrs.merge(&WindowAttributes::for_kind(WindowKind::Normal));
@@ -144,6 +147,7 @@ impl Attrs {
             transparent,
             backdrop,
             shadow,
+            capture,
             progress
         );
         if let Some(pointer) = diff.pointer_events {
@@ -679,6 +683,22 @@ pub(crate) fn shown(hwnd: HWND) {
     }
 }
 
+/// Leaves `hwnd` out of screen captures and recordings (`capture: false`)
+/// or puts it back: `WDA_EXCLUDEFROMCAPTURE`, which Windows 10 2004 and
+/// later have; on earlier versions the call fails and the window still
+/// shows in captures.
+fn set_capture(hwnd: HWND, capture: bool) {
+    let affinity = if capture {
+        WDA_NONE
+    } else {
+        WDA_EXCLUDEFROMCAPTURE
+    };
+    // SAFETY: a plain call on a live top-level window of this process.
+    if let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd, affinity) } {
+        log::debug!("window: `capture: {capture}` is not supported here: {e}");
+    }
+}
+
 /// The taskbar made the window's button (again): its progress shows on it.
 pub(crate) fn button_created(hwnd: HWND) {
     shown(hwnd);
@@ -767,6 +787,9 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
     }
     if changed(&|b| b.closable != after.closable) {
         set_closable(hwnd, after.closable);
+    }
+    if changed(&|b| b.capture != after.capture) && (before.is_some() || !after.capture) {
+        set_capture(hwnd, after.capture);
     }
     if changed(&|b| b.closable != after.closable || b.minimizable != after.minimizable) {
         crate::window::invalidate(hwnd);
@@ -1216,6 +1239,30 @@ mod tests {
     };
 
     use super::*;
+
+    /// `capture: false` leaves the window out of screen captures
+    /// (`WDA_EXCLUDEFROMCAPTURE`) and `true` puts it back (#7141).
+    #[test]
+    fn capture_sets_the_display_affinity() {
+        let surface = Surface::new(Default::default());
+        let hwnd = crate::window::create(&surface, "NSH #7141", (240, 160), None, false).unwrap();
+        let affinity = || {
+            let mut value = 0u32;
+            // SAFETY: a plain query on the test's own window.
+            unsafe { GetWindowDisplayAffinity(hwnd, &mut value) }.unwrap();
+            value
+        };
+        let mut diff = WindowAttributes::default();
+        diff.capture = Some(false);
+        apply(&surface, hwnd, &diff);
+        assert!(!crate::window::shell(hwnd).unwrap().attrs().capture);
+        assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE.0);
+        diff.capture = Some(true);
+        apply(&surface, hwnd, &diff);
+        assert_eq!(affinity(), WDA_NONE.0);
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
 
     /// A frameless window that cannot be resized keeps DWM's shadow,
     /// corners and border (#6329): a frame style, yet all client area and
