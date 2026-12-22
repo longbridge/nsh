@@ -227,6 +227,12 @@ selectable: the app shows its own menu with `Menu.popup`. On Windows, that menu'
 the selection, beside the app's own items for what is selected. Without a listener, the platform's edit menu opens
 (Copy and Select All).
 
+`selectionMenu` adds the app's `MenuItem`s after the system's items in that menu, on the phones and the desktops.
+`selectionMenu={false}` hides the whole menu, the system's items and the app's, so the app can draw its own bar of
+actions over `onSelectionChange`'s `pageBounds`: the highlight, the handles, copying, `clearSelection()`,
+`selectAll()` and `onSelectionChange` stay. In Rust it is `.selection_menu(vec![..])` or `.selection_menu(false)`.
+On the web the browser keeps its own menu.
+
 An [`Input`](./input.md)'s `onSelectionChange` is its own: the caret and selection in its text (`{ start, end }`).
 
 ## How a selection is made

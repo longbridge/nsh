@@ -2279,6 +2279,62 @@ impl From<bool> for ScrollbarSetting {
 
 crate::static_reactive!(ScrollbarSetting: ScrollbarSetting, bool);
 
+/// Which selection menu a selectable view shows (`selectionMenu`).
+#[derive(Debug, Clone)]
+pub enum SelectionMenuSetting {
+    /// No selection menu (`false`): the system's own menu and the app's
+    /// items are hidden, and the selection stays so the app can draw its
+    /// own actions.
+    Hidden,
+    /// The system's own selection menu, followed by these app items
+    /// (`true`, `[]`, or the app's items): empty keeps the system's alone.
+    Shown(Vec<crate::element::desktop::MenuItem>),
+}
+
+impl From<bool> for SelectionMenuSetting {
+    fn from(shows: bool) -> Self {
+        if shows {
+            Self::Shown(Vec::new())
+        } else {
+            Self::Hidden
+        }
+    }
+}
+
+impl From<Vec<crate::element::desktop::MenuItem>> for SelectionMenuSetting {
+    fn from(items: Vec<crate::element::desktop::MenuItem>) -> Self {
+        Self::Shown(items)
+    }
+}
+
+crate::static_reactive!(SelectionMenuSetting: bool, Vec<crate::element::desktop::MenuItem>);
+
+impl crate::element::IntoReactive<SelectionMenuSetting>
+    for crate::element::Reactive<Vec<crate::element::desktop::MenuItem>>
+{
+    fn into_reactive(self) -> crate::element::Reactive<SelectionMenuSetting> {
+        self.map(SelectionMenuSetting::from)
+    }
+}
+
+macro_rules! selection_menu_from_reactive {
+    ($ty:ident) => {
+        impl crate::element::IntoReactive<SelectionMenuSetting>
+            for crate::element::$ty<Vec<crate::element::desktop::MenuItem>>
+        {
+            fn into_reactive(self) -> crate::element::Reactive<SelectionMenuSetting> {
+                crate::element::Reactive::Bound(std::rc::Rc::new(move || {
+                    SelectionMenuSetting::from(self.get())
+                }))
+            }
+        }
+    };
+}
+
+selection_menu_from_reactive!(Signal);
+selection_menu_from_reactive!(ReadSignal);
+selection_menu_from_reactive!(Memo);
+
 /// How an `<image>` is shown, besides its source.
 #[derive(Debug, Clone, PartialEq, HostProps)]
 pub enum ImageProp {
@@ -4555,26 +4611,24 @@ pub enum Prop {
     /// another is part of the outer one.
     #[prop(js = "selectable", on = VIEW, shared)]
     SelectableView(bool),
-    /// `selectionMenu` of a selectable view: the app's items of the
-    /// system's selection menu (iOS's edit menu, Android's floating text
-    /// actions, the desktops' secondary-click menu), after the system's own,
-    /// which stay. Plain items and separators only: submenus, roles,
-    /// shortcuts and check marks are left out. A chosen item is reported
-    /// as the root's [`EventKind::Menu`] with its id, as a menu's; the web
-    /// shows the browser's menu alone. Empty is unset.
-    #[prop(js = "selectionMenu", on = VIEW, with = crate::js::host_values::selection_menu, reset = Prop::SelectionMenu(Vec::new()), ts = "import(\"nsh/desktop\").MenuItem[]")]
+    /// `selectionMenu` of a selectable view: the selection menu on every
+    /// native platform (iOS's edit menu, Android's floating text actions,
+    /// the desktops' secondary-click menu), holding the system's own items
+    /// followed by the app's. An array adds the app's items after the
+    /// system's; `[]` or `true` keeps the system's alone; `false` hides the
+    /// whole menu so the app draws its own bar of actions over the
+    /// selection from `onSelectionChange`'s `pageBounds`, while the
+    /// highlight, the handles, copying, `clearSelection()`, `selectAll()`
+    /// and `onSelectionChange` stay. Plain items and separators only:
+    /// submenus, roles, shortcuts and check marks are left out. A chosen
+    /// item is reported as the root's [`EventKind::Menu`] with its id, as a
+    /// menu's; the web shows the browser's menu alone. Empty is unset.
+    #[prop(js = "selectionMenu", on = VIEW, with = crate::js::host_values::selection_menu, reset = Prop::SelectionMenu(Vec::new()), ts = "boolean | import(\"nsh/desktop\").MenuItem[]")]
     SelectionMenu(Vec<crate::desktop::MenuItem>),
-    /// `systemSelectionMenu` of a selectable view: whether the system's own
-    /// selection menu shows (default true): the desktops' secondary-click
-    /// menu, iOS's edit menu and Android's floating text actions, with Copy,
-    /// Select All, Share and the installed text actions. Set `false` for an
-    /// app that draws its own bar of actions over the selection from
-    /// `onSelectionChange`'s `pageBounds`: the highlight, the handles,
-    /// copying, `clearSelection()` and `selectAll()` stay, and the
-    /// `selectionMenu` items are left out (they belong to the system menu).
-    /// The web keeps the browser's own menu.
-    #[prop(js = "systemSelectionMenu", on = VIEW, default = true, ts = "boolean")]
-    SystemSelectionMenu(bool),
+    /// `selectionMenu={false}` of a selectable view: the selection menu is
+    /// hidden, clearing the app's items too. Set by `Element::selection_menu`
+    /// and the host decoder; never by JS as a name of its own.
+    SelectionMenuHidden(bool),
     /// The text continues the text before it in document order (a long
     /// line's next wrapped part): a selection's copy joins the two with
     /// nothing between them, and a double or triple click selects across

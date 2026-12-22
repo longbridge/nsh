@@ -852,6 +852,9 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     use nsh_core::desktop::MenuRole;
 
     use crate::chrome::LocalItem;
+    if area.state().props.hide_selection_menu {
+        return;
+    }
     // The area becomes the active one, for Select All and the keys.
     let key = surface.key();
     let selected = with_area(key, area, |a| !a.model.is_empty());

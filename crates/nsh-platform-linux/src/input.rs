@@ -1206,6 +1206,9 @@ fn wheel_event(
 /// items run the `clipboard.copy` / `selection.select-all` actions the
 /// target installs.
 fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
+    if target.state().props.hide_selection_menu {
+        return true;
+    }
     let selected = if target.state().props.selectable_view {
         crate::selectable_view::has_selection(surface, target)
     } else {

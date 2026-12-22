@@ -1184,17 +1184,25 @@ pub trait Element: IntoElement + Sized {
         self
     }
 
-    /// The app's items of the selection menu of this selectable view
-    /// ([`Self::selectable`]; TSX `selectionMenu`): shown after the
-    /// system's own (Copy, Select All, Look Up, Share…), which stay, in
-    /// iOS's edit menu (iOS 16 and later), Android's floating text actions
-    /// and the desktops' secondary-click menu; the web shows the browser's
-    /// menu alone. Each item's
+    /// The selection menu of this selectable view ([`Self::selectable`];
+    /// TSX `selectionMenu`): the system's own items (Copy, Select All, Look
+    /// Up, Share…) followed by the app's, in iOS's edit menu (iOS 16 and
+    /// later), Android's floating text actions and the desktops'
+    /// secondary-click menu; the web shows the browser's menu alone. Each
+    /// app item's
     /// [`MenuItem::on_select`](super::desktop::MenuItem::on_select) runs
     /// when it is chosen; the selected text is the one
     /// [`Interactive::on_text_selection_change`] last reported. Plain items
     /// and separators only: submenus, roles, shortcuts and check marks are
     /// left out. The outermost selectable view's items are the selection's.
+    ///
+    /// `false` hides the whole menu on every native backend, system items
+    /// and the app's alike, for an app that draws its own bar of actions
+    /// over the selection (from
+    /// [`Interactive::on_text_selection_change`]'s `page_bounds`): the
+    /// highlight, the handles, copying and the selection events stay.
+    /// `true` or an empty list keeps the system's menu alone. Default:
+    /// the system's menu alone.
     ///
     /// ```ignore
     /// view()
@@ -1203,24 +1211,17 @@ pub trait Element: IntoElement + Sized {
     ///         MenuItem::new("Highlight").on_select(highlight),
     ///         MenuItem::new("Define").on_select(define),
     ///     ])
+    ///
+    /// // The app draws its own selection bar.
+    /// view().selectable(true).selection_menu(false)
     /// ```
-    fn selection_menu(mut self, items: impl IntoReactive<Vec<super::desktop::MenuItem>>) -> Self {
-        super::host::bind_prop(self.node(), items, |items| {
-            Prop::SelectionMenu(super::desktop::register_selection_menu(items))
+    fn selection_menu(mut self, menu: impl IntoReactive<crate::SelectionMenuSetting>) -> Self {
+        super::host::bind_prop(self.node(), menu, |menu| match menu {
+            crate::SelectionMenuSetting::Hidden => Prop::SelectionMenuHidden(true),
+            crate::SelectionMenuSetting::Shown(items) => {
+                Prop::SelectionMenu(super::desktop::register_selection_menu(items))
+            }
         });
-        self
-    }
-
-    /// Whether the system's own selection menu shows for this selectable
-    /// view ([`Self::selectable`]; TSX `systemSelectionMenu`): the
-    /// system's menu on each platform, with the app's [`Self::selection_menu`]
-    /// items after it. Set `false` for an app that draws its own bar of
-    /// actions over the selection (from [`Interactive::on_text_selection_change`]'s
-    /// `page_bounds`): the highlight, the handles, copying and the selection
-    /// events stay, and no system menu opens. Default true. The web keeps
-    /// the browser's own menu.
-    fn system_selection_menu(mut self, shows: impl IntoReactive<bool>) -> Self {
-        super::host::bind_prop(self.node(), shows, Prop::SystemSelectionMenu);
         self
     }
 

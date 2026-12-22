@@ -997,6 +997,9 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     use nsh_core::desktop::MenuRole;
 
     use crate::chrome::LocalItem;
+    if area.state().props.hide_selection_menu {
+        return;
+    }
     let key = surface.key();
     let selected = selected_text(key, Some(area)).is_some_and(|t| !t.is_empty());
     let (copied, all) = (area.clone(), area.clone());

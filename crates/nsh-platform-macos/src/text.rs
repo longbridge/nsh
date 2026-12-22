@@ -3978,6 +3978,9 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation::NSString;
 
+    if area.is_some_and(|area| area.state().props().hide_selection_menu) {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };

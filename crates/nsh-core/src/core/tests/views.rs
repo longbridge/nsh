@@ -6971,23 +6971,23 @@ fn an_elements_accessibility_value_follows_its_signals() {
     assert_eq!(value(&batch).map(|(_, v)| v), Some(Some(range(Some(0.0)))));
 }
 
-/// A selectable view's `systemSelectionMenu={false}` reaches its view
-/// props as `hide_system_selection_menu`; without it the system menu stays.
+/// A selectable view's `selectionMenu={false}` reaches its view props as
+/// `hide_selection_menu`; `true` or an unset prop shows the system menu.
 #[test]
-fn system_selection_menu_reaches_the_view_and_defaults_to_shown() {
+fn selection_menu_false_hides_the_menu_and_defaults_to_shown() {
     #[derive(Default)]
     struct Area;
     #[derive(Clone, PartialEq, Props)]
     struct AreaProps {
-        hide: Option<bool>,
+        menu: Option<bool>,
     }
     impl Component for Area {
         type Props = AreaProps;
         type Event = NoEvent;
         fn view(props: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
             let view = view().selectable(true);
-            match props.hide {
-                Some(hide) => view.system_selection_menu(!hide).child(text("Some words")),
+            match props.menu {
+                Some(shows) => view.selection_menu(shows).child(text("Some words")),
                 None => view.child(text("Some words")),
             }
         }
@@ -6998,16 +6998,16 @@ fn system_selection_menu_reaches_the_view_and_defaults_to_shown() {
             .iter()
             .filter_map(|i| match i {
                 MountItem::ViewProps { props, .. } if props.selectable_view => {
-                    Some(props.hide_system_selection_menu)
+                    Some(props.hide_selection_menu)
                 }
                 _ => None,
             })
             .collect()
     };
 
-    for (hide, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+    for (menu, expected) in [(Some(false), true), (Some(true), false), (None, false)] {
         let mut c = core();
-        c.mount_root(&Root::new::<Area>(move || AreaProps { hide }));
+        c.mount_root(&Root::new::<Area>(move || AreaProps { menu }));
         assert_eq!(hidden(&c.commit().unwrap()), vec![expected]);
     }
 }

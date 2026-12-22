@@ -746,10 +746,18 @@ fn menu_role(name: &str) -> Option<crate::desktop::MenuRole> {
 
 // --- Whole variants ---------------------------------------------------------
 
-/// `selectionMenu`: `nsh/desktop`'s `MenuItem` items. Handlers (`onSelect`)
-/// are taken by the JS runtime when it sets the prop; this decode leaves
-/// their ids at 0.
+/// `selectionMenu`: whether the selection menu shows (`boolean`; `false`
+/// hides it) or `nsh/desktop`'s `MenuItem` items. Handlers (`onSelect`) are
+/// taken by the JS runtime when it sets the prop; this decode leaves their
+/// ids at 0. Nullish keeps the system's menu alone.
 pub(crate) fn selection_menu<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    if let Some(shows) = input.as_bool() {
+        return Some(if shows {
+            Prop::SelectionMenu(Vec::new())
+        } else {
+            Prop::SelectionMenuHidden(true)
+        });
+    }
     if input.is_nullish() {
         return Some(Prop::SelectionMenu(Vec::new()));
     }

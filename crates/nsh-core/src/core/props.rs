@@ -2164,8 +2164,16 @@ impl<M: TextEngine> Core<M> {
                 let items: std::sync::Arc<[crate::desktop::MenuItem]> =
                     crate::desktop::MenuItem::selection_menu(&items).into();
                 let props = node.props.get_or_insert_default();
+                let mut changed = false;
                 if props.selection_menu != items {
                     props.selection_menu = items;
+                    changed = true;
+                }
+                if props.hide_selection_menu {
+                    props.hide_selection_menu = false;
+                    changed = true;
+                }
+                if changed {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
@@ -2183,11 +2191,18 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
-            Prop::SystemSelectionMenu(visible) => {
-                let hidden = !visible;
+            Prop::SelectionMenuHidden(hidden) => {
                 let props = node.props.get_or_insert_default();
-                if props.hide_system_selection_menu != hidden {
-                    props.hide_system_selection_menu = hidden;
+                let mut changed = false;
+                if props.hide_selection_menu != hidden {
+                    props.hide_selection_menu = hidden;
+                    changed = true;
+                }
+                if hidden && !props.selection_menu.is_empty() {
+                    props.selection_menu = std::sync::Arc::from([]);
+                    changed = true;
+                }
+                if changed {
                     flags |= dirty::VIEW_PROPS;
                 }
             }

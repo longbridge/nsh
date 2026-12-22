@@ -253,25 +253,31 @@
   innermost one's index. The core lists a cell's texts with `selection::list_texts`, which macOS and the headless
   backend also use for an area; the other backends still walk their views themselves. An end outside a list item
   leaves its field out. The web does not report them yet.
-- **Selection menu**: `selectionMenu` on a selectable view (Rust `Element::selection_menu`, the host prop
-  `Prop::SelectionMenu`, `ViewProps::selection_menu`) takes `nsh/desktop`'s `MenuItem`s, each running its `onSelect`;
-  they go after the system's items, which always stay. The core keeps plain items and separators
-  (`desktop::MenuItem::selection_menu`: inline sections expanded; submenus, roles, shortcuts and check marks left
-  out; no leading, trailing or repeated separators); a chosen item is reported as the root's `Menu` event with its id,
-  as a menu's (nsh-js keeps the functions by the view's id and frees them with it; Rust's live with the binding). The
-  outermost area's items are the selection's. macOS appends them to the secondary-click menu (`text::context_menu`,
-  built by `chrome::menu`), Windows and GPUI to their popup (`selectable_view::context_menu`), GTK as a section of
-  the edit popover (`selection-menu.item-N` actions), iOS 16 and later to the edit menu
-  (`editMenuInteraction:menuForConfiguration:suggestedActions:`; groups between separators are inline sections; iOS
-  15's `UIMenuController` shows the system's items alone), Android to the floating `ActionMode` before the
-  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`), with their icons
-  (`loadIcons`: AOSP's toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for
-  an item without one). The web shows the browser's menu alone: the browser's renderer drops the prop.
-- **System selection menu**: `systemSelectionMenu` on a selectable view (`ViewProps::hide_system_selection_menu`,
-  default true) hides the system's own menu on the phones: iOS's `show_menu` does not present the edit menu, and
-  Android's `SelectableView.showToolbar` skips the floating `ActionMode` (its `setSystemMenu` finishes one that is
-  open without clearing the selection). The highlight, the handles, `clearSelection()`, `selectAll()`, copying and
-  `onSelectionChange` stay, and the `selectionMenu` items are not shown.
+- **Selection menu**: `selectionMenu` on a selectable view (Rust `Element::selection_menu`,
+  `SelectionMenuSetting`; the host prop `Prop::SelectionMenu`; `ViewProps::selection_menu` and
+  `ViewProps::hide_selection_menu`) is the selection menu on every native platform, with the system's own items
+  followed by the app's. An array adds `nsh/desktop`'s `MenuItem`s, each running its `onSelect`; `[]` or `true`
+  keeps the system's alone; `false` hides the whole menu, the system's own items and the app's, so the app can draw
+  its own bar of actions over the selection (like `scrollbar={false}` hides the scroll bar). The core keeps plain
+  app items and separators (`desktop::MenuItem::selection_menu`: inline sections expanded; submenus, roles, shortcuts
+  and check marks left out; no leading, trailing or repeated separators); a chosen item is reported as the root's
+  `Menu` event with its id, as a menu's (nsh-js keeps the functions by the view's id and frees them with it; Rust's
+  live with the binding). The outermost area's items and visibility are the selection's. macOS appends them to the
+  secondary-click menu (`text::context_menu`, built by `chrome::menu`; `hide_selection_menu` returns before the
+  menu opens), Windows and GPUI to their popup (`selectable_view::context_menu`; likewise returns before opening),
+  GTK as a section of the edit popover (`selection-menu.item-N` actions; `edit_menu` returns taken without opening),
+  iOS 16 and later to the edit menu (`editMenuInteraction:menuForConfiguration:suggestedActions:`; groups between
+  separators are inline sections; iOS 15's `UIMenuController` shows the system's items alone), Android to the
+  floating `ActionMode` before the `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`),
+  with their icons (`loadIcons`: AOSP's toolbar shows no app's icon; ColorOS's shows every item's in the overflow and
+  leaves a gap for an item without one). The web shows the browser's menu alone: the browser's renderer drops the prop.
+- **Hidden selection menu**: `selectionMenu={false}` (`ViewProps::hide_selection_menu`) hides the menu on every
+  native backend: macOS's `text::context_menu`, Windows's and GPUI's `selectable_view::context_menu` and GTK's
+  `edit_menu` return without opening it; iOS's `show_menu` does not present the edit menu; Android's
+  `SelectableView.showToolbar` skips the floating `ActionMode` (its `setSelectionMenu(false)` finishes one that is
+  open without clearing the selection; setting it back to true opens the toolbar on the next selection change).
+  The highlight, the handles, `clearSelection()`, `selectAll()`, copying and `onSelectionChange` stay, and the
+  app's `selectionMenu` items are hidden with the system's.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new

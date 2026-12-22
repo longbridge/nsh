@@ -2184,6 +2184,32 @@ fn selection_menu_items_run_when_chosen() {
     });
 }
 
+const SELECTION_MENU_HIDDEN: &str = r##"import { mount, Text, View } from "nsh";
+
+mount(() => (
+  <View selectable selectionMenu={false}>
+    <Text>Some words</Text>
+  </View>
+));
+"##;
+
+/// `selectionMenu={false}` reaches the selectable view's props as
+/// `hide_selection_menu`, leaving it unset otherwise.
+#[test]
+fn selection_menu_false_hides_the_menu() {
+    let (_engine, rx) = start_app(SELECTION_MENU_HIDDEN);
+    let hidden_of = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::ViewProps { props, .. } if props.selectable_view => {
+                Some(props.hide_selection_menu)
+            }
+            _ => None,
+        })
+    };
+    let first = next(&rx, |b| hidden_of(b).is_some());
+    assert_eq!(hidden_of(&first), Some(true));
+}
+
 const PAGE_HEADER: &str = r#"import { mount, Text, View } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 

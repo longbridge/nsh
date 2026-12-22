@@ -895,7 +895,7 @@ event id:own onSelectionChange text=
 expect Own read: nothing
 expect Area selected: nothing
 covers [events] onSelectionChange
-covers [props] systemSelectionMenu
+covers [props] selectionMenu
 # base-popups
 tap id:case-base-popups
 # Shown at first: a controlled popover, one with `defaultOpen`, a tooltip

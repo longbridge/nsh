@@ -83,8 +83,8 @@ final class SelectableView implements SelectionHandle.Owner {
     /** A dragged handle passed the other: each marks the other end until the finger lifts. */
     private boolean swapped;
     android.view.ActionMode mode;
-    /** Whether the system's floating toolbar shows (`systemSelectionMenu`). */
-    private boolean systemMenu = true;
+    /** Whether the floating toolbar shows ({@code selectionMenu} is not false). */
+    private boolean selectionMenu = true;
     /** The app's items of the menu (`selectionMenu`), after the system's. */
     MenuEntry[] menu = new MenuEntry[0];
     /** The loaded icons of {@link #menu}, by URI. */
@@ -138,10 +138,13 @@ final class SelectableView implements SelectionHandle.Owner {
         this.id = id;
     }
 
-    /** Shows or hides the system's floating toolbar (`systemSelectionMenu`). */
-    void setSystemMenu(boolean show) {
-        if (systemMenu == show) return;
-        systemMenu = show;
+    /**
+     * Shows or hides the floating toolbar (`selectionMenu`). Showing it
+     * again after hiding opens the toolbar on the next selection change.
+     */
+    void setSelectionMenu(boolean show) {
+        if (selectionMenu == show) return;
+        selectionMenu = show;
         if (!show) hideToolbar();
     }
 
@@ -889,7 +892,7 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private void showToolbar() {
         if (handle == 0 || empty()) return;
-        if (!systemMenu) {
+        if (!selectionMenu) {
             hideToolbar();
             return;
         }

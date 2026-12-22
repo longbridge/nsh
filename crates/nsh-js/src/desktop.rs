@@ -1127,19 +1127,27 @@ pub(crate) fn set_header_items(
     )
 }
 
-/// Sets `selectionMenu` on view `id` from JS value `value`: assigns the
-/// items' ids and keeps their `onSelect` functions by the view's id (in
-/// the slot header items use), freed when the prop changes or the view
-/// goes.
+/// Sets `selectionMenu` on view `id` from JS value `value`: `false` hides
+/// the menu, `true` or nullish keeps the system's alone, and an array
+/// assigns the items' ids and keeps their `onSelect` functions by the
+/// view's id (in the slot header items use), freed when the prop changes
+/// or the view goes.
 pub(crate) fn set_selection_menu(
     cx: *mut JsContext,
     id: u32,
     value: JsValue,
 ) -> Result<(), JsValue> {
     listen(cx)?;
-    let items = if nullish(value) {
+    let prop = if nullish(value) {
         clear_header(cx, id, Handlers::SelectionMenu);
-        Vec::new()
+        Prop::SelectionMenu(Vec::new())
+    } else if unsafe { qjs::JS_IsBool(value) } {
+        clear_header(cx, id, Handlers::SelectionMenu);
+        if unsafe { qjs::JS_VALUE_GET_BOOL(value) } {
+            Prop::SelectionMenu(Vec::new())
+        } else {
+            Prop::SelectionMenuHidden(true)
+        }
     } else {
         let mut decoder = Decoder {
             cx,
@@ -1159,7 +1167,7 @@ pub(crate) fn set_selection_menu(
                         functions: std::mem::take(&mut decoder.functions),
                     }],
                 );
-                items
+                Prop::SelectionMenu(items)
             }
             Err(message) => {
                 decoder.free();
@@ -1167,13 +1175,7 @@ pub(crate) fn set_selection_menu(
             }
         }
     };
-    dom::push_op(
-        cx,
-        Op::SetProp {
-            id,
-            prop: Prop::SelectionMenu(items),
-        },
-    )
+    dom::push_op(cx, Op::SetProp { id, prop })
 }
 
 /// `Tray.set(options | null)`.

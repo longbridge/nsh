@@ -1857,9 +1857,9 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
     e.int(p.document_line.map_or(-1, |line| line as i32));
     selection_menu(e, &p.selection_menu);
-    // Whether the system's selection menu (floating ActionMode) is hidden
-    // (`systemSelectionMenu={false}`).
-    e.bool(p.hide_system_selection_menu);
+    // Whether the selection menu (floating ActionMode) is hidden
+    // (`selectionMenu={false}`).
+    e.bool(p.hide_selection_menu);
     key_capture(e, &p.key_capture);
     // `focusable` (Mounter.java `focusProps`): -1 unset, 0 false, 1 true.
     e.int(match p.focusable {
@@ -2874,10 +2874,10 @@ mod tests {
     }
 
     #[test]
-    fn view_props_encode_whether_the_system_selection_menu_is_hidden() {
+    fn view_props_encode_whether_the_selection_menu_is_hidden() {
         for (hidden, expected) in [(false, 0), (true, 1)] {
             let props = ViewProps {
-                hide_system_selection_menu: hidden,
+                hide_selection_menu: hidden,
                 ..ViewProps::default()
             };
             let mut encoded = Encoded::default();
