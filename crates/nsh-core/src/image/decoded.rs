@@ -322,6 +322,20 @@ impl<V: Clone + Send + Sync + 'static> ReadHandler for ImageRead<V> {
     }
 }
 
+/// Whether an image is an icon an app carries in its source: a small vector
+/// drawing whose bytes are in memory, drawn small. It is decoded where it is
+/// asked for: that takes less than a frame, while a decode thread hands it
+/// over a frame or more after the text next to it is on screen. One with
+/// text of its own is not: the first of those loads the system's fonts.
+fn is_icon(location: &Location, natural: Option<Natural>, bytes: &[u8], longest: u32) -> bool {
+    location.in_memory()
+        && matches!(natural, Some(Natural::Vector(_)))
+        && bytes.len() <= 4096
+        && longest <= 128
+        && bytes.first() == Some(&b'<')
+        && !bytes.windows(5).any(|w| w == b"<text")
+}
+
 impl<V: Clone + Send + Sync + 'static> Images<V> {
     /// Images decoded by `decoder`, kept in `budget`.
     pub fn new(
@@ -597,6 +611,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             .or_else(|| bytes.rgba().map(|(w, h, _)| Natural::Pixels(w, h)))
             .or_else(|| Natural::of(&bytes));
         let (key, target) = self.key(request, &source, natural);
+        let icon = is_icon(&request.location, natural, &bytes, target.longest);
         // Lock order is strictly stage -> pending -> loader.decodes so a
         // concurrent give_up cannot slip between recording s.decode and
         // inserting the waiter + decode ticket into pending.
@@ -610,6 +625,14 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             if let Some((decoded, lease)) = self.memory.get(&key) {
                 s.finished = true;
                 (read, Some((done, decoded, key, lease)))
+            } else if icon && !pending.contains_key(&key) {
+                s.finished = true;
+                drop(pending);
+                drop(s);
+                drop(read);
+                let result = (self.shared.decoder)(&bytes, &target);
+                done(self.keep(key, result, false));
+                return;
             } else {
                 s.decode = Some(key.clone());
                 if let Some(p) = pending.get_mut(&key) {
@@ -645,29 +668,8 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             let entry = lock(&self.shared.pending).remove(key);
             entry.map(|p| p.waiters).unwrap_or_default()
         };
-        match result {
-            Ok((value, natural, cost)) => {
-                let decoded = Decoded { value, natural };
-                // Register before inserting: insertion can evict another bucket
-                // of this source (or replace this key). Its callback releases
-                // only that entry's hold, including concurrent replacements.
-                {
-                    let mut naturals = lock(&self.shared.naturals);
-                    let entry = naturals.entry(key.source.clone()).or_insert((natural, 0));
-                    entry.0 = natural;
-                    entry.1 += 1;
-                }
-                // A file replaced mid-decode keeps its own key for waiters
-                // while retiring immediately once those leases end. Re-claim
-                // the stamp if L3 eviction cleared `files` during the decode:
-                // once registered above, or an eviction now clears it again.
-                let transient = transient || !self.loader.claim_current_file_source(&key.source);
-                let lease = if transient {
-                    self.memory
-                        .insert_transient(key.clone(), decoded.clone(), cost)
-                } else {
-                    self.memory.insert(key.clone(), decoded.clone(), cost)
-                };
+        match self.keep(key.clone(), result, transient) {
+            Ok((decoded, key, lease)) => {
                 let mut waiters = take(&key);
                 let last = waiters.pop();
                 for (_, done) in waiters {
@@ -685,6 +687,38 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                 }
             }
         }
+    }
+
+    /// Keeps a decode's image: it, its key, and a lease of it.
+    fn keep(
+        &self,
+        key: Key,
+        result: Result<(V, Natural, usize), String>,
+        transient: bool,
+    ) -> Result<(Decoded<V>, Key, Lease), String> {
+        let (value, natural, cost) = result?;
+        let decoded = Decoded { value, natural };
+        // Register before inserting: insertion can evict another bucket
+        // of this source (or replace this key). Its callback releases
+        // only that entry's hold, including concurrent replacements.
+        {
+            let mut naturals = lock(&self.shared.naturals);
+            let entry = naturals.entry(key.source.clone()).or_insert((natural, 0));
+            entry.0 = natural;
+            entry.1 += 1;
+        }
+        // A file replaced mid-decode keeps its own key for waiters
+        // while retiring immediately once those leases end. Re-claim
+        // the stamp if L3 eviction cleared `files` during the decode:
+        // once registered above, or an eviction now clears it again.
+        let transient = transient || !self.loader.claim_current_file_source(&key.source);
+        let lease = if transient {
+            self.memory
+                .insert_transient(key.clone(), decoded.clone(), cost)
+        } else {
+            self.memory.insert(key.clone(), decoded.clone(), cost)
+        };
+        Ok((decoded, key, lease))
     }
 
     /// Request `id` gave up: its read, or its place among a decode's

@@ -1875,12 +1875,12 @@ mod tests {
         // 2. Placeholder epoch is independent of source generation, and a late
         //    placeholder arriving during an active fade settles placeholder_load.
         view.state_mut().frame.size = nsh_core::geometry::size(Points(64.0), Points(64.0));
+        // More bytes than an icon has: those are decoded at once.
+        let mut late = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#888"/></svg>"##.to_vec();
+        late.resize(8192, b' ');
         let late_ph = ImageSource {
             uri: "data:image/svg+xml;nsh-key=race-late-ph".into(),
-            data: Some(nsh_core::ImageData::new(
-                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#888"/></svg>"##
-                    .to_vec(),
-            )),
+            data: Some(nsh_core::ImageData::new(late)),
             ..Default::default()
         };
         let fade_options = ImageOptions {

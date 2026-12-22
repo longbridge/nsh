@@ -363,7 +363,7 @@ impl Location {
     }
 
     /// Whether its bytes are already in memory (never kept in L3).
-    fn in_memory(&self) -> bool {
+    pub(super) fn in_memory(&self) -> bool {
         matches!(self, Location::Memory(..) | Location::Data(_))
     }
 }
