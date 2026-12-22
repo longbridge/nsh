@@ -4214,6 +4214,16 @@ final class Mounter {
         }
     }
 
+    /** The last drag that took the keyboard along ({@code keyboardDismissMode} "interactive"). */
+    KeyboardDrag keyboardDrag;
+
+    /** How far the keyboard reaches up the window of {@code in}, for the layout, by {@code insets} (Android 11+). */
+    @android.annotation.TargetApi(30)
+    int keyboardHeight(View in, android.view.WindowInsets insets) {
+        int reported = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+        return keyboardDrag == null ? reported : keyboardDrag.layoutHeight(in, reported);
+    }
+
     /** The scroll view padded to clear the keyboard. */
     private int avoided = -1;
     /**
