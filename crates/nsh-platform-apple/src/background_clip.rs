@@ -10,27 +10,32 @@
 use std::{f64::consts::SQRT_2, ptr::NonNull, sync::Arc};
 
 use nsh_core::{
-    Color, Gradient, GradientKind, GradientSize, Points, Size,
+    AttributedText, Color, Gradient, GradientKind, GradientSize, Points, Size,
     canvas::{CanvasGradient, GradientShape, Paint},
     geometry::{Percentage, Point, Radians},
 };
 use objc2_core_foundation::{
-    CFDictionary, CFRange, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
+    CFDictionary, CFIndex, CFRange, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect,
+    CGSize,
 };
 use objc2_core_graphics::{CGContext, CGMutablePath, CGPath};
 use objc2_core_text::{CTFont, CTLine, CTRun, kCTFontAttributeName};
 
 /// Adds the outlines of `line`'s glyphs, its origin at `origin` in
 /// CoreText's y-up text space, to `path`, mapped by `space` (from the text
-/// space to the path's).
+/// space to the path's). None of `text`'s hidden runs: nothing of them
+/// shows.
 pub fn add_line_glyphs(
     path: &CGMutablePath,
+    text: &AttributedText,
     line: &CTLine,
     origin: CGPoint,
     space: CGAffineTransform,
 ) {
     let mut glyphs: Vec<u16> = Vec::new();
     let mut positions: Vec<CGPoint> = Vec::new();
+    let mut indices: Vec<CFIndex> = Vec::new();
+    let has_hidden = text.has_hidden();
     // SAFETY: the line's own run array (of CTRuns), their attribute
     // dictionaries, and buffers of each run's glyph count.
     unsafe {
@@ -57,18 +62,28 @@ pub fn add_line_glyphs(
             };
             run.glyphs(all, NonNull::new_unchecked(glyphs.as_mut_ptr()));
             run.positions(all, NonNull::new_unchecked(positions.as_mut_ptr()));
-            // The run's own text matrix (a leaning font's shear), as
-            // `CTRunDraw` draws in it; positions are from the line's origin.
-            let m = run.text_matrix();
-            for (&glyph, p) in glyphs.iter().zip(&positions) {
+            if has_hidden {
+                indices.resize(n as usize, 0);
+                run.string_indices(all, NonNull::new_unchecked(indices.as_mut_ptr()));
+            }
+            for (i, (&glyph, p)) in glyphs.iter().zip(&positions).enumerate() {
+                if has_hidden && text.hidden_at(indices[i] as u32) {
+                    continue;
+                }
+                // The outline has the font's matrix (a leaning font's shear)
+                // applied already: the run's text matrix, the same one, would
+                // lean it twice.
                 let Some(outline) = font.path_for_glyph(glyph, std::ptr::null()) else {
                     continue;
                 };
                 let at = concat(
                     CGAffineTransform {
-                        tx: m.tx + origin.x + p.x,
-                        ty: m.ty + origin.y + p.y,
-                        ..m
+                        a: 1.0,
+                        b: 0.0,
+                        c: 0.0,
+                        d: 1.0,
+                        tx: origin.x + p.x,
+                        ty: origin.y + p.y,
                     },
                     space,
                 );

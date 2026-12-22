@@ -967,9 +967,12 @@ impl TextView {
         {
             crate::text::draw_backgrounds(cx, t, text, *content);
         }
-        if let Some((background, gradients)) = &*self.ivars().clipped_background.borrow() {
+        if let Some((background, gradients)) = &*self.ivars().clipped_background.borrow()
+            && let Some(attributed) = &*self.ivars().text.borrow()
+        {
             paint_clipped_background(
                 cx,
+                attributed,
                 text,
                 *content,
                 *background,
@@ -1061,6 +1064,7 @@ impl TextView {
 /// `size`) inside the glyphs of `text`, laid out in `content`, under them.
 fn paint_clipped_background(
     cx: &CGContext,
+    attributed: &AttributedText,
     text: &CoreTextLayout,
     content: Bounds<Points>,
     background: nsh_core::Color,
@@ -1077,7 +1081,7 @@ fn paint_clipped_background(
     ));
     let glyphs = objc2_core_graphics::CGMutablePath::new();
     for line in &text.lines {
-        background_clip::add_line_glyphs(&glyphs, &line.line, line.origin, space);
+        background_clip::add_line_glyphs(&glyphs, attributed, &line.line, line.origin, space);
     }
     background_clip::paint(cx, &glyphs, background, gradients, size);
 }
