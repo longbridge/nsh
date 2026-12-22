@@ -508,11 +508,12 @@ fn subtree_bounds(
 
 fn has_solid_opaque_bg(state: &ViewState) -> Option<Color> {
     let bg = state.background();
+    // `backgroundClip: "text"` paints the background only in the glyphs.
     let has_gradients = state
         .style
         .effects
         .as_deref()
-        .is_some_and(|e| !e.background_images.is_empty());
+        .is_some_and(|e| !e.background_images.is_empty() || e.background_clip_text);
     ((bg.0 & 0xff) == 0xff && !has_gradients).then_some(bg)
 }
 
