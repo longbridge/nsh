@@ -8943,7 +8943,7 @@ class Player {
    * the top screen of the stack that goes back leaves without one of the
    * player's, when it leaves before the app's answer is late. */
   browserMoved() {
-    const stack = this.backStack(this.topModal());
+    const stack = this.backStack(this.backModal(true));
     const screens = stack ? this.screensOf(stack) : [];
     const top = screens[screens.length - 1];
     if (top) top._browserMoved = performance.now();
@@ -9058,6 +9058,41 @@ class Player {
     return modals[modals.length - 1] ?? null;
   }
 
+  /** Whether modal `el` goes: dismissed, or mounted only for its
+   * component's own exit motion (`ModalConfig::closing`: a `Sheet` sliding
+   * out). It has no history entry any more. */
+  modalGoing(el) {
+    return !!(el._leaving || el._modal?.closing);
+  }
+
+  /** Whether view `el` is in a modal that goes (`modalGoing`), its stacks'
+   * pages with it. */
+  inGoingModal(el) {
+    let top = el;
+    while (top.parentNode && top.parentNode !== this.root) top = top.parentNode;
+    return top._kind === "modal" && this.modalGoing(top);
+  }
+
+  /** The modal a back goes to. The browser's back (`browserBack`) left the
+   * entry of what is under one that goes, so it passes over that one;
+   * Escape stays with it until it is gone, as on the other platforms. */
+  backModal(browser = this.fromBrowser) {
+    const top = this.topModal();
+    if (!browser || !top || !this.modalGoing(top)) return top;
+    const modals = [...this.root.children].filter((el) => el._kind === "modal" && !this.modalGoing(el));
+    return modals[modals.length - 1] ?? null;
+  }
+
+  /** `back`, for an entry the browser went back over (`popState`). */
+  browserBack() {
+    this.fromBrowser = true;
+    try {
+      return this.back();
+    } finally {
+      this.fromBrowser = false;
+    }
+  }
+
   /** Whether stack `el` shows: in the tree, visible, and laid out with a
    * size, as the views around it. `display: none` (a tab not selected) is
    * laid out by the core at zero size, which the browser's
@@ -9078,7 +9113,7 @@ class Player {
   backStack(within) {
     const candidates = [];
     for (const el of this.views.values()) {
-      if (el._kind !== "stack" || !this.stackShown(el) || (within && !within.contains(el))) continue;
+      if (el._kind !== "stack" || !this.stackShown(el) || (within ? !within.contains(el) : this.inGoingModal(el))) continue;
       const screens = this.screensOf(el);
       if (screens.length > 1 || screens[screens.length - 1]?._screen?.preventBack) candidates.push(el);
     }
@@ -9094,7 +9129,7 @@ class Player {
    * Whether something took it.
    */
   back() {
-    if (!this.topModal() && this.root._events?.has("onBackPress")) {
+    if (!this.backModal() && this.root._events?.has("onBackPress")) {
       this.event(ROOT_ID, "onBackPress");
       return true;
     }
@@ -9103,7 +9138,7 @@ class Player {
 
   /** Going back as without the app's listeners (`Command::Back`). */
   defaultBack() {
-    const modal = this.topModal();
+    const modal = this.backModal();
     const stack = this.backStack(modal);
     if (stack) {
       const screens = this.screensOf(stack);
@@ -9591,9 +9626,9 @@ class Player {
   }
 
   backDepth() {
-    let depth = [...this.root.children].filter((el) => el._kind === "modal" && !el._leaving).length;
+    let depth = [...this.root.children].filter((el) => el._kind === "modal" && !this.modalGoing(el)).length;
     for (const el of this.views.values()) {
-      if (el._kind === "stack" && this.stackShown(el)) {
+      if (el._kind === "stack" && this.stackShown(el) && !this.inGoingModal(el)) {
         depth += Math.max(0, this.screensOf(el).length - 1);
       }
     }
@@ -9798,7 +9833,7 @@ class Player {
       // as if the page had been left from its first screen.
       this.historyDepth = 0;
       this.historyIndex = 0;
-      for (let i = 0; i < have; i++) if (!this.back()) break;
+      for (let i = 0; i < have; i++) if (!this.browserBack()) break;
       if (e.state?.nsh == null) return;
       // An earlier load's entry (a reload keeps them): an address the app
       // is handed from outside, as a link (`open`). The entry becomes the
@@ -9857,7 +9892,7 @@ class Player {
       if (e.hasUAVisualTransition) this.browserMoved();
       this.backAsked = true;
       try {
-        while (at + popped < have && this.back()) popped++;
+        while (at + popped < have && this.browserBack()) popped++;
       } finally {
         this.backAsked = false;
       }
@@ -9965,10 +10000,15 @@ class Player {
 
   // Modals
 
-  op_mc([, id, animation, closeOnEscape]) {
+  op_mc([, id, animation, closeOnEscape, closing = false]) {
     const el = this.view(id);
     if (!el) return;
-    el._modal = { animation, closeOnEscape };
+    const wasClosing = el._modal?.closing ?? false;
+    el._modal = { animation, closeOnEscape, closing };
+    // Its entry goes in the turn that closes it, not once its slide ended,
+    // so the turn's address can take it over (`takeOverEntry`); opened
+    // again on its way out it gets one again.
+    if (closing !== wasClosing && el.isConnected) this.syncHistorySoon();
     if (el.isConnected && !el._leaving) this.placeModal(el);
     // Its config comes after its insert in the batch that presents it: it
     // starts out of sight the way it now comes in.

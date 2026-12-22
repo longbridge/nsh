@@ -3319,13 +3319,10 @@ impl Mounter {
         None
     }
 
-    /// How a touch on `view` treats the keyboard, when it is up and the
-    /// touch is outside the focused input: its scroll view's
+    /// How a touch on `view` treats the focused input's editing, when the
+    /// touch is outside that input: its scroll view's
     /// `keyboardShouldPersistTaps`.
     pub(crate) fn keyboard_tap(&self, view: &UIView) -> Option<nsh_core::KeyboardTaps> {
-        if self.keyboard <= 0.0 {
-            return None;
-        }
         let Some(Slot {
             native: Native::Input(input),
             ..
@@ -3522,6 +3519,25 @@ impl Mounter {
             root.native.view().window().map(|w| w.endEditing(true));
         }
         self.restore_root_focus();
+    }
+
+    /// The input being edited.
+    pub(crate) fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    /// Ends the editing of `input`, if it is still the first responder:
+    /// `focused` lags a focus moved while the mounter is borrowed
+    /// (`focus_node`).
+    pub(crate) fn end_editing(&self, input: NodeId) {
+        if let Some(Slot {
+            native: Native::Input(input),
+            ..
+        }) = self.slot(input)
+            && input.editor_view().isFirstResponder()
+        {
+            self.dismiss_keyboard();
+        }
     }
 
     /// Where a fling of scroll view `id` ends when it snaps: `target` is
@@ -6561,7 +6577,7 @@ impl Mounter {
     /// Whether the software keyboard is up for the focused input: a touch
     /// on a control leaves it there, as UIKit's controls do, so the
     /// keyboard stays and the layout does not move under the finger.
-    fn typing(&self) -> bool {
+    pub(crate) fn typing(&self) -> bool {
         self.focused.is_some() && self.keyboard > 0.0
     }
 

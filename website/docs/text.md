@@ -198,7 +198,7 @@ a nested `<Text>` they move its characters (a third or a fifth of the surroundin
 length moves them that far (`verticalAlign: 4`, `"0.25rem"`, a negative one lowers them; a percentage is of the
 span's line height). The line grows to hold the moved characters. The classes are `align-super`, `align-sub` and
 `align-[4px]`; in Rust `.align_super()` and `.align_sub()`. On an inline view or image they
-raise or lower the baseline it stands on. They are drawn on macOS, iOS, Android and the web; Linux, Windows and GPUI
+raise or lower the baseline it stands on. They are drawn on macOS, iOS, Windows, Android and the web; Linux and GPUI
 lay shifted characters on the baseline for now, and move inline views.
 
 ```tsx

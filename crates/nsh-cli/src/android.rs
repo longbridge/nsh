@@ -17,9 +17,12 @@ use serde::Deserialize;
 use crate::apple::{Color, LaunchScreen, Themed};
 
 mod class_file;
+mod dev_route;
 mod libraries;
 mod library_manifest;
 mod library_resources;
+
+pub(crate) use dev_route::{Cleartext, DevRoute};
 
 /// The Android package name derived from the app's top-level `id`.
 pub(crate) fn derive_application_id(id: &str) -> anyhow::Result<String> {
@@ -333,11 +336,8 @@ pub(crate) struct Apk<'a> {
     pub(crate) activity: &'a str,
     /// Development builds: debuggable, uncompressed native libraries.
     pub(crate) dev: bool,
-    /// Plain HTTP is allowed to any host (`android:usesCleartextTraffic`):
-    /// apps whose `nsh.json` sets `android.usesCleartextTraffic`. When false
-    /// on the development host (`DevActivity`), plain HTTP is limited to
-    /// `127.0.0.1` via [`DEV_NETWORK_SECURITY_CONFIG`].
-    pub(crate) cleartext: bool,
+    /// Android's network security policy for plain HTTP.
+    pub(crate) cleartext: Cleartext,
     /// The app's data may leave the device: Android's default, and the
     /// development host's. Off (`nsh.json` `android.allowBackup`), the
     /// manifest has `android:allowBackup="false"`, which keeps the data out
@@ -754,13 +754,11 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
-    // The network security config the development host names when plain HTTP
-    // is limited to the dev server on 127.0.0.1.
-    if dev_host_loopback_only(apk) {
+    if let Cleartext::Dev(route) = apk.cleartext {
         let dir = work.join("res").join("xml");
         fs::create_dir_all(&dir)?;
         let path = dir.join("nsh_dev_network_security.xml");
-        fs::write(&path, DEV_NETWORK_SECURITY_CONFIG)?;
+        fs::write(&path, route.network_security_config())?;
         flat.extend(compile_resources(
             sdk,
             &[path],
@@ -1148,26 +1146,6 @@ fn data_extraction_rules(apk: &Apk<'_>) -> bool {
     !apk.backup && apk.target_sdk >= 31
 }
 
-/// The network security config of the development host (`DevActivity`) when
-/// `nsh.json` does not set `android.usesCleartextTraffic`: plain HTTP is
-/// blocked by default and allowed only to `127.0.0.1`, where `adb reverse`
-/// forwards the dev server.
-const DEV_NETWORK_SECURITY_CONFIG: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain>127.0.0.1</domain>
-    </domain-config>
-</network-security-config>
-"#;
-
-/// Whether the manifest names [`DEV_NETWORK_SECURITY_CONFIG`]
-/// (`res/xml/nsh_dev_network_security.xml`): the development host
-/// (`DevActivity`) without global cleartext traffic enabled.
-fn dev_host_loopback_only(apk: &Apk<'_>) -> bool {
-    apk.activity == "com.longbridge.nsh.DevActivity" && !apk.cleartext
-}
-
 /// The size of the launch screen's image, which must be a PNG (it is copied
 /// into the package as one).
 fn png_size(path: &Path) -> anyhow::Result<(u32, u32)> {
@@ -1320,12 +1298,10 @@ fn manifest_xml(
         }
         None => "",
     };
-    let cleartext = if apk.cleartext {
-        r#" android:usesCleartextTraffic="true""#
-    } else if dev_host_loopback_only(apk) {
-        r#" android:networkSecurityConfig="@xml/nsh_dev_network_security""#
-    } else {
-        ""
+    let cleartext = match apk.cleartext {
+        Cleartext::Default => "",
+        Cleartext::Any => r#" android:usesCleartextTraffic="true""#,
+        Cleartext::Dev(_) => r#" android:networkSecurityConfig="@xml/nsh_dev_network_security""#,
     };
     let backup = if apk.backup {
         ""
@@ -2869,7 +2845,7 @@ mod tests {
             screen_orientation: None,
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
-            cleartext: false,
+            cleartext: super::Cleartext::Default,
             backup: true,
             extract_native_libs: None,
             notifications,
@@ -3891,12 +3867,11 @@ mod tests {
             let manifest = manifest_of(&packaged);
             assert!(!manifest.contains(cleartext), "{manifest}");
             assert!(!manifest.contains(network_security), "{manifest}");
-            assert!(!super::dev_host_loopback_only(&packaged));
         }
 
         // Packaged AppActivity with cleartext emits usesCleartextTraffic only.
         let allowed = super::Apk {
-            cleartext: true,
+            cleartext: super::Cleartext::Any,
             ..apk(false, false)
         };
         let manifest = manifest_of(&allowed);
@@ -3905,7 +3880,6 @@ mod tests {
         let at = manifest.find(cleartext).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
         assert!(!manifest.contains(network_security), "{manifest}");
-        assert!(!super::dev_host_loopback_only(&allowed));
     }
 
     #[test]
@@ -3916,7 +3890,7 @@ mod tests {
         let loopback = super::Apk {
             activity: "com.longbridge.nsh.DevActivity",
             dev: true,
-            cleartext: false,
+            cleartext: super::Cleartext::Dev(super::DevRoute::Reverse),
             ..apk(false, false)
         };
         let manifest = manifest_of(&loopback);
@@ -3925,10 +3899,9 @@ mod tests {
         let at = manifest.find(network_security).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
         assert!(!manifest.contains("usesCleartextTraffic"), "{manifest}");
-        assert!(super::dev_host_loopback_only(&loopback));
 
         // The generated XML blocks cleartext by default and permits 127.0.0.1.
-        let xml = super::DEV_NETWORK_SECURITY_CONFIG;
+        let xml = super::DevRoute::Reverse.network_security_config();
         assert!(
             xml.contains(r#"<base-config cleartextTrafficPermitted="false" />"#),
             "{xml}"
@@ -3938,6 +3911,7 @@ mod tests {
             "{xml}"
         );
         assert!(xml.contains("<domain>127.0.0.1</domain>"), "{xml}");
+        assert!(!xml.contains("10.0.2.2"), "{xml}");
         // Placed in `work/res/xml/`, so `library_resources::generated` protects
         // it from AAR collisions.
         let (values, defined) =
@@ -3956,7 +3930,7 @@ mod tests {
         // Opting in via `android.usesCleartextTraffic` switches to global
         // cleartext and omits the loopback-only network security config.
         let allowed = super::Apk {
-            cleartext: true,
+            cleartext: super::Cleartext::Any,
             ..loopback
         };
         let manifest = manifest_of(&allowed);
@@ -3965,7 +3939,6 @@ mod tests {
         let at = manifest.find(cleartext).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
         assert!(!manifest.contains("networkSecurityConfig"), "{manifest}");
-        assert!(!super::dev_host_loopback_only(&allowed));
     }
 
     #[test]

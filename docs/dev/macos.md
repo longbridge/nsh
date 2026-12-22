@@ -53,6 +53,8 @@ NSH_DELETED_TRACKING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features de
 NSH_STICKY_LOOKUP_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # A nested horizontal scroll view keeps its bar on the visible part's bottom (tests/native/nested_indicator.rs):
 NSH_NESTED_INDICATOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A glide or a spring back that ends past content that shrank meanwhile goes back to its end (tests/native/shrunk_scroll.rs):
+NSH_SHRUNK_SCROLL_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # One app's tray removal leaves the tray another app took over (tests/native/tray_owner.rs):
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A tray set again while its menu is open updates the open menu, whose clicks run once (tests/native/tray_menu_update.rs):
@@ -308,7 +310,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   when the content is back. Measured against `NSScrollView` with a trackpad on a 120 Hz display, run into the top at
   12.8 points per ms it went 114 points past (about 9 points for each point per ms), out in about 70 ms, back to a
   tenth of that by about 390 ms (at any speed) and within a point by about 600 ms. A view with `bounces: false` stops
-  its glide at the edge, which ends it.
+  its glide at the edge, which ends it. Content that shrinks while the view glides or springs back can leave the motion
+  to end past its new end: the frame that ends it asks for one more, which takes the offset back.
 - **One hop per commit.** The engine runs on its own thread; its sink queues each commit and wakes the main queue once
   (`DispatchQueue::main`), and the main thread applies every queued batch in order (`surface.rs`, `mount.rs`).
   While native animations or the platform's own (a scroll glide, a zoom) run, batches are spread over frames so a
@@ -709,8 +712,9 @@ implements `nsh_testing::agent::Native` on the main queue (`exec_sync`). For `ap
 `layout_bounds` includes the native scroll offset and leaves out layer transforms. Pointer targeting includes
 those transforms in `bounds`. A view's bounds are its `NSView`'s frame in
 window coordinates, turned into points from the content's top left; a press is a mouse move, down and up posted to the
-application's queue (`synth.rs`), so it takes the path real ones take (and becomes `NSApp.currentEvent`), with the app
-made active first (WebKit takes left clicks only in the active app); a scroll is a trackpad gesture (began, changed
+application's queue (`synth.rs`), so it takes the path real ones take (and becomes `NSApp.currentEvent`).
+The exception is a press into a web view while the app is inactive (see below).
+A scroll is a trackpad gesture (began, changed
 events 16 ms apart of at most 20 points, ended), handed to the window, and the root's `hitTest:` sees it as the
 current event (it keeps it from pages with `scrollable={false}`); typing posts key events through the application,
 as real keys, so key monitors see them; back is Escape, twice when a text field is focused in a window without
@@ -800,7 +804,9 @@ session that is not the console's, with `CGSessionCopyCurrentDictionary` (`syste
 `lifecycle()` does not turn `background` because the lock covers its windows. A left button press into a web view
 while the app is not active (`--background`, the default, or a locked screen) goes to the `WKWebView` directly,
 with its drags and release (`agent::mouse`): AppKit gives an inactive window's first click only to a view that
-accepts the first mouse, which WebKit's does not for a click. The agent's mouse is the test window's only one: the
+accepts the first mouse, which WebKit's does not for a click. The agent looks for that web view in the window
+the press targets. Over an overlay, the point belongs to the panel, so a web view behind the panel cannot take
+the press. The agent's mouse is the test window's only one: the
 root takes no pointer events but the agent's (`synth::from_agent`, by type and timestamp, which survive the copy
 AppKit makes of a posted event), so the user's mouse, and the enters and exits AppKit derives from where it really
 is, never change what a test hovers, locked or not, and the user may go on using it while tests run. Lock the screen with `pmset displaysleepnow` (with a
