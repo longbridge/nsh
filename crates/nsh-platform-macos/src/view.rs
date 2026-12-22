@@ -697,6 +697,9 @@ pub(crate) struct Ivars {
     /// a leaf's box draws its background and corners itself, a box in its
     /// own view's layer nothing (that layer does).
     box_paint: Cell<crate::decor::BoxPaint>,
+    /// The border a leaf's box draws ([`crate::decor::box_border`]), made
+    /// only for a box that has one.
+    box_sides: RefCell<Option<Box<crate::decor::BoxSides>>>,
     /// Whether it has its backing layer yet: a mounted plain view gets one
     /// only once it goes into the view hierarchy or needs one
     /// ([`NshView::ensure_backed`], #2066).
@@ -1526,6 +1529,7 @@ define_class!(
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 if selector == sel!(accessibilityPerformPress) {
                     self.ivars().state.try_borrow().is_ok()
                         && self.keyboard_surface().is_some_and(|surface| {
@@ -1597,6 +1601,7 @@ define_class!(
         #[unsafe(method_id(accessibilityParent))]
         fn accessibility_parent(&self) -> Option<Retained<AnyObject>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 let leaf_parent = (self.ivars().leaf_of.get() != 0)
                     .then(|| self.ivars().parent.borrow().as_ref().and_then(|p| p.load()))
                     .flatten();
@@ -1626,6 +1631,7 @@ define_class!(
         #[unsafe(method_id(accessibilityHitTest:))]
         fn accessibility_hit_test(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 let child = self.accessibilityChildren().and_then(|children| {
                     crate::access::drawn_at(&NshView(self.retain()), &children, point)
                 });
@@ -1643,6 +1649,7 @@ define_class!(
         #[unsafe(method_id(accessibilityChildren))]
         fn accessibility_children(&self) -> Option<Retained<NSArray>> {
             crate::access::on_main(|| {
+                crate::access::settle_children(&NshView(self.retain()));
                 let reached = self
                     .ivars()
                     .state
@@ -1696,12 +1703,123 @@ define_class!(
             })
         }
 
+        // The attributes [`crate::access::settle`] writes when first asked
+        // for: AppKit's own answer, once they are.
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), isAccessibilityElement] }
+            })
+        }
+
+        #[unsafe(method(isAccessibilityHidden))]
+        fn is_accessibility_hidden(&self) -> bool {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), isAccessibilityHidden] }
+            })
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), accessibilityRole] }
+            })
+        }
+
+        #[unsafe(method_id(accessibilitySubrole))]
+        fn accessibility_subrole(&self) -> Option<Retained<NSString>> {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), accessibilitySubrole] }
+            })
+        }
+
+        #[unsafe(method_id(accessibilityHelp))]
+        fn accessibility_help(&self) -> Option<Retained<NSString>> {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), accessibilityHelp] }
+            })
+        }
+
+        #[unsafe(method_id(accessibilityMinValue))]
+        fn accessibility_min_value(&self) -> Option<Retained<AnyObject>> {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), accessibilityMinValue] }
+            })
+        }
+
+        #[unsafe(method_id(accessibilityMaxValue))]
+        fn accessibility_max_value(&self) -> Option<Retained<AnyObject>> {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), accessibilityMaxValue] }
+            })
+        }
+
+        #[unsafe(method_id(accessibilityValueDescription))]
+        fn accessibility_value_description(&self) -> Option<Retained<NSString>> {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), accessibilityValueDescription] }
+            })
+        }
+
+        #[unsafe(method(isAccessibilityEnabled))]
+        fn is_accessibility_enabled(&self) -> bool {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), isAccessibilityEnabled] }
+            })
+        }
+
+        #[unsafe(method(isAccessibilitySelected))]
+        fn is_accessibility_selected(&self) -> bool {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), isAccessibilitySelected] }
+            })
+        }
+
+        #[unsafe(method(isAccessibilityExpanded))]
+        fn is_accessibility_expanded(&self) -> bool {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), isAccessibilityExpanded] }
+            })
+        }
+
+        #[unsafe(method(accessibilityDisclosureLevel))]
+        fn accessibility_disclosure_level(&self) -> isize {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), accessibilityDisclosureLevel] }
+            })
+        }
+
         // `AXInvalid` beside AppKit's attributes while the content is
         // invalid ([`crate::access::invalid`]): NSAccessibility has no
         // property for it, so it is answered here, as WebKit does.
         #[unsafe(method_id(accessibilityAttributeNames))]
         fn accessibility_attribute_names(&self) -> Retained<NSArray> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 // SAFETY: NSView's own attributes, from its NSAccessibility
                 // properties.
                 let names: Retained<NSArray> =
@@ -1719,6 +1837,7 @@ define_class!(
         #[unsafe(method_id(accessibilityAttributeValue:))]
         fn accessibility_attribute_value(&self, attribute: &NSString) -> Option<Retained<AnyObject>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 if attribute.to_string() == crate::access::INVALID_ATTRIBUTE {
                     let invalid =
                         self.ivars().state.try_borrow().is_ok_and(|s| crate::access::invalid(&s));
@@ -1737,6 +1856,7 @@ define_class!(
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 // SAFETY: NSView's own label, as `setAccessibilityLabel:` set it.
                 let own: Option<Retained<NSString>> =
                     unsafe { msg_send![super(self), accessibilityLabel] };
@@ -1753,6 +1873,7 @@ define_class!(
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<AnyObject>> {
             crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
                 // SAFETY: NSView's own value, as `setAccessibilityValue:` set it.
                 let own: Option<Retained<AnyObject>> =
                     unsafe { msg_send![super(self), accessibilityValue] };
@@ -1962,9 +2083,7 @@ define_class!(
             NshView(self.retain()).set_layer_geometry();
             NshView(self.retain()).rescale();
             // Leaves (#2066) are in no window for AppKit to tell.
-            for leaf in NshView(self.retain()).leaf_children() {
-                leaf.rescale_leaves();
-            }
+            NshView(self.retain()).rescale_children();
             if self.ivars().has_window() {
                 self.install_tracking();
             }
@@ -2012,9 +2131,7 @@ define_class!(
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn view_did_change_backing_properties(&self) {
             NshView(self.retain()).rescale();
-            for leaf in NshView(self.retain()).leaf_children() {
-                leaf.rescale_leaves();
-            }
+            NshView(self.retain()).rescale_children();
             if let Some(surface) = self.surface() {
                 crate::system::window_changed(&surface);
             }
@@ -2866,9 +2983,10 @@ thread_local! {
     /// The views the batch being applied gives the `Cell` role: their props
     /// arrive after their `Insert`, as the mount is bottom-up (#2066).
     pub(crate) static CELL_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
-    /// The views the batch being applied gives a listener, tracked states
-    /// or props a box cannot answer for: those come after their `Insert`
-    /// too, and a view boxed meanwhile would become a view again (#2066).
+    /// The views the batch being applied gives a listener, tracked states,
+    /// or props or a style a leaf's layer cannot show: those come after
+    /// their `Insert` too, and one made a leaf meanwhile would become a view
+    /// again, its siblings with it (#2066).
     pub(crate) static VIEW_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
 }
 
@@ -2973,6 +3091,7 @@ impl NshView {
             // Its box shows it in its parent's layer.
         } else {
             let host = self.with_body(NSView::layer);
+            self.clear_box_sides();
             if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
                 // Its leaves went in its box while it had no layer: they go in
                 // its layer, where a view's leaves are (a container it gets
@@ -3029,6 +3148,7 @@ impl NshView {
             listed_by: RefCell::new(None),
             cell_box: RefCell::new(None),
             box_paint: Cell::new(Default::default()),
+            box_sides: RefCell::new(None),
             backed: Cell::new(!lazy),
         });
         // SAFETY: NSView's designated initializer.
@@ -3791,6 +3911,8 @@ impl NshView {
         // One with no layer yet keeps its box until it gets one
         // ([`NshView::ensure_backed`]).
         if self.ivars().cell_box.borrow().is_some() {
+            // Its view's layer draws the border there.
+            self.clear_box_sides();
             if let Some(host) = self.with_body(NSView::layer) {
                 if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
                     crate::surface::quiet(|| {
@@ -4028,18 +4150,47 @@ impl NshView {
         }
     }
 
-    /// Its window, screen or content size changed: the content layers
-    /// draw at the new density.
     /// Rescales this leaf and any nested leaves inside it (e.g. a plain view
     /// box holding inner boxes and text leaves) when their host window or its
     /// backing scale changes.
     fn rescale_leaves(&self) {
         self.rescale();
-        for leaf in self.leaf_children() {
-            leaf.rescale_leaves();
+        self.rescale_children();
+    }
+
+    /// [`NshView::rescale_leaves`] for each of its leaves.
+    fn rescale_children(&self) {
+        let leaves = self.leaf_children();
+        if leaves.is_empty() {
+            return;
+        }
+        // Found once and carried down: a page attached to its window rescales
+        // each of its texts, and each would walk to the root for them.
+        let backing = self.backing_scale();
+        let below =
+            self.inherited_scale() * self.layer_scale() * f64::from(crate::scroll::zoom(self));
+        for leaf in leaves {
+            leaf.rescale_under(backing, below);
         }
     }
 
+    /// Rescales it and its leaves in a window of `backing` scale, `parent`
+    /// being the scale above it.
+    fn rescale_under(&self, backing: CGFloat, parent: f64) {
+        let own = parent * self.layer_scale();
+        self.draw_zoomed(backing, raster_zoom(own));
+        let leaves = self.leaf_children();
+        if leaves.is_empty() {
+            return;
+        }
+        let below = own * f64::from(crate::scroll::zoom(self));
+        for leaf in leaves {
+            leaf.rescale_under(backing, below);
+        }
+    }
+
+    /// Its window, screen or content size changed: the content layers
+    /// draw at the new density.
     fn rescale(&self) {
         if crate::canvas::tiles::update(self, true) {
             return;
@@ -4400,6 +4551,19 @@ impl NshView {
                 let old = self.ivars().box_paint.replace(paint);
                 if paint != old {
                     paint.write(old, b);
+                }
+                let border = self
+                    .is_leaf_layer()
+                    .then(|| crate::decor::box_border(&s))
+                    .flatten();
+                let mut sides = self.ivars().box_sides.borrow_mut();
+                if border.is_some() || sides.is_some() {
+                    sides.get_or_insert_with(Box::default).show(
+                        border,
+                        b,
+                        size.width as f32,
+                        size.height as f32,
+                    );
                 }
             }
         }
@@ -5012,6 +5176,7 @@ impl NshView {
         b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), self.ns().frame().size));
         b.setMasksToBounds(self.state().clips());
         self.ivars().box_paint.set(Default::default());
+        self.clear_box_sides();
         for leaf in self.leaf_children() {
             if let Some(l) = leaf.shown_layer() {
                 b.addSublayer(&l);
@@ -5025,6 +5190,13 @@ impl NshView {
         }
         *self.ivars().cell_box.borrow_mut() = Some(b.clone());
         b
+    }
+
+    /// Takes the border its box draws out of it.
+    fn clear_box_sides(&self) {
+        if let Some(mut sides) = self.ivars().box_sides.borrow_mut().take() {
+            crate::surface::quiet(|| sides.clear());
+        }
     }
 
     /// The layer its leaves' layers are in: its cell box, or its
@@ -5142,6 +5314,7 @@ impl NshView {
             return self.cell_leaf_eligible();
         }
         if self.kind() != ViewKind::Text
+            || VIEW_IDS.with_borrow(|ids| ids.contains(&self.id()))
             || self.has_leaves()
             || self.container().subviews().count() != 0
         {

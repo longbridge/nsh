@@ -252,6 +252,8 @@ pub(crate) struct Applied {
     /// all fifteen attributes per changed text is what a ticking table
     /// spends most of its main-thread time on.
     ax: AxState,
+    /// `spec` is not on the view's attributes yet ([`settle`]).
+    pending: bool,
     /// Stable, non-view columns, created only when an AX client asks.
     columns: Vec<Retained<table::Column>>,
     /// Inline text elements, created only when an AX client asks.
@@ -281,12 +283,12 @@ pub(crate) enum Reached {
 /// undone, as `nil` leaves the view without children rather than with
 /// AppKit's again, so a subtree shown again stayed out of reach.
 pub(crate) fn reached(s: &ViewState) -> Reached {
-    let Some(access) = s.access() else {
+    let Some(spec) = s.access().and_then(|a| a.spec.as_deref()) else {
         return Reached::All;
     };
-    if access.ax.hidden {
+    if spec.hidden {
         Reached::None
-    } else if access.ax.grouped {
+    } else if spec.grouped {
         Reached::Controls
     } else {
         Reached::All
@@ -704,6 +706,50 @@ thread_local! {
     /// Whether any view has been an alert: until one is, a changed text
     /// does not look for one around it.
     static ANY_ALERT: Cell<bool> = const { Cell::new(false) };
+    /// Whether an accessibility client has asked a view anything ([`settle`]).
+    static ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Writes what is known of `view` on its attributes, if [`update`] left
+/// that for later; every accessibility method of the view calls it first.
+///
+/// Writing the attributes of a text takes AppKit longer than all else
+/// accessibility does for it, and most apps run with nobody to read them:
+/// until a client first asks, views only note what they are. From then on
+/// each change is written as it comes, as a client that listens expects.
+pub(crate) fn settle(view: &NshView) {
+    ASKED.set(true);
+    write_pending(view);
+}
+
+/// [`settle`] for the children AppKit lists of `view` itself, which may
+/// read theirs without asking the methods they override.
+pub(crate) fn settle_children(view: &NshView) {
+    settle(view);
+    for child in view.child_views() {
+        write_pending(&child);
+    }
+}
+
+/// Writes `view`'s description on its attributes if it is not there yet.
+fn write_pending(view: &NshView) {
+    // A client may ask while the view's state changes: the change that
+    // holds it writes the attributes, or the next question does.
+    let Some(mut s) = view.try_state_mut() else {
+        return;
+    };
+    let Some(access) = s.access.as_deref_mut().filter(|a| a.pending) else {
+        return;
+    };
+    // First: a client can ask again from inside AppKit's setters.
+    access.pending = false;
+    let Some(spec) = access.spec.as_deref().cloned() else {
+        return;
+    };
+    let was = access.ax.clone();
+    drop(s);
+    let written = apply(view.ns(), &spec, &was);
+    view.state_mut().access_mut().ax = written;
 }
 
 /// A batch is about to be applied. (AppKit takes roles at any time, so
@@ -1205,15 +1251,23 @@ fn update(view: &NshView) -> bool {
         }
         let live_region = a.live_region;
         let old = s.access.as_deref_mut().and_then(|acc| acc.spec.take());
-        let previous = s.access().map(|acc| acc.ax.clone());
+        let previous = s.access().filter(|_| ASKED.get()).map(|acc| acc.ax.clone());
         (spec, old, live_region, previous)
     };
     // Release `view`'s state borrow before mutating AppKit accessibility
     // properties: active accessibility clients can query `ViewObj` methods
     // synchronously from inside AppKit's setters and notifications.
-    let default_ax = AxState::default();
-    let written = apply(view.ns(), &spec, previous.as_ref().unwrap_or(&default_ax));
-    view.state_mut().access_mut().ax = written;
+    if ASKED.get() {
+        let default_ax = AxState::default();
+        let written = apply(view.ns(), &spec, previous.as_ref().unwrap_or(&default_ax));
+        let mut s = view.state_mut();
+        let access = s.access_mut();
+        access.ax = written;
+        access.pending = false;
+    } else {
+        table::invalidate();
+        view.state_mut().access_mut().pending = true;
+    }
     let appeared = appears(old.as_deref(), &spec);
     if spec.role == Ax::Alert {
         ANY_ALERT.set(true);
@@ -1369,7 +1423,9 @@ pub(crate) const INVALID_ATTRIBUTE: &str = "AXInvalid";
 /// Whether the element of the view of `s` reports its content invalid
 /// (`accessibilityState.invalid`; [`INVALID_ATTRIBUTE`]).
 pub(crate) fn invalid(s: &ViewState) -> bool {
-    s.access().is_some_and(|a| a.ax.invalid)
+    s.access()
+        .and_then(|a| a.spec.as_deref())
+        .is_some_and(|spec| spec.invalid && spec.role != Ax::Generic && !spec.hidden)
 }
 
 /// Whether `name` is one of the standard actions this backend performs
@@ -2284,5 +2340,34 @@ mod tests {
         }
         let cols = super::table::columns(&table, false).expect("table columns once unborrowed");
         assert_eq!(cols.len(), usize::from(on_main));
+    }
+
+    /// Nothing is written on a view's attributes until a client asks for
+    /// one; what it then reads, and what changes after, is up to date.
+    #[test]
+    fn attributes_are_written_once_a_client_asks() {
+        ASKED.set(false);
+        // SAFETY: a detached view, on this thread alone.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let view = NshView::mounted(mtm, 20, ViewKind::View);
+        let relabel = |label: &str| {
+            {
+                let mut s = view.state_mut();
+                let a = &mut s.props_mut().accessibility;
+                a.role = Role::Button;
+                a.label = Some(label.into());
+            }
+            update(&view);
+        };
+        let pending = || view.state().access().is_some_and(|a| a.pending);
+        relabel("Save");
+        assert!(pending(), "nobody asked");
+        assert!(view.isAccessibilityElement());
+        assert!(!pending());
+        assert_eq!(view.accessibilityLabel().unwrap().to_string(), "Save");
+        relabel("Saved");
+        assert!(!pending(), "a client listens");
+        assert_eq!(view.accessibilityLabel().unwrap().to_string(), "Saved");
+        ASKED.set(false);
     }
 }

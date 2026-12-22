@@ -26,7 +26,8 @@
 //! box changes size but not its line keeps its picture as a text with a
 //! view does, never stretched into the new box (`leaf_keeps_picture`). A
 //! cell's pill with a solid background and one corner radius stays a leaf
-//! whose box draws it as its view would (`pill_box`).
+//! whose box draws it as its view would (`pill_box`), as is a row with a
+//! rule (`ruled_box`).
 //! `NSH_LEAF_BENCH_ONLY=1` times mounting, reversing, prepending to and
 //! clearing 1 000, 4 000 and 8 000 such leaves (`leaf_bench`;
 //! `NSH_LEAF_SIZES=8000` picks sizes).
@@ -1521,6 +1522,61 @@ fn pill_box(mtm: MainThreadMarker) {
     println!("mount: pill box: ok");
 }
 
+/// Two rows with a rule below, around a text: the first is a box that draws
+/// its rule itself, the second a listener keeps a view (#2066).
+#[component]
+fn RuledRows() -> impl IntoElement {
+    let row = || {
+        view()
+            .h(px(24.0))
+            .w(px(150.0))
+            .border_b_1()
+            .border_color(rgba(0x22c55e80))
+            .child(text("Row"))
+    };
+    let pane = |id: &'static str, row: View| view().test_id(id).child(row);
+    view()
+        .child(pane("ruled-leaf", row()))
+        .child(pane("ruled-view", row().on_press(|| {})))
+}
+
+/// A row with a rule stays a leaf, its box drawing the rule as its view
+/// would.
+fn ruled_box(mtm: MainThreadMarker) {
+    let shown = Shown::new(mtm, false);
+    shown.app.load(Root::of::<RuledRows>().into());
+    let root = shown.view();
+    until("the rows' drawing", Duration::from_secs(5), || {
+        ["ruled-leaf", "ruled-view"]
+            .iter()
+            .all(|id| find(&root, id).is_some_and(|v| ink_box(&v).is_some()))
+    });
+    settle(0.2);
+    let leaf = find(&root, "ruled-leaf").expect("the leaf row's pane");
+    let view = find(&root, "ruled-view").expect("the view row's pane");
+    assert!(
+        holder(&leaf).subviews().is_empty(),
+        "the ruled row is a box, with no view in the hierarchy"
+    );
+    assert!(
+        !holder(&view).subviews().is_empty(),
+        "the pressable row is a view"
+    );
+    let (a, b) = (rendered(&leaf), rendered(&view));
+    let [left, _, _, bottom] = ink_box(&view).expect("the view row's ink");
+    assert_eq!(
+        ink_box(&leaf),
+        ink_box(&view),
+        "the rows cover the same box"
+    );
+    assert_eq!(pixel(&a, left + 2, bottom), pixel(&b, left + 2, bottom));
+    assert!(
+        pixel(&a, left + 2, bottom).iter().any(|&c| c != 0),
+        "the rule shows"
+    );
+    println!("mount: ruled box: ok");
+}
+
 static SHOW_ATTACHMENT: AtomicUsize = AtomicUsize::new(0);
 
 #[component]
@@ -1581,6 +1637,7 @@ pub(super) fn run() {
     mixed_press(mtm);
     inline_attachment_in_cell_leaf_materializes_enclosing_box(mtm);
     pill_box(mtm);
+    ruled_box(mtm);
     if std::env::var_os("NSH_MOUNT_BENCH").is_some() {
         bench(mtm);
     }

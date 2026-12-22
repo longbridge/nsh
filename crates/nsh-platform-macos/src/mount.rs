@@ -393,8 +393,24 @@ impl Mounter {
         });
         crate::view::VIEW_IDS.with_borrow_mut(|ids| {
             ids.clear();
+            let mut texts = rustc_hash::FxHashSet::default();
             for item in items {
                 let (id, view) = match item {
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Text,
+                    } => {
+                        texts.insert(*id);
+                        continue;
+                    }
+                    MountItem::ViewStyle { id, style } => (
+                        id,
+                        if texts.contains(id) {
+                            !crate::decor::bare_style(style)
+                        } else {
+                            !crate::decor::boxable_style(style)
+                        },
+                    ),
                     MountItem::Events { id, events } => (id, *events != Default::default()),
                     MountItem::TrackStates { id, states } => (id, *states != 0),
                     MountItem::Shader { id, layer } => (id, layer.is_some()),
