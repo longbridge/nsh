@@ -14,8 +14,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 /**
- * Native instrumentation: a screen's header, laid out while the display's density changes (Settings' display size, a
- * window moved to another display), ends up as one made at the new density.
+ * Native instrumentation: a screen's header and a tab bar, laid out while the display's density changes (Settings'
+ * display size, a window moved to another display), end up as ones made at the new density.
  */
 public final class HeaderDensityRegression extends Instrumentation {
     /** Starts the native regression on the instrumentation thread. */
@@ -36,16 +36,35 @@ public final class HeaderDensityRegression extends Instrumentation {
             HostActivity host = activity;
             float before = host.getResources().getDisplayMetrics().density;
             StackBox.ScreenBox[] kept = new StackBox.ScreenBox[1];
-            onMain(() -> kept[0] = screen(host));
-            await(() -> kept[0].toolbar.getHeight() > 0);
+            ViewGroup[] bars = new ViewGroup[3];
+            onMain(() -> {
+                kept[0] = screen(host);
+                bars[0] = bar(host);
+                // Out of the window during the change, as on a page under another.
+                bars[1] = bar(host);
+            });
+            await(() -> kept[0].toolbar.getHeight() > 0 && bars[1].getHeight() > 0);
+            onMain(() -> host.root.removeView(bars[1]));
             shell("wm density " + Math.round(before * 160 * 1.25f));
             await(() -> host.surface.mounter().density > before * 1.2f);
             StackBox.ScreenBox[] made = new StackBox.ScreenBox[1];
-            onMain(() -> made[0] = screen(host));
-            await(() -> made[0].toolbar.getHeight() > 0 && !kept[0].isLayoutRequested());
+            onMain(() -> {
+                made[0] = screen(host);
+                host.root.addView(bars[1]);
+                bars[2] = bar(host);
+            });
+            await(() -> made[0].toolbar.getHeight() > 0 && bars[2].getHeight() > 0 && !host.root.isLayoutRequested());
+            waitForIdleSync();
             onMain(() -> {
                 String was = describe(kept[0].toolbar), is = describe(made[0].toolbar);
                 if (!was.equals(is)) throw new AssertionError("the header kept its density:\n" + was + "\nmade now:\n" + is);
+                is = describe(bars[2]);
+                for (int i = 0; i < 2; i++) {
+                    was = describe(bars[i]);
+                    if (!was.equals(is)) {
+                        throw new AssertionError("tab bar " + i + " kept its density:\n" + was + "\nmade now:\n" + is);
+                    }
+                }
             });
             result.putString("stream", "HeaderDensityRegression: PASS\n");
         } catch (Throwable error) {
@@ -70,18 +89,33 @@ public final class HeaderDensityRegression extends Instrumentation {
         return screen;
     }
 
-    /** The bounds and insets of the header's views. */
-    private static String describe(ViewGroup toolbar) {
-        StringBuilder s = new StringBuilder("insets " + ((android.widget.Toolbar) toolbar).getContentInsetStart());
-        for (int i = 0; i < toolbar.getChildCount(); i++) {
-            View v = toolbar.getChildAt(i);
+    /** A bar of two tabs with a badge, shown over the host's surface. */
+    private static ViewGroup bar(HostActivity host) {
+        TabBarComponent component = new TabBarComponent(host, new NshComponentContext(host.surface, 1001), () -> false,
+                host.surface.mounter().images);
+        component.setProp("$items", java.util.Arrays.asList(java.util.Map.of("title", "Home", "badge", "3"),
+                java.util.Map.of("title", "Search")));
+        host.root.addView(component.view(), new FrameLayout.LayoutParams(-1, 500));
+        return (ViewGroup) component.view();
+    }
+
+    /** The bounds and paddings of `group`'s views, a toolbar's inset and an icon's size. */
+    private static String describe(ViewGroup group) {
+        StringBuilder s = new StringBuilder();
+        if (group instanceof android.widget.Toolbar) {
+            s.append("inset ").append(((android.widget.Toolbar) group).getContentInsetStart());
+        }
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View v = group.getChildAt(i);
             s.append("; ").append(v.getClass().getSimpleName()).append(' ').append(v.getLeft()).append(',')
-                    .append(v.getTop()).append(' ').append(v.getWidth()).append('x').append(v.getHeight());
+                    .append(v.getTop()).append(' ').append(v.getWidth()).append('x').append(v.getHeight())
+                    .append(" pad ").append(v.getPaddingTop());
             if (v instanceof android.widget.ImageButton) {
                 s.append(" icon ").append(((android.widget.ImageButton) v).getDrawable().getIntrinsicWidth());
             }
+            if (v instanceof ViewGroup) s.append(" [").append(describe((ViewGroup) v)).append(']');
         }
-        return s.append("; height ").append(toolbar.getHeight()).toString();
+        return s.toString();
     }
 
     private void shell(String command) throws Exception {
