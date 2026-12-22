@@ -504,6 +504,34 @@ final class ScrollBox extends FrameLayout implements Node {
     }
 
     /**
+     * Whether `canvas` is a backdrop's picture ({@link Backdrop#recording} in software). Android 12's stretch
+     * ({@link android.widget.EdgeEffect}) draws only into a render node's canvas: drawn anywhere else it ends
+     * itself, so a blur over the scroll view recording it each frame would snap a held overscroll back (#7323).
+     */
+    private static boolean inPicture(Canvas canvas) {
+        // Backdrop needs API 31; checking first keeps older systems from loading it.
+        return Build.VERSION.SDK_INT >= 31 && Backdrop.recording && !canvas.isHardwareAccelerated();
+    }
+
+    /**
+     * Draws scroll view {@code v} as {@code View.draw} does (its background, its children: {@code children}, its
+     * scroll bars), leaving out the edge effects {@code ScrollView.draw} adds after it: a picture cannot show the
+     * stretch anyway, and drawing it there ends it ({@link #inPicture}).
+     */
+    private static void drawWithoutEdgeEffects(View v, Canvas canvas, Runnable children) {
+        android.graphics.drawable.Drawable background = v.getBackground();
+        if (background != null) {
+            background.setBounds(0, 0, v.getWidth(), v.getHeight());
+            int save = canvas.save();
+            canvas.translate(v.getScrollX(), v.getScrollY());
+            background.draw(canvas);
+            canvas.restoreToCount(save);
+        }
+        children.run();
+        v.onDrawForeground(canvas);
+    }
+
+    /**
      * Draws the children of scroll view {@code v} (its content: {@code children}) faded towards the ends of its
      * axis that have content beyond them, by {@code range} (px) the furthest it scrolls. The fades sit at the
      * view's own edges, not at the paddings that hold `contentInset`, and the canvas is in its scrolled
@@ -905,7 +933,11 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void draw(Canvas canvas) {
-            super.draw(canvas);
+            if (inPicture(canvas)) {
+                drawWithoutEdgeEffects(this, canvas, () -> dispatchDraw(canvas));
+            } else {
+                super.draw(canvas);
+            }
             frames++;
         }
 
@@ -1010,7 +1042,11 @@ final class ScrollBox extends FrameLayout implements Node {
 
         @Override
         public void draw(Canvas canvas) {
-            super.draw(canvas);
+            if (inPicture(canvas)) {
+                drawWithoutEdgeEffects(this, canvas, () -> dispatchDraw(canvas));
+            } else {
+                super.draw(canvas);
+            }
             frames++;
         }
 
