@@ -2989,7 +2989,11 @@ fn package_android(
             screen_orientation,
             activity: "com.longbridge.nsh.AppActivity",
             dev: options.development,
-            cleartext: config.android.uses_cleartext_traffic,
+            cleartext: if config.android.uses_cleartext_traffic {
+                android::Cleartext::Any
+            } else {
+                android::Cleartext::Default
+            },
             backup: config.android.allow_backup(),
             extract_native_libs: config.android.extract_native_libs,
             notifications: config.notifications(),
