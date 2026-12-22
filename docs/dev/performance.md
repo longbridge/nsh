@@ -1932,6 +1932,10 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   29 of 29 (10.1–11.9 ms in all) → 4–11 (1.9–5.4 ms); the rest run before the frame that shows them, while the UI
   thread gets to it. Frame times stay within the run-to-run spread on this GPU (~0.35 ms an upload); an upload costs
   more on slower GPUs and for larger bitmaps.
+- Android, contained images (arm64 emulator, Android 16, 1080 px wide, dev runtime, December 2026): six 2000 × 1333 JPEGs
+  with `objectFit: "contain"` in full-width views hold 17.8 MB of textures decoded at their view's exact size, 61.0 MB at
+  their power-of-two sample's (which halves only from twice the size needed). Process PSS 123 MB against 168 MB. The
+  scaling takes 3 to 12 ms (one 23 ms) after a decode of 10 to 48 ms, on the decode threads.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.

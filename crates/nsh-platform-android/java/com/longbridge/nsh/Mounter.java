@@ -3376,6 +3376,14 @@ final class Mounter {
         return Math.max(f.right - f.left, f.bottom - f.top);
     }
 
+    /** Whether {@code view} is in a scroll view whose content can be zoomed in. */
+    private static boolean zoomsIn(View view) {
+        for (android.view.ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
+            if (p instanceof ScrollBox && ((ScrollBox) p).zoomsIn()) return true;
+        }
+        return false;
+    }
+
     /** Whether {@link #loadImage(ImageBox, int)} would request the source or the placeholder. */
     private static boolean wantsLoad(ImageBox image) {
         return (image.uri != null && !image.imageSettled && image.requestedPx == 0)
@@ -3400,7 +3408,8 @@ final class Mounter {
         // An image that fills its box decodes for the box's shape, not just its longer side.
         Box.Frame f = Box.frame(image);
         boolean cover = CoverDecode.fills(image.resizeMode) && maxPx > 0;
-        int coverWidth = cover ? f.right - f.left : 0, coverHeight = cover ? f.bottom - f.top : 0;
+        int coverWidth = cover ? f.right - f.left : maxPx > 0 && zoomsIn(image) ? CoverDecode.SAMPLED : 0;
+        int coverHeight = cover ? f.bottom - f.top : 0;
         if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
             image.coverWidth = coverWidth;
@@ -3447,7 +3456,7 @@ final class Mounter {
         // `center` shows the decoded pixels as they are, so its size would change.
         if (image.resizeMode == 3) return;
         int maxPx = Math.max(image.laidWidth, image.laidHeight);
-        boolean cover = image.resizeMode == 0;
+        boolean cover = CoverDecode.fills(image.resizeMode);
         int coverWidth = cover ? image.laidWidth : 0, coverHeight = cover ? image.laidHeight : 0;
         int side = shown.vector ? maxPx : CoverDecode.side(maxPx, coverWidth, coverHeight, shown.width, shown.height);
         if (side <= image.sharpenedSide || !shown.coarserThan(side)) return;
