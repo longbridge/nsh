@@ -127,7 +127,13 @@ final class Decor extends Drawable {
         public void onViewAttachedToWindow(View v) {
             for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
                 View above = (View) p;
-                if (above.getBackground() != null) return;
+                if (above.getBackground() != null) {
+                    // Enough for as long as it has it: without it (a ripple of its own that goes), the decoration is
+                    // the background.
+                    Decor own = of(above);
+                    if (own != null) own.underRipple = true;
+                    return;
+                }
                 Drawable decor = under(above);
                 if (decor != null) {
                     ((Decor) decor).underRipple = true;
