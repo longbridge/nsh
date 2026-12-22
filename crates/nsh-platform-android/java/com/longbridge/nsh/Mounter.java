@@ -205,6 +205,8 @@ final class Mounter {
     /** Pixels per dp; {@link NshView} updates it when the display density changes. */
     float density;
     final Context context;
+    /** The context boxes, texts and images are made with. */
+    private final Unthemed unthemed;
     final Images images;
     final SparseArray<View> views = new SparseArray<>();
     /** The `captureKeys` policy of each view, as `KeyCaptures.java` reads it (`encode.rs` `key_capture`). */
@@ -449,6 +451,7 @@ final class Mounter {
     Mounter(NshView host, Images images) {
         this.host = host;
         this.context = host.getContext();
+        this.unthemed = new Unthemed(context);
         this.density = host.getResources().getDisplayMetrics().density;
         this.images = images;
         components.put(TabBarComponent.NAME, c -> new TabBarComponent(context, c, this::night, images));
@@ -1015,13 +1018,47 @@ final class Mounter {
         return t;
     }
 
+    /**
+     * The context with an empty theme while a view is made ({@link #making}). The constructors of `View` and
+     * `ViewGroup` look every attribute they have up in the theme of their context, most of what making a box takes,
+     * for values NSH sets itself. Afterwards the view has the context's own theme, which what it opens reads (a
+     * selection handle's drawable).
+     */
+    private static final class Unthemed extends android.content.ContextWrapper {
+        private final android.content.res.Resources.Theme empty;
+        boolean making;
+
+        Unthemed(Context context) {
+            super(context);
+            empty = context.getResources().newTheme();
+        }
+
+        @Override
+        public android.content.res.Resources.Theme getTheme() {
+            return making ? empty : super.getTheme();
+        }
+    }
+
     private void create(int id, int kind) {
         View v;
+        unthemed.making = true;
+        try {
+            v = make(id, kind);
+        } finally {
+            unthemed.making = false;
+        }
+        views.put(id, v);
+        updateFocusable(id, v);
+        if (layoutAnimation != null) created.add(id);
+    }
+
+    private View make(int id, int kind) {
+        View v;
         switch (kind) {
-            case 1: v = new TextBox(context, this, id); break;
+            case 1: v = new TextBox(unthemed, this, id); break;
             case 2: {
                 ImageBox[] self = new ImageBox[1];
-                self[0] = new ImageBox(context, id, new Images.Callback() {
+                self[0] = new ImageBox(unthemed, id, new Images.Callback() {
                     @Override
                     public void done(Images.Image image, String error) {
                         imageDone(self[0], image, error);
@@ -1050,7 +1087,7 @@ final class Mounter {
             case 6: v = new StackBox.ScreenBox(context, this, id); break;
             case 8: {
                 headerItems.add(id);
-                v = new Box(context, this, id);
+                v = new Box(unthemed, this, id);
                 break;
             }
             case 7: {
@@ -1063,11 +1100,9 @@ final class Mounter {
             case 13: v = new VideoBox(context, this, host, id); break;
             case 14: v = new CanvasBox(context, this, id); break;
             case 15: v = new ComponentBox(context, this, id); break;
-            default: v = new Box(context, this, id);
+            default: v = new Box(unthemed, this, id);
         }
-        views.put(id, v);
-        updateFocusable(id, v);
-        if (layoutAnimation != null) created.add(id);
+        return v;
     }
 
     /**
