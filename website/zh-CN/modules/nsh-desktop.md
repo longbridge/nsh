@@ -1254,7 +1254,7 @@ interface TrayModule {
 | `title` | 图标旁边的文字，由若干段文字 `{ text, color? }` 组成，每段可以有自己的颜色（CSS 颜色；不设时用菜单栏的文字颜色）：应用想让用户一直看得到的东西，比如价格。macOS 的菜单栏用菜单栏字体显示。Linux 上支持 AppIndicator 标签的面板（GNOME 的 AppIndicator 扩展、Unity、MATE、Budgie）在图标右边显示它的文字，颜色跟随面板；Plasma、Waybar 和 Windows 的通知区只显示图标。 |
 | `titlePlacement` | 文字显示在图标的哪一边：`"right"`（默认）或 `"left"`。仅 macOS 支持；Linux 的面板总是把文字放在图标右边。 |
 | `menu` | 图标的菜单，菜单项与 `Menu` 的相同。右键打开；没有 `onClick` 时左键也打开。 |
-| `onMenuWillOpen` | 菜单打开前调用。在回调内同步调用 `Tray.set` 可更新本次显示的菜单。要在下次打开时继续更新，记得再次传入回调。系统不会等待 Promise。Linux 面板需支持 `AboutToShow`。 |
+| `onMenuOpen` | 菜单打开前调用。在回调内同步调用 `Tray.set` 可更新本次显示的菜单。要在下次打开时继续更新，记得再次传入回调。系统不会等待 Promise。Linux 面板需支持 `AboutToShow`。 |
 | `onClick` | 左键点击图标时调用（在 Windows 上，图标获得焦点时按 Enter 或空格也会调用），参数是 `{ bounds }`：图标在哪里（见[下文](#在图标旁打开窗口)）。 |
 
 再次调用 `set` 即可修改；放在 `effect` 里时会跟随它读取的 signal 更新。

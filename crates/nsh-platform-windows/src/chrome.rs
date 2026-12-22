@@ -4500,12 +4500,12 @@ mod tests {
     fn RefreshTray() -> impl nsh_core::prelude::IntoElement {
         use nsh_core::element::desktop::{MenuItem, set_tray, tray};
 
-        set_tray(tray().menu([MenuItem::new("Old")]).on_menu_will_open(|| {
+        set_tray(tray().menu([MenuItem::new("Old")]).on_menu_open(|| {
             let opened = std::cell::Cell::new(false);
             set_tray(
                 tray()
                     .menu([MenuItem::new("Updated")])
-                    .on_menu_will_open(move || {
+                    .on_menu_open(move || {
                         if opened.replace(true) {
                             set_tray(None);
                         }

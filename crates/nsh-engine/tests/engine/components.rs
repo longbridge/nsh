@@ -3649,7 +3649,7 @@ const where = ({ bounds }) =>
   bounds === null ? "null" : `${bounds.origin.x},${bounds.origin.y} ${bounds.size.width}x${bounds.size.height}`;
 Tray.set({
   menu: [{ label: "Loading" }],
-  onMenuWillOpen: (...args) => {
+  onMenuOpen: (...args) => {
     if (args.length !== 0) throw new Error("expected no arguments");
     Tray.set(mail);
   },
@@ -3741,11 +3741,11 @@ fn tray_clicks_report_the_icons_bounds() {
     let [Some(initial)] = &set[..] else {
         panic!("one tray: {set:?}");
     };
-    assert_ne!(initial.menu_will_open, 0);
+    assert_ne!(initial.menu_open, 0);
     // The popup continuation must see the tray installed by the hook,
     // even when that is the only command and no view changed.
     let (tx, ready) = std::sync::mpsc::channel();
-    assert!(control.prepare_tray_menu(initial.menu_will_open, move || tx.send(()).unwrap()));
+    assert!(control.prepare_tray_menu(initial.menu_open, move || tx.send(()).unwrap()));
     ready
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
@@ -3753,7 +3753,7 @@ fn tray_clicks_report_the_icons_bounds() {
     let [Some(first)] = &updated[..] else {
         panic!("updated tray before popup: {updated:?}");
     };
-    assert_eq!(first.menu_will_open, 0);
+    assert_eq!(first.menu_open, 0);
     assert_ne!(first.click, 0);
     click(first.click, Some(frame));
     wait("1200,0 30x24");

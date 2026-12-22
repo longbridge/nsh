@@ -14,7 +14,7 @@ function App() {
     title: [{ text: "API " }, { text: "Desktop", color: "#d92d20" }],
     menu: [{ label: "Open" }],
     // Primary clicks go to onClick without opening the menu.
-    onMenuWillOpen: () => clicks.set(["unexpected menu"]),
+    onMenuOpen: () => clicks.set(["unexpected menu"]),
     onClick: ({ bounds }) =>
       clicks.set([
         ...clicks(),

@@ -307,13 +307,13 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
         item.borrow().as_ref().filter(|i| i.hwnd == hwnd).map(|i| {
             (
                 i.tray.click,
-                i.tray.menu_will_open,
+                i.tray.menu_open,
                 i.tray.menu.clone(),
                 i.opening.strong_count() != 0,
             )
         })
     });
-    let Some((click, will_open, menu, opening)) = found else {
+    let Some((click, menu_open, menu, opening)) = found else {
         return;
     };
     // The icon's position, in screen pixels.
@@ -333,7 +333,7 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
         && !opening
         && !crate::chrome::tray_menu_active(surface)
     {
-        if will_open != 0 {
+        if menu_open != 0 {
             // Let the engine update the menu before we load its icons or
             // enter TrackPopupMenuEx's message loop. Keep pumping meanwhile.
             surface.chrome.context_area.take();
@@ -345,7 +345,7 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
             });
             let mut sent = false;
             surface.control(|c| {
-                sent = c.prepare_tray_menu(will_open, move || menu_ready(request));
+                sent = c.prepare_tray_menu(menu_open, move || menu_ready(request));
             });
             if sent {
                 return;

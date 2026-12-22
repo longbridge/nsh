@@ -1246,7 +1246,7 @@ unsafe extern "C" fn set_tray(
         }
     };
     let click = handler(c"onClick");
-    let menu_will_open = handler(c"onMenuWillOpen");
+    let menu_open = handler(c"onMenuOpen");
     keep_tray(cx, functions, click);
     let mut tray = Tray::default();
     tray.icon = icon;
@@ -1255,7 +1255,7 @@ unsafe extern "C" fn set_tray(
     tray.title_placement = title_placement;
     tray.menu = MenuItem::with_inline_expanded(&items).into();
     tray.click = click;
-    tray.menu_will_open = menu_will_open;
+    tray.menu_open = menu_open;
     listen(cx)
         .and_then(|()| send(cx, DesktopCommand::SetTray(Some(tray))))
         .err()
@@ -1944,7 +1944,7 @@ export interface TrayOptions {
   onClick?: (event: TrayClickEvent) => void;
   /** Runs before the tray menu opens. Call `Tray.set` before returning to
    * update this opening. The platform does not wait for a promise. */
-  onMenuWillOpen?: () => void;
+  onMenuOpen?: () => void;
 }
 
 /** The app's icon in the system tray: the notification area on Windows, the

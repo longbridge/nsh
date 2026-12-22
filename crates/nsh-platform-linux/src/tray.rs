@@ -173,7 +173,7 @@ struct Shown {
     /// of the icon, in its own color.
     label: String,
     click: u32,
-    menu_will_open: u32,
+    menu_open: u32,
     opening: Option<Opening>,
     /// `IconPixmap`'s value: empty until the icon has loaded.
     pixmaps: Vec<(i32, i32, Vec<u8>)>,
@@ -214,7 +214,7 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
             opening.reply(shown.revision);
         }
         shown.surface = std::rc::Rc::downgrade(surface);
-        shown.menu_will_open = tray.menu_will_open;
+        shown.menu_open = tray.menu_open;
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
         let previous = std::mem::replace(&mut shown.entries, entries.take().unwrap_or_default());
@@ -387,7 +387,7 @@ fn publish(
         tooltip: tray.tooltip.clone(),
         label: label(tray),
         click: tray.click,
-        menu_will_open: tray.menu_will_open,
+        menu_open: tray.menu_open,
         opening: None,
         pixmaps: Vec::new(),
         templates: Vec::new(),
@@ -804,7 +804,7 @@ fn prepare_menu(request: &gio::DBusMethodInvocation) -> bool {
             opening.requests.push(request.clone());
             return true;
         }
-        let id = shown.menu_will_open;
+        let id = shown.menu_open;
         if id == 0 || shown.entries.is_empty() {
             return false;
         }

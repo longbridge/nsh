@@ -5,7 +5,7 @@
 //!   a template, drawn in the menu bar's text color. The old one stays until
 //!   a new one has loaded, and the item keeps its place when the app changes
 //!   it.
-//! - Without an `onClick` or `onMenuWillOpen`, the item owns its menu and AppKit opens it at any
+//! - Without an `onClick` or `onMenuOpen`, the item owns its menu and AppKit opens it at any
 //!   click. With one, a primary click is reported with the item's frame on
 //!   the screen (its button's window), and a secondary click (or Control and
 //!   a primary one, as everywhere on macOS) opens the menu.
@@ -65,7 +65,7 @@ struct Item {
     icon: Option<Option<ImageSource>>,
     icon_load: Option<Load>,
     click: u32,
-    menu_will_open: u32,
+    menu_open: u32,
     /// Survives updates from this app, but not removal or a change of owner.
     opening: Option<Arc<()>>,
     context: Option<Retained<NSMenu>>,
@@ -156,7 +156,7 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
             icon: None,
             icon_load: None,
             click: 0,
-            menu_will_open: 0,
+            menu_open: 0,
             opening: None,
             context: None,
         }
@@ -169,8 +169,8 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
     replace_menu(&mut item, menu);
     item.menu_icons = loads;
     item.click = tray.click;
-    item.menu_will_open = tray.menu_will_open;
-    item.context = (tray.menu_will_open != 0 && item.menu.is_some()).then(|| {
+    item.menu_open = tray.menu_open;
+    item.context = (tray.menu_open != 0 && item.menu.is_some()).then(|| {
         let menu = NSMenu::new(mtm);
         menu.setDelegate(Some(ProtocolObject::from_ref(&*item.target)));
         menu
@@ -185,7 +185,7 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
         button.setToolTip(Some(&tooltip));
         // An icon alone says nothing to VoiceOver.
         button.setAccessibilityLabel(Some(&tooltip));
-        let clicks = tray.click != 0 || tray.menu_will_open != 0;
+        let clicks = tray.click != 0 || tray.menu_open != 0;
         // SAFETY: the target answers the action and lives as long as the
         // button, in the item.
         unsafe {
@@ -245,7 +245,7 @@ fn replace_menu(item: &mut Item, menu: Option<Retained<NSMenu>>) {
 /// Control-click, while a secondary click still opens it below the item
 /// ([`open_menu`]).
 fn attach_menu(item: &Item, mtm: MainThreadMarker) {
-    let clicks = item.click != 0 || item.menu_will_open != 0;
+    let clicks = item.click != 0 || item.menu_open != 0;
     item.status
         .setMenu(item.menu.as_deref().filter(|_| !clicks));
     if let Some(button) = item.status.button(mtm) {
@@ -408,7 +408,7 @@ fn request_menu(mtm: MainThreadMarker) {
         item.menu.as_ref()?;
         item.opening
             .is_none()
-            .then_some((item.owner, item.menu_will_open))
+            .then_some((item.owner, item.menu_open))
     }) else {
         return;
     };
@@ -463,7 +463,7 @@ fn open_menu(mtm: MainThreadMarker) {
         let item = i.borrow();
         status.setMenu(
             item.as_ref()
-                .filter(|item| item.click == 0 && item.menu_will_open == 0)
+                .filter(|item| item.click == 0 && item.menu_open == 0)
                 .and_then(|item| item.menu.as_deref()),
         );
     });
