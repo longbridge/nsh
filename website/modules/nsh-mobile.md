@@ -569,7 +569,7 @@ Hides the system's bars around something that fills the screen, a video or a rem
 | `hide()` | `hide_system_bars()` | Android: hides the status and navigation bars; a swipe from the edge shows them for a moment. iOS: hides the status bar, and the home indicator while nothing is touched. The safe area follows what is hidden. |
 | `show()` | `show_system_bars()` | Shows them again, as the page shown and the app say. |
 
-It is the app's, not a component's, and over the `statusBar` of [pages and dialogs](./nsh-base.md#status-bar) from `nsh/base`, which decides the status bar otherwise: undo it in an `onCleanup` where a screen sets it.
+It needs `"statusBar": true` in the `capabilities` of `nsh.json`, where the app has them. It is the app's, not a component's, and over the `statusBar` of [pages and dialogs](./nsh-base.md#status-bar) from `nsh/base`, which decides the status bar otherwise: undo it in an `onCleanup` where a screen sets it.
 
 ```tsx tabs
 import { onCleanup } from "nsh";

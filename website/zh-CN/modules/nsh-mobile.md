@@ -536,7 +536,7 @@ const SystemBars: {
 | `hide()` | `hide_system_bars()` | Android：隐藏状态栏和导航栏，从边缘滑动时短暂显示。iOS：隐藏状态栏，并在没有触摸时隐藏主屏幕指示条。安全区域随隐藏的内容变化。 |
 | `show()` | `show_system_bars()` | 重新显示，由当前页面和应用决定样子。 |
 
-它属于应用而不是组件，并优先于 `nsh/base` 中[页面和对话框](./nsh-base.md#status-bar)的 `statusBar`（平时状态栏由后者设置）：由某个界面隐藏时，请在 `onCleanup` 里恢复。
+应用在 `nsh.json` 里写了 `capabilities` 时，需要其中有 `"statusBar": true`。它属于应用而不是组件，并优先于 `nsh/base` 中[页面和对话框](./nsh-base.md#status-bar)的 `statusBar`（平时状态栏由后者设置）：由某个界面隐藏时，请在 `onCleanup` 里恢复。
 
 ```tsx tabs
 import { onCleanup } from "nsh";
