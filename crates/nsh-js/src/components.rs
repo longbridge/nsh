@@ -1247,10 +1247,13 @@ fn render_component(
     let lazy = (spec.lazy_children && spec.takes_children() && has(cx, props, "children"))
         .then(|| Owned(cx, reactive::new_signal(cx, qjs::JS_FALSE)));
     // Render functions: what they rendered, by (prop, key): `[holder,
-    // root]`, the roots disposed with the component.
+    // root]`, the roots disposed with the component. Made for a component
+    // with render props even when the app passes none: a function in a
+    // prop's data (a table column's `renderCell`) renders through it too.
     let renders = spec
         .renderers()
-        .any(|r| has(cx, props, r))
+        .next()
+        .is_some()
         // SAFETY: a new object.
         .then(|| Owned(cx, unsafe { qjs::JS_NewObject(cx) }));
     if let Some(renders) = &renders {
