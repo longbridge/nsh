@@ -1409,6 +1409,9 @@ fn apply(
     if let Some(transparent) = diff.transparent {
         set_class(window, "nsh-transparent", transparent);
     }
+    if let Some(bar) = &diff.title_bar {
+        set_class(window, "nsh-bare", bar.style == TitleBarStyle::Hidden);
+    }
     if let Some(shadow) = diff.shadow {
         set_class(window, "nsh-no-shadow", !shadow);
     }
