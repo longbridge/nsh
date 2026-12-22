@@ -1422,6 +1422,8 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
     }
     gradients(e, fx.map_or(&[][..], |f| &f.background_images[..]));
     gradients(e, fx.map_or(&[][..], |f| &f.mask_images[..]));
+    // `backgroundClip: "text"`: the background fills a text's glyphs, not its box.
+    e.bool(fx.is_some_and(|f| f.background_clip_text));
     let filter_list = |e: &mut Encoded, list: &[Filter]| {
         // Color filters as one composed matrix, then blur, then the drop
         // shadow (what Android's render effects take): the widest of the

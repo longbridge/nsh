@@ -54,7 +54,7 @@ use windows::{
                 D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
                 D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
-                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1Brush,
                 ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             DirectWrite::{
@@ -5440,6 +5440,10 @@ impl YClip {
 struct Painter<'a> {
     dc: &'a ID2D1DeviceContext,
     brush: &'a ID2D1SolidColorBrush,
+    /// `backgroundClip: "text"`: the view's background brush. A painter
+    /// with one paints only that background, inside the glyphs, and leaves
+    /// their colors and decorations to the text's own pass.
+    fill: Option<&'a ID2D1Brush>,
     res: &'a Resources,
     /// Context world transform, to snap glyph baselines and decorations to
     /// device pixels under axis-aligned transforms.
@@ -5505,7 +5509,7 @@ impl Painter<'_> {
         y: f32,
         color: Color,
     ) {
-        if glyphs.is_empty() || color.is_transparent() {
+        if glyphs.is_empty() || (self.fill.is_none() && color.is_transparent()) {
             return;
         }
         let run = DWRITE_GLYPH_RUN {
@@ -5520,6 +5524,20 @@ impl Painter<'_> {
             isSideways: false.into(),
             bidiLevel: bidi,
         };
+        if let Some(fill) = self.fill {
+            // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
+            // outlive it.
+            unsafe {
+                self.dc.DrawGlyphRun(
+                    Vector2 { X: x, Y: y },
+                    &run,
+                    None,
+                    fill,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                )
+            };
+            return;
+        }
         let brush = self.color(color);
         let color_f = crate::render::color_f(color);
         // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
@@ -5732,6 +5750,9 @@ impl Painter<'_> {
                 &pieces,
                 |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
                 |run, left, right| {
+                    if self.fill.is_some() {
+                        return;
+                    }
                     for piece in run {
                         self.decorate(piece, (left.0, (right - left).0));
                     }
@@ -6307,6 +6328,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
     let y_clip = YClip::from_cx(cx);
     let y_clip = y_clip.as_ref();
+    draw_clipped_background(cx, state, drawn, layout, y_clip);
     if drawn.text.has_backgrounds() {
         layout.background_rects_clipped(&drawn.text, oy, y_clip, |x, y, w, h, r, color| {
             let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
@@ -6336,6 +6358,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let brush = cx.solid(Color::BLACK).clone();
     let scale = cx.scale.max(0.01);
     let painter = Painter {
+        fill: None,
         dc: cx.dc,
         brush: &brush,
         res: &res,
@@ -6370,6 +6393,35 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
 }
 
+/// `backgroundClip: "text"`: paints the view's background inside its
+/// text's glyphs, under everything the text draws, as in CSS: a text color
+/// that is not transparent covers it.
+fn draw_clipped_background(
+    cx: &mut DrawCx<'_>,
+    state: &ViewState,
+    drawn: &DrawnText,
+    layout: &WinLayout,
+    y_clip: Option<&YClip>,
+) {
+    let Some(fill) = crate::decor::text_clip_brush(cx, state) else {
+        return;
+    };
+    let Some(res) = resources(cx.gfx) else { return };
+    let brush = cx.solid(Color::BLACK).clone();
+    let scale = cx.scale.max(0.01);
+    let painter = Painter {
+        fill: Some(&fill),
+        dc: cx.dc,
+        brush: &brush,
+        res: &res,
+        transform: cx.transform.to_3x2(),
+        scale,
+        px: 1.0 / scale,
+    };
+    let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    painter.paint_clipped(&drawn.text, layout, ox, oy, None, y_clip, (0.0, 0.0));
+}
+
 /// Draws a blurred text shadow from a cached glyph recording through
 /// Direct2D's shadow effect.
 fn draw_shadow(
@@ -6388,6 +6440,7 @@ fn draw_shadow(
             || shadow.text_params != cx.text_params
     }) {
         let painter = Painter {
+            fill: None,
             dc: &res.recorder,
             brush: &res.brush,
             res,
@@ -10359,6 +10412,7 @@ mod tests {
                 M32: m32,
             };
             let painter = Painter {
+                fill: None,
                 dc: &gfx.dc,
                 brush: &brush,
                 res: &res,
@@ -10373,6 +10427,7 @@ mod tests {
                 "scale={scale} m32={m32} y={y}: dev_y={dev_y}"
             );
             let x_painter = Painter {
+                fill: None,
                 transform: Matrix3x2 {
                     M31: m32,
                     M32: 0.0,
@@ -10388,6 +10443,7 @@ mod tests {
             );
         }
         let rotated = Painter {
+            fill: None,
             dc: &gfx.dc,
             brush: &brush,
             res: &res,
@@ -10460,6 +10516,7 @@ mod tests {
                         255, 255, 255, 255,
                     ))));
                     let painter = Painter {
+                        fill: None,
                         dc: &gfx.dc,
                         brush: &brush,
                         res: &res,
@@ -11473,6 +11530,7 @@ mod tests {
                     255, 255, 255, 255,
                 ))));
                 let painter = Painter {
+                    fill: None,
                     dc: &gfx.dc,
                     brush: &brush,
                     res: &res,

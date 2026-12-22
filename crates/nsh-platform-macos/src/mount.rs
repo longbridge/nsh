@@ -742,6 +742,10 @@ impl Mounter {
                 crate::transition::style_changed(surface, view, old);
                 view.moved();
                 crate::decor::style_changed(view, old);
+                // `backgroundClip: "text"` paints in the text's own picture.
+                if view.state().text.is_some() && text_background_changed(old, style) {
+                    self.draw_when_shown(view, Damage::All);
+                }
                 // A leaf that gets a decoration becomes a view (#2066).
                 view.settle_leaf();
                 crate::access::style_changed(view, old);
@@ -1241,4 +1245,13 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
             }
         }
     });
+}
+
+/// Whether what `backgroundClip: "text"` paints inside a text changed.
+fn text_background_changed(old: &nsh_core::ViewStyle, new: &nsh_core::ViewStyle) -> bool {
+    fn clipped(s: &nsh_core::ViewStyle) -> Option<(nsh_core::Color, &[nsh_core::Gradient])> {
+        let e = s.effects.as_deref().filter(|e| e.background_clip_text)?;
+        Some((s.background_color, &e.background_images[..]))
+    }
+    clipped(old) != clipped(new)
 }
