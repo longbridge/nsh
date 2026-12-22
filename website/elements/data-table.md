@@ -87,6 +87,7 @@ booleans and strings show as text. Rust gives the rows a field at a time, each o
 | `fixed` | Where it stays while the other columns scroll under it: `true` or `"left"` at the left, leading the others; `"right"` at the right, after them (right after the scrolling columns while they fit, at the table's right edge once they overflow it). Fixed columns keep their order. |
 | `resizable`, `movable` | Whether a drag of its edge resizes it and a drag of its title moves it. Default the table's `resizableColumns` and `movableColumns`. |
 | `selectable` | Whether presses and keys can select the column or its cells. A column of buttons or checkboxes sets `false`. Default `true`. |
+| `renderCell` | Draws the column's cells with the app's own content, in place of the table's `renderCell`: `(cell: DataTableCell) => JSX.Element`. A column with neither shows its text natively. |
 | `hidden` | Leaves the column out: no title, cells or width, and no part in selection. Its width and place stay, so showing it again restores them (`columnWidths()` still reports its width); group spans count the columns shown. Default `false`. |
 | `cellClass` | Classes of the column's cells, after the `cell` part's: paddings or alignment of one column. |
 | `headerClass` | Classes of the column's title, after the `headerCell` part's. |
@@ -410,21 +411,23 @@ the `group-hover:` classes of the row under the pointer. `renderHeaderCell` draw
 `column`, `key`, `title`, `sort` (the direction, or none) and `selected`.
 
 ```tsx
-<DataTable
-  columns={columns}
-  data={rows()}
-  renderCell={(cell) =>
-    cell.key === "status" ? (
-      <View class={cell.text === "open" ? "rounded bg-green-500/20 px-2" : "rounded bg-muted px-2"}>
-        <Text class="text-xs">{cell.text}</Text>
-      </View>
-    ) : (
-      <Text class="px-2 text-sm">{cell.text}</Text>
-    )
-  }
-  class="flex-1"
-/>
+const status: DataTableColumn = {
+  key: "status",
+  title: "Status",
+  renderCell: (cell) => (
+    <View class={cell.text === "open" ? "rounded bg-green-500/20 px-2" : "rounded bg-muted px-2"}>
+      <Text class="text-xs">{cell.text}</Text>
+    </View>
+  ),
+};
+
+<DataTable columns={[...columns, status]} data={rows()} class="flex-1" />
 ```
+
+A column's own `renderCell` draws only that column; the other columns keep their native text, alignment, font and
+sign classes, and never call JavaScript. The table's `renderCell` draws the cells of every column without one of its
+own. In Rust, set `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`. Fitting, copying and
+`dump()` use the cell text, not what a renderer draws.
 
 A view with `onPress` in a cell (a copy button) gets the presses on it, and the table then neither selects the row nor
 reports `onRowPress`; a press elsewhere in the cell selects as usual. Such a view gets `onPress`, without hover or

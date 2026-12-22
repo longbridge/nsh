@@ -5748,6 +5748,15 @@ impl NshView {
         crate::sight::placed(self.placed_rect())
     }
 
+    /// What its descendants cover outside its bounds
+    /// ([`ViewState::overflow`]) as a [`crate::sight::Span`] from its top
+    /// left, for [`crate::sight::Tree::overflow`].
+    pub(crate) fn sight_overflow(&self) -> Option<crate::sight::Span> {
+        let o = self.state().overflow()?;
+        let (x, y) = (o.origin.x.0, o.origin.y.0);
+        Some((x, y, x + o.size.width.0, y + o.size.height.0))
+    }
+
     /// Its content origin, zoom and clip flag for
     /// [`crate::sight::Tree::content`].
     pub(crate) fn sight_content(&self) -> ((f32, f32), f32, bool) {
