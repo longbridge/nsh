@@ -7,11 +7,6 @@
   "start": "Get started",
   "gallery": "Gallery",
   "try": "Playground",
-  "heroStats": [
-    "FPS",
-    "first frame",
-    "platforms"
-  ],
   "numbersTitle": "A client written in TSX, right beside Rust",
   "numbersLead": "In NSH only your app’s code is JS. The reactive graph, the renderer, layout and every module are Rust. TSX and Rust apps share the same native execution pipeline.",
   "stats": [

@@ -89,6 +89,7 @@ webview2-com = { workspace = true, optional = true }
 image = { workspace = true, features = ["gif"] }
 rustc-hash.workspace = true
 serde_json.workspace = true
+unicode-bidi.workspace = true
 unicode-properties.workspace = true
 url.workspace = true
 skrifa.workspace = true

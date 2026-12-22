@@ -205,6 +205,7 @@ windows = { version = "0.62", features = [
   "Foundation_Numerics",
   "Graphics",
   "Media",
+  "Networking_Connectivity",
   "System",
   "UI_Composition",
   "UI_Composition_Desktop",
@@ -256,6 +257,7 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
 ] }
+windows-collections = "0.3"
 windows-core = "0.62"
 windows-numerics = "0.3"
 # WebView2 (the Windows backend's web views): bindings and the static loader.
@@ -373,6 +375,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "objc2-core-graphics",
   "objc2-quartz-core",
   "NSAttributedString",
+  "NSParagraphStyle",
   "UIBarAppearance",
   "UIBehavioralStyle",
   "UIBarButtonItem",

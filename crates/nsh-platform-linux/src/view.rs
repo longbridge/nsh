@@ -873,6 +873,7 @@ mod imp {
             }
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
+            crate::decor::draw_text_background(snapshot, &state);
             crate::text::draw(snapshot, &state);
             // The surface's own scale, fractional ones included.
             let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;

@@ -130,7 +130,7 @@ export default function BaseEditor() {
           gutterDecorationsWidth={4}
           scrollbarInset={{ top: 6, right: 2, bottom: 6 }}
           classes={{ overviewRuler: "w-[12px]" }}
-          onFoldChange={({ folds }) => folded.set(show(folds))}
+          onFoldChange={e => folded.set(show(e.folds))}
           style={{ flex: 1 }}
         />
       </View>

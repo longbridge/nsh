@@ -341,20 +341,22 @@ impl Host {
         let running = self.budget.run(phase);
         let outer = self.entry_depth.get() == 1;
         let watch = (outer && self.rt.borrow().is_some()).then(|| {
+            // QuickJS resets the threshold after each collection it starts
+            // by itself, to 1.5 times the live heap; nothing else in a call
+            // into JS sets it. When the heap comes back to the same size (an
+            // animation's steady state) that is the value it had, so mark it
+            // first: one byte more, a value the reset does not write (it is
+            // even wherever `malloc` sizes are).
             // SAFETY: the live runtime of this host.
-            (
-                unsafe { qjs::JS_GetGCThreshold(self.raw_rt) },
-                Instant::now(),
-            )
+            let marked = unsafe { qjs::JS_GetGCThreshold(self.raw_rt) } | 1;
+            unsafe { qjs::JS_SetGCThreshold(self.raw_rt, marked) };
+            (marked, Instant::now())
         });
         let result = f();
-        if let Some((before, start)) = watch {
-            // QuickJS resets the threshold after each collection it starts
-            // by itself (to 1.5 times the live heap); nothing else in a call
-            // into JS sets it.
+        if let Some((marked, start)) = watch {
             // SAFETY: as above.
             if self.rt.borrow().is_some()
-                && unsafe { qjs::JS_GetGCThreshold(self.raw_rt) } != before
+                && unsafe { qjs::JS_GetGCThreshold(self.raw_rt) } != marked
             {
                 let (count, longest) = self.auto_gcs.get();
                 self.auto_gcs.set((count + 1, longest.max(start.elapsed())));
@@ -2457,6 +2459,34 @@ mod tests {
         assert!(longest > Duration::ZERO);
         // Taken: the next call starts from zero.
         assert_eq!(host.take_auto_gcs().0, 0);
+    }
+
+    /// A collection that leaves the heap at the size the last one did
+    /// resets the threshold to the value it had; it is counted all the same
+    /// (an animation making the same cyclic garbage every frame).
+    #[test]
+    fn records_collections_that_leave_the_same_heap() {
+        let host = Host::new().unwrap();
+        host.eval_script(
+            "frame.js",
+            "globalThis.keep = Array.from({ length: 100000 }, (_, i) => ({ i }));
+             globalThis.frame = () => { for (let i = 0; i < 5000; i++) { const a = {}; const b = { a }; a.b = b; } };",
+        )
+        .unwrap();
+        // A call that shrinks the heap collected (the garbage it made is
+        // cyclic: only the collector frees it).
+        host.take_auto_gcs();
+        let mut collected = 0;
+        for _ in 0..200 {
+            let before = host.heap_bytes();
+            host.eval_script("call.js", "frame()").unwrap();
+            let counted = host.take_auto_gcs().0;
+            if host.heap_bytes() < before {
+                collected += 1;
+                assert_eq!(counted, 1, "collection {collected} not counted");
+            }
+        }
+        assert!(collected > 2, "only {collected} collections");
     }
 
     /// A bundle names the release it is built for; one that names none, or

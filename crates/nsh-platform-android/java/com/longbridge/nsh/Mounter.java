@@ -157,7 +157,7 @@ final class Mounter {
 
     /** Properties that animations can override, as last set by a style. */
     private static final class Dynamic {
-        float opacity = 1, tx, ty, sx = 1, sy = 1, rotate, rotateX, rotateY, perspective;
+        float opacity = 1, tx, ty, sx = 1, sy = 1, rotate, rotateX, rotateY, perspective, skew;
         int background;
         /** Border colors. */
         int[] borderColors = new int[4];
@@ -1311,6 +1311,7 @@ final class Mounter {
             if (t.property == 1) {
                 v.setScaleX(sx * f);
                 v.setScaleY(sy * f);
+                Skew.moved(v);
             } else {
                 v.setAlpha(alpha * f);
             }
@@ -1365,6 +1366,7 @@ final class Mounter {
                     float bx = look.scaleX(mirror != 0 ? -sx : sx);
                     v.setScaleX((mirror != 0 ? -bx : bx) * f);
                     v.setScaleY(look.scaleY(sy) * f);
+                    Skew.moved(v);
                 } else {
                     v.setAlpha(look.alpha(alpha) * f);
                 }
@@ -1673,6 +1675,7 @@ final class Mounter {
         d.rotateX = b.getFloat();
         d.rotateY = b.getFloat();
         d.perspective = b.getFloat();
+        d.skew = b.getFloat();
         boolean hasTint = b.getInt() != 0;
         int tint = b.getInt();
         float elevation = b.getFloat();
@@ -1723,6 +1726,7 @@ final class Mounter {
             decor.boxShadowColors = fx.shadowColors;
             decor.gradients = fx.gradients;
             decor.masks = fx.masks;
+            decor.clipText = fx.clipText && v instanceof TextBox;
             decor.outlineWidth = fx.outlineWidth;
             decor.outlineColor = fx.outlineColor;
             decor.outlineStyle = fx.outlineStyle;
@@ -1770,7 +1774,7 @@ final class Mounter {
         final float[] borderWidths = new float[4];
         /** The clip path on screen (mid-transition included), or null. */
         final float[] clipPath;
-        final float opacity, tx, ty, sx, sy, rotate;
+        final float opacity, tx, ty, sx, sy, rotate, skew;
 
         Snapshot(View v, Decor decor, Dynamic d) {
             fill = decor != null ? decor.fill : 0;
@@ -1787,6 +1791,7 @@ final class Mounter {
             sx = d.sx;
             sy = d.sy;
             rotate = d.rotate;
+            skew = d.skew;
         }
     }
 
@@ -1864,6 +1869,7 @@ final class Mounter {
             now.rotateX = to.rotateX;
             now.rotateY = to.rotateY;
             now.perspective = to.perspective;
+            now.skew = transform ? from.skew + (to.skew - from.skew) * t : to.skew;
             now.background = decor != null ? decor.fill : to.background;
             // The frame's border colors are what the decor now carries; a
             // fresh Dynamic's all-transparent array would have applyDynamic
@@ -2229,6 +2235,7 @@ final class Mounter {
         Decor backface = decor(v);
         if (backface != null) backface.applyBackface(v);
         Decor decor = decor(v);
+        if (decor != null) Skew.set(v, decor, look.skew(d.skew));
         int fill = look.fill(d.background);
         if (decor != null) {
             boolean changed = decor.fill != fill;
@@ -2805,15 +2812,25 @@ final class Mounter {
             case 5:
             case 6:
                 transform(v, prop, value);
+                Skew.moved(v);
                 break;
             case 8:
             case 9: {
                 transform(v, prop, value);
                 Decor decor = decor(v);
                 if (decor != null) decor.applyBackface(v);
+                Skew.moved(v);
                 break;
             }
-            case 10: setPerspective(v, value); break;
+            case 10:
+                setPerspective(v, value);
+                Skew.moved(v);
+                break;
+            case 13: {
+                Decor decor = decor(v);
+                if (decor != null) Skew.set(v, decor, value);
+                break;
+            }
             case 7: {
                 Decor decor = decor(v);
                 int color = Float.floatToRawIntBits(value);
@@ -3686,6 +3703,14 @@ final class Mounter {
                 // `Command::PerfMonitor`: the app turns the performance monitor on or off (`setFpsEnabled`).
                 host.setMeasuring(b.getInt() != 0);
                 break;
+            case 75: {
+                // `Command::SendInput`: trusted input for a web view's page (`sendInput`).
+                int what = b.getInt();
+                float x = b.getFloat(), y = b.getFloat();
+                String text = (String) objects[b.getInt()];
+                if (v instanceof WebBox) ((WebBox) v).sendInput(what, x, y, text);
+                break;
+            }
             case 1:
                 blurPending(id, v);
                 if (v instanceof InputBox) {
@@ -4214,6 +4239,16 @@ final class Mounter {
         }
     }
 
+    /** The last drag that took the keyboard along ({@code keyboardDismissMode} "interactive"). */
+    KeyboardDrag keyboardDrag;
+
+    /** How far the keyboard reaches up the window of {@code in}, for the layout, by {@code insets} (Android 11+). */
+    @android.annotation.TargetApi(30)
+    int keyboardHeight(View in, android.view.WindowInsets insets) {
+        int reported = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+        return keyboardDrag == null ? reported : keyboardDrag.layoutHeight(in, reported);
+    }
+
     /** The scroll view padded to clear the keyboard. */
     private int avoided = -1;
     /**
@@ -4428,6 +4463,151 @@ final class Mounter {
         float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
         Native.mouse(handle, id, Native.CONTEXT_MENU, (x - at[0]) / d, (y - at[1]) / d,
                 (x - pageAt[0]) / d, (y - pageAt[1]) / d, modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
+    }
+
+    // --- Mouse wheels --------------------------------------------------------
+
+    /** The view that took the last wheel as {@code onWheel}, and its id then (views are reused). */
+    private View wheelTaker;
+    private int wheelTakerId;
+    /** When a native view last scrolled by the wheel (ms), and along which axis. */
+    private long wheelScrolled = -1;
+    private boolean wheelScrolledHorizontal;
+
+    /**
+     * At a root (the surface, a modal), before it dispatches {@code e}: a mouse wheel turned over a view that listens
+     * to {@code onWheel}, or over a view inside one, tells it. Returns whether that view takes the wheel, so nothing
+     * scrolls; {@link #wheelDispatched} hears what the views did with the others.
+     */
+    boolean wheel(View root, android.view.MotionEvent e) {
+        long handle = handle();
+        if (handle == 0 || !isWheel(e)) return false;
+        // Android's axes: up and right are positive.
+        float dx = e.getAxisValue(android.view.MotionEvent.AXIS_HSCROLL);
+        float dy = -e.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL);
+        if (dx == 0 && dy == 0) return false;
+        View under = TouchTracker.deepest(root, e.getX(), e.getY());
+        int count = 0;
+        for (View v = under; v != null; v = outer(v, root)) if (v instanceof Node) count++;
+        int[] ids = new int[count], kinds = new int[count];
+        View[] views = new View[count];
+        float[] pan = null;
+        boolean listener = false;
+        int i = 0;
+        for (View v = under; v != null; v = outer(v, root)) {
+            if (!(v instanceof Node)) continue;
+            views[i] = v;
+            ids[i] = ((Node) v).nodeId();
+            if (scrollsItself(v, v == under)) kinds[i] |= 2;
+            if (wants(ids[i], Native.WHEEL)) {
+                kinds[i] |= 1;
+                if (!listener) pan = panActivation(ids[i]);
+                listener = true;
+            }
+            i++;
+        }
+        boolean alive = wheelTaker != null && wheelTaker.isShown() && wheelTaker.getRootView() == root.getRootView()
+                && ((Node) wheelTaker).nodeId() == wheelTakerId && wants(wheelTakerId, Native.WHEEL);
+        if (!alive) wheelTaker = null;
+        // Nobody listens: the scroll views' alone.
+        if (!listener && !alive) return false;
+        boolean horizontal = wheelHorizontal(e);
+        long to = Native.wheelTarget(handle, ids, kinds, pan, horizontal,
+                (e.getMetaState() & android.view.KeyEvent.META_CTRL_ON) != 0, alive,
+                wheelScrolledHorizontal, wheelScrolled, e.getEventTime());
+        if (to < 0) return false;
+        int id = (int) to;
+        boolean takes = (to & Native.WHEEL_TAKEN) != 0;
+        View v = alive && wheelTakerId == id ? wheelTaker : null;
+        for (int j = 0; j < count && v == null; j++) if (ids[j] == id) v = views[j];
+        if (v == null) return false;
+        wheelTaker = takes ? v : null;
+        wheelTakerId = id;
+        // As a hover's: in the view, and in the surface or the window of the modal the view is in.
+        View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
+        int[] at = new int[2], pageAt = new int[2], rootAt = new int[2];
+        v.getLocationOnScreen(at);
+        page.getLocationOnScreen(pageAt);
+        root.getLocationOnScreen(rootAt);
+        float x = e.getX() + rootAt[0], y = e.getY() + rootAt[1], d = density;
+        Native.wheel(handle, id, (x - at[0]) / d, (y - at[1]) / d, (x - pageAt[0]) / d, (y - pageAt[1]) / d, dx, dy,
+                modifiers(e.getMetaState()));
+        return takes;
+    }
+
+    /** The views under the root got the wheel {@code e}: {@code handled} when one of them scrolled by it. */
+    void wheelDispatched(android.view.MotionEvent e, boolean handled) {
+        if (!handled || !isWheel(e)) return;
+        wheelScrolled = e.getEventTime();
+        wheelScrolledHorizontal = wheelHorizontal(e);
+    }
+
+    /** A mouse wheel, not a rotary encoder (a watch's crown), which goes to the focused view. */
+    private static boolean isWheel(android.view.MotionEvent e) {
+        return e.getActionMasked() == android.view.MotionEvent.ACTION_SCROLL
+                && e.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER);
+    }
+
+    /** Whether the scroll views take the wheel {@code e} sideways: Shift turns a vertical one. */
+    private static boolean wheelHorizontal(android.view.MotionEvent e) {
+        float dx = Math.abs(e.getAxisValue(android.view.MotionEvent.AXIS_HSCROLL));
+        float dy = Math.abs(e.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL));
+        return dx > dy || (dx == 0 && (e.getMetaState() & android.view.KeyEvent.META_SHIFT_ON) != 0);
+    }
+
+    private static View outer(View v, View root) {
+        ViewParent p = v.getParent();
+        return v != root && p instanceof View ? (View) p : null;
+    }
+
+    /**
+     * Whether {@code v} scrolls by a wheel over it: a scroll view, a multiline field and, where the pointer is on its
+     * own content ({@code under}), a web view or a native component that scrolls.
+     */
+    private static boolean scrollsItself(View v, boolean under) {
+        if (v instanceof ScrollBox) return true;
+        if (v instanceof InputBox) return ((InputBox) v).multiline();
+        return under && (v instanceof WebBox || (v instanceof ComponentBox && hostsScroll(v)));
+    }
+
+    private static boolean hostsScroll(View v) {
+        if (v.canScrollVertically(1) || v.canScrollVertically(-1) || v.canScrollHorizontally(1)
+                || v.canScrollHorizontally(-1)) return true;
+        if (!(v instanceof ViewGroup)) return false;
+        ViewGroup g = (ViewGroup) v;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            if (!(g.getChildAt(i) instanceof Node) && hostsScroll(g.getChildAt(i))) return true;
+        }
+        return false;
+    }
+
+    /**
+     * The keyboard asks for the context menu of {@code focus}, the focused view of the window {@code window} is the
+     * root of: the nearest view from it outwards that listens to {@code onContextMenu} hears it, with no pointer, at
+     * its bottom-start corner ({@code nsh_core::input::context_menu_anchor}), as a click there finds its listener
+     * ({@link #contextClick}). Returns whether one did.
+     */
+    boolean contextKey(View window, View focus, int meta) {
+        long handle = handle();
+        if (handle == 0) return false;
+        for (View v = focus; v != null && v != window; ) {
+            if (v instanceof Node) {
+                int id = ((Node) v).nodeId();
+                if (wants(id, Native.CONTEXT_MENU) && keyEnabled(id)) {
+                    View page = v.getRootView() == host.getRootView() ? host : v.getRootView();
+                    float x = rtl ? v.getWidth() : 0, y = v.getHeight(), d = density;
+                    int[] at = new int[2], pageAt = new int[2];
+                    v.getLocationOnScreen(at);
+                    page.getLocationOnScreen(pageAt);
+                    Native.mouse(handle, id, Native.CONTEXT_MENU, x / d, y / d, (x + at[0] - pageAt[0]) / d,
+                            (y + at[1] - pageAt[1]) / d, modifiers(meta), -1);
+                    return true;
+                }
+            }
+            ViewParent p = v.getParent();
+            v = p instanceof View ? (View) p : null;
+        }
+        return false;
     }
 
     /**

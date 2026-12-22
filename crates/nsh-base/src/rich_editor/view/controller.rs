@@ -54,8 +54,8 @@ use crate::{
         transform::{Mapping, drop_point},
     },
     sink_text::{
-        SinkEdit, common_prefix, composed_beyond, deleted_text, exact_deletion, is_replacement,
-        sink_edit, utf16_to_byte,
+        SinkEdit, backspace_len, common_prefix, composed_beyond, deleted_text, exact_deletion,
+        is_replacement, replayed_backspaces, sink_edit, utf16_to_byte,
     },
 };
 
@@ -1459,11 +1459,15 @@ impl Rv {
             // against the text it held, the value set or, when it dropped
             // that, one of the texts it may still hold.
             let exact = sink.deletion.take().and_then(|range| {
-                exact_deletion(&set, set_caret, range, text).or_else(|| {
+                // What each Backspace replayed is judged in: the sink can
+                // start inside a cluster of it.
+                let document = self.text_before_caret();
+                let document = document.as_deref();
+                exact_deletion(&set, set_caret, range, text, document).or_else(|| {
                     emptied
                         .iter()
                         .rev()
-                        .find_map(|old| exact_deletion(old, old.len(), range, text))
+                        .find_map(|old| exact_deletion(old, old.len(), range, text, document))
                 })
             });
             // A replacement the platform said it makes (a correction), which
@@ -1510,7 +1514,15 @@ impl Rv {
                     }
                     None => (set, set_caret),
                 };
-                let edit = sink_edit(&base, caret, text);
+                let mut edit = sink_edit(&base, caret, text);
+                // As the editor's Backspace deletes, so the keys replayed
+                // take what the platform took: of a Tamil letter with its
+                // vowel sign, the sign or both. Counted in the text before
+                // the caret, which the sink can start inside a cluster of.
+                if edit.backspaces > 0 {
+                    let document = self.text_before_caret();
+                    edit.backspaces = replayed_backspaces(&base, caret, &edit, document.as_deref());
+                }
                 // What a replacement replaces (autocorrect, a picked
                 // suggestion), to find in the document.
                 let replaced = (edit.backspaces + edit.deletes > 0 && !edit.inserted.is_empty())
@@ -1920,25 +1932,31 @@ impl Rv {
         if !sink_holds_context() {
             return String::new();
         }
-        let state = self.session.state();
-        let selection = state.selection();
-        if selection.as_text().is_none() || !selection.empty() {
-            return String::new();
-        }
-        let head = selection.head();
-        let Ok(at) = state.doc().resolve(head) else {
+        let Some(before) = self.text_before_caret() else {
             return String::new();
         };
-        if !at.parent().inline_content() {
-            return String::new();
-        }
-        let line = inline_text(at.parent());
-        let before = utf16_slice(&line, 0, head - at.start(at.depth));
         let mut cut = before.len().saturating_sub(sink_context_limit());
         while !before.is_char_boundary(cut) {
             cut += 1;
         }
         before[cut..].to_owned()
+    }
+
+    /// The caret's textblock's text before it. `None` for a range, a node
+    /// selection or a gap cursor.
+    fn text_before_caret(&self) -> Option<String> {
+        let state = self.session.state();
+        let selection = state.selection();
+        if selection.as_text().is_none() || !selection.empty() {
+            return None;
+        }
+        let head = selection.head();
+        let at = state.doc().resolve(head).ok()?;
+        if !at.parent().inline_content() {
+            return None;
+        }
+        let line = inline_text(at.parent());
+        Some(utf16_slice(&line, 0, head - at.start(at.depth)).to_owned())
     }
 
     /// An input method's composition started, changed or ended: its text
@@ -2233,6 +2251,9 @@ impl Rv {
     /// to the platform's editing (ProseMirror leaves them to the
     /// browser's): the grapheme before or after the caret, the word with
     /// Control (Option on Apple's), the rest of the line with Command.
+    /// Backspace takes the code point before the caret alone from a cluster
+    /// of a script whose keyboards build it key by key
+    /// ([`backspace_code_point`]).
     fn delete_by_key(&self, event: &KeyEvent) -> bool {
         let dir = match event.key.as_str() {
             "Backspace" => -1,
@@ -2260,6 +2281,10 @@ impl Rv {
                 .map(|(pos, _)| pos)
         } else if (apple && event.alt) || (!apple && event.ctrl) {
             self.word_step(&doc, head, dir)
+        } else if dir < 0
+            && let Some(len) = backspace_code_point(&inline_text(at.parent()), head - start)
+        {
+            Some(head - len)
         } else {
             self.char_step(&doc, sel, dir).map(|s| s.head())
         };
@@ -5363,6 +5388,17 @@ fn next_boundary(text: &str, off: usize) -> Option<usize> {
 
 fn prev_boundary(text: &str, off: usize) -> Option<usize> {
     boundaries(text).into_iter().rev().find(|b| *b < off)
+}
+
+/// The UTF-16 length of what Backspace takes before `off` (UTF-16) in
+/// `text` when that is a code point of a cluster rather than the cluster
+/// ([`backspace_len`]). `None` for a cluster that goes whole, which
+/// [`Rv::char_step`] finds.
+fn backspace_code_point(text: &str, off: usize) -> Option<usize> {
+    let before = utf16_slice(text, 0, off);
+    let cluster = before.graphemes(true).next_back()?;
+    let taken = &before[before.len() - backspace_len(before)..];
+    (taken.len() < cluster.len()).then(|| utf16_len(taken))
 }
 
 /// The words of `text` (UTF-16 ranges).

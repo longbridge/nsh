@@ -1214,7 +1214,7 @@ effect(move || {
 const network: Accessor<NetworkState>;
 ```
 
-设备现在怎样连到网络：`online`（只有系统确知没有路由时才为 false）、路由所走链路的 `kind`（`"wifi"`、`"cellular"`、`"wired"`、`"other"`，离线为 `"none"`，平台不报告时为 `"unknown"`，按在线处理）、这条链路是否 `expensive` 或 `constrained`（低数据模式、流量节省程序），以及在 iOS 上用户是否允许应用使用蜂窝数据（`cellularData`：用户决定之前为 `"unknown"`，另有 `"restricted"`、`"notRestricted"`）。响应式：读取它的 effect 会在路由变化时重新运行，离线时失败的请求就在这里重试。iOS 和 macOS 跟随系统的路径监视器，Android 跟随默认网络，Web 读取 `navigator.onLine` 和 `navigator.connection`；Windows、Linux、GPUI 和终端报告 `"unknown"`（[网络](../docs/device-and-environment.md#网络)）。Rust：`network() -> Network`（`network().online()`、`.kind`、`.expensive`、`.constrained`、`.cellular_data`）。
+设备现在怎样连到网络：`online`（只有系统确知没有路由时才为 false）、路由所走链路的 `kind`（`"wifi"`、`"cellular"`、`"wired"`、`"other"`，离线为 `"none"`，平台不报告时为 `"unknown"`，按在线处理）、这条链路是否 `expensive` 或 `constrained`（低数据模式、流量节省程序），以及在 iOS 上用户是否允许应用使用蜂窝数据（`cellularData`：用户决定之前为 `"unknown"`，另有 `"restricted"`、`"notRestricted"`）。响应式：读取它的 effect 会在路由变化时重新运行，离线时失败的请求就在这里重试。iOS 和 macOS 跟随系统的路径监视器，Android 跟随默认网络，Windows 跟随活动互联网连接配置文件，Web 读取 `navigator.onLine` 和 `navigator.connection`；Linux、GPUI 和终端报告 `"unknown"`（[网络](../docs/device-and-environment.md#网络)）。Rust：`network() -> Network`（`network().online()`、`.kind`、`.expensive`、`.constrained`、`.cellular_data`）。
 
 ```tsx tabs
 effect(() => {
@@ -3581,6 +3581,8 @@ type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
 ```
 
 `name` 是应用的 Rust crate 注册的渲染器；`spec` 列出它的属性和事件，与 [`nativeComponent`](#nativecomponent) 相同。每个属性在变化时发送给渲染器；绑定到动画值的属性每帧更新，不经过 JS。子元素绘制在渲染器的帧之上。
+
+在 `prepare` 中，渲染器可以通过 `cx.adapter()` 和 `cx.instance()` 借用原始的 wgpu 适配器和实例，配合 `cx.device()` 和 `cx.queue()` 在同一设备上初始化外部渲染器。如果运行时只提供设备和队列，前两个方法都返回 `None`。
 
 渲染器实现 `nsh-gpu` crate 的 `GpuRenderer`（该 crate 再导出了 `wgpu`）：在 `prepare` 中一次性创建管线，在 `set_prop` 中接收属性，在 `render` 中把一帧编码到 `frame.target()`。属性、视图尺寸或缩放变化时会渲染一帧；`animating()` 返回 `true` 期间每个显示帧都渲染。`frame.emit(name, data)` 发送事件：`pick` 对应 `onPick`。
 

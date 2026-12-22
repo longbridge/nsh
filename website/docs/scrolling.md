@@ -624,7 +624,7 @@ Two props decide how scrolling and taps interact with the keyboard:
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | Whether dragging the content hides the keyboard. `"interactive"` lets the keyboard follow the finger down on iOS; on Android it behaves like `"on-drag"`. |
+| `keyboardDismissMode` | `.keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)` | `"none" \| "on-drag" \| "interactive"` | `"none"` | Whether dragging the content hides the keyboard. With `"interactive"` the keyboard follows the finger once the finger reaches it, down and up again, and goes away or comes back when the finger lifts (iOS, Android 11 and later; on Android before 11 it behaves like `"on-drag"`). |
 | `keyboardShouldPersistTaps` | `.keyboard_taps(KeyboardTaps::Handled)` | `"never" \| "always" \| "handled"` | `"never"` | What a tap does while the keyboard is up. |
 
 `keyboardShouldPersistTaps`:
@@ -632,6 +632,8 @@ Two props decide how scrolling and taps interact with the keyboard:
 - `"never"`: a tap outside the focused input only hides the keyboard, and buttons get the next tap. The user taps once to dismiss, again to press. Nothing inside acts on that tap: no `onPress` (`onPressIn` / `onPressOut` and `active:` styles still show while the finger is down), a responder's touch ends with `onResponderTerminate` instead of `onResponderRelease`, and native views such as a web view get no click. Only taps are held back and hide it: long presses (`onLongPress`, context menus), drags and scrolling work as they do with the keyboard down.
 - `"handled"`: a tap on something that handles it (a button) goes through and the keyboard stays; a tap on empty space hides it. Usually the right choice for forms.
 - `"always"`: the keyboard stays up through every tap.
+
+On iOS with a hardware keyboard, no software keyboard is on screen to hide: the same taps end the input's editing, and what is under them acts at once, `"never"` included.
 
 Both are decided natively when the tap or drag happens, without waiting for your code. To hide the keyboard from code, call `dismiss_keyboard()` in Rust or `Keyboard.dismiss()` from [`nsh`](../modules/nsh.md#keyboard-and-keyboardframe) in TSX.
 

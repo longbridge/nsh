@@ -509,6 +509,12 @@ pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
     shared::pinch_end(&Host::new(surface, view), point(Points(x), Points(y)));
 }
 
+/// A pointer went down in `view`: a running glide or snap after a fling stops
+/// where it is, as a finger catches one on iOS. Whether it caught one.
+pub(crate) fn catch(surface: &Rc<Surface>, view: &NshView) -> bool {
+    shared::catch(&Host::new(surface, view))
+}
+
 /// A finger or pen drag starts scrolling `view` (the mouse never drags
 /// content).
 pub(crate) fn drag_begin(surface: &Rc<Surface>, view: &NshView) {

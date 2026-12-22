@@ -345,6 +345,16 @@ Things that were found the hard way. Read the section of the area you change bef
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
   gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
   candidates are placed by its marked text's rect (`sink_text_rect`).
+- **A `UITextView`'s lines are TextKit's, not the core's**: TextKit lays a line out at the font's unrounded line height
+  (19.09 points for the 16-point system font, where CoreText, which measures the input, gives 19) and takes no
+  `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
+  empty composer's placeholder scrolled and bounced under a quick swipe (8 points on the iOS 18.6 simulator), and a
+  `lineHeight` left the lines packed at the top of the box. `Area` gives its text a paragraph style of the core's lines
+  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it, rounded up as the
+  text view rounds its content size up) and insets its text container by the core's space around the glyphs. A
+  negative inset lifts the glyphs but counts for nothing in the content size, and spacing between lines also goes
+  under an empty text view's line, so where the core steps later lines further apart than its first (a font with a
+  leading at a `lineHeight`) TextKit's lines stay a little closer instead.
 - **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
   or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
   so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as
@@ -717,7 +727,12 @@ Things that were found the hard way. Read the section of the area you change bef
   on the RenderThread and shows in the blur too. The outline clip (`setClipToOutline`, a rounded `overflow:
   hidden`) is a property of a view's render node too: on the picture's software canvas every view draws without
   its node, and `View.draw` leaves out the node of each view the backdrop draws itself, so their children showed
-  square corners in the blur. `Decor.drawClipped` clips such a view to its shape by path there.
+  square corners in the blur. `Decor.drawClipped` clips such a view to its shape by path there. Android 12's
+  stretch overscroll (`EdgeEffect`, `TYPE_STRETCH`) draws only into a `RecordingCanvas`; drawn anywhere else it
+  ends itself, so a blur over a `<Scroll>` that recorded it into the picture snapped a held drag past the top back
+  on every frame (#7323). `ScrollBox`'s scroll views draw into a backdrop's picture without their edge effects
+  (`ScrollBox.drawWithoutEdgeEffects`): the blur shows the rows unstretched, and the stretch stays on screen.
+  `tests/scroll-stretch-backdrop/run.py` checks it on a device or emulator (API 31+).
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
@@ -840,6 +855,12 @@ Things that were found the hard way. Read the section of the area you change bef
   seen on Android 16) moves it by hand, and its `WindowInsetsAnimation` reports `getDurationMillis()` as -1. `KeyboardAnimation` takes the
   keyboard's curve and duration from timed moves only: -1 kept as the duration makes `ValueAnimator.setDuration` throw
   when the next input is focused in a scroll view (`Mounter.revealFocused`).
+- **Android, `keyboardDismissMode="interactive"`** (`KeyboardDrag.java`, Android 11+): `ScrollBox` takes the keyboard with
+  `controlWindowInsetsAnimation` when the finger comes to its top edge, sets its height to the finger's on each move and
+  finishes it on release. The system hands it over asynchronously, so the finger may have lifted before `onReady`, and takes
+  it back at any time (`onCancelled`), after which the controller must not be used. It reports the keyboard's inset as 0 from
+  the moment it hands it over, which would drop a bar above the keyboard behind it: `KeyboardDrag.layoutHeight` keeps the
+  height for the app's layout until the release sends the keyboard away (as on iOS, which reports nothing during the drag).
 - **Android, passive press feedback**: `activeStyle` / `active:` and `android.ripple` observe a touch without
   consuming it. The root's `TouchTracker` feeds style-only views through `Pressable`; `Box` and leaf views take
   clicks for their press handlers or text spans. Feedback is cancelled when scrolling, panning, pinching or rotation
@@ -1109,6 +1130,13 @@ Things that were found the hard way. Read the section of the area you change bef
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's
   `NSMenuItem.h`); `chrome::set_icon` sets it, by `msg_send!` behind `respondsToSelector:` as objc2-app-kit has no
   binding and older systems no property.
+
+- **macOS 27.2 will not take a window out of captures a second time**: for an app started by LaunchServices or
+  launchd (not one run from a shell), once `NSWindow.sharingType` has left its default `.readOnly`, the getter reads
+  `.none` from then on, and after `.none` → `.readOnly`, WindowServer refuses `.none` again (`kCGWindowSharingState`
+  stays 1; even SkyLight's own setter returns success and changes nothing). So `capture: false` at open and a single
+  `true` → `false` work, but `false` → `true` → `false` leaves the window in captures. Read `kCGWindowSharingState`
+  (`CGWindowListCopyWindowInfo`), not the getter, to know where a window is (`tests/native/window_capture.rs`).
 
 - **TextKit 2 has no rect for text it has not laid out**: an `NSTextView` lays out only the text near its visible part,
   and `firstRectForCharacterRange:actualRange:` answers `NSZeroRect` for the rest, so input methods open their
@@ -1452,9 +1480,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Synthetic clicks on the Simulator / Catalyst windows go to whatever macOS window is on top at that point**: floating windows
   of other apps (e.g. a Slack huddle bar at window level 1001) silently swallow clicks over a band of the app. When a tap does
   nothing, list the windows at the point (`CGWindowListCopyWindowInfo`) before suspecting hit testing.
+- **Skew on Android is an animation matrix** (`Skew.java`), which `View.getMatrix` and ViewGroup's touch dispatch
+  leave out. Code that maps points between a view and its parent asks `Skew.matrix`; `Box` gives a skewed child its
+  touches itself.
 - **Not supported / not verifiable here**: keeping left and right unswapped right to left (left / right always swap right to left);
-  after switching direction at runtime UIKit keeps an existing back button's chevron; Android has no skew transforms
-  (as in React Native); Android's stylus handwriting mode (on by default on recent
+  after switching direction at runtime UIKit keeps an existing back button's chevron; Android's stylus handwriting mode (on by default on recent
   emulators) intercepts taps on inputs — turn it off with `adb shell settings put secure stylus_handwriting_enabled 0`.
 
 - **Windows RichEdit**: never set `TXTBIT_ADVANCEDINPUT` on a windowless RichEdit host; msftedit aborts (0x40000015) on focus. Enable TSF with `EM_SETEDITSTYLE SES_USECTF` instead.

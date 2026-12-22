@@ -408,8 +408,8 @@ memory (~28 MB for the Rust app) at a much higher CPU cost for animated content.
   does not have (the background color still draws). `borderCurve: "continuous"` draws circular corners.
 - **Input accessory views** belong over a software keyboard: never shown.
 - **`keyboardShouldPersistTaps`** is ignored: it decides what a tap does while the software keyboard is up, and there is
-  none (the keyboard height is 0). iOS ignores it with a hardware keyboard too (Mac Catalyst always): taps outside the
-  focused field act at once and leave the focus where it is (a click on another field moves it).
+  none (the keyboard height is 0). On iOS with no software keyboard on screen (a hardware keyboard; Mac Catalyst
+  always) it still decides whether a tap in the scroll view ends the field's editing, but the tap also acts at once.
 - **Accessibility**: `accessible={true}` grouping (children stay separate elements), app-defined `accessibilityActions`
   and real live regions (emulated by announcements).
   Press listeners and app-drawn window controls expose the parameterless `nsh.activate` action through AT-SPI.

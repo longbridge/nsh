@@ -1180,7 +1180,7 @@ impl<M: TextEngine> Core<M> {
         if transition && state.value != state.shown {
             let before = std::mem::replace(&mut state.shown, state.value.clone());
             let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
-            let now = std::time::Instant::now();
+            let now = crate::time::Instant::now();
             let running = state
                 .run
                 .take()
@@ -2350,6 +2350,7 @@ impl<M: TextEngine> Core<M> {
                         ModalProp::DefaultDetent(v) => c.default_detent = v,
                         ModalProp::Grabber(v) => c.grabber = v,
                         ModalProp::LargestUndimmedDetent(v) => c.largest_undimmed_detent = v,
+                        ModalProp::Closing(v) => c.closing = v,
                         // The core's alone: no platform reads it.
                         ModalProp::AutoFocus(v) => {
                             root.keeps_focus = !v;

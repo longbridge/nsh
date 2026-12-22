@@ -732,6 +732,21 @@ fn shadows_and_rings() {
 }
 
 #[test]
+fn bg_clip_text() {
+    let s = styled("bg-clip-text text-transparent bg-linear-to-r from-blue-500 to-pink-500");
+    let e = s.view.effects.as_ref().unwrap();
+    assert!(e.background_clip_text);
+    assert_eq!(e.background_images.len(), 1);
+    let s = styled("bg-clip-text bg-clip-border");
+    assert!(
+        s.view
+            .effects
+            .as_ref()
+            .is_none_or(|e| !e.background_clip_text)
+    );
+}
+
+#[test]
 fn gradients() {
     let s = styled("bg-linear-to-r from-blue-500 via-purple-500 via-40% to-pink-500");
     let g = &s.view.effects.as_ref().unwrap().background_images[0];

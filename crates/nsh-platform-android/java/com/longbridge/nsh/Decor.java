@@ -665,14 +665,14 @@ final class Decor extends Drawable {
             else backdrop.draw(canvas);
             canvas.restore();
         }
-        if (Color.alpha(fill) > 0) {
+        if (Color.alpha(fill) > 0 && !clipText) {
             Paint p = paint();
             p.setStyle(Paint.Style.FILL);
             p.setColor(fill);
             if (rounded()) canvas.drawPath(shape(b, 0, path()), p);
             else canvas.drawRect(b, p);
         }
-        drawGradients(canvas, b);
+        if (!clipText) drawGradients(canvas, b);
         drawInsetShadows(canvas, b);
         if (!bordersAbove) drawBorders(canvas);
         drawOutline(canvas, b);
@@ -1235,6 +1235,41 @@ final class Decor extends Drawable {
      * Core Animation's layer border). */
     boolean bordersAbove;
 
+    /**
+     * `backgroundClip: "text"`: the fill and gradients are not drawn on the box but over the text's
+     * glyphs ({@link #drawClippedBackground}, from {@code TextBox.onDraw}).
+     */
+    boolean clipText;
+
+    /** Whether {@link #drawClippedBackground} has anything to paint into the glyphs. */
+    boolean clipsBackgroundToText() {
+        return clipText && (Color.alpha(fill) > 0 || gradients.length > 0);
+    }
+
+    private static Paint srcIn;
+
+    /**
+     * The fill and gradients over the box, kept only where the layer below already drew (the glyphs), in a layer of
+     * their own: they blend among themselves first, and glyphs reaching past the box are cleared there.
+     */
+    void drawClippedBackground(Canvas canvas) {
+        if (srcIn == null) {
+            srcIn = new Paint();
+            srcIn.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN));
+        }
+        Rect b = getBounds();
+        int saved = canvas.saveLayer(null, srcIn);
+        if (Color.alpha(fill) > 0) {
+            Paint p = paint();
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(fill);
+            if (rounded()) canvas.drawPath(shape(b, 0, path()), p);
+            else canvas.drawRect(b, p);
+        }
+        drawGradients(canvas, b);
+        canvas.restoreToCount(saved);
+    }
+
     void drawBorders(Canvas canvas) {
         if (!hasBorder()) return;
         Rect b = getBounds();
@@ -1474,16 +1509,20 @@ final class Decor extends Drawable {
     float originX = 0.5f, originY = 0.5f;
     boolean originXFraction = true, originYFraction = true;
     boolean backfaceHidden;
+    /** {@link Skew#of}, and the view it is of. */
+    float skew;
+    View skewed;
 
     /** Sets the pivot of `view`'s transform to the origin (after a resize too). */
     void applyPivot(View view) {
         boolean center = originXFraction && originYFraction && originX == 0.5f && originY == 0.5f;
         if (center) {
             if (Build.VERSION.SDK_INT >= 28 && view.isPivotSet()) view.resetPivot();
-            return;
+        } else {
+            view.setPivotX(originXFraction ? originX * view.getWidth() : originX);
+            view.setPivotY(originYFraction ? originY * view.getHeight() : originY);
         }
-        view.setPivotX(originXFraction ? originX * view.getWidth() : originX);
-        view.setPivotY(originYFraction ? originY * view.getHeight() : originY);
+        Skew.moved(view);
     }
 
     /** `visibility: hidden`. */

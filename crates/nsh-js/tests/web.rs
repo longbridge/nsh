@@ -2370,3 +2370,63 @@ fn remove_event_listener_ignores_nullish_protects_handlers_and_rejects_primitive
         r#"{"log":["onabort-1","onabort-2","onabort-3","obj"],"errors":["TypeError","TypeError","TypeError","TypeError","TypeError"]}"#
     );
 }
+
+#[test]
+fn number_format_use_grouping_follows_ecma402_coercion() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const resolved = (opts) => new Intl.NumberFormat("en-US", opts).resolvedOptions().useGrouping;
+        const err = (opts) => {
+            try {
+                new Intl.NumberFormat("en-US", opts);
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+
+        globalThis.out = {
+            // Falsy values disable grouping (ECMA-402 GetBooleanOrStringNumberFormatOption step 4).
+            falsy: [false, null, 0, -0, NaN, 0n, ""].map((useGrouping) => {
+                const nf = new Intl.NumberFormat("en-US", { useGrouping });
+                return [nf.resolvedOptions().useGrouping, nf.format(10000)];
+            }),
+            // `true` selects "always"; `undefined` selects the notation fallback.
+            special: [
+                resolved({ useGrouping: true }),
+                resolved({ useGrouping: undefined }),
+                resolved({ notation: "compact", useGrouping: undefined }),
+            ],
+            // String "true"/"false" and boxed Boolean resolve to the notation fallback.
+            fallback: [
+                resolved({ useGrouping: "true" }),
+                resolved({ useGrouping: "false" }),
+                resolved({ notation: "compact", useGrouping: "true" }),
+                resolved({ notation: "compact", useGrouping: "false" }),
+                resolved({ notation: "compact", useGrouping: new Boolean(false) }),
+            ],
+            // Truthy objects stringify via ToString; explicit strings keep their mode.
+            strings: [
+                resolved({ useGrouping: "always" }),
+                resolved({ useGrouping: "auto" }),
+                resolved({ useGrouping: "min2" }),
+                resolved({ useGrouping: { toString() { return "always"; } } }),
+            ],
+            // Invalid truthy values (including an object whose toString() is "") throw RangeError;
+            // Symbols throw TypeError during ToString.
+            errors: [
+                err({ useGrouping: 1 }),
+                err({ useGrouping: "bogus" }),
+                err({ useGrouping: { toString() { return ""; } } }),
+                err({ useGrouping: Symbol("g") }),
+            ],
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"falsy":[[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"]],"special":["always","auto","min2"],"fallback":["auto","auto","min2","min2","min2"],"strings":["always","auto","min2","always"],"errors":["RangeError","RangeError","RangeError","TypeError"]}"#
+    );
+}

@@ -2128,6 +2128,14 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         _ => {}
     }
     report(surface, view);
+    // Its motion ended in this frame past the end of content that shrank
+    // meanwhile: the next frame takes it back (`Phase::Idle` above).
+    let outside_rest = {
+        let state = view.state();
+        state.scroll.as_deref().is_some_and(|s| {
+            s.live.phase == Phase::Idle && rest_at(pos(s), limits(&state)).is_some()
+        })
+    };
     let (left, overlays) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
@@ -2171,10 +2179,12 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             s.live.spin = spin_angle(now - start);
             overlays = true;
         }
-        (
-            what_is_left(&s.live.phase, resampling, indicator, spinning),
-            overlays,
-        )
+        let left = if outside_rest {
+            Tick::Busy
+        } else {
+            what_is_left(&s.live.phase, resampling, indicator, spinning)
+        };
+        (left, overlays)
     };
     if overlays {
         update_overlays(view);
@@ -4163,6 +4173,30 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
     }
     emit(surface, view, EventKind::MomentumEnd);
     emit(surface, view, EventKind::ScrollEnd);
+}
+
+/// Puts `view` into an active momentum coast started `elapsed_ms` ago at
+/// `speed_y` points per millisecond, for deterministic unit tests.
+#[cfg(test)]
+pub(crate) fn test_start_momentum_coast(
+    surface: &Surface,
+    view: &NshView,
+    elapsed_ms: f64,
+    speed_y: f32,
+) {
+    let from = current(view);
+    set_phase(
+        view,
+        Phase::Coast {
+            start: now(surface) - elapsed_ms,
+            x: Motion::Still(from.x),
+            y: Motion::Glide {
+                from: from.y,
+                speed: speed_y,
+            },
+            momentum: true,
+        },
+    );
 }
 
 // The keyboard.

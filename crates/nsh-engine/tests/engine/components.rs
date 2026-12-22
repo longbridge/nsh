@@ -288,6 +288,35 @@ setTimeout(() => value.set("two"), 0);
     assert!(warned.is_empty(), "{warned:?}");
 }
 
+#[test]
+fn editor_fold_calls_follow_handler_order() {
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor, type EditorRef } from "nsh/base";
+
+const shown = signal("waiting");
+const value = signal("old");
+let editor!: EditorRef;
+const describe = (ranges) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
+mount(() => (
+  <View>
+    <Editor ref={editor} value={value()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+setTimeout(async () => {
+    value.set("fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n");
+    editor.setFolds([{ startLine: 5, endLine: 6 }]);
+    const first = editor.folds();
+    editor.foldLevel(2);
+    shown.set(describe(await first) + " | " + describe(await editor.folds()));
+}, 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "5-6 | 1-2 5-6"));
+    assert!(batches.iter().any(|b| shows(b, "5-6 | 1-2 5-6")));
+}
+
 /// `key` as pressed in the window the table's bindings belong to (a
 /// binding made in the app root is app-wide).
 fn find_in_any(
@@ -3648,6 +3677,13 @@ const add = (entry) => log.set([...log(), entry]);
 const where = ({ bounds }) =>
   bounds === null ? "null" : `${bounds.origin.x},${bounds.origin.y} ${bounds.size.width}x${bounds.size.height}`;
 Tray.set({
+  menu: [{ label: "Loading" }],
+  onMenuOpen: (...args) => {
+    if (args.length !== 0) throw new Error("expected no arguments");
+    Tray.set(mail);
+  },
+});
+const mail = {
   tooltip: "Mail",
   menu: [{ label: "Open", onSelect: (...args) => add(`open ${args.length}`) }],
   onClick: (event) => {
@@ -3660,7 +3696,7 @@ Tray.set({
       });
     }
   },
-});
+};
 
 mount(() => <Window id="main"><Text>{log().join(" | ") || "none"}</Text></Window>);
 "#;
@@ -3731,9 +3767,22 @@ fn tray_clicks_report_the_icons_bounds() {
     );
 
     let set = trays(&wait("none"));
-    let [Some(first)] = &set[..] else {
+    let [Some(initial)] = &set[..] else {
         panic!("one tray: {set:?}");
     };
+    assert_ne!(initial.menu_open, 0);
+    // The popup continuation must see the tray installed by the hook,
+    // even when that is the only command and no view changed.
+    let (tx, ready) = std::sync::mpsc::channel();
+    assert!(control.prepare_tray_menu(initial.menu_open, move || tx.send(()).unwrap()));
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let updated = trays(&rx.try_iter().collect::<Vec<_>>());
+    let [Some(first)] = &updated[..] else {
+        panic!("updated tray before popup: {updated:?}");
+    };
+    assert_eq!(first.menu_open, 0);
     assert_ne!(first.click, 0);
     click(first.click, Some(frame));
     wait("1200,0 30x24");

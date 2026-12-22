@@ -1011,6 +1011,7 @@ fn presented(
 ) -> AnyElement {
     let open = presence.open.clone();
     let motion = SheetMotion::new(move || sheet && open(), || Placement::Bottom);
+    let is_open = presence.open.clone();
     // The popup waits for the trigger's first layout: open at first
     // (`defaultOpen`), it would be made before the trigger is (a slot is
     // filled after the first render) and placed against nothing.
@@ -1090,6 +1091,7 @@ fn presented(
         };
         if sheet {
             let dismiss = presence.dismiss.clone();
+            let is_open = is_open.clone();
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&motion.fade)
@@ -1112,6 +1114,9 @@ fn presented(
                 .bind_translate_y(&motion.y)
                 .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
                 .on_cancel(cancel)
+                // On its way out, Escape and back go to what is under it,
+                // as with a popup's (`PopupPresence::part`).
+                .closing(move || !is_open())
                 .children(content);
             return vec![backdrop.into_element(), panel.into_element()];
         }
@@ -1141,8 +1146,17 @@ fn presented(
                 Points::ZERO
             }
         };
+        // A list as wide as the trigger, unless the app's popup style
+        // sets a width (`gpui-component`'s `menu_width`, or `auto()` for
+        // its widest option); a calendar at least that wide. Set before
+        // the part takes the app's style, which then wins (#7287).
+        let sized = overlay()
+            .when(fit, |p| p.min_w(move || Length::from(least())))
+            .when(!fit, |p| {
+                p.w(move || Length::from(width.get().unwrap_or_default()))
+            });
         let popup = popup
-            .part(overlay())
+            .part(sized)
             // The trigger itself: in a TSX app the app's element, whose
             // box is what shows (not the slot's view, which a column
             // stretches).
@@ -1151,13 +1165,6 @@ fn presented(
             .align(frame.align)
             .offset(frame.offset)
             .margin(frame.margin)
-            // A list as wide as the trigger, unless the app's popup style
-            // sets a width (`gpui-component`'s `menu_width`); a calendar
-            // at least that wide.
-            .when(fit, |p| p.min_w(move || Length::from(least())))
-            .when(!fit, |p| {
-                p.w(move || Length::from(width.get().unwrap_or_default()))
-            })
             // A view inside over the trigger (a select's selected item);
             // on a side of it while there is none.
             .when_some(cover, |p, cover| {

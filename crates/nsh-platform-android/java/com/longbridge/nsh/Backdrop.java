@@ -481,7 +481,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             if (child != next && (depth < from || child.getVisibility() != View.VISIBLE)) continue;
             int save = canvas.save();
             canvas.translate(child.getLeft() - group.getScrollX(), child.getTop() - group.getScrollY());
-            if (!child.getMatrix().isIdentity()) canvas.concat(child.getMatrix());
+            android.graphics.Matrix matrix = Skew.matrix(child);
+            if (!matrix.isIdentity()) canvas.concat(matrix);
             if (child.getAlpha() < 1) canvas.saveLayerAlpha(null, Math.round(child.getAlpha() * 255));
             if (child == next) {
                 if (depth + 2 < chain.size()) behind(canvas, chain, depth + 1, capture, from);
@@ -521,7 +522,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         // The node holds the window's pixels in the box at the view's place, unturned and unscaled
         // (`onPreDraw`); only when nothing on the chain scales or turns is that box the view's own.
         for (View v : chain) {
-            if (!movesOnly(v.getMatrix())) return 0;
+            if (!movesOnly(Skew.matrix(v))) return 0;
         }
         android.graphics.RectF box = new android.graphics.RectF(0, 0, view.getWidth(), view.getHeight());
         int covered = 0;

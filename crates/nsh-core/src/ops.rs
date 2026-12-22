@@ -2148,7 +2148,8 @@ pub enum KeyboardDismissMode {
     /// As soon as a drag starts.
     #[prop(rename = "on-drag")]
     OnDrag,
-    /// Follows the finger while dragging down (iOS).
+    /// Follows the finger once a drag reaches the keyboard, and goes away or
+    /// comes back when it lifts (iOS, Android 11 on; before, as `OnDrag`).
     Interactive,
 }
 
@@ -2938,6 +2939,13 @@ pub enum ModalProp {
     /// every detent).
     #[prop(js = "largestUndimmedDetent", on = MODAL)]
     LargestUndimmedDetent(Option<SheetDetent>),
+    /// Internal (components): it is on its way out, kept mounted while its
+    /// component's own exit motion runs (`nsh-base`'s `Sheet`), as
+    /// [`OverlayProp::Closing`] is for an overlay. The web player keeps no
+    /// history entry for it from then on.
+    #[doc(hidden)]
+    #[prop(reset = ModalProp::Closing(false))]
+    Closing(bool),
 }
 
 /// An overlay option (`<Overlay …>`, [`crate::overlay`]).
@@ -3210,6 +3218,17 @@ pub enum Command {
         y: Points,
         /// Animate the change.
         animated: bool,
+    },
+    /// Move a scroll view's content by a delta, as the core's own anchoring
+    /// does (resolved by the core into `MountItem::ScrollBy`; never mounted
+    /// as a command): a drag, a glide or an animation going on moves along
+    /// instead of ending, as a `ScrollTo` ends it. A list ignores it: it
+    /// keeps its rows in place itself.
+    ScrollBy {
+        /// Horizontal distance (used by a horizontal scroll view).
+        x: Points,
+        /// Vertical distance (used by a vertical scroll view).
+        y: Points,
     },
     /// Animate the layout changes of the next commit. On the root, all of
     /// them; on a node, with its `update`, only the frames that node's

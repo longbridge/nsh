@@ -131,6 +131,8 @@ mod overlay_above_dock;
 #[cfg(target_os = "macos")]
 mod overlay_menu_bar;
 #[cfg(target_os = "macos")]
+mod overlay_open_focus;
+#[cfg(target_os = "macos")]
 mod pan_input;
 #[cfg(target_os = "macos")]
 mod popover_input;
@@ -182,6 +184,8 @@ mod selection_keys;
 mod shader_content;
 #[cfg(target_os = "macos")]
 mod shake_input;
+#[cfg(target_os = "macos")]
+mod shrunk_scroll;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod sticky_lookup;
 #[cfg(target_os = "macos")]
@@ -220,6 +224,8 @@ mod window_backdrop;
 mod window_blur;
 #[cfg(target_os = "macos")]
 mod window_bounds_animation;
+#[cfg(target_os = "macos")]
+mod window_capture;
 #[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
@@ -412,6 +418,8 @@ fn main() {
                 overlay_above_dock::run();
             } else if std::env::var_os("NSH_OVERLAY_MENU_BAR_CHECK_ONLY").is_some() {
                 overlay_menu_bar::run();
+            } else if std::env::var_os("NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY").is_some() {
+                overlay_open_focus::run();
             } else if std::env::var_os("NSH_ZOOM_CHECK_ONLY").is_some()
                 || std::env::var_os("NSH_ZOOM_PINCH_CHECK_ONLY").is_some()
             {
@@ -504,6 +512,8 @@ fn main() {
                 press_momentum::run();
             } else if std::env::var_os("NSH_MOMENTUM_BOUNCE_CHECK_ONLY").is_some() {
                 momentum_bounce::run();
+            } else if std::env::var_os("NSH_SHRUNK_SCROLL_CHECK_ONLY").is_some() {
+                shrunk_scroll::run();
             } else if std::env::var_os("NSH_NESTED_RUN_LOOP_CHECK_ONLY").is_some() {
                 nested_run_loop::run();
             } else if std::env::var_os("NSH_WINDOW_MODE_LAYOUT_CHECK_ONLY").is_some() {
@@ -520,6 +530,8 @@ fn main() {
                 tooltip_hover::run();
             } else if std::env::var_os("NSH_WINDOW_BACKDROP_CHECK_ONLY").is_some() {
                 window_backdrop::run();
+            } else if std::env::var_os("NSH_WINDOW_CAPTURE_CHECK_ONLY").is_some() {
+                window_capture::run();
             } else {
                 quit_requests::run();
                 app_appearance::run();
@@ -559,6 +571,7 @@ fn main() {
                 tray_menu_update::run();
                 window_blur::run();
                 window_backdrop::run();
+                window_capture::run();
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
@@ -602,6 +615,7 @@ fn main() {
                 popup_key_appearance::run();
                 overlay_above_dock::run();
                 overlay_menu_bar::run();
+                overlay_open_focus::run();
                 zoom::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
@@ -636,6 +650,7 @@ fn main() {
                 press_momentum::run();
                 window_escape::run();
                 momentum_bounce::run();
+                shrunk_scroll::run();
                 tap_feedback::run();
                 unbound_animation::run();
             }

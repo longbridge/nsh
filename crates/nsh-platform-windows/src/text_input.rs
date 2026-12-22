@@ -8162,8 +8162,29 @@ mod tests {
         })
     }
 
+    /// A process of its own: when editors on several threads, as parallel
+    /// tests make them, first use a face at once, RichEdit can ignore it,
+    /// sometimes for the rest of the process.
     #[test]
     fn ensure_editor_mode_clears_and_reapplies_fallback_faces_on_new_editor() {
+        const ALONE: &str = "NSH_FALLBACK_FACES_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let alone = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "text_input::tests::ensure_editor_mode_clears_and_reapplies_fallback_faces_on_new_editor",
+                ])
+                .env(ALONE, "1")
+                .output()
+                .expect("the test's own process");
+            let report = String::from_utf8_lossy(&alone.stdout);
+            assert!(
+                alone.status.success() && report.contains(" 1 passed;"),
+                "alone: {}\n{report}",
+                alone.status
+            );
+            return;
+        }
         let surface = Surface::new(Default::default());
         surface.resized((400, 200), 1.0);
         let (view, input, _) =

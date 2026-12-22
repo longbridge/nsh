@@ -441,6 +441,121 @@ fn a_rust_treemap_lays_out_its_rows_and_reports_the_node_under_the_pointer() {
     app.wait_for("Node MSFT").unwrap();
 }
 
+#[component]
+fn DynamicPlot() -> impl IntoElement {
+    let hovered = signal(None::<u32>);
+    let history = signal(Vec::<String>::new());
+    // Drive `data` length and `interactive` from ambient environment fields so
+    // toggling them does not press another view and steal focus or pointer hover.
+    let rows = computed(|| {
+        let scale = nsh_core::element::font_scale();
+        if scale >= 1.9 {
+            Rows::from_columns(0, [("v".into(), Vec::<f64>::new())])
+        } else if scale >= 1.4 {
+            Rows::from_columns(2, [("v".into(), vec![10.0, 20.0])])
+        } else {
+            Rows::from_columns(
+                7,
+                [("v".into(), vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0])],
+            )
+        }
+    });
+    let interactive = move || !nsh_core::element::reduce_motion();
+    view()
+        .child(
+            plot()
+                .test_id("dynamic-plot")
+                .data(move || rows.get())
+                .y(RowAccessor::key("v"))
+                .interactive(interactive)
+                .accessibility_label("Dynamic series")
+                .w(px(300.0))
+                .h(px(120.0))
+                .stroke_width(px(2.0))
+                .on_hover_change(move |index: &Option<u32>| {
+                    hovered.set(*index);
+                    history.update(|h| {
+                        h.push(match index {
+                            Some(i) => i.to_string(),
+                            None => "none".to_owned(),
+                        });
+                    });
+                })
+                .child(line().curve(Curve::Linear).stroke_color(rgb(0x3366ff))),
+        )
+        .child(text(move || match hovered.get() {
+            Some(row) => format!("Hovered {row}"),
+            None => "Hovered none".to_owned(),
+        }))
+        .child(text(move || {
+            format!("History [{}]", history.get().join(", "))
+        }))
+}
+
+#[test]
+fn clearing_data_or_disabling_interactive_clears_stale_hover() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DynamicPlot>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("Hovered none").unwrap();
+    let plot_id = app.screen().id("id:dynamic-plot").unwrap();
+
+    // Hover row 3 (middle of 7 rows), then shorten `data` to 2 rows:
+    // the stale out-of-range hover must clear and emit HoverChange(None).
+    app.hover("label:Dynamic series").unwrap();
+    app.wait_for("Hovered 3").unwrap();
+    app.set_environment("shrink", |env| env.font_scale = 1.5)
+        .unwrap();
+    app.wait_for("Hovered none").unwrap();
+
+    // Hover row 1 (in the 2-row dataset), then clear `data` to empty:
+    // the hover must clear again.
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("Hovered 0").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("Hovered 1").unwrap();
+    app.set_environment("empty", |env| env.font_scale = 2.0)
+        .unwrap();
+    app.wait_for("Hovered none").unwrap();
+
+    // Restore 7 rows, select row 0 via keyboard, then disable `interactive`
+    // while focused: the plot must blur and emit HoverChange(None).
+    app.set_environment("restore", |env| env.font_scale = 1.0)
+        .unwrap();
+    app.settle();
+    app.press_key("right").unwrap();
+    app.wait_for("Hovered 0").unwrap();
+
+    app.clear_commands();
+    app.set_environment("non-interactive", |env| env.reduce_motion = true)
+        .unwrap();
+    app.wait_for("Hovered none").unwrap();
+    app.settle();
+    assert!(
+        app.screen()
+            .commands()
+            .iter()
+            .any(|(id, cmd)| *id == plot_id && *cmd == nsh_core::Command::Blur),
+        "turning interactive off while focused must issue Command::Blur"
+    );
+
+    // Re-enabling `interactive` must not resurrect the cleared hover or focus;
+    // focusing and stepping again works normally.
+    app.set_environment("interactive", |env| env.reduce_motion = false)
+        .unwrap();
+    app.settle();
+    assert!(app.shows("Hovered none"));
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("Hovered 0").unwrap();
+}
+
 /// What a data update records: how many drawings each mark's canvas
 /// records per update, a grid, an area, a line and a y axis over rows the
 /// app swaps, and the time of an update turn.

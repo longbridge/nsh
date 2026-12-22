@@ -20,8 +20,12 @@
 //! and custom views and reporting `Focus` / `Blur` and `focus:` state);
 //! `Hosted::focus` / `Hosted::blur` let Tab, Shift+Tab, `ref.focus()` and
 //! `ref.blur()` enter and leave the page, a click on nsh content returns
-//! focus to the window, and Tab out of the page (`MoveFocusRequested`) hands
-//! off to the next or previous stop. The page is rasterized at the window's
+//! focus to the window, Tab out of the page (`MoveFocusRequested`) hands
+//! off to the next or previous stop, and history shortcuts (`Alt+Left` /
+//! `Alt+Right`, Browser Back / Forward via `AcceleratorKeyPressed`, and
+//! mouse side buttons) navigate the page when it has history or forward
+//! Back to [`crate::navigation::go_back`] in the web view's window. The
+//! page is rasterized at the window's
 //! scale (`RasterizationScale`); its bounds are where its view is in the
 //! window's pixels, which WebView2 places pop-ups (select menus) and the
 //! IME's candidates from.
@@ -96,7 +100,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
@@ -115,7 +119,7 @@ use nsh_core::{
     },
 };
 use webview2_com::{
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CallDevToolsProtocolMethodCompletedHandler,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
@@ -127,8 +131,10 @@ use webview2_com::{
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE,
         COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
-        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_MOUSE_EVENT_KIND,
-        COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL, COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE,
+        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_KEY_EVENT_KIND,
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+        COREWEBVIEW2_MOUSE_EVENT_KIND, COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL,
+        COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE,
         COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOUBLE_CLICK,
         COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN,
         COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP,
@@ -145,9 +151,10 @@ use webview2_com::{
         COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
         COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
         COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
-        COREWEBVIEW2_POINTER_EVENT_KIND, COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
-        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PHYSICAL_KEY_STATUS, COREWEBVIEW2_POINTER_EVENT_KIND,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_FAILED_KIND,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_WEB_ERROR_STATUS,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, ICoreWebView2, ICoreWebView2_2,
         ICoreWebView2_4, ICoreWebView2_13, ICoreWebView2CompositionController,
@@ -165,16 +172,7 @@ use webview2_com::{
 use windows::{
     Win32::{
         Foundation::{HWND, POINT, RECT},
-        Graphics::{
-            Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DirectComposition::IDCompositionVisual2,
-            DirectWrite::{
-                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP, IDWriteTextFormat,
-            },
-            Gdi::ScreenToClient,
-        },
+        Graphics::{DirectComposition::IDCompositionVisual2, Gdi::ScreenToClient},
         System::Com::CoCreateGuid,
         UI::{
             Input::{
@@ -190,18 +188,108 @@ use windows::{
     core::{BOOL, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, w},
 };
 
-use super::{Emitter, error};
+use super::{Emitter, draw_placeholder, error};
 use crate::{
     compose::{Placement, Portal},
-    gfx,
     input::{Modifiers, PointerKind, WheelEvent},
-    render::{DrawCx, rect_f},
+    render::DrawCx,
     surface::Surface,
     view::{Hosted, ItemPointer, NshView},
 };
 
 /// Lets pages talk to the app: `window.nsh.postMessage(data)`.
 const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.chrome.webview.postMessage(String(data)); } };";
+
+const VK_LEFT: u16 = 0x25;
+const VK_RIGHT: u16 = 0x27;
+const VK_BROWSER_BACK: u16 = 0xA6;
+const VK_BROWSER_FORWARD: u16 = 0xA7;
+
+/// Which way a history key or mouse side button goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum History {
+    Back,
+    Forward,
+}
+
+/// Where a history shortcut or mouse side button routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryAction {
+    /// Navigate within the page's own WebView2 history.
+    Page(History),
+    /// Fall back to NSH app or window back navigation.
+    AppBack,
+    /// Neither page history nor app navigation takes it.
+    None,
+}
+
+/// The history action `vk` with `modifiers` names, if it is one.
+fn history_key(vk: u16, modifiers: Modifiers) -> Option<History> {
+    let others = modifiers.shift || modifiers.ctrl || modifiers.meta;
+    match vk {
+        VK_BROWSER_BACK if !others && !modifiers.alt => Some(History::Back),
+        VK_BROWSER_FORWARD if !others && !modifiers.alt => Some(History::Forward),
+        VK_LEFT if modifiers.alt && !others => Some(History::Back),
+        VK_RIGHT if modifiers.alt && !others => Some(History::Forward),
+        _ => None,
+    }
+}
+
+/// Whether a WebView2 accelerator key event is a key-down press.
+fn history_key_event_kind(kind: COREWEBVIEW2_KEY_EVENT_KIND) -> bool {
+    matches!(
+        kind,
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+    )
+}
+
+/// Resolves a WebView2 `AcceleratorKeyPressed` event to a history action,
+/// ignoring releases and auto-repeats and folding `IsMenuKeyDown` into Alt.
+fn accelerator_history_key(
+    kind: COREWEBVIEW2_KEY_EVENT_KIND,
+    vk: u32,
+    status: COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    mut modifiers: Modifiers,
+) -> Option<History> {
+    if !history_key_event_kind(kind) || status.WasKeyDown.as_bool() {
+        return None;
+    }
+    if status.IsMenuKeyDown.as_bool() {
+        modifiers.alt = true;
+    }
+    u16::try_from(vk)
+        .ok()
+        .and_then(|vk| history_key(vk, modifiers))
+}
+
+/// The history action a non-touch/pen mouse button names (`XBUTTON1` = 3,
+/// `XBUTTON2` = 4), if it is one.
+fn history_button(button: u8) -> Option<History> {
+    match button {
+        3 => Some(History::Back),
+        4 => Some(History::Forward),
+        _ => None,
+    }
+}
+
+/// Decides whether a history shortcut uses WebView2's page history, falls back
+/// to NSH's back navigation, or does nothing.
+fn plan_history(
+    active: bool,
+    way: History,
+    can_go_back: bool,
+    can_go_forward: bool,
+) -> HistoryAction {
+    if !active {
+        return HistoryAction::None;
+    }
+    match way {
+        History::Back if can_go_back => HistoryAction::Page(History::Back),
+        History::Forward if can_go_forward => HistoryAction::Page(History::Forward),
+        History::Back => HistoryAction::AppBack,
+        History::Forward => HistoryAction::None,
+    }
+}
 
 // `CreateCoreWebView2EnvironmentWithOptions`.
 //
@@ -535,10 +623,13 @@ impl DownloadWatch {
 ///
 /// Each replacement or clear advances `generation` and drains every registered
 /// id so a completion handler from an earlier generation knows its script is
-/// obsolete and must be removed from WebView2 instead of kept.
+/// obsolete and must be removed from WebView2 instead of kept. Also counts
+/// in-flight registrations for the current generation so navigations can wait
+/// until every document script is registered.
 #[derive(Default)]
 struct ScriptSlots {
     generation: u64,
+    pending: usize,
     ids: Vec<String>,
 }
 
@@ -548,17 +639,43 @@ impl ScriptSlots {
         self.generation
     }
 
-    /// Clears stored ids and advances the generation, returning the new
-    /// generation and every previously registered id to remove from WebView2.
+    /// Whether any script registration for the current generation is still in
+    /// flight.
+    fn is_pending(&self) -> bool {
+        self.pending > 0
+    }
+
+    /// Clears stored ids and in-flight counts and advances the generation,
+    /// returning the new generation and every previously registered id to
+    /// remove from WebView2.
     fn reset(&mut self) -> (u64, Vec<String>) {
         self.generation = self.generation.wrapping_add(1);
+        self.pending = 0;
         (self.generation, std::mem::take(&mut self.ids))
+    }
+
+    /// Reserves `count` in-flight registrations for `generation`.
+    fn begin(&mut self, generation: u64, count: usize) {
+        if generation == self.generation {
+            self.pending = self.pending.saturating_add(count);
+        }
+    }
+
+    /// Settles one failed or rejected registration for `generation` without
+    /// storing a script id.
+    fn fail(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.pending = self.pending.saturating_sub(1);
+        }
     }
 
     /// Records `id` when it belongs to the current generation and the page is
     /// still accepting document scripts; otherwise returns `Some(id)` so the
     /// caller removes the superseded script from WebView2 immediately.
     fn finish(&mut self, generation: u64, active: bool, id: String) -> Option<String> {
+        if generation == self.generation {
+            self.pending = self.pending.saturating_sub(1);
+        }
         if active && generation == self.generation {
             self.ids.push(id);
             None
@@ -573,6 +690,7 @@ impl ScriptSlots {
 #[derive(Default)]
 struct ScriptSlot {
     generation: u64,
+    pending: bool,
     id: Option<String>,
 }
 
@@ -582,22 +700,154 @@ impl ScriptSlot {
         self.generation
     }
 
-    /// Clears any stored id and advances the generation, returning the new
-    /// generation and any previously registered id to remove from WebView2.
+    /// Whether the current generation's registration is still in flight.
+    fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Clears any stored id and in-flight flag and advances the generation,
+    /// returning the new generation and any previously registered id to remove
+    /// from WebView2.
     fn reset(&mut self) -> (u64, Option<String>) {
         self.generation = self.generation.wrapping_add(1);
+        self.pending = false;
         (self.generation, self.id.take())
+    }
+
+    /// Marks the single registration of `generation` as in flight.
+    fn begin(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.pending = true;
+        }
+    }
+
+    /// Settles a failed or rejected registration for `generation`.
+    fn fail(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.pending = false;
+        }
     }
 
     /// Records `id` when it belongs to the current generation and the page is
     /// still accepting document scripts; otherwise returns `Some(id)` so the
     /// caller removes the superseded script from WebView2 immediately.
     fn finish(&mut self, generation: u64, active: bool, id: String) -> Option<String> {
+        if generation == self.generation {
+            self.pending = false;
+        }
         if active && generation == self.generation {
             self.id.replace(id)
         } else {
             Some(id)
         }
+    }
+}
+
+/// One navigation or command deferred until in-flight WebView2 document script
+/// registrations (`AddScriptToExecuteOnDocumentCreated`) complete.
+#[derive(Debug)]
+enum PendingAction {
+    Navigate(WebSource),
+    Command(Command),
+}
+
+/// Ordered queue of navigations and commands waiting for in-flight document
+/// script registrations to settle.
+#[derive(Default)]
+struct PendingActions {
+    items: VecDeque<PendingAction>,
+}
+
+impl PendingActions {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Enqueues a prop-driven navigation, coalescing consecutive pending
+    /// navigations so rapid updates before script registration finishes do not
+    /// trigger redundant aborted loads.
+    fn push_navigation(&mut self, source: WebSource) {
+        if let Some(PendingAction::Navigate(last)) = self.items.back_mut() {
+            *last = source;
+        } else {
+            self.items.push_back(PendingAction::Navigate(source));
+        }
+    }
+
+    fn push_command(&mut self, command: Command) {
+        self.items.push_back(PendingAction::Command(command));
+    }
+
+    fn pop_front(&mut self) -> Option<PendingAction> {
+        self.items.pop_front()
+    }
+
+    /// Drops any pending `Evaluate` matching `request`, returning `true` when
+    /// it was cancelled before reaching WebView2.
+    fn cancel_evaluation(&mut self, request: u32) -> bool {
+        let before = self.items.len();
+        self.items.retain(|action| {
+            !matches!(
+                action,
+                PendingAction::Command(Command::Evaluate { request: id, .. }) if *id == request
+            )
+        });
+        self.items.len() != before
+    }
+
+    /// Drains pending `Evaluate` requests in submission order while preserving
+    /// every other queued action.
+    fn take_evaluations(&mut self) -> Vec<u32> {
+        let mut pending = Vec::new();
+        self.items.retain(|action| match action {
+            PendingAction::Command(Command::Evaluate { request, .. }) => {
+                if !pending.contains(request) {
+                    pending.push(*request);
+                }
+                false
+            }
+            PendingAction::Command(Command::CancelEvaluate { request }) => {
+                pending.retain(|id| id != request);
+                false
+            }
+            _ => true,
+        });
+        pending
+    }
+
+    /// Clears all pending actions and returns any dropped `Evaluate` request
+    /// ids so callers can abort them.
+    fn clear_and_take_evaluations(&mut self) -> Vec<u32> {
+        let pending = self.take_evaluations();
+        self.items.clear();
+        pending
+    }
+}
+
+/// RAII guard keeping [`WebItem::defer_pending`] non-zero across a batch of
+/// asynchronous script registrations in [`WebItem::apply`].
+struct DeferPending<'a>(&'a Cell<usize>);
+
+impl<'a> DeferPending<'a> {
+    fn enter(counter: &'a Cell<usize>) -> Self {
+        counter.set(counter.get().saturating_add(1));
+        Self(counter)
+    }
+}
+
+impl Drop for DeferPending<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+/// RAII guard preventing nested [`WebItem::flush_pending_actions`] loops if a
+/// COM call pumps a completion callback synchronously.
+struct FlushGuard<'a>(&'a Cell<bool>);
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -653,6 +903,17 @@ pub(crate) struct WebItem {
     applied: RefCell<Option<WebProps>>,
     /// Commands that came before the controller.
     queued: RefCell<Vec<Command>>,
+    /// Whether the initial `BRIDGE` document script registration is still in
+    /// flight.
+    bridge_pending: Cell<bool>,
+    /// Navigations and commands waiting for in-flight document script
+    /// registrations to finish before the next document loads.
+    pending_actions: RefCell<PendingActions>,
+    /// Nesting depth while [`Self::apply`] is registering a batch of document
+    /// scripts so synchronous callbacks do not flush mid-batch.
+    defer_pending: Cell<usize>,
+    /// Guards [`Self::flush_pending_actions`] against re-entrant draining.
+    flushing_pending: Cell<bool>,
     /// The ids of the app's document scripts (removed when they change).
     scripts: RefCell<ScriptSlots>,
     /// The id of the document script that keeps the page from scrolling.
@@ -728,6 +989,10 @@ impl WebItem {
             props: RefCell::new(None),
             applied: RefCell::new(None),
             queued: RefCell::new(Vec::new()),
+            bridge_pending: Cell::new(false),
+            pending_actions: RefCell::default(),
+            defer_pending: Cell::new(0),
+            flushing_pending: Cell::new(false),
             scripts: RefCell::default(),
             scroll_script: RefCell::default(),
             default_agent: RefCell::new(None),
@@ -1194,10 +1459,23 @@ impl WebItem {
                     }
                 }
             }
-            let _ = webview.AddScriptToExecuteOnDocumentCreated(
-                &HSTRING::from(BRIDGE),
-                None::<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>,
+            self.bridge_pending.set(true);
+            let me = self.me.borrow().clone();
+            let bridge_handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
+                Box::new(move |_result, _id| {
+                    if let Some(item) = me.upgrade() {
+                        item.bridge_pending.set(false);
+                        item.flush_pending_actions();
+                    }
+                    Ok(())
+                }),
             );
+            if webview
+                .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(BRIDGE), &bridge_handler)
+                .is_err()
+            {
+                self.bridge_pending.set(false);
+            }
         }
         self.listen_downloads(&webview);
         self.listen(&webview);
@@ -1211,6 +1489,7 @@ impl WebItem {
         // Re-verify active state, `host`, and `portal` before publishing: any of
         // the COM calls above could have pumped teardown or a window move.
         if !self.is_active() {
+            self.bridge_pending.set(false);
             self.schemes.borrow_mut().take();
             // SAFETY: closes the controller just made; it is not used.
             let _ = unsafe { controller.Close() };
@@ -1229,6 +1508,7 @@ impl WebItem {
                     attached_target = t;
                 }
                 Err(why) => {
+                    self.bridge_pending.set(false);
                     self.schemes.borrow_mut().take();
                     // SAFETY: closes the controller just made; it is not used.
                     let _ = unsafe { controller.Close() };
@@ -1969,7 +2249,7 @@ impl WebItem {
         }
     }
 
-    /// Follows the page's cursor and keyboard focus.
+    /// Follows the page's cursor, keyboard focus, and history shortcuts.
     fn listen_input(
         self: &Rc<Self>,
         composition: &ICoreWebView2CompositionController,
@@ -2016,6 +2296,33 @@ impl WebItem {
             }
             Ok(())
         }));
+        let weak = Rc::downgrade(self);
+        let keys = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let (Some(item), Some(args)) = (weak.upgrade().filter(|item| item.is_active()), args)
+            else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+            // SAFETY: a WebView2 getter on the event's live object.
+            if unsafe { args.KeyEventKind(&mut kind) }.is_err() || !history_key_event_kind(kind) {
+                return Ok(());
+            }
+            let mut vk = 0u32;
+            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+            // SAFETY: WebView2 getters on the event's live object.
+            if unsafe { args.VirtualKey(&mut vk) }.is_err()
+                || unsafe { args.PhysicalKeyStatus(&mut status) }.is_err()
+            {
+                return Ok(());
+            }
+            if let Some(way) = accelerator_history_key(kind, vk, status, crate::window::modifiers())
+                && (item.dialog_shown() || item.handle_history(way))
+            {
+                // SAFETY: a WebView2 call on the event's live object.
+                let _ = unsafe { args.SetHandled(true) };
+            }
+            Ok(())
+        }));
         // SAFETY: WebView2 calls on the live controllers; the handlers hold
         // the item weakly.
         unsafe {
@@ -2023,6 +2330,79 @@ impl WebItem {
             let _ = controller.add_GotFocus(&got, &mut token);
             let _ = controller.add_LostFocus(&lost, &mut token);
             let _ = controller.add_MoveFocusRequested(&tab_out, &mut token);
+            let _ = controller.add_AcceleratorKeyPressed(&keys, &mut token);
+        }
+    }
+
+    /// The window root (`ROOT_ID` or an app window id) this web view belongs to.
+    fn window_id(&self, surface: &Surface) -> Option<NodeId> {
+        self.host.get().map(|(window, _)| window).or_else(|| {
+            self.view(surface)
+                .map(|v| crate::app_window::window_of(surface, &v))
+        })
+    }
+
+    /// Whether a system alert dialog currently covers this web view's window.
+    fn dialog_shown(&self) -> bool {
+        self.surface.upgrade().is_some_and(|surface| {
+            self.window_id(&surface)
+                .is_some_and(|window| crate::system::dialog_shown_in(&surface, window))
+        })
+    }
+
+    /// Routes a history shortcut or mouse side button through the page's own
+    /// history first, falling back to NSH's back navigation in this web view's
+    /// window when going back has no page history left. Returns whether
+    /// something took it.
+    fn handle_history(&self, way: History) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let Some(surface) = self.surface.upgrade() else {
+            return false;
+        };
+        let window = self.window_id(&surface);
+        if window.is_some_and(|w| crate::system::dialog_shown_in(&surface, w)) {
+            return false;
+        }
+        let webview = self.webview.borrow().clone();
+        let (can_go_back, can_go_forward) = match (&webview, way) {
+            (Some(webview), History::Back) => {
+                let mut back = BOOL(0);
+                // SAFETY: WebView2 getter on the live web view, on its thread.
+                let _ = unsafe { webview.CanGoBack(&mut back) };
+                (back.as_bool(), false)
+            }
+            (Some(webview), History::Forward) => {
+                let mut forward = BOOL(0);
+                // SAFETY: WebView2 getter on the live web view, on its thread.
+                let _ = unsafe { webview.CanGoForward(&mut forward) };
+                (false, forward.as_bool())
+            }
+            (None, _) => (false, false),
+        };
+        match plan_history(self.is_active(), way, can_go_back, can_go_forward) {
+            HistoryAction::Page(History::Back) => {
+                if let Some(webview) = webview {
+                    // SAFETY: WebView2 call on the live web view, on its thread.
+                    let _ = unsafe { webview.GoBack() };
+                    return true;
+                }
+                false
+            }
+            HistoryAction::Page(History::Forward) => {
+                if let Some(webview) = webview {
+                    // SAFETY: WebView2 call on the live web view, on its thread.
+                    let _ = unsafe { webview.GoForward() };
+                    return true;
+                }
+                false
+            }
+            HistoryAction::AppBack => {
+                let _root = window.and_then(|w| crate::app_window::enter(&surface, w));
+                crate::navigation::go_back(&surface)
+            }
+            HistoryAction::None => false,
         }
     }
 
@@ -2274,6 +2654,75 @@ impl WebItem {
         }
     }
 
+    /// Whether any asynchronous `AddScriptToExecuteOnDocumentCreated` call
+    /// required by the current page configuration is still in flight.
+    fn scripts_pending(&self) -> bool {
+        self.bridge_pending.get()
+            || self.scripts.borrow().is_pending()
+            || self.scroll_script.borrow().is_pending()
+    }
+
+    /// Whether newly arriving navigations and commands must wait in
+    /// [`Self::pending_actions`] to preserve ordering behind in-flight document
+    /// script registrations.
+    fn should_defer_actions(&self) -> bool {
+        self.defer_pending.get() > 0
+            || self.scripts_pending()
+            || !self.pending_actions.borrow().is_empty()
+    }
+
+    /// Rejects any deferred `Evaluate` commands waiting behind script
+    /// registration when `javaScriptEnabled` becomes false.
+    fn fail_pending_evaluations(&self) {
+        let pending = self.pending_actions.borrow_mut().take_evaluations();
+        for request in pending {
+            self.evaluations.reject_scripts_disabled(request);
+        }
+    }
+
+    /// Drops all deferred actions and aborts any deferred `Evaluate` requests
+    /// with `reason`.
+    fn abort_pending_actions(&self, reason: &str) {
+        let pending = self
+            .pending_actions
+            .borrow_mut()
+            .clear_and_take_evaluations();
+        for request in pending {
+            self.evaluations.abort(request, reason);
+        }
+    }
+
+    /// Executes queued navigations and commands once every in-flight document
+    /// script registration has settled. Pops one action per step with no
+    /// `RefCell` borrows held across COM boundaries so re-entrant updates
+    /// re-arm the gate safely.
+    fn flush_pending_actions(&self) {
+        if self.defer_pending.get() > 0 || self.scripts_pending() || self.flushing_pending.get() {
+            return;
+        }
+        if !self.is_active() || self.downloads_blank.get() {
+            return;
+        }
+        self.flushing_pending.set(true);
+        let _guard = FlushGuard(&self.flushing_pending);
+        while self.defer_pending.get() == 0
+            && !self.scripts_pending()
+            && self.is_active()
+            && !self.downloads_blank.get()
+        {
+            let Some(webview) = self.webview.borrow().clone() else {
+                break;
+            };
+            let Some(action) = self.pending_actions.borrow_mut().pop_front() else {
+                break;
+            };
+            match action {
+                PendingAction::Navigate(source) => self.navigate_source(&webview, &source),
+                PendingAction::Command(command) => self.execute_command(&webview, &command),
+            }
+        }
+    }
+
     /// Whether the page is still open and allowed to keep newly registered
     /// document scripts.
     fn scripts_active(&self) -> bool {
@@ -2322,6 +2771,7 @@ impl WebItem {
                 self.html.borrow_mut().take();
                 self.inline_html.borrow_mut().take();
                 self.file.borrow_mut().take();
+                self.abort_pending_actions("the document navigated");
                 self.clear_scripts(webview);
                 // Removing them is not what the props say: a later apply
                 // that can run must put them back.
@@ -2380,6 +2830,7 @@ impl WebItem {
         };
         if !p.javascript_enabled {
             self.evaluations.scripts_disabled();
+            self.fail_pending_evaluations();
         }
         if self.guard_unavailable_downloads(Some(&webview)) {
             return;
@@ -2389,103 +2840,141 @@ impl WebItem {
         let scripts_changed = old.as_ref().is_none_or(|o| {
             o.injected_js != p.injected_js || o.injected_js_before != p.injected_js_before
         });
-        // SAFETY: WebView2 calls on the live web view, on its thread.
-        unsafe {
-            if let Ok(settings) = webview.Settings() {
-                let _ = settings.SetIsScriptEnabled(p.javascript_enabled);
-                if let Ok(settings) = settings.cast::<ICoreWebView2Settings2>() {
-                    let agent = p
-                        .user_agent
-                        .as_deref()
-                        .map(str::to_owned)
-                        .or_else(|| self.default_agent.borrow().clone());
-                    if let Some(agent) = agent {
-                        let _ = settings.SetUserAgent(&HSTRING::from(agent));
+        {
+            let _defer = DeferPending::enter(&self.defer_pending);
+            // SAFETY: WebView2 calls on the live web view, on its thread.
+            unsafe {
+                if let Ok(settings) = webview.Settings() {
+                    let _ = settings.SetIsScriptEnabled(p.javascript_enabled);
+                    if let Ok(settings) = settings.cast::<ICoreWebView2Settings2>() {
+                        let agent = p
+                            .user_agent
+                            .as_deref()
+                            .map(str::to_owned)
+                            .or_else(|| self.default_agent.borrow().clone());
+                        if let Some(agent) = agent {
+                            let _ = settings.SetUserAgent(&HSTRING::from(agent));
+                        }
+                    }
+                    if let Ok(settings) = settings.cast::<ICoreWebView2Settings6>() {
+                        let _ = settings.SetIsSwipeNavigationEnabled(p.back_forward_gestures);
                     }
                 }
-                if let Ok(settings) = settings.cast::<ICoreWebView2Settings6>() {
-                    let _ = settings.SetIsSwipeNavigationEnabled(p.back_forward_gestures);
-                }
-            }
-            if scripts_changed {
-                let (generation, stale) = self.scripts.borrow_mut().reset();
-                for id in stale {
-                    remove_script(&webview, &id);
-                }
-                if self.scripts_active() && self.scripts.borrow().generation() == generation {
-                    let scripts = [
-                        p.injected_js_before.as_deref().map(before_content),
-                        p.injected_js.as_deref().map(after_content),
-                    ];
-                    for script in scripts.into_iter().flatten() {
-                        let me = self.me.borrow().clone();
-                        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
-                            Box::new(move |result, id| {
-                                if result.is_ok()
-                                    && let Some(item) = me.upgrade()
+                if scripts_changed {
+                    let (generation, stale) = self.scripts.borrow_mut().reset();
+                    for id in stale {
+                        remove_script(&webview, &id);
+                    }
+                    if self.scripts_active() && self.scripts.borrow().generation() == generation {
+                        let scripts: Vec<String> = [
+                            p.injected_js_before.as_deref().map(before_content),
+                            p.injected_js.as_deref().map(after_content),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        if !scripts.is_empty() {
+                            self.scripts.borrow_mut().begin(generation, scripts.len());
+                            for script in scripts {
+                                if !self.scripts_active()
+                                    || self.scripts.borrow().generation() != generation
                                 {
-                                    let stale = item.scripts.borrow_mut().finish(
-                                        generation,
-                                        item.scripts_active(),
-                                        id,
-                                    );
-                                    item.remove_stale_script(stale);
+                                    break;
                                 }
-                                Ok(())
-                            }),
-                        );
-                        let _ = webview
-                            .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &handler);
+                                let me = self.me.borrow().clone();
+                                let handler =
+                                    AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(
+                                        Box::new(move |result, id| {
+                                            if let Some(item) = me.upgrade() {
+                                                let stale = match result {
+                                                    Ok(()) => item.scripts.borrow_mut().finish(
+                                                        generation,
+                                                        item.scripts_active(),
+                                                        id,
+                                                    ),
+                                                    Err(_) => {
+                                                        item.scripts.borrow_mut().fail(generation);
+                                                        None
+                                                    }
+                                                };
+                                                item.remove_stale_script(stale);
+                                                item.flush_pending_actions();
+                                            }
+                                            Ok(())
+                                        }),
+                                    );
+                                if webview
+                                    .AddScriptToExecuteOnDocumentCreated(
+                                        &HSTRING::from(script),
+                                        &handler,
+                                    )
+                                    .is_err()
+                                {
+                                    self.scripts.borrow_mut().fail(generation);
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            if old.as_ref().is_none_or(|o| o.scrollable) != p.scrollable {
-                self.set_scrolls(&webview, p.scrollable);
+                if old.as_ref().is_none_or(|o| o.scrollable) != p.scrollable {
+                    self.set_scrolls(&webview, p.scrollable);
+                }
             }
             let navigate = scripts_changed || old.as_ref().is_none_or(|o| o.source != p.source);
-            if navigate {
-                // Only the file this load opens is the page's own: none for
-                // any other source.
-                *self.file.borrow_mut() = source_file_scope(&p.source);
-                let result = match &p.source {
-                    WebSource::Uri(uri) => {
-                        self.html.borrow_mut().take();
-                        self.inline_html.borrow_mut().take();
-                        webview.Navigate(&HSTRING::from(&**uri))
-                    }
-                    WebSource::Html {
-                        html,
-                        base_url: Some(base),
-                    } if !base.is_empty() => {
-                        *self.html.borrow_mut() = Some((base.to_string(), html.clone()));
-                        self.inline_html.borrow_mut().take();
-                        self.serve_html(&webview);
-                        webview.Navigate(&HSTRING::from(&**base))
-                    }
-                    WebSource::Html { html, .. } => {
-                        self.html.borrow_mut().take();
-                        if self.allows_webviews() {
-                            *self.inline_html.borrow_mut() = Some(html.clone());
-                            webview.NavigateToString(&HSTRING::from(&**html))
-                        } else {
-                            self.inline_html.borrow_mut().take();
-                            self.navigation_refused("about:blank");
-                            Ok(())
-                        }
-                    }
-                    WebSource::None => {
-                        self.html.borrow_mut().take();
-                        self.inline_html.borrow_mut().take();
-                        if self.allows_webviews() {
-                            webview.Navigate(w!("about:blank"))
-                        } else {
-                            Ok(())
-                        }
-                    }
-                };
-                self.emit_navigation_result(result);
+            if navigate && self.is_active() && !self.downloads_blank.get() {
+                self.pending_actions
+                    .borrow_mut()
+                    .push_navigation(p.source.clone());
             }
         }
+        self.flush_pending_actions();
+    }
+
+    /// Loads `source` on `webview` once its document scripts are registered.
+    fn navigate_source(&self, webview: &ICoreWebView2, source: &WebSource) {
+        // Only the file this load opens is the page's own: none for
+        // any other source.
+        *self.file.borrow_mut() = source_file_scope(source);
+        // SAFETY: WebView2 calls on the live web view, on its thread.
+        let result = unsafe {
+            match source {
+                WebSource::Uri(uri) => {
+                    self.html.borrow_mut().take();
+                    self.inline_html.borrow_mut().take();
+                    webview.Navigate(&HSTRING::from(&**uri))
+                }
+                WebSource::Html {
+                    html,
+                    base_url: Some(base),
+                } if !base.is_empty() => {
+                    *self.html.borrow_mut() = Some((base.to_string(), html.clone()));
+                    self.inline_html.borrow_mut().take();
+                    self.serve_html(webview);
+                    webview.Navigate(&HSTRING::from(&**base))
+                }
+                WebSource::Html { html, .. } => {
+                    self.html.borrow_mut().take();
+                    if self.allows_webviews() {
+                        *self.inline_html.borrow_mut() = Some(html.clone());
+                        webview.NavigateToString(&HSTRING::from(&**html))
+                    } else {
+                        self.inline_html.borrow_mut().take();
+                        self.navigation_refused("about:blank");
+                        Ok(())
+                    }
+                }
+                WebSource::None => {
+                    self.html.borrow_mut().take();
+                    self.inline_html.borrow_mut().take();
+                    if self.allows_webviews() {
+                        webview.Navigate(w!("about:blank"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+        self.emit_navigation_result(result);
     }
 
     /// `scrollable`: the page's viewport scrolls, or not (the style is
@@ -2500,29 +2989,39 @@ impl WebItem {
             && self.scripts_active()
             && self.scroll_script.borrow().generation() == generation
         {
+            self.scroll_script.borrow_mut().begin(generation);
             let me = self.me.borrow().clone();
             let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
                 move |result, id| {
-                    if result.is_ok()
-                        && let Some(item) = me.upgrade()
-                    {
-                        let stale = item.scroll_script.borrow_mut().finish(
-                            generation,
-                            item.scripts_active(),
-                            id,
-                        );
+                    if let Some(item) = me.upgrade() {
+                        let stale = match result {
+                            Ok(()) => item.scroll_script.borrow_mut().finish(
+                                generation,
+                                item.scripts_active(),
+                                id,
+                            ),
+                            Err(_) => {
+                                item.scroll_script.borrow_mut().fail(generation);
+                                None
+                            }
+                        };
                         item.remove_stale_script(stale);
+                        item.flush_pending_actions();
                     }
                     Ok(())
                 },
             ));
             // SAFETY: WebView2 call on the live web view, on its thread.
-            let _ = unsafe {
+            if unsafe {
                 webview.AddScriptToExecuteOnDocumentCreated(
                     &HSTRING::from(scroll_style(false)),
                     &handler,
                 )
-            };
+            }
+            .is_err()
+            {
+                self.scroll_script.borrow_mut().fail(generation);
+            }
         }
         if self.scripts_active() {
             // SAFETY: WebView2 call on the live web view, on its thread.
@@ -2590,7 +3089,7 @@ impl WebItem {
             self.web_request(request);
             return;
         }
-        if self.closed.get() || self.closing.get() {
+        if !self.is_active() {
             // The page is going: nothing may run on it.
             if let Command::Evaluate { request, .. } = command {
                 self.evaluations.abort(*request, "the web view went away");
@@ -2620,6 +3119,48 @@ impl WebItem {
             }
             return;
         };
+        if let Command::CancelEvaluate { request } = command {
+            if self
+                .pending_actions
+                .borrow_mut()
+                .cancel_evaluation(*request)
+            {
+                return;
+            }
+            self.evaluations.cancel(*request);
+            return;
+        }
+        if self.should_defer_actions() {
+            if let Command::Evaluate { request, .. } = command
+                && !self
+                    .applied
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|p| p.javascript_enabled)
+            {
+                self.evaluations.reject_scripts_disabled(*request);
+            } else {
+                self.pending_actions
+                    .borrow_mut()
+                    .push_command(command.clone());
+            }
+            return;
+        }
+        self.execute_command(&webview, command);
+    }
+
+    /// Runs `command` directly on `webview` once document scripts are ready.
+    fn execute_command(&self, webview: &ICoreWebView2, command: &Command) {
+        if !self.is_active() {
+            if let Command::Evaluate { request, .. } = command {
+                self.evaluations.abort(*request, "the web view went away");
+            }
+            return;
+        }
+        if self.downloads_unavailable() && inert_refuses(command) {
+            self.downloads_unavailable_error();
+            return;
+        }
         match command {
             Command::Evaluate { request, script } => {
                 let scripts = self
@@ -2635,11 +3176,11 @@ impl WebItem {
                 return;
             }
             Command::SendInput(input) => {
-                self.send_input(&webview, input);
+                self.send_input(webview, input);
                 return;
             }
             Command::Load(load) => {
-                self.emit_navigation_result(self.load(&webview, load));
+                self.emit_navigation_result(self.load(webview, load));
                 return;
             }
             _ => {}
@@ -2866,6 +3407,7 @@ impl WebItem {
     /// (now, unless a removal animation keeps it on screen).
     pub(crate) fn retire(&self) {
         self.retired.set(true);
+        self.abort_pending_actions("the web view went away");
         self.pending_focus.set(None);
         if let Some(surface) = self.surface.upgrade()
             && let Some(view) = self.view(&surface)
@@ -2888,6 +3430,8 @@ impl WebItem {
         if self.closed.get() || self.closing.replace(true) {
             return;
         }
+        self.bridge_pending.set(false);
+        self.abort_pending_actions("the web view went away");
         self.rebind_retry.set((HWND::default(), 0));
         let webview = self.webview.borrow().clone();
         self.clear_scripts(webview.as_ref());
@@ -2921,6 +3465,8 @@ impl WebItem {
         if self.closed.get() || self.closing.replace(true) {
             return;
         }
+        self.bridge_pending.set(false);
+        self.abort_pending_actions("the web view went away");
         self.rebind_retry.set((HWND::default(), 0));
         let webview = self.webview.borrow().clone();
         self.clear_scripts(webview.as_ref());
@@ -3009,6 +3555,8 @@ impl WebItem {
         if self.closed.replace(true) {
             return;
         }
+        self.bridge_pending.set(false);
+        self.abort_pending_actions("the web view went away");
         self.evaluations.dispose();
         self.active_downloads.borrow_mut().clear();
         self.downloads.borrow_mut().clear();
@@ -3412,25 +3960,7 @@ impl Hosted for WebItem {
         if !self.failed.get() {
             return;
         }
-        let Some(format) = placeholder_format() else {
-            return;
-        };
-        let text: Vec<u16> = "WebView is not available on this system"
-            .encode_utf16()
-            .collect();
-        cx.push_clip_rect(0.0, 0.0, size.0, size.1);
-        // SAFETY: a Direct2D call between BeginDraw and EndDraw.
-        unsafe {
-            cx.dc.DrawText(
-                &text,
-                &format,
-                &rect_f(8.0, 0.0, (size.0 - 16.0).max(0.0), size.1),
-                cx.solid(Color::rgba(140, 140, 140, 255)),
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-        cx.pop();
+        draw_placeholder(cx, size, "WebView is not available on this system");
     }
 
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
@@ -3563,6 +4093,11 @@ impl Hosted for WebItem {
         let bit = 1u8 << button.min(7);
         match event.kind {
             PointerKind::Down => {
+                if let Some(way) = history_button(button)
+                    && self.handle_history(way)
+                {
+                    return true;
+                }
                 let (kind, data) = button_event(button, true, event.clicks);
                 self.buttons.set(self.buttons.get() | bit);
                 self.send_mouse(kind, data, point, event.modifiers);
@@ -3571,6 +4106,9 @@ impl Hosted for WebItem {
                 }
             }
             PointerKind::Up => {
+                if history_button(button).is_some() && self.buttons.get() & bit == 0 {
+                    return true;
+                }
                 let (kind, data) = button_event(button, false, 1);
                 self.buttons.set(self.buttons.get() & !bit);
                 self.send_mouse(kind, data, point, event.modifiers);
@@ -4272,34 +4810,6 @@ fn start_environment(folder: &str) {
             f(None);
         }
     }
-}
-
-/// The placeholder's text format, made once per thread.
-fn placeholder_format() -> Option<IDWriteTextFormat> {
-    thread_local! {
-        static FORMAT: Option<IDWriteTextFormat> = {
-            // SAFETY: plain DirectWrite calls with valid strings.
-            unsafe {
-                gfx::dwrite()
-                    .CreateTextFormat(
-                        &HSTRING::from("Segoe UI"),
-                        None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        14.0,
-                        &HSTRING::from(""),
-                    )
-                    .ok()
-                    .inspect(|f| {
-                        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                    })
-            }
-        };
-    }
-    FORMAT.with(Clone::clone)
 }
 
 /// Answers request `request` of `node` (an internal reply event, not a
@@ -7509,6 +8019,227 @@ mod tests {
     }
 
     #[test]
+    fn script_slots_track_pending_counts_across_generations_and_failures() {
+        let mut slots = ScriptSlots::default();
+        assert!(!slots.is_pending());
+
+        let (gen1, _) = slots.reset();
+        slots.begin(gen1, 2);
+        assert!(slots.is_pending());
+
+        // First script completes; second is still in flight.
+        assert_eq!(slots.finish(gen1, true, "before-1".into()), None);
+        assert!(slots.is_pending());
+
+        // A failed completion still settles its pending slot so navigation is
+        // never blocked.
+        slots.fail(gen1);
+        assert!(!slots.is_pending());
+
+        // Replacing scripts resets pending state; stale completions from `gen1`
+        // are removed without decrementing `gen2`'s pending count.
+        let (gen2, drained) = slots.reset();
+        assert_eq!(drained, vec!["before-1"]);
+        slots.begin(gen2, 1);
+        assert!(slots.is_pending());
+        assert_eq!(
+            slots.finish(gen1, true, "late-1".into()),
+            Some("late-1".into())
+        );
+        slots.fail(gen1);
+        assert!(slots.is_pending());
+
+        assert_eq!(slots.finish(gen2, true, "before-2".into()), None);
+        assert!(!slots.is_pending());
+    }
+
+    #[test]
+    fn scroll_script_slot_tracks_pending_state_across_toggles_and_failures() {
+        let mut slot = ScriptSlot::default();
+        assert!(!slot.is_pending());
+
+        let (gen1, _) = slot.reset();
+        slot.begin(gen1);
+        assert!(slot.is_pending());
+
+        // Toggling `scrollable` back to true cancels pending wait immediately.
+        let (gen2, _) = slot.reset();
+        assert_ne!(gen1, gen2);
+        assert!(!slot.is_pending());
+
+        // Re-enabling scroll lock starts `gen3`; stale `gen1` completion or
+        // failure must not clear `gen3`'s pending state.
+        let (gen3, _) = slot.reset();
+        slot.begin(gen3);
+        assert_eq!(
+            slot.finish(gen1, true, "stale-scroll".into()),
+            Some("stale-scroll".into())
+        );
+        slot.fail(gen1);
+        assert!(slot.is_pending());
+
+        // A failed registration for `gen3` clears its pending flag.
+        slot.fail(gen3);
+        assert!(!slot.is_pending());
+    }
+
+    #[test]
+    fn pending_actions_coalesce_adjacent_navigations_and_preserve_command_order() {
+        let mut queue = PendingActions::default();
+        assert!(queue.is_empty());
+
+        queue.push_navigation(WebSource::Uri("https://example.test/v1".into()));
+        queue.push_navigation(WebSource::Uri("https://example.test/v2".into()));
+        queue.push_command(Command::Reload);
+        queue.push_navigation(WebSource::Uri("https://example.test/v3".into()));
+
+        assert!(matches!(
+            queue.pop_front(),
+            Some(PendingAction::Navigate(WebSource::Uri(uri))) if &*uri == "https://example.test/v2"
+        ));
+        assert!(matches!(
+            queue.pop_front(),
+            Some(PendingAction::Command(Command::Reload))
+        ));
+        assert!(matches!(
+            queue.pop_front(),
+            Some(PendingAction::Navigate(WebSource::Uri(uri))) if &*uri == "https://example.test/v3"
+        ));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn pending_actions_cancel_and_drain_evaluations_without_dropping_navigations() {
+        let mut queue = PendingActions::default();
+        queue.push_navigation(WebSource::Uri("https://example.test/".into()));
+        queue.push_command(Command::Evaluate {
+            request: 10,
+            script: "1".into(),
+        });
+        queue.push_command(Command::Evaluate {
+            request: 11,
+            script: "2".into(),
+        });
+        queue.push_command(Command::Reload);
+
+        assert!(queue.cancel_evaluation(10));
+        assert!(!queue.cancel_evaluation(99));
+        assert_eq!(queue.take_evaluations(), vec![11]);
+        assert!(matches!(
+            queue.pop_front(),
+            Some(PendingAction::Navigate(WebSource::Uri(uri))) if &*uri == "https://example.test/"
+        ));
+        assert!(matches!(
+            queue.pop_front(),
+            Some(PendingAction::Command(Command::Reload))
+        ));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn web_item_script_gate_defers_until_bridge_user_and_scroll_scripts_settle() {
+        let (_surface, item) = test_web_item();
+        assert!(!item.scripts_pending());
+        assert!(!item.should_defer_actions());
+
+        item.bridge_pending.set(true);
+        let (scripts_gen, _) = item.scripts.borrow_mut().reset();
+        item.scripts.borrow_mut().begin(scripts_gen, 1);
+        let (scroll_gen, _) = item.scroll_script.borrow_mut().reset();
+        item.scroll_script.borrow_mut().begin(scroll_gen);
+
+        assert!(item.scripts_pending());
+        assert!(item.should_defer_actions());
+
+        item.bridge_pending.set(false);
+        assert!(item.scripts_pending());
+
+        assert_eq!(
+            item.scripts
+                .borrow_mut()
+                .finish(scripts_gen, true, "before-1".into()),
+            None
+        );
+        assert!(item.scripts_pending());
+
+        assert_eq!(
+            item.scroll_script
+                .borrow_mut()
+                .finish(scroll_gen, true, "scroll-1".into()),
+            None
+        );
+        assert!(!item.scripts_pending());
+        assert!(!item.should_defer_actions());
+    }
+
+    #[test]
+    fn pending_actions_abort_evaluations_on_disable_blank_retire_and_close() {
+        // 1. Disabling scripts rejects deferred `Evaluate` while keeping queued
+        //    navigations intact.
+        let (surface, item) = test_web_item();
+        item.bridge_pending.set(true);
+        {
+            let mut q = item.pending_actions.borrow_mut();
+            q.push_navigation(WebSource::Uri("https://example.test/".into()));
+            q.push_command(Command::Evaluate {
+                request: 7,
+                script: "1 + 1".into(),
+            });
+        }
+        item.fail_pending_evaluations();
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1, EventKind::WebEvaluation);
+        assert!(format!("{:?}", events[0].2).contains("ERR_NSH_WEBVIEW_SCRIPT"));
+        assert!(!item.pending_actions.borrow().is_empty());
+
+        // 2. Blanking for unsupported downloads clears deferred actions and
+        //    aborts deferred evaluations.
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error, EventKind::Download]);
+        seed_loaded_state(&item, WebProps::default());
+        item.pending_actions
+            .borrow_mut()
+            .push_navigation(WebSource::Uri("https://example.test/".into()));
+        item.pending_actions
+            .borrow_mut()
+            .push_command(Command::Evaluate {
+                request: 8,
+                script: "1 + 1".into(),
+            });
+        assert!(item.guard_unavailable_downloads(None));
+        assert!(item.pending_actions.borrow().is_empty());
+        let events = surface.take_events();
+        assert!(
+            events.iter().any(|(_, kind, payload)| {
+                *kind == EventKind::WebEvaluation
+                    && format!("{payload:?}").contains("ERR_NSH_WEBVIEW_ABORTED")
+            }),
+            "expected pending evaluation to abort on downloads_blank: {events:?}"
+        );
+
+        // 3. `retire` and `close` clear deferred actions and `bridge_pending`.
+        let (surface, item) = test_web_item();
+        item.bridge_pending.set(true);
+        item.pending_actions
+            .borrow_mut()
+            .push_navigation(WebSource::Uri("https://example.test/".into()));
+        item.pending_actions
+            .borrow_mut()
+            .push_command(Command::Evaluate {
+                request: 9,
+                script: "1 + 1".into(),
+            });
+        item.retire();
+        assert!(item.pending_actions.borrow().is_empty());
+        assert!(!item.bridge_pending.get());
+        let events = surface.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1, EventKind::WebEvaluation);
+        assert!(format!("{:?}", events[0].2).contains("ERR_NSH_WEBVIEW_ABORTED"));
+    }
+
+    #[test]
     fn wheel_delta_round_trips_distinct_vertical_and_horizontal_settings() {
         struct ResetWheelSettings;
         impl Drop for ResetWheelSettings {
@@ -7568,6 +8299,482 @@ mod tests {
                 (COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL, Some(-60)),
             ]
         );
+    }
+
+    #[test]
+    fn maps_history_accelerator_keys_and_event_kinds() {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP,
+        };
+
+        let none = Modifiers::default();
+        let alt = Modifiers { alt: true, ..none };
+        let ctrl = Modifiers { ctrl: true, ..none };
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
+        let meta = Modifiers { meta: true, ..none };
+
+        assert_eq!(history_key(VK_BROWSER_BACK, none), Some(History::Back));
+        assert_eq!(
+            history_key(VK_BROWSER_FORWARD, none),
+            Some(History::Forward)
+        );
+        assert_eq!(history_key(VK_LEFT, alt), Some(History::Back));
+        assert_eq!(history_key(VK_RIGHT, alt), Some(History::Forward));
+
+        // Plain arrows, extra modifiers, and unrelated keys do not match.
+        assert_eq!(history_key(VK_LEFT, none), None);
+        assert_eq!(history_key(VK_RIGHT, none), None);
+        for extra in [alt, ctrl, shift, meta] {
+            assert_eq!(history_key(VK_BROWSER_BACK, extra), None);
+            assert_eq!(history_key(VK_BROWSER_FORWARD, extra), None);
+        }
+        for extra in [
+            Modifiers { ctrl: true, ..alt },
+            Modifiers { shift: true, ..alt },
+            Modifiers { meta: true, ..alt },
+        ] {
+            assert_eq!(history_key(VK_LEFT, extra), None);
+            assert_eq!(history_key(VK_RIGHT, extra), None);
+        }
+        assert_eq!(history_key(0x1B, none), None);
+        assert_eq!(history_key(0x1B, alt), None);
+        assert_eq!(history_key(0x26, alt), None);
+        assert_eq!(history_key(0x28, alt), None);
+        assert_eq!(history_key(b'A' as u16, alt), None);
+
+        assert!(history_key_event_kind(COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN));
+        assert!(history_key_event_kind(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        ));
+        assert!(!history_key_event_kind(COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP));
+        assert!(!history_key_event_kind(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP
+        ));
+
+        let menu = COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+            IsMenuKeyDown: BOOL(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_LEFT),
+                menu,
+                none,
+            ),
+            Some(History::Back)
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_RIGHT),
+                menu,
+                none,
+            ),
+            Some(History::Forward)
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+                u32::from(VK_BROWSER_BACK),
+                COREWEBVIEW2_PHYSICAL_KEY_STATUS::default(),
+                none,
+            ),
+            Some(History::Back)
+        );
+        // `IsMenuKeyDown` folded into Alt rejects Alt+BrowserBack and Ctrl+Alt+Left.
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+                u32::from(VK_BROWSER_BACK),
+                menu,
+                none,
+            ),
+            None
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_LEFT),
+                menu,
+                ctrl,
+            ),
+            None
+        );
+        // Key-ups, auto-repeats, and out-of-range virtual keys are ignored.
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP,
+                u32::from(VK_LEFT),
+                menu,
+                none,
+            ),
+            None
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_LEFT),
+                COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+                    WasKeyDown: BOOL(1),
+                    ..menu
+                },
+                none,
+            ),
+            None
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+                u32::MAX,
+                COREWEBVIEW2_PHYSICAL_KEY_STATUS::default(),
+                none,
+            ),
+            None
+        );
+
+        assert_eq!(history_button(3), Some(History::Back));
+        assert_eq!(history_button(4), Some(History::Forward));
+        assert_eq!(history_button(0), None);
+        assert_eq!(history_button(1), None);
+        assert_eq!(history_button(2), None);
+    }
+
+    #[test]
+    fn plans_history_routing_between_page_and_app() {
+        assert_eq!(
+            plan_history(true, History::Back, true, false),
+            HistoryAction::Page(History::Back)
+        );
+        assert_eq!(
+            plan_history(true, History::Back, true, true),
+            HistoryAction::Page(History::Back)
+        );
+        assert_eq!(
+            plan_history(true, History::Back, false, true),
+            HistoryAction::AppBack
+        );
+        assert_eq!(
+            plan_history(true, History::Back, false, false),
+            HistoryAction::AppBack
+        );
+        assert_eq!(
+            plan_history(true, History::Forward, false, true),
+            HistoryAction::Page(History::Forward)
+        );
+        assert_eq!(
+            plan_history(true, History::Forward, true, true),
+            HistoryAction::Page(History::Forward)
+        );
+        assert_eq!(
+            plan_history(true, History::Forward, true, false),
+            HistoryAction::None
+        );
+        assert_eq!(
+            plan_history(true, History::Forward, false, false),
+            HistoryAction::None
+        );
+        for way in [History::Back, History::Forward] {
+            for can_back in [false, true] {
+                for can_forward in [false, true] {
+                    assert_eq!(
+                        plan_history(false, way, can_back, can_forward),
+                        HistoryAction::None
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn history_back_and_side_buttons_route_to_web_views_window() {
+        use nsh_core::{
+            AlertDialogRequest, DialogButton, DialogButtonStyle, MountItem, ScreenAnimation,
+            ScreenConfig, ViewKind,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::app::AppView::new(None, Default::default()).expect("app");
+        let surface = app.surface();
+        surface.record_events();
+        surface
+            .root
+            .state_mut()
+            .events
+            .set(EventKind::BackPress, true);
+
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
+
+        let instant = || {
+            Box::new(ScreenConfig {
+                animation: ScreenAnimation::None,
+                ..ScreenConfig::default()
+            })
+        };
+        let bounds = crate::geom::rect(0.0, 0.0, 400.0, 300.0);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 60,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 60,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 60,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 70,
+                    kind: ViewKind::Stack,
+                },
+                MountItem::Insert {
+                    parent: 7,
+                    child: 70,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 70,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 71,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::Insert {
+                    parent: 70,
+                    child: 71,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 71,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 72,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::ScreenConfig {
+                    id: 72,
+                    config: instant(),
+                },
+                MountItem::Insert {
+                    parent: 70,
+                    child: 72,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 72,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 73,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: 72,
+                    child: 73,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 73,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 80,
+                    kind: ViewKind::Stack,
+                },
+                MountItem::Insert {
+                    parent: 8,
+                    child: 80,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 80,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 81,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::Insert {
+                    parent: 80,
+                    child: 81,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 81,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 82,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::ScreenConfig {
+                    id: 82,
+                    config: instant(),
+                },
+                MountItem::Insert {
+                    parent: 80,
+                    child: 82,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 82,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 83,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: 82,
+                    child: 83,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 83,
+                    frame: bounds,
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+            m.end_batch(surface);
+        }
+        let web_main = crate::native::web_item(surface, 60).expect("web_main");
+        let web7 = crate::native::web_item(surface, 73).expect("web7");
+        let web8 = crate::native::web_item(surface, 83).expect("web8");
+        web_main.host.set(Some((ROOT_ID, app.hwnd())));
+        web7.host.set(Some((7, hwnd7)));
+        // Leave `web8.host` unset to verify fallback to `window_of(surface, view)`.
+        let _ = surface.take_events();
+
+        // Inactive, closing, and retired web views ignore history shortcuts.
+        web7.retired.set(true);
+        assert!(!web7.handle_history(History::Back));
+        web7.retired.set(false);
+        web7.closing.set(true);
+        assert!(!web7.handle_history(History::Back));
+        web7.closing.set(false);
+        web7.closed.set(true);
+        assert!(!web7.handle_history(History::Back));
+        web7.closed.set(false);
+        assert!(surface.take_events().is_empty());
+
+        // Forward with no page history returns false without emitting events.
+        assert!(!web7.handle_history(History::Forward));
+        assert!(surface.take_events().is_empty());
+
+        // A covering alert dialog in window 7 blocks history navigation there.
+        crate::system::show_dialog(
+            surface,
+            7,
+            &AlertDialogRequest {
+                id: 1,
+                title: Some("Confirm".into()),
+                message: None,
+                buttons: vec![DialogButton {
+                    text: "OK".into(),
+                    style: DialogButtonStyle::Default,
+                }],
+                cancelable: true,
+                sheet: false,
+                input: None,
+            },
+        );
+        assert!(web7.dialog_shown());
+        assert!(!web8.dialog_shown());
+        assert!(!web7.handle_history(History::Back));
+        assert!(surface.take_events().is_empty());
+        crate::system::clear(surface);
+        let _ = surface.take_events();
+
+        // `handle_history(History::Back)` pops window 7's stack without touching
+        // window 8 or the main window's `BackPress` listener.
+        assert!(web7.handle_history(History::Back));
+        let events = surface.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 72 && *kind == EventKind::Dismiss),
+            "expected window 7 screen 72 Dismiss, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(id, kind, _)| *id == 82 || *kind == EventKind::BackPress),
+            "window 7 back must not affect window 8 or main BackPress: {events:?}"
+        );
+        assert!(!web7.handle_history(History::Back));
+
+        let mouse = |kind: PointerKind, button: u8| ItemPointer {
+            kind,
+            x: 10.0,
+            y: 10.0,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+            button,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+
+        // Mouse back button (`button: 3`) over `web8` routes to window 8's stack,
+        // does not mark bit 3 held, and skips the unmatched `Up`.
+        assert!(web8.pointer(&mouse(PointerKind::Down, 3)));
+        assert_eq!(web8.buttons.get(), 0);
+        let events = surface.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 82 && *kind == EventKind::Dismiss),
+            "expected window 8 screen 82 Dismiss, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::BackPress),
+            "window 8 back must not fire main BackPress: {events:?}"
+        );
+        web8.buttons.set(1 << 0);
+        assert!(web8.pointer(&mouse(PointerKind::Up, 3)));
+        assert_eq!(web8.buttons.get(), 1 << 0);
+        web8.buttons.set(0);
+
+        // Once window 8 has no back target left, mouse back/forward fall through
+        // to normal button tracking so web pages listening to buttons 3/4 still
+        // receive matching Down and Up events.
+        assert!(web8.pointer(&mouse(PointerKind::Down, 3)));
+        assert_eq!(web8.buttons.get(), 1 << 3);
+        assert!(web8.pointer(&mouse(PointerKind::Up, 3)));
+        assert_eq!(web8.buttons.get(), 0);
+
+        assert!(web8.pointer(&mouse(PointerKind::Down, 4)));
+        assert_eq!(web8.buttons.get(), 1 << 4);
+        assert!(web8.pointer(&mouse(PointerKind::Up, 4)));
+        assert_eq!(web8.buttons.get(), 0);
+
+        // A web view in the main window still routes Back to `ROOT_ID`'s
+        // `BackPress` listener.
+        let _ = surface.take_events();
+        assert!(web_main.handle_history(History::Back));
+        assert_eq!(
+            surface.take_events(),
+            vec![(ROOT_ID, EventKind::BackPress, EventPayload::None)]
+        );
+
+        crate::system::clear(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroys this test's own hidden host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }
 

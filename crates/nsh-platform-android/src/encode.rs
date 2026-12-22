@@ -895,6 +895,7 @@ pub(crate) fn encode(
                     | Command::Measure { .. }
                     | Command::MeasureScrollPosition { .. }
                     | Command::ScrollToEnd { .. }
+                    | Command::ScrollBy { .. }
                     // Desktops only.
                     | Command::Desktop(_)
                     // The app's address: Android keeps none (App Links only
@@ -999,10 +1000,26 @@ pub(crate) fn encode(
                         e.int(73);
                         e.int(on as i32);
                     }
-                    // Trusted web view input is macOS's for now.
-                    | Command::SendInput(_)
+                    // `WebBox.sendInput`: what it is, its point, then its text.
+                    Command::SendInput(input) => {
+                        use nsh_core::{WebInput, WebKey};
+                        let (what, x, y, text) = match input {
+                            WebInput::Click { x, y } => (0, x.0, y.0, String::new()),
+                            WebInput::Text(text) => (1, 0.0, 0.0, text),
+                            WebInput::Key(WebKey::Enter) => (2, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Tab) => (3, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Escape) => (4, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Backspace) => (5, 0.0, 0.0, String::new()),
+                            _ => (-1, 0.0, 0.0, String::new()),
+                        };
+                        e.int(75);
+                        e.int(what);
+                        e.float(x);
+                        e.float(y);
+                        e.string(text);
+                    }
                     // The monitor shows no panel here, only its log lines.
-                    | Command::PerfMonitorMode(_) => e.int(-1),
+                    Command::PerfMonitorMode(_) => e.int(-1),
                     // `Audio.java`: the sub-opcode, then the command's
                     // fields (see `audio_command`).
                     Command::Audio(command) => {
@@ -1232,6 +1249,26 @@ pub(crate) fn kind_from(index: i32) -> Option<nsh_core::EventKind> {
         .copied()
 }
 
+/// The `panActivation` Java keeps (`Mounter.panActivation`), as it was
+/// encoded: its four offsets, its way and its edge (which the way follows).
+pub(crate) fn pan_activation(v: [f32; 6]) -> nsh_core::PanActivation {
+    let offset = |v: f32| (!v.is_nan()).then_some(nsh_core::Points(v));
+    nsh_core::PanActivation {
+        active_offset_x: offset(v[0]),
+        active_offset_y: offset(v[1]),
+        fail_offset_x: offset(v[2]),
+        fail_offset_y: offset(v[3]),
+        direction: match v[4] as i32 {
+            0 => Some(PanDirection::Left),
+            1 => Some(PanDirection::Right),
+            2 => Some(PanDirection::Up),
+            3 => Some(PanDirection::Down),
+            _ => None,
+        },
+        edge: None,
+    }
+}
+
 fn view_style(e: &mut Encoded, s: &ViewStyle) {
     e.int(argb(s.background_color));
     let radii = s.radii();
@@ -1385,6 +1422,8 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
     }
     gradients(e, fx.map_or(&[][..], |f| &f.background_images[..]));
     gradients(e, fx.map_or(&[][..], |f| &f.mask_images[..]));
+    // `backgroundClip: "text"`: the background fills a text's glyphs, not its box.
+    e.bool(fx.is_some_and(|f| f.background_clip_text));
     let filter_list = |e: &mut Encoded, list: &[Filter]| {
         // Color filters as one composed matrix, then blur, then the drop
         // shadow (what Android's render effects take): the widest of the

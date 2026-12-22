@@ -127,7 +127,7 @@ export function CheckboxMark(props: { mark: CheckboxMarkKind } & ChoiceOptions) 
         transform: [{ scale: t.interpolate({ inputRange: [0, 1], outputRange: [0.75, 1] }) }],
       }}
     >
-      <Icon name={name} size={d.check} tint={colors.onAccent} weight={MARK_WEIGHT} />
+      <Icon name={name} size={d.check} tint={colors.onLight} weight={MARK_WEIGHT} />
     </View>
   );
   // One view as large as the box inside its border holds the layers: the
@@ -162,7 +162,7 @@ export function RadioRing(props: { on: boolean; scale?: number; disabled?: boole
           width: d.dot,
           height: d.dot,
           borderRadius: d.dot / 2,
-          backgroundColor: colors.onAccent,
+          backgroundColor: colors.onLight,
           opacity: on,
           transform: [{ scale: on.interpolate({ inputRange: [0, 1], outputRange: [0.5, 1] }) }],
         }}
@@ -215,8 +215,8 @@ export function choiceTileLook(on: Live<boolean>, o?: ChoiceTileOptions): Choice
         borderRadius: radius.inset,
         borderCurve: "continuous",
         borderWidth: 1,
-        borderColor: on ? colors.accent : colors.border,
-        backgroundColor: on ? tints.accent : colors.raised,
+        borderColor: on ? colors.text : colors.border,
+        backgroundColor: on ? alpha(colors.text, 0.08) : colors.inset,
         boxShadow: on ? "none" : finish.raised.boxShadow,
         transitionProperty: "transform, border-color, background-color, box-shadow",
         transitionDuration: reduceMotion() ? 0 : 150,

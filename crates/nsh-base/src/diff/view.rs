@@ -80,6 +80,7 @@ impl Column {
 pub(crate) fn render(dv: Dv) -> impl IntoElement {
     let props = dv.props;
     let (scroll_dv, layout_dv) = (dv.clone(), dv.clone());
+    let (start_dv, wheel_dv) = (dv.clone(), dv.clone());
     let height = {
         let dv = dv.clone();
         move || dv.rows_height()
@@ -98,6 +99,8 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         .line_height(move || {
             nsh_core::LineHeight::from(crate::terminal::row_height(props.line_height.get()))
         })
+        .on_scroll_drag_start(move |_: &Point<Points>| start_dv.user_scrolled())
+        .on_wheel(move |_: &WheelEvent| wheel_dv.user_scrolled())
         .on_scroll(move |e: &ScrollEvent| {
             let y = e.offset.y;
             scroll_dv.content_scroll_y.set(y);
@@ -150,7 +153,7 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
                 .child(separators(dv.clone(), rows))
                 .child(super::files::headers(dv.clone(), rows))
                 .child(hunk_actions(dv.clone(), rows))
-                .child(annotations(dv.clone()))
+                .child(annotations(dv.clone(), rows))
                 .child(add_controls(dv.clone())),
         )
         .child(
@@ -896,24 +899,48 @@ fn hunk_actions(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
 }
 
 /// The app's annotations whose lines show, under their lines across their
-/// side (split) or the view, as tall as they lay out.
-fn annotations(dv: Dv) -> impl IntoElement {
+/// side (split) or the view, as tall as they lay out. One is made the first
+/// time its row is among the rows made (`rows`: the ones in view and a reach
+/// around them) and stays made while its line is in the diff (`State::shown`);
+/// the others wait, as tall as the ones that showed (`State::place`).
+fn annotations(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
     let props = dv.props;
     let list = {
         let dv = dv.clone();
         computed(move || {
             dv.rev.get();
             if props.render_annotation.get().is_none() {
+                // The cards go: what was made of them goes too, or the ones
+                // far from the view would be made again with the renderer.
+                dv.st.borrow_mut().cards_gone();
+                return Vec::new();
+            }
+            // Nothing to make (the rows are not read: no scroll makes this
+            // list again).
+            if dv.st.borrow().annotations.is_empty() {
                 return Vec::new();
             }
             let split = props.layout.get() == DiffLayout::Split;
-            let st = dv.st.borrow();
-            st.annotations
-                .iter()
-                .zip(&st.placed)
-                .filter(|(_, placed)| placed.is_some())
-                .map(|(annotation, _)| (annotation.clone(), split))
-                .collect::<Vec<_>>()
+            let rows = rows.get();
+            let mut made = Vec::new();
+            {
+                let mut st = dv.st.borrow_mut();
+                let st = &mut *st;
+                // One that was made stays made while its line shows; one
+                // whose line is collapsed goes, and comes back near the view
+                // only.
+                for (annotation, placed) in st.annotations.iter().zip(&st.placed) {
+                    let Some((row, _)) = placed else {
+                        st.shown.remove(&annotation.id);
+                        continue;
+                    };
+                    if rows.binary_search(row).is_ok() || st.shown.contains(&annotation.id) {
+                        st.shown.insert(annotation.id.clone());
+                        made.push((annotation.clone(), split));
+                    }
+                }
+            }
+            made
         })
     };
     each(

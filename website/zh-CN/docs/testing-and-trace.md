@@ -413,7 +413,7 @@ fn autosaves() {
 | `await app.submit(selector)` | 在输入框中按回车键，行为由它的 `submitBehavior` 决定：触发 `onSubmit`（单行输入框随后失去焦点），或者在多行输入框中换行。 |
 | `await app.scroll(selector, distance)` | 沿滚动视图或列表（该视图、它外层的滚动视图，或它内部的第一个）的方向拖动 `distance` 点，每帧 10 点，不超出内容范围，前提是用户可以滚动它（`scrollable`）。负数表示往回滚。 |
 | `await app.hover(selector)` | 把鼠标移到视图中央：鼠标离开的视图收到 `onMouseLeave`，移入的视图收到 `onMouseEnter` 并应用 `hover:` 样式，监听的视图收到带位置、没有按下按键的 `onMouseMove`。用于桌面和任意宽度的 web，包括手机形态的浏览器（headless 时使用桌面或 `"web"` `platform`），以及 Android（`--target android`，像平板或 Chromebook 的鼠标那样移动）；iPhone 没有鼠标，在那里会 reject。 |
-| `await app.wheel(selector, { x?, y? })` | 在视图中央滚动鼠标滚轮 `x`/`y` 点，正负号与 DOM 相同（`y` 为正：内容向上移动，即 `deltaY`）。该位置最近的监听视图收到 `onWheel`，并带上 `keyboard.down` 按住的修饰键（Ctrl + 滚轮缩放可先 `await app.keyboard.down("ctrl")`）；没有视图接收时，由平台规则选中的滚动视图沿滚轮方向滚动。目前在桌面和 Web 的 headless 以及 `--target windows` 下可用，其他 `--target` 宿主以 `ERR_NSH_TEST_UNSUPPORTED` reject；手机没有鼠标。 |
+| `await app.wheel(selector, { x?, y? })` | 在视图中央滚动鼠标滚轮 `x`/`y` 点，正负号与 DOM 相同（`y` 为正：内容向上移动，即 `deltaY`）。该位置最近的监听视图收到 `onWheel`，并带上 `keyboard.down` 按住的修饰键（Ctrl + 滚轮缩放可先 `await app.keyboard.down("ctrl")`）；没有视图接收时，由平台规则选中的滚动视图沿滚轮方向滚动。目前在桌面和 Web 的 headless、`--target windows` 以及 `--target android`（使用平板或 Chromebook 的鼠标，每格滚动距离由系统决定）下可用，其他 `--target` 宿主以 `ERR_NSH_TEST_UNSUPPORTED` reject；iPhone 没有鼠标。 |
 | `await app.rightClick(selector)` | 在视图中央按下鼠标右键：该视图或其外层最近的监听视图收到 `onContextMenu`，随后收到 `onMouseUp`（`"right"`），且未被 `onContextMenu` 消费时还会收到 `onAuxClick`。菜单或弹层开着时，在它外面右键只会把它收起（设置了 `closeOnPressOutside={false}` 时除外：这时单击还会继续传下去），和各平台一样：macOS、Windows、Linux 上点在哪里都是这样；web 上只有点在监听的视图上才会收起。用于桌面、web（headless 时使用桌面 `platform`）和 Android（`--target android`，像平板或 Chromebook 的鼠标那样按下右键）；iPhone 没有鼠标，在那里会 reject。 |
 | `await app.paste(selector, { text?, html?, files?, uris? })` | 像剪贴板上有这些内容时用户粘贴一样粘贴到输入框：输入框获得焦点并收到 `onPaste`（`html` 是带格式的同一内容，`files` 是文件路径或 `file:` URL，其字节以 `File` 交给它，`uris` 是 `file:` URL），然后按 `pasteBehavior` 插入文本。支持 headless、macOS、iOS 和 web；本机剪贴板保持不变。在 headless 以外的宿主上，一次粘贴的文件合在一条消息里送达，文件总共最多约 48 MB。 |
 | `app.menu()` | 应用显示的上下文菜单（`Menu.popup`）中的操作，或编辑器在手机上于选区处显示的系统编辑菜单（`RichEditor` 的，标签与平台一致：`Cut`、`Copy`、`Paste`、`Select All`）中的操作：`label`（子菜单中的项写在子菜单名之后，如 `"Share > Mail"`）、`disabled`，可勾选项还有 `checked`；没有打开的菜单时为 `null`。 |
@@ -691,7 +691,9 @@ UIKit 收到它们的方式与在设备上相同。`setColorScheme` 切换模拟
 `HOME`、`TMPDIR` 和 `PATH` 是模拟器为应用设置的路径。
 
 在 Android 上，应用运行在设备或模拟器上的开发 host 中：使用 `--device` 指定的那台（按序列号），否则使用 `ANDROID_SERIAL`
-指定的那台，否则使用 `adb devices` 列出的第一台；并拥有独立的存储。步骤是手指的触摸和键盘的按键，
+指定的那台，否则使用 `adb devices` 列出的第一台；并拥有独立的存储。在本机 Android 模拟器（`emulator-<端口>`）上，测试 host
+通过 `10.0.2.2` 连接开发机，接收测试步骤并加载资源。其他设备使用 `adb reverse`。安装和启动仍需要 ADB。
+步骤是手指的触摸和键盘的按键，
 应用的视图收到它们的方式与在设备上相同；`back` 是系统的返回。`setColorScheme` 切换设备的深色主题，`nsh test` 会在应用结束后把它恢复原样。
 `nsh test` 环境中由应用在 `capabilities.process.env` 里声明的变量，会传给设备上的应用，与桌面上一样（`nsh run --target android`
 运行 TSX 应用时也会传递）；`PATH`、`HOME`、`TMPDIR` 以及 Android 为每个应用设置的其他路径保持设备上的值。打包的应用

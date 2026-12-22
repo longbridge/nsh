@@ -75,6 +75,26 @@ test("a spread of a function sets what it gives on each run and unsets what it n
   ]);
 });
 
+test("a spread never reads `children`, which the element's own render", () => {
+  const values = new Values();
+  const calls = [];
+  const runs = [];
+  const reactive = { getOwner: () => null, renderEffect: fn => { runs.push(fn); fn(); } };
+  const dom = createDom((op, args) => calls.push([op, args]), values, reactive, () => true, () => {});
+  let built = 0;
+  dom.rt.spread(values.makeNode(2), {
+    class: "p-2",
+    get children() { built++; return "content"; },
+    cursor: "pointer",
+  });
+  runs[0]();
+  assert.equal(built, 0);
+  assert.deepEqual(calls.filter(([op]) => op === 303).map(([, [, name]]) => name), [
+    "class", "cursor",
+    "class", "cursor",
+  ]);
+});
+
 test("platform backdrops set, update and clear with the matching decoder key", () => {
   const mac = { blending: "behindWindow" };
   const macUpdated = { material: "sidebar" };

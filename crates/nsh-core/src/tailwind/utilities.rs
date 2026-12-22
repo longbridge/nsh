@@ -2141,6 +2141,8 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "translate-none" => Decl::Part(Part::TranslateNone),
         "scale-none" => Decl::Part(Part::ScaleNone),
         "rotate-none" => Decl::Part(Part::RotateNone),
+        "bg-clip-text" => sets(K::BackgroundClip, "text"),
+        "bg-clip-border" => sets(K::BackgroundClip, "border-box"),
         "backface-hidden" => sets(K::BackfaceVisibility, "hidden"),
         "backface-visible" => sets(K::BackfaceVisibility, "visible"),
         // NSH composes every transform alike, and flat is the default.

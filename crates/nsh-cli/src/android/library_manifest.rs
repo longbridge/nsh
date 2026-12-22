@@ -1302,7 +1302,7 @@ mod tests {
             screen_orientation: None,
             activity: "com.example.Main",
             dev: false,
-            cleartext: false,
+            cleartext: super::super::Cleartext::Default,
             backup: true,
             extract_native_libs: None,
             notifications: false,

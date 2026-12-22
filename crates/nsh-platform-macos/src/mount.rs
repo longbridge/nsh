@@ -319,7 +319,9 @@ impl Mounter {
 
     /// Places the views whose frames waited and that can be seen now, where
     /// they are or where they go: left where it is, a view whose new frame is
-    /// out of sight would stay on screen over what took its place. A window's
+    /// out of sight would stay on screen over what took its place. Seen
+    /// counts what overflows a view, which moves with it: a label on a
+    /// zero-width anchor shows though the anchor has no area. A window's
     /// live resize changes the frame of every view of a long page on every
     /// size, and moving a view costs the main thread and Core Animation's
     /// commit whether it shows or not.
@@ -344,8 +346,8 @@ impl Mounter {
             .extract_if(.., |v| {
                 let id = v.id();
                 self.views.get(&id) != Some(v)
-                    || planned.shows(&planned_tree, &id)
-                    || sights.shows(&tree, &id)
+                    || planned.tree_shows(&planned_tree, &id)
+                    || sights.tree_shows(&tree, &id)
             })
             .collect();
         sights.clear();
@@ -422,6 +424,17 @@ impl Mounter {
             }));
     }
 
+    /// Shows the texts `rasters` painted again out of sparse atlases
+    /// ([`crate::text::Rasters::take_moved`]) in their views, which let go
+    /// of the old atlases.
+    pub(crate) fn show_moved(&self, mut rasters: crate::text::Rasters) {
+        for (id, moved, from) in rasters.take_moved() {
+            if let Some(view) = self.get(id) {
+                view.show_moved(moved, from);
+            }
+        }
+    }
+
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
@@ -434,14 +447,10 @@ impl Mounter {
                 }
             }
         }
-        // Texts the batch left alone, painted again out of sparse atlases.
-        for (id, moved, from) in self.rasters.take_moved() {
-            if let Some(view) = self.get(id) {
-                view.show_moved(moved, from);
-            }
-        }
-        // Pictures of items the batch did not apply (their views gone).
-        self.rasters = crate::text::Rasters::default();
+        // Texts the batch left alone, painted again out of sparse atlases;
+        // the pictures of items it did not apply (their views gone) go.
+        let rasters = std::mem::take(&mut self.rasters);
+        self.show_moved(rasters);
         self.draw_shown();
         crate::view::compact_gone_leaves();
         self.deleting.clear();
@@ -590,6 +599,7 @@ impl Mounter {
                     crate::shader::deleted(surface, &view);
                     crate::gpu_view::deleted(surface, &view);
                     crate::scroll::deleted(&view);
+                    crate::image::deleted(&view);
                     // A view whose parent the batch deletes too stays in it:
                     // the subtree leaves the window with its root, in one
                     // `removeFromSuperview`, not one per view while still
@@ -732,6 +742,10 @@ impl Mounter {
                 crate::transition::style_changed(surface, view, old);
                 view.moved();
                 crate::decor::style_changed(view, old);
+                // `backgroundClip: "text"` paints in the text's own picture.
+                if view.state().text.is_some() && text_background_changed(old, style) {
+                    self.draw_when_shown(view, Damage::All);
+                }
                 // A leaf that gets a decoration becomes a view (#2066).
                 view.settle_leaf();
                 crate::access::style_changed(view, old);
@@ -1149,6 +1163,10 @@ impl crate::sight::Tree for MounterViews<'_> {
             .get(node)
             .map_or(((0.0, 0.0), 1.0, false), NshView::sight_content)
     }
+
+    fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
+        self.0.get(node)?.sight_overflow()
+    }
 }
 
 /// [`MounterViews`] with planned frames (placed or waiting to be placed) for
@@ -1187,6 +1205,10 @@ impl crate::sight::Tree for MounterPlanned<'_> {
     fn content(&self, node: &NodeId) -> ((f32, f32), f32, bool) {
         MounterViews(self.0).content(node)
     }
+
+    fn overflow(&self, node: &NodeId) -> Option<crate::sight::Span> {
+        MounterViews(self.0).overflow(node)
+    }
 }
 
 /// Frees the views the batch deleted over the frames after it, at most
@@ -1204,7 +1226,7 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
     }
     let released = released.clone();
     let after = surface.now();
-    surface.add_frame_callback(move |_, now| {
+    surface.add_release_callback(move |_, now| {
         // Not in the frame that applied the batch.
         if now <= after {
             return crate::surface::Next::At(after + 0.004);
@@ -1223,4 +1245,13 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
             }
         }
     });
+}
+
+/// Whether what `backgroundClip: "text"` paints inside a text changed.
+fn text_background_changed(old: &nsh_core::ViewStyle, new: &nsh_core::ViewStyle) -> bool {
+    fn clipped(s: &nsh_core::ViewStyle) -> Option<(nsh_core::Color, &[nsh_core::Gradient])> {
+        let e = s.effects.as_deref().filter(|e| e.background_clip_text)?;
+        Some((s.background_color, &e.background_images[..]))
+    }
+    clipped(old) != clipped(new)
 }

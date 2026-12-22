@@ -649,7 +649,12 @@ impl State {
                 }
                 self.folds_edited(span.first, span.old_count, span.new_count);
             }
-            None => self.relayout(),
+            None => {
+                self.relayout();
+                if let Some(h) = &mut self.highlighter {
+                    h.reset(&self.buffer);
+                }
+            }
         }
         self.tag_reach.adjust(&mut self.diagnostics, changes);
         if let Some(scope) = &mut self.search_scope {
@@ -662,8 +667,8 @@ impl State {
         self.sync_labels();
     }
 
-    /// Lays everything out and highlights again (a new text, font or
-    /// language).
+    /// Lays everything out again (a new text, font or tab size). The
+    /// highlighting stays: it follows the text, not its layout.
     pub(crate) fn relayout(&mut self) {
         // The folds past the text's lines (a new text) go.
         let lines = self.buffer.line_count();
@@ -685,9 +690,6 @@ impl State {
         self.label_widths.clear();
         self.labels_dirty = true;
         self.sync_labels();
-        if let Some(h) = &mut self.highlighter {
-            h.reset(&self.buffer);
-        }
         self.fold_candidates = None;
     }
 
@@ -949,13 +951,16 @@ impl State {
 
     /// Folds every fold that can start (`true`), nested ones too, or
     /// unfolds everything.
-    pub(crate) fn fold_all(&mut self, fold: bool) {
+    pub(crate) fn fold_all(&mut self, fold: bool) -> bool {
         if fold {
             let ranges = self.fold_candidates().to_vec();
-            self.add_folds(ranges);
-        } else if !self.folded.is_empty() {
+            self.add_folds(ranges)
+        } else if self.folded.is_empty() {
+            false
+        } else {
             self.folded.clear();
             self.sync_folds();
+            true
         }
     }
 
@@ -1124,6 +1129,14 @@ impl State {
             Pt::new(x, self.display.row_top(row)),
             self.display.row_height(row),
         )
+    }
+
+    /// Where `line` is at the top of the viewport: the top of its first
+    /// row's text in the rows' box, past the blocks above it (a line a fold
+    /// hides: the fold's first row; past the last line: the last).
+    pub(crate) fn top_line_y(&self, line: usize) -> Points {
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        self.display.row_top(self.display.line_row(line))
     }
 
     /// How tall a page is in rows of a line's height: the viewport's
@@ -4072,6 +4085,20 @@ mod tests {
     }
 
     #[test]
+    fn a_lines_top_is_its_first_rows_text_past_the_blocks_above_it() {
+        let mut st = state("a\nb\nc\nd");
+        assert!(st.set_blocks(vec![EditorBlock::above("x", 2, px(30.0))]));
+        assert_eq!(st.top_line_y(1), px(20.0));
+        assert_eq!(st.top_line_y(2), px(70.0));
+        // A line a fold hides is at its fold's first row.
+        assert!(st.set_folds(vec![FoldRange { start: 0, end: 1 }]));
+        assert_eq!(st.top_line_y(1), st.top_line_y(0));
+        assert_eq!(st.top_line_y(0), px(0.0));
+        // Past the last line: the last.
+        assert_eq!(st.top_line_y(99), st.top_line_y(3));
+    }
+
+    #[test]
     fn a_press_in_a_blocks_room_lands_on_the_row_beside_it() {
         // Line 0 wraps into two rows, with a block 10 tall above it and one
         // 30 tall below it.
@@ -4581,6 +4608,17 @@ mod tests {
         assert!(mid_content.spans.iter().skip(1).any(|s| s.token.is_some()
             && s.token != Some(Token::Comment)
             && s.font.as_ref() == Some(&menlo)));
+    }
+
+    #[test]
+    fn laying_the_same_text_out_again_keeps_its_tokens() {
+        use crate::editor::EditorToken;
+
+        let mut st = state("ab cd\n");
+        set_line_tokens(&mut st, vec![(0, vec![(0..2, EditorToken::Keyword)])]);
+        st.relayout();
+        let tokens = st.highlighter.as_ref().and_then(|h| h.tokens(0));
+        assert_eq!(tokens.map(<[_]>::len), Some(1));
     }
 
     #[test]

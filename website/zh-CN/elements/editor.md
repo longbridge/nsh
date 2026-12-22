@@ -439,6 +439,8 @@ const folded = new Map<string, EditorFoldRange[]>();
 <Button onPress={() => editor.foldLevel(2)}><Text>折叠方法</Text></Button>
 ```
 
+在设置 `value` 后立即调用 `setFolds(ranges)`，即可在新文本的首帧恢复折叠。传入空数组可清除折叠。调用 `revealLineAtTop(line)` 可恢复顶部行。
+
 <a id="breakpoints-and-context-menus"></a>
 
 ## 断点和上下文菜单
@@ -577,6 +579,16 @@ let editor!: EditorRef;
 
 设置 `minRows` 和 / 或 `maxRows` 时，编辑器随文本增高：它和文本的行一样高，至少 `minRows` 行，到 `maxRows` 行起文本滚动，就像消息输入框或笔记本的单元格。否则由应用决定它的尺寸，`scrollBeyondLastLine` 让文本滚动到最后一行之后：最多一屏（`true`，默认）、完全不（`false`）或若干行。光标移动时，它上下各保留 `cursorSurroundingLines` 行在视野内。拖动选择越过编辑器的边缘时会继续滚动，指针越远滚得越快。
 
+`revealLineAtTop(line)` 将指定行（从 0 开始）放在顶部。若该行被折叠隐藏，则显示折叠的首行。滚动位置受内容范围限制。布局调整期间，该行会保持在顶部，直到文本改变，或读者或应用滚动编辑器。
+
+```tsx
+function openFile(file: { text: string; folds?: EditorFoldRange[]; line?: number }) {
+  value.set(file.text);
+  editor.setFolds(file.folds ?? []);
+  editor.revealLineAtTop(file.line ?? 0);
+}
+```
+
 编辑器放在圆角容器里，或上面浮着栏时，`scrollbarInset` 让滚动条与编辑器各边保持这段距离，和[滚动视图](./scroll.md)的一样；文本仍从下面滚过。竖向滚动条和概览标尺按它的上、下、右边让开，横向滚动条（未开 `softWrap` 时）按它的左、右、下边让开。
 
 ```tsx
@@ -640,6 +652,7 @@ const scrolled = signal(false);
 | `folds()` | `Promise<EditorFoldRange[]>`：已折叠的范围，包括嵌套的。 |
 | `setFolds(folds)` | 恰好折叠 `folds`。 |
 | `scrollToLine(line)` | 把第 `line` 行滚动到视野中，并展开隐藏它的折叠。 |
+| `revealLineAtTop(line)` | 把第 `line` 行滚动到顶部。 |
 | `canUndo()`、`canRedo()` | `Promise<boolean>`：是否有可以撤销或重做的编辑。 |
 | `caretBounds()` | `Promise<EditorBounds \| null>`：主光标的框 `{ bounds, pageBounds }`，在编辑器中（已计入它的滚动）和在根视图中；编辑器布局之前为 `null`。 |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`：`range` 的框，它覆盖的每一行一个。 |

@@ -1233,16 +1233,20 @@ unsafe extern "C" fn set_tray(
             Err(e) => return e,
         }
     };
-    let on_click = get(cx, options, c"onClick");
-    // SAFETY: an inline check.
-    let click = if unsafe { qjs::JS_IsFunction(cx, on_click) } {
-        let id = next_id(cx);
-        functions.push((id, on_click));
-        id
-    } else {
-        free(cx, on_click);
-        0
+    let mut handler = |key| {
+        let callback = get(cx, options, key);
+        // SAFETY: an inline check.
+        if unsafe { qjs::JS_IsFunction(cx, callback) } {
+            let id = next_id(cx);
+            functions.push((id, callback));
+            id
+        } else {
+            free(cx, callback);
+            0
+        }
     };
+    let click = handler(c"onClick");
+    let menu_open = handler(c"onMenuOpen");
     keep_tray(cx, functions, click);
     let mut tray = Tray::default();
     tray.icon = icon;
@@ -1251,6 +1255,7 @@ unsafe extern "C" fn set_tray(
     tray.title_placement = title_placement;
     tray.menu = MenuItem::with_inline_expanded(&items).into();
     tray.click = click;
+    tray.menu_open = menu_open;
     listen(cx)
         .and_then(|()| send(cx, DesktopCommand::SetTray(Some(tray))))
         .err()
@@ -1937,6 +1942,9 @@ export interface TrayOptions {
   /** Called when the icon is clicked with the primary button (on Windows,
    * Enter or Space on the icon too), with where the icon is. */
   onClick?: (event: TrayClickEvent) => void;
+  /** Runs before the tray menu opens. Call `Tray.set` before returning to
+   * update this opening. The platform does not wait for a promise. */
+  onMenuOpen?: () => void;
 }
 
 /** The app's icon in the system tray: the notification area on Windows, the

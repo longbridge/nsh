@@ -436,6 +436,10 @@ fn command(command: &mut Command, s: f32) {
             *x *= s;
             *y *= s;
         }
+        Command::ScrollBy { x, y } => {
+            *x *= s;
+            *y *= s;
+        }
         Command::ScrollToIndex { view_offset, .. } => *view_offset *= s,
         Command::ZoomTo { center, .. } => *center = center.map(|c| c * s),
         Command::OpenEditMenu { bounds, .. } => *bounds *= s,

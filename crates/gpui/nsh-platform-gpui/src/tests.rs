@@ -150,6 +150,48 @@ function App() {
 mount(App);
 "#;
 
+/// An overlay under a strip at the top of a short surface: it is taller
+/// than the room below the strip, so it shows past the surface's bottom
+/// edge when the surface is embedded in part of its window.
+const OVERLAY_PAST_THE_SURFACE: &str = r#"
+import { Overlay, mount, signal, View, type ViewRef } from "nsh";
+import { Input } from "nsh/base";
+
+function App() {
+  const text = signal("none");
+  const pressed = (name: string) => text.set(`${text()} ${name}`);
+  let anchor: ViewRef | undefined;
+  return (
+    <View style={{ flex: 1 }}>
+      <View ref={anchor} style={{ width: 60, height: 20 }} />
+      <Input autoFocus value={text()} onChange={({ value }) => text.set(value)} style={{ height: 30 }} />
+      <Overlay anchor={anchor} placement="bottom" align="start" onPressOutside={() => pressed("outside")}>
+        <View focusable={false} onPress={() => pressed("overlay")} style={{ width: 120, height: 120 }} />
+      </Overlay>
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// A host that gives its surface a 300 x 80 strip 100 points down its
+/// window, as an app's panel.
+struct PanelHost {
+    view: Entity<AppView>,
+}
+
+impl gpui::Render for PanelHost {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        use gpui::{ParentElement as _, px};
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().h(px(100.0)))
+            .child(div().w(px(300.0)).h(px(80.0)).child(self.view.clone()))
+    }
+}
+
 /// A host view around a surface that holds the window's focus itself,
 /// as an embedding app's own widgets do.
 struct Host {
@@ -348,6 +390,7 @@ fn windows(cx: &mut TestAppContext) {
     crate::surface::tests::committed_content_height_reaches_host_observers(cx);
     keys_reach_the_fields_of_a_surface_showing_a_native_component(cx);
     views_over_a_component_that_leaves_the_pointer_take_presses(cx);
+    an_embedded_surface_s_overlay_shows_past_its_edge_and_takes_presses(cx);
     a_captured_key_release_is_kept_from_the_window(cx);
     compositions_are_reported_and_hold_values_until_they_end(cx);
     menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
@@ -435,6 +478,36 @@ fn views_over_a_component_that_leaves_the_pointer_take_presses(cx: &mut TestAppC
         );
     }
     wait_for(&view, cx, "none screen");
+}
+
+/// An embedded surface's overlay shows past the surface's edge, in the
+/// window, and takes presses there; a press elsewhere in the window is
+/// outside it.
+fn an_embedded_surface_s_overlay_shows_past_its_edge_and_takes_presses(cx: &mut TestAppContext) {
+    use gpui::AppContext as _;
+    let code = nsh_bundler::compile_module("App.tsx", OVERLAY_PAST_THE_SURFACE, &[]).unwrap();
+    let (host, cx) = cx.add_window_view(|window, cx| PanelHost {
+        view: cx.new(|cx| AppView::new(inline_options(), window, cx)),
+    });
+    let view = host.read_with(cx, |host, _| host.view.clone());
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "none");
+    let (x, y) = view.read_with(cx, |view, _| view.surface().origin.get());
+    assert_eq!((x, y), (0.0, 100.0));
+    // The overlay is placed below its anchor in the window: from 20 to 140
+    // in the root view, past the surface's 80. A press at 110 is on it.
+    cx.simulate_click(
+        gpui::point(gpui::px(x + 30.0), gpui::px(y + 110.0)),
+        gpui::Modifiers::default(),
+    );
+    wait_for(&view, cx, "none overlay");
+    // Above the surface, on the host: outside the overlay.
+    cx.simulate_click(
+        gpui::point(gpui::px(x + 200.0), gpui::px(40.0)),
+        gpui::Modifiers::default(),
+    );
+    wait_for(&view, cx, "none overlay outside");
 }
 
 mod captured_keys {

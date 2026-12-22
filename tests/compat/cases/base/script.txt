@@ -2246,15 +2246,18 @@ tap id:disable
 prop label:Previous accessibilityState {}
 # `renderItem` draws every item from its state: its kind and page, the
 # current one, what takes no press, the pages an ellipsis leaves out.
+# As many pages show near either end as in the middle.
 expect previous 1 off
 expect page 1 now
 expect page 3
-expect 4-9999 hidden
+expect page 4
+expect 5-9999 hidden
 expect page 10000
 expect next 2
 tap text:page 10000
 expect page 10000 now
-expect 2-9997 hidden
+expect 2-9996 hidden
+expect page 9997
 expect next 10000 off
 expect previous 9999
 covers [nsh/base] Pagination
@@ -5038,6 +5041,33 @@ expect Rows: 80 130
 covers [props] Editor.blocks
 covers [props] Editor.renderBlock
 
+# base-editor-view-state
+tap id:case-base-editor-view-state
+# Shown before the tap: the case before has a view named `measure` too.
+expect Reports: 52-60
+# The text opens with the app's folds and its line at the top.
+tap id:measure
+expect Top: 50 Folds: 52-60
+# A new text with its own folds and line at the top.
+tap id:switch
+tap id:measure
+expect Top: 22 Folds: 22-30
+# Restoring only the folds keeps the current scroll.
+tap id:reader
+tap id:switch-bare
+tap id:measure
+expect Top: 30 Folds: 70-80
+expect Reports: 52-60 | none | 22-30 | none | 70-80
+# A new text and its line at the top, in the app's own batch after an await:
+# the line is at the top.
+tap id:reveal
+tap id:measure
+expect Top: 90 Folds: 70-80
+# An edit at the end preserves the current view.
+tap id:stale
+tap id:measure
+expect Top: 90 Folds: 70-80
+
 # base-editor-props
 tap id:case-base-editor-props
 # The first editor's text is in the app's font, its rows the app's
@@ -5273,6 +5303,13 @@ tap id:sort:name
 expect Sorted: name descending
 tap id:sort:name
 expect Sorted: cleared
+# Same definition indexes, new keys: the title and sort button move together.
+tap id:swap-columns
+absent Name
+tap text:Fruit
+expect Column: 1 1
+tap id:sort:name
+expect Sorted: name ascending
 covers [events] DataTable.onRowPress
 covers [events] DataTable.onColumnPress
 covers [props] DataTable.cellClasses
@@ -5286,6 +5323,47 @@ covers [props] DataTable.sort
 covers [props] DataTable.renderCell
 covers [events] DataTable.onSortChange
 covers [events] DataTable.onVisibleRowsChange
+
+# base-data-table-render
+tap id:case-base-data-table-render
+expect Custom action:0 go0 old
+expect fruit0
+style text:fruit0 fontFamily Menlo
+style text:fruit0 fontSize 18
+style text:fruit0 textAlign right
+absent Custom name:0 fruit0 old
+tap id:custom-action-0
+expect Pressed: action:0
+expect Selected: none
+tap text:fruit0
+expect Selected: 0:1
+tap id:toggle-render
+expect Custom name:0 fruit0 old
+tap id:toggle-render
+expect fruit0
+absent Custom name:0 fruit0 old
+tap id:reverse
+tap id:dump
+expect Dump: Name,Action / fruit0,go0
+tap id:toggle-hidden
+absent Custom action:0 go0 old
+expect fruit0
+tap id:toggle-hidden
+expect Custom action:0 go0 old
+tap id:update
+expect Custom action:0 go0 new
+expect fruit0
+tap id:jump
+expect Custom action:80 go80 new
+expect fruit80
+absent Custom name:80 fruit80 new
+tap id:custom-action-80
+expect Pressed: action:80
+tap id:top
+expect Custom action:0 go0 new
+expect fruit0
+covers [props] DataTable.columns
+covers [props] DataTable.renderCell
 
 # base-data-table-props
 tap id:case-base-data-table-props
@@ -5340,6 +5418,7 @@ covers [props] DataTable.hasMore
 tap id:case-base-data-table-rows
 # Rows and titles of the app's heights, cells in its font.
 expect apple
+expect red pear
 frame parent:parent:text:apple 0 0 120 40
 frame parent:parent:text:fig 0 40 120 40
 frame parent:text:Name 0 0 120 50
@@ -5425,12 +5504,15 @@ expect Title blank lines: true true
 expect Label blank lines: /doc true /map.png true
 expect Literal entities: /&copy; /&#35;.png &amp;
 expect Paragraph indentation: 4 true
+expect Paragraph trailing whitespace: 1 true
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
+expect Heading whitespace: heading 2 true
 expect Multiline heading: 1 heading 2 true
 expect List item blocks: 1 heading blockquote codeBlock bulletList
 expect Adjacent lists: 2 1 5
 expect Code language: codeBlock a`b hello heading
+expect Code language whitespace: Objective C true two
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
@@ -6048,6 +6130,15 @@ expect line 41
 tap id:reveal-patch
 expect Patch scrolled: 220
 expect b22
+# A card under row 39, between the row at the top of the revealed view (760)
+# and the line, is filled 100 ms after the reveal (200 points): the row at
+# the top does not move, so only aiming at the line again gets the view to
+# where the card's whole height puts it (row 40, 800 + 200, centered in
+# 100), not where the empty card did.
+tap id:reveal-late
+wait 600
+expect Late card
+expect Late scrolled: 960 1400
 covers [nsh/base] DiffView
 
 # base-rich-editor-content-size

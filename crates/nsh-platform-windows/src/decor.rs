@@ -185,7 +185,12 @@ pub(crate) fn masked(state: &ViewState) -> bool {
 pub(crate) fn mask_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brush> {
     let g = state.style.effects.as_ref()?.mask_images.first()?;
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    match gradient::paint(cx, g, w, h)? {
+    paint_brush(cx, gradient::paint(cx, g, w, h)?)
+}
+
+/// `paint` as one brush in the view's coordinates.
+fn paint_brush(cx: &DrawCx<'_>, paint: Paint) -> Option<ID2D1Brush> {
+    match paint {
         Paint::Brush(brush) => Some(brush),
         // A conic gradient's bitmap covers the box in its points.
         Paint::Bitmap(baked) => {
@@ -198,13 +203,57 @@ pub(crate) fn mask_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brus
             let image: ID2D1Image = baked.bitmap.cast().ok()?;
             // SAFETY: a COM call on the live context with a live image.
             let brush = unsafe { cx.dc.CreateImageBrush(&image, &props, None) }
-                .map_err(|err| log::debug!("decor: mask brush not made: {err}"))
+                .map_err(|err| log::debug!("decor: gradient brush not made: {err}"))
                 .ok()?;
             // SAFETY: a COM call on a live brush.
             unsafe { brush.SetTransform(&Matrix3x2::translation(baked.x, baked.y)) };
             brush.cast().ok()
         }
     }
+}
+
+/// Whether `state` paints its background inside its text's glyphs
+/// (`backgroundClip: "text"`) instead of its box.
+pub(crate) fn clips_background_to_text(state: &ViewState) -> bool {
+    state.text.is_some()
+        && state
+            .style
+            .effects
+            .as_deref()
+            .is_some_and(|e| e.background_clip_text)
+}
+
+/// The brush a `backgroundClip: "text"` view draws its glyphs with, in its
+/// coordinates: its topmost background gradient, else its background
+/// color. Direct2D fills a glyph run with one brush, so lower gradient
+/// layers do not show. `None` when the view does not clip its background
+/// to its text, or has no background.
+pub(crate) fn text_clip_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brush> {
+    if !clips_background_to_text(state) {
+        return None;
+    }
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    let gradients = state
+        .style
+        .effects
+        .as_deref()
+        .map_or(&[][..], |e| &e.background_images[..]);
+    if let Some(brush) = gradients
+        .iter()
+        .find_map(|g| paint_brush(cx, gradient::paint(cx, g, w, h)?))
+    {
+        return Some(brush);
+    }
+    let bg = state.background();
+    if bg.is_transparent() {
+        return None;
+    }
+    // Its own brush: the pass's solid brush is recolored for decorations
+    // while the glyphs draw. A text view is never faded in place
+    // (`paints_one_shape`), so the color needs no fade.
+    // SAFETY: a COM call on the live context.
+    let brush = unsafe { cx.dc.CreateSolidColorBrush(&color_f(bg), None) }.ok()?;
+    brush.cast().ok()
 }
 
 /// The brush whose alpha fades a scroll view's content at the ends of its
@@ -428,8 +477,17 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
     let radii = state.radii();
     let effects = state.style.effects.as_deref();
 
-    let bg = state.background();
-    let gradients = effects.map_or(&[][..], |e| &e.background_images[..]);
+    // `backgroundClip: "text"`: the text draws the fills in its glyphs.
+    let clip_text = clips_background_to_text(state);
+    let bg = if clip_text {
+        Color::TRANSPARENT
+    } else {
+        state.background()
+    };
+    let gradients = match effects {
+        Some(e) if !clip_text => &e.background_images[..],
+        _ => &[][..],
+    };
     let fills = usize::from(!bg.is_transparent()) + gradients.len();
     if fills > 0 {
         let mut shape = BoxShape::new(w, h, radii, under_border(state, radii, cx.scale));

@@ -1024,7 +1024,21 @@ impl Listbox {
 /// changing (the list opening or closing, the focus moving) ends the
 /// string, as the components then start typeahead again.
 pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
+    bind_typeahead_when(active, || When::NotEditing, typed);
+}
+
+/// [`bind_typeahead`] taking the characters (and Space while a string is
+/// being typed) as `when` says: [`When::Always`] while a text input
+/// outside the list keeps editing under a list that takes its keys (a
+/// menu the pointer opened over a field), [`When::NotEditing`] otherwise.
+/// What `when` reads changing binds them again, with the string kept.
+pub(crate) fn bind_typeahead_when(
+    active: impl Fn() -> bool + 'static,
+    when: impl Fn() -> When + 'static,
+    typed: Rc<dyn Fn(char)>,
+) {
     let active = Rc::new(active);
+    let when = computed(when);
     let typing = signal(false);
     let pause = stored(None::<Spawned<()>>);
     {
@@ -1062,6 +1076,7 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
             let took = took.clone();
             on_key_char(
                 KeyOptions {
+                    when: when.get(),
                     repeat: false,
                     ..Default::default()
                 },
@@ -1081,7 +1096,7 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
         on_key_with(
             "space",
             KeyOptions {
-                when: When::NotEditing,
+                when: when.get(),
                 repeat: false,
                 // Over the focused control's press (a trigger's, an
                 // item's) and over the Space the components bind
@@ -1328,12 +1343,44 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         move || field.is_some() && lb.searchable.get() && crate::terminal::is_terminal(),
         crate::terminal::rule_line,
     );
+    // The other platforms' rows tell no width either: a row of no height,
+    // styled as an item and holding the widest title, does. A popup whose
+    // width is `auto()` is then as wide as that title; one of a set width
+    // (the trigger's, by default) wraps it out of sight.
+    let sizer = (!is_terminal() && !sheet).then(|| {
+        // The longest title by characters: no text shaped per item, so a
+        // list of thousands costs no frame.
+        let title = move || {
+            lb.items.with(|items| {
+                items
+                    .iter()
+                    .max_by_key(|i| i.title.chars().count())
+                    .map(|i| i.title.clone())
+                    .unwrap_or_default()
+            })
+        };
+        view()
+            .flex_col()
+            .h(px(0.0))
+            .overflow_hidden()
+            .accessible(false)
+            .accessibility_elements_hidden(true)
+            .child(
+                view()
+                    .flex_shrink(0.0)
+                    .app_class(parts.item_class)
+                    .inline_style(move || parts.item_style.get())
+                    .child(text(title)),
+            )
+            .into_element()
+    });
     let mut content = vec![
         search.into_element(),
         rule.into_element(),
         list.into_element(),
         empty.into_element(),
     ];
+    content.extend(sizer);
     if let Some(footer) = parts.footer {
         let part = when(
             move || footer.content.with(Option::is_some),

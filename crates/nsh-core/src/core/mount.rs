@@ -872,6 +872,47 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Queues input `key` for an `onContentSizeChange` check in this commit
+    /// when layout was skipped.
+    pub(super) fn queue_input_content_size(&mut self, key: Key) {
+        let node = &self.nodes[key as usize];
+        if node.events.contains(EventKind::ContentSizeChange) {
+            let id = node.id;
+            if !self.input_content_changed.contains(&id) {
+                self.input_content_changed.push(id);
+            }
+        }
+    }
+
+    /// Reports `onContentSizeChange` for inputs whose text or composition
+    /// changed without triggering a relayout.
+    pub(super) fn flush_input_content_sizes(&mut self) {
+        if self.input_content_changed.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.input_content_changed);
+        for &id in &pending {
+            let Ok(key) = self.key(id) else {
+                continue;
+            };
+            let node = &self.nodes[key as usize];
+            if !node.created
+                || !node.events.contains(EventKind::ContentSizeChange)
+                || self.displays_none(key)
+            {
+                continue;
+            }
+            let Some(content) = node.input.as_ref().and_then(|i| i.content) else {
+                continue;
+            };
+            self.report_content_size(key, content.size.width.0);
+        }
+        pending.clear();
+        if self.input_content_changed.is_empty() {
+            self.input_content_changed = pending;
+        }
+    }
+
     /// `onContentSizeChange` of input `key` if the size of its value (at the
     /// content box's width when multiline) changed. An empty input reports
     /// an empty line, as React Native does, though it is measured (sized)

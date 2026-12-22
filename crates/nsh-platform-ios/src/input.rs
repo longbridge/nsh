@@ -12,8 +12,8 @@ use std::{
 
 use nsh_core::{
     AutoCapitalize, AutoFill, Bounds, Color, EditAction, EventKind, EventPayload, InputConfig,
-    KeyboardAppearance, KeyboardType, NodeId, PayloadValue, Points, ReturnKeyType, SubmitBehavior,
-    TextAlign,
+    KeyboardAppearance, KeyboardType, NodeId, PayloadValue, Points, ResolvedTextStyle,
+    ReturnKeyType, SubmitBehavior, TextAlign,
     element::PropEnum,
     geometry::{point, px, size},
     text_edit::clip_chars,
@@ -32,12 +32,14 @@ use objc2_foundation::{
 };
 use objc2_ui_kit::{
     NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName,
-    NSObjectUIAccessibility, NSTextAlignment, UIAccessibilityIdentification, UIColor, UIControl,
-    UIControlEvents, UIEdgeInsets, UIKeyCommand, UIKeyboardAppearance, UIKeyboardType, UILabel,
-    UIPress, UIPressesEvent, UIResponder, UIReturnKeyType, UITextAutocapitalizationType,
-    UITextAutocorrectionType, UITextField, UITextInlinePredictionType, UITextInput, UITextRange,
-    UITextSelectionRect, UITextSmartDashesType, UITextSmartQuotesType, UITextSpellCheckingType,
-    UITextView, UIView, UIViewAutoresizing,
+    NSMutableParagraphStyle, NSObjectUIAccessibility, NSParagraphStyle,
+    NSParagraphStyleAttributeName, NSTextAlignment, UIAccessibilityIdentification, UIColor,
+    UIControl, UIControlEvents, UIEdgeInsets, UIFont, UIKeyCommand, UIKeyboardAppearance,
+    UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder, UIReturnKeyType,
+    UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
+    UITextInlinePredictionType, UITextInput, UITextRange, UITextSelectionRect,
+    UITextSmartDashesType, UITextSmartQuotesType, UITextSpellCheckingType, UITextView, UIView,
+    UIViewAutoresizing,
 };
 
 use crate::{target::EventTarget, text};
@@ -2049,8 +2051,11 @@ pub(crate) struct Input {
     /// progress: setting it then would end the input method's session and
     /// commit what it composes, so it waits for the composition to end.
     pending: Option<(String, u32)>,
-    /// Last locale and explicit kerning setting applied to the active editor.
-    applied_attributes: Option<(Option<nsh_core::platform::Locale>, bool)>,
+    /// Last locale, explicit kerning setting and text area lines applied to
+    /// the active editor.
+    applied_attributes: Option<(Option<nsh_core::platform::Locale>, bool, AreaLines)>,
+    /// How the text area lays out its lines (a field: unused).
+    lines: AreaLines,
     /// An attribute update arrived during an IME composition and waits until the
     /// composition ends before touching editor attributes or text storage.
     pending_attributes: bool,
@@ -2082,6 +2087,7 @@ impl Input {
             composition: None,
             pending: None,
             applied_attributes: None,
+            lines: AreaLines::default(),
             pending_attributes: false,
             pending_font: false,
             pending_reload: false,
@@ -2274,6 +2280,11 @@ impl Input {
             }
         }
         let font = text::ui_font(&config.style);
+        let lines = match &self.config {
+            _ if !config.multiline => AreaLines::default(),
+            Some(old) if old.multiline && old.style == config.style => self.lines,
+            _ => AreaLines::new(&config.style, &font),
+        };
         let feature_font = self.pending_font
             || config.style.font_feature_settings != Default::default()
             || self
@@ -2283,13 +2294,7 @@ impl Input {
         self.pending_font = feature_font
             && (self.composition.is_some() || marked_text(self.editor_view()).is_some());
         let color = ui_color(config.style.color);
-        let align = match config.align {
-            // Natural follows the editor's (mirrored) direction.
-            TextAlign::Auto => NSTextAlignment::Natural,
-            TextAlign::Left | TextAlign::Justify => NSTextAlignment::Left,
-            TextAlign::Center => NSTextAlignment::Center,
-            TextAlign::Right => NSTextAlignment::Right,
-        };
+        let align = text_alignment(config.align);
         // UIKit tints the caret and the selection with one color. It also
         // draws an input method's marked range and a caret of its own in
         // the tint while composing, whatever `caretRectForPosition:` says:
@@ -2315,7 +2320,7 @@ impl Input {
                 field.setEnabled(config.editable);
                 // SAFETY: a plain setter; `None` restores the default.
                 unsafe { field.setTintColor(tint.as_deref()) };
-                field.setAttributedPlaceholder(Some(&placeholder_attributed(&config, &font)));
+                field.setAttributedPlaceholder(Some(&placeholder_attributed(&config, &font, None)));
                 traits(field.as_ref(), &config);
                 field.ivars().max_length.set(config.max_length);
                 field.ivars().caret_hidden.set(config.caret_hidden);
@@ -2360,8 +2365,13 @@ impl Input {
                     ));
                 }
                 placeholder.setNumberOfLines(0);
-                placeholder.setAttributedText(Some(&placeholder_attributed(&config, &font)));
-                placeholder.setTextAlignment(align);
+                // At the text's lines, as its words would be laid out (the
+                // paragraph style carries the alignment).
+                placeholder.setAttributedText(Some(&placeholder_attributed(
+                    &config,
+                    &font,
+                    Some(&paragraph(lines, align)),
+                )));
                 traits(view.as_ref(), &config);
                 view.ivars().max_length.set(config.max_length);
                 view.ivars().caret_hidden.set(config.caret_hidden);
@@ -2390,6 +2400,11 @@ impl Input {
         let auto_focus = config.auto_focus;
         let reports = config.report_scroll;
         self.config = Some(config);
+        if lines != self.lines {
+            self.lines = lines;
+            // The text container's insets.
+            self.set_content(self.content);
+        }
         // Font setters may reset attributes even when the settings stayed
         // the same. Reapply them to opted-in inputs.
         self.sync_text_attributes(feature_font);
@@ -2529,7 +2544,7 @@ impl Input {
             return;
         };
         let kern_off = input_kern_off(config);
-        let attributes = (config.locale, kern_off);
+        let attributes = (config.locale, kern_off, self.lines);
         if !force && !self.pending_font && self.applied_attributes == Some(attributes) {
             self.pending_attributes = false;
             return;
@@ -2552,11 +2567,16 @@ impl Input {
                 self.select(start, end);
             }
         }
-        let kern =
-            (kern_off || self.applied_attributes.is_some_and(|(_, off)| off)).then_some(kern_off);
+        let kern = (kern_off || self.applied_attributes.is_some_and(|(_, off, _)| off))
+            .then_some(kern_off);
         match &self.editor {
             Editor::Line(field) => apply_field_attributes(field, config, kern),
-            Editor::Area { view, .. } => apply_text_view_attributes(view, config.locale, kern),
+            Editor::Area { view, .. } => apply_text_view_attributes(
+                view,
+                config.locale,
+                kern,
+                &paragraph(self.lines, text_alignment(config.align)),
+            ),
         }
         self.applied_attributes = Some(attributes);
         self.pending_attributes = false;
@@ -2624,10 +2644,12 @@ impl Input {
                         content.size.height.0 as CGFloat,
                     ),
                 ));
+                // [`AreaLines`]' space above the first line and below the
+                // last.
                 view.setTextContainerInset(UIEdgeInsets {
-                    top: 0.0,
+                    top: self.lines.top,
                     left: 0.0,
-                    bottom: 0.0,
+                    bottom: self.lines.bottom,
                     right: 0.0,
                 });
             }
@@ -2652,7 +2674,7 @@ impl Input {
         placeholder.sizeToFit();
         let size = placeholder.frame().size;
         placeholder.setFrame(CGRect::new(
-            CGPoint::new(0.0, 0.0),
+            CGPoint::new(0.0, self.lines.top),
             CGSize::new(width, size.height),
         ));
     }
@@ -2957,17 +2979,129 @@ fn apply_field_attributes(field: &UITextField, config: &InputConfig, kern: Optio
     }
 }
 
-/// Applies locale and explicit kerning to a multiline `UITextView`'s typing attributes and
-/// existing `textStorage`. Caller must ensure no IME marked text is active.
+/// How a text area lays out its lines: as tall as the core measures the
+/// input (its first line, then each next one a pitch below), which sizes an
+/// input as tall as its text. TextKit's own lines are the font's unrounded
+/// line height (19.09 pt for the 16 pt system font, where CoreText's is 19)
+/// and never take `lineHeight`: the text outgrew such a box by a point at
+/// one line, so it scrolled and bounced under a swipe, and a taller
+/// `lineHeight` left the text packed at the top of its box.
+///
+/// Each line is as tall as the core's first: a fragment of the paragraph's
+/// minimum and maximum line height, and the font's leading that TextKit
+/// adds below it, taken off rounded up so that the line is never taller
+/// than the core's (the text view rounds its content size up). At a
+/// `lineHeight`, the core steps the lines after the first of a font with a
+/// leading (Times New Roman) that much further apart; TextKit's lines stay
+/// that much closer, as spacing between them would also go under an empty
+/// text view's line and make it outgrow its box.
+///
+/// TextKit sets the glyphs on the bottom of their fragment, where the core
+/// centers them in their line: the text container's `top` (negative) lifts
+/// them by half the line's space over the font's (the text view's content
+/// size leaves a negative inset out), and `bottom` is what the core's first
+/// line has over its pitch. A `lineHeight` below the font's clips the
+/// glyphs at the top, as AppKit's text view does, where the core centers
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct AreaLines {
+    /// A line fragment's height.
+    fragment: CGFloat,
+    /// The text container's inset above the first line.
+    top: CGFloat,
+    /// The text container's inset below the last line.
+    bottom: CGFloat,
+}
+
+impl AreaLines {
+    /// Lines of `style`, whose font is `font`.
+    fn new(style: &ResolvedTextStyle, font: &UIFont) -> AreaLines {
+        use nsh_core::{AttributedText, TextEngine as _};
+
+        // Measured as the core measures the input, so that they agree for
+        // any font: CoreText steps the lines of some (Helvetica: 20 pt at
+        // 16 pt) further apart than their ascender and descender.
+        let engine = text::CoreTextEngine::default();
+        let height = |value: &str, style: ResolvedTextStyle| {
+            let mut text = AttributedText::default();
+            text.push(value, style);
+            engine.measure(&engine.prepare(&text), None).height.0 as CGFloat
+        };
+        let first = height("A", *style);
+        let pitch = height("A\nA", *style) - first;
+        let natural = height(
+            "A",
+            ResolvedTextStyle {
+                line_height: Points::ZERO,
+                line_height_multiple: 0.0,
+                ..*style
+            },
+        );
+        let line = first.min(pitch);
+        let lift = ((line - natural) / 2.0).max(0.0);
+        // SAFETY: a plain getter of a valid font.
+        let leading = unsafe { font.leading() }.ceil();
+        AreaLines {
+            fragment: line - leading,
+            top: -lift,
+            bottom: first - line,
+        }
+    }
+}
+
+/// A text area's paragraph style: its alignment and [`AreaLines`].
+fn paragraph(lines: AreaLines, align: NSTextAlignment) -> Retained<NSParagraphStyle> {
+    let style = NSMutableParagraphStyle::new();
+    style.setAlignment(align);
+    style.setMinimumLineHeight(lines.fragment);
+    style.setMaximumLineHeight(lines.fragment);
+    Retained::into_super(style)
+}
+
+fn text_alignment(align: TextAlign) -> NSTextAlignment {
+    match align {
+        // Natural follows the editor's (mirrored) direction.
+        TextAlign::Auto => NSTextAlignment::Natural,
+        TextAlign::Left | TextAlign::Justify => NSTextAlignment::Left,
+        TextAlign::Center => NSTextAlignment::Center,
+        TextAlign::Right => NSTextAlignment::Right,
+    }
+}
+
+/// Applies locale, explicit kerning and `paragraph` to a multiline
+/// `UITextView`'s typing attributes and existing `textStorage`. Caller must
+/// ensure no IME marked text is active.
 fn apply_text_view_attributes(
     view: &UITextView,
     locale: Option<nsh_core::platform::Locale>,
     kern: Option<bool>,
+    paragraph: &NSParagraphStyle,
 ) {
     let key = language_attr_key();
     let wanted = locale.map(|l| NSString::from_str(l.as_str()));
     let storage = view.textStorage();
     let len = storage.length();
+    if len > 0 {
+        let range = NSRange::new(0, len);
+        let mut effective = NSRange::new(0, 0);
+        // SAFETY: `range` is within storage bounds; the paragraph style
+        // attribute takes an `NSParagraphStyle`.
+        unsafe {
+            let current = storage.attribute_atIndex_longestEffectiveRange_inRange(
+                NSParagraphStyleAttributeName,
+                0,
+                &mut effective,
+                range,
+            );
+            let same = current
+                .as_deref()
+                .and_then(|current| current.downcast_ref::<NSParagraphStyle>())
+                .is_some_and(|current| current == paragraph);
+            if effective != range || !same {
+                storage.addAttribute_value_range(NSParagraphStyleAttributeName, paragraph, range);
+            }
+        }
+    }
     if len > 0 && !attributed_matches_language(&storage, &key, wanted.as_deref()) {
         let range = NSRange::new(0, len);
         // SAFETY: `range` is within storage bounds; `key` is `NSLanguage`.
@@ -2994,6 +3128,7 @@ fn apply_text_view_attributes(
         if let Some(off) = kern {
             set_kern_attribute(&typing, off);
         }
+        typing.insert(NSParagraphStyleAttributeName, paragraph);
         view.setTypingAttributes(&typing);
     }
 }
@@ -3036,6 +3171,7 @@ fn set_storage_kern(storage: &NSMutableAttributedString, range: NSRange, off: bo
 fn placeholder_attributed(
     config: &InputConfig,
     font: &objc2_ui_kit::UIFont,
+    paragraph: Option<&NSParagraphStyle>,
 ) -> Retained<NSAttributedString> {
     let color = config
         .placeholder_color
@@ -3047,6 +3183,9 @@ fn placeholder_attributed(
     unsafe {
         attributes.insert(NSFontAttributeName, font);
         attributes.insert(NSForegroundColorAttributeName, &color);
+        if let Some(paragraph) = paragraph {
+            attributes.insert(NSParagraphStyleAttributeName, paragraph);
+        }
         if input_kern_off(config) {
             set_kern_attribute(&attributes, true);
         }
@@ -3755,5 +3894,141 @@ mod tests {
             wrapped.size.height > content_first.size.height,
             "{wrapped:?}"
         );
+    }
+
+    /// A text area's text is as tall as the core measures it, which is the
+    /// box an input as tall as its text gets, in fonts whose lines CoreText
+    /// steps by their ascender and descender (the system font: TextKit's own
+    /// unrounded pitch made one line a point taller, so it scrolled and
+    /// bounced under a swipe), by more (Helvetica) and with a leading (Times
+    /// New Roman), empty, and at a `lineHeight`, which TextKit did not take.
+    /// Never taller: where the core steps the lines after the first further
+    /// apart (Times New Roman at a `lineHeight`), they stay as tall as the
+    /// first.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_area_lays_its_lines_out_as_the_core_measures_them() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            AttributedText, FontFamily, MountBatch, TextEngine,
+            prelude::{IntoElement, component, view},
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the input and its views are made, used and dropped on this
+        // test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = EventTarget::new(
+            mtm,
+            engine.control(),
+            shared.clone(),
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+        let text_engine = crate::text::CoreTextEngine::default();
+        let width = 240.0;
+
+        let mut laid = Vec::new();
+        for family in [None, Some("Helvetica"), Some("Times New Roman")] {
+            for line_height in [0.0, 28.0] {
+                for value in ["", "Ask anything", "One\nTwo\nThree"] {
+                    let style = ResolvedTextStyle {
+                        font_size: Points(16.0),
+                        line_height: Points(line_height),
+                        font_family: family.map(FontFamily::new),
+                        ..Default::default()
+                    };
+                    laid.push((family, line_height, value, style));
+                }
+            }
+        }
+        let laid: Vec<_> = laid
+            .into_iter()
+            .map(|(family, line_height, value, style)| {
+                let mut text = AttributedText::default();
+                // An empty input measures as a line (`mount.rs`).
+                text.push(if value.is_empty() { " " } else { value }, style);
+                let measure = |text: &AttributedText| {
+                    text_engine
+                        .measure(&text_engine.prepare(text), Some(Points(width)))
+                        .height
+                        .0 as CGFloat
+                };
+                let measured = measure(&text);
+                let mut line = AttributedText::default();
+                line.push(" ", style);
+                // Lines as tall as the core's first, never further apart
+                // than the core's.
+                let lines = value.split('\n').count() as CGFloat;
+                let expected = measured.min(lines * measure(&line));
+
+                let mut config = InputConfig::default();
+                config.multiline = true;
+                config.style = style;
+                let mut input = Input::new(mtm, 6, &target);
+                input.configure(config, &target, mtm);
+                let Editor::Area { view, .. } = &input.editor else {
+                    panic!("a multiline input has a text area");
+                };
+                let view = view.clone();
+                // Its selection callbacks reach for the main thread's
+                // mounter, which this test has none of.
+                // SAFETY: `None` clears the delegate.
+                unsafe { view.setDelegate(None) };
+                // Replacing other text, as an input cleared after a send:
+                // an empty text view's line is its typing attributes'.
+                input.set_value("Earlier\ntext", 0);
+                input.set_value(value, 0);
+                input.set_content(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(width), px(measured as f32)),
+                ));
+                view.layoutIfNeeded();
+                let content = view.contentSize().height;
+                drop(input);
+                (family, line_height, value, measured, expected, content)
+            })
+            .collect();
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop(target);
+        drop(engine);
+        if let Ok(bound) = Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        let off: Vec<_> = laid
+            .iter()
+            .filter(|(.., expected, content)| (content - expected).abs() >= 0.5)
+            .map(
+                |(family, line_height, value, measured, expected, content)| {
+                    format!(
+                        "{value:?} in {family:?} at lineHeight {line_height}: the text view's \
+                     text is {content} tall, not {expected} (the core measured {measured})"
+                    )
+                },
+            )
+            .collect();
+        assert!(off.is_empty(), "{off:#?}");
     }
 }

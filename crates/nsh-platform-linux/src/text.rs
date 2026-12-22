@@ -818,6 +818,8 @@ pub(crate) struct FontRendering {
     pub(crate) antialias: pangocairo::cairo::Antialias,
     /// Hinted metrics with whole-pixel glyph positions (in layout too).
     pub(crate) hint_metrics: bool,
+    /// Whether these choices came from `gtk-font-rendering=manual`.
+    pub(crate) manual: bool,
 }
 
 impl Default for FontRendering {
@@ -828,8 +830,53 @@ impl Default for FontRendering {
             hint_style: pangocairo::cairo::HintStyle::Slight,
             antialias: pangocairo::cairo::Antialias::Gray,
             hint_metrics: false,
+            manual: false,
         }
     }
+}
+
+/// Whether OpenType CFF fonts should be drawn unhinted to avoid FreeType's
+/// Adobe CFF stem hinter pushing horizontal strokes outside the unhinted
+/// `ink_rect` used by GTK 4's GPU glyph atlas (#7295). Only applies under
+/// NSH's automatic defaults when metrics are unhinted.
+fn should_unhint_cff_draw(rendering: FontRendering) -> bool {
+    !rendering.manual
+        && !rendering.hint_metrics
+        && rendering.hint_style != pangocairo::cairo::HintStyle::None
+}
+
+/// Returns `true` when an SFNT or TTC header declares OpenType CFF outlines
+/// (`OTTO`). Reads at most 20 bytes.
+fn is_cff_sfnt<R: std::io::Read + std::io::Seek>(mut r: R) -> bool {
+    use std::io::SeekFrom;
+    let mut magic = [0u8; 4];
+    if r.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    if &magic == b"OTTO" {
+        return true;
+    }
+    if &magic != b"ttcf" {
+        return false;
+    }
+    let mut header = [0u8; 12];
+    if r.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let num_fonts = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    if num_fonts == 0 {
+        return false;
+    }
+    let off0 = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    if r.seek(SeekFrom::Start(u64::from(off0))).is_err() {
+        return false;
+    }
+    let mut face_magic = [0u8; 4];
+    r.read_exact(&mut face_magic).is_ok() && &face_magic == b"OTTO"
+}
+
+fn is_cff_font_file(path: &str) -> bool {
+    std::fs::File::open(path).is_ok_and(is_cff_sfnt)
 }
 
 static FONT_RENDERING: Mutex<Option<FontRendering>> = Mutex::new(None);
@@ -863,6 +910,7 @@ fn font_rendering_from(settings: &gtk::Settings) -> FontRendering {
     if !manual {
         return rendering;
     }
+    rendering.manual = true;
     if settings.property::<i32>("gtk-xft-hinting") == 0 {
         rendering.hint_style = HintStyle::None;
     } else if let Some(style) = settings.property::<Option<String>>("gtk-xft-hintstyle") {
@@ -2400,11 +2448,30 @@ fn font_file(data: &[u8]) -> std::io::Result<PathBuf> {
 /// Fonts of the main thread, loaded from GTK's font map.
 struct MainFonts {
     context: pango::Context,
+    /// Unhinted context on the same font map for drawing OpenType CFF fonts
+    /// under automatic unhinted metrics ([`should_unhint_cff_draw`]).
+    unhinted_context: Option<pango::Context>,
     fonts: FxHashMap<Arc<str>, Option<pango::Font>>,
     /// A context per font file, see [`single_file_font_map`].
     files_contexts: FxHashMap<Box<str>, Option<pango::Context>>,
+    /// Cached CFF header checks keyed by font file path.
+    cff_files: FxHashMap<Box<str>, bool>,
     /// How many of [`FONT_FILES`] were added to the font map.
     files: usize,
+}
+
+impl MainFonts {
+    fn is_cff(&mut self, path: &str) -> bool {
+        if let Some(&cached) = self.cff_files.get(path) {
+            return cached;
+        }
+        let cff = is_cff_font_file(path);
+        if self.cff_files.len() >= 256 {
+            self.cff_files.clear();
+        }
+        self.cff_files.insert(path.into(), cff);
+        cff
+    }
 }
 
 thread_local! {
@@ -2422,11 +2489,27 @@ fn should_use_single_file_map(expected_file: &str, resolved_file: Option<&str>) 
 /// The main thread's font for a description the engine laid text out with.
 fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
     MAIN_FONTS.with_borrow_mut(|fonts| {
-        let fonts = fonts.get_or_insert_with(|| MainFonts {
-            context: context(&pangocairo::FontMap::default(), font_rendering(), true),
-            fonts: FxHashMap::default(),
-            files_contexts: FxHashMap::default(),
-            files: 0,
+        let fonts = fonts.get_or_insert_with(|| {
+            let rendering = font_rendering();
+            let map = pangocairo::FontMap::default();
+            let unhinted_context = should_unhint_cff_draw(rendering).then(|| {
+                context(
+                    &map,
+                    FontRendering {
+                        hint_style: pangocairo::cairo::HintStyle::None,
+                        ..rendering
+                    },
+                    true,
+                )
+            });
+            MainFonts {
+                context: context(&map, rendering, true),
+                unhinted_context,
+                fonts: FxHashMap::default(),
+                files_contexts: FxHashMap::default(),
+                cff_files: FxHashMap::default(),
+                files: 0,
+            }
         });
         if let Some(font) = fonts.fonts.get(desc) {
             return font.clone();
@@ -2440,6 +2523,9 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
             }
             fonts.files = files.len();
             fonts.context.changed();
+            if let Some(unhinted) = &fonts.unhinted_context {
+                unhinted.changed();
+            }
         }
         drop(files);
         let (description, file) = desc.split_once('\n').unwrap_or((desc, ""));
@@ -2448,19 +2534,42 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
             .context
             .font_map()
             .and_then(|map| map.load_font(&fonts.context, &description));
-        let font = if should_use_single_file_map(
-            file,
-            default_font.as_ref().and_then(font_file_of).as_deref(),
-        ) {
+        let resolved_file = default_font.as_ref().and_then(font_file_of);
+        let use_single_file = should_use_single_file_map(file, resolved_file.as_deref());
+        let effective_file = if use_single_file {
+            file
+        } else {
+            resolved_file.as_deref().unwrap_or("")
+        };
+        let use_unhinted = fonts.unhinted_context.is_some()
+            && !effective_file.is_empty()
+            && fonts.is_cff(effective_file);
+        let font = if use_single_file {
             if fonts.files_contexts.len() >= 64 {
                 fonts.files_contexts.clear();
             }
+            let rendering = font_rendering();
+            let effective_rendering = if use_unhinted {
+                FontRendering {
+                    hint_style: pangocairo::cairo::HintStyle::None,
+                    ..rendering
+                }
+            } else {
+                rendering
+            };
             let file_context = fonts.files_contexts.entry(file.into()).or_insert_with(|| {
-                single_file_font_map(file).map(|map| context(&map, font_rendering(), true))
+                single_file_font_map(file).map(|map| context(&map, effective_rendering, true))
             });
             file_context
                 .as_ref()
                 .and_then(|c| c.font_map()?.load_font(c, &description))
+                .or(default_font)
+        } else if use_unhinted {
+            fonts
+                .unhinted_context
+                .as_ref()
+                .and_then(|c| c.font_map()?.load_font(c, &description))
+                .filter(|f| font_file_of(f).as_deref() == Some(effective_file))
                 .or(default_font)
         } else {
             default_font
@@ -2486,6 +2595,9 @@ pub(crate) struct DrawnText {
     pub(crate) layout: TextLayout,
     /// The render node, built on first draw.
     node: OnceCell<Option<gsk::RenderNode>>,
+    /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`,
+    /// built on first draw.
+    mask: OnceCell<Option<gsk::RenderNode>>,
     /// Selection geometry reused across redraws, including selectable views.
     selection_rects: RefCell<Vec<Bounds<Points>>>,
     /// The selection of selectable text, kept across new content.
@@ -2523,6 +2635,7 @@ pub(crate) fn set(
         content,
         layout: layout.clone(),
         node: OnceCell::new(),
+        mask: OnceCell::new(),
         selection_rects: RefCell::new(Vec::new()),
         selection,
     });
@@ -2576,6 +2689,35 @@ pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
         let offset = s.style.underline_offset.map_or(font, |o| o.0);
         most.max(offset.max(0.0) + thickness)
     })
+}
+
+/// Paints the view's background (`paint`) inside its text's glyphs only,
+/// as CSS `background-clip: text` does.
+pub(crate) fn draw_clipped_background(
+    snapshot: &gtk::Snapshot,
+    state: &ViewState,
+    paint: impl FnOnce(&gtk::Snapshot),
+) {
+    let Some(drawn) = &state.text else { return };
+    let mask = drawn.mask.get_or_init(|| {
+        let layout = drawn.layout.downcast::<LinuxLayout>()?;
+        // The glyphs' coverage, whatever their color: the usual
+        // `color: transparent` would leave nothing of them.
+        let mut text = (*drawn.text).clone();
+        text.shadow = None;
+        for span in &mut text.spans {
+            span.style.color = nsh_core::Color(0x000000ff);
+        }
+        build(&text, layout, drawn.content)
+    });
+    if let Some(mask) = mask {
+        // The mask first, then what it masks.
+        snapshot.push_mask(gsk::MaskMode::Alpha);
+        snapshot.append_node(mask);
+        snapshot.pop();
+        paint(snapshot);
+        snapshot.pop();
+    }
 }
 
 pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
@@ -4668,6 +4810,91 @@ mod tests {
         });
     }
 
+    /// `backgroundClip: "text"` paints the gradient inside the glyphs of a
+    /// transparent text, and nothing of the box around them.
+    #[test]
+    fn background_clip_text_fills_only_the_glyphs() {
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            let window = gtk::Window::new();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.surface().is_some()));
+            let view = NshView::new(1, nsh_core::ViewKind::Text);
+            window.set_child(Some(&view));
+            let style = ResolvedTextStyle {
+                font_size: Points(40.0),
+                color: nsh_core::Color(0),
+                ..ResolvedTextStyle::default()
+            };
+            let t = text(&[("MW", style)]);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            // Room around the text, which must stay clear.
+            let content = Bounds::new(nsh_core::geometry::point(Points(10.0), Points(10.0)), size);
+            set(&view, &Arc::new(t), &layout, content);
+            let (w, h) = (size.width.0 + 20.0, size.height.0 + 20.0);
+            let draw = |clip: bool| {
+                let mut s = nsh_core::Style::default();
+                s.set(
+                    "backgroundImage",
+                    nsh_core::StyleValue::Str("linear-gradient(#00ff00, #00ff00)"),
+                )
+                .unwrap();
+                if clip {
+                    s.set("backgroundClip", nsh_core::StyleValue::Str("text"))
+                        .unwrap();
+                }
+                {
+                    let mut state = view.state_mut();
+                    state.style = Box::new(s.view);
+                    state.frame = crate::gtk_test::frame(0.0, 0.0, w, h);
+                }
+                let snapshot = gtk::Snapshot::new();
+                view.draw(&snapshot);
+                let renderer = gsk::CairoRenderer::new().upcast::<gsk::Renderer>();
+                renderer.realize(window.surface().as_ref()).unwrap();
+                let bounds = gtk::graphene::Rect::new(0.0, 0.0, w.ceil(), h.ceil());
+                let texture = renderer.render_texture(snapshot.to_node().unwrap(), Some(&bounds));
+                renderer.unrealize();
+                let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
+                downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                let (bytes, stride) = downloader.download_bytes();
+                (
+                    bytes.to_vec(),
+                    stride,
+                    texture.width() as usize,
+                    texture.height() as usize,
+                )
+            };
+            // Unclipped, the gradient fills the whole box.
+            let (box_bytes, ..) = draw(false);
+            assert_eq!(&box_bytes[..4], &[0, 255, 0, 255]);
+            let (bytes, stride, tw, th) = draw(true);
+            let px = |x: usize, y: usize| &bytes[y * stride + x * 4..][..4];
+            // The box's corner, outside every glyph, is untouched.
+            assert_eq!(px(0, 0), &[0, 0, 0, 0]);
+            assert_eq!(px(tw - 1, th - 1), &[0, 0, 0, 0]);
+            let mut green = 0;
+            for y in 0..th {
+                for x in 0..tw {
+                    let [r, g, b, a] = <[u8; 4]>::try_from(px(x, y)).unwrap();
+                    // Only the gradient's color shows, at the glyphs' coverage.
+                    assert_eq!((r, b), (0, 0), "at {x},{y}");
+                    assert_eq!(g, a, "at {x},{y}");
+                    if a == 255 {
+                        green += 1;
+                    }
+                }
+            }
+            // Solid glyph insides take the gradient's color.
+            assert!(green > 50, "{green} glyph pixels");
+            // And far from all of the box.
+            assert!(green < tw * th / 2, "{green} of {}", tw * th);
+            window.destroy();
+        });
+    }
+
     /// Nothing of a hidden run is drawn: not its color emoji, its
     /// decorations or its shadow.
     #[test]
@@ -5507,6 +5734,7 @@ mod font_rendering_tests {
         let manual = FontRendering {
             hint_style: HintStyle::Full,
             hint_metrics: true,
+            manual: true,
             ..default
         };
         let layout = font_options(manual, false).unwrap();
@@ -5515,5 +5743,90 @@ mod font_rendering_tests {
         let font_map = pangocairo::FontMap::new();
         assert!(context(&font_map, manual, false).is_round_glyph_positions());
         assert!(!context(&font_map, default, false).is_round_glyph_positions());
+    }
+
+    #[test]
+    fn cff_unhinted_draw_gates_on_automatic_unhinted_metrics() {
+        let default = FontRendering::default();
+        assert!(should_unhint_cff_draw(default));
+        assert!(!should_unhint_cff_draw(FontRendering {
+            hint_metrics: true,
+            ..default
+        }));
+        assert!(!should_unhint_cff_draw(FontRendering {
+            hint_style: HintStyle::None,
+            ..default
+        }));
+        assert!(!should_unhint_cff_draw(FontRendering {
+            manual: true,
+            ..default
+        }));
+    }
+
+    #[test]
+    fn is_cff_sfnt_detects_otf_and_ttc_headers() {
+        use std::io::Cursor;
+
+        assert!(is_cff_sfnt(Cursor::new(b"OTTO\x00\x01\x00\x00")));
+        assert!(!is_cff_sfnt(Cursor::new(b"\x00\x01\x00\x00\x00\x0c")));
+        assert!(!is_cff_sfnt(Cursor::new(b"true\x00\x01\x00\x00")));
+        assert!(!is_cff_sfnt(Cursor::new(b"")));
+        assert!(!is_cff_sfnt(Cursor::new(b"OT")));
+
+        let make_ttc = |num_fonts: u32, face_magic: &[u8; 4]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"ttcf");
+            buf.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+            buf.extend_from_slice(&num_fonts.to_be_bytes());
+            buf.extend_from_slice(&16_u32.to_be_bytes());
+            buf.extend_from_slice(face_magic);
+            buf
+        };
+        assert!(is_cff_sfnt(Cursor::new(make_ttc(1, b"OTTO"))));
+        assert!(!is_cff_sfnt(Cursor::new(make_ttc(1, b"\x00\x01\x00\x00"))));
+        assert!(!is_cff_sfnt(Cursor::new(make_ttc(0, b"OTTO"))));
+        assert!(!is_cff_sfnt(Cursor::new(b"ttcf\x00\x01\x00\x00")));
+    }
+
+    #[test]
+    fn main_font_uses_unhinted_context_only_for_cff_faces() {
+        use pangocairo::prelude::PangoCairoFontExt;
+
+        let default = FontRendering::default();
+        assert!(should_unhint_cff_draw(default));
+        let map = pangocairo::FontMap::default();
+        let probe_ctx = context(&map, default, true);
+        let hint_style_of = |font: &pango::Font| {
+            let cairo_font = font
+                .clone()
+                .downcast::<pangocairo::Font>()
+                .expect("pangocairo font");
+            cairo_font
+                .scaled_font()
+                .unwrap()
+                .font_options()
+                .unwrap()
+                .hint_style()
+        };
+
+        let cff_desc = pango::FontDescription::from_string("Noto Sans CJK SC 13px");
+        if let Some(cff_probe) = map.load_font(&probe_ctx, &cff_desc)
+            && let Some(path) = font_file_of(&cff_probe)
+            && is_cff_font_file(&path)
+        {
+            let loaded = main_font(&Arc::<str>::from(format!("Noto Sans CJK SC 13px\n{path}")))
+                .expect("Noto Sans CJK SC loaded");
+            assert_eq!(hint_style_of(&loaded), HintStyle::None);
+        }
+
+        let ttf_desc = pango::FontDescription::from_string("DejaVu Sans 13px");
+        if let Some(ttf_probe) = map.load_font(&probe_ctx, &ttf_desc)
+            && let Some(path) = font_file_of(&ttf_probe)
+            && !is_cff_font_file(&path)
+        {
+            let loaded = main_font(&Arc::<str>::from(format!("DejaVu Sans 13px\n{path}")))
+                .expect("DejaVu Sans loaded");
+            assert_eq!(hint_style_of(&loaded), HintStyle::Slight);
+        }
     }
 }

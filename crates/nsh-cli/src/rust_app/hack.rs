@@ -59,6 +59,18 @@ pub(super) fn parse_tree_packages(text: &str) -> HashSet<(String, String)> {
         .collect()
 }
 
+/// Whether `cargo tree -f "{p}|{f}"` printed `package` with `feature` on.
+pub(super) fn tree_has_feature(text: &str, package: &str, feature: &str) -> bool {
+    text.lines().any(|line| {
+        // A package shown before ends in ` (*)`.
+        let line = line.trim_end_matches(" (*)");
+        line.rsplit_once('|').is_some_and(|(p, features)| {
+            p.split_whitespace().next() == Some(package)
+                && features.split(',').any(|f| f == feature)
+        })
+    })
+}
+
 /// The `[target.'<triple>'.dependencies]` and `build-dependencies` of the
 /// hack, from `cargo metadata`: every package the workspace member
 /// `describe` depends on, normally or to build (`hack` itself left out),

@@ -545,6 +545,9 @@ const folded = new Map<string, EditorFoldRange[]>();
 <Button onPress={() => editor.foldLevel(2)}><Text>Fold the methods</Text></Button>
 ```
 
+Call `setFolds(ranges)` right after setting `value` to restore folds in the new text’s first frame.
+Pass an empty array to clear the folds. Call `revealLineAtTop(line)` to restore the top line.
+
 ## Breakpoints and context menus
 
 A press on a line number reports `onLineNumberPress({ line })`, the place for a breakpoint the app draws as a decoration.
@@ -733,6 +736,18 @@ app sizes it, and `scrollBeyondLastLine` lets the text scroll on past its last l
 default), not at all (`false`) or a number of rows. As the caret moves, `cursorSurroundingLines` rows stay in view
 around it. Dragging a selection past the editor's edges scrolls on, faster the farther out the pointer goes.
 
+`revealLineAtTop(line)` puts the zero-based line at the top. A hidden line puts the first line of its fold at the
+top. The editor clamps the position to the scroll range. The line stays at the top as layout settles, until the text
+changes or the reader or app scrolls.
+
+```tsx
+function openFile(file: { text: string; folds?: EditorFoldRange[]; line?: number }) {
+  value.set(file.text);
+  editor.setFolds(file.folds ?? []);
+  editor.revealLineAtTop(file.line ?? 0);
+}
+```
+
 In a container with rounded corners, or under bars floating over the editor, `scrollbarInset` keeps the scroll bars
 that far from the editor's edges, as a [scroll view's](./scroll.md) does; the text still scrolls under them. The
 vertical bar and the overview ruler keep within its top, bottom and right, the horizontal bar (without `softWrap`)
@@ -808,6 +823,7 @@ last one called wins, and `setScrollOffset` drops a waiting one.
 | `folds()` | `Promise<EditorFoldRange[]>`: the folded ranges, nested ones included. |
 | `setFolds(folds)` | Folds exactly `folds`. |
 | `scrollToLine(line)` | Scrolls line `line` into view, unfolding what hides it. |
+| `revealLineAtTop(line)` | Places line `line` at the top. |
 | `canUndo()`, `canRedo()` | `Promise<boolean>`: whether there is an edit to take back, or to do again. |
 | `caretBounds()` | `Promise<EditorBounds \| null>`: the primary caret's box, `{ bounds, pageBounds }`, in the editor (its scrolling applied) and in the root view; `null` before the editor is laid out. |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`: the boxes of `range`, one per row it covers. |

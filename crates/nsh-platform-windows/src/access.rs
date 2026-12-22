@@ -53,8 +53,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
     Accessibility, AccessibilityCurrent, AccessibilityRole as Role, AttributedText, Checked,
-    EventKind, EventMask, LiveRegion, MountBatch, MountItem, NodeId, ROOT_ID, ViewKind,
-    ViewStyle, desktop::WindowControl,
+    EventKind, EventMask, LiveRegion, MountBatch, MountItem, NodeId, ROOT_ID, ViewKind, ViewStyle,
+    desktop::WindowControl,
 };
 use rustc_hash::FxHashMap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -1278,6 +1278,59 @@ pub(crate) fn announce(surface: &Rc<Surface>, text: &str) {
             }
         });
         uia::notify(surface, None, text, false);
+    }
+}
+
+/// Drops cached UIA sibling lists after an overlay change.
+pub(crate) fn clear_sibling_cache() {
+    uia::clear_sibling_cache();
+}
+
+/// A drawn alert dialog or action sheet opened over `surface`: updates UIA
+/// structure and moves focus to its default button (or dialog).
+pub(crate) fn system_dialog_shown(surface: &Rc<Surface>, serial: u64, focus: Option<usize>) {
+    uia::clear_sibling_cache();
+    if !clients_listening() {
+        return;
+    }
+    uia::structure_changed(surface);
+    uia::system_dialog_focus_changed(surface, serial, focus);
+}
+
+/// Keyboard or UIA focus moved within an active drawn dialog.
+pub(crate) fn system_dialog_focus_changed(
+    surface: &Rc<Surface>,
+    serial: u64,
+    focus: Option<usize>,
+) {
+    if clients_listening() {
+        uia::system_dialog_focus_changed(surface, serial, focus);
+    }
+}
+
+/// A drawn alert dialog or action sheet closed in `window`: updates UIA
+/// structure and restores focus to any underlying dialog or view.
+pub(crate) fn system_dialog_closed(surface: &Rc<Surface>, window: NodeId) {
+    uia::clear_sibling_cache();
+    if !clients_listening() {
+        return;
+    }
+    uia::structure_changed(surface);
+    if let Some(next) = crate::system::active_dialog(surface, window) {
+        uia::system_dialog_focus_changed(surface, next.serial, next.focus);
+    } else if let Some(view) = focused_in(surface, window) {
+        uia::focus_changed(surface, &view);
+    }
+}
+
+/// All drawn dialogs of `surface` were cleared on shutdown.
+pub(crate) fn system_dialog_cleared(surface: &Surface) {
+    uia::clear_sibling_cache();
+    if !clients_listening() {
+        return;
+    }
+    if let Some(surface) = Surface::by_key(surface.key()) {
+        uia::structure_changed(&surface);
     }
 }
 

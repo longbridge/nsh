@@ -1,7 +1,7 @@
 //! A host supplies positions through the same Rust API as the platform.
 
 use std::{
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     task::{Context, Poll, Waker},
 };
 
@@ -50,8 +50,41 @@ fn ready<F: Future>(future: F) -> F::Output {
     }
 }
 
+/// Keeps tests that replace the process-wide backend from racing each other.
+static BACKEND_LOCK: Mutex<()> = Mutex::new(());
+
+struct ResetBackend;
+
+impl Drop for ResetBackend {
+    fn drop(&mut self) {
+        location::set_backend(None);
+    }
+}
+
+struct UnavailableHost;
+
+impl LocationBackend for UnavailableHost {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn authorization(&self) -> AuthorizationFuture {
+        panic!("authorization should not be called when unavailable")
+    }
+
+    fn request_authorization(&self) -> AuthorizationFuture {
+        panic!("request_authorization should not be called when unavailable")
+    }
+
+    fn start(&self, _: LocationRequest, _: LocationSink) -> Box<dyn LocationControl> {
+        panic!("start should not be called when unavailable")
+    }
+}
+
 #[test]
 fn a_read_stops_on_the_backend_that_started_it() {
+    let _guard = BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetBackend;
     let (started, starts) = mpsc::channel();
     location::set_backend(Some(Arc::new(Host(started))));
     assert!(location::available());
@@ -114,4 +147,32 @@ fn a_read_stops_on_the_backend_that_started_it() {
     assert_eq!(stopped.try_recv(), Ok(()));
     assert!(stopped.try_recv().is_err());
     assert!(!sink.position(fix));
+}
+
+#[test]
+fn an_unavailable_backend_fails_every_read_at_once() {
+    let _guard = BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetBackend;
+    location::set_backend(Some(Arc::new(UnavailableHost)));
+    assert!(!location::available());
+    assert_eq!(
+        ready(location::authorization()),
+        Authorization::NotDetermined
+    );
+    assert_eq!(
+        ready(location::request_authorization()).unwrap_err().code,
+        LocationError::UNAVAILABLE
+    );
+    assert_eq!(
+        ready(location::current(LocationRequest::default()))
+            .unwrap_err()
+            .code,
+        LocationError::UNAVAILABLE
+    );
+    let mut watch = location::watch(LocationRequest::default());
+    assert_eq!(
+        ready(watch.next()).unwrap().unwrap_err().code,
+        LocationError::UNAVAILABLE
+    );
+    assert!(ready(watch.next()).is_none());
 }
