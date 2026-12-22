@@ -49,6 +49,7 @@ mod svg;
 mod text;
 #[cfg(feature = "updater")]
 mod updater;
+mod view;
 #[cfg(feature = "shader")]
 mod vulkan_guard;
 mod words;
@@ -60,9 +61,16 @@ pub use host::{run_root, set_runtime};
 /// What [`ui_sets!`] gives.
 pub use nsh_core::FocusDirection;
 pub use nsh_core::element::Registry;
+/// What [`SurfaceOptions`] and [`AppView`] take.
+pub use nsh_core::image::AssetBase;
 /// What [`root!`] gives.
 pub use nsh_engine::Root;
+pub use nsh_engine::{
+    Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Capabilities, HostChannel, Limits,
+    Locale,
+};
 pub use presenting::{native_view, presenting_activity};
+pub use view::{AppView, SurfaceOptions};
 
 /// The UI sets apps import ([`set_ui_sets`]; by default `nsh/base`).
 static UI_SETS: std::sync::RwLock<Option<Vec<nsh_core::element::Registry>>> =

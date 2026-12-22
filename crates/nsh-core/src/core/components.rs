@@ -1568,6 +1568,9 @@ pub(super) struct Components {
     /// rows: only a watch whose elements share one of them (or an ancestor
     /// of one) looks again.
     pub(super) moved: Vec<NodeId>,
+    /// The parents nodes left, or came to from outside the tree, since: for
+    /// the watches that follow their elements' placement.
+    pub(super) relinked: Vec<NodeId>,
     /// The lists components place (the glue's, of `Items` props) -> the
     /// row function the component's view gave last, and the number of rows
     /// its wrappers last saw.
@@ -1828,6 +1831,7 @@ impl Default for Components {
             filling: None,
             flipping: false,
             moved: Vec::new(),
+            relinked: Vec::new(),
             lists: FxHashMap::default(),
             environment: Environment::default(),
             executor: Rc::new(Executor::default()),

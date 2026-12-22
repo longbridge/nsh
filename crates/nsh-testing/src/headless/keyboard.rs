@@ -372,14 +372,16 @@ impl Headless {
                 }
                 // Shift+F10 asks the focused view for its context menu
                 // where the platform reads the key on a view: the web,
-                // Linux and Windows (macOS has no such key; Windows also
-                // opens it on the Menu key, which a keystroke cannot name
-                // here). The nearest view around it listening
+                // Linux, Windows and Android (macOS has no such key; they
+                // also open it on the Menu key, which a keystroke cannot
+                // name here). The nearest view around it listening
                 // hears `onContextMenu`, with no pointer, at its
                 // bottom-start corner; a focused input keeps the key for
                 // its own edit menu.
-                if matches!(self.environment.os, Os::Web | Os::Linux | Os::Windows)
-                    && nsh_core::input::opens_context_menu(false, Some(stroke.key), m)
+                if matches!(
+                    self.environment.os,
+                    Os::Web | Os::Linux | Os::Windows | Os::Android
+                ) && nsh_core::input::opens_context_menu(false, Some(stroke.key), m)
                 {
                     if self.screen.focused().is_none()
                         && let Some(from) = self.screen.key_focus()

@@ -450,6 +450,8 @@ impl<M: TextEngine> Core<M> {
         if from != NO_KEY {
             self.input_bar_moves(child);
             self.note_move(from, parent);
+        } else {
+            self.note_arrival(parent);
         }
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
@@ -806,6 +808,7 @@ impl<M: TextEngine> Core<M> {
             self.emit_screen_config(key);
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
+        self.note_departure(key);
         self.unlink_inner(key, emit_remove, false, true)
     }
 

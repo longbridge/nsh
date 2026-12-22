@@ -850,6 +850,12 @@ Things that were found the hard way. Read the section of the area you change bef
   seen on Android 16) moves it by hand, and its `WindowInsetsAnimation` reports `getDurationMillis()` as -1. `KeyboardAnimation` takes the
   keyboard's curve and duration from timed moves only: -1 kept as the duration makes `ValueAnimator.setDuration` throw
   when the next input is focused in a scroll view (`Mounter.revealFocused`).
+- **Android, `keyboardDismissMode="interactive"`** (`KeyboardDrag.java`, Android 11+): `ScrollBox` takes the keyboard with
+  `controlWindowInsetsAnimation` when the finger comes to its top edge, sets its height to the finger's on each move and
+  finishes it on release. The system hands it over asynchronously, so the finger may have lifted before `onReady`, and takes
+  it back at any time (`onCancelled`), after which the controller must not be used. It reports the keyboard's inset as 0 from
+  the moment it hands it over, which would drop a bar above the keyboard behind it: `KeyboardDrag.layoutHeight` keeps the
+  height for the app's layout until the release sends the keyboard away (as on iOS, which reports nothing during the drag).
 - **Android, passive press feedback**: `activeStyle` / `active:` and `android.ripple` observe a touch without
   consuming it. The root's `TouchTracker` feeds style-only views through `Pressable`; `Box` and leaf views take
   clicks for their press handlers or text spans. Feedback is cancelled when scrolling, panning, pinching or rotation

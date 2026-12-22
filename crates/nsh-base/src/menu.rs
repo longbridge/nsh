@@ -45,7 +45,7 @@ use std::{
 
 use nsh_core::{
     AccessibilityState, Checked, ContextMenuEvent, JsonValue, PointerType, TouchEvent, TouchPhase,
-    element::{OrderWatch, Style, watch_order},
+    element::{OrderWatch, Style, watch_placement},
     geometry::Axis,
     keymap::When,
     overlay::OverlayAnchor,
@@ -495,6 +495,9 @@ struct Entry {
     label: Prop<Option<SharedString>>,
     /// A list's rows: the entry stands for all of them, made or not.
     rows: Option<Rc<Rows>>,
+    /// Whether its node is out of the tree (JS keeps the `ref` of one it
+    /// removed): no item of the menu until it is back.
+    away: bool,
 }
 
 /// The rows of a [`MenuList`], which the menu's keys walk by index: the
@@ -805,7 +808,7 @@ impl Walk {
     }
 }
 
-/// A menu's items, kept in tree order (`watch_order`): items render in
+/// A menu's items, kept in tree order (`watch_placement`): items render in
 /// the order the core makes them, which conditions and groups change.
 #[derive(Clone)]
 struct Items {
@@ -899,18 +902,27 @@ impl Items {
         // the watch.
         let made = Rc::new(RefCell::new(None::<Items>));
         let me = made.clone();
-        let order = watch_order(
+        let order = watch_placement(
             move || listed.borrow().iter().map(|e| e.node).collect(),
-            move |order| {
+            move |order, away| {
                 let Some(items) = me.borrow().clone() else {
-                    return;
+                    return false;
                 };
                 {
                     let mut list = items.list.borrow_mut();
+                    let same = order.iter().enumerate().all(|(at, &i)| at == i)
+                        && list.iter().zip(away).all(|(e, &away)| e.away == away);
+                    if same {
+                        return false;
+                    }
+                    for (entry, &away) in list.iter_mut().zip(away) {
+                        entry.away = away;
+                    }
                     let mut taken: Vec<Option<Entry>> = list.drain(..).map(Some).collect();
                     list.extend(order.iter().filter_map(|&i| taken[i].take()));
                 }
                 items.focus_pending();
+                true
             },
         );
         let items = Self {
@@ -997,7 +1009,7 @@ impl Items {
             .list
             .borrow()
             .iter()
-            .filter(|e| e.level == level)
+            .filter(|e| e.level == level && !e.away)
             .cloned()
             .collect();
         let len = parts
@@ -1233,6 +1245,7 @@ impl Items {
             disabled,
             label,
             rows: None,
+            away: false,
         });
         key
     }
@@ -1257,6 +1270,7 @@ impl Items {
             disabled: Prop::from(false),
             label: Prop::new(None),
             rows: Some(rows),
+            away: false,
         });
     }
 
@@ -2708,7 +2722,7 @@ pub struct ContextMenuProps {
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What it is about: the secondary button on it (desktops), a finger
     /// held on it (touch screens), Shift+F10 or the Menu key while it has
-    /// the focus (the web, Linux) or a screen reader's "show menu" action (macOS,
+    /// the focus (the web, Linux, Windows, Android) or a screen reader's "show menu" action (macOS,
     /// Windows) opens the menu.
     pub trigger: Prop<Option<Slot>>,
     /// iOS and Android: the menu as data, for the system's own context
@@ -2751,7 +2765,7 @@ pub struct ContextMenuProps {
 /// other menu, the app's or the platform's (with `closeOnPressOutside`
 /// false it opens that menu, and another `ContextMenu`'s or this one's
 /// again at the pointer in place of this one). Shift+F10 or the Menu key on the focused
-/// trigger (the web, Linux) and a screen reader's "show menu" action (VoiceOver's
+/// trigger (the web, Linux, Windows, Android) and a screen reader's "show menu" action (VoiceOver's
 /// VO-Shift-M on macOS, UI Automation's `ShowContextMenu` on Windows) open
 /// it below the trigger with the keyboard focus on its first enabled item,
 /// as WAI-ARIA has it, and closing it gives the focus back to the trigger.

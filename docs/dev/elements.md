@@ -249,7 +249,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
   `scroll_event`, macOS `scroll_event` (momentum included; a gesture going on still ends), Windows `input::wheel`
   (`WM_MOUSEWHEEL` notches as lines of 16 points), GPUI `events.rs` (GPUI's `ScrollDelta` unit), the web `nsh.js`
-  `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height). iOS, Android and the terminal raise none.
+  `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height), Android `Mounter.wheel` (a mouse's `ACTION_SCROLL`
+  at the window's root, before a view gets it: notches as lines, `AXIS_VSCROLL` with its sign turned; `Native.wheelTarget`
+  routes it through the shared `WheelLatch`; a touchpad's two-finger scroll is a finger's drag there and raises none).
+  iOS and the terminal raise none.
 - **`onPinch`** (any element; GPUI's `PinchEvent` / `on_pinch`): a touchpad pinched over a view.
   `EventPayload::Pinch` / `PinchEvent { position, page_position, delta, phase, modifiers }`, `delta` the change of scale
   since the last event (a `Percentage`, as GPUI's), `phase` a `PinchPhase` (`"start"`, `"move"`, `"end"`, as touches').
@@ -306,7 +309,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   no view listens it is a touch as before.
   On touchscreens a menu belongs on `onLongPress`.
   Without a pointer: the keyboard's Menu key and Shift+F10 on the focused view (the web, Linux, `key_focus.rs`, Windows,
-  `keyboard.rs`, where a focused text field without a listener shows its edit menu, and the headless driver's `keyboard.press("shift+f10")` there) and a screen reader's "show menu" action (macOS `AXShowMenu` on a view that
+  `keyboard.rs`, where a focused text field without a listener shows its edit menu, Android, `KeyDispatch.java`, where
+  a key no view takes stays Android's, and the headless driver's `keyboard.press("shift+f10")` there) and a screen reader's "show menu" action (macOS `AXShowMenu` on a view that
   listens, VoiceOver's VO-Shift-M; Windows UI Automation's `ShowContextMenu`) raise it too, walking out from that
   view as a click does.
   The payload's `pointerType` (`PointerType`: `"mouse"`, `"pen"`, `"touch"`, the DOM's) is `null` then, and the
@@ -1012,6 +1016,13 @@ backend writes it into `srcdoc`, and does not run it again when that document st
 the history (the URL Android reports for it: `about:blank` or its base URL; a link to that URL is a page of its own).
 Every other document gets it from `evaluateJavascript` in `onPageStarted`, which runs after the document's first
 scripts; run there for the `html` document, it landed in the blank document before it and never ran.
+
+A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
+sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key
+events. Android's `WebBox.sendInput` hands the WebView itself a finger's down and up (at `getScale()`, the pixels of a
+CSS pixel) and key events, past the window's dispatch, so the app's own touch and key handling never sees them. A key
+event carries the US key's Linux scan code (`WebKeys`): Chromium names `KeyboardEvent.code` by it and leaves it empty
+for an event without one. What no US key types is committed through the focused field's `InputConnection`.
 
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
