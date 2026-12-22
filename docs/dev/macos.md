@@ -12,11 +12,10 @@ Catalyst apps. In a checkout, `cargo run` runs the gallery here. User-facing pag
 **Window model v2:** the main window this page describes is the invisible app host. It is created borderless with
 `defer: true` and never shown (avoiding `NSThemeFrame` / Liquid Glass / WindowServer backing; `ensure_main_chrome`
 upgrades it if ever shown): the windows the app declares with `<Window>` (each an `NSWindow` of its own) are what
-shows, and a launch shows no window until the app opens one. Packaged standalone apps start the engine before
-`NSApplication::run()` so engine boot and first-batch work overlap `finishLaunching`; the link or file that launched
-the app (`application:openURLs:`, during `finishLaunching`) reaches it after its first render, like one opened while
-it runs, as on iOS (#7342); only the development host starts once launching finished. `<Window>` orders in at the end of Batch 1 when
-AppKit's content size already matches core layout. `defaultVisible` and the main window's `show()` no longer apply.
+shows, and a launch shows no window until the app opens one. Standalone apps without `Info.plist` launch-link
+declarations start the engine before `NSApplication::run()` so engine boot and first-batch work overlap
+`finishLaunching`, and `<Window>` orders in at the end of Batch 1 when AppKit's content size already matches core
+layout. `defaultVisible` and the main window's `show()` no longer apply.
 
 ## Building and checking
 
