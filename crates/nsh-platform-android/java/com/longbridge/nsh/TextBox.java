@@ -504,18 +504,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     return true;
                 }
                 if (itemId == android.R.id.shareText) {
-                    android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND)
-                            .setType("text/plain")
-                            .putExtra(android.content.Intent.EXTRA_TEXT, selectedText());
-                    android.content.Intent chooser = android.content.Intent.createChooser(send, null);
-                    if (SystemUi.activity(getContext()) == null) {
-                        chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                    }
-                    try {
-                        getContext().startActivity(chooser);
-                    } catch (android.content.ActivityNotFoundException ignored) {
-                        // Nothing can share text.
-                    }
+                    SystemUi.shareText(getContext(), selectedText());
                     clearSelection();
                     return true;
                 }
