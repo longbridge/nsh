@@ -365,10 +365,11 @@ macOS footprint, launch latency, idle CPU, and binary size (`nsh-platform-macos`
 
 - **Launch & window show (`app.rs`, `window.rs`, `system.rs`, `network.rs`)**: Window Model v2's unshown host
   `NSWindow` now starts borderless with `defer: true` (`ensure_main_chrome` upgrades it only if ever shown), skipping
-  AppKit's `NSThemeFrame` / Liquid Glass / WindowServer backing for an invisible window. Standalone apps without
-  `Info.plist` launch-link declarations (`declares_launch_links`) start the engine before `NSApplication::run()` so
-  engine boot, layout, CoreText and text prerendering overlap `finishLaunching`. `<Window>` opens on Batch 1 when
-  AppKit's actual content size already matches core layout (`Showing::Waiting(1)`), removing an extra round-trip.
+  AppKit's `NSThemeFrame` / Liquid Glass / WindowServer backing for an invisible window. Packaged standalone apps
+  start the engine before `NSApplication::run()` so engine boot, layout, CoreText and text prerendering overlap
+  `finishLaunching` (at first only those without `Info.plist` launch-link declarations; every one since #7342).
+  `<Window>` opens on Batch 1 when AppKit's actual content size already matches core layout (`Showing::Waiting(1)`),
+  removing an extra round-trip.
   Locale reads are cached across launch (`locale_cache`), `NSDateFormatter::dateFormatFromTemplate("j")` (~1 MB ICU
   `DateTimePatternGenerator`) is replaced with `NSUserDefaults` 12/24h overrides over `LocaleSettings::parse`, and
   `nw_path_monitor` setup defers to the next main-queue turn.

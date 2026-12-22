@@ -864,10 +864,12 @@ thread_local! {
     static RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
     /// Links that came before the app's engine started.
     static URL_SCHEMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// What [`run_app`] runs once launching finished: the link that launched
-    /// the app comes before (`application:openURLs:`), and reaches the
-    /// engine before the app's code runs.
+    /// What [`run_app`] runs when it starts the engine: before `app.run()`
+    /// for a packaged app, once launching finished for a development host.
     static PENDING: RefCell<Option<AppSource>> = const { RefCell::new(None) };
+    /// `applicationDidFinishLaunching:` came: a link before it launched the
+    /// app ([`url_scheme`] during `finishLaunching`).
+    static LAUNCHED: Cell<bool> = const { Cell::new(false) };
     /// The app asked to start again when its run ends
     /// ([`DesktopCommand::Restart`](nsh_core::desktop::DesktopCommand)).
     static RESTART: Cell<bool> = const { Cell::new(false) };
@@ -878,7 +880,8 @@ thread_local! {
 /// the engine starts.
 fn url_scheme(url: String) {
     let mut url = Some(url);
-    // Before launching finished the app has not started: kept for its start.
+    // A development host's app starts once launching finished: kept for
+    // its start.
     if PENDING.with(|p| p.borrow().is_some()) {
         URL_SCHEMES.with(|links| links.borrow_mut().extend(url.take()));
         return;
@@ -965,6 +968,12 @@ define_class!(
             if !crate::window::launch_left_to_system(app.isActive()) {
                 app.activate();
             }
+            // The app's engine runs during `finishLaunching` (#7342), but the
+            // link that launched it opens no window the app did not: the app
+            // opens its first windows itself, as before.
+            if !LAUNCHED.get() {
+                return;
+            }
             let surface = RUNNING.with(|running| {
                 running
                     .borrow()
@@ -1003,9 +1012,11 @@ define_class!(
             }
         }
 
-        // The app starts once the links it was launched with came.
+        // A development host's app starts once the links it was launched
+        // with came; a packaged app's started before `app.run()`.
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
+            LAUNCHED.set(true);
             start_pending();
         }
 
@@ -1497,36 +1508,6 @@ fn name_app(name: &str) {
     }
 }
 
-/// Whether this app bundle's `Info.plist` declares URL schemes, document
-/// types, or user activity types that macOS may deliver to the delegate during
-/// launch (`application:openURLs:` / `application:continueUserActivity:`).
-/// Apps declaring none cannot receive launch links, so their engine can start
-/// immediately in parallel with `NSApplication::finishLaunching`.
-fn declares_launch_links() -> bool {
-    let Some(info) = objc2_foundation::NSBundle::mainBundle().infoDictionary() else {
-        return false;
-    };
-    for key in [
-        objc2_foundation::ns_string!("CFBundleURLTypes"),
-        objc2_foundation::ns_string!("CFBundleDocumentTypes"),
-        objc2_foundation::ns_string!("NSUserActivityTypes"),
-    ] {
-        // SAFETY: `objectForKey:` on an `NSDictionary` with an `NSString` key
-        // returns an `Option<Retained<AnyObject>>`.
-        let value: Option<Retained<AnyObject>> = unsafe { msg_send![&*info, objectForKey: key] };
-        let Some(value) = value else { continue };
-        // Non-empty array (or any non-nil non-array entry) counts as declared.
-        if let Ok(array) = value.downcast::<NSArray<AnyObject>>() {
-            if !array.is_empty() {
-                return true;
-            }
-        } else {
-            return true;
-        }
-    }
-    false
-}
-
 /// Runs `source` in a window until it is closed. Must be called on the
 /// main thread. By default closing the window stops the engine and returns;
 /// `keep_alive_on_close` retains the same engine until Quit or [`quit_app`].
@@ -1660,9 +1641,12 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     {
         center_on_display(&window, display);
     }
-    // The app starts once launching finished (`start_pending`) when it may
-    // receive launch links, or immediately before `app.run()` otherwise so the
-    // engine boots in parallel with `NSApplication::finishLaunching`.
+    // A packaged app starts before `app.run()`, so its engine boots while
+    // `NSApplication` finishes launching (#7342). The link or file that
+    // launched it comes during that (`application:openURLs:`), after the
+    // app's code ran, and reaches it like one opened while it runs, as on
+    // iOS. A development host starts once launching finished
+    // (`start_pending`).
     let pending = match loaded {
         Some(App::Rust(root)) => Some(AppSource::Rust(root)),
         Some(App::Js(bundle)) => Some(AppSource::Bundle(bundle)),
@@ -1694,7 +1678,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
         kept.map(|p| p.mode).or(launch.default_mode),
         shown,
     );
-    if !dev_host && !declares_launch_links() {
+    if !dev_host {
         start_pending();
     }
     crate::chrome::show_standard_menu(&view_surface);
