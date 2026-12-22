@@ -22,19 +22,13 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 
 ## Choosing cell content
 
-`DataTableColumn.render` false keeps the column's native text even when the table has `renderCell`.
-Omitted or true uses that renderer; without one, every column stays native. `renderHeaderCell` is unchanged.
-In `view.rs`, `cell` follows the recycled slot's current definition index and `layout_rev` with one boolean memo.
-Its `when` selects `cell_content`'s existing custom or native path. Changing that boolean disposes the old content
-and its custom-cell registration. Ordinary row reuse retains the current content path and renderer key.
-Hidden columns and changes in display order use the same definition mapping as layout and input.
-
-Native cells get no renderer holder, render key or `CustomCells` registration, and never call JavaScript.
-Tables without `renderCell` bypass the new memo and branch entirely. Custom rows still share the existing row hash
-once per row and region, not once per cell. Column flags are read by index, without a key search or allocation.
-Text alignment, font inheritance, sign classes, fitting, copying and dumps remain on their existing native paths.
-`tests/base/data_table.rs` covers mixed content, input, flag changes, hidden/reordered columns and row/column reuse;
-`tests/compat/cases/base/base-data-table-render.tsx` checks the generated TSX API and runtime behavior.
+A cell is drawn by its column's `renderCell`, else the table's, else shown as native text. In `view.rs`, `cell`
+follows the recycled slot's current column (`layout_rev`) with one boolean memo whose `when` picks `cell_content`'s
+custom or native path; tables with no renderer anywhere skip it. Native cells get no renderer holder, render key or
+`CustomCells` registration, and never call JavaScript. A column's renderer comes from column data
+(`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
+`columns` value decoded again holds new renderers, so its custom cells render again.
+`tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
 
 ## Layers
 

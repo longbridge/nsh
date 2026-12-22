@@ -151,11 +151,11 @@ pub struct DataTableColumn {
     /// A row or a rectangle spanning the column still includes it.
     #[prop(skip_none)]
     pub selectable: Option<bool>,
-    /// Whether its cells use the table's `renderCell` (default true).
-    /// Set false to keep this column's native text, without calling the
-    /// renderer. Without `renderCell`, its cells always show native text.
+    /// The cells of the column drawn by the app, in place of the table's
+    /// `renderCell` (a badge, a button). Without either, its cells show
+    /// their text natively.
     #[prop(skip_none)]
-    pub render: Option<bool>,
+    pub render_cell: Option<Renderer<DataTableCell>>,
     /// It is not shown (default false): no title, cells or width, and no
     /// part in selection. Its `key`, width and place stay, so showing it
     /// again restores them. Group `span`s count the columns shown, so hide
@@ -565,7 +565,7 @@ pub struct DataTableProps {
     /// The cells of the app's own, drawn by `renderCell` where a column's
     /// cells are not just text (a badge, a button). It is called for the
     /// cells in view only, with the cell's text; the app looks up its own
-    /// data by `row`. A column's `render` false keeps its native text.
+    /// data by `row`. A column's own `renderCell` draws its cells instead.
     pub render_cell: Prop<Option<Renderer<DataTableCell>>>,
     /// A title drawn by the app, across its cell.
     pub render_header_cell: Prop<Option<Renderer<DataTableHeaderCell>>>,

@@ -1,7 +1,8 @@
-// A shared renderer draws only the action column. Native columns do not
+// The action column draws its cells with its own renderCell; the name column
+// does only while toggled. Native columns do not
 // call JavaScript, including after hiding, reordering and recycling slots.
 import { Text, View, signal } from "nsh";
-import { DataTable, type DataTableColumn, type DataTableRef } from "nsh/base";
+import { DataTable, type DataTableCell, type DataTableColumn, type DataTableRef } from "nsh/base";
 
 export default function BaseDataTableRender() {
   const native = signal(true);
@@ -12,9 +13,24 @@ export default function BaseDataTableRender() {
   const selected = signal("none");
   const dumped = signal("none");
   let table!: DataTableRef;
+  const renderCell = (cell: DataTableCell) => (
+    <View
+      testID={`custom-${cell.key}-${cell.row}`}
+      style={{ height: 32 }}
+      onPress={() => pressed.set(`${cell.key}:${cell.row}`)}
+    >
+      <Text>{`Custom ${cell.key}:${cell.row} ${cell.text} ${note()}`}</Text>
+    </View>
+  );
   const columns = (): DataTableColumn[] => {
-    const action: DataTableColumn = { key: "action", title: "Action", width: 120, hidden: hidden() };
-    const name: DataTableColumn = { key: "name", title: "Name", width: 120, align: "end", render: !native() };
+    const action: DataTableColumn = { key: "action", title: "Action", width: 120, hidden: hidden(), renderCell };
+    const name: DataTableColumn = {
+      key: "name",
+      title: "Name",
+      width: 120,
+      align: "end",
+      renderCell: native() ? undefined : renderCell,
+    };
     return reversed() ? [name, action] : [action, name];
   };
   return (
@@ -31,17 +47,6 @@ export default function BaseDataTableRender() {
         fontFamily="Menlo"
         fontSize={18}
         onSelectionChange={({ selection }) => selected.set(selection ? `${selection.row}:${selection.column}` : "none")}
-        renderCell={cell => {
-          return (
-            <View
-              testID={`custom-${cell.key}-${cell.row}`}
-              style={{ height: 32 }}
-              onPress={() => pressed.set(`${cell.key}:${cell.row}`)}
-            >
-              <Text>{`Custom ${cell.key}:${cell.row} ${cell.text} ${note()}`}</Text>
-            </View>
-          );
-        }}
         style={{ width: 390, height: 180 }}
       />
       <Text>{`Pressed: ${pressed()}`}</Text>

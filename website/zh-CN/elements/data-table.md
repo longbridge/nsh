@@ -79,7 +79,7 @@ fn table() -> impl IntoElement {
 | `fixed` | 其他列在它下面滚动时它固定在哪一侧：`true` 或 `"left"` 固定在左侧，排在其他列之前；`"right"` 固定在右侧，排在其他列之后（滚动列放得下时紧跟在它们后面，放不下时贴住表格右边缘）。固定列保持各自的顺序。 |
 | `resizable`、`movable` | 拖动它的边缘是否调整宽度，拖动它的标题是否移动。默认取表格的 `resizableColumns` 和 `movableColumns`。 |
 | `selectable` | 能否通过点击或按键选中该列或其中的单元格。按钮或复选框所在的列设为 `false`。默认 `true`。 |
-| `render` | 该列是否使用表格的 `renderCell`。设为 `false` 保留原生文本；省略或设为 `true` 时，有 `renderCell` 就使用它。 |
+| `renderCell` | 用应用自己的内容绘制该列的单元格，优先于表格的 `renderCell`：`(cell: DataTableCell) => JSX.Element`。两者都没有的列显示原生文本。 |
 | `hidden` | 不显示该列：没有标题、单元格和宽度，也不参与选择。它的宽度和位置会保留，再次显示时恢复（`columnWidths()` 仍会给出它的宽度）；分组 `span` 按显示的列计算。默认 `false`。 |
 | `cellClass` | 该列单元格的 classes，排在 `cell` 部件之后：单列的内边距或对齐。 |
 | `headerClass` | 该列标题的 classes，排在 `headerCell` 部件之后。 |
@@ -340,26 +340,23 @@ const columns: DataTableColumn[] = [
 当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
 
 ```tsx
-<DataTable
-  columns={columns.map((column) => ({ ...column, render: column.key === "status" }))}
-  data={rows()}
-  renderCell={(cell) => (
-    <View class="rounded bg-muted px-2">
+const status: DataTableColumn = {
+  key: "status",
+  title: "Status",
+  renderCell: (cell) => (
+    <View class={cell.text === "open" ? "rounded bg-green-500/20 px-2" : "rounded bg-muted px-2"}>
       <Text class="text-xs">{cell.text}</Text>
     </View>
-  )}
-  class="flex-1"
-/>
+  ),
+};
+
+<DataTable columns={[...columns, status]} data={rows()} class="flex-1" />
 ```
 
-把列的 `render` 设为 `false`，该列就保留原生文本，不调用 `renderCell`。
-示例只自定义 `status` 列，其他列沿用表格的文字对齐、字体和涨跌 classes。
-省略 `render` 或设为 `true` 时，行为与原来相同：有 `renderCell` 就由它绘制。
-没有 `renderCell` 时，所有列都显示原生文本。移动、显隐和滚动复用不会改变列的选择。
-Rust 中，在由默认值创建的 `DataTableColumn` 上设置 `column.render = Some(false)`。
-适配列宽、复制和 `dump()` 仍读取传入的数据文本，不读取渲染器的内容。
+列自己的 `renderCell` 只绘制这一列；其他列保留原生文本、对齐、字体和正负号样式，也不调用 JavaScript。表格的 `renderCell` 绘制所有没有自己 `renderCell` 的列。Rust 中设置 `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`。`autoFit`、复制和 `dump()` 使用单元格原文，不使用渲染出的内容。
 
 单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。这类视图只收到 `onPress`，不显示悬停和按下状态的样式。
+
 `fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。
 
 <a id="the-ref"></a>

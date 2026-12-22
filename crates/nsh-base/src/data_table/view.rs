@@ -233,7 +233,13 @@ fn column_parts<E: Element>(
 pub(crate) fn render(dt: Dt) -> impl IntoElement {
     let props = dt.props;
     let layout = dt.clone();
-    let custom_cell = computed(move || props.render_cell.with(Option::is_some));
+    // A table renderer or a column's own: cells may be drawn by the app.
+    let custom_cell = computed(move || {
+        props.render_cell.with(Option::is_some)
+            || props
+                .columns
+                .with(|columns| columns.iter().any(|c| c.render_cell.is_some()))
+    });
     let custom_head = computed(move || props.render_header_cell.with(Option::is_some));
     // Which of the desktops' horizontal bar and the table's horizontal
     // scroll view the user moves, shared so the other follows without
@@ -1449,8 +1455,9 @@ fn next_cell_key() -> u64 {
     })
 }
 
-/// A recycled slot follows its current column's choice of content. Tables
-/// without a renderer keep the native path without this extra binding.
+/// A cell of `row`, drawn by its column's `renderCell`, else the table's,
+/// else shown as native text. A recycled slot follows its current column.
+/// Tables without a renderer keep the native path without this binding.
 fn cell(
     dt: Dt,
     row: Memo<Option<usize>>,
@@ -1464,14 +1471,18 @@ fn cell(
     };
     let custom = {
         let dt = dt.clone();
+        let props = dt.props;
         computed(move || {
+            if props.render_cell.with(Option::is_some) {
+                return def.get().is_some();
+            }
             dt.layout_rev.get();
             def.get().is_some_and(|def| {
                 dt.st
                     .borrow()
                     .defs
                     .get(def)
-                    .is_some_and(|column| column.render.unwrap_or(true))
+                    .is_some_and(|column| column.render_cell.is_some())
             })
         })
     };
@@ -1626,8 +1637,15 @@ fn cell_content(
         // row past that text.
         let key: SharedString = format!("cell:{}", next_cell_key()).into();
         Renderer::render_into(el, move || {
-            let render = props.render_cell.get()?;
             let (row, def) = (row.get()?, def.get()?);
+            render_dt.layout_rev.get();
+            let own = render_dt
+                .st
+                .borrow()
+                .defs
+                .get(def)
+                .and_then(|column| column.render_cell.clone());
+            let render = own.or_else(|| props.render_cell.get())?;
             let value = {
                 render_dt.data_rev.get();
                 let st = render_dt.st.borrow();
@@ -1922,30 +1940,7 @@ fn header_row(
             each(
                 list,
                 |def: &usize| *def,
-                move |def, _| {
-                    let def = def.get_untracked();
-                    // The same definition index can name a different column
-                    // after a columns update. The title and its controls
-                    // capture these fields when built, not on every layout.
-                    let dt = titles_dt.clone();
-                    let identity = computed(move || {
-                        dt.layout_rev.get();
-                        dt.st.borrow().defs.get(def).map(|c| {
-                            (
-                                c.key.clone(),
-                                c.title.clone(),
-                                c.align,
-                                c.sortable,
-                                c.resizable,
-                            )
-                        })
-                    });
-                    let dt = titles_dt.clone();
-                    dynamic(move || {
-                        identity.get()?;
-                        Some(title(dt.clone(), def, which, w, custom))
-                    })
-                },
+                move |def, _| title(titles_dt.clone(), def.get_untracked(), which, w, custom),
             )
         }))
 }
