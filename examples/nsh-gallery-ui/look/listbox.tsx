@@ -89,9 +89,9 @@ export function Chevron(props: { open: boolean; hidden?: boolean }) {
   return (
     <View
       class="transition-transform duration-150 motion-reduce:transition-none"
-      style={{ display: props.hidden ? "none" : "flex", marginHorizontal: -controlSize.check / 4, transform: [{ rotate: props.open ? "-90deg" : "90deg" }] }}
+      style={{ display: props.hidden ? "none" : "flex", marginHorizontal: -controlSize.check / 4, transform: [{ rotate: props.open ? "180deg" : "0deg" }] }}
     >
-      <Icon name="chevron" size={controlSize.check} tint={colors.muted} />
+      <Icon name="chevron-down" size={controlSize.check} tint={colors.muted} />
     </View>
   );
 }
@@ -145,10 +145,10 @@ export function pickerLook(o?: PickerLookOptions) {
         minWidth: pointer ? 180 : undefined,
         // With a pointer its title truncates before a row's label is squeezed.
         flexShrink: pointer ? 1 : undefined,
-        paddingLeft: 10,
+        paddingStart: 10,
         // Room for the clear button, which goes over the trigger's end in place of the chevron. In the terminal the
         // select's own marks go over the end, each in a slot of three Cells: ` ▾ `, or ` ×  ▾ `.
-        paddingRight: terminal ? (clearable ? 6 : 3) * TERMINAL_COLUMN : clearable ? clearInset + controlSize.clear + 8 : 10,
+        paddingEnd: terminal ? (clearable ? 6 : 3) * TERMINAL_COLUMN : clearable ? clearInset + controlSize.clear + 8 : 10,
         borderRadius: radius.control,
         borderWidth: 1,
         ...(o?.kind === "outline" ? { backgroundColor: colors.raised, ...finish.raised } : { backgroundColor: colors.field, ...finish.field }),
@@ -264,7 +264,7 @@ export function clearButtonLook(o?: ClearButtonOptions) {
     clearButtonStyle: terminal
       ? undefined
       : o?.over
-        ? { position: "absolute" as const, top: (controlSize.line - controlSize.clear) / 2, right: clearInset, width: controlSize.clear, height: controlSize.clear }
+        ? { position: "absolute" as const, top: (controlSize.line - controlSize.clear) / 2, end: clearInset, width: controlSize.clear, height: controlSize.clear }
         : { width: controlSize.clear, height: controlSize.clear },
     get clearButton() {
       return terminal ? <Text style={{ color: colors.muted }}>×</Text> : <Icon name="close" size={controlSize.clear - 6} tint={colors.muted} />;
@@ -392,8 +392,8 @@ export function comboboxLook(open: Live<boolean>, o?: ComboboxLookOptions) {
         // Narrower in a narrow window, beside a row's label (`RowLabel` keeps its own least width).
         ...(pointer && !narrowWindow() ? { width: 260, flexShrink: 1, minWidth: 160 } : { alignSelf: "stretch" }),
         minHeight: controlSize.line,
-        paddingLeft: 10,
-        paddingRight: 4,
+        paddingStart: 10,
+        paddingEnd: 4,
         borderRadius: radius.control,
         borderWidth: 1,
         backgroundColor: colors.field,
@@ -641,11 +641,11 @@ export const calendarLook = {
   timeFieldClass,
   content: terminal ? { flexDirection: "row" as const, gap: 10 } : pointer ? { flexDirection: "row" as const, gap: 6 } : { gap: 12 },
   get presets(): ViewStyle {
-    if (terminal) return { gap: 2, minWidth: 110, paddingRight: 10, borderRightWidth: 1, borderColor: colors.border };
+    if (terminal) return { gap: 2, minWidth: 110, paddingEnd: 10, borderEndWidth: 1, borderColor: colors.border };
     // With a pointer a column of small ghost buttons beside the calendar, its first level with the header, parted
     // from the calendar by a hairline that holds in dark too.
     return pointer
-      ? { gap: 2, paddingTop: 8, paddingRight: 8, borderRightWidth: 1, borderColor: alpha(colors.text, 0.1) }
+      ? { gap: 2, paddingTop: 8, paddingEnd: 8, borderEndWidth: 1, borderColor: alpha(colors.text, 0.1) }
       : { flexDirection: "row", flexWrap: "wrap", gap: 6 };
   },
   get preset() {

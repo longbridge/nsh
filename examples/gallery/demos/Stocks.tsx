@@ -120,8 +120,8 @@ function MarketStrip(props: { market: Market }) {
           </Text>
           <Text style={{ fontSize: 13, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>{signed(change())}%</Text>
           <If when={!terminal}>
-            <View style={{ rotate: turn.interpolate({ inputRange: [0, 1], outputRange: ["90deg", "-90deg"] }) }}>
-              <Icon name="chevron" size={12} tint={colors.faint} />
+            <View style={{ rotate: turn.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] }) }}>
+              <Icon name="chevron-down" size={12} tint={colors.faint} />
             </View>
           </If>
         </View>

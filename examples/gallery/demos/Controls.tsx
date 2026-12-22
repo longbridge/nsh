@@ -1047,7 +1047,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 <View style={{ position: "absolute", top: cornerTop(14 + Math.round(size.label * 0.65), smallChoice, 10), right: 12 }}>
                   <RadioRing on={speed() === d().name} scale={0.8} disabled={d().disabled} />
                 </View>
-                <Text style={{ marginRight: 20, fontSize: size.label, fontWeight: "600", color: colors.text }}>{d().name}</Text>
+                <Text style={{ marginEnd: 20, fontSize: size.label, fontWeight: "600", color: colors.text }}>{d().name}</Text>
                 <Text style={{ fontSize: size.detail, color: colors.muted }}>{d().detail}</Text>
                 {/* At the tile's foot, so the prices line up across tiles whatever the details' lines. */}
                 <Text style={{ marginTop: "auto", paddingTop: 8, fontSize: size.label, color: speed() === d().name ? colors.text : colors.muted, fontVariant: ["tabular-nums"] }}>{d().price}</Text>
@@ -1442,7 +1442,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     /** One fact of the delivery: a label over its value, after a hairline but the first. */
     function Fact(props: { label: string; value: string; first?: boolean }) {
       return (
-        <View style={{ flex: 1, gap: 2, paddingLeft: props.first ? 0 : size.gap, borderLeftWidth: props.first ? 0 : 1, borderColor: colors.line }}>
+        <View style={{ flex: 1, gap: 2, paddingStart: props.first ? 0 : size.gap, borderStartWidth: props.first ? 0 : 1, borderColor: colors.line }}>
           <Text style={{ fontSize: size.detail, color: colors.muted }}>{props.label}</Text>
           <Text style={{ fontSize: size.label, fontWeight: "500", color: colors.text, fontVariant: ["tabular-nums"] }}>{props.value}</Text>
         </View>
@@ -1670,8 +1670,8 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               <>
               {/* The faces overlap, each ringed in the field's color; a terminal's initials stand a Cell apart, then a gap. */}
               <If when={people().length}>
-                <View style={{ flexDirection: "row", marginRight: terminal ? TERMINAL_GAP : 6 }}>
-                  <Each of={people().slice(0, 3)}>{(v, i) => <View style={{ marginLeft: i() ? (terminal ? TERMINAL_COLUMN : -6) : 0 }}><Avatar name={person(v()).title} tone={person(v()).tone} size={pointer ? 20 : 24} ring on={colors.field} /></View>}</Each>
+                <View style={{ flexDirection: "row", marginEnd: terminal ? TERMINAL_GAP : 6 }}>
+                  <Each of={people().slice(0, 3)}>{(v, i) => <View style={{ marginStart: i() ? (terminal ? TERMINAL_COLUMN : -6) : 0 }}><Avatar name={person(v()).title} tone={person(v()).tone} size={pointer ? 20 : 24} ring on={colors.field} /></View>}</Each>
                 </View>
               </If>
               </>
@@ -1769,7 +1769,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               <Chip
                 label={label(v())?.title ?? v()}
                 lead={
-                  <View style={{ paddingLeft: 7 }}>
+                  <View style={{ paddingStart: 7 }}>
                     <Dot color={toneColor(label(v())?.tone ?? "neutral")} />
                   </View>
                 }
@@ -1808,7 +1808,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
           triggerButton={
             pointer && !terminal ? (
               <View testID="command-toggle">
-                <Kbd label={keymap.label("mod+k")} style={{ marginLeft: 6, marginRight: 2 }} />
+                <Kbd label={keymap.label("mod+k")} style={{ marginStart: 6, marginEnd: 2 }} />
               </View>
             ) : (
               <ComboToggle id="command-toggle" open={open()} />
@@ -1818,13 +1818,13 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             <>
               {/* A terminal shows no icons: the placeholder says what the field does. */}
               <If when={!terminal}>
-                <View style={{ marginRight: 8 }}><Icon name="search" size={size.check} tint={colors.faint} /></View>
+                <View style={{ marginEnd: 8 }}><Icon name="search" size={size.check} tint={colors.faint} /></View>
               </If>
             </>
           }
           suffix={
             <If when={pointer && terminal}>
-              <Text style={{ marginRight: TERMINAL_COLUMN, color: colors.muted }}>{keymap.label("mod+k")}</Text>
+              <Text style={{ marginEnd: TERMINAL_COLUMN, color: colors.muted }}>{keymap.label("mod+k")}</Text>
             </If>
           }
           empty={<ListboxEmpty label="No command matches" />}
@@ -2086,7 +2086,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 borderColor: open() ? colors.faint : colors.border,
                 backgroundColor: colors.raised,
                 // Room for the date picker's ` ▾ ` over the field's end in the terminal.
-                paddingRight: terminal ? 3 * TERMINAL_COLUMN : 0,
+                paddingEnd: terminal ? 3 * TERMINAL_COLUMN : 0,
                 ...finish.raised,
                 transitionProperty: "border-color",
                 transitionDuration: reduceMotion() ? 0 : 120,
@@ -2097,7 +2097,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             >
               {/* A date picker's trigger leads with the calendar, as `DateTrigger` does. */}
               <If when={!terminal}>
-                <View style={{ justifyContent: "center", paddingLeft: 12, marginRight: -4 }}>
+                <View style={{ justifyContent: "center", paddingStart: 12, marginEnd: -4 }}>
                   <Icon name="calendar" size={pointer ? 16 : 18} tint={colors.muted} />
                 </View>
               </If>

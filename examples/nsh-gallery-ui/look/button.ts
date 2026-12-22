@@ -63,7 +63,7 @@ export const buttonSizes: Record<ButtonSize, ButtonDimensions> = pointer
 export function ghostOutdent(side: "left" | "right", size: ButtonSize = "regular"): ViewStyle {
   if (terminal) return {};
   const pad = -buttonSizes[size].pad;
-  return side === "left" ? { marginLeft: pad } : { marginRight: pad };
+  return side === "left" ? { marginStart: pad } : { marginEnd: pad };
 }
 
 /** The smallest target a finger gets (Accessibility, "Touch targets"). */

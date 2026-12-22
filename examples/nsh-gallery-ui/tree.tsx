@@ -90,7 +90,7 @@ function TerminalTreeRow(props: { entry: TreeEntry; detail?: string }) {
       <Text class="flex-1 text-muted-foreground group-selected:text-foreground" style={{ numberOfLines: 1 }}>
         {props.entry.label}
       </Text>
-      {props.detail ? <Text style={{ marginLeft: TERMINAL_GAP, color: colors.faint }}>{props.detail}</Text> : null}
+      {props.detail ? <Text style={{ marginStart: TERMINAL_GAP, color: colors.faint }}>{props.detail}</Text> : null}
     </View>
   );
 }
