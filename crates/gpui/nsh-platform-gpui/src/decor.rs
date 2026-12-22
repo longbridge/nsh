@@ -508,12 +508,17 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
         }
     }
 
-    if !background.is_transparent() {
+    // `backgroundClip: "text"` fills the glyphs, not the box: the text
+    // draws in its fallback color (`text::clip_fill`).
+    let clip_text = effects.is_some_and(|e| e.background_clip_text);
+    if !clip_text && !background.is_transparent() {
         cx.fill_rect(rect(0.0, 0.0, w, h), radii, background);
     }
     if let Some(e) = effects {
-        for g in e.background_images.iter().rev() {
-            gradient::draw(cx, g, w, h, radii);
+        if !clip_text {
+            for g in e.background_images.iter().rev() {
+                gradient::draw(cx, g, w, h, radii);
+            }
         }
         let widths = state.style.borders.widths.to_array().map(|w| w.0);
         for b in e.box_shadows.iter().rev() {
