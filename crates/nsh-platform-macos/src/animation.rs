@@ -75,8 +75,11 @@ impl UiAnimation {
     }
 
     /// Writes every dirty bound property's current value into its view.
-    pub(crate) fn write(&mut self, mounter: &Mounter) {
+    /// Whether one of the views that changed is an input or holds one, whose
+    /// pad may have to follow (`crate::text_input::sync`).
+    pub(crate) fn write(&mut self, mounter: &Mounter) -> bool {
         let mut any_moved = false;
+        let mut over_inputs = false;
         self.animator.write_dirty(
             |id| mounter.views.get(&id),
             |view, values, canvas| {
@@ -84,6 +87,7 @@ impl UiAnimation {
                     let mut s = view.state_mut();
                     let update = Update::between(s.anim(), &values);
                     s.set_anim(values);
+                    over_inputs |= update != Update::None && s.input_count != 0;
                     update
                 };
                 match update {
@@ -118,6 +122,7 @@ impl UiAnimation {
         if any_moved && (self.animator.animating() || !self.animator.finished.is_empty()) {
             self.moved = true;
         }
+        over_inputs
     }
 }
 
