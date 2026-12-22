@@ -232,6 +232,16 @@ dialogs answer `Ok(vec![])` when the user cancels, and an error when they cannot
 (on Linux without a file chooser portal, or on platforms without file dialogs). Every
 request that fails answers its error, never `false`.
 
+On iOS and Android there is no path to save to: write the file where the app can
+(its cache), then `export_file(path)` shows the system's picker for the user to choose
+where a copy goes (`UIDocumentPickerViewController`, `ACTION_CREATE_DOCUMENT`), and
+answers `Ok(true)` once the copy is written and `Ok(false)` when the user cancels. The
+app's own file stays the app's to delete. `open_file()`, `open_files()`, `open_folder()`
+and `open_path` work there too: `open_path` shows the file in Quick Look on iOS and in
+the user's viewer on Android (which reads the app's cache and files directories). Text
+no app opens under its own type (source code, a config file) opens as plain text on
+Android; any other file no app opens answers an error.
+
 ```rust
 use nsh_core::prelude::*;
 

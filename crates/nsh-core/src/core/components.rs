@@ -10227,7 +10227,22 @@ impl<M: TextEngine> Core<M> {
                     );
                     return;
                 }
-                if let FileRequest::OpenPath(path)
+                if matches!(request, FileRequest::ExportFile(_))
+                    && !matches!(
+                        self.components.environment.os,
+                        crate::platform::Os::Ios | crate::platform::Os::Android
+                    )
+                {
+                    answer.deliver(
+                        Vec::new(),
+                        Some(
+                            "only iOS and Android export a file; save it with a save dialog".into(),
+                        ),
+                    );
+                    return;
+                }
+                if let FileRequest::ExportFile(path)
+                | FileRequest::OpenPath(path)
                 | FileRequest::RevealPath(path)
                 | FileRequest::MoveToTrash(path) = &request
                     && !path.is_absolute()

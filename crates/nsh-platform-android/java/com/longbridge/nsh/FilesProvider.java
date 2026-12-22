@@ -10,7 +10,14 @@ import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Hands the app's own files to other apps as {@code content:} URIs: the
@@ -82,7 +89,43 @@ public final class FilesProvider extends ContentProvider {
         String extension = dot < 0 ? "" : name.substring(dot + 1);
         String mime = MimeTypeMap.getSingleton()
                 .getMimeTypeFromExtension(extension.toLowerCase());
-        return mime != null ? mime : "application/octet-stream";
+        return mime != null ? mime : UNKNOWN_TYPE;
+    }
+
+    /** A file whose extension Android knows no type for. */
+    private static final String UNKNOWN_TYPE = "application/octet-stream";
+
+    /**
+     * The types to open {@code file} as, in the order to try them: {@link #typeOf}, then plain text when it is text,
+     * for source code and config files have a type no app views ({@code .rs}) or none. Text Android takes for a video
+     * ({@code .ts}) is plain text only. {@link #UNKNOWN_TYPE} is left out: what takes it is no viewer (Play services
+     * take it for a wallet pass and do nothing).
+     */
+    static List<String> viewTypesOf(Context context, File file) {
+        String type = typeOf(context, file);
+        boolean text = isText(file);
+        List<String> types = new ArrayList<>();
+        if (!UNKNOWN_TYPE.equals(type) && !(text && type.startsWith("video/"))) types.add(type);
+        if (text && !types.contains("text/plain")) types.add("text/plain");
+        return types;
+    }
+
+    /** Whether {@code file} starts as UTF-8 text without a NUL. */
+    private static boolean isText(File file) {
+        byte[] head = new byte[8192];
+        int length;
+        try (FileInputStream in = new FileInputStream(file)) {
+            length = Math.max(0, in.read(head));
+        } catch (IOException e) {
+            return false;
+        }
+        for (int i = 0; i < length; i++) {
+            if (head[i] == 0) return false;
+        }
+        // Not the end of the input: the last character may be cut off.
+        return !StandardCharsets.UTF_8.newDecoder()
+                .decode(ByteBuffer.wrap(head, 0, length), CharBuffer.allocate(length), false)
+                .isError();
     }
 
     @Override
@@ -120,7 +163,7 @@ public final class FilesProvider extends ContentProvider {
     @Override
     public String getType(Uri uri) {
         File file = fileFor(uri);
-        return file == null ? "application/octet-stream" : typeOf(getContext(), file);
+        return file == null ? UNKNOWN_TYPE : typeOf(getContext(), file);
     }
 
     @Override

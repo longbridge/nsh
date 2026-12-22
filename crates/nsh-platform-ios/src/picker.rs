@@ -1,7 +1,9 @@
 //! `Picker.pickFiles`: the system's document picker,
 //! `UIDocumentPickerViewController`, which hands the app copies of the files
 //! picked; they are read as they are. `pick_paths` returns those copies'
-//! paths directly, without reading their contents into memory.
+//! paths directly, without reading their contents into memory. `export_path`
+//! shows the same picker the other way round: the user chooses where a copy
+//! of one of the app's own files goes.
 //!
 //! `Picker.pickImages`: the system's photo picker, `PHPickerViewController`
 //! (no photo library permission: the picker runs out of process and hands
@@ -25,7 +27,7 @@ use nsh_core::{
 };
 use nsh_engine::EngineControl;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject},
 };
@@ -175,6 +177,8 @@ pub(crate) fn uniform_types() -> bool {
     })
 }
 
+const NOT_SHOWN: &str = "the document picker cannot be shown";
+
 thread_local! {
     /// The delegates of the document pickers shown (a picker holds its
     /// delegate weakly).
@@ -185,6 +189,10 @@ pub(crate) struct DocumentIvars {
     id: u32,
     request: FilePickRequest,
     paths: bool,
+    /// The app's file the picker hands out ([`export_path`]): what it is
+    /// answered with, in place of the copies' paths, which are not the
+    /// app's to read.
+    exported: Option<std::path::PathBuf>,
     control: EngineControl,
 }
 
@@ -205,7 +213,12 @@ define_class!(
                 .filter_map(|url| url.path())
                 .map(|path| std::path::PathBuf::from(path.to_string()))
                 .collect();
-            let DocumentIvars { id, request, control, paths: only_paths } = self.ivars();
+            let DocumentIvars { id, request, control, paths: only_paths, exported } = self.ivars();
+            if let Some(exported) = exported {
+                answer_paths(control, *id, vec![exported.clone()], None);
+                self.forget();
+                return;
+            }
             if *only_paths {
                 answer_paths(control, *id, paths, None);
                 self.forget();
@@ -254,6 +267,19 @@ impl DocumentDelegate {
             answer(&state.control, state.id, Vec::new());
         }
     }
+
+    /// Answers for a picker that could not be shown.
+    fn refuse(&self, error: &str) {
+        let state = self.ivars();
+        log::warn!("{error}");
+        if state.paths {
+            answer_paths(&state.control, state.id, Vec::new(), Some(error));
+        } else {
+            answer(&state.control, state.id, Vec::new());
+        }
+        self.forget();
+    }
+
     fn forget(&self) {
         let this: *const Self = self;
         SHOWN_DOCUMENTS.with_borrow_mut(|shown| shown.retain(|d| !std::ptr::eq(&**d, this)));
@@ -312,21 +338,14 @@ fn show_documents(
 ) {
     let failed = || {
         if paths {
-            answer_paths(
-                control,
-                id,
-                Vec::new(),
-                Some("the document picker cannot be shown"),
-            );
+            answer_paths(control, id, Vec::new(), Some(NOT_SHOWN));
         } else {
             answer(control, id, Vec::new());
         }
     };
-    let mtm = MainThreadMarker::from(view);
-    let (Some(type_class), Some(picker_class), Some(top)) = (
+    let (Some(type_class), Some(picker_class)) = (
         uniform_types().then(|| class(c"UTType")).flatten(),
         class(c"UIDocumentPickerViewController"),
-        crate::system::top_controller(view),
     ) else {
         log::warn!("the document picker cannot be shown");
         failed();
@@ -367,21 +386,82 @@ fn show_documents(
             return;
         };
         let _: () = msg_send![&picker, setAllowsMultipleSelection: request.multiple()];
-        let picker: Retained<UIViewController> = Retained::cast_unchecked(picker);
-        let delegate = DocumentDelegate::alloc(mtm).set_ivars(DocumentIvars {
+        let ivars = DocumentIvars {
             id,
             request,
             paths,
+            exported: None,
             control: control.clone(),
-        });
+        };
+        present_documents(view, Retained::cast_unchecked(picker), ivars);
+    }
+}
+
+/// Presents document picker `picker` over `view`'s window, answered as
+/// `ivars` say.
+///
+/// # Safety
+/// `picker` is a `UIDocumentPickerViewController`.
+unsafe fn present_documents(
+    view: &UIView,
+    picker: Retained<UIViewController>,
+    ivars: DocumentIvars,
+) {
+    let delegate = DocumentDelegate::alloc(MainThreadMarker::from(view)).set_ivars(ivars);
+    // SAFETY: `NSObject`'s initializer, and the delegate of the picker and of
+    // its presentation, whose protocols `DocumentDelegate` implements.
+    let delegate = unsafe {
         let delegate: Retained<DocumentDelegate> = msg_send![super(delegate), init];
         let _: () = msg_send![&picker, setDelegate: &*delegate];
         picker.setOverrideUserInterfaceStyle(crate::system::appearance());
         if let Some(sheet) = picker.presentationController() {
             let _: () = msg_send![&sheet, setDelegate: &*delegate];
         }
-        SHOWN_DOCUMENTS.with_borrow_mut(|shown| shown.push(delegate));
-        top.presentViewController_animated_completion(&picker, true, None);
+        delegate
+    };
+    SHOWN_DOCUMENTS.with_borrow_mut(|shown| shown.push(delegate.clone()));
+    crate::presenting::present_settled(
+        view.retain(),
+        picker,
+        Box::new(move || delegate.refuse(NOT_SHOWN)),
+    );
+}
+
+/// Shows the document picker over `view`'s window for file request `id`, for
+/// the user to choose where a copy of the app's file at `path` goes. The
+/// system copies it before the picker answers.
+pub(crate) fn export_path(
+    id: u32,
+    path: std::path::PathBuf,
+    view: &UIView,
+    control: &EngineControl,
+) {
+    if !path.is_file() {
+        let error = format!("`{}` is no file", path.display());
+        return answer_paths(control, id, Vec::new(), Some(&error));
+    }
+    let Some(picker_class) = class(c"UIDocumentPickerViewController") else {
+        return answer_paths(control, id, Vec::new(), Some(NOT_SHOWN));
+    };
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    // SAFETY: UIKit's documented API (iOS 14+), sent dynamically.
+    unsafe {
+        let alloc: Allocated<AnyObject> = msg_send![picker_class, alloc];
+        let picker: Retained<AnyObject> = msg_send![
+            alloc,
+            initForExportingURLs: &*NSArray::from_retained_slice(&[url]),
+            asCopy: true
+        ];
+        // The whole name the copy gets, which the user may change.
+        let _: () = msg_send![&picker, setShouldShowFileExtensions: true];
+        let ivars = DocumentIvars {
+            id,
+            request: FilePickRequest::new(false, 0),
+            paths: true,
+            exported: Some(path),
+            control: control.clone(),
+        };
+        present_documents(view, Retained::cast_unchecked(picker), ivars);
     }
 }
 

@@ -3025,6 +3025,20 @@ impl Mounter {
                 nsh_core::file_dialog::FileRequest::OpenDialog(dialog) => {
                     crate::picker::pick_paths(request_id, dialog, native.view(), &self.control);
                 }
+                nsh_core::file_dialog::FileRequest::ExportFile(path) => {
+                    crate::picker::export_path(request_id, path, native.view(), &self.control);
+                }
+                nsh_core::file_dialog::FileRequest::OpenPath(path) => {
+                    let answer = match crate::preview::open(&path, native.view()) {
+                        Ok(()) => nsh_core::EventPayload::file_answer(request_id, Vec::new()),
+                        Err(error) => nsh_core::EventPayload::file_failed(request_id, error),
+                    };
+                    self.control.dispatch_event(
+                        nsh_core::ROOT_ID,
+                        nsh_core::EventKind::FileRequest,
+                        answer,
+                    );
+                }
                 _ => self.control.dispatch_event(
                     nsh_core::ROOT_ID,
                     nsh_core::EventKind::FileRequest,

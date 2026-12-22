@@ -44,6 +44,10 @@ import java.util.Set;
  * the engine opened ({@link Opened}), and it reads their bytes as they are
  * into native memory, never into the Java heap; one larger than the request
  * reads is not read: it answers with its name and size only.
+ *
+ * <p>{@code export_file}: the same picker the other way round ({@code
+ * ACTION_CREATE_DOCUMENT}): the user chooses where a copy of one of the app's
+ * own files goes, and this class writes it there.
  */
 final class Picker {
     private static final String TAG = "nsh";
@@ -65,6 +69,8 @@ final class Picker {
         /** Path requests copy to cache instead of returning bytes. */
         Mounter paths;
         boolean folders;
+        /** The app's own file to hand out ({@link #write}), in place of a pick; null: none. */
+        String export;
         /** The extensions a pick of files offers; none: any file. */
         String[] extensions = new String[0];
         /** The largest file a pick of files reads; a larger one answers with its name and size only. */
@@ -85,7 +91,18 @@ final class Picker {
             return;
         }
         Intent intent;
-        if (request.files) {
+        if (request.export != null) {
+            java.io.File file = new java.io.File(request.export);
+            if (!file.isFile()) {
+                answerNothing(request, "no file at " + request.export);
+                return;
+            }
+            intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            // The type of the name's own extension, or the system adds one to the name.
+            intent.setType(FilesProvider.typeOf(context, file));
+            intent.putExtra(Intent.EXTRA_TITLE, file.getName());
+        } else if (request.files) {
             intent = documents(request);
         } else if (Build.VERSION.SDK_INT >= 33 || (Build.VERSION.SDK_INT >= 30
                 && SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2)) {
@@ -150,24 +167,54 @@ final class Picker {
      */
     @SuppressWarnings("deprecation")
     public static final class Results extends android.app.Fragment {
+        private static final String EXPORT_CODES = "com.longbridge.nsh.exportCodes";
+        private static final String EXPORT_PATHS = "com.longbridge.nsh.exportPaths";
+
         private final android.util.SparseArray<Request> pending = new android.util.SparseArray<>();
+        /**
+         * The files handed out by the pickers shown, by their codes: kept in the saved state, so that the document the
+         * user made is written even when the system took the activity, or the process, away behind the picker.
+         */
+        private final android.util.SparseArray<String> exports = new android.util.SparseArray<>();
         private int next = 0x4e00;
 
         @Override
         public void onCreate(Bundle state) {
             super.onCreate(state);
             setRetainInstance(true);
+            int[] codes = state != null ? state.getIntArray(EXPORT_CODES) : null;
+            String[] paths = state != null ? state.getStringArray(EXPORT_PATHS) : null;
+            if (codes == null || paths == null) return;
+            for (int i = 0; i < codes.length && i < paths.length; i++) {
+                exports.put(codes[i], paths[i]);
+                next = Math.max(next, codes[i] + 1);
+            }
+        }
+
+        @Override
+        public void onSaveInstanceState(Bundle state) {
+            super.onSaveInstanceState(state);
+            int[] codes = new int[exports.size()];
+            String[] paths = new String[codes.length];
+            for (int i = 0; i < codes.length; i++) {
+                codes[i] = exports.keyAt(i);
+                paths[i] = exports.valueAt(i);
+            }
+            state.putIntArray(EXPORT_CODES, codes);
+            state.putStringArray(EXPORT_PATHS, paths);
         }
 
         void start(Intent intent, Request request) {
             int code = next++;
             if (next > 0x4eff) next = 0x4e00;
             pending.put(code, request);
+            if (request.export != null) exports.put(code, request.export);
             try {
                 startActivityForResult(intent, code);
             } catch (RuntimeException e) {
                 Log.w(TAG, "cannot show the photo picker", e);
                 pending.remove(code);
+                exports.remove(code);
                 answerNothing(request, "cannot show the document picker");
             }
         }
@@ -175,6 +222,15 @@ final class Picker {
         @Override
         public void onActivityResult(int code, int result, Intent data) {
             Request request = pending.get(code);
+            String export = exports.get(code);
+            if (export != null) {
+                pending.remove(code);
+                exports.remove(code);
+                Uri to = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+                ContentResolver resolver = getActivity().getApplicationContext().getContentResolver();
+                new Thread(() -> write(resolver, new java.io.File(export), to, request), "nsh-picker").start();
+                return;
+            }
             if (request == null) {
                 super.onActivityResult(code, result, data);
                 return;
@@ -271,6 +327,48 @@ final class Picker {
             values[i + 2] = paths.get(i);
         }
         request.view.post(() -> request.paths.eventMap(1, Native.FILE_REQUEST, keys, values));
+    }
+
+    /**
+     * Copies the app's file {@code from} into {@code to}, the document the user made for it (null: cancelled), and
+     * answers {@code request} (null: whoever asked is gone). A document that could not be written is taken back, rather
+     * than left empty or cut short where the user saves things.
+     */
+    private static void write(ContentResolver resolver, java.io.File from, Uri to, Request request) {
+        List<String> written = new ArrayList<>();
+        String error = null;
+        if (to != null) {
+            try (InputStream in = new java.io.FileInputStream(from); java.io.OutputStream out = truncated(resolver, to)) {
+                byte[] buffer = new byte[64 * 1024];
+                for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
+                written.add(from.getAbsolutePath());
+            } catch (Exception e) {
+                Log.w(TAG, "cannot write the document", e);
+                error = "cannot write the document: " + e.getMessage();
+            }
+            if (error != null) {
+                written.clear();
+                try {
+                    android.provider.DocumentsContract.deleteDocument(resolver, to);
+                } catch (Exception e) {
+                    Log.w(TAG, "cannot take the document back", e);
+                }
+            }
+        }
+        if (request != null) answerPaths(request, written, error);
+    }
+
+    /** A stream that replaces what is in the document (one the user chose to overwrite may be longer). */
+    private static java.io.OutputStream truncated(ContentResolver resolver, Uri to) throws java.io.IOException {
+        java.io.OutputStream out;
+        try {
+            out = resolver.openOutputStream(to, "wt");
+        } catch (java.io.FileNotFoundException | IllegalArgumentException | UnsupportedOperationException e) {
+            // A provider that knows only plain writing.
+            out = resolver.openOutputStream(to, "w");
+        }
+        if (out == null) throw new java.io.IOException("no stream for " + to);
+        return out;
     }
 
     /** Streams provider data into unique app-owned copies, with bounded memory and no size cap. */

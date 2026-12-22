@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 
+use dispatch2::MainThreadBound;
 use nsh_core::{NodeId, ROOT_ID};
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_ui_kit::{UIApplication, UIView, UIViewController, UIWindow, UIWindowScene};
@@ -61,6 +62,52 @@ pub fn presenting_controller(mtm: MainThreadMarker) -> Option<Retained<UIViewCon
     }
     let window = key_window(mtm)?;
     crate::system::top_controller(&window)
+}
+
+/// How long a presentation waits before it looks again at a transition in
+/// its way, in milliseconds (a frame).
+const LOOK_MS: u64 = 16;
+
+/// The most looks it makes (three seconds: a sheet's transition is half of
+/// one).
+const MAX_LOOKS: u32 = (3_000 / LOOK_MS) as u32;
+
+/// Presents `controller` over `view`'s window once nothing there is
+/// appearing or leaving: UIKit drops what is presented over a controller in
+/// a transition, and tells nobody. `failed` runs in its place when there is
+/// no window to present over, or the transition does not end.
+pub(crate) fn present_settled(
+    view: Retained<UIView>,
+    controller: Retained<UIViewController>,
+    failed: Box<dyn FnOnce()>,
+) {
+    look(view, controller, failed, 0);
+}
+
+fn look(
+    view: Retained<UIView>,
+    controller: Retained<UIViewController>,
+    failed: Box<dyn FnOnce()>,
+    looks: u32,
+) {
+    let Some(top) = crate::system::top_controller(&view) else {
+        return failed();
+    };
+    // What the top one still presents is leaving (`top_controller`).
+    if top.presentedViewController().is_none() && !top.isBeingPresented() {
+        return top.presentViewController_animated_completion(&controller, true, None);
+    }
+    if looks >= MAX_LOOKS {
+        return failed();
+    }
+    let mtm = MainThreadMarker::from(&*view);
+    let next = MainThreadBound::new((view, controller, failed), mtm);
+    crate::replace::after(LOOK_MS, move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let (view, controller, failed) = next.into_inner(mtm);
+            look(view, controller, failed, looks + 1);
+        }
+    });
 }
 
 /// The key window of the application's foreground scenes.

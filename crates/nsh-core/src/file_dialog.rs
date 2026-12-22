@@ -21,9 +21,11 @@
 //! [`Environment::file_requests`](crate::platform::Environment::file_requests)
 //! is set get these commands. Desktops support the full set; iOS and
 //! Android support the open dialog, returning app-owned copies without
-//! reading their contents into memory. Android also supports opening paths.
-//! Unsupported requests (including all requests on the web) answer with
-//! an error.
+//! reading their contents into memory, opening a file of the app's own (Quick
+//! Look; the app Android resolves for it), and handing one out to a place the
+//! user chooses ([`crate::element::export_file`]), which only they have: a
+//! desktop app writes to the path its save dialog answers. Unsupported
+//! requests (including all requests on the web) answer with an error.
 //!
 //! The dialogs and local-path operations are exposed to TSX on
 //! `nsh/desktop` (`FileDialog`, `openPath`, `revealPath`, `moveToTrash`)
@@ -295,6 +297,11 @@ pub enum FileRequest {
     /// Show the save dialog: answer with the path chosen, none when
     /// cancelled, or the error.
     SaveDialog(SaveDialog),
+    /// Copy the app's own file to a place the user chooses (iOS's document
+    /// picker for exporting, Android's `ACTION_CREATE_DOCUMENT`), under the
+    /// file's name: answer with the file's own path once the copy is whole,
+    /// with none when cancelled, or the error. Sent to iOS and Android only.
+    ExportFile(PathBuf),
     /// Open the file or folder in its default app: answer with no error
     /// when it opened.
     OpenPath(PathBuf),
