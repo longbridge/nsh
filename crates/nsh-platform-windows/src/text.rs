@@ -5440,8 +5440,9 @@ impl YClip {
 struct Painter<'a> {
     dc: &'a ID2D1DeviceContext,
     brush: &'a ID2D1SolidColorBrush,
-    /// `backgroundClip: "text"`: the view's background brush, which glyphs
-    /// draw with in place of their colors.
+    /// `backgroundClip: "text"`: the view's background brush. A painter
+    /// with one paints only that background, inside the glyphs, and leaves
+    /// their colors and decorations to the text's own pass.
     fill: Option<&'a ID2D1Brush>,
     res: &'a Resources,
     /// Context world transform, to snap glyph baselines and decorations to
@@ -5749,6 +5750,9 @@ impl Painter<'_> {
                 &pieces,
                 |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
                 |run, left, right| {
+                    if self.fill.is_some() {
+                        return;
+                    }
                     for piece in run {
                         self.decorate(piece, (left.0, (right - left).0));
                     }
@@ -6324,6 +6328,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
     let y_clip = YClip::from_cx(cx);
     let y_clip = y_clip.as_ref();
+    draw_clipped_background(cx, state, drawn, layout, y_clip);
     if drawn.text.has_backgrounds() {
         layout.background_rects_clipped(&drawn.text, oy, y_clip, |x, y, w, h, r, color| {
             let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
@@ -6350,10 +6355,9 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         return;
     }
     let Some(res) = resources(cx.gfx) else { return };
-    let clip_fill = crate::decor::text_clip_brush(cx, state);
     let brush = cx.solid(Color::BLACK).clone();
     let scale = cx.scale.max(0.01);
-    let mut painter = Painter {
+    let painter = Painter {
         fill: None,
         dc: cx.dc,
         brush: &brush,
@@ -6386,8 +6390,36 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         .anim
         .color
         .or_else(|| state.live.as_ref()?.text_color());
-    painter.fill = clip_fill.as_ref();
     painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
+}
+
+/// `backgroundClip: "text"`: paints the view's background inside its
+/// text's glyphs, under everything the text draws, as in CSS: a text color
+/// that is not transparent covers it.
+fn draw_clipped_background(
+    cx: &mut DrawCx<'_>,
+    state: &ViewState,
+    drawn: &DrawnText,
+    layout: &WinLayout,
+    y_clip: Option<&YClip>,
+) {
+    let Some(fill) = crate::decor::text_clip_brush(cx, state) else {
+        return;
+    };
+    let Some(res) = resources(cx.gfx) else { return };
+    let brush = cx.solid(Color::BLACK).clone();
+    let scale = cx.scale.max(0.01);
+    let painter = Painter {
+        fill: Some(&fill),
+        dc: cx.dc,
+        brush: &brush,
+        res: &res,
+        transform: cx.transform.to_3x2(),
+        scale,
+        px: 1.0 / scale,
+    };
+    let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    painter.paint_clipped(&drawn.text, layout, ox, oy, None, y_clip, (0.0, 0.0));
 }
 
 /// Draws a blurred text shadow from a cached glyph recording through
