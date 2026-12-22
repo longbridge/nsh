@@ -3763,6 +3763,8 @@ type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
 
 `name` is a renderer your app's Rust crate registers; `spec` lists its props and events as [`nativeComponent`](#nativecomponent)'s does. Each prop is sent to the renderer when it changes, and a prop bound to an animated value moves it on every frame without JS. Children are drawn over the renderer's frame.
 
+In `prepare`, a renderer can borrow the original wgpu adapter and instance with `cx.adapter()` and `cx.instance()`. Use them with `cx.device()` and `cx.queue()` to initialize an external renderer on the same GPU device. Both return `None` if the runtime supplies only a device and queue.
+
 The renderer implements `GpuRenderer` from the `nsh-gpu` crate, which re-exports `wgpu`. It builds its pipelines once in `prepare`, takes its props in `set_prop`, and encodes a frame into `frame.target()` in `render`. A frame is rendered when a prop, the view's size or its scale changed, and on every display frame while `animating()` returns `true`. `frame.emit(name, data)` sends an event: `pick` reaches `onPick`.
 
 ```tsx tabs
