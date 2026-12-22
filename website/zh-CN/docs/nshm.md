@@ -173,7 +173,7 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 | Feature | TSX | 作用 |
 |---|---|---|
 | `camera` | `Camera` | 在 iOS 和 Android 上用系统相机拍一张照片 |
-| `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS、Android 和 Web |
+| `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS、Android、Windows 和 Web |
 | `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片 |
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
 | `share` | `Share` | 在 iOS、Android、macOS、Windows 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
@@ -201,7 +201,7 @@ if (await Camera.available()) {
 
 ### Location
 
-`Location` 在用户允许后读取设备的位置：用 `current` 读一次，或用 `watch` 在位置变化时持续收到，形式和浏览器的 `navigator.geolocation` 一致。macOS 和 iOS 用 CoreLocation 读取，Android 用系统的 `LocationManager`（Android 12 起用它的融合定位，不需要 Google Play 服务），Web 用浏览器的 `navigator.geolocation`；应用第一次读取时，系统或浏览器会询问用户。只在应用使用期间读取，不支持后台定位。
+`Location` 在用户允许后读取设备位置：用 `current` 读一次，或用 `watch` 在位置变化时持续收到，形式和浏览器的 `navigator.geolocation` 一致。macOS 和 iOS 用 CoreLocation 读取，Android 用系统的 `LocationManager`（Android 12 起用它的融合定位，不需要 Google Play 服务），Windows 用 `Windows.Devices.Geolocation.Geolocator`，Web 用浏览器的 `navigator.geolocation`；应用第一次读取时，系统或浏览器会询问用户。只在应用使用期间读取，不支持后台定位。
 
 ```sh
 nsh add nsh-extra --features location
@@ -223,13 +223,13 @@ if (await Location.available()) {
 }
 ```
 
-- `available()` 在开启了该 feature 构建的 macOS、iOS、Android 应用（Android 上包括 `nsh run`），以及有 `navigator.geolocation` 的浏览器中为 `true`；在 Windows、Linux、终端、headless 运行，以及以裸二进制运行的 Apple 应用（`nsh run --target macos`，没有 `Info.plist`，系统不会询问）中为 `false`。
-- `authorization()` 不询问用户，直接给出当前允许的范围：`"notDetermined"`、`"whenInUse"`、`"always"`、`"denied"` 或 `"restricted"`。Web 只有 `"whenInUse"`（已允许）、`"denied"` 和 `"notDetermined"`（会询问）。`requestAuthorization()` 询问用户并给出回答；读取时会自动询问，只在想自己决定询问时机时才需要先调用。Android 12 起用户可以选择精确位置或大致位置，两者都是 `"whenInUse"`；用户第一次拒绝后 Android 还允许应用再问一次，所以 `authorization()` 在用户第二次拒绝前为 `"notDetermined"`，之后为 `"denied"`。
-- `current({ accuracy, timeout })` 给出一个 `Position`（`coords.latitude`、`longitude`、以米为单位的 `accuracy`、`altitude`、`altitudeAccuracy`、`heading`、`speed`，设备不知道的为 `null`；以及自 epoch 起的毫秒数 `timestamp`）。`altitude` 是海拔高度：Android 上取 Android 14 起定位结果携带的海拔，没有时为 `null`（定位结果自身的高度是相对 WGS84 椭球面的）。十秒内读到过的位置会立即返回。`accuracy` 可以是 `"best"`、`"high"`、`"balanced"`（默认）或 `"low"`。
+- `available()` 在开启了该 feature 构建的 macOS、iOS、Android 应用（Android 上包括 `nsh run`）、Windows，以及有 `navigator.geolocation` 的浏览器中为 `true`；在 Linux、终端、headless 运行，以及以裸二进制运行的 Apple 应用（`nsh run --target macos`，没有 `Info.plist`，系统不会询问）中为 `false`。
+- `authorization()` 不询问用户，直接给出当前允许的范围：`"notDetermined"`、`"whenInUse"`、`"always"`、`"denied"` 或 `"restricted"`。Web 只有 `"whenInUse"`（已允许）、`"denied"` 和 `"notDetermined"`（会询问）。`requestAuthorization()` 询问用户并给出回答；读取时会自动询问，只在想自己决定询问时机时才需要先调用。Android 12 起用户可以选择精确位置或大致位置，两者都是 `"whenInUse"`；用户第一次拒绝后 Android 还允许应用再问一次，所以 `authorization()` 在用户第二次拒绝前为 `"notDetermined"`，之后为 `"denied"`。Windows 上用户在“设置 > 隐私和安全性 > 位置”中控制访问权限。
+- `current({ accuracy, timeout })` 给出一个 `Position`（`coords.latitude`、`longitude`、以米为单位的 `accuracy`、`altitude`、`altitudeAccuracy`、`heading`、`speed`，设备不知道的为 `null`；以及自 epoch 起的毫秒数 `timestamp`）。`altitude` 是海拔高度：Android 上取 Android 14 起定位结果携带的海拔（定位结果自身的高度是相对 WGS84 椭球面的），Windows 上取使用大地水准面（geoid）参考系时的海拔；没有时为 `null`。十秒内读到过的位置会立即返回。`accuracy` 可以是 `"best"`、`"high"`、`"balanced"`（默认）或 `"low"`。
 - `watch(listener, onError?, { accuracy, distanceFilter })` 每有新位置就调用 `listener`，返回一个停止它的函数。`onError` 收到使 watch 结束的错误。
 - 读取失败时得到一个 `Error`，其 `code` 为 `"EACCES"`（用户不允许）、`"ETIMEDOUT"`（`timeout` 内没有结果）、`"ERR_POSITION_UNAVAILABLE"`（设备找不到位置）或 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`（这里读不到位置）；选项超出范围时抛出 `RangeError`。
 
-该 feature 会在 iOS 和 macOS 应用的 `Info.plist` 中加入 `NSLocationWhenInUseUsageDescription`，为沙盒化的 macOS 应用加入定位 entitlement，并在 Android 清单中加入 `ACCESS_FINE_LOCATION` 和 `ACCESS_COARSE_LOCATION` 权限。Rust 代码使用 `nsh_extra::location`：`available()`、`authorization().await`、`request_authorization().await`、`current(LocationRequest).await`，以及 `watch(LocationRequest)`，它的 `next().await` 给出每个位置（丢弃即停止）。
+该 feature 会在 iOS 和 macOS 应用的 `Info.plist` 中加入 `NSLocationWhenInUseUsageDescription`，为沙盒化的 macOS 应用加入定位 entitlement，并在 Android 清单中加入 `ACCESS_FINE_LOCATION` 和 `ACCESS_COARSE_LOCATION` 权限。Windows 非打包应用无需声明任何条目。Rust 代码使用 `nsh_extra::location`：`available()`、`authorization().await`、`request_authorization().await`、`current(LocationRequest).await`，以及 `watch(LocationRequest)`，它的 `next().await` 给出每个位置（丢弃即停止）。
 
 Rust 宿主可以通过 `nsh_extra::location::set_backend(Some(backend))` 为进程内的所有应用提供 `LocationBackend`。宿主负责请求授权和处理超时，通过 `LocationSink` 上报位置。`start` 为每次请求返回独立的 `LocationControl`。模块在 `current` 收到第一个结果后，或在应用停止或释放监听时，通过该句柄停止定位。`set_backend(None)` 让后续请求恢复使用平台定位服务。
 

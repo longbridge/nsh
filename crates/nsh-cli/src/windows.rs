@@ -65,10 +65,28 @@ const DXC_FILES: [&str; 4] = [
     "dxcompiler.LICENSE-MS.txt",
 ];
 
-/// The runtime's `dxcompiler.dll` when the app keeps the `shader` feature:
-/// wgpu compiles a shader view's pipeline with it, next to the executable,
-/// about ten times faster than with Windows' own FXC (#4763). An app
-/// without shader views is packaged without it (22 MB). `None` also when
+/// Whether the app's release runner has the `shader` feature. A Rust app
+/// has no bundle to read: its runner has what Cargo built it with.
+pub(crate) fn keeps_shader(
+    app: Option<&crate::rust_app::RustApp>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+) -> bool {
+    if let Some(app) = app
+        && built.rust_root
+    {
+        return app.windows_runner_links_shaders();
+    }
+    let rust = app.map(crate::rust_app::rust_code_use).unwrap_or_default();
+    crate::native_features::choose(built.native_use.as_ref(), &config.features, rust)
+        .into_iter()
+        .any(|c| c.feature == "shader" && c.keep)
+}
+
+/// The runtime's `dxcompiler.dll` when the app keeps the `shader` feature
+/// ([`keeps_shader`]): wgpu compiles a shader view's pipeline with it, next
+/// to the executable, about ten times faster than with Windows' own FXC
+/// (#4763). An app without shader views is packaged without it (22 MB). `None` also when
 /// the runtime has none (a checkout's, an older one): the app then
 /// compiles with FXC, as before.
 fn shader_compiler(
@@ -76,13 +94,8 @@ fn shader_compiler(
     built: &crate::build::Built,
     runner: &Path,
 ) -> Option<std::path::PathBuf> {
-    let rust = crate::rust_app::current()
-        .map(|app| crate::rust_app::rust_code_use(&app))
-        .unwrap_or_default();
-    let shader = crate::native_features::choose(built.native_use.as_ref(), &config.features, rust)
-        .into_iter()
-        .any(|c| c.feature == "shader" && c.keep);
-    if !shader {
+    if !keeps_shader(crate::rust_app::current().as_ref(), config, built) {
+        ui::debug("leave out `dxcompiler.dll`: the runner has no `shader`");
         return None;
     }
     let runtime_dir = |root: std::path::PathBuf| root.join(Platform::Windows.dir());

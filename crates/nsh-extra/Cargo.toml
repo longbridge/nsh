@@ -20,12 +20,13 @@ workspace = true
 default = []
 # `Camera`: photos taken with the system's camera (iOS, Android).
 camera = ["dep:tokio"]
-# `Location`: the device's position (macOS, iOS, Android, the web).
+# `Location`: the device's position (macOS, iOS, Android, Windows, the web).
 location = [
   "dep:dispatch2",
   "dep:objc2",
   "dep:objc2-foundation",
   "dep:objc2-core-location",
+  "dep:windows",
   "dep:wasm-bindgen",
   "dep:js-sys",
   "dep:web-sys",
@@ -102,13 +103,15 @@ objc2-core-location = { workspace = true, optional = true }
 nsh-platform-android.workspace = true
 ndk-context.workspace = true
 
-# Share's sheet (`DataTransferManager`) and Speech's recognizer (dictation) on
-# Windows.
+# Share's sheet (`DataTransferManager`), Location (WinRT geolocation) and
+# Speech's recognizer (dictation) on Windows.
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { workspace = true, optional = true }
 windows-collections = { workspace = true, optional = true }
 windows = { workspace = true, optional = true, features = [
   "ApplicationModel_DataTransfer",
+  "Devices_Enumeration",
+  "Devices_Geolocation",
   "Foundation",
   "Foundation_Collections",
   "Globalization",

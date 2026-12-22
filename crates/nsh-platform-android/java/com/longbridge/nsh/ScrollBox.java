@@ -409,12 +409,14 @@ final class ScrollBox extends FrameLayout implements Node {
             if (stickyPinned[i]) {
                 v.setTranslationX(scroller.getScrollX() - insetLeft);
                 v.setTranslationY(scroller.getScrollY() - insetTop - scroller.getTranslationY());
+                Skew.moved(v);
                 continue;
             }
             float extra = mounter.stickyOffset(stickyCells[i]);
             float travel = stickyEnd[i] - stickyStart[i];
             float t = Math.max(Math.min(travel, 0), Math.min(Math.max(travel, 0), offset + extra - stickyStart[i]));
             if (horizontal) v.setTranslationX(t); else v.setTranslationY(t);
+            Skew.moved(v);
         }
     }
 
@@ -531,7 +533,7 @@ final class ScrollBox extends FrameLayout implements Node {
         if (content.lifted.length > 0 && content.getParent() == v) {
             int save = canvas.save();
             canvas.translate(content.getLeft(), content.getTop());
-            android.graphics.Matrix m = content.getMatrix();
+            android.graphics.Matrix m = Skew.matrix(content);
             if (!m.isIdentity()) canvas.concat(m);
             content.drawLifted(canvas, v.getDrawingTime());
             canvas.restoreToCount(save);
@@ -2215,7 +2217,7 @@ final class ScrollBox extends FrameLayout implements Node {
             // Inward: from this view down to its content, through the scroll and any zoom.
             for (View v = content; v != this; ) {
                 View p = (View) v.getParent();
-                if (!v.getMatrix().isIdentity()) m.postConcat(v.getMatrix());
+                if (!Skew.matrix(v).isIdentity()) m.postConcat(Skew.matrix(v));
                 m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
                 v = p;
             }
@@ -2224,7 +2226,7 @@ final class ScrollBox extends FrameLayout implements Node {
         } else {
             for (View v = this; v != to; ) {
                 View p = (View) v.getParent();
-                if (!v.getMatrix().isIdentity()) m.postConcat(v.getMatrix());
+                if (!Skew.matrix(v).isIdentity()) m.postConcat(Skew.matrix(v));
                 m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
                 v = p;
             }

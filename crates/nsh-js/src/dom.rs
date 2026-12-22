@@ -3010,8 +3010,9 @@ unsafe extern "C" fn bind_prop_run(
 }
 
 /// `spread(node, props, skip?)`: every prop of `props` (an object, possibly
-/// with getters), followed; but those `skip` (an object) has as keys, which
-/// attributes written after the spread set (the compiler passes them).
+/// with getters), followed; but `children`, which the element's own children
+/// render, and those `skip` (an object) has as keys, which attributes written
+/// after the spread set (the compiler passes them).
 unsafe extern "C" fn spread(
     cx: *mut JsContext,
     _this: JsValue,
@@ -3114,14 +3115,19 @@ unsafe fn spread_props(
             qjs::JS_FreeValue(cx, next);
             return qjs::JS_EXCEPTION;
         }
+        // `children` is never read: a getter that builds the content, which
+        // the element's own children or the component render (a read here
+        // would build it once more on every run, and make this effect track
+        // it).
+        let children = qjs::JS_NewAtom(cx, c"children".as_ptr());
         let mut failed = None;
         for i in 0..len as usize {
             let atom = (*tab.add(i)).atom;
-            // Left-out keys are never read: `children` is a getter that
-            // builds the content, which the component renders itself (and a
-            // read here would also make this effect track the content).
-            // Looked up by atom in an object of ours with plain values: the
-            // lookup cannot throw.
+            if atom == children {
+                continue;
+            }
+            // Nor are left-out keys. Looked up by atom in an object of ours
+            // with plain values: the lookup cannot throw.
             if let Some(skip) = skip
                 && qjs::JS_GetOwnProperty(cx, ptr::null_mut(), skip, atom) > 0
             {
@@ -3170,6 +3176,7 @@ unsafe fn spread_props(
                 break;
             }
         }
+        qjs::JS_FreeAtom(cx, children);
         qjs::JS_FreePropertyEnum(cx, tab, len);
         // What a function or a Proxy gives can lose keys between runs (an
         // object's keys stay): those it no longer has are unset.
@@ -6331,8 +6338,7 @@ unsafe extern "C" fn render_host(
         Ok(node) => node,
         Err(e) => return e,
     };
-    let skip: &[&str] = if children { &[] } else { &["children"] };
-    let r = spread_except(cx, node, props, skip).and_then(|()| {
+    let r = spread_except(cx, node, props, &[]).and_then(|()| {
         if !children {
             return Ok(());
         }
@@ -8695,6 +8701,48 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, [r#"Some("a")"#, r#"Some("c")"#]);
+    }
+
+    /// A host element's spread never reads `children`, a getter that builds
+    /// the content: the element's own children render it. Read by the spread
+    /// too, it would be built once more on every run, and dropped.
+    #[test]
+    fn spread_leaves_children_to_the_element() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            &[
+                REPORT,
+                r#"
+            import { signal, View } from "nsh";
+            import { component, element, insert, spread } from "nsh:rt";
+            const id = signal("a");
+            const reads = [];
+            const make = (name) => ({
+                get children() { reads.push(`${name} children`); return element("view"); },
+                get testID() { reads.push(`${name} ${id()}`); return id(); },
+            });
+            // `<View {...props}>{props.children}</View>`, and `<C {...props} />`
+            // where `C` holds `View`.
+            const props = make("element");
+            const v = element("view");
+            spread(v, props);
+            insert(v, () => props.children);
+            component(View, make("value"));
+            // The spreads run again.
+            id.set("b");
+            report(reads);
+            "#,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [concat!(
+                r#"["element a","element children","value a","value children","#,
+                r#""element b","value b"]"#
+            )]
+        );
     }
 
     /// A function source of `merge` (a spread that changes, `{...props()}`)

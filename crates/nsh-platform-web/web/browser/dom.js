@@ -241,33 +241,61 @@ export function createDom(invoke, values, reactive, live, wake) {
       return reactive.untracked(() => call(311, [id, items, factory, key]));
     });
   };
-  const merge = (...sources) => new Proxy(Object.create(null), {
-    get(_, name) {
-      for (let i = sources.length - 1; i >= 0; i--) {
-        const source = typeof sources[i] === "function" ? sources[i]() : sources[i];
-        if (source && name in source) return source[name];
-      }
-    },
-    // `"children" in props` (components with a children slot) asks the
-    // sources, not the empty target.
-    has(_, name) {
-      return sources.some(source => {
-        const value = typeof source === "function" ? source() : source;
-        return value != null && name in value;
-      });
-    },
-    ownKeys() { return [...new Set(sources.flatMap(source => Reflect.ownKeys((typeof source === "function" ? source() : source) ?? {})))]; },
-    getOwnPropertyDescriptor(_, name) { return { enumerable: true, configurable: true }; },
-  });
-  // A spread that changes (`{...props()}`) is a function returning the
-  // props: called in the effect, which follows what it reads.
-  const spread = (node, source) => {
+  // The object a spread's source gives: itself, or what a function (a spread
+  // that changes, `{...props()}`) returns. What is no object (`{...undefined}`,
+  // `{...(on && props)}`) gives none.
+  const given = source => {
+    const value = typeof source === "function" ? source() : source;
+    return typeof value === "object" && value !== null ? value : undefined;
+  };
+  // The source whose `name` the merged props have: the last that has one.
+  const sourceOf = (sources, name) => {
+    for (let i = sources.length - 1; i >= 0; i--) {
+      const source = given(sources[i]);
+      if (source !== undefined && name in source) return source;
+    }
+  };
+  // Props read from `sources` on every access. What is assigned to them goes
+  // over what the sources give, which stay as they are: a component's
+  // `ref={props.x}` assigns the element to an `x` no one passed, as to the
+  // copy nsh-js makes (`merge_copy`).
+  const merge = (...sources) => {
+    const assigned = Object.create(null);
+    const props = new Proxy(assigned, {
+      get: (_, name) => sourceOf(sources, name)?.[name],
+      // `"children" in props` (components with a children slot) asks the
+      // sources, not the target.
+      has: (_, name) => sourceOf(sources, name) !== undefined,
+      ownKeys: () => [...new Set(sources.flatMap(source => Reflect.ownKeys(given(source) ?? {})))],
+      getOwnPropertyDescriptor(_, name) {
+        const source = sourceOf(sources, name);
+        const property = source && Object.getOwnPropertyDescriptor(source, name);
+        return property && { ...property, configurable: true };
+      },
+      set(_, name, value, receiver) {
+        const source = sourceOf(sources, name);
+        const property = source && Object.getOwnPropertyDescriptor(source, name);
+        // Its setter takes the value; a getter alone refuses it.
+        if (property && !("value" in property)) return Reflect.set(source, name, value);
+        if (sources.at(-1) !== assigned) sources.push(assigned);
+        // An object made from the props takes the value itself.
+        return Reflect.set(assigned, name, value, receiver === props ? assigned : receiver);
+      },
+    });
+    return props;
+  };
+  // A function's props are read in the effect, which follows what it reads.
+  // `skip` has as keys the attributes written after the spread (the compiler
+  // passes them), which win over it: they are left out, or a run after theirs
+  // would set the spread's values over them.
+  const spread = (node, source, skip = {}) => {
     let keys = [];
     reactive.renderEffect(() => {
-      const props = typeof source === "function" ? source() ?? {} : source;
-      const next = Object.keys(props);
+      const props = given(source) ?? {};
+      const next = Object.keys(props).filter(key => !Object.hasOwn(skip, key));
       for (const key of keys) if (!next.includes(key)) prop(node, key, undefined);
-      for (const key of next) prop(node, key, props[key]);
+      // `children` builds the content, which the element's own children render.
+      for (const key of next) if (key !== "children") prop(node, key, props[key]);
       keys = next;
     });
   };

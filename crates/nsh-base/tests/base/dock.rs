@@ -848,6 +848,52 @@ fn escape_during_a_drag_cancels_it() {
     app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
 }
 
+/// [`Workspace`] with a files dock at the left, the app counting the
+/// Escapes it hears itself.
+#[component]
+fn EscapeWorkspace() -> impl IntoElement {
+    let escapes = signal(0u32);
+    on_key("escape", move |_| escapes.update(|n| *n += 1));
+    view()
+        .child(
+            workspace()
+                .layout(with_files())
+                .width(None)
+                .height(None)
+                .compact(None)
+                .panels(Vec::new()),
+        )
+        .child(text(move || format!("escapes:{}", escapes.get())))
+}
+
+#[test]
+fn a_compact_drawer_on_its_way_out_leaves_escape_to_what_is_under_it() {
+    use std::time::Duration;
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(900.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<EscapeWorkspace>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app.press("id:toggle-left").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Panel files"), "open");
+    app.pause_clock().unwrap();
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Panel files"), "kept while it goes");
+    assert!(app.shows("escapes:0"), "the open drawer's Escape");
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(16)).unwrap();
+    assert!(app.shows("escapes:1"), "the app's Escape");
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(!app.shows("Panel files"), "gone");
+}
+
 /// Escape is the area's only while a tab is dragged: at compact width,
 /// before and after a drag, it dismisses the presented drawer.
 #[test]

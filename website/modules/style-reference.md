@@ -354,7 +354,7 @@ const angle = createAnimatedValue(0);
 ```
 
 > [!NOTE]
-> Android draws no skew: `skew()`, `skewX()` and `skewY()` leave the view unskewed there.
+> Android draws `skew()`, `skewX()` and `skewY()` from Android 10.
 
 ### Filters and blending
 

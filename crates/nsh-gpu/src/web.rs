@@ -156,7 +156,10 @@ impl Runtime {
         {
             let generation = view.generation;
             let waker = GpuWaker::new(move || wake(id, generation));
-            renderer.prepare(&GpuContext::new(&gpu.device, &gpu.queue).with_waker(waker));
+            let cx = GpuContext::new(&gpu.device, &gpu.queue)
+                .with_origin(&gpu.adapter, &gpu.instance)
+                .with_waker(waker);
+            renderer.prepare(&cx);
             view.prepared = true;
             view.dirty = true;
         }
