@@ -5043,7 +5043,9 @@ covers [props] Editor.renderBlock
 
 # base-editor-view-state
 tap id:case-base-editor-view-state
-# The text opens with the app's folds and its line at the top.
+# The text opens with the app's folds and its line at the top. The fold
+# report says the editor is up before its view is asked for.
+expect Reports: 52-60
 tap id:measure
 expect Top: 50 Folds: 52-60
 # A new text with its own folds and line at the top.
