@@ -3523,7 +3523,7 @@ final class Mounter {
         // line, and each key breaks every line again on the UI thread
         // (#4999): it keeps a line per paragraph and scrolls sideways.
         // After `configure`, whose `setSingleLine(false)` turns that off.
-        if (multiline && caretHidden && (color >>> 24) == 0) ((InputBox) v).edit.setHorizontallyScrolling(true);
+        if (multiline) ((InputBox) v).edit.setHorizontallyScrolling(caretHidden && (color >>> 24) == 0);
     }
 
     /**
