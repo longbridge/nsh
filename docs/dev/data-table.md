@@ -123,9 +123,11 @@ shows: the base plus its share of the room the columns leave free (`grow`, `Colu
 they fill the room exactly. `Dt::sync_room` gives it the room (the viewport less the row header and a terminal's bar)
 whenever that changes; a layout with no area (`display: none` around the table) changes neither, so a hidden table
 keeps its rows and shows them again as they were. A width set by a drag, `setColumnWidth` or `fitColumn` settles the column: it keeps that width
-and no longer grows. `autoFit` (`Dt::auto_fit`, run when the columns or the rows change) measures as `fitColumn` does
-and sets the base without settling or reporting, once per column; `Columns::updated` carries the bases, the settled
-and the fitted columns over by key, as it does the widths the user dragged.
+and no longer grows. `autoFit` measures as `fitColumn` does and sets the base without settling or reporting, once
+per column. `Columns::updated` carries the bases, the settled and the fitted columns over by key.
+If the sample has no text for a column, `Dt::report` checks newly reached rows for it when the visible rows change.
+`Dt::auto_fit` skips the part of the sample already known to be empty for all pending columns. Changes to the data,
+its start, the row count or the column definitions invalidate that range. Settled columns never auto-fit.
 Native cells and column fits fold runs of mandatory line breaks (`TextLineBreak::is_mandatory`) into spaces.
 `copy`, `dump` and `renderCell` read the original text.
 

@@ -272,6 +272,12 @@ fn AutoFitColumns() -> impl IntoElement {
     let loaded = signal(false);
     let seen = signal(String::new());
     let table = component_ref::<nsh_base::DataTable>();
+    on_key("f7", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .set_column_width("b".into(), px(130.0));
+    });
     let fit = |key| {
         let mut c = column(key);
         c.auto_fit = true;
@@ -321,6 +327,86 @@ fn auto_fit_waits_for_content_in_each_column() {
     app.wait_for("later").unwrap();
     app.press("id:read").unwrap();
     app.wait_for("Widths [180.0, 180.0, 180.0]").unwrap();
+}
+
+#[test]
+fn auto_fit_keeps_a_width_set_before_data_arrives() {
+    let mut app = start::<AutoFitColumns>();
+    app.wait_for("first").unwrap();
+    app.press_key("f7").unwrap();
+    app.press("id:read").unwrap();
+    app.wait_for("later").unwrap();
+    app.press("id:read").unwrap();
+    assert!(
+        app.shows("Widths [180.0, 130.0, 180.0]"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+const LATE_TEXT: &str = "The first nonempty cell is far below the initial viewport";
+
+#[component]
+fn SparseAutoFit() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let seen = signal(String::new());
+    on_key("f7", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .set_column_width("manual".into(), px(130.0));
+    });
+    on_key("f8", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .scroll_to_row(2000, None);
+    });
+    on_key("f9", move |_| {
+        let widths = table.api::<DataTableApi>().unwrap().column_widths();
+        let widths: Vec<_> = widths.iter().map(|w| w.0).collect();
+        seen.set(format!("Widths {widths:?}"));
+    });
+    let fit = |key| {
+        let mut c = column(key);
+        c.auto_fit = true;
+        c.width = Some(px(100.0));
+        c.min_width = Some(px(80.0));
+        c.max_width = Some(px(180.0));
+        c
+    };
+    let mut values = vec![""; 2001];
+    values[2000] = LATE_TEXT;
+    let rows = DataTableRows::new(values.len()).texts("late", &values);
+    values[2000] = "A different long value that must not change the other widths";
+    let rows = rows.texts("manual", &values);
+    values[0] = "first";
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(120.0))
+                .columns(vec![fit("late"), fit("manual"), fit("early"), fit("empty")])
+                .data(rows.texts("early", values)),
+        )
+        .child(text(move || seen.get()))
+}
+
+#[test]
+fn auto_fit_finds_sparse_text_on_scroll_without_new_data() {
+    let mut app = start::<SparseAutoFit>();
+    app.wait_for("first").unwrap();
+    app.press_key("f7").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Widths [100.0, 130.0, 80.0, 100.0]").unwrap();
+    app.press_key("f8").unwrap();
+    app.wait_for(LATE_TEXT).unwrap();
+    app.press_key("f9").unwrap();
+    assert!(
+        app.shows("Widths [180.0, 130.0, 80.0, 100.0]"),
+        "{:?}",
+        app.screen().texts()
+    );
 }
 
 /// A table whose `last` column the app hides and shows again, with buttons

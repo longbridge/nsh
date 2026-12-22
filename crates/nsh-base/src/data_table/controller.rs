@@ -94,6 +94,10 @@ pub(crate) struct State {
     pub(crate) active: Option<(Option<usize>, Option<usize>)>,
     /// The width of a digit in the font, for the row header's width.
     digit: Option<(String, f32)>,
+    /// Definition indexes still waiting for text, and the rows already
+    /// known to have none in any of them for the current data.
+    pending_fits: Vec<usize>,
+    empty_fit_rows: Range<usize>,
     reported_rows: Option<Range<usize>>,
     reported_cols: Option<Range<usize>>,
     /// The row count `onLoadMore` fired for last.
@@ -283,6 +287,8 @@ impl Dt {
                 selection: Selection::None,
                 active: None,
                 digit: None,
+                pending_fits: Vec::new(),
+                empty_fit_rows: 0..0,
                 reported_rows: None,
                 reported_cols: None,
                 load_more_at: None,
@@ -438,6 +444,12 @@ impl Dt {
                             .map(|c| (row, Some(c))),
                         other => other,
                     };
+                    st.pending_fits = defs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, c)| c.auto_fit && st.columns.can_auto_fit(*i))
+                        .map(|(i, _)| i)
+                        .collect();
                     st.defs = defs;
                 }
                 // Cancel active column drags, resizes and pending double-press
@@ -450,7 +462,7 @@ impl Dt {
                 dt.handle_tap.borrow_mut().take();
                 dt.bump_layout();
                 dt.bump_data();
-                dt.auto_fit();
+                dt.reset_fit_rows();
             });
         });
     }
@@ -480,37 +492,53 @@ impl Dt {
         effect(move || {
             dt.props.data.with(|_| ());
             dt.props.data_start.get();
-            dt.row_count();
-            untracked(|| dt.auto_fit());
+            dt.props.row_count.get();
+            untracked(|| dt.reset_fit_rows());
         });
     }
 
-    /// Fits the columns with `autoFit` not fitted yet, once the rows the
-    /// table holds have a text in them. Rows without one leave the column
-    /// waiting: the app may hand over new columns and the rows for them one
-    /// after the other (in either order), and a fit between the two would
-    /// measure the titles alone. The fit is their base width, which they
-    /// still grow from, and is not reported as a resize.
-    fn auto_fit(&self) {
-        if self.row_count() == 0 || self.props.data.with_untracked(|d| d.is_empty()) {
-            return;
+    fn reset_fit_rows(&self) {
+        if !self.st.borrow().pending_fits.is_empty() {
+            self.st.borrow_mut().empty_fit_rows = 0..0;
+            self.auto_fit(&self.visible_rows());
         }
-        // Measuring uses the visible rows and cell contents, independent
-        // of the other columns' widths. Lay out once after the last fit.
-        let count = self.st.borrow().defs.len();
-        let fits: Vec<_> = (0..count)
-            .filter(|&def| {
-                let st = self.st.borrow();
-                st.defs[def].auto_fit && !st.columns.fitted(def)
-            })
-            .filter_map(|def| {
-                let (width, any) = self.measure(def)?;
-                any.then_some((def, width))
-            })
-            .collect();
-        if self.st.borrow_mut().columns.apply_fits(&fits) {
+    }
+
+    /// Only the new edges of the sample can have text for a pending
+    /// column. A jump past the previous sample checks the new one alone.
+    fn auto_fit(&self, visible: &Range<usize>) -> bool {
+        let rows = self.fit_rows(visible);
+        let mut st = self.st.borrow_mut();
+        let empty = &st.empty_fit_rows;
+        let before = rows.start..rows.end.min(empty.start);
+        let after = rows.start.max(empty.end)..rows.end;
+        if before.is_empty() && after.is_empty() {
+            return false;
+        }
+        st.empty_fit_rows = rows;
+        let mut pending = std::mem::take(&mut st.pending_fits);
+        drop(st);
+
+        let mut fits = Vec::new();
+        pending.retain(|&def| {
+            if !self.st.borrow().columns.can_auto_fit(def) {
+                return false;
+            }
+            let new_rows = before.clone().chain(after.clone());
+            if let Some(width) = self.measure(def, new_rows, true) {
+                fits.push((def, width));
+                return false;
+            }
+            true
+        });
+        let mut st = self.st.borrow_mut();
+        st.pending_fits = pending;
+        let changed = st.columns.apply_fits(&fits);
+        drop(st);
+        if changed {
             self.bump_layout();
         }
+        changed
     }
 
     /// The selection follows the app's `selection`, and stays within the
@@ -898,17 +926,27 @@ impl Dt {
         let dt = self.clone();
         let reported = Cell::new(None);
         effect(move || {
-            let g = dt.geo();
+            let mut g = dt.geo();
             let total = dt.row_count();
             let rows = Self::rows_in(&g, total);
-            let cols = dt.cols_in(&g);
             let loading = dt.props.loading.get();
             let has_more = dt.props.has_more.get();
             let threshold = dt.props.load_more_threshold.get() as usize;
             untracked(|| {
-                let (rows_changed, cols_changed, load) = {
+                let (rows_changed, pending) = {
+                    let st = dt.st.borrow();
+                    (
+                        st.reported_rows.as_ref() != Some(&rows),
+                        !st.pending_fits.is_empty(),
+                    )
+                };
+                if rows_changed && pending && dt.auto_fit(&rows) {
+                    // Report the new column widths and scroll extent together.
+                    g = dt.geo();
+                }
+                let cols = dt.cols_in(&g);
+                let (cols_changed, load) = {
                     let mut st = dt.st.borrow_mut();
-                    let rows_changed = st.reported_rows.as_ref() != Some(&rows);
                     if rows_changed {
                         st.reported_rows = Some(rows.clone());
                     }
@@ -921,7 +959,7 @@ impl Dt {
                     if load {
                         st.load_more_at = Some(total);
                     }
-                    (rows_changed, cols_changed, load)
+                    (cols_changed, load)
                 };
                 if dt.cx.has_listeners() && dt.viewport.get_untracked() != Size::default() {
                     let now = (
@@ -2257,41 +2295,32 @@ impl Dt {
     /// Fits column `def` to its content (the user's double press, or the
     /// app's `fitColumn`): it keeps that width, reported as a resize.
     pub(crate) fn fit(&self, def: usize) -> Option<f32> {
-        let (width, _) = self.measure(def)?;
+        let rows = self.fit_rows(&untracked(|| self.visible_rows()));
+        let width = self.measure(def, rows, false)?;
         self.set_width(def, width, true)
     }
 
-    /// The width column `def`'s widest text and title need, among the rows
-    /// in view and up to `FIT_ROWS` around them that are held, and whether
-    /// any of those rows has a text in it.
-    fn measure(&self, def: usize) -> Option<(f32, bool)> {
-        let css = self.font_css();
+    /// The rows in view and up to `FIT_ROWS` around them that are held.
+    fn fit_rows(&self, visible: &Range<usize>) -> Range<usize> {
         let rows = self.row_count();
-        let visible = untracked(|| self.visible_rows());
         let start = self.props.data_start.get_untracked() as usize;
-        let loaded = start..start + self.props.data.with_untracked(|d| d.len());
-        let from = visible.start.saturating_sub(FIT_ROWS).max(loaded.start);
-        let to = (visible.end + FIT_ROWS).min(rows).min(loaded.end);
-        let mut widest = measure_text(&css, &self.title(def)).0;
-        let (sortable, padding) = {
-            let st = self.st.borrow();
-            let column = st.defs.get(def)?;
-            (
-                column.sortable,
-                column.fit_padding.map_or(0.0, |p| p.0.max(0.0)),
-            )
-        };
-        if sortable {
-            widest += SORT_WIDTH;
-        }
+        let end = start.saturating_add(self.props.data.with_untracked(|d| d.len()));
+        let from = visible.start.saturating_sub(FIT_ROWS).max(start);
+        let to = visible.end.saturating_add(FIT_ROWS).min(rows).min(end);
+        from..to.max(from)
+    }
+
+    /// An explicit fit can use the title alone. Auto-fit waits for a
+    /// nonempty cell, without measuring the title on every scroll.
+    fn measure(&self, def: usize, rows: impl Iterator<Item = usize>, auto: bool) -> Option<f32> {
+        let mut css = None;
+        let mut widest = 0.0_f32;
         let mut text = String::new();
         let mut flat = String::new();
-        let mut any = false;
-        for row in from..to.max(from) {
+        for row in rows {
             text.clear();
             self.write_cell(row, def, &mut text);
             if !text.is_empty() {
-                any = true;
                 let measured = if text.contains(TextLineBreak::is_mandatory) {
                     flat.clear();
                     flatten_line_breaks(&text, &mut flat);
@@ -2299,10 +2328,22 @@ impl Dt {
                 } else {
                     text.as_str()
                 };
-                widest = widest.max(measure_text(&css, measured).0);
+                let font = css.get_or_insert_with(|| self.font_css());
+                widest = widest.max(measure_text(font, measured).0);
             }
         }
-        Some(((widest + padding).ceil(), any))
+        if auto && css.is_none() {
+            return None;
+        }
+        let css = css.unwrap_or_else(|| self.font_css());
+        let mut title = measure_text(&css, &self.title(def)).0;
+        let st = self.st.borrow();
+        let column = st.defs.get(def)?;
+        if column.sortable {
+            title += SORT_WIDTH;
+        }
+        let padding = column.fit_padding.map_or(0.0, |p| p.0.max(0.0));
+        Some((widest.max(title) + padding).ceil())
     }
 
     /// A title was grabbed to move its column.
