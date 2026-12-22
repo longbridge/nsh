@@ -290,6 +290,7 @@ impl<M: TextEngine> Core<M> {
                     value,
                     inline,
                     func: placed.func.clone(),
+                    call: placed.call,
                 });
             }
             // Its placeholder may be another one now.

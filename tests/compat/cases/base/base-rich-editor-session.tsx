@@ -116,6 +116,12 @@ function App() {
       const nodes = schema.parseMarkdown(md).content?.[0].content;
       return `${nodes?.[0].marks?.[0].attrs?.href} ${nodes?.[1].attrs?.src} ${nodes?.[1].attrs?.title}`;
     });
+    step("Paragraph indentation", () => {
+      const text = [" # Title", "  - item", "    code", "\ttext"];
+      const md = schema.serialize(schema.parse(text.join("\n")));
+      const blocks = schema.parseMarkdown(md).content ?? [];
+      return `${blocks.length} ${blocks.every((block, i) => block.type === "paragraph" && block.content?.[0]?.text === text[i])}`;
+    });
     step("Code span", () => {
       const md = schema.serialize(schema.parseMarkdown("`  a  `"));
       return `[${schema.parseMarkdown(md).content?.[0].content?.[0].text}]`;

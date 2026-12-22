@@ -399,7 +399,7 @@ pub(crate) struct SwapChain {
     last: Option<Vec<RECT>>,
     /// A frame was presented since the buffers were made or resized.
     shown: bool,
-    /// A transparent window's: composed, premultiplied alpha.
+    /// A composition swap chain uses premultiplied alpha even for opaque content.
     premultiplied: bool,
     /// Frame pacing: one frame in flight per swap chain.
     latency: Latency,
@@ -582,8 +582,8 @@ impl Drop for Latency {
 }
 
 impl SwapChain {
-    /// A swap chain for `hwnd` of `size` pixels; for a transparent window,
-    /// a premultiplied one shown by its `composition` instead.
+    /// A swap chain for `hwnd` of `size` pixels. A composed window uses a
+    /// premultiplied one shown by its `composition`.
     pub(crate) fn new(
         gfx: &Gfx,
         hwnd: HWND,
@@ -653,7 +653,7 @@ impl SwapChain {
         })
     }
 
-    /// A transparent window's (composed, premultiplied alpha).
+    /// Whether this swap chain uses premultiplied alpha for composition.
     pub(crate) fn premultiplied(&self) -> bool {
         self.premultiplied
     }
@@ -670,6 +670,12 @@ impl SwapChain {
     #[cfg(test)]
     pub(crate) fn raw_ptr(&self) -> usize {
         self.swap.as_raw() as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alpha_mode(&self) -> windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE {
+        // SAFETY: the swap chain is live for the duration of the query.
+        unsafe { self.swap.GetDesc1() }.unwrap().AlphaMode
     }
 
     /// The generation of the device it was made on: tests tell a swap chain

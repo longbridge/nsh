@@ -115,9 +115,10 @@ impl Headless {
     /// The step `keyboard.type(<text>)`: presses a key that types `text`
     /// on the layout in use with no modifiers (a French layout's `é`, a
     /// Russian layout's `ж`, Shift+A's `A`), which no keystroke names. A
-    /// binding of typed characters takes it (`on_key_char`) while no text
-    /// input edits, as the platforms deliver the text a key types; with
-    /// none, the key does nothing here.
+    /// binding of typed characters takes it (`on_key_char`), as the
+    /// platforms deliver the text a key types: while a text input edits,
+    /// only one that fires in text does. With none, the text input with
+    /// the focus types it; else the key does nothing here.
     pub fn press_char(&mut self, text: &str) -> Result<(), String> {
         self.step(format!("keyboard.type({text})"));
         self.input_with(nsh_core::platform::InputModality::Keyboard);
@@ -136,7 +137,13 @@ impl Headless {
         if !composing {
             let mut focus = KeyFocus::default();
             focus.editing = input.is_some();
-            self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+            let taken =
+                self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+            if !taken && let Some(id) = input {
+                for c in text.chars() {
+                    self.key(id, c);
+                }
+            }
         }
         self.done()
     }
@@ -975,6 +982,9 @@ impl Headless {
 
     /// Backspace in input `id`: its last character goes.
     fn backspace(&mut self, id: nsh_core::NodeId) {
+        if self.screen.input(id).is_none_or(|i| !i.config.editable) {
+            return;
+        }
         self.key_press(id, "Backspace");
         let Some(input) = self.screen.input_mut(id) else {
             return;

@@ -29,6 +29,8 @@ cargo clippy -p nsh-platform-macos -p nsh-macos-host -p nsh-macos-app --all-targ
 cargo test -p nsh-platform-macos --features dev   # needs no window server: tests do not start AppKit
 cargo build -p nsh-macos-host                     # ./target/debug/nsh-macos-host
 cargo test -p nsh-platform-macos --test native -- --ignored # desktop session required
+# A hosted native component keeps its size when glass activates Auto Layout:
+NSH_NATIVE_LAYOUT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Host bounds scaling, composed with NSH scroll zoom:
 NSH_VIEW_SCALE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Editor/RichEditor focus restoration and stale-target checks:
@@ -150,7 +152,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   default-prop plain `View`s inside a parent that holds only leaf children (`takes_leaves`), which render directly as
   sublayers (`cell_box`) without inserting an `NSView` (deferring both backing layers and
   `setTranslatesAutoresizingMaskIntoConstraints(false)` / `_NSViewLayoutAux` until a view is actually attached;
-  mixing with a non-leaf sibling materializes them together in z-order). The core lays everything out: a view sits at
+  mixing with a non-leaf sibling materializes them together in z-order). Native, web and video holders keep mask
+  translation on so Auto Layout can size their hosted views from the holder's frame (#7199).
+  The core lays everything out: a view sits at
   its frame (`place()`: the origin, a sticky shift, mirrored lists), and its transform and opacity are its layer's.
   AppKit resets a layer-backed view's anchor, position and transform when it moves the view, so `place()` sets them
   again every time, with the anchor at the top left (transforms are conjugated around the transform origin).

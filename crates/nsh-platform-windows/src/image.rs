@@ -1902,6 +1902,38 @@ fn fade_tick(surface: &Rc<Surface>, id: NodeId, generation: u64, now: f64) -> bo
     running
 }
 
+/// The images a picture of `root` would miss, by URI: those of its shown
+/// image views still loading (a first load or a larger size), waiting for
+/// the view's first frame, or fading in. Views out of sight (hidden, or a
+/// screen under the top one) are left out, as failed images are: the view
+/// shows what it shows on error. A test's screenshot waits for none to be
+/// left ([`crate::agent`]).
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(root: &NshView) -> Vec<String> {
+    fn walk(view: &NshView, uris: &mut Vec<String>) {
+        {
+            let s = view.state();
+            if s.style.hidden || s.concealed {
+                return;
+            }
+            if let Some(image) = s.image.as_ref()
+                && let Some(source) = &image.source
+                && (image.deferred || image.load.is_some() || image.fade.is_some())
+            {
+                uris.push(source.uri.to_string());
+            }
+        }
+        view.with_children(|children| {
+            for child in children {
+                walk(child, uris);
+            }
+        });
+    }
+    let mut uris = Vec::new();
+    walk(root, &mut uris);
+    uris
+}
+
 /// The natural size in points of a picture of `own` size loaded from
 /// `source`: the size the source declares, an SVG's intrinsic size, or its
 /// pixels over the file name's density.
@@ -3828,5 +3860,62 @@ mod tests {
         })
         .join()
         .expect("app window svg scale thread panicked");
+    }
+
+    #[test]
+    fn loading_lists_only_visible_pending_images() {
+        use nsh_core::ViewKind;
+
+        let root = NshView::new(0, ViewKind::View);
+        let visible = NshView::new(2, ViewKind::Image);
+        let hidden = NshView::new(3, ViewKind::Image);
+        let concealed_box = NshView::new(4, ViewKind::View);
+        let concealed = NshView::new(5, ViewKind::Image);
+        let settled = NshView::new(6, ViewKind::Image);
+
+        visible.insert_before(&root, None);
+        hidden.insert_before(&root, None);
+        concealed_box.insert_before(&root, None);
+        concealed.insert_before(&concealed_box, None);
+        settled.insert_before(&root, None);
+
+        for (view, uri) in [
+            (&visible, "asset:/visible.png"),
+            (&hidden, "asset:/hidden.png"),
+            (&concealed, "asset:/concealed.png"),
+            (&settled, "asset:/settled.png"),
+        ] {
+            create(view);
+            let mut s = view.state_mut();
+            let image = s.image.as_mut().unwrap();
+            image.source = Some(ImageSource {
+                uri: uri.into(),
+                ..Default::default()
+            });
+        }
+        visible.state_mut().image.as_mut().unwrap().deferred = true;
+        hidden.state_mut().style.hidden = true;
+        hidden.state_mut().image.as_mut().unwrap().deferred = true;
+        concealed_box.state_mut().concealed = true;
+        concealed.state_mut().image.as_mut().unwrap().fade = Some(Fade {
+            start: None,
+            duration: 0.2,
+        });
+
+        assert_eq!(loading(&root), vec!["asset:/visible.png".to_owned()]);
+
+        {
+            let mut s = visible.state_mut();
+            let image = s.image.as_mut().unwrap();
+            image.deferred = false;
+            image.fade = Some(Fade {
+                start: None,
+                duration: 0.2,
+            });
+        }
+        assert_eq!(loading(&root), vec!["asset:/visible.png".to_owned()]);
+
+        visible.state_mut().image.as_mut().unwrap().fade = None;
+        assert!(loading(&root).is_empty());
     }
 }

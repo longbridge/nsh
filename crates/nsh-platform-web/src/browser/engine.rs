@@ -165,6 +165,7 @@ impl Host for Runtime {
                 value,
                 inline,
                 func,
+                call,
             } => self.event(
                 "render",
                 (|| {
@@ -183,6 +184,9 @@ impl Host for Runtime {
                     // (JS calls the prop's).
                     if let Some(f) = func.and_then(|f| f.value(&*self.bindings)) {
                         args.push(Value(f.0[0] as u32));
+                        // Whether JS calls it again for each value, as a
+                        // prop's (one given in data).
+                        args.push(Value(if call { 3 } else { 2 }));
                     }
                     Ok(args)
                 })(),

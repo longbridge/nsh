@@ -14,6 +14,7 @@ mod combobox;
 mod command;
 mod component_host;
 mod data_table;
+mod data_table_keyboard;
 mod date_picker;
 mod dialog;
 mod diff;

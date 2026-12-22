@@ -2078,6 +2078,21 @@ pub fn pinch_end(host: &impl ScrollHost, at: Point<Points>) {
 
 // Drags.
 
+/// A pointer went down in the scroll view: a running glide or snap after
+/// a fling stops where it is, as a finger catches one on iOS. Whether it
+/// caught one.
+pub fn catch(host: &impl ScrollHost) -> bool {
+    let moving = matches!(
+        phase(host),
+        Phase::Glide { .. } | Phase::Animate { momentum: true, .. }
+    );
+    if moving {
+        interrupt(host);
+        emit(host, EventKind::ScrollEnd);
+    }
+    moving
+}
+
 /// A finger or pen drag starts scrolling the view (the mouse never drags
 /// content).
 pub fn drag_begin(host: &impl ScrollHost) {
@@ -4487,5 +4502,143 @@ mod tests {
             Points(150.0),
         );
         assert_eq!((top.length, bottom.length), (Points(50.0), Points(50.0)));
+    }
+
+    #[test]
+    fn catch_stops_glide_in_place_and_emits_momentum_and_scroll_end() {
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -50.0));
+        drag_end(&host, 0.0, -2000.0);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Glide { .. }
+        ));
+
+        assert!(host.tick(50.0));
+        let stopped_y = host.state.borrow().y.0;
+        assert!(stopped_y > 50.0, "{stopped_y}");
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Glide { .. }
+        ));
+
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        assert!(catch(&host));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, stopped_y);
+        assert_eq!(
+            *host.events.borrow(),
+            [EventKind::MomentumEnd, EventKind::ScrollEnd]
+        );
+        assert_eq!(host.settles.get(), 1);
+        assert_eq!(deadline(&host, 50.0), None);
+
+        // Subsequent frames leave the offset unchanged and stop ticking cleanly.
+        assert!(!host.tick(100.0));
+        assert!(!host.state.borrow().live.ticking);
+        assert_eq!(host.state.borrow().y.0, stopped_y);
+
+        // Catching an already-idle scroll view does nothing.
+        host.events.borrow_mut().clear();
+        assert!(!catch(&host));
+        assert!(host.events.borrow().is_empty());
+        assert_eq!(host.settles.get(), 1);
+    }
+
+    #[test]
+    fn catch_stops_momentum_snap_and_leaves_non_momentum_animations_alone() {
+        // Momentum snap after a fling stops where it is and emits MomentumEnd + ScrollEnd.
+        let mut paging = scroll_state((300.0, 2000.0), false);
+        paging.behavior.paging = true;
+        let host = TestHost::new(paging);
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, -100.0));
+        drag_end(&host, 0.0, -1000.0);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { momentum: true, .. }
+        ));
+
+        assert!(host.tick(150.0));
+        let mid_y = host.state.borrow().y.0;
+        assert!(mid_y > 100.0 && mid_y < 500.0, "{mid_y}");
+
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        assert!(catch(&host));
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert_eq!(host.state.borrow().y.0, mid_y);
+        assert_eq!(
+            *host.events.borrow(),
+            [EventKind::MomentumEnd, EventKind::ScrollEnd]
+        );
+        assert_eq!(host.settles.get(), 1);
+        assert!(!host.tick(600.0));
+        assert_eq!(host.state.borrow().y.0, mid_y);
+
+        // Programmatic animated scrollTo (`momentum: false`) must not be caught.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        command(
+            &host,
+            &Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(400.0),
+                animated: true,
+            },
+        );
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: false,
+                ..
+            }
+        ));
+        assert!(host.tick(100.0));
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        assert!(!catch(&host));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: false,
+                ..
+            }
+        ));
+        assert!(host.events.borrow().is_empty());
+        assert_eq!(host.settles.get(), 0);
+        host.tick(ANIMATION);
+        assert_eq!(host.state.borrow().y.0, 400.0);
+
+        // Overscroll bounce-back (`momentum: false`) must not be caught or leave out of bounds.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, 120.0));
+        assert!(host.state.borrow().y.0 < 0.0);
+        drag_end(&host, 0.0, 0.0);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: false,
+                ..
+            }
+        ));
+        assert!(host.tick(100.0));
+        assert!(host.state.borrow().y.0 < 0.0);
+        host.events.borrow_mut().clear();
+        host.settles.set(0);
+        assert!(!catch(&host));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate {
+                momentum: false,
+                ..
+            }
+        ));
+        assert!(host.events.borrow().is_empty());
+        assert_eq!(host.settles.get(), 0);
+        host.tick(ANIMATION);
+        assert_eq!(host.state.borrow().y.0, 0.0);
     }
 }

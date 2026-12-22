@@ -211,6 +211,9 @@
   height accept `min-content`, `max-content` and `fit-content` (`w/h/size-min/max/fit`); min-content text measures
   each Unicode line-breaking segment with the platform text engine and caches the widest one. `flow-root` uses
   Taffy's flow-root display. Intrinsic min/max constraints remain unknown classes.
+- **Border widths** use the same whole device pixels for layout and painting. A positive width rounds down
+  to at least one device pixel at the effective pixel ratio, including UI zoom. The core keeps the declared
+  widths on the view so changing displays can resolve them again. Terminal borders use the Cell grid.
 - **`position`**: `static` uses Taffy's static positioning: it stays in flow, ignores insets and lets absolute
   descendants use the nearest positioned ancestor. The core converts containing-block offsets to native-parent
   coordinates. `fixed` retains the element's kind and uses Taffy's fixed positioning in a root-sized overlay wrapper

@@ -248,6 +248,76 @@ table. Escape gives the keyboard and the focus back. Its columns' resize handles
 
 `loopSelection` (default `true`) makes the arrow keys go around the ends.
 
+### Checkboxes and the keyboard
+
+For an app-owned set of checked rows, keep it separate from `selection`, the
+table's keyboard cursor. Give selection checkboxes in `renderCell` and
+`renderHeaderCell` `focusable={false}` (Rust: `.focusable(false)`). This inherited
+host prop removes their separate Tab stops while keeping pointer presses and
+accessibility. The table's own Tab navigation stays unchanged.
+
+Use the inherited `onFocusIn` and `onFocusOut` to scope an app binding to this
+table. They follow focus within the whole component, including its hit layer.
+This example checks a row with Space and keeps Enter for `onRowActivate`:
+
+```tsx
+import { Text, effect, keymap, signal } from "nsh";
+import { Checkbox, DataTable, type DataTableSelection } from "nsh/base";
+
+function CheckedRows() {
+  const checked = signal([false, false]);
+  const cursor = signal<DataTableSelection | null>(null);
+  const within = signal(false);
+  effect(() => {
+    const selected = cursor();
+    if (within() && selected?.row !== undefined && selected.column === undefined) {
+      const row = selected.row;
+      keymap.bind("space", () => {
+        checked.set(checked().map((value, index) => index === row ? !value : value));
+      }, { when: "notEditing", forFocus: true, overFocused: true });
+    }
+  });
+  return (
+    <DataTable
+      style={{ height: 160 }}
+      rowHeader={false}
+      columns={[
+        { key: "check", width: 80, selectable: false },
+        { key: "name", title: "Name", width: 120 },
+      ]}
+      data={[{ name: "Pear" }, { name: "Apple" }]}
+      onSelectionChange={({ selection }) => cursor.set(selection)}
+      onFocusIn={() => within.set(true)}
+      onFocusOut={() => within.set(false)}
+      renderCell={(cell) => cell.key === "check" ? (
+        <Checkbox
+          focusable={false}
+          accessibilityLabel={`Check row ${cell.row + 1}`}
+          checked={checked()[cell.row]}
+          onChange={({ checked: value }) => checked.set(checked().map((old, index) => index === cell.row ? value : old))}
+        ><Text>Check</Text></Checkbox>
+      ) : <Text>{cell.text}</Text>}
+    />
+  );
+}
+```
+
+Bindings made inside `effect` go away when its condition changes. `overFocused`
+takes precedence over the table's existing Space binding. Bind only for a row
+cursor, so a selected column keeps Space-to-sort. With no selected row, Space
+checks nothing. `when: "notEditing"` leaves text input alone.
+
+This example's only cell controls are selection checkboxes. Focus-in/out describes
+the subtree, not exclusively the table's cursor. If you add other focusable cell
+controls, track their focus too and suspend the row binding while they have it.
+Keep checked state by domain ID across sorting, and account for `dataStart` when
+only a page is loaded. A header's select-all action remains the app's.
+
+In Rust, watch an enclosing view's `ElementRef::on_focus_in` / `on_focus_out`.
+Use `on_key_with("space", KeyOptions { when: When::NotEditing, for_focus: true,
+over_focused: OverFocused::Always, ..Default::default() }, handler)` inside an
+`effect` with the same focus and row-cursor conditions.
+
 ## Sorting
 
 A `sortable` column has a sort button at the end of its title, a small ghost button dimmed while the column is unsorted. Pressing it reports the next sort (`{ key, direction }`) in the cycle of unsorted,
@@ -276,7 +346,7 @@ reports every step. Pressing the edge twice in a row fits the column to its wide
 the ones fixed at their side. `resizableColumns` and `movableColumns` turn both off for the table, and a column's `resizable` and
 `movable` win over them.
 
-Changing the order of the keys in `columns` moves the columns within each fixed zone. Widths follow their keys.
+Changing the order of the keys in `columns` moves the columns within each fixed zone. Widths, titles, sort buttons and resize handles follow their keys.
 With the same key sequence, edits such as renaming or hiding a column keep the user's moves. To reset or restore
 an order after a drag, keep `columns` in sync by reordering its definitions to match `event.order` in `onColumnMove`;
 passing the same key sequence again does not reset the table.
@@ -329,8 +399,11 @@ scroll, however long, changes texts and places only.
 
 ## Drawing cells and titles
 
+Native text cells show a run of line breaks as a space, including Unicode line and paragraph separators.
+`autoFit` and `fitColumn` measure that single line. `copy`, `dump` and `renderCell` keep the original text.
+
 `renderCell` draws the cells of the app's own where a column is not just text (a badge, a button). It is called for the
-cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (what the table would show) and `selected`.
+cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (the original cell text) and `selected`.
 The app looks up its own data by `row`: a cell in view is drawn again when any field of its row changes, those no
 column shows included. The views it draws take presses and the pointer as views outside the table do:
 `onPress`, `hover:` classes, `onMouseEnter` / `onMouseMove` / `onMouseLeave`, and with `classes.row` set to `"group"`

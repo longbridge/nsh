@@ -527,6 +527,8 @@ attributes! {
     backdrop: Backdrop = "backdrop", plain;
     /// The system's shadow around it.
     shadow: bool = "shadow", plain;
+    /// It shows in screen captures and recordings.
+    capture: bool = "capture", plain;
     /// Progress on its taskbar button or the Dock's icon.
     progress: Option<WindowProgress> = "progress", nullable;
 }
@@ -563,6 +565,7 @@ impl WindowAttributes {
             transparent: Some(false),
             backdrop: Some(Backdrop::None),
             shadow: Some(true),
+            capture: Some(true),
             progress: Some(None),
         };
         match kind {
@@ -1232,6 +1235,35 @@ mod tests {
         assert!(overlay.passes_pointer());
         assert_eq!(overlay.focusable, Some(false));
         assert!(!WindowAttributes::for_kind(WindowKind::Normal).passes_pointer());
+    }
+
+    #[test]
+    fn windows_show_in_captures_unless_the_app_says_not() {
+        // Every kind shows in screen captures by default: leaving a
+        // window out of them is the app's choice, never a kind's.
+        for kind in [
+            WindowKind::Normal,
+            WindowKind::Dialog,
+            WindowKind::Panel,
+            WindowKind::Popup,
+            WindowKind::Overlay,
+        ] {
+            assert_eq!(WindowAttributes::for_kind(kind).capture, Some(true));
+        }
+        let json = serde_json::json!({ "capture": false });
+        let a = crate::element::from_json::<WindowAttributes>(&json).unwrap();
+        assert_eq!(a.capture, Some(false));
+        assert_eq!(a.names(), ["capture"]);
+        let resolved = WindowAttributes::resolve(WindowKind::Overlay, &a);
+        assert_eq!(resolved.capture, Some(false));
+        // Only the change is sent to the platform.
+        let before = WindowAttributes::for_kind(WindowKind::Normal);
+        let diff = before.diff(&resolved).unwrap();
+        assert_eq!(diff.capture, Some(false));
+        assert!(
+            crate::element::from_json::<WindowAttributes>(&serde_json::json!({ "capture": "no" }))
+                .is_err()
+        );
     }
 
     #[test]

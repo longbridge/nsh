@@ -293,13 +293,18 @@ impl Model {
         word_at(&self.text, at)
     }
 
-    /// The line (between line breaks) at `at`, for triple clicks.
+    /// The line (between line breaks) at `at`, for triple clicks. A line
+    /// ending with CRLF ends before its `\r`, so a selection never splits
+    /// the line break (typing over it would leave a bare `\n`).
     pub fn line_at(&self, at: usize) -> (usize, usize) {
         let at = at.min(self.text.len());
         let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
-        let end = self.text[at..]
+        let mut end = self.text[at..]
             .find('\n')
             .map_or(self.text.len(), |i| at + i);
+        if end > start && self.text[..end].ends_with('\r') && self.text[end..].starts_with('\n') {
+            end -= 1;
+        }
         (start, end)
     }
 
@@ -915,6 +920,20 @@ mod tests {
         m.step(Unit::Char, true, false);
         assert_eq!(m.selection(), (3, 3));
         assert_eq!(model("ab\ncd\nef").line_at(4), (3, 5));
+    }
+
+    #[test]
+    fn a_triple_clicked_line_leaves_its_crlf_out() {
+        let m = model("first\r\nsecond\r\nthird");
+        assert_eq!(m.line_at(2), (0, 5));
+        // On the `\r` itself: still its line, without the line break.
+        assert_eq!(m.line_at(5), (0, 5));
+        assert_eq!(m.line_at(9), (7, 13));
+        assert_eq!(m.line_at(16), (15, 20));
+        // A lone `\r` is not a line break and stays in its line.
+        let m = model("a\rb\nc\r");
+        assert_eq!(m.line_at(0), (0, 3));
+        assert_eq!(m.line_at(5), (4, 6));
     }
 
     #[test]

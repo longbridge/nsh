@@ -880,6 +880,52 @@ fn an_apps_image_on_its_own_is_at_most_as_wide_as_the_text() {
     assert_eq!(inline.size.height, px(10.0), "{inline:?}");
 }
 
+#[component]
+fn WideInlineCustomImages() -> impl IntoElement {
+    view().w(px(300.0)).child(
+        text_view()
+            .markdown(concat!(
+                "Text ![WideInline](https://example.com/a.png)\n\n",
+                "Text [![WideLinked](https://example.com/b.png)](https://example.com)\n\n",
+                "Text ![SmallInline](https://example.com/c.png) ok",
+            ))
+            .render_image(
+                |InContext(image, _): &InContext<
+                    nsh_base::text_view::Image,
+                    nsh_base::TextViewImageContext,
+                >| {
+                    let width = if image.alt == "SmallInline" {
+                        80.0
+                    } else {
+                        1200.0
+                    };
+                    view()
+                        .test_id(&format!("card:{}", image.alt))
+                        .w(px(width))
+                        .max_w(relative(1.0))
+                        .child(view().w_full().aspect_ratio(2.0))
+                },
+            ),
+    )
+}
+
+#[test]
+fn an_apps_inline_image_is_at_most_as_wide_as_the_text() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        WideInlineCustomImages,
+    >()))
+    .unwrap();
+    app.wait_for("label:SmallInline").unwrap();
+    for card in ["card:WideInline", "card:WideLinked"] {
+        let bounds = bounds_of(&app, card);
+        assert_eq!(bounds.size.width, px(300.0), "{card}: {bounds:?}");
+        assert_eq!(bounds.size.height, px(150.0), "{card}: {bounds:?}");
+    }
+    let small = bounds_of(&app, "card:SmallInline");
+    assert_eq!(small.size.width, px(80.0), "{small:?}");
+    assert_eq!(small.size.height, px(40.0), "{small:?}");
+}
+
 /// A named control as mounted for the platform, including its press handler.
 fn image_control(
     batch: &nsh_core::MountBatch,

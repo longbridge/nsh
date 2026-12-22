@@ -2577,11 +2577,18 @@ fn down(
         .iter()
         .find(|v| pinch.as_ref() == Some(*v) || crate::scroll::pinches(surface, v))
         .cloned();
+    // A pointer down that stops a glide or snap is no press, as a finger
+    // catching one on iOS.
+    let mut caught = false;
+    for v in views.iter().filter(|v| v.kind() == ViewKind::Scroll) {
+        caught |= crate::scroll::catch(surface, v);
+    }
+    let pressed = if caught { Vec::new() } else { pressed };
     // A text field takes its own clicks (focus, caret, selection drags);
     // the `Input` itself hears them as a press too (a combobox opens its
     // list), but no view around it does.
     let input_view = matches!(item, Some(Item::Input(_)));
-    let press = if native && !input_view {
+    let press = if (native && !input_view) || caught {
         None
     } else {
         let pressable = if input_view {
@@ -9294,6 +9301,296 @@ mod tests {
         assert_eq!(target.state().states & HOVERED, 0);
 
         set_pen_sample(pen_id, None);
+        reset(&surface);
+    }
+
+    fn scroll_scene(paging: bool) -> (Rc<Surface>, NshView, NshView) {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        surface.record_events();
+        let scroll = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 300.0, 300.0),
+        );
+        {
+            let mut s = scroll.state_mut();
+            let st = s.scroll.as_mut().unwrap();
+            st.content = nsh_core::geometry::size(Points(300.0), Points(2000.0));
+            st.behavior.paging = paging;
+            s.events.set(EventKind::ScrollDragStart, true);
+            s.events.set(EventKind::ScrollDragEnd, true);
+            s.events.set(EventKind::MomentumStart, true);
+            s.events.set(EventKind::MomentumEnd, true);
+            s.events.set(EventKind::ScrollEnd, true);
+        }
+        let child = view(&scroll, 3, ViewKind::View, rect(0.0, 0.0, 300.0, 2000.0));
+        {
+            let mut s = child.state_mut();
+            s.events.set(EventKind::PressDown, true);
+            s.events.set(EventKind::PressUp, true);
+            s.events.set(EventKind::Press, true);
+            s.tracked = PRESSED;
+        }
+        (surface, scroll, child)
+    }
+
+    fn fling_vertical(surface: &Rc<Surface>, pointer_id: u32) {
+        down(
+            surface,
+            Key::Touch(pointer_id),
+            50.0,
+            200.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        motion(surface, Key::Touch(pointer_id), 50.0, 170.0, 16.0);
+        motion(surface, Key::Touch(pointer_id), 50.0, 130.0, 32.0);
+        up(
+            surface,
+            Key::Touch(pointer_id),
+            Some((50.0, 90.0)),
+            48.0,
+            false,
+        );
+    }
+
+    #[test]
+    fn catching_a_gliding_scroll_stops_it_and_suppresses_press() {
+        for catch_key in [Key::Mouse, Key::Touch(2)] {
+            let (surface, scroll, child) = scroll_scene(false);
+            fling_vertical(&surface, 1);
+            let base = surface.clock();
+            surface.step_frame_clients_at(base + 0.05);
+            let caught_y = scroll.state().scroll.as_ref().unwrap().y.0;
+            assert!(caught_y > 110.0, "glide must advance offset: {caught_y}");
+            let _ = surface.take_events();
+
+            // Pointer down stops the glide in place without pressing the child.
+            down(
+                &surface,
+                catch_key,
+                50.0,
+                50.0,
+                100.0,
+                1,
+                Modifiers::default(),
+            );
+            let down_events = surface.take_events();
+            let scroll_events: Vec<_> = down_events
+                .iter()
+                .filter(|(id, _, _)| *id == 2)
+                .map(|(_, kind, _)| *kind)
+                .collect();
+            assert_eq!(
+                scroll_events,
+                [EventKind::MomentumEnd, EventKind::ScrollEnd],
+                "catch_key={catch_key:?}"
+            );
+            assert!(
+                !down_events.iter().any(|(_, kind, _)| matches!(
+                    kind,
+                    EventKind::PressDown | EventKind::PressUp | EventKind::Press
+                )),
+                "caught pointer down must not press child: {down_events:?}"
+            );
+            assert_eq!(child.state().states & PRESSED, 0);
+
+            // Stepping frames after catching leaves the scroll offset stationary.
+            surface.step_frame_clients_at(base + 0.15);
+            assert_eq!(scroll.state().scroll.as_ref().unwrap().y.0, caught_y);
+
+            // Releasing the catching pointer still fires no press.
+            up(&surface, catch_key, Some((50.0, 50.0)), 120.0, false);
+            let up_events = surface.take_events();
+            assert!(
+                !up_events.iter().any(|(_, kind, _)| matches!(
+                    kind,
+                    EventKind::PressDown | EventKind::PressUp | EventKind::Press
+                )),
+                "caught release must not press child: {up_events:?}"
+            );
+
+            // A second click/tap once stopped fires the press normally.
+            down(
+                &surface,
+                catch_key,
+                50.0,
+                50.0,
+                200.0,
+                1,
+                Modifiers::default(),
+            );
+            assert_ne!(child.state().states & PRESSED, 0);
+            up(&surface, catch_key, Some((50.0, 50.0)), 220.0, false);
+            let second_events = surface.take_events();
+            let press_events: Vec<_> = second_events
+                .iter()
+                .filter(|(id, kind, _)| {
+                    *id == 3
+                        && matches!(
+                            kind,
+                            EventKind::PressDown | EventKind::PressUp | EventKind::Press
+                        )
+                })
+                .map(|(_, kind, _)| *kind)
+                .collect();
+            assert_eq!(
+                press_events,
+                [EventKind::PressDown, EventKind::PressUp, EventKind::Press],
+                "catch_key={catch_key:?}"
+            );
+            assert!(
+                !second_events.iter().any(|(id, _, _)| *id == 2),
+                "idle press must not emit scroll events: {second_events:?}"
+            );
+
+            reset(&surface);
+        }
+    }
+
+    #[test]
+    fn catching_a_momentum_snap_stops_it_and_suppresses_press() {
+        let (surface, scroll, child) = scroll_scene(true);
+        fling_vertical(&surface, 1);
+        let base = surface.clock();
+        surface.step_frame_clients_at(base + 0.05);
+        let caught_y = scroll.state().scroll.as_ref().unwrap().y.0;
+        assert!(
+            caught_y > 110.0 && caught_y < 300.0,
+            "snap must be mid-flight: {caught_y}"
+        );
+        let _ = surface.take_events();
+
+        // Pointer down stops the momentum snap in place and suppresses press.
+        down(
+            &surface,
+            Key::Mouse,
+            50.0,
+            50.0,
+            100.0,
+            1,
+            Modifiers::default(),
+        );
+        let down_events = surface.take_events();
+        let scroll_events: Vec<_> = down_events
+            .iter()
+            .filter(|(id, _, _)| *id == 2)
+            .map(|(_, kind, _)| *kind)
+            .collect();
+        assert_eq!(
+            scroll_events,
+            [EventKind::MomentumEnd, EventKind::ScrollEnd]
+        );
+        assert!(
+            !down_events.iter().any(|(_, kind, _)| matches!(
+                kind,
+                EventKind::PressDown | EventKind::PressUp | EventKind::Press
+            )),
+            "caught snap must not press child: {down_events:?}"
+        );
+        assert_eq!(child.state().states & PRESSED, 0);
+
+        // Advancing past the original snap duration keeps the caught offset.
+        surface.step_frame_clients_at(base + 0.50);
+        assert_eq!(scroll.state().scroll.as_ref().unwrap().y.0, caught_y);
+
+        up(&surface, Key::Mouse, Some((50.0, 50.0)), 120.0, false);
+        let up_events = surface.take_events();
+        assert!(
+            !up_events.iter().any(|(_, kind, _)| matches!(
+                kind,
+                EventKind::PressDown | EventKind::PressUp | EventKind::Press
+            )),
+            "caught snap release must not press child: {up_events:?}"
+        );
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn touch_catch_followed_by_drag_starts_a_new_scroll_drag() {
+        let (surface, scroll, child) = scroll_scene(false);
+        fling_vertical(&surface, 1);
+        let base = surface.clock();
+        surface.step_frame_clients_at(base + 0.05);
+        let caught_y = scroll.state().scroll.as_ref().unwrap().y.0;
+        assert!(caught_y > 110.0, "glide must advance offset: {caught_y}");
+        let _ = surface.take_events();
+
+        // Finger lands to catch the glide; candidates stay intact for a drag.
+        down(
+            &surface,
+            Key::Touch(2),
+            50.0,
+            180.0,
+            100.0,
+            1,
+            Modifiers::default(),
+        );
+        let down_events = surface.take_events();
+        let scroll_events: Vec<_> = down_events
+            .iter()
+            .filter(|(id, _, _)| *id == 2)
+            .map(|(_, kind, _)| *kind)
+            .collect();
+        assert_eq!(
+            scroll_events,
+            [EventKind::MomentumEnd, EventKind::ScrollEnd]
+        );
+        assert_eq!(child.state().states & PRESSED, 0);
+        {
+            let pointers = surface.input.pointers.borrow();
+            assert_eq!(pointers.len(), 1);
+            assert!(pointers[0].press.is_none());
+            assert!(!pointers[0].candidates.is_empty());
+        }
+
+        // Dragging past PAN_SLOP immediately enters Mode::Scroll from the caught offset.
+        motion(&surface, Key::Touch(2), 50.0, 140.0, 116.0);
+        assert!(matches!(
+            surface.input.pointers.borrow()[0].mode,
+            Mode::Scroll(ref v, _) if *v == scroll
+        ));
+        assert!(
+            (scroll.state().scroll.as_ref().unwrap().y.0 - (caught_y + 40.0)).abs() < 0.01,
+            "drag must continue from caught offset"
+        );
+        let drag_start_events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter(|(id, _, _)| *id == 2)
+            .map(|(_, kind, _)| kind)
+            .collect();
+        assert_eq!(drag_start_events, [EventKind::ScrollDragStart]);
+
+        // Continuing the drag and releasing without velocity settles cleanly.
+        motion(&surface, Key::Touch(2), 50.0, 120.0, 132.0);
+        up(&surface, Key::Touch(2), Some((50.0, 120.0)), 300.0, false);
+        assert!(
+            (scroll.state().scroll.as_ref().unwrap().y.0 - (caught_y + 60.0)).abs() < 0.01,
+            "subsequent drag delta must apply cleanly"
+        );
+        let end_events = surface.take_events();
+        let scroll_end_events: Vec<_> = end_events
+            .iter()
+            .filter(|(id, _, _)| *id == 2)
+            .map(|(_, kind, _)| *kind)
+            .collect();
+        assert_eq!(
+            scroll_end_events,
+            [EventKind::ScrollDragEnd, EventKind::ScrollEnd]
+        );
+        assert!(
+            !end_events.iter().any(|(_, kind, _)| matches!(
+                kind,
+                EventKind::PressDown | EventKind::PressUp | EventKind::Press
+            )),
+            "catch-and-drag must never fire press: {end_events:?}"
+        );
+
         reset(&surface);
     }
 

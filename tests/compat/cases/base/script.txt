@@ -5038,6 +5038,31 @@ expect Rows: 80 130
 covers [props] Editor.blocks
 covers [props] Editor.renderBlock
 
+# base-editor-view-state
+tap id:case-base-editor-view-state
+# The text opens with the app's folds and its line at the top.
+tap id:measure
+expect Top: 50 Folds: 52-60
+# A new text with its own folds and line at the top.
+tap id:switch
+tap id:measure
+expect Top: 22 Folds: 22-30
+# Restoring only the folds keeps the current scroll.
+tap id:reader
+tap id:switch-bare
+tap id:measure
+expect Top: 30 Folds: 70-80
+expect Reports: 52-60 | none | 22-30 | none | 70-80
+# A new text and its line at the top, in the app's own batch after an await:
+# the line is at the top.
+tap id:reveal
+tap id:measure
+expect Top: 90 Folds: 70-80
+# An edit at the end preserves the current view.
+tap id:stale
+tap id:measure
+expect Top: 90 Folds: 70-80
+
 # base-editor-props
 tap id:case-base-editor-props
 # The first editor's text is in the app's font, its rows the app's
@@ -5273,6 +5298,13 @@ tap id:sort:name
 expect Sorted: name descending
 tap id:sort:name
 expect Sorted: cleared
+# Same definition indexes, new keys: the title and sort button move together.
+tap id:swap-columns
+absent Name
+tap text:Fruit
+expect Column: 1 1
+tap id:sort:name
+expect Sorted: name ascending
 covers [events] DataTable.onRowPress
 covers [events] DataTable.onColumnPress
 covers [props] DataTable.cellClasses
@@ -5381,6 +5413,7 @@ covers [props] DataTable.hasMore
 tap id:case-base-data-table-rows
 # Rows and titles of the app's heights, cells in its font.
 expect apple
+expect red pear
 frame parent:parent:text:apple 0 0 120 40
 frame parent:parent:text:fig 0 40 120 40
 frame parent:text:Name 0 0 120 50
@@ -5465,6 +5498,7 @@ expect Destination controls: true true
 expect Title blank lines: true true
 expect Label blank lines: /doc true /map.png true
 expect Literal entities: /&copy; /&#35;.png &amp;
+expect Paragraph indentation: 4 true
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
 expect Multiline heading: 1 heading 2 true

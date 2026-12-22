@@ -2833,7 +2833,7 @@ fn shrinking_columns_during_column_resize_cancels_resize_and_tap() {
         4,
         vec![
             TouchAction::Down {
-                target: "id:resize:last".into(),
+                target: "id:resize:change".into(),
                 position: Some(point(px(0.0), px(10.0))),
             },
             TouchAction::Up,
@@ -2962,7 +2962,7 @@ fn MultilineCells() -> impl IntoElement {
     let dumped = signal(String::new());
     let rows = DataTableRows::new(1)
         .texts("note", ["line one\r\nline two\nline three"])
-        .texts("tag", ["ok"]);
+        .texts("tag", ["line one\u{2028}\u{2029}line two\u{85}line three"]);
     view()
         .child(
             data_table()
@@ -2976,6 +2976,10 @@ fn MultilineCells() -> impl IntoElement {
             view()
                 .on_press(move || {
                     if let Some(api) = table.api::<DataTableApi>() {
+                        assert_eq!(
+                            api.fit_column("note".into()).unwrap(),
+                            api.fit_column("tag".into()).unwrap(),
+                        );
                         let dump = api.dump(None, None);
                         dumped.set(format!("Dumped {:?}", dump.rows));
                     }
@@ -2992,8 +2996,11 @@ fn native_cells_flatten_line_breaks_for_display_while_preserving_raw_data() {
     app.wait_for("line one line two line three").unwrap();
     // dump() keeps the raw multiline string intact.
     app.press("text:Dump").unwrap();
-    app.wait_for("Dumped [[\"line one\\r\\nline two\\nline three\", \"ok\"]]")
-        .unwrap();
+    app.wait_for(concat!(
+        "Dumped [[\"line one\\r\\nline two\\nline three\", ",
+        "\"line one\\u{2028}\\u{2029}line two\\u{85}line three\"]]"
+    ))
+    .unwrap();
 }
 
 #[component]
@@ -3067,6 +3074,10 @@ fn changing_column_keys_reorders_within_zones_and_keeps_widths_and_hidden_places
     app.press_key("f9").unwrap();
     app.wait_for("id,c,a,b [100.0, 155.0, 100.0, 100.0]")
         .unwrap();
+    for key in ["id", "c", "a", "b"] {
+        app.screen().id(&format!("text:{key}")).unwrap();
+        app.screen().id(&format!("id:resize:{key}")).unwrap();
+    }
     assert!(app.shows("no move"));
 }
 
@@ -3099,6 +3110,8 @@ fn changing_a_title_keeps_the_dragged_column_order() {
     app.press_key("f8").unwrap();
     app.press_key("f9").unwrap();
     app.wait_for("ID,c,a [100.0, 100.0, 100.0, 100.0]").unwrap();
+    app.wait_for("text:ID").unwrap();
+    assert!(!app.shows("id"));
 }
 
 #[test]

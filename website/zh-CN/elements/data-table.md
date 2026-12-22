@@ -204,6 +204,67 @@ const page = signal({ start: 0, rows: load(0) });
 
 `loopSelection`（默认 `true`）让方向键在两端循环。
 
+<a id="checkboxes-and-the-keyboard"></a>
+
+### 复选框的键盘操作
+
+应用自己维护勾选行集合，不要与 `selection`（表格的键盘光标）混用。给 `renderCell` 和 `renderHeaderCell` 中的选择复选框设置 `focusable={false}`（Rust：`.focusable(false)`）。
+这个继承自 host 的属性只移除复选框独立的 Tab 停靠点，保留鼠标按压和无障碍信息。表格原有的 Tab 导航不变。
+
+用继承的 `onFocusIn` 和 `onFocusOut` 把应用的按键绑定限制在当前表格内。它们跟随整个组件内部的焦点，包括命中层。下面用 Space 勾选当前行，Enter 仍用于 `onRowActivate`：
+
+```tsx
+import { Text, effect, keymap, signal } from "nsh";
+import { Checkbox, DataTable, type DataTableSelection } from "nsh/base";
+
+function CheckedRows() {
+  const checked = signal([false, false]);
+  const cursor = signal<DataTableSelection | null>(null);
+  const within = signal(false);
+  effect(() => {
+    const selected = cursor();
+    if (within() && selected?.row !== undefined && selected.column === undefined) {
+      const row = selected.row;
+      keymap.bind("space", () => {
+        checked.set(checked().map((value, index) => index === row ? !value : value));
+      }, { when: "notEditing", forFocus: true, overFocused: true });
+    }
+  });
+  return (
+    <DataTable
+      style={{ height: 160 }}
+      rowHeader={false}
+      columns={[
+        { key: "check", width: 80, selectable: false },
+        { key: "name", title: "Name", width: 120 },
+      ]}
+      data={[{ name: "Pear" }, { name: "Apple" }]}
+      onSelectionChange={({ selection }) => cursor.set(selection)}
+      onFocusIn={() => within.set(true)}
+      onFocusOut={() => within.set(false)}
+      renderCell={(cell) => cell.key === "check" ? (
+        <Checkbox
+          focusable={false}
+          accessibilityLabel={`Check row ${cell.row + 1}`}
+          checked={checked()[cell.row]}
+          onChange={({ checked: value }) => checked.set(checked().map((old, index) => index === cell.row ? value : old))}
+        ><Text>Check</Text></Checkbox>
+      ) : <Text>{cell.text}</Text>}
+    />
+  );
+}
+```
+
+`effect` 内的绑定会随条件变化清理。`overFocused` 让应用优先于表格现有的 Space 绑定处理按键。
+只在光标选中整行时绑定，选中列时仍由 Space 排序。没有选中行时，Space 不勾选任何项目。`when: "notEditing"` 不会接管输入框的文字输入。
+
+此例的单元格控件只有选择复选框。焦点进入和离开事件描述的是整个子树，不代表焦点一定在表格光标上。
+如果加入其他可聚焦的单元格控件，还应跟踪这些控件的焦点，并在它们获得焦点时暂停行绑定。
+排序时按业务 ID 保存勾选状态；只加载一页时还要处理 `dataStart`。标题复选框的全选操作仍由应用负责。
+
+Rust 中，在外层视图的 `ElementRef` 上注册 `on_focus_in` / `on_focus_out`。
+在 `effect` 中按相同的焦点与整行光标条件调用 `on_key_with("space", KeyOptions { when: When::NotEditing, for_focus: true, over_focused: OverFocused::Always, ..Default::default() }, handler)`。
+
 <a id="sorting"></a>
 
 ## 排序
@@ -229,7 +290,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 拖动列的尾部边缘会在 `minWidth` 和 `maxWidth` 之内调整宽度，`onColumnResize({ key, width })` 报告每一步。连续按两次边缘会把该列适配到最宽的文本和标题。拖动标题会移动列，并用一条线显示将放下的位置；`onColumnMove` 报告 `{ key, from, to, order }`，其中 `order` 按当前顺序包含所有列的 `key`，包括隐藏列。固定列只能在同一侧的固定列之间移动。`resizableColumns` 和 `movableColumns` 对整个表格开关这两项，列自己的 `resizable` 和 `movable` 优先。
 
-改变 `columns` 中 `key` 的顺序，表格会在各分区内按新顺序排列，列宽跟随 `key`。如果键的顺序不变，只改标题或显隐状态会保留用户拖动后的顺序。若要在拖动后重置或恢复列顺序，请在 `onColumnMove` 中按 `event.order` 同步调整 `columns` 中的列定义；重复传入上一次的键顺序不会重置表格。
+改变 `columns` 中 `key` 的顺序，表格会在各分区内按新顺序排列，列宽、标题、排序按钮和调整列宽的手柄都跟随 `key`。如果键的顺序不变，只改标题或显隐状态会保留用户拖动后的顺序。若要在拖动后重置或恢复列顺序，请在 `onColumnMove` 中按 `event.order` 同步调整 `columns` 中的列定义；重复传入上一次的键顺序不会重置表格。
 
 <a id="filling-the-width"></a>
 
@@ -274,7 +335,9 @@ const columns: DataTableColumn[] = [
 
 ## 绘制单元格和标题
 
-当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（表格原本会显示的文字）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
+原生文本单元格把连续的换行符显示为一个空格，包括 Unicode 行分隔符和段落分隔符。`autoFit` 和 `fitColumn` 按显示的单行文字测量列宽。`copy`、`dump` 和 `renderCell` 保留原文。
+
+当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
 
 ```tsx
 <DataTable
