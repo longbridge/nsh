@@ -1723,8 +1723,9 @@ impl IDWriteInlineObject_Impl for Placeholder_Impl {
 
 // --- The engine ---------------------------------------------------------------------------
 
-/// A span's line box: its primary font's ascent and descent (points) and
-/// its `lineHeight` (0: the font's).
+/// A span's line box: its primary font's ascent and descent (points),
+/// its `lineHeight` (0: the font's), and its `verticalAlign` baseline shift
+/// (points; positive raises).
 #[derive(Debug, Clone, Copy)]
 struct SpanBox {
     start: u32,
@@ -1732,14 +1733,22 @@ struct SpanBox {
     ascent: f32,
     descent: f32,
     line_height: f32,
+    baseline_shift: f32,
 }
 
 impl SpanBox {
-    /// Its extent above and below the baseline: the font's, with an
-    /// explicit line height spread evenly above and below (as Pango and
-    /// CSS do).
+    /// Its extent above and below the baseline: the font's, shifted by
+    /// `baseline_shift` when non-zero (matching CoreText and Android so a
+    /// small shifted span keeps a fixed `lineHeight` when it fits), else
+    /// with an explicit line height spread evenly above and below (as Pango
+    /// and CSS do).
     fn extents(&self) -> (f32, f32) {
-        if self.line_height > 0.0 {
+        if self.baseline_shift != 0.0 {
+            (
+                (self.ascent + self.baseline_shift).max(0.0),
+                (self.descent - self.baseline_shift).max(0.0),
+            )
+        } else if self.line_height > 0.0 {
             let half = (self.line_height - self.ascent - self.descent) / 2.0;
             (self.ascent + half, self.descent + half)
         } else {
@@ -1782,6 +1791,8 @@ struct Cut {
     pieces: Vec<Piece>,
     /// Its text.
     text: Vec<u16>,
+    /// The synthetic ellipsis's laid-out UTF-16 offset and baseline shift.
+    ellipsis: Option<(u32, f32)>,
 }
 
 /// The paragraphs of `text` as `(start, content end, end)` UTF-16 ranges:
@@ -2244,6 +2255,15 @@ fn span_at(spans: &[TextSpan], index: u32) -> usize {
     spans
         .partition_point(|s| s.end <= index)
         .min(spans.len().saturating_sub(1))
+}
+
+/// The baseline shift (points; positive raises) of the span containing the
+/// UTF-16 offset `index` (the last one past the end).
+fn span_shift(spans: &[SpanBox], index: u32) -> f32 {
+    let i = spans
+        .partition_point(|s| s.end <= index)
+        .min(spans.len().saturating_sub(1));
+    spans.get(i).map_or(0.0, |s| s.baseline_shift)
 }
 
 /// Where the original offset `index` is in a layout made of `pieces`.
@@ -2828,7 +2848,8 @@ impl DWriteTextEngine {
             let first = p.spans.partition_point(|s| s.end <= start);
             for s in p.spans[first..].iter().take_while(|s| s.start < end) {
                 let (a, b) = (s.start.max(start), s.end.min(end));
-                if s.line_height <= 0.0 && placeholders(a, b) >= b - a {
+                if (s.line_height <= 0.0 || s.baseline_shift != 0.0) && placeholders(a, b) >= b - a
+                {
                     continue;
                 }
                 let (up, down) = s.extents();
@@ -3126,6 +3147,7 @@ impl DWriteTextEngine {
             indents,
             pieces,
             text,
+            ellipsis: Some((laid_end, style.baseline_shift.0)),
         })
     }
 
@@ -3193,6 +3215,7 @@ impl DWriteTextEngine {
                     .into()
                 })
                 .collect();
+            let ellipsis_shift = style_at(first_cut).baseline_shift.0;
             let layout = self.build(
                 t,
                 format,
@@ -3227,6 +3250,7 @@ impl DWriteTextEngine {
                     indents,
                     pieces,
                     text,
+                    ellipsis: Some((ellipsis_at, ellipsis_shift)),
                 },
                 fits,
             ))
@@ -3446,6 +3470,8 @@ impl DWriteTextEngine {
             // Runs by line, with the extent of their glyphs that are not
             // trailing whitespace.
             let has_vs_text = text.contains(&VS_TEXT);
+            let has_shift = p.spans.iter().any(|s| s.baseline_shift != 0.0);
+            let cut_ellipsis = cut.as_ref().and_then(|c| c.ellipsis);
             let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
             for mut raw in recording.runs {
                 let line = line_of(raw.y);
@@ -3469,22 +3495,44 @@ impl DWriteTextEngine {
                     raw.indices.truncate(keep);
                 }
                 let font = self.font_info(&raw.face, raw.size);
-                if font.color
+                let shift_at = |laid_idx: u32| {
+                    if !has_shift || raw.sign {
+                        return 0.0;
+                    }
+                    if let Some((at, shift)) = cut_ellipsis
+                        && laid_idx == at
+                    {
+                        return shift;
+                    }
+                    span_shift(&p.spans, drawn_orig(laid_idx))
+                };
+                let split_vs15 = font.color
                     && has_vs_text
-                    && raw.indices.iter().any(|&idx| cluster_has_vs15(text, idx))
-                {
-                    // Even when a character has no glyph in a non-color symbol
-                    // font (or the caller explicitly named a color font),
-                    // `U+FE0E` suppresses COLR color layers for its cluster so
-                    // Direct2D draws the monochrome outline in the span color.
+                    && raw.indices.iter().any(|&idx| cluster_has_vs15(text, idx));
+                let first_shift = raw.indices.first().map_or(0.0, |&idx| shift_at(idx));
+                let needs_shift_split = has_shift
+                    && !raw.sign
+                    && raw
+                        .indices
+                        .iter()
+                        .skip(1)
+                        .any(|&idx| shift_at(idx).to_bits() != first_shift.to_bits());
+                if split_vs15 || needs_shift_split {
+                    // Split runs when either `U+FE0E` suppresses COLR color
+                    // layers for a cluster or adjacent spans carry different
+                    // `baseline_shift` values.
                     let rtl = raw.bidi % 2 == 1;
                     let n = raw.glyphs.len();
                     let mut pen = 0.0f32;
                     let mut i = 0;
                     while i < n {
-                        let vs15 = cluster_has_vs15(text, raw.indices[i]);
+                        let vs15 = split_vs15 && cluster_has_vs15(text, raw.indices[i]);
+                        let shift = shift_at(raw.indices[i]);
                         let mut j = i + 1;
-                        while j < n && cluster_has_vs15(text, raw.indices[j]) == vs15 {
+                        while j < n
+                            && (split_vs15 && cluster_has_vs15(text, raw.indices[j])) == vs15
+                            && shift_at(raw.indices[j]).to_bits() == shift.to_bits()
+                        {
                             j += 1;
                         }
                         let sub_x = if rtl { raw.x - pen } else { raw.x + pen };
@@ -3504,10 +3552,10 @@ impl DWriteTextEngine {
                             }
                         }
                         pen += sub_pen;
-                        let layers = if vs15 {
-                            None
-                        } else {
+                        let layers = if font.color && !vs15 {
                             self.color_layers_slice(&raw, i..j)
+                        } else {
+                            None
                         };
                         let indices: Box<[u32]> = if drawn_map.is_empty() && from.0 == 0 {
                             raw.indices[i..j].into()
@@ -3522,7 +3570,7 @@ impl DWriteTextEngine {
                             Run {
                                 font: font.clone(),
                                 x: sub_x,
-                                baseline: top + ascent,
+                                baseline: top + ascent - shift,
                                 bidi: raw.bidi,
                                 glyphs: raw.glyphs[i..j].into(),
                                 advances: raw.advances[i..j].into(),
@@ -3568,7 +3616,7 @@ impl DWriteTextEngine {
                     Run {
                         font,
                         x: raw.x,
-                        baseline: top + ascent,
+                        baseline: top + ascent - first_shift,
                         bidi: raw.bidi,
                         glyphs: raw.glyphs.into(),
                         advances: raw.advances.into(),
@@ -3773,6 +3821,7 @@ impl DWriteTextEngine {
                     ascent: m.ascent * size,
                     descent: m.descent * size,
                     line_height: s.style.line_height.0,
+                    baseline_shift: s.style.baseline_shift.0,
                 }
             })
             .collect();
@@ -5347,13 +5396,17 @@ pub(crate) fn vertical_overflow(state: &ViewState) -> (f32, f32) {
 
 fn layout_vertical_overflow(layout: &WinLayout, oy: f32, h: f32) -> (f32, f32) {
     let (mut above, mut below) = (0.0_f32, 0.0_f32);
-    for run in &layout.runs {
-        let baseline = oy + run.baseline;
+    for line in &layout.lines {
+        let line_baseline = oy + line.info.y.0 + line.info.ascender.0;
         // Only widen for lines whose baseline sits inside the frame, so a
-        // fixed-height box still clips extra lines that overflow it.
-        if baseline >= 0.0 && baseline <= h {
-            above = above.max((run.font.extents.0 - baseline).max(0.0));
-            below = below.max((baseline + run.font.extents.1 - h).max(0.0));
+        // fixed-height box still clips extra lines that overflow it, while
+        // shifted runs on a visible line keep their vertical reach.
+        if line_baseline >= 0.0 && line_baseline <= h {
+            for run in &layout.runs[line.runs.clone()] {
+                let baseline = oy + run.baseline;
+                above = above.max((run.font.extents.0 - baseline).max(0.0));
+                below = below.max((baseline + run.font.extents.1 - h).max(0.0));
+            }
         }
     }
     (above.ceil(), below.ceil())
@@ -6335,18 +6388,20 @@ impl WinLayout {
                 continue;
             }
             let runs = &self.runs[line.runs.clone()];
-            let Some(baseline) = runs.first().map(|r| r.baseline) else {
+            if runs.is_empty() {
                 continue;
-            };
+            }
+            let baseline = (line.info.y + line.info.ascender).0;
             pieces.clear();
             for run in runs {
                 let (ascent, descent) = run.font.extents;
+                let shift = baseline - run.baseline;
                 pieces.extend(run.boxes().map(|(x, width, index)| nsh_core::LinePiece {
                     x: Points(x),
                     width: Points(width),
                     background: text.background_at(index),
-                    ascent: Points(ascent),
-                    descent: Points(descent),
+                    ascent: Points(ascent + shift),
+                    descent: Points(descent - shift),
                 }));
             }
             // Attachments hold no glyphs: their room (a span's padding
@@ -6356,12 +6411,17 @@ impl WinLayout {
                 self.inline
                     .iter()
                     .filter(|a| range.contains(&a.index))
-                    .map(|a| nsh_core::LinePiece {
-                        x: Points(a.x),
-                        width: Points(a.width),
-                        background: text.background_at(a.index),
-                        ascent: Points(0.0),
-                        descent: Points(0.0),
+                    .map(|a| {
+                        let shift = text
+                            .span_at(a.index)
+                            .map_or(0.0, |s| s.style.baseline_shift.0);
+                        nsh_core::LinePiece {
+                            x: Points(a.x),
+                            width: Points(a.width),
+                            background: text.background_at(a.index),
+                            ascent: Points(shift),
+                            descent: Points(-shift),
+                        }
                     }),
             );
             pieces.sort_by(|a, b| a.x.0.total_cmp(&b.x.0));
@@ -6978,9 +7038,332 @@ mod tests {
             near(top + 30.0, up + down) && near(top, 0.0),
             "{top} {up} {down}"
         );
-        // Its middle above the baseline.
+        // Middle above the baseline.
         let (top, up, _) = place(nsh_core::VerticalAlign::Middle);
         assert!(top + 15.0 < up, "{top} {up}");
+    }
+
+    #[test]
+    fn baseline_shift_grows_the_line_of_a_shifted_run() {
+        let engine = engine();
+        let measure = |shift: f32, line_height: f32| {
+            let base = ResolvedTextStyle {
+                font_size: px(14.0),
+                line_height: px(line_height),
+                ..Default::default()
+            };
+            let t = text(&[
+                ("x", base),
+                (
+                    "2",
+                    ResolvedTextStyle {
+                        font_size: px(10.0),
+                        baseline_shift: px(shift),
+                        ..base
+                    },
+                ),
+                ("y", base),
+            ]);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let baseline = engine
+                .first_baseline(&prepared, size.width)
+                .expect("a first line");
+            let layout = engine.layout(&prepared, size);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            let baselines: Vec<f32> = win.runs.iter().map(|r| r.baseline).collect();
+            (size.height.0, baseline.0, baselines)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+
+        let (flat, flat_base, _) = measure(0.0, 0.0);
+        // A small superscript keeps the 10 pt run inside the 14 pt line.
+        let (small_h, small_base, small_runs) = measure(4.0, 0.0);
+        assert!(near(small_h, flat), "{small_h} vs {flat}");
+        assert!(near(small_base, flat_base), "{small_base} vs {flat_base}");
+        assert_eq!(small_runs.len(), 3, "{small_runs:?}");
+        assert!(near(small_runs[0], small_base), "{small_runs:?}");
+        assert!(near(small_runs[1], small_base - 4.0), "{small_runs:?}");
+        assert!(near(small_runs[2], small_base), "{small_runs:?}");
+
+        // Raised past ascent: line grows above and baseline moves down.
+        let (up_h, up_base, up_runs) = measure(12.0, 0.0);
+        assert!(up_h >= flat + 7.0, "{up_h} vs {flat}");
+        assert!(up_base > flat_base + 7.0, "{up_base} vs {flat_base}");
+        assert!(near(up_runs[1], up_base - 12.0), "{up_runs:?}");
+
+        // Lowered past descent: line grows below while baseline stays put.
+        let (down_h, down_base, down_runs) = measure(-9.0, 0.0);
+        assert!(down_h >= flat + 5.0, "{down_h} vs {flat}");
+        assert!(near(down_base, flat_base), "{down_base} vs {flat_base}");
+        assert!(near(down_runs[1], down_base + 9.0), "{down_runs:?}");
+
+        // A fixed line height keeps shifts that fit and grows for those
+        // that reach past it.
+        let (fit_h, _, _) = measure(4.0, 24.0);
+        assert!(near(fit_h, 24.0), "{fit_h}");
+        let (tall_up_h, _, _) = measure(20.0, 24.0);
+        assert!(tall_up_h > 24.0, "{tall_up_h}");
+        let (tall_down_h, _, _) = measure(-12.0, 24.0);
+        assert!(tall_down_h > 24.0, "{tall_down_h}");
+    }
+
+    #[test]
+    fn baseline_shift_splits_same_font_runs_ltr_and_rtl() {
+        let engine = engine();
+        let body = plain(14.0);
+        let shifted = |shift: f32| ResolvedTextStyle {
+            baseline_shift: px(shift),
+            ..body
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+
+        // Same font, size and weight across all three spans (LTR).
+        let ltr = text(&[("x", body), ("2", shifted(6.0)), ("y", body)]);
+        let (_, layout) = layout_of(&engine, &ltr, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(win.runs.len(), 3, "expected 3 split runs");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(near(win.runs[0].baseline, base));
+        assert!(near(win.runs[1].baseline, base - 6.0));
+        assert!(near(win.runs[2].baseline, base));
+        assert!(near(
+            win.runs[1].left(),
+            win.runs[0].left() + win.runs[0].width()
+        ));
+        assert!(near(
+            win.runs[2].left(),
+            win.runs[1].left() + win.runs[1].width()
+        ));
+
+        // Same font, size and weight across all three spans (RTL).
+        let rtl = text(&[
+            ("\u{05D0}\u{05D1}", body),
+            ("\u{05D2}", shifted(-5.0)),
+            ("\u{05D3}\u{05D4}", body),
+        ]);
+        let (_, layout) = layout_of(&engine, &rtl, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(win.runs.len(), 3, "expected 3 split RTL runs");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        let run_for = |offset: u32| {
+            win.runs
+                .iter()
+                .find(|r| r.indices.contains(&offset))
+                .expect("run for offset")
+        };
+        let (r0, r1, r2) = (run_for(0), run_for(2), run_for(3));
+        assert!(near(r0.baseline, base));
+        assert!(near(r1.baseline, base + 5.0));
+        assert!(near(r2.baseline, base));
+        assert!(r1.left() + r1.width() <= r0.left() + 0.02);
+        assert!(r2.left() + r2.width() <= r1.left() + 0.02);
+
+        // Same font, size and weight with differing non-zero shifts (LTR).
+        let diff_shifts = text(&[("x", shifted(6.0)), ("2", shifted(-5.0))]);
+        let (_, layout) = layout_of(&engine, &diff_shifts, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(
+            win.runs.len(),
+            2,
+            "expected 2 split runs for differing shifts"
+        );
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(near(win.runs[0].baseline, base - 6.0));
+        assert!(near(win.runs[1].baseline, base + 5.0));
+
+        // Superscript-sized "f" + shifted "i" stays split on installed fonts
+        // without calling `SetTypography` for `baseline_shift`.
+        for family in ["Calibri", "Georgia"] {
+            let fbody = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new(family)),
+                ..plain(16.0)
+            };
+            let fsup = ResolvedTextStyle {
+                font_size: px(11.0),
+                baseline_shift: px(6.0),
+                ..fbody
+            };
+            let lig = text(&[("f", fbody), ("i", fsup)]);
+            let (_, layout) = layout_of(&engine, &lig, None);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+            assert!(
+                win.runs.len() == 2
+                    && win.runs[0].indices.contains(&0)
+                    && win.runs[1].indices.contains(&1),
+                "{family}: expected f and superscript i in separate runs, got {} runs with indices {:?}",
+                win.runs.len(),
+                win.runs.iter().map(|r| &r.indices).collect::<Vec<_>>()
+            );
+            assert!(near(win.runs[0].baseline, base));
+            assert!(near(win.runs[1].baseline, base - 6.0));
+            // Same non-zero shift stays together in one run.
+            let lig_same = text(&[("fi", fsup)]);
+            let (_, layout) = layout_of(&engine, &lig_same, None);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            assert_eq!(
+                win.runs.len(),
+                1,
+                "{family}: expected fi within one shifted span to stay in one run, got {}",
+                win.runs.len()
+            );
+        }
+
+        // Keeping `baseline_shift` off `SetTypography` preserves identical
+        // `Segoe UI` kerning on `"Water is "` whether laid out alone or after
+        // a paragraph containing a shifted span.
+        let segoe = DWriteTextEngine::new("Segoe UI".into());
+        let segoe_body = ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new("Segoe UI")),
+            ..plain(15.0)
+        };
+        let segoe_sub = ResolvedTextStyle {
+            baseline_shift: px(-3.0),
+            ..segoe_body
+        };
+        let alone = text(&[("Water is ", segoe_body)]);
+        let after_shift = text(&[
+            ("H", segoe_body),
+            ("2", segoe_sub),
+            ("O\n", segoe_body),
+            ("Water is ", segoe_body),
+        ]);
+        let (_, alone_layout) = layout_of(&segoe, &alone, None);
+        let (_, after_layout) = layout_of(&segoe, &after_shift, None);
+        let alone_win = alone_layout.downcast::<WinLayout>().expect("WinLayout");
+        let after_win = after_layout.downcast::<WinLayout>().expect("WinLayout");
+        let tail_line = &after_win.lines[1];
+        assert_eq!(
+            alone_win.runs[0].advances,
+            after_win.runs[tail_line.runs.start].advances
+        );
+    }
+
+    #[test]
+    fn baseline_shift_moves_span_backgrounds_and_padding() {
+        let engine = engine();
+        let bg = |node, color| {
+            Some(nsh_core::TextBackground {
+                color: Color(color),
+                radius: px(2.0),
+                node,
+                top: Default::default(),
+                bottom: Default::default(),
+            })
+        };
+        let body = plain(14.0);
+        let up = ResolvedTextStyle {
+            font_size: px(10.0),
+            baseline_shift: px(6.0),
+            background: bg(1, 0xff00_00ff),
+            ..body
+        };
+        let normal = ResolvedTextStyle {
+            background: bg(2, 0x00ff_00ff),
+            ..body
+        };
+        // Shifted span starts the line; the unshifted span's background must
+        // stay anchored to the line baseline rather than the first run's.
+        let t = text(&[("sup", up), ("base", normal)]);
+        let (_, layout) = layout_of(&engine, &t, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        let mut rects = Vec::new();
+        win.background_rects(&t, |x, y, w, h, _, c| rects.push((x, y, w, h, c)));
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        let sup_rect = rects.iter().find(|r| r.4 == Color(0xff00_00ff)).unwrap();
+        let base_rect = rects.iter().find(|r| r.4 == Color(0x00ff_00ff)).unwrap();
+        let sup_run = &win.runs[0];
+        let base_run = &win.runs[1];
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        assert!(near(sup_run.baseline, base - 6.0));
+        assert!(near(base_run.baseline, base));
+        assert!(near(sup_rect.1, sup_run.baseline - sup_run.font.extents.0));
+        assert!(near(
+            sup_rect.3,
+            sup_run.font.extents.0 + sup_run.font.extents.1
+        ));
+        assert!(near(
+            base_rect.1,
+            base_run.baseline - base_run.font.extents.0
+        ));
+        assert!(near(
+            base_rect.3,
+            base_run.font.extents.0 + base_run.font.extents.1
+        ));
+
+        // Padded shifted span: `[U+FFFC]\u{2060}2\u{2060}[U+FFFC]`.
+        let mut padded = AttributedText::default();
+        padded.push("x", body);
+        let pad = nsh_core::geometry::size(px(5.0), px(0.0));
+        padded.push_attachment(pad, up);
+        padded.push("\u{2060}2\u{2060}", up);
+        padded.push_attachment(pad, up);
+        padded.push("y", body);
+        let (_, layout) = layout_of(&engine, &padded, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        let shifted_run = win
+            .runs
+            .iter()
+            .find(|r| (r.baseline - (base - 6.0)).abs() < 0.02)
+            .expect("shifted run");
+        let mut rects = Vec::new();
+        win.background_rects(&padded, |x, y, w, h, _, c| rects.push((x, y, w, h, c)));
+        assert_eq!(rects.len(), 1, "{rects:?}");
+        let (_, y, w, h, _) = rects[0];
+        assert!(
+            w > shifted_run.width() + 8.0,
+            "{w} vs {}",
+            shifted_run.width()
+        );
+        assert!(near(y, shifted_run.baseline - shifted_run.font.extents.0));
+        assert!(near(
+            h,
+            shifted_run.font.extents.0 + shifted_run.font.extents.1
+        ));
+    }
+
+    #[test]
+    fn baseline_shift_updates_ink_y_and_paragraph_cut_ellipsis() {
+        let engine = engine();
+        let body = plain(14.0);
+        let up = ResolvedTextStyle {
+            baseline_shift: px(14.0),
+            ..body
+        };
+        let t = text(&[("a", body), ("b", up)]);
+        let (_, layout) = layout_of(&engine, &t, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        let shifted = &win.runs[1];
+        assert!(
+            win.lines[0].ink_y.0 <= shifted.baseline - shifted.font.extents.0 + 0.02,
+            "{:?} vs {}",
+            win.lines[0].ink_y,
+            shifted.baseline - shifted.font.extents.0
+        );
+
+        // First paragraph is unshifted; second paragraph starts shifted.
+        // The ellipsis ending line 1 must stay on paragraph 1's baseline.
+        let mut cut_text = text(&[("First line\n", body), ("Second line", up)]);
+        cut_text.max_lines = 1;
+        cut_text.ellipsize = EllipsizeMode::Tail;
+        let (_, layout) = layout_of(&engine, &cut_text, Some(200.0));
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(win.lines.len(), 1);
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(
+            !win.runs.is_empty(),
+            "expected paragraph-cut runs including ellipsis"
+        );
+        for run in &win.runs {
+            assert!(
+                (run.baseline - base).abs() < 0.02,
+                "ellipsis or first line shifted: {} vs {base}",
+                run.baseline
+            );
+        }
     }
 
     /// The paragraph's fixed line height is its root strut's, not the line
