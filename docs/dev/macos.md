@@ -53,6 +53,8 @@ NSH_DELETED_TRACKING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features de
 NSH_STICKY_LOOKUP_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # A nested horizontal scroll view keeps its bar on the visible part's bottom (tests/native/nested_indicator.rs):
 NSH_NESTED_INDICATOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A glide or a spring back that ends past content that shrank meanwhile goes back to its end (tests/native/shrunk_scroll.rs):
+NSH_SHRUNK_SCROLL_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # One app's tray removal leaves the tray another app took over (tests/native/tray_owner.rs):
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A tray set again while its menu is open updates the open menu, whose clicks run once (tests/native/tray_menu_update.rs):
@@ -308,7 +310,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   when the content is back. Measured against `NSScrollView` with a trackpad on a 120 Hz display, run into the top at
   12.8 points per ms it went 114 points past (about 9 points for each point per ms), out in about 70 ms, back to a
   tenth of that by about 390 ms (at any speed) and within a point by about 600 ms. A view with `bounces: false` stops
-  its glide at the edge, which ends it.
+  its glide at the edge, which ends it. Content that shrinks while the view glides or springs back can leave the motion
+  to end past its new end: the frame that ends it asks for one more, which takes the offset back.
 - **One hop per commit.** The engine runs on its own thread; its sink queues each commit and wakes the main queue once
   (`DispatchQueue::main`), and the main thread applies every queued batch in order (`surface.rs`, `mount.rs`).
   While native animations or the platform's own (a scroll glide, a zoom) run, batches are spread over frames so a

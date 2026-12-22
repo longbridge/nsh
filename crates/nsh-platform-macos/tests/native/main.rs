@@ -184,6 +184,8 @@ mod selection_keys;
 mod shader_content;
 #[cfg(target_os = "macos")]
 mod shake_input;
+#[cfg(target_os = "macos")]
+mod shrunk_scroll;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod sticky_lookup;
 #[cfg(target_os = "macos")]
@@ -510,6 +512,8 @@ fn main() {
                 press_momentum::run();
             } else if std::env::var_os("NSH_MOMENTUM_BOUNCE_CHECK_ONLY").is_some() {
                 momentum_bounce::run();
+            } else if std::env::var_os("NSH_SHRUNK_SCROLL_CHECK_ONLY").is_some() {
+                shrunk_scroll::run();
             } else if std::env::var_os("NSH_NESTED_RUN_LOOP_CHECK_ONLY").is_some() {
                 nested_run_loop::run();
             } else if std::env::var_os("NSH_WINDOW_MODE_LAYOUT_CHECK_ONLY").is_some() {
@@ -646,6 +650,7 @@ fn main() {
                 press_momentum::run();
                 window_escape::run();
                 momentum_bounce::run();
+                shrunk_scroll::run();
                 tap_feedback::run();
                 unbound_animation::run();
             }
