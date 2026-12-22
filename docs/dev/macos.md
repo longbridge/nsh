@@ -709,8 +709,9 @@ implements `nsh_testing::agent::Native` on the main queue (`exec_sync`). For `ap
 `layout_bounds` includes the native scroll offset and leaves out layer transforms. Pointer targeting includes
 those transforms in `bounds`. A view's bounds are its `NSView`'s frame in
 window coordinates, turned into points from the content's top left; a press is a mouse move, down and up posted to the
-application's queue (`synth.rs`), so it takes the path real ones take (and becomes `NSApp.currentEvent`), with the app
-made active first (WebKit takes left clicks only in the active app); a scroll is a trackpad gesture (began, changed
+application's queue (`synth.rs`), so it takes the path real ones take (and becomes `NSApp.currentEvent`).
+The exception is a press into a web view while the app is inactive (see below).
+A scroll is a trackpad gesture (began, changed
 events 16 ms apart of at most 20 points, ended), handed to the window, and the root's `hitTest:` sees it as the
 current event (it keeps it from pages with `scrollable={false}`); typing posts key events through the application,
 as real keys, so key monitors see them; back is Escape, twice when a text field is focused in a window without
@@ -800,7 +801,9 @@ session that is not the console's, with `CGSessionCopyCurrentDictionary` (`syste
 `lifecycle()` does not turn `background` because the lock covers its windows. A left button press into a web view
 while the app is not active (`--background`, the default, or a locked screen) goes to the `WKWebView` directly,
 with its drags and release (`agent::mouse`): AppKit gives an inactive window's first click only to a view that
-accepts the first mouse, which WebKit's does not for a click. The agent's mouse is the test window's only one: the
+accepts the first mouse, which WebKit's does not for a click. The agent looks for that web view in the window
+the press targets. Over an overlay, the point belongs to the panel, so a web view behind the panel cannot take
+the press. The agent's mouse is the test window's only one: the
 root takes no pointer events but the agent's (`synth::from_agent`, by type and timestamp, which survive the copy
 AppKit makes of a posted event), so the user's mouse, and the enters and exits AppKit derives from where it really
 is, never change what a test hovers, locked or not, and the user may go on using it while tests run. Lock the screen with `pmset displaysleepnow` (with a
