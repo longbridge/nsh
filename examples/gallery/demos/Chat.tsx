@@ -501,8 +501,11 @@ export function Chat() {
    * the list centers as a block and its notes keep their lines. */
   const listWidth = titleColumn + 16 + Math.max(...featured.map((f) => f.note.length)) * 8;
 
+  // Centered while it fits; in a short window it scrolls, rather than reach
+  // under the header and the suggestions.
   const empty = (
-    <View style={{ ...column, flex: 1, justifyContent: "center", paddingHorizontal: 16, paddingVertical: 24, gap: 24 }}>
+    <Scroll style={{ flex: 1 }} contentStyle={{ flexGrow: 1, justifyContent: "center" }}>
+    <View style={{ ...column, paddingHorizontal: 16, paddingVertical: 24, gap: 24 }}>
         <Appear>
           <View style={{ alignItems: "center", gap: 12 }}>
             <IconTile name="spark" tint={colors.accent} size={56} />
@@ -556,7 +559,7 @@ export function Chat() {
                           borderColor: colors.border,
                         }}
                       >
-                        <Icon name={f().icon} size={18} tint={colors.accent} />
+                        <Icon name={f().icon} size={18} tint={colors.muted} />
                         <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>{s.chip}</Text>
                         <Text style={{ fontSize: 12, color: colors.muted }}>{f().note}</Text>
                       </View>
@@ -568,6 +571,7 @@ export function Chat() {
           </Each>
         </View>
     </View>
+    </Scroll>
   );
 
   const chips = [...scenarios.map((s) => ({ id: s.id, label: s.chip })), { id: "history", label: "Load a long conversation" }];
@@ -755,7 +759,8 @@ export function Chat() {
                       style={{
                         height: 36,
                         paddingHorizontal: 14,
-                        borderRadius: 18,
+                        borderRadius: radius.inset,
+                        borderCurve: "continuous",
                         justifyContent: "center",
                         ...finish.pill,
                         borderWidth: 1,
@@ -888,8 +893,8 @@ export function Chat() {
             <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>New chat</Text>
           </View>
         </Press>
-        <Text style={{ fontSize: 11, fontWeight: "600", color: colors.faint, letterSpacing: 0.6, paddingHorizontal: 12, paddingTop: 18, paddingBottom: 6 }}>
-          CONVERSATIONS
+        <Text style={{ fontSize: 12, fontWeight: "500", color: colors.faint, paddingHorizontal: 12, paddingTop: 18, paddingBottom: 6 }}>
+          Conversations
         </Text>
         <Each of={chips}>
           {(chip) => (

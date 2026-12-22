@@ -200,7 +200,7 @@ export function ColorFields(props: ColorFieldsProps) {
             role="menuitemradio"
             onSelect={() => props.onFormatChange(f.value)}
             indicatorClass={menuIndicator}
-            indicator={<MenuMark kind="dot" size={menuItemSize.icon} tint={colors.accent} />}
+            indicator={<MenuMark kind="dot" size={menuItemSize.icon} tint={colors.text} />}
             {...menuItemLook()}
           >
             <Text style={{ ...menuItemLabel(), flexGrow: 0, width: 52 }}>{f.label}</Text>

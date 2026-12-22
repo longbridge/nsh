@@ -231,7 +231,7 @@ function TerminalFieldButton(props: { label: string; short: string; show?: boole
         justifyContent: "center",
       }}
     >
-      <Text style={{ color: over() || held() ? colors.accent : colors.muted }}>{[...props.short].length === 1 ? props.short : ` ${props.short} `}</Text>
+      <Text style={{ color: over() || held() ? colors.text : colors.muted }}>{[...props.short].length === 1 ? props.short : ` ${props.short} `}</Text>
     </View>
   );
 }

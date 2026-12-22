@@ -2,7 +2,7 @@ import { Canvas, cleanup, computed, effect, Scroll, signal, Text, untracked, Vie
 import { createAnimatedValue, Easing, LayoutAnimation } from "nsh";
 import { Icon } from "../icons";
 import { nav } from "../nav";
-import { Button, colors, desktop, finish, motion, paneWidth, Press, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../ui";
+import { Button, colors, desktop, finish, motion, paneWidth, Press, radius, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../ui";
 import { Detail, StockView } from "./stocks/Detail";
 import { createMarket, grouped, INDEX_BASE, ISSUES, type Market, percent, price, type Stock, sectors, signed, time, toneOf } from "./stocks/market";
 import { alpha, calm, SpringBar } from "./stocks/parts";
@@ -135,9 +135,9 @@ function MarketStrip(props: { market: Market }) {
             hitSlop={6}
             accessibilityLabel={running() ? "Pause the market" : "Resume the market"}
             hoverStyle={running() ? finish.hover : { opacity: 0.94 }}
-            style={{ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", borderWidth: 1, ...(running() ? finish.pill : finish.accent) }}
+            style={{ width: 28, height: 28, borderRadius: 14, alignItems: "center", justifyContent: "center", borderWidth: 1, ...(running() ? finish.pill : finish.accent) }}
           >
-            <Icon name={running() ? "pause" : "play"} size={13} tint={running() ? colors.muted : colors.onAccent} />
+            <Icon name={running() ? "pause" : "play"} size={12} tint={running() ? colors.muted : colors.onAccent} />
           </Press>
         </If>
       </View>
@@ -298,30 +298,31 @@ function StockRow(props: { market: Market; stock: Stock; first: boolean; onPress
   return (
     <View
       onPress={props.onPress}
-      activeStyle={{ backgroundColor: colors.surface }}
+      activeStyle={{ backgroundColor: alpha(colors.text, 0.07) }}
       role="button"
       accessibilityLabel={props.stock.name}
       accessibilityState={props.wide ? { selected: !!props.active } : undefined}
-      class={props.wide ? (props.active ? "bg-accent" : "hover:bg-card") : undefined}
-      style={{ height: 64, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, cursor: props.wide ? "pointer" : undefined }}
+      class={props.wide ? (props.active ? "bg-accent" : "hover:bg-hover") : undefined}
+      // Beside the stock, a row is a rounded fill set in from the pane's edges, its text on the 16 pt gutter, a gap keeping it off the next row's.
+      style={{ height: props.wide ? 54 : 64, marginVertical: props.wide ? 1 : 0, marginHorizontal: props.wide ? 8 : 0, borderRadius: props.wide ? radius.inset : 0, borderCurve: "continuous", flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: props.wide ? 8 : 16, cursor: props.wide ? "pointer" : undefined }}
     >
-      <If when={!props.first}>
+      <If when={!props.first && !props.wide}>
         <View style={{ position: "absolute", top: 0, left: 16, right: 0, height: 1, backgroundColor: colors.line }} />
       </If>
-      <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ numberOfLines: 1, fontSize: 16, fontWeight: "600", color: colors.text }}>
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 14 : 16, fontWeight: "600", color: colors.text }}>
           {props.stock.code}
         </Text>
-        <Text style={{ numberOfLines: 1, fontSize: 13, color: colors.muted }}>
+        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 12 : 13, color: colors.muted }}>
           {props.stock.name}
         </Text>
       </View>
       <Sparkline stock={props.stock} />
-      <View style={{ width: 84, alignItems: "flex-end", gap: 3 }}>
-        <Text style={{ numberOfLines: 1, fontSize: 16, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>
+      <View style={{ width: 84, alignItems: "flex-end", gap: 2 }}>
+        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 14 : 16, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>
           {price(q().last, props.stock)}
         </Text>
-        <Text style={{ numberOfLines: 1, fontSize: 13, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>
+        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 12 : 13, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>
           {signed(change())}%
         </Text>
       </View>
@@ -429,8 +430,9 @@ export function Stocks() {
   const watchlist = () => (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
       <MarketStrip market={market} />
-      <View style={terminal ? { paddingHorizontal: TERMINAL_COLUMN, paddingBottom: TERMINAL_ROW } : { paddingHorizontal: 16, paddingBottom: 6 }}>
-        <Segmented options={options} value={filter()} onChange={(f) => filter.set(f)} size="small" />
+      <View style={terminal ? { paddingHorizontal: TERMINAL_COLUMN, paddingBottom: TERMINAL_ROW } : { paddingHorizontal: wide() ? 8 : 16, paddingBottom: 6 }}>
+        {/* As wide as the rows' fills under it, so the track and the fills share their edges. */}
+        <Segmented options={options} value={filter()} onChange={(f) => filter.set(f)} size="small" fill />
       </View>
       <Scroll style={{ flex: 1 }}>
         <View>
@@ -468,6 +470,8 @@ export function Stocks() {
   if (!desktop()) return watchlist();
   // The book and the tape go beside the chart when the stock has the room.
   const split = computed(() => paneWidth() - WATCHLIST >= 860);
+  // Narrower than that, the ranges and the book still sit side by side.
+  const pair = computed(() => !terminal && !split() && paneWidth() - WATCHLIST >= 560);
   // A terminal that narrows past the room for both keeps the list alone.
   return (
     <View style={{ flex: 1 }}>
@@ -477,7 +481,7 @@ export function Stocks() {
           <View style={{ flex: 1 }}>
             {(() => {
               const stock = shown();
-              return <StockView market={market} stock={stock} wide split={split} />;
+              return <StockView market={market} stock={stock} wide split={split} pair={pair} />;
             })()}
           </View>
         </View>

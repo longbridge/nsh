@@ -56,7 +56,7 @@ export function listboxPopupStarting(): ViewStyle | undefined {
  * row's content once per item and the highlight moves without drawing.
  */
 export const optionClass =
-  "group rounded-[7px] border border-transparent transition-colors duration-100 motion-reduce:transition-none focus:border-brand/30 focus:bg-brand-tint active:opacity-70 disabled:opacity-50";
+  "group rounded-[7px] border border-transparent transition-colors duration-100 motion-reduce:transition-none focus:bg-brand-tint active:opacity-70 disabled:opacity-50";
 
 /**
  * What a select's or combobox's list takes besides its items (spread it):
@@ -312,7 +312,7 @@ export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.
       {/* A list whose rows are never chosen (a command list) keeps no room for the check: its notes end at the row's inset, as shadcn's `CommandShortcut`. */}
       <If when={props.check ?? true}>
         <View class="opacity-0 group-selected:opacity-100" style={{ width: 16, alignItems: "center" }}>
-          <Icon name="check" size={14} tint={colors.accent} />
+          <Icon name="check" size={14} tint={colors.text} />
         </View>
       </If>
     </View>

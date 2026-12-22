@@ -46,20 +46,22 @@ const t = zh
       how: 'Publishing for the web',
       source: 'Source',
     };
+// The command in the text is code.
+const intro = t.intro.replace('nsh package --target web', '<code>$&</code>');
 ---
 
 <section class="gallery" data-gallery>
   <header class="gallery__head page-head page-head--compact">
     <div>
       <h1>{t.title}</h1>
-      <p>{t.intro}</p>
+      <p set:html={intro} />
     </div>
     <div class="gallery__actions">
       <ToggleGroup variant="segmented" size="sm" aria-label={t.view}>
         <ToggleGroupItem data-width="desktop" on>{t.desktop}</ToggleGroupItem>
         <ToggleGroupItem data-width="phone">{t.phone}</ToggleGroupItem>
       </ToggleGroup>
-      <Button size="sm" href={src} target="_blank" rel="noopener">{t.open}</Button>
+      <Button size="sm" variant="secondary" href={src} target="_blank" rel="noopener">{t.open}</Button>
     </div>
   </header>
 
@@ -71,7 +73,6 @@ const t = zh
 
   <p class="gallery__links">
     <a href={link('docs/web#publish-an-app')}>{t.how}</a>
-    <span aria-hidden="true">·</span>
     <a href={`${REPO_URL}/tree/main/examples/gallery`} target="_blank" rel="noopener noreferrer">{t.source}</a>
   </p>
 </section>
@@ -141,10 +142,11 @@ const t = zh
     justify-content: space-between;
     gap: 1rem 2rem;
   }
-  .gallery__head p { margin: 0.35rem 0 0; color: var(--muted-foreground); max-width: 52rem; }
+  .gallery__head p { margin: 0.75rem 0 0; color: var(--muted-foreground); max-width: 52rem; line-height: 1.6; text-wrap: pretty; }
+  .gallery__head code { color: var(--foreground); font: 0.875em/1 var(--font-mono); white-space: nowrap; }
   .gallery__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
   .gallery__stage {
-    margin-top: 1.25rem;
+    margin-top: 1.75rem;
     display: flex;
     justify-content: center;
   }
@@ -154,7 +156,7 @@ const t = zh
     height: max(560px, calc(100dvh - 15rem));
     border: 1px solid var(--border);
     border-radius: 14px;
-    background: #000;
+    background: var(--screen);
     box-shadow: var(--shadow-panel);
     transition: width 220ms ease;
   }
@@ -165,7 +167,7 @@ const t = zh
     border-radius: 28px;
   }
   .gallery__pending { padding: 4rem 1rem; color: var(--muted-foreground); text-align: center; }
-  .gallery__links { margin: 1rem 0 0; display: flex; gap: 0.5rem; justify-content: center; font-size: 0.85rem; color: var(--muted-foreground); }
+  .gallery__links { margin: 1rem 0 0; display: flex; gap: 1.5rem; font-size: 0.85rem; color: var(--muted-foreground); }
   .gallery__links a { color: inherit; }
   .gallery__links a:hover { color: var(--foreground); }
 </style>

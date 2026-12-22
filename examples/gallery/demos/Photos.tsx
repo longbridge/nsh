@@ -47,9 +47,9 @@ function PhotoRow(props: { photo: Photo }) {
             borderRadius: radius.inset,
             borderCurve: "continuous",
             borderWidth: 1,
-            borderColor: colors.border,
+            borderColor: colors.line,
+            // Under the picture until it loads.
             backgroundColor: colors.raised,
-            ...finish.raised,
           }}
         />
         <View style={{ flex: 1, gap: 4, alignSelf: "stretch", justifyContent: "center", borderBottomWidth: 1, borderBottomColor: colors.line }}>
@@ -82,9 +82,9 @@ function PhotoTile(props: { photo: Photo }) {
             borderRadius: radius.inset,
             borderCurve: "continuous",
             borderWidth: 1,
-            borderColor: colors.border,
+            borderColor: colors.line,
+            // Under the picture until it loads.
             backgroundColor: colors.raised,
-            ...finish.raised,
           }}
         />
         <View style={{ gap: 3, paddingHorizontal: 4, paddingBottom: 4 }}>

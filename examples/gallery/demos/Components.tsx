@@ -31,7 +31,7 @@ function Field(props: InputProps) {
         color: colors.text,
         backgroundColor: colors.field,
         borderWidth: 1,
-        borderColor: focused() ? colors.accent : colors.fieldBorder,
+        borderColor: focused() ? colors.text : colors.fieldBorder,
         borderRadius: radius.control,
         ...finish.field,
       }}

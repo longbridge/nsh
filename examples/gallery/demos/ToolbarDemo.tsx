@@ -200,7 +200,7 @@ function Item(props: { label: string; icon?: LucideIconName; onSelect: () => voi
       checked={props.checked}
       role={props.checked === undefined ? undefined : props.check ? "menuitemcheckbox" : "menuitemradio"}
       indicatorClass={menuIndicator}
-      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.check ? "check" : "dot"} size={menuItemSize.icon} tint={colors.accent} />}
+      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.check ? "check" : "dot"} size={menuItemSize.icon} tint={colors.text} />}
       {...menuItemLook()}
     >
       <If when={props.icon}>

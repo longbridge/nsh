@@ -195,17 +195,17 @@ export function OrderBook(props: { market: Market; stock: Stock }) {
           </View>
         </If>
         <View style={{ flexDirection: "row" }}>
-          <Text style={{ flex: 1, fontSize: 12, color: colors.up, fontVariant: ["tabular-nums"] }}>BID {(share() * 100).toFixed(0)}%</Text>
+          <Text style={{ flex: 1, fontSize: 12, color: colors.up, fontVariant: ["tabular-nums"] }}>Bid {(share() * 100).toFixed(0)}%</Text>
           <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>spread {price(spread(), props.stock)}</Text>
-          <Text style={{ flex: 1, textAlign: "right", fontSize: 12, color: colors.down, fontVariant: ["tabular-nums"] }}>{((1 - share()) * 100).toFixed(0)}% ASK</Text>
+          <Text style={{ flex: 1, textAlign: "right", fontSize: 12, color: colors.down, fontVariant: ["tabular-nums"] }}>{((1 - share()) * 100).toFixed(0)}% Ask</Text>
         </View>
       </View>
       <View style={{ marginTop: terminal ? TERMINAL_ROW : 0 }}>
         <View style={{ flexDirection: "row", gap: COLUMN_GAP, paddingBottom: terminal ? 0 : 4 }}>
-          <Head label="LVL" width={LEVEL_WIDTH} />
-          <Head label="PRICE" flex={1} />
-          <Head label="SIZE" width={SIZE_WIDTH} align="right" />
-          <Head label="TOTAL" width={SIZE_WIDTH} align="right" />
+          <Head label="Level" width={LEVEL_WIDTH} />
+          <Head label="Price" flex={1} />
+          <Head label="Size" width={SIZE_WIDTH} align="right" />
+          <Head label="Total" width={SIZE_WIDTH} align="right" />
         </View>
         <Each of={shown()}>
           {(i) => {

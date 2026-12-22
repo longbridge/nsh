@@ -207,7 +207,7 @@ function Item(props: { label: string; onSelect: () => void; mark?: "check" | "do
       checked={props.mark ? !!props.checked : undefined}
       role={props.mark === "dot" ? "menuitemradio" : undefined}
       indicatorClass={menuIndicator}
-      indicator={props.mark ? <MenuMark kind={props.mark} size={menuItemSize.icon} tint={colors.accent} /> : <View style={{ width: menuItemSize.icon }} />}
+      indicator={props.mark ? <MenuMark kind={props.mark} size={menuItemSize.icon} tint={colors.text} /> : <View style={{ width: menuItemSize.icon }} />}
       {...menuItemLook()}
     >
       <Text style={menuItemLabel()}>{props.label}</Text>

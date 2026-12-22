@@ -1050,7 +1050,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 <Text style={{ marginRight: 20, fontSize: size.label, fontWeight: "600", color: colors.text }}>{d().name}</Text>
                 <Text style={{ fontSize: size.detail, color: colors.muted }}>{d().detail}</Text>
                 {/* At the tile's foot, so the prices line up across tiles whatever the details' lines. */}
-                <Text style={{ marginTop: "auto", paddingTop: 8, fontSize: size.label, color: speed() === d().name ? colors.accent : colors.text, fontVariant: ["tabular-nums"] }}>{d().price}</Text>
+                <Text style={{ marginTop: "auto", paddingTop: 8, fontSize: size.label, color: speed() === d().name ? colors.text : colors.muted, fontVariant: ["tabular-nums"] }}>{d().price}</Text>
               </Radio>
             )}
           </Each>
@@ -1356,7 +1356,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     return (
       <Card title="In a list header" subtitle="A sort menu over the rows it orders">
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingBottom: size.padding, borderBottomWidth: 1, borderColor: colors.line }}>
-          <Text style={{ flex: 1, fontSize: 11, fontWeight: "600", letterSpacing: 0.6, color: colors.faint }}>{`DOWNLOADS · ${DOWNLOADS.length}`}</Text>
+          <Text style={{ flex: 1, fontSize: 12, fontWeight: "500", color: colors.faint }}>{`${DOWNLOADS.length} downloads`}</Text>
           <Select
             items={order}
             value={sort()}
@@ -2048,7 +2048,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     function End(props: { label: string; value: string | null }) {
       return (
         <View style={{ flex: 1, justifyContent: "center", gap: 1, paddingHorizontal: 12 }}>
-          <Text style={{ fontSize: 10, fontWeight: "600", letterSpacing: 0.6, color: colors.muted }}>{props.label.toUpperCase()}</Text>
+          <Text style={{ fontSize: 11, color: colors.muted }}>{props.label}</Text>
           <Text style={{ numberOfLines: 1, fontSize: size.label, color: props.value ? colors.text : colors.muted }}>{props.value ? dayTitle(props.value) : "Add a date"}</Text>
         </View>
       );
@@ -2213,8 +2213,8 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
       justifyContent: "center" as const,
       borderRadius: radius.control,
       borderWidth: 1,
-      borderColor: on ? colors.accent : colors.border,
-      backgroundColor: on ? tints.accent : colors.raised,
+      borderColor: on ? colors.text : colors.border,
+      backgroundColor: on ? alpha(colors.text, 0.08) : colors.raised,
       boxShadow: on ? "none" : finish.raised.boxShadow,
       transitionProperty: "transform, border-color, background-color, box-shadow",
       transitionDuration: reduceMotion() ? 0 : 150,
@@ -2262,7 +2262,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                       fontSize: size.detail,
                       fontWeight: "500",
                       fontVariant: ["tabular-nums"],
-                      color: slot() === s() ? colors.accent : colors.text,
+                      color: slot() === s() ? colors.text : colors.muted,
                       textDecorationLine: day() && slotTaken(day()!, i()) ? "line-through" : "none",
                     }}
                   >
@@ -2573,14 +2573,14 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             justifyContent: "center",
             borderWidth: 1,
             ...choiceWell(),
-            borderColor: props.current ? colors.accent : colors.fieldBorder,
+            borderColor: props.current ? colors.text : colors.fieldBorder,
             transform: [{ scale: pop }],
           }}
         >
           <ChoiceLight on={done} radius={DOT / 2} />
           <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.accent, opacity: current }} />
           <View style={{ ...centered, opacity: done }}>
-            <Icon name="check" size={10} tint={colors.onAccent} weight={MARK_WEIGHT} />
+            <Icon name="check" size={10} tint={colors.onLight} weight={MARK_WEIGHT} />
           </View>
         </View>
       );
@@ -2795,7 +2795,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
   const bandWell = (db: number) => {
     const at = ((db + 12) / 24) * 100;
     const [lo, hi] = [Math.min(50, at), Math.max(50, at)];
-    const [well, lit] = [colors.track, colors.accentFill];
+    const [well, lit] = [colors.track, colors.light];
     return {
       ...sliderLook({ vertical: true }).indicatorStyle,
       backgroundImage: db === 0 ? "none" : `linear-gradient(0deg, ${well} ${lo}%, ${lit} ${lo}%, ${lit} ${hi}%, ${well} ${hi}%)`,

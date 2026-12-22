@@ -54,7 +54,7 @@ const t = zh
 ---
 
 <div class="directory-page" data-directory>
-  <div class="directory-hero">
+  <div class="directory-hero page-head">
     <h1>{t.kicker}</h1>
     <p class="directory-lead">{t.lead}</p>
     <div class="directory-actions">
@@ -123,9 +123,10 @@ const t = zh
 </script>
 
 <style is:global>
-  .directory-page { max-width: 52rem; margin: 0 auto; padding: 3rem clamp(1rem, 3vw, 2.5rem) 4rem; color: var(--foreground); }
-  .directory-hero { margin-bottom: 2rem; }
-  .directory-hero h1 { margin: 0; font-size: 2rem; font-weight: 650; line-height: 1.2; letter-spacing: -0.01em; }
+  /* The nav's width, so the page's edge lines up with the logo; a list reads better narrower. */
+  .directory-page { width: min(100% - 3rem, var(--layout-max-width)); margin: 0 auto; padding: 3rem 0 4rem; color: var(--foreground); }
+  .directory-hero { max-width: 46rem; margin-bottom: 2.5rem; }
+  .directory-section { max-width: 60rem; }
   .directory-lead { margin: 0.75rem 0 0; color: var(--muted-foreground); font-size: 1rem; line-height: 1.65; }
   .directory-actions { display: flex; align-items: center; gap: 1rem; margin-top: 1.25rem; }
   .directory-count { color: var(--muted-foreground); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
@@ -153,5 +154,5 @@ const t = zh
   .directory-empty p { margin: 0; }
   .directory-foot { margin: 1.5rem 0 0; color: var(--muted-foreground); font-size: 0.875rem; line-height: 1.6; }
   .directory-page a:not([data-slot]):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-  @media (max-width: 640px) { .directory-item { align-items: start; } .directory-item__side .directory-item__stars { display: none; } }
+  @media (max-width: 640px) { .directory-page { width: calc(100% - 2rem); } .directory-item { align-items: start; } .directory-item__side .directory-item__stars { display: none; } }
 </style>

@@ -271,7 +271,7 @@ export function Banner() {
             for (let y = cell / 2; y < height; y += cell) {
               for (let x = cell / 2; x < width; x += cell) {
                 // Strongest at the top right, gone before the copy.
-                const d = Math.hypot((width - x) / (width * 0.75), y / (height * 1.3));
+                const d = Math.hypot((width - x) / (width * 0.75), y / (height * 0.6));
                 const k = 1 - d;
                 if (k <= 0) continue;
                 const n = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;

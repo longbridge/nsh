@@ -54,7 +54,7 @@ export function switchLook(on: () => boolean, size: SwitchSize = "regular"): Swi
         height: g.height,
         borderRadius: g.height / 2,
         padding: g.inset,
-        backgroundColor: t.interpolate({ inputRange: [0, 1], outputRange: [colors.track, colors.accentFill] }),
+        backgroundColor: t.interpolate({ inputRange: [0, 1], outputRange: [colors.track, colors.light] }),
         borderWidth: g.border,
         borderColor: on() ? finish.fill.borderColor : finish.track.borderColor,
         boxShadow: on() ? finish.fill.boxShadow : finish.track.boxShadow,

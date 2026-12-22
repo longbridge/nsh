@@ -280,7 +280,7 @@ export function ButtonDemo() {
               </View>
               <Text style={{ fontSize: pointer ? 13 : 15, fontWeight: "500", color: ink() }}>{label()}</Text>
             </BaseButton>
-            <View style={done() ? { ...split.divider, backgroundColor: alpha(colors.up, 0.3) } : split.divider} />
+            <View {...split.divider} style={{ ...split.divider.style, ...(done() ? { backgroundColor: alpha(colors.up, 0.3) } : open() ? { opacity: 0 } : undefined) }} />
             <Menu
               align="end"
               offset={6}
@@ -293,7 +293,7 @@ export function ButtonDemo() {
                   role="button"
                   accessibilityLabel="Merge options"
                   disabled={state() !== "idle"}
-                  {...split.segment({ selected: open, disabled: () => state() !== "idle", style: terminal ? undefined : { width: pointer ? 26 : 40, paddingHorizontal: 0 } })}
+                  {...split.segment({ selected: open, disabled: () => state() !== "idle", round: true })}
                 >
                   <View style={{ alignSelf: "stretch", flexGrow: 1, alignItems: "center", justifyContent: "center", transform: [{ rotate: open() ? "180deg" : "0deg" }], transitionProperty: "transform", transitionDuration: reduceMotion() ? 0 : 180 }}>
                     <Icon name="chevron-down" size={pointer ? 12 : 14} tint={ink()} weight={2} />
@@ -318,7 +318,7 @@ export function ButtonDemo() {
                     {/* The check at the trailing edge, as every menu's. */}
                     <View style={{ width: 16, paddingTop: terminal ? 0 : 1, paddingRight: terminal ? 8 : 0, alignItems: "center" }}>
                       <If when={strategy().value === s().value}>
-                        <Icon name="check" size={14} tint={colors.accent} weight={2} />
+                        <Icon name="check" size={14} tint={colors.text} weight={2} />
                       </If>
                     </View>
                   </MenuItem>

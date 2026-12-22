@@ -49,7 +49,7 @@ function DayRange(props: { stock: Stock }) {
         accessibilityLabel={`Day range ${p(q().low)} to ${p(q().high)}`}
         style={{ flex: 1, height: 16, justifyContent: "center" }}
       >
-        <View style={{ height: 4, borderRadius: 2, backgroundColor: colors.raised }} />
+        <View style={{ height: 4, borderRadius: 2, backgroundColor: colors.track }} />
         <View
           style={{
             position: "absolute",
@@ -57,7 +57,7 @@ function DayRange(props: { stock: Stock }) {
             width: `${(at(q().high) - at(q().low)) * 100}%`,
             height: 4,
             borderRadius: 2,
-            backgroundColor: colors.border,
+            backgroundColor: colors.fieldBorder,
           }}
         />
         <View style={{ position: "absolute", left: `${at(q().prevClose) * 100}%`, width: 2, height: 12, marginLeft: -1, borderRadius: 1, backgroundColor: colors.muted }} />
@@ -166,7 +166,7 @@ function Quote(props: { market: Market; stock: Stock; code?: boolean; onTrade?: 
             role="button"
             accessibilityLabel={more() ? "Fewer figures" : "More figures"}
             hitSlop={8}
-            style={{ width: 28, height: 28, marginTop: 6, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.track }}
+            style={{ width: 28, height: 28, marginTop: 6, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.raised }}
           >
             <Icon name={more() ? "chevron-up" : "chevron-down"} size={16} tint={colors.muted} />
           </Press>
@@ -205,9 +205,9 @@ function Ranges(props: { market: Market; stock: Stock }) {
     return (
       <Block title="Ranges" note={`low → high · last ${price(props.stock.quote().last, props.stock)}`}>
         <View style={{ flexDirection: "row", gap: TERMINAL_GAP }}>
-          <Head label="DAYS" width={5 * TERMINAL_COLUMN} />
-          <Head label="LOW" width={10 * TERMINAL_COLUMN} align="right" />
-          <Head label="HIGH" width={10 * TERMINAL_COLUMN} align="right" />
+          <Head label="Days" width={5 * TERMINAL_COLUMN} />
+          <Head label="Low" width={10 * TERMINAL_COLUMN} align="right" />
+          <Head label="High" width={10 * TERMINAL_COLUMN} align="right" />
         </View>
         <Each of={table()}>
           {(row) => (
@@ -255,8 +255,11 @@ function Ranges(props: { market: Market; stock: Stock }) {
             cx.fillStyle = colors.faint;
             cx.textAlign = "left";
             cx.fillText(price(row.lo, props.stock), X(row.lo) - 4, y + 13);
-            cx.textAlign = "right";
-            cx.fillText(price(row.hi, props.stock), X(row.hi) + 4, y + 13);
+            // Past the high's dot where there is room, so a short range's two prices never meet; else under it.
+            const hiLabel = price(row.hi, props.stock);
+            const beside = X(row.hi) + 10 + cx.measureText(hiLabel).width <= width;
+            cx.textAlign = beside ? "left" : "right";
+            cx.fillText(hiLabel, beside ? X(row.hi) + 10 : X(row.hi) + 4, beside ? y : y + 13);
           });
           const bottom = horizons.length * 34;
           cx.strokeStyle = colors.faint;
@@ -329,9 +332,10 @@ export function Detail(props: { market: Market; stock: Stock }) {
  * the order ticket in a sheet. `wide` (the desktop layout, beside the
  * watchlist, whose strip has the pause button) heads it with the code,
  * draws the chart taller and, while `split` holds, puts the book, the
- * tape, depth and flow in a column right of the quote, chart and ranges.
+ * tape, depth and flow in a column right of the quote, chart and ranges;
+ * while `pair` holds, the ranges over the depth and the book share a row.
  */
-export function StockView(props: { market: Market; stock: Stock; wide?: boolean; split?: () => boolean }) {
+export function StockView(props: { market: Market; stock: Stock; wide?: boolean; split?: () => boolean; pair?: () => boolean }) {
   props.market.focus(props.stock);
   cleanup(() => props.market.focus(null));
   const side = signal<Side>("buy");
@@ -359,6 +363,7 @@ export function StockView(props: { market: Market; stock: Stock; wide?: boolean;
     </Text>
   );
   const split = () => props.split?.() ?? false;
+  const pair = () => props.pair?.() ?? false;
   const ticketView = (
     <Ticket
       open={ticket}
@@ -401,12 +406,32 @@ export function StockView(props: { market: Market; stock: Stock; wide?: boolean;
                   <Chart stock={props.stock} running={() => props.market.running()} height={340} />
                 </Block>
               </If>
-              <Ranges market={props.market} stock={props.stock} />
+              <If when={!pair()}>
+                <Ranges market={props.market} stock={props.stock} />
+              </If>
             </View>
             <View style={{ width: split() ? 380 : undefined, borderLeftWidth: split() ? 1 : 0, borderLeftColor: colors.line }}>
-              <OrderBook market={props.market} stock={props.stock} />
-              <Tape market={props.market} stock={props.stock} />
-              <Depth market={props.market} stock={props.stock} />
+              <If
+                when={pair()}
+                else={
+                  <>
+                    <OrderBook market={props.market} stock={props.stock} />
+                    <Tape market={props.market} stock={props.stock} />
+                    <Depth market={props.market} stock={props.stock} />
+                  </>
+                }
+              >
+                <View style={{ flexDirection: "row" }}>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Ranges market={props.market} stock={props.stock} />
+                    <Depth market={props.market} stock={props.stock} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0, borderLeftWidth: 1, borderLeftColor: colors.line }}>
+                    <OrderBook market={props.market} stock={props.stock} />
+                  </View>
+                </View>
+                <Tape market={props.market} stock={props.stock} />
+              </If>
               <Flow market={props.market} />
             </View>
           </View>
