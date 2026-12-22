@@ -2194,6 +2194,11 @@ final class Mounter {
         }
     }
 
+    /** Whether list `id` is laid out right to left, and so mirrored. */
+    boolean mirrored(int id) {
+        return mirrors.get(id) == 1;
+    }
+
     /** Sign of x-axis transforms of {@code v}: -1 for mirrored cells. */
     private int mirror(View v) {
         return v instanceof Node ? mirrors.get(((Node) v).nodeId()) : 0;

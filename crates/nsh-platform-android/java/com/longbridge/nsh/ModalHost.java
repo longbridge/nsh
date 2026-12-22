@@ -723,7 +723,7 @@ final class ModalHost {
 
         @Override
         public boolean dispatchKeyEvent(KeyEvent e) {
-            return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);
+            return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e) || keys.scroll(e);
         }
 
         @Override
