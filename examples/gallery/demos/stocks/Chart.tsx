@@ -335,7 +335,11 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             frame = f;
             const Y = (v: number) => pad.top + ((f.hi - v) / (f.hi - f.lo)) * mainH;
 
-            // The grid and the price axis (percent from the close intraday).
+            const last = d[d.length - 1].c;
+            const ly = Math.max(pad.top + 8, Math.min(pad.top + mainH - 8, Y(last)));
+
+            // The grid and the price axis (percent from the close intraday);
+            // a figure the last price's tag would cover is left out.
             cx.font = "11px system-ui";
             cx.textBaseline = "middle";
             cx.textAlign = "left";
@@ -348,6 +352,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
               cx.moveTo(pad.left, y);
               cx.lineTo(pad.left + plotW, y);
               cx.stroke();
+              if (Math.abs(y - ly) < 16) continue;
               cx.fillStyle = colors.faint;
               cx.textAlign = "right";
               cx.fillText(intraday() ? `${signed(((v - prevClose()) / prevClose()) * 100)}%` : p(v), width, y);
@@ -362,8 +367,6 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             else drawCandles(cx, f);
 
             // The last price on the axis.
-            const last = d[d.length - 1].c;
-            const ly = Math.max(pad.top + 8, Math.min(pad.top + mainH - 8, Y(last)));
             const tone = toneOf(intraday() ? last - prevClose() : last - d[d.length - 1].o);
             if (!intraday()) dashed(cx, pad.left, pad.left + plotW, ly, alpha(tone, 0.7), [3, 3]);
             cx.fillStyle = tone;
