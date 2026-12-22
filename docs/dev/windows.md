@@ -707,9 +707,8 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
 - **`mixBlendMode` and `backdropFilter`** are drawn (unlike Linux), except inside a view that is itself drawn
   offscreen (a filtered or 3D-transformed ancestor): there the blend is normal and the backdrop unfiltered.
   Android's `elevation` is not drawn.
-- **Text**: head and middle ellipses apply to a single line only (more lines fall back to a tail ellipsis); the
-  paragraph direction is set per text, not per paragraph; color emoji come from COLR fonts only (Segoe UI Emoji is
-  one); small caps are not synthesized (only fonts with the `smcp` feature have them).
+- **Text**: the paragraph direction is set per text, not per paragraph; color emoji come from COLR fonts only (Segoe UI
+  Emoji is one); small caps are not synthesized (only fonts with the `smcp` feature have them).
 - **Text inputs**: Tab moves between the focus stops of the window (text fields and focusable custom views);
   keyboard types and autofill do not apply; the IME's composition is drawn inline at the caret. Clicking outside a
   field ends its editing (as on macOS and Linux; a click on another field or on a focusable view moves the focus

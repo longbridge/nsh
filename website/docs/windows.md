@@ -266,8 +266,7 @@ Different, or not supported:
 - **`mixBlendMode` and `backdropFilter`** are drawn, but not inside a view that has a `filter` or a 3D transform.
 - **`borderCurve: "continuous"`** smooths view backgrounds, borders, shadows and clips. Separate native surfaces
   such as WebView2 keep circular corners.
-- **Text**: head and middle ellipses on a single line only (more lines get a tail ellipsis); color emoji from COLR
-  fonts only; small caps only where the font has them.
+- **Text**: color emoji from COLR fonts only; small caps only where the font has them.
 - **Text inputs**: keyboard types and autofill do not apply (there is no software keyboard); Tab moves between text
   fields. A right click opens the edit menu (Undo, Cut, Copy, Paste, Delete, Select All), as on selectable text (Copy,
   Select All).
