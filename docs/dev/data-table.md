@@ -20,6 +20,16 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 | `controller.rs` | `Dt` and `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
 | `view.rs` | The view, in layers (below) |
 
+## Choosing cell content
+
+A cell is drawn by its column's `renderCell`, else the table's, else shown as native text. In `view.rs`, `cell`
+follows the recycled slot's current column (`layout_rev`) with one boolean memo whose `when` picks `cell_content`'s
+custom or native path; tables with no renderer anywhere skip it. Native cells get no renderer holder, render key or
+`CustomCells` registration, and never call JavaScript. A column's renderer comes from column data
+(`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
+`columns` value decoded again holds new renderers, so its custom cells render again.
+`tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
+
 ## Layers
 
 The table is a body, a hit layer over it and a header (`view.rs`), from the bottom:

@@ -742,6 +742,55 @@ impl NativeComponent for ImageView {
 }
 ```
 
+## 在 Android 上注册（Rust）
+
+在 Android 上，组件是通过 JNI 创建的 `View`，注册到[应用 crate](#从应用的-crate-注册) 的 `Components` 上。组件若要在自己里面运行
+另一个应用（例如小程序），就持有一个 `AppView`，它是 [`NshView`](./android.md#nshview) 的 Rust 一侧：
+
+```rust
+use nsh::{
+    jni::{objects::GlobalRef, JNIEnv},
+    AppView, Bundle, ComponentContext, NativeComponent, SurfaceOptions,
+};
+use nsh_core::JsonValue;
+
+struct MiniApp {
+    app: AppView,
+}
+
+impl MiniApp {
+    fn new(context: &ComponentContext) -> nsh::jni::errors::Result<MiniApp> {
+        let options = SurfaceOptions::default();
+        // 小程序的 `host.call("greet", { name })`。
+        options.host.handle("greet", |call| {
+            let name = call.data()["name"].as_str().unwrap_or_default().to_owned();
+            call.resolve(format!("hello {name}").into());
+        });
+        let app = context.with_env(|env| AppView::new(env, context.android_context().as_obj(), options))?;
+        Ok(MiniApp { app })
+    }
+}
+
+impl NativeComponent for MiniApp {
+    fn view(&self) -> &GlobalRef {
+        self.app.view()
+    }
+
+    fn set_prop(&mut self, _: &mut JNIEnv<'_>, name: &str, value: Option<&JsonValue>) {
+        if let ("bundle", Some(path)) = (name, value.and_then(|v| v.as_str())) {
+            match Bundle::read(path.as_ref()) {
+                Ok(bundle) => self.app.load(bundle),
+                Err(err) => log::error!("cannot read {path}: {err}"),
+            }
+        }
+    }
+}
+```
+
+`SurfaceOptions` 还可以设置小程序的限额、授予的能力、数据和缓存目录以及原生组件；`AppView` 另有 `run`（运行 Rust 应用的根组件）、
+`set_theme_overrides`、`set_locale`、`set_font_scale` 和 `set_additional_safe_area_insets`。请在 UI 线程上创建、使用和释放它，
+组件的方法就在该线程上运行。释放 `AppView` 会停止其中的应用。
+
 ## 在 GPUI 上注册（Rust）
 
 在 GPUI 应用里，组件本身就是 GPUI 内容：`render` 返回要绘制的元素，NSH 按容器的位置和大小为它布局，并在绘制容器的地方绘制它。

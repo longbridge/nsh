@@ -2097,7 +2097,9 @@ final class ScrollBox extends FrameLayout implements Node {
             tapMoved = false;
         }
         if (action == MotionEvent.ACTION_MOVE && tapMode >= 0) moved(e);
-        if (action == MotionEvent.ACTION_MOVE && dismissMode != 0) {
+        if (dismissMode == 2 && android.os.Build.VERSION.SDK_INT >= 30) {
+            dragKeyboard(e);
+        } else if (action == MotionEvent.ACTION_MOVE && dismissMode != 0) {
             float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
             if (Math.abs(e.getY() - startY) > slop) hideKeyboard();
         }
@@ -2124,6 +2126,33 @@ final class ScrollBox extends FrameLayout implements Node {
             tapMode = -1;
         }
         return handled;
+    }
+
+    /** The finger takes the keyboard along once it reaches it ({@link KeyboardDrag}). */
+    @android.annotation.TargetApi(30)
+    private void dragKeyboard(MotionEvent e) {
+        KeyboardDrag drag = mounter.keyboardDrag;
+        boolean dragging = drag != null && !drag.over();
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_MOVE:
+                if (dragging) {
+                    drag.move(e);
+                } else {
+                    drag = KeyboardDrag.begin(this, e, mounter.density, this::keyboardDismissed);
+                    if (drag != null) mounter.keyboardDrag = drag;
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                if (dragging) drag.release();
+                break;
+            default:
+        }
+    }
+
+    /** The drag took the keyboard away: the field loses the focus, as when a drag or a tap hides it. */
+    private void keyboardDismissed() {
+        if (getRootView().findFocus() != null || mounter.focusedInput() != null) mounter.host.requestFocus();
     }
 
     /**

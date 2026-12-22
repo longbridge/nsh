@@ -712,6 +712,15 @@ final class ModalHost {
             return handled;
         }
 
+        /** As {@link NshView#dispatchGenericMotionEvent}. */
+        @Override
+        public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+            if (mounter.wheel(this, e)) return true;
+            boolean handled = super.dispatchGenericMotionEvent(e);
+            mounter.wheelDispatched(e, handled);
+            return handled;
+        }
+
         @Override
         public boolean dispatchKeyEvent(KeyEvent e) {
             return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);
@@ -813,7 +822,7 @@ final class ModalHost {
         private int keyboardHeight(WindowInsets insets) {
             if (insets == null) return 0;
             if (Build.VERSION.SDK_INT >= 30) {
-                return insets.getInsets(WindowInsets.Type.ime()).bottom;
+                return mounter.keyboardHeight(this, insets);
             }
             int bottom = insets.getSystemWindowInsetBottom();
             int navigation = navigationBarHeight();

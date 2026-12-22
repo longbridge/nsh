@@ -1598,7 +1598,12 @@ mod tests {
             "c2",
         ]);
         let c2 = git(&["rev-parse", "HEAD"]).trim().to_owned();
-        let url = format!("file://{}", repo.display());
+        // Forward slashes: a backslash starts an escape in the manifest's strings.
+        let url = format!(
+            "{}{}",
+            if cfg!(windows) { "file:///" } else { "file://" },
+            repo.display().to_string().replace('\\', "/")
+        );
 
         // Case 1: inline `rev` rewritten by `with_nsh_rev` must also update Cargo.lock.
         let app_dir = base.join("app-inline");

@@ -193,6 +193,10 @@ pub enum JsEvent {
         /// props reading the latest value, and a later `Render` of the key
         /// sets that value in place (no new holder).
         func: Option<std::rc::Rc<dyn super::CallbackHandle>>,
+        /// With `func`: JS calls it again for each value, as a prop's
+        /// function (one given in a prop's data, a table column's
+        /// `renderCell`), instead of once with props reading the value.
+        call: bool,
     },
     /// No element of the component's render (`prop`, `key`) is placed any
     /// more ([`Self::Render`]): JS removes its holder and disposes what it
