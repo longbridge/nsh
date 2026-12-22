@@ -1296,6 +1296,18 @@ impl NshView {
         self.ivars().props.borrow().continues_text
     }
 
+    /// The line of its area's document the text shows
+    /// (`ViewProps::document_line`).
+    pub(crate) fn document_line(&self) -> Option<u32> {
+        self.ivars().props.borrow().document_line
+    }
+
+    /// Every line the selectable view shows, when it mounts only those in
+    /// view (`ViewProps::selection_document`).
+    pub(crate) fn selection_document(&self) -> Option<nsh_core::selection::SelectionDocument> {
+        self.ivars().props.borrow().selection_document.clone()
+    }
+
     /// The area descendants cover outside the bounds, in the view's
     /// coordinates (`MountItem::Overflow`).
     pub(crate) fn set_overflow(&self, extent: Option<CGRect>) {

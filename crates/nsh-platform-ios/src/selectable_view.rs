@@ -40,8 +40,8 @@ use nsh_core::{
     AttributedText, Bounds, Color, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
     geometry::{Percentage, bounds, point, px, size},
     selection::{
-        Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, autoscroll_step,
-        handle_color, highlight_color, marker_of, reading_order, reorder,
+        Handle, KeptRows, SelectionDocument, SelectionModel, SelectionTexts, TextPosition,
+        autoscroll_step, handle_color, highlight_color, marker_of, reading_order, reorder,
     },
 };
 use nsh_engine::EngineControl;
@@ -94,6 +94,8 @@ struct Entry {
     continues: bool,
     /// The list marker beside it (`selection::marker_of`).
     marker: Option<String>,
+    /// The line of the area's document it shows (`ViewProps::document_line`).
+    line: Option<u32>,
 }
 
 /// The texts of an area as the model sees them.
@@ -101,6 +103,8 @@ struct Entry {
 struct AreaTexts {
     area: Option<Retained<UIView>>,
     entries: Vec<Entry>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 fn cg(p: Point<Points>) -> CGPoint {
@@ -166,6 +170,14 @@ impl SelectionTexts for AreaTexts {
         self.entries[i].continues
     }
 
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.entries[i].line
+    }
+
     fn marker(&self, i: usize) -> Option<&str> {
         self.entries[i].marker.as_deref()
     }
@@ -212,6 +224,7 @@ impl AreaTexts {
                     }
                     out.push(Entry {
                         continues: text.continues_text(),
+                        line: text.document_line(),
                         view: text.retain(),
                         marker: marker_of(chrome.take().as_ref(), frame),
                         text: content,
@@ -231,6 +244,9 @@ impl AreaTexts {
         Self {
             area: Some(area.retain()),
             entries,
+            document: area
+                .downcast_ref::<NshView>()
+                .and_then(NshView::selection_document),
         }
     }
 
@@ -1278,6 +1294,10 @@ impl AreaResponder {
     fn all_selected(&self) -> bool {
         self.refresh_texts();
         let texts = self.ivars().texts.borrow();
+        if texts.document.is_some() {
+            // It has lines no text shows.
+            return false;
+        }
         let Some(last) = texts.entries.len().checked_sub(1) else {
             return true;
         };

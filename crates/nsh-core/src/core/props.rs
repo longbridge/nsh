@@ -2163,6 +2163,20 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::SelectionDocument(document) => {
+                let props = node.props.get_or_insert_default();
+                if props.selection_document != document {
+                    props.selection_document = document;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
+            Prop::DocumentLine(line) => {
+                let props = node.props.get_or_insert_default();
+                if props.document_line != line {
+                    props.document_line = line;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::ContinuesText(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.continues_text != value {

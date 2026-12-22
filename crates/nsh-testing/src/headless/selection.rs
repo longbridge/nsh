@@ -12,7 +12,7 @@ use std::{ops::Range, sync::Arc};
 use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
     geometry::{point, px, size},
-    selection::{KeptRows, SelectionModel, SelectionTexts},
+    selection::{KeptRows, SelectionDocument, SelectionModel, SelectionTexts},
 };
 
 use super::Headless;
@@ -65,6 +65,8 @@ struct Text {
     marker: Option<String>,
     /// It continues the text before it (`continuesText`).
     continues: bool,
+    /// The line of the area's document it shows.
+    line: Option<u32>,
 }
 
 impl Text {
@@ -112,6 +114,7 @@ impl Text {
             lines,
             marker: None,
             continues: false,
+            line: None,
         }
     }
 
@@ -123,7 +126,7 @@ impl Text {
 }
 
 /// The texts of a selectable view at one moment, in document order.
-struct Texts(Vec<Text>);
+struct Texts(Vec<Text>, Option<SelectionDocument>);
 
 impl SelectionTexts for Texts {
     fn len(&self) -> usize {
@@ -163,6 +166,14 @@ impl SelectionTexts for Texts {
         self.0[i].continues
     }
 
+    fn document(&self) -> Option<SelectionDocument> {
+        self.1.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.0[i].line
+    }
+
     fn range_bounds(&self, i: usize, range: Range<u32>) -> Option<Bounds<Points>> {
         let text = &self.0[i];
         let origin = text.frame.origin;
@@ -195,9 +206,11 @@ impl Headless {
                 .map(|(id, text, frame, marker)| Text {
                     marker,
                     continues: self.screen.continues_text(id),
+                    line: self.screen.document_line(id),
                     ..Text::new(id, text, frame)
                 })
                 .collect(),
+            self.screen.selection_document(area),
         )
     }
 
@@ -344,6 +357,29 @@ impl Headless {
         selection.model.texts_changed(&texts);
         selection.model.select_all(&texts);
         self.report_area_selection(&texts);
+    }
+
+    /// Select All's key: every text of the selectable view last pressed.
+    /// False without one.
+    pub(super) fn select_all_active(&mut self) -> bool {
+        let Some(area) = self.selection.as_ref().map(|s| s.area) else {
+            return false;
+        };
+        self.select_all_in(area);
+        true
+    }
+
+    /// Copy's key: puts what is selected in a selectable view on the
+    /// clipboard. False without a selection.
+    pub(super) fn copy_selection(&mut self) -> bool {
+        let Some(selection) = self.selection.as_ref().filter(|s| !s.model.is_empty()) else {
+            return false;
+        };
+        let text = selection.model.text(&self.area_texts(selection.area));
+        if !text.is_empty() {
+            self.screen.set_clipboard(Some(text));
+        }
+        true
     }
 
     /// Clears the selection; its view hears it if it heard of one.

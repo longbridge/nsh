@@ -27,7 +27,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Points,
     geometry::{Point, point},
-    selection::{KeptRows, SelectionModel, SelectionTexts, marker_of},
+    selection::{KeptRows, SelectionDocument, SelectionModel, SelectionTexts, marker_of},
 };
 use rustc_hash::FxHashSet;
 
@@ -106,6 +106,8 @@ struct AreaTexts {
     /// From the area's coordinates to the root's.
     area: Mat4,
     texts: Vec<AreaText>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 impl SelectionTexts for AreaTexts {
@@ -145,6 +147,14 @@ impl SelectionTexts for AreaTexts {
     fn continues(&self, i: usize) -> bool {
         self.texts[i].view.state().props.continues_text
     }
+
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.texts[i].view.state().props.document_line
+    }
 }
 
 impl AreaTexts {
@@ -156,6 +166,7 @@ impl AreaTexts {
         Some(AreaTexts {
             area: to_root,
             texts,
+            document: area.state().props.selection_document.clone(),
         })
     }
 

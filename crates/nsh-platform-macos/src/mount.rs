@@ -921,7 +921,9 @@ impl Mounter {
                 let old = old
                     .as_deref()
                     .unwrap_or(crate::view::ViewState::default_props());
-                if old.selectable_view != props.selectable_view {
+                if old.selectable_view != props.selectable_view
+                    || old.selection_document != props.selection_document
+                {
                     self.selection_dirty.set(true);
                 }
                 view.settle_leaf();

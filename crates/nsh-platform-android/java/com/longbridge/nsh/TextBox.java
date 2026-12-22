@@ -153,6 +153,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
     boolean excluded;
     /** It continues the text before it (`ViewProps.continues_text`: a wrapped line's later part). */
     boolean continuesText;
+    /** The line of its selectable view's document it shows ({@code ViewProps::document_line}), -1 none. */
+    int documentLine = -1;
     /** The selectable view whose gesture this touch is ({@link SelectableView}), if any. */
     private SelectableView areaGesture;
     /** What a selectable view has selected here (UTF-16 offsets), or -1. */

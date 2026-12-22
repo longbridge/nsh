@@ -48,8 +48,8 @@ use nsh_core::{
     AttributedText, EventKind, EventPayload, NodeId, PayloadValue, TextLayout,
     geometry::{Bounds, Point, Points},
     selection::{
-        KeptRows, SelectionModel, SelectionTexts, autoscroll_step, marker_of, reading_order,
-        reorder,
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step, marker_of,
+        reading_order, reorder,
     },
 };
 use rustc_hash::FxHashMap;
@@ -124,6 +124,8 @@ struct Click {
 #[derive(Default)]
 struct Texts {
     items: Vec<Item>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 struct Item {
@@ -167,6 +169,14 @@ impl SelectionTexts for Texts {
 
     fn continues(&self, i: usize) -> bool {
         self.items[i].continues
+    }
+
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.items[i].view.state().props.document_line
     }
 
     fn marker(&self, i: usize) -> Option<&str> {
@@ -229,7 +239,10 @@ fn collect(area: &NshView) -> Texts {
     }
     let mut items = Vec::new();
     walk(area, area, &mut items, &mut None);
-    Texts { items }
+    Texts {
+        items,
+        document: area.state().props.selection_document.clone(),
+    }
 }
 
 /// The outermost selectable view around `view` (itself included).

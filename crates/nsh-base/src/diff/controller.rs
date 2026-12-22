@@ -2,13 +2,19 @@
 //! revisions bindings subscribe to, and what props and the ref do to them.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
+    sync::Arc,
 };
 
-use nsh_core::{element::Style, prelude::*};
+use nsh_core::{
+    element::Style,
+    prelude::*,
+    selection::{DocumentLine, SelectionDocument},
+};
 use ropey::Rope;
 use rustc_hash::FxHashMap;
 
@@ -41,7 +47,7 @@ const TAB: usize = 4;
 /// One side's text: its lines, their highlighting, and how they are
 /// numbered.
 pub(crate) struct Side {
-    pub(crate) text: String,
+    pub(crate) text: Arc<str>,
     /// The text as a rope, made the first time a line of it is highlighted
     /// (a patch's sides are highlighted by their segments, so they never make one).
     rope: std::cell::OnceCell<Rope>,
@@ -65,7 +71,7 @@ impl Side {
     fn new(text: String, numbers: Vec<(usize, usize)>) -> Side {
         let mut side = Side {
             rope: std::cell::OnceCell::new(),
-            text: String::new(),
+            text: Arc::from(""),
             starts: Vec::new(),
             highlighter: None,
             columns: 0,
@@ -78,7 +84,7 @@ impl Side {
     }
 
     fn replace_text(&mut self, text: &str) {
-        if self.text == text {
+        if &*self.text == text {
             return;
         }
         if let Some(highlighter) = &mut self.highlighter {
@@ -91,8 +97,7 @@ impl Side {
         } else {
             self.rope = std::cell::OnceCell::new();
         }
-        self.text.clear();
-        self.text.push_str(text);
+        self.text = text.into();
         self.starts = starts(text);
         self.columns = (0..self.starts.len())
             .map(|line| display_columns(self.line(line)))
@@ -301,6 +306,9 @@ pub(crate) struct State {
     pub(crate) model: DiffModel,
     pub(crate) rows: Vec<Row>,
     pub(crate) expansions: Expansions,
+    /// The code each column of `rows` shows, for selections: made when a
+    /// column first asks after the rows changed ([`State::document`]).
+    documents: [Option<SelectionDocument>; 3],
     /// Whether the texts are a patch's (only its hunks' lines).
     pub(crate) patch: bool,
     pub(crate) font: Font,
@@ -380,6 +388,7 @@ impl State {
             new: Side::new(String::new(), Vec::new()),
             model: DiffModel::compute("", ""),
             rows: Vec::new(),
+            documents: Default::default(),
             expansions: Expansions::default(),
             patch: false,
             font,
@@ -417,8 +426,8 @@ impl State {
     fn set_texts(&mut self, old: &str, new: &str, ignore_whitespace: bool) -> bool {
         if !self.patch
             && self.ignore_whitespace == ignore_whitespace
-            && self.old.text == old
-            && self.new.text == new
+            && &*self.old.text == old
+            && &*self.new.text == new
         {
             return false;
         }
@@ -551,6 +560,7 @@ impl State {
             headers: Vec::new(),
         };
         self.split = options.layout == Layout::Split;
+        self.documents = Default::default();
         self.rows = if self.files.any() {
             let headers =
                 self.files.count() > 1 || props.render_file_header.get_untracked().is_some();
@@ -989,6 +999,61 @@ impl State {
             (old_tint, old.map(|line| self.old.number(line))),
             (new_tint, new.map(|line| self.new.number(line))),
         ])
+    }
+
+    /// Every line of code the rows show on one side (the unified code for
+    /// `None`), in order, each named by its row: what a selection covers,
+    /// as only the rows in view are mounted. Its texts are the ones
+    /// [`State::cell`] draws, tabs expanded.
+    pub(crate) fn document(&mut self, side: Option<DiffSide>) -> SelectionDocument {
+        let slot = side.map_or(2, |side| side as usize);
+        if let Some(document) = &self.documents[slot] {
+            return document.clone();
+        }
+        const EXPANDED: u32 = 2;
+        let mut expanded = String::new();
+        let mut lines = Vec::with_capacity(self.rows.len());
+        for (row, content) in self.rows.iter().enumerate() {
+            let &Row::Line { old, new, .. } = content else {
+                continue;
+            };
+            let shown = match side {
+                Some(DiffSide::Old) => old.map(|line| (0, line)),
+                Some(DiffSide::New) => new.map(|line| (1, line)),
+                // A context line is the new text's, as in `cell`.
+                None => new
+                    .map(|line| (1, line))
+                    .or_else(|| old.map(|line| (0, line))),
+            };
+            let Some((source, line)) = shown else {
+                continue;
+            };
+            let from = if source == 0 { &self.old } else { &self.new };
+            let key = (line as u32) << 1 | source;
+            let (source, start, len) = match expand_tabs(from.line(line)) {
+                Cow::Borrowed(text) => (source, from.starts[line], text.len()),
+                Cow::Owned(text) => {
+                    let start = expanded.len();
+                    expanded.push_str(&text);
+                    (EXPANDED, start, text.len())
+                }
+            };
+            lines.push(DocumentLine {
+                id: row as u32,
+                key,
+                source,
+                start: start as u32,
+                end: (start + len) as u32,
+            });
+        }
+        let sources = vec![
+            Arc::clone(&self.old.text),
+            Arc::clone(&self.new.text),
+            expanded.into(),
+        ];
+        let document = SelectionDocument::new(sources, lines);
+        self.documents[slot] = Some(document.clone());
+        document
     }
 
     /// The code in a row on one side, or the row's unified code.
@@ -1933,7 +1998,7 @@ impl Dv {
                 return;
             };
             DiffChange {
-                old_value: st.old.text.clone(),
+                old_value: st.old.text.to_string(),
                 new_value: model::revert_hunk(&st.old.text, &st.new.text, hunk),
             }
         };
@@ -1951,7 +2016,7 @@ impl Dv {
             };
             DiffChange {
                 old_value: model::accept_hunk(&st.old.text, &st.new.text, hunk),
-                new_value: st.new.text.clone(),
+                new_value: st.new.text.to_string(),
             }
         };
         self.changed(change);

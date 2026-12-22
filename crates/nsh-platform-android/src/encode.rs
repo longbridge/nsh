@@ -1820,6 +1820,10 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     }
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
+    // A selectable view's document (0 none) and the line of it a text
+    // shows (-1 none): `SelectableView.java` hands both back.
+    e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
+    e.int(p.document_line.map_or(-1, |line| line as i32));
     selection_menu(e, &p.selection_menu);
     key_capture(e, &p.key_capture);
     // `focusable` (Mounter.java `focusProps`): -1 unset, 0 false, 1 true.

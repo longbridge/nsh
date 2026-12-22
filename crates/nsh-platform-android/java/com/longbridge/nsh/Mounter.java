@@ -2427,6 +2427,8 @@ final class Mounter {
         }
         boolean selectableView = b.getInt() != 0;
         boolean continuesText = b.getInt() != 0;
+        int selectionDocument = b.getInt();
+        int documentLine = b.getInt();
         // `selectionMenu` (`encode.rs` `selection_menu`): the count, then per
         // item its id (-1 a separator), whether it is enabled and its label.
         int menuCount = b.getInt();
@@ -2462,7 +2464,10 @@ final class Mounter {
         else keyParents.delete(id);
         boolean sheetScrollHandoff = b.getInt() != 0;
         if (v == null) return;
-        if (v instanceof TextBox) ((TextBox) v).continuesText = continuesText;
+        if (v instanceof TextBox) {
+            ((TextBox) v).continuesText = continuesText;
+            ((TextBox) v).documentLine = documentLine;
+        }
         SelectableView area = selectableViews.get(id);
         if (selectableView && (area == null || area.view != v)) {
             if (area != null) area.clear();
@@ -2472,7 +2477,10 @@ final class Mounter {
             selectableViews.remove(id);
         }
         area = selectableViews.get(id);
-        if (area != null) area.menu = selectionMenu;
+        if (area != null) {
+            area.menu = selectionMenu;
+            area.setDocument(selectionDocument);
+        }
         Feedback f = feedback.get(id);
         if (f == null) feedback.put(id, f = new Feedback());
         f.longPressDelay = longPressDelay >= 0 ? Math.round(longPressDelay) : -1;
