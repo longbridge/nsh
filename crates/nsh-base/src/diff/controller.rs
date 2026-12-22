@@ -2916,6 +2916,7 @@ mod tests {
             files: Files::default(),
             ignore_whitespace: false,
             action_rows: false,
+            documents: Default::default(),
             decoration_items: Vec::new(),
             highlighting: true,
         };
