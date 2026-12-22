@@ -999,10 +999,26 @@ pub(crate) fn encode(
                         e.int(73);
                         e.int(on as i32);
                     }
-                    // Trusted web view input is macOS's for now.
-                    | Command::SendInput(_)
+                    // `WebBox.sendInput`: what it is, its point, then its text.
+                    Command::SendInput(input) => {
+                        use nsh_core::{WebInput, WebKey};
+                        let (what, x, y, text) = match input {
+                            WebInput::Click { x, y } => (0, x.0, y.0, String::new()),
+                            WebInput::Text(text) => (1, 0.0, 0.0, text),
+                            WebInput::Key(WebKey::Enter) => (2, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Tab) => (3, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Escape) => (4, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Backspace) => (5, 0.0, 0.0, String::new()),
+                            _ => (-1, 0.0, 0.0, String::new()),
+                        };
+                        e.int(75);
+                        e.int(what);
+                        e.float(x);
+                        e.float(y);
+                        e.string(text);
+                    }
                     // The monitor shows no panel here, only its log lines.
-                    | Command::PerfMonitorMode(_) => e.int(-1),
+                    Command::PerfMonitorMode(_) => e.int(-1),
                     // `Audio.java`: the sub-opcode, then the command's
                     // fields (see `audio_command`).
                     Command::Audio(command) => {

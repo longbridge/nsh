@@ -1013,6 +1013,13 @@ the history (the URL Android reports for it: `about:blank` or its base URL; a li
 Every other document gets it from `evaluateJavascript` in `onPageStarted`, which runs after the document's first
 scripts; run there for the `html` document, it landed in the blank document before it and never ran.
 
+A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
+sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key
+events. Android's `WebBox.sendInput` hands the WebView itself a finger's down and up (at `getScale()`, the pixels of a
+CSS pixel) and key events, past the window's dispatch, so the app's own touch and key handling never sees them. A key
+event carries the US key's Linux scan code (`WebKeys`): Chromium names `KeyboardEvent.code` by it and leaves it empty
+for an event without one. What no US key types is committed through the focused field's `InputConnection`.
+
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
 still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android and Windows

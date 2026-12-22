@@ -761,6 +761,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
             // bitmaps with the on-screen canvas's painter.
             canvas_render: true,
             web_evaluate: true,
+            // `WebBox.sendInput`: touches and keys given to the page's view.
+            web_input: true,
             // A web view's downloads (`WebDownloads.java`): the core's
             // `StartDownload` and `CancelDownload`.
             webview_requests: true,
