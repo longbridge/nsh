@@ -417,7 +417,8 @@ export function StockView(props: { market: Market; stock: Stock; wide?: boolean;
                 when={pair()}
                 else={
                   <>
-                    <OrderBook market={props.market} stock={props.stock} />
+                    {/* Beside the quote it starts under the title bar's line. */}
+                    <OrderBook market={props.market} stock={props.stock} first={split()} />
                     <Tape market={props.market} stock={props.stock} />
                     <Depth market={props.market} stock={props.stock} />
                   </>

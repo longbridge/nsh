@@ -1,6 +1,6 @@
 import { Canvas, computed, effect, signal, Text, untracked, View } from "nsh";
 import { LayoutAnimation } from "nsh";
-import { colors, Legend, Press, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
+import { colors, Legend, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
 import { compact, type Level, LEVELS, type Market, price, type Stock, toneOf } from "./market";
 import { alpha, Block, calm, grid, Head, hatch, SpringBar } from "./parts";
 
@@ -147,7 +147,7 @@ function LevelRow(props: { stock: Stock; level: () => Level | undefined; total: 
  * Asks above bids, five levels or ten (the change animates the layout),
  * the bid / ask balance springing natively on top.
  */
-export function OrderBook(props: { market: Market; stock: Stock }) {
+export function OrderBook(props: { market: Market; stock: Stock; first?: boolean }) {
   const depth = signal(5);
   const book = () => props.market.book();
   const shown = computed(() => Array.from({ length: depth() }, (_, i) => i));
@@ -168,24 +168,30 @@ export function OrderBook(props: { market: Market; stock: Stock }) {
     const b = book();
     return b.asks[0] && b.bids[0] ? b.asks[0].price - b.bids[0].price : 0;
   };
-  const toggle = () => {
+  const show = (levels: number) => {
     LayoutAnimation.configureNext({
       duration: 360,
       update: { type: "spring", springDamping: 0.85 },
       create: { type: "easeInEaseOut", property: "opacity" },
       delete: { type: "easeInEaseOut", property: "opacity" },
     });
-    depth.set(depth() === 5 ? LEVELS : 5);
+    depth.set(levels);
   };
   return (
     <Block
       title="Order book"
+      first={props.first}
+      note="levels"
       right={
-        <Press onPress={toggle} hitSlop={8} accessibilityLabel={depth() === 5 ? "Show ten levels" : "Show five levels"}>
-          <View style={{ height: terminal ? TERMINAL_ROW : 30, paddingHorizontal: terminal ? TERMINAL_COLUMN : 12, borderRadius: radius.control, justifyContent: "center", backgroundColor: colors.raised }}>
-            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>{depth() === 5 ? "5 → 10" : "10 → 5"}</Text>
-          </View>
-        </Press>
+        <Segmented
+          size="small"
+          options={[
+            { value: "5", label: "5" },
+            { value: String(LEVELS), label: String(LEVELS) },
+          ]}
+          value={String(depth())}
+          onChange={(levels) => show(Number(levels))}
+        />
       }
     >
       <View style={{ gap: terminal ? 0 : 5 }}>
