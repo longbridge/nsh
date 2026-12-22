@@ -266,7 +266,7 @@ Text elements do not draw gradients on iOS.
 
 ### Gradient text
 
-`backgroundClip: "text"` draws the background only inside the glyphs. With a transparent text color, the gradient becomes the text's color. In Rust it is `.bg_clip_text()`; in classes, `bg-clip-text`:
+`backgroundClip: "text"` draws the background only inside the glyphs of the text it is set on; set it on the `Text` itself, not on a container around it. With a transparent text color, the gradient becomes the text's color. In Rust it is `.bg_clip_text()`; in classes, `bg-clip-text`:
 
 ```tsx
 <Text style={{ color: "transparent", backgroundImage: "linear-gradient(90deg, #54aeff, #8250df)", backgroundClip: "text" }}>

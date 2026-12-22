@@ -266,7 +266,7 @@ view()
 
 ### 渐变文字
 
-`backgroundClip: "text"` 只在字形内部绘制背景。文字颜色设为透明时，渐变就成了文字的颜色。Rust 中用 `.bg_clip_text()`，class 写法是 `bg-clip-text`：
+`backgroundClip: "text"` 只在所设文字的字形内部绘制背景；请设在 `Text` 本身，而不是外层容器上。文字颜色设为透明时，渐变就成了文字的颜色。Rust 中用 `.bg_clip_text()`，class 写法是 `bg-clip-text`：
 
 ```tsx
 <Text style={{ color: "transparent", backgroundImage: "linear-gradient(90deg, #54aeff, #8250df)", backgroundClip: "text" }}>
