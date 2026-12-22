@@ -309,8 +309,10 @@
   box (the line then as tall as its shifted boxes reach, as CSS's line box), and moves its background with it. Android
   gives the run a `TextLayouts.Shift` span: `TextPaint.baselineShift` moves the glyphs, and as the last
   `LineHeightSpan` of the paragraph it grows each line it is on to hold the run's font where it moved it; `TextBox`
-  moves its background and decorations. Pango (Linux), DirectWrite (Windows), GPUI and the terminal draw shifted runs
-  on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote references and
+  moves its background and decorations. DirectWrite (Windows) shifts each run's baseline in `WinLayout`, splits runs
+  across differing shifts, grows the line by the shifted font's extent (without shifting half-leading on fixed
+  `lineHeight`), and keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux), GPUI
+  and the terminal draw shifted runs on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote references and
   `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub` from the app's
   part classes.
 - **Hidden spans**: `visibility: "hidden"` on a nested `<Text>` (`.invisible()`) marks its runs, and those of the
