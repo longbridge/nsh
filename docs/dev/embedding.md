@@ -112,6 +112,9 @@
   engines serve, serialized as `HostProfile` is, so no model of it is kept in Swift or Java. Rust desktop apps use the platform
   crate itself: `nsh_platform_linux::AppView` (a GTK widget), `nsh_platform_macos::AppView` (an `NSView`) or
   `nsh_platform_windows::AppView` (a child window of the app's `HWND`, run by the app's message loop; `windows.md`).
+  Rust in an Android app embeds with `nsh::AppView` (`nsh-platform-android` `view.rs`), which makes an `NshView` and
+  hands its `SurfaceOptions` to the `Host` that view creates (`Native.create`'s `making`). Its device test is
+  `python3 crates/nsh-platform-android/tests/app-view/run.py`.
   An embedded macOS view draws no window background of its own: to show what is behind the window (a
   `macos={{ backdrop }}` with `behindWindow`, a translucent panel), the embedding app makes its `NSWindow`
   nonopaque with a clear `backgroundColor` itself. `AppOptions::transparent` supplies a custom `run_app` host's

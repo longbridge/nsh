@@ -1046,6 +1046,68 @@ fn an_order_watch_looks_again_only_at_moves_among_its_elements() {
 }
 
 thread_local! {
+    static OPEN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    static AWAY: std::cell::RefCell<Vec<Vec<bool>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FlapProps {
+    open: crate::element::Prop<bool>,
+    children: Children,
+}
+
+/// Places its children, made whether or not it does, in a view of its own
+/// while open.
+#[component]
+fn Flap(props: FlapProps) -> impl IntoElement {
+    view().child(when(props.open, move || view().child(props.children)))
+}
+
+/// Two watched elements beside one a flap shows.
+#[component]
+fn FlappedRows() -> impl IntoElement {
+    let refs: Vec<crate::element::ElementRef> = (0..3).map(|_| element_ref()).collect();
+    let open = signal(true);
+    OPEN.with(|o| o.set(Some(open)));
+    let (listed, seen) = (refs.clone(), std::cell::RefCell::new(vec![false; 3]));
+    let _ = crate::element::watch_placement(
+        move || listed.clone(),
+        move |_, away| {
+            if *seen.borrow() == away {
+                return false;
+            }
+            *seen.borrow_mut() = away.to_vec();
+            AWAY.with(|a| a.borrow_mut().push(away.to_vec()));
+            true
+        },
+    );
+    view()
+        .child(view().element_ref(&refs[0]))
+        .child(flap().open(open).child(view().element_ref(&refs[1])))
+        .child(view().element_ref(&refs[2]))
+}
+
+#[test]
+fn a_placement_watch_hears_an_element_leave_with_a_released_wrapper_and_come_back() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedRows>(|| ()));
+    c.commit().unwrap();
+    assert!(AWAY.with(|a| a.borrow().is_empty()), "all in the tree");
+    for shown in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+    }
+    assert_eq!(
+        AWAY.with(|a| a.borrow().clone()),
+        [vec![false, true, false], vec![false; 3]]
+    );
+}
+
+thread_local! {
     static ACTIVE_ROW: Cell<Option<Signal<Option<usize>>>> = const { Cell::new(None) };
     static ROWS: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
 }
