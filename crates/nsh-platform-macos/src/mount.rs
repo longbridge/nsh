@@ -592,6 +592,7 @@ impl Mounter {
                     crate::shader::deleted(surface, &view);
                     crate::gpu_view::deleted(surface, &view);
                     crate::scroll::deleted(&view);
+                    crate::image::deleted(&view);
                     // A view whose parent the batch deletes too stays in it:
                     // the subtree leaves the window with its root, in one
                     // `removeFromSuperview`, not one per view while still
@@ -1214,7 +1215,7 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
     }
     let released = released.clone();
     let after = surface.now();
-    surface.add_frame_callback(move |_, now| {
+    surface.add_release_callback(move |_, now| {
         // Not in the frame that applied the batch.
         if now <= after {
             return crate::surface::Next::At(after + 0.004);

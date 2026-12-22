@@ -1738,6 +1738,8 @@ pub(crate) struct ImageState {
     placeholder_load: Option<Load>,
     /// Waiting for a size to decode at.
     pending: bool,
+    /// The surface holds a [`SizeWait`] for this view: at most one.
+    waits: bool,
     /// The surface's key ([`Surface::with_key`]).
     surface: u64,
 }
@@ -1832,19 +1834,93 @@ pub(crate) fn resume(view: &NshView) {
 /// Loads at the natural size if the view still has no size by the next
 /// display frame.
 fn wait_for_frame(surface: &Rc<Surface>, view: &NshView) {
-    let pending = view.state().image.as_ref().is_some_and(|i| i.pending);
-    if !pending {
-        return;
+    {
+        let mut state = view.state_mut();
+        let Some(image) = state.image.as_mut() else {
+            return;
+        };
+        // One wait a view: a source or filters that change while it waits
+        // are what the frame then loads ([`start`] reads them then).
+        if !image.pending || image.waits {
+            return;
+        }
+        image.waits = true;
     }
-    let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
-    surface.add_draw_callback(move |surface, _| {
-        if let Some(view) = weak.load().and_then(|v| NshView::from_ns(&v))
-            && view.state().image.as_ref().is_some_and(|i| i.pending)
+    let view = Weak::from_retained(&Retained::from(&**view as &ViewObj));
+    surface.add_size_wait(SizeWait(view));
+}
+
+/// The view was deleted: it no longer waits for a size.
+pub(crate) fn deleted(view: &NshView) {
+    if let Some(image) = view.state_mut().image.as_mut() {
+        image.pending = false;
+    }
+}
+
+/// An image view waiting for the next display frame to load at its
+/// natural size ([`wait_for_frame`]). It counts as a frame callback only
+/// while the view still waits ([`SizeWait::waiting`]): the wait of a view
+/// whose load started when the batch that made it gave it its size, or
+/// that was deleted or is gone, ends at once, not at the next display
+/// frame, which does not come while none of the surface's windows shows.
+/// A view that still waits loads what it shows by then: a source or
+/// filters changed meanwhile.
+pub(crate) struct SizeWait(Weak<ViewObj>);
+
+impl SizeWait {
+    fn view(&self) -> Option<NshView> {
+        self.0.load().and_then(|v| NshView::from_ns(&v))
+    }
+
+    /// Whether the view still waits for a size. A view whose state is
+    /// being changed right now (what asks may run under that change)
+    /// still counts: the next ask or the frame settles it. A wait that
+    /// ended lets go of its view, which may wait again later.
+    pub(crate) fn waiting(&self) -> bool {
+        let Some(view) = self.view() else {
+            return false;
+        };
+        match view
+            .try_state()
+            .map(|s| s.image.as_ref().map(|i| i.pending))
         {
-            start(surface, &view);
+            None | Some(Some(true)) => return true,
+            Some(None) => return false,
+            Some(Some(false)) => {}
+        }
+        let Some(mut state) = view.try_state_mut() else {
+            return true;
+        };
+        if let Some(image) = state.image.as_mut() {
+            image.waits = false;
         }
         false
-    });
+    }
+
+    /// The display frame came: the view loads at its natural size if it
+    /// still waits.
+    pub(crate) fn due(self, surface: &Rc<Surface>) {
+        let Some(view) = self.view() else {
+            return;
+        };
+        // The state is let go before the load starts, which changes it.
+        let pending = view.state_mut().image.as_mut().is_some_and(|image| {
+            image.waits = false;
+            image.pending
+        });
+        if pending {
+            start(surface, &view);
+        }
+    }
+}
+
+/// Whether the view still waits to start its load, and whether a load of
+/// what it shows now started (it runs, or its picture shows).
+#[cfg(test)]
+pub(crate) fn load_state(view: &NshView) -> (bool, bool) {
+    let state = view.state();
+    let image = state.image.as_ref().expect("an image view");
+    (image.pending, image.load.is_some() || image.image.is_some())
 }
 
 /// The size `view` shows its image at, and the look its filters give it.
