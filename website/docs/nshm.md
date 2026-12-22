@@ -179,7 +179,7 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 | Feature | TSX | What it does |
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
-| `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android and the web |
+| `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android, Windows and the web |
 | `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS and the web |
@@ -214,9 +214,9 @@ the camera's usage description on iOS (an app sets its own wording with `ios.inf
 
 `Location` reads the device's position once the user allows it: once with `current`, or each time it changes with
 `watch`, shaped as the browser's `navigator.geolocation`. macOS and iOS read it with CoreLocation, Android with the
-system's `LocationManager` (its fused provider from Android 12, with no Google Play services needed), the web with the
-browser's `navigator.geolocation`; the system or the browser asks the user the first time the app reads it. Only while
-the app is in use: there is no background location.
+system's `LocationManager` (its fused provider from Android 12, with no Google Play services needed), Windows with
+`Windows.Devices.Geolocation.Geolocator`, and the web with the browser's `navigator.geolocation`; the system or the
+browser asks the user the first time the app reads it. Only while the app is in use: there is no background location.
 
 ```sh
 nsh add nsh-extra --features location
@@ -239,18 +239,20 @@ if (await Location.available()) {
 ```
 
 - `available()` resolves `true` on macOS, iOS and Android apps built with the feature (`nsh run` included on Android),
-  and in browsers with `navigator.geolocation`; `false` on Windows, Linux, in a terminal, in headless runs, and in an
+  on Windows, and in browsers with `navigator.geolocation`; `false` on Linux, in a terminal, in headless runs, and in an
   Apple app run as a bare binary (`nsh run --target macos`), whose missing `Info.plist` the system never asks for.
 - `authorization()` resolves with what the user allows now, without asking: `"notDetermined"`, `"whenInUse"`,
   `"always"`, `"denied"` or `"restricted"`. The web knows only `"whenInUse"` (granted), `"denied"` and
   `"notDetermined"` (it will ask). `requestAuthorization()` asks the user and resolves with the answer; reading asks by
   itself, so ask first only to choose the moment. On Android the user may allow a precise or an approximate position
   (Android 12 and later), and either is `"whenInUse"`; after a first refusal Android lets the app ask once more, so
-  `authorization()` reads `"notDetermined"` until the user refuses again, then `"denied"`.
+  `authorization()` reads `"notDetermined"` until the user refuses again, then `"denied"`. On Windows the user
+  controls access in Settings > Privacy & security > Location.
 - `current({ accuracy, timeout })` resolves with a `Position` (`coords.latitude`, `longitude`, `accuracy` in metres,
   `altitude`, `altitudeAccuracy`, `heading`, `speed`, each `null` when the device does not know it, and `timestamp`
   in milliseconds since the epoch). `altitude` is above sea level: on Android it is the sea level altitude a fix
-  carries from Android 14, and `null` without one (a fix's own altitude is above the WGS84 ellipsoid instead). A position read within the last ten seconds comes at once. `accuracy` is `"best"`, `"high"`, `"balanced"` (the default) or `"low"`.
+  carries from Android 14 (a fix's own altitude is above the WGS84 ellipsoid instead), and on Windows it is reported
+  when the fix uses the geoid reference system; without one it is `null`. A position read within the last ten seconds comes at once. `accuracy` is `"best"`, `"high"`, `"balanced"` (the default) or `"low"`.
 - `watch(listener, onError?, { accuracy, distanceFilter })` calls `listener` with each new position and returns a
   function that stops it. `onError` gets the failure that ends the watch.
 - A read fails with an `Error` whose `code` is `"EACCES"` (the user does not allow it), `"ETIMEDOUT"` (nothing came
@@ -259,7 +261,7 @@ if (await Location.available()) {
 
 The feature adds `NSLocationWhenInUseUsageDescription` to the app's `Info.plist` on iOS and macOS, the location
 entitlement of a sandboxed macOS app, and the `ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION` permissions to the
-Android manifest. Rust code uses `nsh_extra::location`: `available()`, `authorization().await`,
+Android manifest. Unpackaged Windows apps declare nothing. Rust code uses `nsh_extra::location`: `available()`, `authorization().await`,
 `request_authorization().await`, `current(LocationRequest).await`, and `watch(LocationRequest)`, whose `next().await`
 gives each position (dropping it stops it).
 

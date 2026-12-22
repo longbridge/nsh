@@ -25,7 +25,7 @@
 //! | Feature | Rust | TS | What it does |
 //! |---|---|---|---|
 //! | `camera` | [`camera`] | `Camera` | Photos taken with the system's camera (iOS, Android) |
-//! | `location` | [`location`] | `Location` | The device's position, read once or watched, once the user allows it (macOS, iOS, Android, the web) |
+//! | `location` | [`location`] | `Location` | The device's position, read once or watched, once the user allows it (macOS, iOS, Android, Windows, the web) |
 //! | `photos` | [`photos`] | `Photos`, `PhotosPicker` | The user's recent photos, read once the user allows it, and the system's photo picker embedded in the layout (iOS) |
 //! | `push` | [`push`] | `Push` | Remote notifications with any push service (iOS; Android through the service's binding) |
 //! | `share` | [`share`] | `Share` | The system's share sheet: text, a link or local files the user sends to another app (iOS, Android, macOS, the web) |
