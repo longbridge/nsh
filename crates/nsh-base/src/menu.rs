@@ -2708,7 +2708,7 @@ pub struct ContextMenuProps {
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What it is about: the secondary button on it (desktops), a finger
     /// held on it (touch screens), Shift+F10 or the Menu key while it has
-    /// the focus (the web, Linux) or a screen reader's "show menu" action (macOS,
+    /// the focus (the web, Linux, Windows, Android) or a screen reader's "show menu" action (macOS,
     /// Windows) opens the menu.
     pub trigger: Prop<Option<Slot>>,
     /// iOS and Android: the menu as data, for the system's own context
@@ -2751,7 +2751,7 @@ pub struct ContextMenuProps {
 /// other menu, the app's or the platform's (with `closeOnPressOutside`
 /// false it opens that menu, and another `ContextMenu`'s or this one's
 /// again at the pointer in place of this one). Shift+F10 or the Menu key on the focused
-/// trigger (the web, Linux) and a screen reader's "show menu" action (VoiceOver's
+/// trigger (the web, Linux, Windows, Android) and a screen reader's "show menu" action (VoiceOver's
 /// VO-Shift-M on macOS, UI Automation's `ShowContextMenu` on Windows) open
 /// it below the trigger with the keyboard focus on its first enabled item,
 /// as WAI-ARIA has it, and closing it gives the focus back to the trigger.

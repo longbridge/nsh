@@ -413,7 +413,8 @@ final class Native {
      * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
-     * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s).
+     * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s; -1 none, the
+     * keyboard asking for {@code onContextMenu}).
      */
     static native void mouse(long handle, int id, int kind, float x, float y, float pageX, float pageY,
             int modifiers, int pointer);
