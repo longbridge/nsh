@@ -250,7 +250,7 @@ export function createBrowserHost(player) {
         delete realm.__nsh_browser_bootstrap;
         const { Values, createReactive, createModules, createDom, createComponents, createGestures,
           createCanvas, createAnimation, createNavigation, createKeymap, createEnvironment, createI18n,
-          createHost, createStandard, createResource, createLists, configureAPIs, createHot } = scope;
+          createHost, createStandard, createResource, createLists, configureAPIs, createHot, createBackHandler } = scope;
         values = new Values();
         values.trace = () => player.wasm.nsh_browser_trace();
         values.attachReactive(player.wasm, values.trace);
@@ -355,6 +355,7 @@ export function createBrowserHost(player) {
         const namespaces = new Map([...modules.exports, ...createStandard(call, active)]);
         const mobile = namespaces.get("nsh/mobile") ?? {};
         mobile.isAvailable = false;
+        mobile.BackHandler = createBackHandler(mobile.BackHandler, reactive, dom, hot);
         namespaces.set("nsh/mobile", mobile);
         namespaces.set("nsh/android", { ...mobile, isAvailable: false });
         namespaces.set("nsh/ios", { ...mobile, isAvailable: false });
