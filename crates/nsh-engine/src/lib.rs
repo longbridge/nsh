@@ -2186,6 +2186,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
+    TrayMenu(u32, Box<dyn FnOnce() + Send>),
     Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
@@ -2451,6 +2452,13 @@ impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
         self.enqueue_event(id, event, payload, None);
+    }
+
+    /// Deliver the tray hook as a menu event, then let the platform show
+    /// the menu on the main thread after this turn's mount batch.
+    #[doc(hidden)]
+    pub fn prepare_tray_menu(&self, id: u32, ready: impl FnOnce() + Send + 'static) -> bool {
+        self.tx.send(Message::TrayMenu(id, Box::new(ready))).is_ok()
     }
 
     /// Retain the originating menu until the script has handled its selection.
@@ -6744,6 +6752,13 @@ fn handle<M: TextEngine>(
     let ui_scale = state.core.ui_scale();
     to_app_points(&mut message, ui_scale, &mut state.screen);
     match message {
+        Message::TrayMenu(id, ready) => {
+            let payload = EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]);
+            let event = Message::Event(nsh_core::ROOT_ID, EventKind::Menu, payload, None);
+            let running = handle(script, state, event);
+            state.core.queue_main_thread_task(ready);
+            return running;
+        }
         Message::Event(id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners
