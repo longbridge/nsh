@@ -2939,6 +2939,13 @@ pub enum ModalProp {
     /// every detent).
     #[prop(js = "largestUndimmedDetent", on = MODAL)]
     LargestUndimmedDetent(Option<SheetDetent>),
+    /// Internal (components): it is on its way out, kept mounted while its
+    /// component's own exit motion runs (`nsh-base`'s `Sheet`), as
+    /// [`OverlayProp::Closing`] is for an overlay. The web player keeps no
+    /// history entry for it from then on.
+    #[doc(hidden)]
+    #[prop(reset = ModalProp::Closing(false))]
+    Closing(bool),
 }
 
 /// An overlay option (`<Overlay …>`, [`crate::overlay`]).

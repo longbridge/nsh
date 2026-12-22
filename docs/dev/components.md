@@ -1271,8 +1271,9 @@ for one with no looks. The state's classes are important (`!`) over the part's `
 style comes after the part's (`Style::then`), applied with `Element::state_inline_style`, which follows the typed
 styles a Rust app's state style has even when the part's has none. Closing a desktop menu closes its submenus, and
 closing a submenu its own, each with its exit. A sheet (`Sheet`, menus on touch screens, the dropdowns' sheets) keeps
-`SheetMotion`; a dropdown's sheet on its way out takes no attempt to close it either (its backdrop or back pressed
-again sends no second `onCancel`). A searchable list (`Select`'s, `Combobox`'s) keeps its query and rows until its popup
+`SheetMotion`; a dropdown's sheet on its way out takes no attempt to close it either (its backdrop pressed again sends no
+second `onCancel`), and a menu's or a dropdown's sheet and a compact dock's drawer are `closing` too, so Escape and back
+go to what is under them. A searchable list (`Select`'s, `Combobox`'s) keeps its query and rows until its popup
 or sheet is gone, and each opening starts from the default query again. A panel that reaches the bottom of the screen
 (those sheets, `Sheet`'s side drawers, `DockArea`'s compact panels) ends above the software keyboard
 (`popup::keyboard_lift`: the keyboard's height past the bottom safe area, which the app's panel pads as without a
@@ -1407,7 +1408,8 @@ platform animation, closing or swipe of its own, reaching under Android's status
 platform: screen readers and the keyboard focus keep to it as to a `Dialog` (the newest modal is the focus scope), and
 it closes through its own `onCancel`. On the web the embedding player reports that root's presentation size
 independently of the app, so both the backdrop and panel follow `dialogs: "viewport"`. SheetMotion retains ownership of
-entering, leaving and controlled close requests.
+entering, leaving and controlled close requests; the web root hears that the sheet is on its way out
+(`ModalConfig::closing`), so the sheet has no browser history entry while it slides ([web.md](web.md)).
 
 `Sheet` opts into downward dragging with `closeOnSwipe` (default false, bottom side). Its pan updates
 `SheetMotion.drag_y` on the platform's animation graph; a clamped fraction of the measured panel height drives both

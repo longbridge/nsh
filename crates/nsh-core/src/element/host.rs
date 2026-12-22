@@ -1672,6 +1672,14 @@ impl Dialog {
         self.bind_prop(close, |v: bool| Prop::Modal(ModalProp::CloseOnSwipe(v)))
     }
 
+    /// Internal (components): it is on its way out, kept mounted while its
+    /// component's own exit motion runs (`nsh-base`'s `Sheet`): the web
+    /// player keeps no history entry for it from then on.
+    #[doc(hidden)]
+    pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(closing, |v: bool| Prop::Modal(ModalProp::Closing(v)))
+    }
+
     /// Opening it gives the keyboard focus to its first control (default
     /// true; desktops and the web, TS: `autoFocus`). With `false` no
     /// control in it has the focus until Tab moves it in, so a Return or

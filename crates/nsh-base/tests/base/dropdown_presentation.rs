@@ -13,7 +13,7 @@ use std::{
 
 use nsh_base::{
     CalendarEntry, CalendarItemKind, MenuPresentation, SelectEntry, SelectEvent, SelectItem,
-    combobox, date_picker, select,
+    combobox, date_picker, menu, menu_item, select,
 };
 use nsh_core::{
     Bounds, Color, MountItem, NodeId, Size,
@@ -472,4 +472,70 @@ fn a_sheet_on_the_desktop_gives_the_focus_back_as_it_closes() {
         focus_count(&app, "role:combobox") > before,
         "the combobox's input has the focus again"
     );
+}
+
+/// A menu and a select shown as sheets, the app counting the backs it hears
+/// itself.
+#[component]
+fn BackScreen() -> impl IntoElement {
+    let backs = signal(0u32);
+    on_back_press(move || {
+        backs.update(|n| *n += 1);
+        true
+    });
+    view()
+        .pt(px(40.0))
+        .child(
+            menu()
+                .presentation(MenuPresentation::Sheet)
+                .trigger(
+                    view()
+                        .test_id("menu")
+                        .w(px(160.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(menu_item().accessibility_label("Item").child(text("Item"))),
+        )
+        .child(
+            select()
+                .presentation(MenuPresentation::Sheet)
+                .items(vec![SelectItem::new("item", "Item")])
+                .accessibility_label("Fruit")
+                .render_item(|e: &SelectEntry| text(e.title.clone()))
+                .trigger(
+                    view()
+                        .test_id("select")
+                        .w(px(160.0))
+                        .h(px(30.0))
+                        .child(text("Pick")),
+                )
+                .w(px(160.0)),
+        )
+        .child(text(move || format!("backs:{}", backs.get())))
+}
+
+#[test]
+fn a_sheet_on_its_way_out_leaves_back_to_what_is_under_it() {
+    for id in ["id:menu", "id:select"] {
+        let mut app = start(
+            nsh_testing::windowed_root::<BackScreen>(),
+            Os::Android,
+            Idiom::Phone,
+        )
+        .app;
+        app.press(id).unwrap();
+        app.run_for(Duration::from_millis(600)).unwrap();
+        assert!(app.shows("Item"), "{id}: open");
+        app.pause_clock().unwrap();
+        app.back().unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        assert!(app.shows("Item"), "{id}: kept while it goes");
+        assert!(app.shows("backs:0"), "{id}: the open sheet's back");
+        app.back().unwrap();
+        app.run_for(Duration::from_millis(16)).unwrap();
+        assert!(app.shows("backs:1"), "{id}: the app's back");
+        app.run_for(Duration::from_millis(600)).unwrap();
+        assert!(!app.shows("Item"), "{id}: gone");
+    }
 }
