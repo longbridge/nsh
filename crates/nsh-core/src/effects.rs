@@ -1611,6 +1611,9 @@ pub struct Effects {
     pub box_shadows: Vec<BoxShadow>,
     /// Gradient backgrounds, top layer first, over `backgroundColor`.
     pub background_images: Vec<Gradient>,
+    /// `backgroundClip: "text"`: the background (color and images) fills
+    /// only the glyphs of the view's text instead of its box.
+    pub background_clip_text: bool,
     /// Filters applied to the view and its content, in order.
     pub filters: Vec<Filter>,
     /// Filters applied to what is behind the view (blur only on iOS).
@@ -1629,6 +1632,7 @@ impl Effects {
     pub fn is_empty(&self) -> bool {
         self.box_shadows.is_empty()
             && self.background_images.is_empty()
+            && !self.background_clip_text
             && self.filters.is_empty()
             && self.backdrop_filters.is_empty()
             && self.mask_images.is_empty()
