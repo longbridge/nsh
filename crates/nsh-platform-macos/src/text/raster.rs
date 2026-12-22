@@ -266,8 +266,13 @@ const MOVE_WASTE: usize = 256 << 10;
 const MOVE_MAX: usize = 64;
 
 /// Once no batch came for this long, the texts that stay in sparse atlases
-/// are painted again whatever the atlases' age ([`compact`]).
+/// are painted again ([`compact`])...
 pub(crate) const COMPACT_QUIET: Duration = QUIET;
+
+/// ...if a later batch came after the atlas's: those the last batch (or a
+/// compaction, which counts no batch) painted are as full as their texts
+/// pack, and moving them again would not make them fuller.
+const COMPACT_AGE: u64 = 1;
 
 /// What [`State::moves`] paints again: a text, unchanged.
 struct Move {
@@ -366,7 +371,7 @@ impl State {
 
     /// The texts to paint again: those of the atlases few of whose texts
     /// are still there after `age` batches ([`MOVE_AGE`] while batches
-    /// come, none once they keep quiet).
+    /// come, [`COMPACT_AGE`] once they keep quiet).
     ///
     /// A layer showing its place in an atlas holds all of it: one text that
     /// stays while the batch's others change or go keeps the whole surface
@@ -426,7 +431,7 @@ impl State {
     /// atlas is sparse, else how long until no batch came for
     /// [`COMPACT_QUIET`] (zero once none did).
     fn compaction_due_at(&self, now: u64) -> Option<Duration> {
-        self.sparse(0).next()?;
+        self.sparse(COMPACT_AGE).next()?;
         let quiet = Duration::from_nanos(now.saturating_sub(self.last_batch));
         Some(COMPACT_QUIET.saturating_sub(quiet))
     }
@@ -484,8 +489,10 @@ fn surface_key(surface: &IOSurfaceRef) -> usize {
 /// same view size are skipped so partial color redraws keep their backing
 /// store.
 pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
-    state.last_batch = now();
     let rasters = paint_batch(batch, scale, state);
+    // Once painted: a compaction waiting for the state then sees a batch
+    // that just came, and leaves its fresh atlases alone.
+    state.last_batch = now();
     // The texts the batch replaces or deletes let go of their surfaces once
     // the main thread has applied it: [`POOL`] looks at them when the
     // batches keep quiet.
@@ -504,7 +511,7 @@ pub(crate) fn compact(scale: CGFloat, state: &mut State) -> Rasters {
     if !(scale.is_finite() && scale > 0.0) {
         return Rasters::default();
     }
-    let moves = state.moves(0);
+    let moves = state.moves(COMPACT_AGE);
     if moves.is_empty() {
         return Rasters::default();
     }
