@@ -294,7 +294,8 @@ export function createDom(invoke, values, reactive, live, wake) {
       const props = given(source) ?? {};
       const next = Object.keys(props).filter(key => !Object.hasOwn(skip, key));
       for (const key of keys) if (!next.includes(key)) prop(node, key, undefined);
-      for (const key of next) prop(node, key, props[key]);
+      // `children` builds the content, which the element's own children render.
+      for (const key of next) if (key !== "children") prop(node, key, props[key]);
       keys = next;
     });
   };
