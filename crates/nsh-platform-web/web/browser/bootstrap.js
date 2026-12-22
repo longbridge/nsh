@@ -4197,6 +4197,7 @@
 				base = value;
 			},
 			rootProp: (name, value) => prop(root, name, value),
+			rootCommand: (name) => call(314, [values.nodeIds.get(root), name]),
 			listen(node, name, value) {
 				let events = handlers.get(node);
 				if (!events) handlers.set(node, events = /* @__PURE__ */ new Map());
@@ -7016,6 +7017,36 @@
 	}
 
 //#endregion
+//#region ../nsh-platform-web/web/browser/back.js
+	function createBackHandler(module, reactive, dom, hot) {
+		let listeners = [];
+		const press = () => {
+			for (const { listener } of [...listeners].reverse()) if (listener()) return;
+			dom.rootCommand("back");
+		};
+		return {
+			...module,
+			on(event, listener) {
+				if (event !== "press" && event !== "progress") throw new TypeError("BackHandler.on: the event is \"press\" or \"progress\"");
+				if (typeof listener !== "function") throw new TypeError("BackHandler.on: a function");
+				if (event === "progress") return () => {};
+				const entry = { listener };
+				listeners.push(entry);
+				if (listeners.length === 1) dom.rootProp("onBackPress", press);
+				const remove = () => {
+					if (!listeners.includes(entry)) return;
+					listeners = listeners.filter((other) => other !== entry);
+					if (!listeners.length) dom.rootProp("onBackPress", void 0);
+					hot?.forgetUndo(remove);
+				};
+				if (reactive.getOwner()) reactive.cleanup(remove);
+				else hot?.undoOnRerun(remove);
+				return remove;
+			}
+		};
+	}
+
+//#endregion
 //#region ../nsh-platform-web/web/browser/address.js
 /** `nsh_core::url_scheme::MAX_URL_LEN`, in UTF-8 bytes. */
 	const MAX_ADDRESS_BYTES = 16384;
@@ -7051,6 +7082,7 @@
 		configureAPIs: () => configureAPIs,
 		configureAddress: () => configureAddress,
 		createAnimation: () => createAnimation,
+		createBackHandler: () => createBackHandler,
 		createCanvas: () => createCanvas,
 		createComponents: () => createComponents,
 		createDom: () => createDom,
