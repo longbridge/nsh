@@ -1108,6 +1108,142 @@ fn a_placement_watch_hears_an_element_leave_with_a_released_wrapper_and_come_bac
 }
 
 thread_local! {
+    static STOPS: Cell<Option<[crate::element::ElementRef; 2]>> = const { Cell::new(None) };
+}
+
+/// A flapped element and one that takes the focus only while the first is
+/// out of the tree, as a group's stop moves on.
+#[component]
+fn FlappedStop() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let (open, away) = (signal(true), signal(false));
+    OPEN.with(|o| o.set(Some(open)));
+    STOPS.with(|s| s.set(Some(refs)));
+    let _ = crate::element::watch_placement(
+        move || refs.to_vec(),
+        move |_, out| {
+            let changed = away.get_untracked() != out[0];
+            away.set(out[0]);
+            changed
+        },
+    );
+    view()
+        .child(flap().open(open).child(view().element_ref(&refs[0])))
+        .child(view().element_ref(&refs[1]).focusable(away))
+}
+
+/// An element, and an input that is enabled only once the first is laid out
+/// wide.
+#[component]
+fn MeasuredStop() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let (open, wide) = (signal(true), signal(false));
+    OPEN.with(|o| o.set(Some(open)));
+    STOPS.with(|s| s.set(Some(refs)));
+    crate::element::watch_measure(
+        move || refs[0].node(),
+        move |m, _| {
+            let now = m.frame.size.width > px(50.0);
+            if wide.get_untracked() != now {
+                wide.set(now);
+            }
+        },
+    );
+    view()
+        .child(
+            view()
+                .element_ref(&refs[0])
+                .focusable(true)
+                .h(px(10.0))
+                .w(move || if open.get() { px(10.0) } else { px(100.0) }),
+        )
+        .child(input().element_ref(&refs[1]).disabled(move || !wide.get()))
+}
+
+/// Mounts `C`, closes it and runs `ask` in the same commit: the ids of its
+/// two stops and the batch.
+fn close_and<C: crate::element::Component<Props = ()>>(
+    ask: impl FnOnce([crate::element::ElementRef; 2]),
+) -> ([NodeId; 2], Vec<MountItem>) {
+    let mut c = core();
+    c.mount_root(&Root::new::<C>(|| ()));
+    c.commit().unwrap();
+    let stops = STOPS.with(Cell::get).unwrap();
+    let ids = {
+        let _entered = c.components.runtime.enter();
+        let ids = stops.map(|s| s.node().unwrap());
+        OPEN.with(Cell::get).unwrap().set(false);
+        ask(stops);
+        ids
+    };
+    (ids, c.commit().unwrap().items)
+}
+
+/// The commands of `items`, in order.
+fn commands(items: &[MountItem]) -> Vec<(NodeId, crate::Command)> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Command { id, command } => Some((*id, command.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether view `id` takes the focus as its focus comes, by the items before.
+fn takes_focus_in_time(items: &[MountItem], id: NodeId) -> bool {
+    let focus = items
+        .iter()
+        .position(|i| {
+            matches!(i, MountItem::Command { id: to, command: crate::Command::Focus } if *to == id)
+        })
+        .expect("the focus goes out");
+    items[..focus]
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            MountItem::ViewProps { id: to, props } if *to == id => Some(props.focus_stop(true)),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// The platforms take a batch's items in order, and refuse a focus to a view
+/// that does not take it yet: what a later round of the commit makes of the
+/// view goes out before its focus.
+#[test]
+fn a_focused_view_is_told_first_that_it_takes_the_focus() {
+    // What an order watch changes, at the end of the round.
+    let ([_, next], items) = close_and::<FlappedStop>(|[_, next]| next.focus());
+    assert!(takes_focus_in_time(&items, next), "{items:?}");
+    // What the layout changes.
+    let ([_, field], items) = close_and::<MeasuredStop>(|[_, field]| field.focus());
+    assert!(takes_focus_in_time(&items, field), "{items:?}");
+}
+
+/// The commands go out as the app gave them, the last word on the focus last.
+#[test]
+fn a_focus_waiting_for_its_view_keeps_its_place_among_the_commands() {
+    use crate::Command;
+    let ([first, field], items) = close_and::<MeasuredStop>(|[first, field]| {
+        field.focus();
+        field.set_selection(1, 2);
+        first.focus();
+        field.blur();
+    });
+    assert!(takes_focus_in_time(&items, field), "{items:?}");
+    assert_eq!(
+        commands(&items),
+        [
+            (field, Command::Focus),
+            (field, Command::SetSelection { start: 1, end: 2 }),
+            (first, Command::Focus),
+            (field, Command::Blur),
+        ]
+    );
+}
+
+thread_local! {
     static ACTIVE_ROW: Cell<Option<Signal<Option<usize>>>> = const { Cell::new(None) };
     static ROWS: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
 }

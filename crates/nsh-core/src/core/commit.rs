@@ -126,6 +126,7 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }
+        self.ready_focused();
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
