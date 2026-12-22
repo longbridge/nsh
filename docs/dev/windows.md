@@ -712,8 +712,8 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   one); small caps are not synthesized (only fonts with the `smcp` feature have them).
 - **Text inputs**: Tab moves between the focus stops of the window (text fields and focusable custom views);
   keyboard types and autofill do not apply; the IME's composition is drawn inline at the caret. Clicking outside a
-  field leaves the focus where it is (as on Linux and Mac Catalyst; a click on another field or on a focusable view
-  moves it).
+  field ends its editing (as on macOS and Linux; a click on another field or on a focusable view moves the focus
+  there).
 - **Hardware keys on custom views**: a focused custom view hears key downs, repeats and ups with the layout's
   logical key and the scan code's DOM `code`; a dead key's composition is not in the event (the
   committed text goes to the field/IME), and a key the system sends to a hosted web view or a native component's
