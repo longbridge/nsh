@@ -4274,13 +4274,15 @@ struct Resources {
     brush: ID2D1SolidColorBrush,
 }
 
-/// How much of the gamma (above 1) and enhanced contrast text of `color`
-/// keeps. Both thicken text drawn in light colors: at gamma 2.0 white
-/// text covers about 23% more pixels than black text of the same font,
-/// so light text on a dark background (a terminal's) looks bold next to
-/// other Windows apps. They ease off as the color gets light and are gone
-/// at 75% luminance, the light-on-dark adjustment DirectWrite text
-/// renderers such as Windows Terminal apply.
+/// How much of NSH's extra gamma (above the system's) and of the enhanced
+/// contrast text of `color` keeps. Windows itself draws light text on a
+/// dark background with more ink than dark text on light (about +15%
+/// grayscale, +20% ClearType at the system gamma of 1.8); NSH's gamma floor
+/// of 2.0 adds more on top, so light text on a dark background (a
+/// terminal's) looks bold next to other Windows apps. The extra eases off
+/// as the color gets light and is gone at 75% luminance, the light-on-dark
+/// factor Windows Terminal applies to enhanced contrast; the system gamma
+/// itself is kept, so light text stays as heavy as native apps draw it.
 fn light_text_contrast_scale(r: f32, g: f32, b: f32) -> f32 {
     let luminance = 0.30 * r + 0.59 * g + 0.11 * b;
     (4.0 * (0.75 - luminance)).clamp(0.0, 1.0)
@@ -4313,7 +4315,7 @@ fn light_text_params(params: &IDWriteRenderingParams, level: u8) -> Option<IDWri
             .map_or(DWRITE_GRID_FIT_MODE_DEFAULT, |p2| p2.GetGridFitMode());
         crate::gfx::dwrite()
             .CreateCustomRenderingParams(
-                1.0 + (params.GetGamma() - 1.0).max(0.0) * scale,
+                eased_gamma(params.GetGamma(), system_gamma(), scale),
                 contrast,
                 grayscale,
                 params.GetClearTypeLevel(),
@@ -4328,6 +4330,18 @@ fn light_text_params(params: &IDWriteRenderingParams, level: u8) -> Option<IDWri
         m.insert(key, custom.clone());
     });
     Some(custom)
+}
+
+/// The display gamma Windows itself renders text with (1.8 unless tuned).
+fn system_gamma() -> f32 {
+    // SAFETY: a COM call on the live free-threaded factory.
+    unsafe { crate::gfx::dwrite().CreateRenderingParams() }.map_or(1.8, |p| unsafe { p.GetGamma() })
+}
+
+/// `gamma` with `1 - scale` of its excess over the system's `system` taken
+/// off; never below the system gamma.
+fn eased_gamma(gamma: f32, system: f32, scale: f32) -> f32 {
+    system.min(gamma) + (gamma - system).max(0.0) * scale
 }
 
 /// Runs `draw` with `dc`'s text rendering params eased for text of
@@ -7731,6 +7745,13 @@ mod tests {
             TextPosition::default()
         );
         assert!(engine.caret_rect(&other, p).is_none());
+    }
+
+    #[test]
+    fn light_text_keeps_the_system_gamma() {
+        assert_eq!(eased_gamma(2.0, 1.8, 0.0), 1.8);
+        assert_eq!(eased_gamma(2.0, 1.8, 1.0), 2.0);
+        assert_eq!(eased_gamma(2.2, 2.2, 0.0), 2.2);
     }
 
     #[test]

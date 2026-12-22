@@ -660,18 +660,19 @@ mod tests {
         data.as_chunks::<4>().0.iter().map(|p| p[3] as u64).sum()
     }
 
-    /// Light text eases off the enhanced contrast that thickens dark text,
-    /// so it is not drawn bolder on a dark background than other terminals
-    /// draw it.
+    /// Light text drops NSH's extra gamma but keeps the system's, so it
+    /// carries as much more ink than dark text as native Windows apps draw
+    /// (white on black vs black on white is about +9% to +21% with system
+    /// grayscale params), not the +23% of gamma 2.0 nor the +5% of gamma 1.
     #[test]
-    fn light_text_is_not_thickened() {
+    fn light_text_is_as_heavy_as_native() {
         if gfx::get().is_err() {
             return;
         }
         let dark = text_ink(0x0000_00ff);
         let light = text_ink(0xffff_ffff);
-        // At gamma 2.0 without easing, light covered 23% more than dark.
-        assert!(light * 100 < dark * 110, "light {light} vs dark {dark}");
+        assert!(light * 100 < dark * 125, "light {light} vs dark {dark}");
+        assert!(light * 100 > dark * 107, "light {light} vs dark {dark}");
     }
 
     #[test]
