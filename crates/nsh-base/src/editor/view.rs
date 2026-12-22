@@ -120,9 +120,8 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                 .keyboard_taps(KeyboardTaps::Always)
                 .scrollbar_inset(move || super::layout::bar_inset(props.scrollbar_inset.get()))
                 .on_scroll(move |e: &ScrollEvent| {
-                    vscroll_ed.scroll_y.set(e.offset.y);
+                    vscroll_ed.on_scroll(e.offset.y);
                     vscroll_ed.viewport.set(e.size);
-                    vscroll_ed.reveal_pending();
                     // Lines scrolled into view far past the parse are guessed.
                     vscroll_ed.schedule_highlight();
                 })
@@ -135,7 +134,9 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                         .flex_row()
                         .items_stretch()
                         .on_layout(move |b: &Bounds<Points>| {
-                            content_ed.content_height.set(b.size.height)
+                            content_ed.content_height.set(b.size.height);
+                            // A line owed at the top is clamped to it.
+                            content_ed.reveal_pending();
                         })
                         .child(gutter(ed.clone(), pointer))
                         .child(text_area(ed.clone())),

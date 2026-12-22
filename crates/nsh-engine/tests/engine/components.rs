@@ -288,6 +288,35 @@ setTimeout(() => value.set("two"), 0);
     assert!(warned.is_empty(), "{warned:?}");
 }
 
+#[test]
+fn editor_fold_calls_follow_handler_order() {
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor, type EditorRef } from "nsh/base";
+
+const shown = signal("waiting");
+const value = signal("old");
+let editor!: EditorRef;
+const describe = (ranges) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
+mount(() => (
+  <View>
+    <Editor ref={editor} value={value()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+setTimeout(async () => {
+    value.set("fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n");
+    editor.setFolds([{ startLine: 5, endLine: 6 }]);
+    const first = editor.folds();
+    editor.foldLevel(2);
+    shown.set(describe(await first) + " | " + describe(await editor.folds()));
+}, 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "5-6 | 1-2 5-6"));
+    assert!(batches.iter().any(|b| shows(b, "5-6 | 1-2 5-6")));
+}
+
 /// `key` as pressed in the window the table's bindings belong to (a
 /// binding made in the app root is app-wide).
 fn find_in_any(

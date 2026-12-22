@@ -69,7 +69,9 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 - **The text is controlled or the editor's own.** `value` replaces the text as one undoable edit that changes only
   what differs (the common prefix and suffix stay, so carets and folds away from the change stay put); the value
   `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
-  editor.
+  editor. After setting `value`, restore the view with the ref’s `setFolds` and `revealLineAtTop` in the same turn.
+  Every ref call first takes a pending `value`, so the folds and the line apply to the new text before the editor
+  sends the frame; the change events of that new text can fire inside the ref call.
 - **The language** (`language.rs`, static data) is found by name, alias, extension or file name, case-insensitive
   (`"rust"`, `"rs"`, `"main.rs"`, `"tsx"`, `"Dockerfile"`), among the engine's registered languages first
   (`languages.rs`, see "Highlighting"); anything else is plain text. It decides the comment
@@ -126,6 +128,18 @@ the text scrolls. Moving the caret keeps `cursorSurroundingLines` rows around it
 of the viewport; never more than half of what the caret's row leaves). `scrollbarInset` is a scroll view's, measured
 from the editor's edges: the vertical scroll view takes it as it is; the horizontal one its sides along its bar and
 the bottom, the left less where the text area starts past the gutter (`layout::text_bar_inset`).
+
+`revealLineAtTop` puts a line at the top in the frame that shows the text. `scrollToLine` scrolls
+the nearest way (a scroll down leaves the line at the bottom), and the line's y is not the app's to know, for wrapping
+and blocks change it until the layout settles. The scroll the editor still owes is one slot (`Ed::owed`: a reveal asked
+for before the first layout, or the line at the top), so the last request wins: a reveal overwrites the line, a
+reveal made once laid out and `setScrollOffset` clear it. A new text also clears it and leaves the scroll offset where
+it is. The ref applies a pending `value` before a method runs. The line holds the buffer version from the request and
+the y it last scrolled to. At each layout that reaches `reveal_pending`, `Ed::place_top` scrolls to the line’s
+`State::top_line_y` (the first row’s text past the blocks above it, clamped to the content). The editor releases the
+held line when the buffer’s version changes, an interactive fold command changes the folds, or a scroll event moves
+the offset at least half a point from the held position. This tolerance covers device-pixel rounding of programmatic
+offsets. A text that ends before the line could be at the top shows its last rows.
 
 A drag that selects (`drag_to`) never jumps to the caret: while the pointer is near or past the viewport's top or
 bottom edge (from 16 points inside), or past the text area's left or right edge without soft wrap, a 16 ms
@@ -493,7 +507,8 @@ folds at nesting level `n`, `foldAll` every fold (nested ones too), `foldSelecti
 crossing a folded one's end is refused). Folding moves carets inside the fold to the end of its first line; a caret
 moving into a fold (a move, a search match, `scrollToLine`) unfolds every fold hiding it. The folds are reported with
 `onFoldChange` after each change and read and set with `folds()` / `setFolds()`, as the selections are: the editor owns
-them, the app restores them. `folding={false}` removes the markers and the folds.
+them and the app restores them with `setFolds()` after setting `value`. `folding={false}` removes the markers
+and the folds.
 
 ## Parts and their defaults
 

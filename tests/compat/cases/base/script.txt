@@ -5038,6 +5038,31 @@ expect Rows: 80 130
 covers [props] Editor.blocks
 covers [props] Editor.renderBlock
 
+# base-editor-view-state
+tap id:case-base-editor-view-state
+# The text opens with the app's folds and its line at the top.
+tap id:measure
+expect Top: 50 Folds: 52-60
+# A new text with its own folds and line at the top.
+tap id:switch
+tap id:measure
+expect Top: 22 Folds: 22-30
+# Restoring only the folds keeps the current scroll.
+tap id:reader
+tap id:switch-bare
+tap id:measure
+expect Top: 30 Folds: 70-80
+expect Reports: 52-60 | none | 22-30 | none | 70-80
+# A new text and its line at the top, in the app's own batch after an await:
+# the line is at the top.
+tap id:reveal
+tap id:measure
+expect Top: 90 Folds: 70-80
+# An edit at the end preserves the current view.
+tap id:stale
+tap id:measure
+expect Top: 90 Folds: 70-80
+
 # base-editor-props
 tap id:case-base-editor-props
 # The first editor's text is in the app's font, its rows the app's
