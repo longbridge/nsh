@@ -254,7 +254,8 @@ pub(crate) fn ended(target: &EventTarget, presses: &NSSet<UIPress>) -> bool {
 /// bindings of typed characters ([`Keymap::find_typed`]; Option types
 /// characters on Apple keyboards) and reports the one that fires with the
 /// text. True when one fired. A text input's composing keys never come
-/// here ([`input_began`]), and the core takes none while one edits.
+/// here ([`input_began`]); while one edits, only a binding that fires in
+/// text takes them.
 fn typed(target: &EventTarget, table: &Keymap, key: &UIKey, editing: bool, control: bool) -> bool {
     if !table.takes_typed() {
         return false;

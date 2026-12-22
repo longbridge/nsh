@@ -3200,6 +3200,74 @@ test("Return a shortcut takes does not submit the field as well", () => {
   assert.deepEqual(sent.find(([name]) => name === "onSubmitEditing")[1], { text: "/rev", count: 4 });
 });
 
+test("a letter a binding of typed characters takes in a field is not the field's key press", () => {
+  const { player, sent } = fakePlayer();
+  player.wasm.nsh_key = () => -1;
+  // A binding that fires in text (a menu the pointer opened over the
+  // field, binding 4) takes letters while `open` says so.
+  let open = true;
+  const asked = [];
+  const text = (ptr, len) => new TextDecoder().decode(new Uint8Array(player.wasm.memory.buffer, ptr, len));
+  player.wasm.nsh_key_takes_typed = () => 1;
+  player.wasm.nsh_key_typed = (ptr, len, _mods, focus) => {
+    asked.push({ text: text(ptr, len), focus });
+    return open ? 4 : -1;
+  };
+  const fired = [];
+  player.call = (f) => f({ ...player.wasm, nsh_key_typed_command: (id, ptr, len) => fired.push([id, text(ptr, len)]) });
+  player.modifiersChanged = () => {};
+  player.selectionKey = () => false;
+  player.scrollKey = () => false;
+  player.back = () => false;
+  player.keyFocusView = () => null;
+  const body = { closest: () => null };
+  const listeners = {};
+  const field = {
+    tagName: "INPUT",
+    value: "ab",
+    _count: 2,
+    classList: { contains: () => true },
+    closest: (selector) => (selector.includes(".nsh-field") ? field : null),
+    addEventListener: (type, listener) => (listeners[type] = listener),
+  };
+  const root = { children: [], contains: (el) => el === field };
+  player.root = root;
+  player.wireInput({ _id: 9, _events: new Set(["onKeyPress"]), _config: {} }, field);
+  globalThis.document = { activeElement: field, body };
+  Player.active = player;
+  const press = (key) => {
+    const e = {
+      key,
+      code: "KeyS",
+      defaultPrevented: false,
+      composedPath: () => [field, root, body],
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    listeners.keydown(e);
+    player.keyDown(e);
+    return e.defaultPrevented;
+  };
+  const keyPresses = () => sent.filter(([name]) => name === "onKeyPress").length;
+  try {
+    // Taken: the binding's alone, matched once, while the field edits.
+    assert.equal(press("s"), true);
+    assert.deepEqual(fired, [[4, "s"]]);
+    assert.deepEqual(asked, [{ text: "s", focus: 1 }]);
+    assert.equal(keyPresses(), 0);
+    // Not taken: the field types it and reports its key press.
+    open = false;
+    assert.equal(press("t"), false);
+    assert.deepEqual(fired, [[4, "s"]]);
+    assert.equal(keyPresses(), 1);
+  } finally {
+    delete globalThis.document;
+    Player.active = null;
+  }
+});
+
 test("a submit that rebinds Return does not fire the new binding on the same key", () => {
   const { player, sent } = fakePlayer();
   // The app binds Return outside text fields (binding 7) until the field
