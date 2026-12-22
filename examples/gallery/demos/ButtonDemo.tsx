@@ -163,7 +163,7 @@ export function ButtonDemo() {
           <Button label="Cancel" variant="ghost" onPress={() => last.set("pressed Cancel")} />
           <Button label="Delete" variant="danger" onPress={() => last.set("pressed Delete")} />
         </View>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
           <Text style={{ fontSize: pointer ? 13 : 15, color: colors.muted }}>A link opens a resource outside the app:</Text>
           <View
             role="link"
