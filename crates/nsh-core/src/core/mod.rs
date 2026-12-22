@@ -681,7 +681,7 @@ struct ShaderNode {
     /// the run around (`MountItem::ShaderTransition::reverse`).
     run: Option<(
         crate::shader::TransitionKey,
-        std::time::Instant,
+        crate::time::Instant,
         std::time::Duration,
     )>,
     /// `duration` in milliseconds (transitions).

@@ -69,7 +69,7 @@ export function Segmented<T extends string>(props: {
             }}
             {...look.segment({ selected: () => props.value === option().value })}
           >
-            <Text style={look.label(props.value === option().value)}>{option().label}</Text>
+            <Text {...look.label(() => props.value === option().value)}>{option().label}</Text>
             <If when={option().count !== undefined}>
               <Text style={look.count}>{option().count}</Text>
             </If>
