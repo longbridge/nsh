@@ -1179,6 +1179,15 @@ pub trait MountSink: Send + 'static {
     fn load_chunk(&self, _id: &str) -> bool {
         false
     }
+
+    /// The asset directories of the extensions the app installed while it
+    /// runs (`Extensions.install`) are now `dirs`, all of them. A platform
+    /// reading `asset:/` images or media itself looks `ext/<id>/…` up there
+    /// before anywhere else, and forgets what it read of them. Called on the
+    /// engine thread before the commit of the turn, so the views an
+    /// extension adds find its files.
+    #[doc(hidden)]
+    fn installed_extension_assets(&self, _dirs: &[std::path::PathBuf]) {}
 }
 
 /// Receives what happens to a request started by [`Network::fetch`], in
@@ -4225,6 +4234,14 @@ impl<M: TextEngine + 'static> Driver<M> {
             return;
         };
         nsh_core::image::loader::loader().clear();
+        let installed: Vec<_> = dynamic
+            .extension_dirs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        self.sink.installed_extension_assets(&installed);
         let base = dynamic.base();
         self.image_context.asset_base = base.clone();
         self.state

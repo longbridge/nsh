@@ -22,6 +22,22 @@ impl MountSink for ReportSink {
     }
 }
 
+/// A [`ReportSink`] that also records the directories a platform reading
+/// assets itself is given.
+struct AssetsSink(ReportSink, Arc<Mutex<Vec<Vec<std::path::PathBuf>>>>);
+
+impl MountSink for AssetsSink {
+    fn submit(&self, _batch: MountBatch) {}
+
+    fn report(&self, error: &AppError) {
+        self.0.report(error);
+    }
+
+    fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
+        self.1.lock().unwrap().push(dirs.to_vec());
+    }
+}
+
 /// A trial that records what it was told.
 #[derive(Debug, Default)]
 struct Recorded(Mutex<Vec<String>>);
@@ -352,7 +368,9 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
     cfg.data_dir = Some(data_dir.clone());
 
     let (tx, rx) = mpsc::channel();
-    let engine = Engine::start(cfg, || ApproxTextEngine, ReportSink(Mutex::new(tx))).unwrap();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let sink = AssetsSink(ReportSink(Mutex::new(tx)), given.clone());
+    let engine = Engine::start(cfg, || ApproxTextEngine, sink).unwrap();
     let mut done_json = None;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
@@ -401,6 +419,12 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
             "v3:up"
         ])
     );
+
+    // The platform heard of each change: v1, v2, neither once uninstalled, v3.
+    let given = given.lock().unwrap();
+    let counts: Vec<_> = given.iter().map(Vec::len).collect();
+    assert_eq!(counts, [1, 1, 0, 1], "{given:?}");
+    assert!(given[0] != given[1] && given[1] != given[3], "{given:?}");
 
     let ext_dir = data_dir.join("updates/extensions").join(EXT_ID);
     assert!(

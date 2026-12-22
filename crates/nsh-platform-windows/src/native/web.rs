@@ -20,8 +20,12 @@
 //! and custom views and reporting `Focus` / `Blur` and `focus:` state);
 //! `Hosted::focus` / `Hosted::blur` let Tab, Shift+Tab, `ref.focus()` and
 //! `ref.blur()` enter and leave the page, a click on nsh content returns
-//! focus to the window, and Tab out of the page (`MoveFocusRequested`) hands
-//! off to the next or previous stop. The page is rasterized at the window's
+//! focus to the window, Tab out of the page (`MoveFocusRequested`) hands
+//! off to the next or previous stop, and history shortcuts (`Alt+Left` /
+//! `Alt+Right`, Browser Back / Forward via `AcceleratorKeyPressed`, and
+//! mouse side buttons) navigate the page when it has history or forward
+//! Back to [`crate::navigation::go_back`] in the web view's window. The
+//! page is rasterized at the window's
 //! scale (`RasterizationScale`); its bounds are where its view is in the
 //! window's pixels, which WebView2 places pop-ups (select menus) and the
 //! IME's candidates from.
@@ -115,7 +119,7 @@ use nsh_core::{
     },
 };
 use webview2_com::{
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CallDevToolsProtocolMethodCompletedHandler,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
@@ -127,8 +131,10 @@ use webview2_com::{
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE,
         COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
-        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_MOUSE_EVENT_KIND,
-        COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL, COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE,
+        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_KEY_EVENT_KIND,
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+        COREWEBVIEW2_MOUSE_EVENT_KIND, COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL,
+        COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE,
         COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOUBLE_CLICK,
         COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN,
         COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP,
@@ -145,9 +151,10 @@ use webview2_com::{
         COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
         COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
         COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
-        COREWEBVIEW2_POINTER_EVENT_KIND, COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
-        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PHYSICAL_KEY_STATUS, COREWEBVIEW2_POINTER_EVENT_KIND,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_FAILED_KIND,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_WEB_ERROR_STATUS,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, ICoreWebView2, ICoreWebView2_2,
         ICoreWebView2_4, ICoreWebView2_13, ICoreWebView2CompositionController,
@@ -192,6 +199,97 @@ use crate::{
 
 /// Lets pages talk to the app: `window.nsh.postMessage(data)`.
 const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.chrome.webview.postMessage(String(data)); } };";
+
+const VK_LEFT: u16 = 0x25;
+const VK_RIGHT: u16 = 0x27;
+const VK_BROWSER_BACK: u16 = 0xA6;
+const VK_BROWSER_FORWARD: u16 = 0xA7;
+
+/// Which way a history key or mouse side button goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum History {
+    Back,
+    Forward,
+}
+
+/// Where a history shortcut or mouse side button routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryAction {
+    /// Navigate within the page's own WebView2 history.
+    Page(History),
+    /// Fall back to NSH app or window back navigation.
+    AppBack,
+    /// Neither page history nor app navigation takes it.
+    None,
+}
+
+/// The history action `vk` with `modifiers` names, if it is one.
+fn history_key(vk: u16, modifiers: Modifiers) -> Option<History> {
+    let others = modifiers.shift || modifiers.ctrl || modifiers.meta;
+    match vk {
+        VK_BROWSER_BACK if !others && !modifiers.alt => Some(History::Back),
+        VK_BROWSER_FORWARD if !others && !modifiers.alt => Some(History::Forward),
+        VK_LEFT if modifiers.alt && !others => Some(History::Back),
+        VK_RIGHT if modifiers.alt && !others => Some(History::Forward),
+        _ => None,
+    }
+}
+
+/// Whether a WebView2 accelerator key event is a key-down press.
+fn history_key_event_kind(kind: COREWEBVIEW2_KEY_EVENT_KIND) -> bool {
+    matches!(
+        kind,
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+    )
+}
+
+/// Resolves a WebView2 `AcceleratorKeyPressed` event to a history action,
+/// ignoring releases and auto-repeats and folding `IsMenuKeyDown` into Alt.
+fn accelerator_history_key(
+    kind: COREWEBVIEW2_KEY_EVENT_KIND,
+    vk: u32,
+    status: COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    mut modifiers: Modifiers,
+) -> Option<History> {
+    if !history_key_event_kind(kind) || status.WasKeyDown.as_bool() {
+        return None;
+    }
+    if status.IsMenuKeyDown.as_bool() {
+        modifiers.alt = true;
+    }
+    u16::try_from(vk)
+        .ok()
+        .and_then(|vk| history_key(vk, modifiers))
+}
+
+/// The history action a non-touch/pen mouse button names (`XBUTTON1` = 3,
+/// `XBUTTON2` = 4), if it is one.
+fn history_button(button: u8) -> Option<History> {
+    match button {
+        3 => Some(History::Back),
+        4 => Some(History::Forward),
+        _ => None,
+    }
+}
+
+/// Decides whether a history shortcut uses WebView2's page history, falls back
+/// to NSH's back navigation, or does nothing.
+fn plan_history(
+    active: bool,
+    way: History,
+    can_go_back: bool,
+    can_go_forward: bool,
+) -> HistoryAction {
+    if !active {
+        return HistoryAction::None;
+    }
+    match way {
+        History::Back if can_go_back => HistoryAction::Page(History::Back),
+        History::Forward if can_go_forward => HistoryAction::Page(History::Forward),
+        History::Back => HistoryAction::AppBack,
+        History::Forward => HistoryAction::None,
+    }
+}
 
 // `CreateCoreWebView2EnvironmentWithOptions`.
 //
@@ -1959,7 +2057,7 @@ impl WebItem {
         }
     }
 
-    /// Follows the page's cursor and keyboard focus.
+    /// Follows the page's cursor, keyboard focus, and history shortcuts.
     fn listen_input(
         self: &Rc<Self>,
         composition: &ICoreWebView2CompositionController,
@@ -2006,6 +2104,33 @@ impl WebItem {
             }
             Ok(())
         }));
+        let weak = Rc::downgrade(self);
+        let keys = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let (Some(item), Some(args)) = (weak.upgrade().filter(|item| item.is_active()), args)
+            else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+            // SAFETY: a WebView2 getter on the event's live object.
+            if unsafe { args.KeyEventKind(&mut kind) }.is_err() || !history_key_event_kind(kind) {
+                return Ok(());
+            }
+            let mut vk = 0u32;
+            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+            // SAFETY: WebView2 getters on the event's live object.
+            if unsafe { args.VirtualKey(&mut vk) }.is_err()
+                || unsafe { args.PhysicalKeyStatus(&mut status) }.is_err()
+            {
+                return Ok(());
+            }
+            if let Some(way) = accelerator_history_key(kind, vk, status, crate::window::modifiers())
+                && (item.dialog_shown() || item.handle_history(way))
+            {
+                // SAFETY: a WebView2 call on the event's live object.
+                let _ = unsafe { args.SetHandled(true) };
+            }
+            Ok(())
+        }));
         // SAFETY: WebView2 calls on the live controllers; the handlers hold
         // the item weakly.
         unsafe {
@@ -2013,6 +2138,79 @@ impl WebItem {
             let _ = controller.add_GotFocus(&got, &mut token);
             let _ = controller.add_LostFocus(&lost, &mut token);
             let _ = controller.add_MoveFocusRequested(&tab_out, &mut token);
+            let _ = controller.add_AcceleratorKeyPressed(&keys, &mut token);
+        }
+    }
+
+    /// The window root (`ROOT_ID` or an app window id) this web view belongs to.
+    fn window_id(&self, surface: &Surface) -> Option<NodeId> {
+        self.host.get().map(|(window, _)| window).or_else(|| {
+            self.view(surface)
+                .map(|v| crate::app_window::window_of(surface, &v))
+        })
+    }
+
+    /// Whether a system alert dialog currently covers this web view's window.
+    fn dialog_shown(&self) -> bool {
+        self.surface.upgrade().is_some_and(|surface| {
+            self.window_id(&surface)
+                .is_some_and(|window| crate::system::dialog_shown_in(&surface, window))
+        })
+    }
+
+    /// Routes a history shortcut or mouse side button through the page's own
+    /// history first, falling back to NSH's back navigation in this web view's
+    /// window when going back has no page history left. Returns whether
+    /// something took it.
+    fn handle_history(&self, way: History) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let Some(surface) = self.surface.upgrade() else {
+            return false;
+        };
+        let window = self.window_id(&surface);
+        if window.is_some_and(|w| crate::system::dialog_shown_in(&surface, w)) {
+            return false;
+        }
+        let webview = self.webview.borrow().clone();
+        let (can_go_back, can_go_forward) = match (&webview, way) {
+            (Some(webview), History::Back) => {
+                let mut back = BOOL(0);
+                // SAFETY: WebView2 getter on the live web view, on its thread.
+                let _ = unsafe { webview.CanGoBack(&mut back) };
+                (back.as_bool(), false)
+            }
+            (Some(webview), History::Forward) => {
+                let mut forward = BOOL(0);
+                // SAFETY: WebView2 getter on the live web view, on its thread.
+                let _ = unsafe { webview.CanGoForward(&mut forward) };
+                (false, forward.as_bool())
+            }
+            (None, _) => (false, false),
+        };
+        match plan_history(self.is_active(), way, can_go_back, can_go_forward) {
+            HistoryAction::Page(History::Back) => {
+                if let Some(webview) = webview {
+                    // SAFETY: WebView2 call on the live web view, on its thread.
+                    let _ = unsafe { webview.GoBack() };
+                    return true;
+                }
+                false
+            }
+            HistoryAction::Page(History::Forward) => {
+                if let Some(webview) = webview {
+                    // SAFETY: WebView2 call on the live web view, on its thread.
+                    let _ = unsafe { webview.GoForward() };
+                    return true;
+                }
+                false
+            }
+            HistoryAction::AppBack => {
+                let _root = window.and_then(|w| crate::app_window::enter(&surface, w));
+                crate::navigation::go_back(&surface)
+            }
+            HistoryAction::None => false,
         }
     }
 
@@ -3535,6 +3733,11 @@ impl Hosted for WebItem {
         let bit = 1u8 << button.min(7);
         match event.kind {
             PointerKind::Down => {
+                if let Some(way) = history_button(button)
+                    && self.handle_history(way)
+                {
+                    return true;
+                }
                 let (kind, data) = button_event(button, true, event.clicks);
                 self.buttons.set(self.buttons.get() | bit);
                 self.send_mouse(kind, data, point, event.modifiers);
@@ -3543,6 +3746,9 @@ impl Hosted for WebItem {
                 }
             }
             PointerKind::Up => {
+                if history_button(button).is_some() && self.buttons.get() & bit == 0 {
+                    return true;
+                }
                 let (kind, data) = button_event(button, false, 1);
                 self.buttons.set(self.buttons.get() & !bit);
                 self.send_mouse(kind, data, point, event.modifiers);
@@ -7512,6 +7718,482 @@ mod tests {
                 (COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL, Some(-60)),
             ]
         );
+    }
+
+    #[test]
+    fn maps_history_accelerator_keys_and_event_kinds() {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP,
+        };
+
+        let none = Modifiers::default();
+        let alt = Modifiers { alt: true, ..none };
+        let ctrl = Modifiers { ctrl: true, ..none };
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
+        let meta = Modifiers { meta: true, ..none };
+
+        assert_eq!(history_key(VK_BROWSER_BACK, none), Some(History::Back));
+        assert_eq!(
+            history_key(VK_BROWSER_FORWARD, none),
+            Some(History::Forward)
+        );
+        assert_eq!(history_key(VK_LEFT, alt), Some(History::Back));
+        assert_eq!(history_key(VK_RIGHT, alt), Some(History::Forward));
+
+        // Plain arrows, extra modifiers, and unrelated keys do not match.
+        assert_eq!(history_key(VK_LEFT, none), None);
+        assert_eq!(history_key(VK_RIGHT, none), None);
+        for extra in [alt, ctrl, shift, meta] {
+            assert_eq!(history_key(VK_BROWSER_BACK, extra), None);
+            assert_eq!(history_key(VK_BROWSER_FORWARD, extra), None);
+        }
+        for extra in [
+            Modifiers { ctrl: true, ..alt },
+            Modifiers { shift: true, ..alt },
+            Modifiers { meta: true, ..alt },
+        ] {
+            assert_eq!(history_key(VK_LEFT, extra), None);
+            assert_eq!(history_key(VK_RIGHT, extra), None);
+        }
+        assert_eq!(history_key(0x1B, none), None);
+        assert_eq!(history_key(0x1B, alt), None);
+        assert_eq!(history_key(0x26, alt), None);
+        assert_eq!(history_key(0x28, alt), None);
+        assert_eq!(history_key(b'A' as u16, alt), None);
+
+        assert!(history_key_event_kind(COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN));
+        assert!(history_key_event_kind(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        ));
+        assert!(!history_key_event_kind(COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP));
+        assert!(!history_key_event_kind(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP
+        ));
+
+        let menu = COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+            IsMenuKeyDown: BOOL(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_LEFT),
+                menu,
+                none,
+            ),
+            Some(History::Back)
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_RIGHT),
+                menu,
+                none,
+            ),
+            Some(History::Forward)
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+                u32::from(VK_BROWSER_BACK),
+                COREWEBVIEW2_PHYSICAL_KEY_STATUS::default(),
+                none,
+            ),
+            Some(History::Back)
+        );
+        // `IsMenuKeyDown` folded into Alt rejects Alt+BrowserBack and Ctrl+Alt+Left.
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+                u32::from(VK_BROWSER_BACK),
+                menu,
+                none,
+            ),
+            None
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_LEFT),
+                menu,
+                ctrl,
+            ),
+            None
+        );
+        // Key-ups, auto-repeats, and out-of-range virtual keys are ignored.
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP,
+                u32::from(VK_LEFT),
+                menu,
+                none,
+            ),
+            None
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_LEFT),
+                COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+                    WasKeyDown: BOOL(1),
+                    ..menu
+                },
+                none,
+            ),
+            None
+        );
+        assert_eq!(
+            accelerator_history_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+                u32::MAX,
+                COREWEBVIEW2_PHYSICAL_KEY_STATUS::default(),
+                none,
+            ),
+            None
+        );
+
+        assert_eq!(history_button(3), Some(History::Back));
+        assert_eq!(history_button(4), Some(History::Forward));
+        assert_eq!(history_button(0), None);
+        assert_eq!(history_button(1), None);
+        assert_eq!(history_button(2), None);
+    }
+
+    #[test]
+    fn plans_history_routing_between_page_and_app() {
+        assert_eq!(
+            plan_history(true, History::Back, true, false),
+            HistoryAction::Page(History::Back)
+        );
+        assert_eq!(
+            plan_history(true, History::Back, true, true),
+            HistoryAction::Page(History::Back)
+        );
+        assert_eq!(
+            plan_history(true, History::Back, false, true),
+            HistoryAction::AppBack
+        );
+        assert_eq!(
+            plan_history(true, History::Back, false, false),
+            HistoryAction::AppBack
+        );
+        assert_eq!(
+            plan_history(true, History::Forward, false, true),
+            HistoryAction::Page(History::Forward)
+        );
+        assert_eq!(
+            plan_history(true, History::Forward, true, true),
+            HistoryAction::Page(History::Forward)
+        );
+        assert_eq!(
+            plan_history(true, History::Forward, true, false),
+            HistoryAction::None
+        );
+        assert_eq!(
+            plan_history(true, History::Forward, false, false),
+            HistoryAction::None
+        );
+        for way in [History::Back, History::Forward] {
+            for can_back in [false, true] {
+                for can_forward in [false, true] {
+                    assert_eq!(
+                        plan_history(false, way, can_back, can_forward),
+                        HistoryAction::None
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn history_back_and_side_buttons_route_to_web_views_window() {
+        use nsh_core::{
+            AlertDialogRequest, DialogButton, DialogButtonStyle, MountItem, ScreenAnimation,
+            ScreenConfig, ViewKind,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::app::AppView::new(None, Default::default()).expect("app");
+        let surface = app.surface();
+        surface.record_events();
+        surface
+            .root
+            .state_mut()
+            .events
+            .set(EventKind::BackPress, true);
+
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let _hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
+
+        let instant = || {
+            Box::new(ScreenConfig {
+                animation: ScreenAnimation::None,
+                ..ScreenConfig::default()
+            })
+        };
+        let bounds = crate::geom::rect(0.0, 0.0, 400.0, 300.0);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 60,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 60,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 60,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 70,
+                    kind: ViewKind::Stack,
+                },
+                MountItem::Insert {
+                    parent: 7,
+                    child: 70,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 70,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 71,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::Insert {
+                    parent: 70,
+                    child: 71,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 71,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 72,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::ScreenConfig {
+                    id: 72,
+                    config: instant(),
+                },
+                MountItem::Insert {
+                    parent: 70,
+                    child: 72,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 72,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 73,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: 72,
+                    child: 73,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 73,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 80,
+                    kind: ViewKind::Stack,
+                },
+                MountItem::Insert {
+                    parent: 8,
+                    child: 80,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 80,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 81,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::Insert {
+                    parent: 80,
+                    child: 81,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 81,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 82,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::ScreenConfig {
+                    id: 82,
+                    config: instant(),
+                },
+                MountItem::Insert {
+                    parent: 80,
+                    child: 82,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 82,
+                    frame: bounds,
+                },
+                MountItem::Create {
+                    id: 83,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: 82,
+                    child: 83,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 83,
+                    frame: bounds,
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+            m.end_batch(surface);
+        }
+        let web_main = crate::native::web_item(surface, 60).expect("web_main");
+        let web7 = crate::native::web_item(surface, 73).expect("web7");
+        let web8 = crate::native::web_item(surface, 83).expect("web8");
+        web_main.host.set(Some((ROOT_ID, app.hwnd())));
+        web7.host.set(Some((7, hwnd7)));
+        // Leave `web8.host` unset to verify fallback to `window_of(surface, view)`.
+        let _ = surface.take_events();
+
+        // Inactive, closing, and retired web views ignore history shortcuts.
+        web7.retired.set(true);
+        assert!(!web7.handle_history(History::Back));
+        web7.retired.set(false);
+        web7.closing.set(true);
+        assert!(!web7.handle_history(History::Back));
+        web7.closing.set(false);
+        web7.closed.set(true);
+        assert!(!web7.handle_history(History::Back));
+        web7.closed.set(false);
+        assert!(surface.take_events().is_empty());
+
+        // Forward with no page history returns false without emitting events.
+        assert!(!web7.handle_history(History::Forward));
+        assert!(surface.take_events().is_empty());
+
+        // A covering alert dialog in window 7 blocks history navigation there.
+        crate::system::show_dialog(
+            surface,
+            7,
+            &AlertDialogRequest {
+                id: 1,
+                title: Some("Confirm".into()),
+                message: None,
+                buttons: vec![DialogButton {
+                    text: "OK".into(),
+                    style: DialogButtonStyle::Default,
+                }],
+                cancelable: true,
+                sheet: false,
+                input: None,
+            },
+        );
+        assert!(web7.dialog_shown());
+        assert!(!web8.dialog_shown());
+        assert!(!web7.handle_history(History::Back));
+        assert!(surface.take_events().is_empty());
+        crate::system::clear(surface);
+        let _ = surface.take_events();
+
+        // `handle_history(History::Back)` pops window 7's stack without touching
+        // window 8 or the main window's `BackPress` listener.
+        assert!(web7.handle_history(History::Back));
+        let events = surface.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 72 && *kind == EventKind::Dismiss),
+            "expected window 7 screen 72 Dismiss, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(id, kind, _)| *id == 82 || *kind == EventKind::BackPress),
+            "window 7 back must not affect window 8 or main BackPress: {events:?}"
+        );
+        assert!(!web7.handle_history(History::Back));
+
+        let mouse = |kind: PointerKind, button: u8| ItemPointer {
+            kind,
+            x: 10.0,
+            y: 10.0,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+            button,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+
+        // Mouse back button (`button: 3`) over `web8` routes to window 8's stack,
+        // does not mark bit 3 held, and skips the unmatched `Up`.
+        assert!(web8.pointer(&mouse(PointerKind::Down, 3)));
+        assert_eq!(web8.buttons.get(), 0);
+        let events = surface.take_events();
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 82 && *kind == EventKind::Dismiss),
+            "expected window 8 screen 82 Dismiss, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::BackPress),
+            "window 8 back must not fire main BackPress: {events:?}"
+        );
+        web8.buttons.set(1 << 0);
+        assert!(web8.pointer(&mouse(PointerKind::Up, 3)));
+        assert_eq!(web8.buttons.get(), 1 << 0);
+        web8.buttons.set(0);
+
+        // Once window 8 has no back target left, mouse back/forward fall through
+        // to normal button tracking so web pages listening to buttons 3/4 still
+        // receive matching Down and Up events.
+        assert!(web8.pointer(&mouse(PointerKind::Down, 3)));
+        assert_eq!(web8.buttons.get(), 1 << 3);
+        assert!(web8.pointer(&mouse(PointerKind::Up, 3)));
+        assert_eq!(web8.buttons.get(), 0);
+
+        assert!(web8.pointer(&mouse(PointerKind::Down, 4)));
+        assert_eq!(web8.buttons.get(), 1 << 4);
+        assert!(web8.pointer(&mouse(PointerKind::Up, 4)));
+        assert_eq!(web8.buttons.get(), 0);
+
+        // A web view in the main window still routes Back to `ROOT_ID`'s
+        // `BackPress` listener.
+        let _ = surface.take_events();
+        assert!(web_main.handle_history(History::Back));
+        assert_eq!(
+            surface.take_events(),
+            vec![(ROOT_ID, EventKind::BackPress, EventPayload::None)]
+        );
+
+        crate::system::clear(surface);
+        crate::app_window::close_all(surface);
+        // SAFETY: destroys this test's own hidden host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }
 

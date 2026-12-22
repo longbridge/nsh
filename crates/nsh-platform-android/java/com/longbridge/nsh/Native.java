@@ -146,11 +146,15 @@ final class Native {
     /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
     static native void trimCaches();
 
+    /** Drops the decoded images of extensions ({@code asset:/ext/…}), those in use too (UI thread). */
+    static native void forgetExtensionImages();
+
     /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
-     * not on disk), each in a directory named by its id.
+     * not on disk), each in a directory named by its id. {@code making}: the Rust {@code AppView} that makes the view,
+     * whose options it takes (0: none).
      */
-    static native long create(NshView view, float density, boolean trace, String dataDir, String cacheDir);
+    static native long create(NshView view, float density, boolean trace, String dataDir, String cacheDir, long making);
 
     static native void destroy(long handle);
 
@@ -251,8 +255,12 @@ final class Native {
      */
     static native boolean pixels(long handle, String uri, android.graphics.Bitmap bitmap, int sample);
 
-    /** {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}); null for none. */
-    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater);
+    /**
+     * {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}),
+     * {@code updater}: its {@code nsh-updater.json}, {@code extensions}: the directory of the extensions it ships
+     * ({@code *.nshpkg}); null for none.
+     */
+    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater, String extensions);
 
     static native boolean connectDevServer(long handle, String url);
 
@@ -413,10 +421,33 @@ final class Native {
      * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
-     * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s).
+     * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s; -1 none, the
+     * keyboard asking for {@code onContextMenu}).
      */
     static native void mouse(long handle, int id, int kind, float x, float y, float pageX, float pageY,
             int modifiers, int pointer);
+
+    /**
+     * Which view hears a mouse wheel as {@code onWheel} ({@code nsh_core::input::WheelLatch}): {@code views} from the
+     * one under the pointer outwards, {@code kinds} 1 listens, 2 scrolls natively, {@code pan} the
+     * {@code panActivation} of the first that listens ({@link Mounter#panActivation}) or null; {@code alive}: the view
+     * that took the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
+     * never), along {@code scrolledHorizontal}. Returns the view, plus {@link #WHEEL_TAKEN} when it takes the wheel
+     * and nothing scrolls; -1 for none.
+     */
+    static native long wheelTarget(long handle, int[] views, int[] kinds, float[] pan, boolean horizontal,
+            boolean control, boolean alive, boolean scrolledHorizontal, long scrolled, long time);
+
+    /** See {@link #wheelTarget}. */
+    static final long WHEEL_TAKEN = 1L << 32;
+
+    /**
+     * {@code onWheel} of view {@code id}: the wheel turned by {@code dx}, {@code dy} notches (positive toward the
+     * end) at ({@code x}, {@code y}) in it and at ({@code pageX}, {@code pageY}) in its root view (dp);
+     * {@code modifiers} as {@link #mouse}'s.
+     */
+    static native void wheel(long handle, int id, float x, float y, float pageX, float pageY, float dx, float dy,
+            int modifiers);
 
     /**
      * Press event {@code kind} ({@code onPress}, {@code onLongPress}, {@code onPressDown},
