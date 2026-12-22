@@ -122,6 +122,12 @@ function App() {
       const blocks = schema.parseMarkdown(md).content ?? [];
       return `${blocks.length} ${blocks.every((block, i) => block.type === "paragraph" && block.content?.[0]?.text === text[i])}`;
     });
+    step("Paragraph trailing whitespace", () => {
+      const text = "one  \ntwo\t";
+      const doc = schema.check({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] });
+      const runs = schema.parseMarkdown(schema.serialize(doc)).content?.[0]?.content;
+      return `${runs?.length} ${runs?.[0]?.text === text}`;
+    });
     step("Code span", () => {
       const md = schema.serialize(schema.parseMarkdown("`  a  `"));
       return `[${schema.parseMarkdown(md).content?.[0].content?.[0].text}]`;

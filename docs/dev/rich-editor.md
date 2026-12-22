@@ -37,8 +37,10 @@ The Markdown writer uses backtick fences for code blocks. When a language contai
 character references to keep the language in one token without changing the fence or the code.
 
 At the start of a paragraph line, the writer encodes the first space or tab as `&#32;` or `&#9;`.
-The reference prevents Markdown from consuming the indentation or starting a new block. The same rule
-applies after soft and hard breaks and to inline content copied as Markdown. Code keeps its literal text.
+The reference prevents Markdown from consuming the indentation or starting a new block. At the end of a
+paragraph or before a soft break, it encodes the last space or tab so Markdown keeps the whitespace and
+does not turn the soft break into a hard break. These rules also apply to copied inline content.
+Explicit hard breaks and code keep their usual Markdown forms.
 
 ## Documents defined by the schema
 
