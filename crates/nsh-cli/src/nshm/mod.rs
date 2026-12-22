@@ -1598,7 +1598,15 @@ mod tests {
             "c2",
         ]);
         let c2 = git(&["rev-parse", "HEAD"]).trim().to_owned();
-        let url = format!("file://{}", repo.display());
+        // As a URL: a Windows path's backslashes are escapes in Cargo.toml.
+        let url = format!(
+            "{}{}",
+            if cfg!(windows) { "file:///" } else { "file://" },
+            dunce::canonicalize(&repo)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
 
         // Case 1: inline `rev` rewritten by `with_nsh_rev` must also update Cargo.lock.
         let app_dir = base.join("app-inline");
