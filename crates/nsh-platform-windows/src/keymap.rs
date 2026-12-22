@@ -127,6 +127,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 /// the surface's bindings.
 fn key_focus(surface: &Surface, window: NodeId) -> KeyFocus {
     let editing = crate::text_input::focused_in(surface, window).is_some()
+        || crate::text_input::ime_focused_in(surface, window).is_some()
         || crate::keyboard::focused_is_hosted(surface, window);
     // Return and Space press a focused control: a binding of the focus
     // takes them first, any other leaves them to the control

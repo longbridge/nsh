@@ -264,6 +264,17 @@ function Pad() {
 }
 ```
 
+### 自定义视图的输入法
+
+可聚焦视图监听 `onTextInput`（`{ text }`，Rust `.on_text_input(..)`）后，在持有键盘焦点期间即可接收输入法文本。
+后端会激活该视图的输入上下文，在支持候选窗定位的平台上将候选窗置于视图左上角，把提交的文本（输入法结果字符串或按键直接输入的字符）作为 `onTextInput` 送出，并将组合的开始、变化与结束（包括失焦、视图移除或移除监听器时的取消）以 `onCompositionChange` 报告，与聚焦的 `Input` 一致。组合期间的原始按键归输入法，不进入 `onKeyDown`，应用快捷键也不抢键。未监听 `onTextInput` 的可聚焦视图不会开启组合，误按保持惰性。
+
+```tsx
+<View focusable onTextInput={(e) => jumpTo(e.text)} onKeyDown={(e) => move(e.key)}>
+  <Text>输入姓名</Text>
+</View>
+```
+
 Linux 桌面模式的无界面驱动也会执行这一 Rust API；Rust UI 集可以向 TSX 暴露应用专用组件及事件。
 不同输入源的能力不同：只报告击键的旧式终端不会产生释放、重复或物理键码；支持 kitty 键盘协议的终端会为以转义序列
 发送的按键报告释放与自动重复，同样没有物理键码（`code` 为 `""`），GPUI 的逻辑事件也没有。

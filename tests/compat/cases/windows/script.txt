@@ -48,3 +48,9 @@ covers [props] MenuBar.itemClass
 covers [props] MenuBar.shortcutClass
 covers [props] MenuBar.checkClass
 covers [props] MenuBar.separatorClass
+# ime-view
+tap id:case-ime-view
+tap id:ime-view
+type id:ime-view wen
+expect Committed: wen
+covers [events] onTextInput

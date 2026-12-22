@@ -216,6 +216,14 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
                 .widget()
                 .and_then(|widget| widget.root())
                 .and_then(|root| root.downcast::<gtk::Window>().ok());
+            if window.as_ref().is_some_and(|window| {
+                focused_stop(&surface, GtkWindowExt::focus(window))
+                    .is_some_and(|view| crate::keyboard::custom_ime_listening(&view))
+            }) && (crate::keyboard::ime_filter_keypress(&surface, keys.current_event().as_ref())
+                || crate::keyboard::ime_composing(&surface))
+            {
+                return;
+            }
             let modifiers =
                 crate::keyboard::modifier_state(keys.current_event().as_ref(), modifiers);
             let focused = window.as_ref().and_then(|window| {
@@ -246,6 +254,9 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
     let inactive = Rc::downgrade(surface);
     window.connect_is_active_notify(move |window| {
         if window.is_active() {
+            if let Some(surface) = inactive.upgrade() {
+                crate::keyboard::sync_ime(&surface, window);
+            }
             return;
         }
         // GTK's native popovers can briefly deactivate and reactivate the
@@ -258,6 +269,7 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
                 && !window.is_active()
             {
                 crate::keyboard::window_deactivated(&surface, &window);
+                crate::keyboard::cancel_ime_for_window(&surface, &window);
             }
         });
     });
@@ -274,6 +286,11 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
             crate::native::focus_entered(&surface, window);
         }
     });
+}
+
+/// The focused stop of `surface` in `window`.
+pub(crate) fn focused_stop_in(surface: &Surface, window: &gtk::Window) -> Option<NshView> {
+    focused_stop(surface, GtkWindowExt::focus(window))
 }
 
 /// The focused stop of `surface`, in whichever of its windows.
@@ -410,6 +427,7 @@ fn moved(surface: &Surface, window: &gtk::Window, current: &RefCell<Option<NshVi
         crate::input::set_state(surface, &view, state::FOCUSED, true);
         surface.event(view.id(), EventKind::Focus, EventPayload::None);
     }
+    crate::keyboard::sync_ime(surface, window);
 }
 
 /// A key on its way to the focus: the app's shortcuts first (the app's
@@ -433,6 +451,14 @@ pub(crate) fn press(
     modifiers: gdk::ModifierType,
     group: i32,
 ) -> bool {
+    // While a focused listening view is actively composing, every key belongs
+    // to its input method before keymap or raw key dispatch. When idle, keymap
+    // `in_text` bindings run first (below) and unclaimed typing keys then enter
+    // `ime_filter_keypress`.
+    if crate::keyboard::ime_composing(surface) {
+        let _ = crate::keyboard::ime_filter_keypress(surface, event);
+        return true;
+    }
     // GDK's typed state drops private modifiers (NumLock's Mod2): take the
     // raw state so a keypad key keeps typing its digit.
     let modifiers = crate::keyboard::modifier_state(event, modifiers);
@@ -515,6 +541,11 @@ pub(crate) fn press(
         if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
             return true;
         }
+        if crate::keyboard::custom_ime_listening(&view)
+            && crate::keyboard::ime_filter_keypress(surface, event)
+        {
+            return true;
+        }
         if menu_shortcut() {
             return true;
         }
@@ -531,6 +562,12 @@ pub(crate) fn press(
                 return true;
             }
             crate::keymap::RawFire::None | crate::keymap::RawFire::Passed => {}
+        }
+        if !at_root
+            && crate::keyboard::custom_ime_listening(&view)
+            && crate::keyboard::ime_filter_keypress(surface, Some(event))
+        {
+            return true;
         }
     }
     // A key the layout cannot name (a dead key) is still a `KeyDown`

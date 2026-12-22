@@ -572,6 +572,15 @@ pub(crate) struct NshViewIvars {
     /// A header bar button's custom view: its width and height constraints
     /// (the bar sizes such a view with Auto Layout).
     size: RefCell<Option<[Retained<NSLayoutConstraint>; 2]>>,
+    /// Invisible `UITextField` proxy created only while this view listens
+    /// with `onTextInput` and holds focus.
+    ime_field: RefCell<Option<Retained<crate::input::CustomImeField>>>,
+    /// True while handing first responder from this view to its own
+    /// `ime_field`, suppressing a spurious blur.
+    ime_redirect: std::cell::Cell<bool>,
+    /// True while restoring first responder from `ime_field` back to this
+    /// view when `onTextInput` is removed, suppressing a duplicate `onFocus`.
+    ime_restoring: std::cell::Cell<bool>,
 }
 
 define_class!(
@@ -749,8 +758,11 @@ define_class!(
             let was = self.isFirstResponder();
             // SAFETY: calling the superclass implementation.
             let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
-            if accepted && !was {
+            if accepted && !was && !self.ivars().ime_restoring.get() {
                 self.focus_changed(true);
+                if self.events().contains(EventKind::TextInput) {
+                    self.activate_ime_field();
+                }
             }
             accepted
         }
@@ -761,6 +773,9 @@ define_class!(
         fn resign_first_responder(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if self.ivars().ime_redirect.get() {
+                return resigned;
+            }
             // A component's view handing the focus to its component's own
             // views keeps NSH's focus.
             if resigned && !crate::component::handing_in(self.id()) {
@@ -1113,6 +1128,15 @@ impl NshView {
         let late = self.late_step_value(&props);
         *self.ivars().props.borrow_mut() = props;
         *self.ivars().control.borrow_mut() = Some(control.clone());
+        if !self.is_focus_stop()
+            && let Some(field) = self.ivars().ime_field.borrow_mut().take()
+        {
+            let had_focus = field.isFirstResponder();
+            field.detach();
+            if had_focus {
+                self.focus_changed_from_ime(false);
+            }
+        }
         if let Some(value) = late {
             crate::system::announce(&value);
         }
@@ -1256,6 +1280,114 @@ impl NshView {
         target.view_focused(self.id(), focused, self.events());
     }
 
+    pub(crate) fn focus_changed_from_ime(&self, focused: bool) {
+        self.focus_changed(focused);
+        if !focused && let Some(target) = self.keyboard_target() {
+            target.restore_root_focus_for(self);
+        }
+    }
+
+    fn activate_ime_field(&self) {
+        if self.window().is_none() {
+            return;
+        }
+        let field = {
+            let mut slot = self.ivars().ime_field.borrow_mut();
+            let field = slot
+                .get_or_insert_with(|| crate::input::CustomImeField::new(self.mtm()))
+                .clone();
+            if field.superview().is_none() {
+                self.addSubview(&field);
+            }
+            field
+        };
+        if field.isFirstResponder() {
+            return;
+        }
+        self.ivars().ime_redirect.set(true);
+        let _ = field.becomeFirstResponder();
+        self.ivars().ime_redirect.set(false);
+    }
+
+    /// Synchronizes the hidden IME proxy after `onTextInput` is added or
+    /// removed while this view is mounted.
+    pub(crate) fn sync_ime(&self) {
+        let listens = self.events().contains(EventKind::TextInput);
+        if listens {
+            if self.isFirstResponder() {
+                self.activate_ime_field();
+            }
+        } else if let Some(field) = self.ivars().ime_field.borrow_mut().take() {
+            let had_focus = field.isFirstResponder();
+            field.detach();
+            if had_focus && self.is_focus_stop() && self.window().is_some() {
+                self.ivars().ime_restoring.set(true);
+                let _ = self.becomeFirstResponder();
+                self.ivars().ime_restoring.set(false);
+            }
+        }
+    }
+
+    /// Resigns keyboard focus whether held directly by this view or by its
+    /// hidden [`crate::input::CustomImeField`] proxy.
+    pub(crate) fn resign_focus(&self) -> bool {
+        let field = self.ivars().ime_field.borrow().clone();
+        if let Some(field) = field
+            && field.isFirstResponder()
+        {
+            return field.resignFirstResponder();
+        }
+        self.resignFirstResponder()
+    }
+}
+
+/// Whether `root` or any descendant `NshView` (even across intermediate
+/// `UIView` containers such as `UIScrollView`) has a focused `CustomImeField`.
+pub(crate) fn has_focused_ime_in(root: &UIView) -> bool {
+    if let Some(view) = root.downcast_ref::<NshView>()
+        && view
+            .ivars()
+            .ime_field
+            .borrow()
+            .as_ref()
+            .is_some_and(|field| field.isFirstResponder())
+    {
+        return true;
+    }
+    for subview in root.subviews().iter() {
+        if has_focused_ime_in(&subview) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cancels and detaches any active `CustomImeField` in `root`'s UIView subtree.
+pub(crate) fn cancel_ime_in(root: &UIView) {
+    if let Some(view) = root.downcast_ref::<NshView>()
+        && let Some(field) = view.ivars().ime_field.borrow_mut().take()
+    {
+        field.detach();
+    }
+    for subview in root.subviews().iter() {
+        cancel_ime_in(&subview);
+    }
+}
+
+/// Cancels active custom IME compositions in `root`'s UIView subtree without
+/// detaching proxies (used on app/scene deactivation).
+pub(crate) fn cancel_ime_composition_in(root: &UIView) {
+    if let Some(view) = root.downcast_ref::<NshView>()
+        && let Some(field) = view.ivars().ime_field.borrow().clone()
+    {
+        field.cancel_composition();
+    }
+    for subview in root.subviews().iter() {
+        cancel_ime_composition_in(&subview);
+    }
+}
+
+impl NshView {
     /// The value an `increment` / `decrement` led to, when it arrives after
     /// VoiceOver read the element's value (the action is answered on the
     /// engine thread, so it usually does): VoiceOver reads the value right

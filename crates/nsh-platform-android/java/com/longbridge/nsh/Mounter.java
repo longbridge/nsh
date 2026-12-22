@@ -592,6 +592,7 @@ final class Mounter {
                     int id = b.getInt();
                     long mask = (b.getInt() & 0xffffffffL) | ((long) b.getInt() << 32);
                     long high = (b.getInt() & 0xffffffffL) | ((long) b.getInt() << 32);
+                    boolean hadTextInput = wants(id, Native.TEXT_INPUT);
                     if (high != 0) eventsHigh.put(id, high);
                     else eventsHigh.delete(id);
                     long touch = 1L << Native.TOUCH;
@@ -602,6 +603,10 @@ final class Mounter {
                     if (v instanceof Box) {
                         ((Box) v).events = mask;
                         v.setClickable((mask & (1L << Native.PRESS)) != 0);
+                        boolean nowTextInput = wants(id, Native.TEXT_INPUT);
+                        if (hadTextInput != nowTextInput) {
+                            ((Box) v).textInputEventsChanged(nowTextInput);
+                        }
                     }
                     if (v instanceof ScrollBox) {
                         ((ScrollBox) v).events = mask;
