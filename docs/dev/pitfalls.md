@@ -966,6 +966,10 @@ Things that were found the hard way. Read the section of the area you change bef
   the first stop on screen (`ArrowEntry`, #2361). An embedded `NshView` can have host views beside it and host scroll
   views around it, which Android's handling of an unconsumed arrow reaches (`focusSearch` from `NshView`, a host
   `ScrollView`'s `arrowScroll`): `KeyDispatch.elsewhere` asks the same and leaves such an arrow to the host.
+- **An arrow key skips a text field between wide controls.** Android's directional search measures each view it could
+  go to by `getFocusedRect`, and `TextView` answers with its caret, a few pixels at one side, focused or not: a control
+  beyond the field, centred under the one the key leaves, comes out nearer. `InputBox`'s field answers with its bounds
+  until it has the focus. `nsh test`'s keys do not run that search; `tests/embedding-focus/run.py` checks it.
 - **Android, a GPU view's `TextureView` window, replaced**: Android destroys a `TextureView`'s `SurfaceTexture` when
   the app goes to the background or the view leaves its window, and makes a new one when it shows. A hand-rolled render
   thread that kept the old window, or set the new one up on a stale surface, left half the screen black after the app
