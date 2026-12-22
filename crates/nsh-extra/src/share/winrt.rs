@@ -18,8 +18,8 @@
 //! - `ShareCanceled` answers dismissed.
 //! - `Destroyed` waits one grace tick so a racing completion/cancel wins.
 //! - Returning to the owner window after leaving (or staying after
-//!   `DataRequested`) settles the share; ten minutes away gives up as
-//!   dismissed.
+//!   `DataRequested`) settles the share; ten minutes away settles with the
+//!   fallback outcome (shared if a target was chosen, else dismissed).
 
 #[cfg(target_os = "windows")]
 pub(super) use self::platform::{available, show};
@@ -43,8 +43,8 @@ const BACK: u32 = 4;
 /// window (2 seconds).
 const STAYED: u32 = 8;
 
-/// Watchdog ticks after which a share the user never returned to answers
-/// dismissed (10 minutes, matching macOS).
+/// Watchdog ticks after which a share the user never returned to settles
+/// with [`WatchState::fallback_outcome`] (10 minutes, matching macOS).
 const GIVE_UP: u32 = (10 * 60 * 1000 / WATCH_MS) as u32;
 
 /// Whether a shared URL uses `DataPackage::SetWebLink` or `SetApplicationLink`.
@@ -217,7 +217,7 @@ impl WatchState {
             self.back = 0;
         }
         if self.looks >= GIVE_UP {
-            return Some(Ok(ShareOutcome::dismissed()));
+            return Some(Ok(self.fallback_outcome()));
         }
         None
     }
@@ -318,9 +318,27 @@ mod platform {
     }
 
     nsh_core::pooled_thread_local! {
-        /// Each engine's open share (UI thread). Answered entries are swept
-        /// when the next share opens so WinRT handlers never stack on a window.
+        /// Each engine's open share (UI thread). Entries are detached on the
+        /// UI thread when their share settles (and swept if a newer share
+        /// replaces them) so WinRT handlers never stack on a window.
         static SHOWING: RefCell<HashMap<Option<EngineId>, Showing>> = RefCell::new(HashMap::new());
+    }
+
+    /// Removes `owner`'s `SHOWING` entry if it still belongs to `reply_id`,
+    /// dropping it outside the `RefCell` borrow so WinRT handler removal
+    /// cannot re-enter `SHOWING`.
+    fn detach_showing(owner: Option<EngineId>, reply_id: u64) {
+        let entry = SHOWING.with_borrow_mut(|showing| {
+            if showing
+                .get(&owner)
+                .is_some_and(|entry| entry.reply.0.id == reply_id)
+            {
+                showing.remove(&owner)
+            } else {
+                None
+            }
+        });
+        drop(entry);
     }
 
     /// Whether this surface can show Windows' share sheet.
@@ -351,11 +369,20 @@ mod platform {
         if reply.is_answered() {
             return;
         }
+        let owner = reply.0.owner;
+        let reply_id = reply.0.id;
         let task = reply.clone();
-        if let Err(error) = run_on_main_thread(move || show_on_ui(sheet, files, task)).await {
-            reply.send(Err(ShareError::failed(format!(
-                "share: the share sheet cannot be shown: {error}"
-            ))));
+        match run_on_main_thread(move || show_on_ui(sheet, files, task)).await {
+            Ok(Some(done)) => {
+                let _ = done.await;
+                let _ = run_on_main_thread(move || detach_showing(owner, reply_id)).await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                reply.send(Err(ShareError::failed(format!(
+                    "share: the share sheet cannot be shown: {error}"
+                ))));
+            }
         }
     }
 
@@ -564,15 +591,19 @@ mod platform {
         Ok(())
     }
 
-    fn show_on_ui(sheet: ShareSheet, files: Vec<AgileReference<IStorageItem>>, reply: Reply) {
+    fn show_on_ui(
+        sheet: ShareSheet,
+        files: Vec<AgileReference<IStorageItem>>,
+        reply: Reply,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
         if reply.is_answered() {
-            return;
+            return None;
         }
         if !DataTransferManager::IsSupported().unwrap_or(false) {
             reply.send(Err(ShareError::unavailable(
                 "this system has no share sheet",
             )));
-            return;
+            return None;
         }
         if nsh_platform_windows::element_bounds(ROOT_ID).is_none()
             && nsh_platform_windows::presenting_window().is_none()
@@ -580,7 +611,7 @@ mod platform {
             reply.send(Err(ShareError::unavailable(
                 "this surface shows no share sheet",
             )));
-            return;
+            return None;
         }
         let hwnd = sheet
             .anchor
@@ -591,7 +622,7 @@ mod platform {
             reply.send(Err(ShareError::failed(
                 "share: the surface is in no visible window",
             )));
-            return;
+            return None;
         };
         let owner = reply.0.owner;
         let hwnd_raw = hwnd.0 as isize;
@@ -621,7 +652,7 @@ mod platform {
                     reply.send(Err(ShareError::failed(format!(
                         "share: cannot access the share sheet: {error}"
                     ))));
-                    return;
+                    return None;
                 }
             };
         // SAFETY: `hwnd` is a visible top-level window returned by this surface.
@@ -631,7 +662,7 @@ mod platform {
                 reply.send(Err(ShareError::failed(format!(
                     "share: cannot access the share sheet: {error}"
                 ))));
-                return;
+                return None;
             }
         };
 
@@ -672,7 +703,7 @@ mod platform {
                 reply.send(Err(ShareError::failed(format!(
                     "share: cannot prepare the share sheet: {error}"
                 ))));
-                return;
+                return None;
             }
         }
 
@@ -706,26 +737,25 @@ mod platform {
         // SAFETY: `hwnd` is a visible top-level window returned by this
         // surface, and no `SHOWING` borrow is held across this call.
         if let Err(error) = unsafe { interop.ShowShareUIForWindow(hwnd) } {
-            let failed = SHOWING.with_borrow_mut(|map| {
-                if map
-                    .get(&owner)
-                    .is_some_and(|entry| entry.reply.0.id == reply_id)
-                {
-                    map.remove(&owner)
-                } else {
-                    None
-                }
-            });
-            drop(failed);
+            detach_showing(owner, reply_id);
             reply.send(Err(ShareError::failed(format!(
                 "share: cannot open the share sheet: {error}"
             ))));
-            return;
+            return None;
         }
-        watch(hwnd_raw, state, reply);
+        if reply.is_answered() {
+            detach_showing(owner, reply_id);
+            return None;
+        }
+        watch(hwnd_raw, state, reply)
     }
 
-    fn watch(hwnd_raw: isize, state: Arc<Mutex<WatchState>>, reply: Reply) {
+    fn watch(
+        hwnd_raw: isize,
+        state: Arc<Mutex<WatchState>>,
+        reply: Reply,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("nsh-share-watch".into())
             .spawn(move || {
@@ -733,6 +763,7 @@ mod platform {
                 loop {
                     std::thread::sleep(Duration::from_millis(WATCH_MS));
                     if reply.is_answered() {
+                        let _ = done_tx.send(());
                         return;
                     }
                     // SAFETY: plain queries; a destroyed window returns false or null.
@@ -748,12 +779,17 @@ mod platform {
                         .tick(alive, foreground_is_owner);
                     if let Some(outcome) = outcome {
                         reply.send(outcome);
+                        let _ = done_tx.send(());
                         return;
                     }
                 }
             });
-        if let Err(error) = spawned {
-            log::warn!("share: cannot watch the share sheet: {error}");
+        match spawned {
+            Ok(_) => Some(done_rx),
+            Err(error) => {
+                log::warn!("share: cannot watch the share sheet: {error}");
+                None
+            }
         }
     }
 }
@@ -944,6 +980,19 @@ mod tests {
         for _ in 0..GIVE_UP - 1 {
             assert_eq!(away.tick(true, false), None);
         }
-        assert_eq!(away.tick(true, false), Some(Ok(ShareOutcome::dismissed())));
+        assert_eq!(
+            away.tick(true, false),
+            Some(Ok(ShareOutcome::shared(Some("Mail".into()))))
+        );
+
+        let mut away_without_target = WatchState::default();
+        away_without_target.mark_data_requested();
+        for _ in 0..GIVE_UP - 1 {
+            assert_eq!(away_without_target.tick(true, false), None);
+        }
+        assert_eq!(
+            away_without_target.tick(true, false),
+            Some(Ok(ShareOutcome::dismissed()))
+        );
     }
 }
