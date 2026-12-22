@@ -146,6 +146,9 @@ final class Native {
     /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
     static native void trimCaches();
 
+    /** Drops the decoded images of extensions ({@code asset:/ext/…}), those in use too (UI thread). */
+    static native void forgetExtensionImages();
+
     /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
      * not on disk), each in a directory named by its id.

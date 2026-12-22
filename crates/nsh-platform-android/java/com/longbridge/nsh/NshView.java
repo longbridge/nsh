@@ -187,6 +187,8 @@ public class NshView extends FrameLayout {
     private volatile String assetApk;
     /** Directories holding the files of the running app's extensions ({@code ext/<id>/…}), beside the app's; or null. */
     private volatile File[] extensionAssets;
+    /** The same of the extensions the app installed while it runs, which come first; or null. */
+    private volatile File[] installedExtensionAssets;
     private TextView status;
     private View errorView;
 
@@ -513,7 +515,7 @@ public class NshView extends FrameLayout {
             String app = readText(new File(file.getParentFile(), "app.json"));
             assetHttp = null;
             assetApk = null;
-            extensionAssets = null;
+            extensionAssets = installedExtensionAssets = null;
             assetDir = new File(file.getParentFile(), "assets");
             Native.load(handle, code, false, map, capabilities, app, null, null);
             return true;
@@ -547,7 +549,7 @@ public class NshView extends FrameLayout {
             assetHttp = null;
             assetDir = null;
             assetApk = dir + "/assets/";
-            extensionAssets = null;
+            extensionAssets = installedExtensionAssets = null;
             String extensions = null;
             try {
                 if (updater != null) extensions = shippedExtensions(dir);
@@ -574,7 +576,7 @@ public class NshView extends FrameLayout {
         assetHttp = null;
         assetDir = null;
         assetApk = dir + "/assets/";
-        extensionAssets = null;
+        extensionAssets = installedExtensionAssets = null;
         Native.runRust(handle);
     }
 
@@ -591,15 +593,38 @@ public class NshView extends FrameLayout {
 
     /** Called by {@code Native.load} before an app with extensions starts: where their files are. */
     void useExtensionAssets(String[] dirs) {
+        extensionAssets = files(dirs);
+    }
+
+    /**
+     * {@link #useExtensionAssets} for all the extensions the app has installed while it runs
+     * ({@code MountSink::installed_extension_assets}, the engine thread): an upgraded one's images are read again.
+     */
+    @SuppressWarnings("unused") // by native code
+    void useInstalledExtensionAssets(String[] dirs) {
+        installedExtensionAssets = files(dirs);
+        // Ahead of the mounts of the turn that installed it, which are posted after.
+        toUi(() -> {
+            Images.clearCaches();
+            Native.forgetExtensionImages();
+        });
+    }
+
+    private static File[] files(String[] dirs) {
         File[] files = new File[dirs.length];
         for (int i = 0; i < dirs.length; i++) files[i] = new File(dirs[i]);
-        extensionAssets = files;
+        return files;
     }
 
     /** The file of an extension at {@code path} of the assets, or null: the app's own. */
     private File extensionAsset(String path) {
-        File[] dirs = extensionAssets;
-        if (dirs == null || !path.startsWith("ext/")) return null;
+        if (!path.startsWith("ext/")) return null;
+        File installed = find(installedExtensionAssets, path);
+        return installed != null ? installed : find(extensionAssets, path);
+    }
+
+    private static File find(File[] dirs, String path) {
+        if (dirs == null) return null;
         for (File dir : dirs) {
             File file = new File(dir, path);
             if (file.isFile()) return file;
@@ -647,7 +672,7 @@ public class NshView extends FrameLayout {
     void usePackageAssets(String dir) {
         assetHttp = null;
         assetApk = null;
-        extensionAssets = null;
+        extensionAssets = installedExtensionAssets = null;
         assetDir = new File(dir);
     }
 
@@ -882,7 +907,7 @@ public class NshView extends FrameLayout {
         }
         assetDir = null;
         assetApk = null;
-        extensionAssets = null;
+        extensionAssets = installedExtensionAssets = null;
         return Native.connectDevServer(handle, url);
     }
 
@@ -1818,13 +1843,13 @@ public class NshView extends FrameLayout {
             String http = assetHttp;
             File dir = assetDir;
             String apk = assetApk;
-            if (http != null) return Net.readDevServer(http + path);
             File extension = extensionAsset(path);
             if (extension != null) {
                 try (InputStream in = new FileInputStream(extension)) {
                     return Net.readAll(in);
                 }
             }
+            if (http != null) return Net.readDevServer(http + path);
             if (dir != null) {
                 try (InputStream in = new FileInputStream(new File(dir, path))) {
                     return Net.readAll(in);
@@ -1851,10 +1876,10 @@ public class NshView extends FrameLayout {
         File dir = assetDir;
         String apk = assetApk;
         File extension = extensionAsset(path);
-        if (http != null) {
-            player.setDataSource(getContext(), android.net.Uri.parse(http + path));
-        } else if (extension != null) {
+        if (extension != null) {
             player.setDataSource(extension.getPath());
+        } else if (http != null) {
+            player.setDataSource(getContext(), android.net.Uri.parse(http + path));
         } else if (dir != null) {
             player.setDataSource(new File(dir, path).getPath());
         } else if (apk != null) {

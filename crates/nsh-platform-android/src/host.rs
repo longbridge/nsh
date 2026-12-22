@@ -612,6 +612,14 @@ impl MountSink for Sink {
         });
     }
 
+    #[cfg(feature = "js")]
+    fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
+        with_env(|env| {
+            let dirs: Vec<_> = dirs.iter().map(|dir| dir.as_path()).collect();
+            crate::package::set_asset_dirs(env, &self.0, "useInstalledExtensionAssets", &dirs)
+        });
+    }
+
     #[cfg(feature = "dev")]
     fn hot_update_failed(&self) {
         if let Some(dev) = self.0.dev.lock().ok().as_ref().and_then(|d| d.as_ref()) {
