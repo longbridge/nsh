@@ -114,6 +114,9 @@ jobs:
         if: steps.run.outputs.check == 'true'
         with:
           repository: longbridge/nsh-compat
+          # Pinned for this release branch: the commits after this one use
+          # APIs only `main` has (`nsh_js::surface`, the new `take_ops`).
+          ref: 57061b3e951405f1b7f1e815978bedee9ef0277a
           path: nsh-compat
 
       # QuickJS is C (bindgen needs libclang).
