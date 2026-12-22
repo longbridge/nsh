@@ -36,7 +36,7 @@ photos = ["dep:tokio"]
 # `Push`: remote notifications with any push service (iOS, Android with a
 # push service's binding).
 push = ["dep:tokio"]
-# `Share`: the system's share sheet (iOS, Android, macOS, the web).
+# `Share`: the system's share sheet (iOS, Android, macOS, Windows, the web).
 share = [
   "dep:tokio",
   "dep:url",
@@ -44,6 +44,9 @@ share = [
   "dep:dispatch2",
   "dep:objc2",
   "dep:nsh-platform-macos",
+  "dep:nsh-platform-windows",
+  "dep:windows",
+  "dep:windows-collections",
   "dep:wasm-bindgen",
   "dep:js-sys",
   # The sheet on iOS (`UIActivityViewController`).
@@ -99,14 +102,24 @@ objc2-core-location = { workspace = true, optional = true }
 nsh-platform-android.workspace = true
 ndk-context.workspace = true
 
-# Speech's recognizer on Windows: WinRT's dictation.
+# Share's sheet (`DataTransferManager`) and Speech's recognizer (dictation) on
+# Windows.
 [target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { workspace = true, optional = true }
+windows-collections = { workspace = true, optional = true }
 windows = { workspace = true, optional = true, features = [
+  "ApplicationModel_DataTransfer",
   "Foundation",
   "Foundation_Collections",
   "Globalization",
   "Media_Devices",
   "Media_SpeechRecognition",
+  "Storage",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_System_WinRT",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Speech's recognizer on the web: the browser's Web Speech API; Location's
