@@ -424,6 +424,17 @@ impl Mounter {
             }));
     }
 
+    /// Shows the texts `rasters` painted again out of sparse atlases
+    /// ([`crate::text::Rasters::take_moved`]) in their views, which let go
+    /// of the old atlases.
+    pub(crate) fn show_moved(&self, mut rasters: crate::text::Rasters) {
+        for (id, moved, from) in rasters.take_moved() {
+            if let Some(view) = self.get(id) {
+                view.show_moved(moved, from);
+            }
+        }
+    }
+
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
@@ -436,14 +447,10 @@ impl Mounter {
                 }
             }
         }
-        // Texts the batch left alone, painted again out of sparse atlases.
-        for (id, moved, from) in self.rasters.take_moved() {
-            if let Some(view) = self.get(id) {
-                view.show_moved(moved, from);
-            }
-        }
-        // Pictures of items the batch did not apply (their views gone).
-        self.rasters = crate::text::Rasters::default();
+        // Texts the batch left alone, painted again out of sparse atlases;
+        // the pictures of items it did not apply (their views gone) go.
+        let rasters = std::mem::take(&mut self.rasters);
+        self.show_moved(rasters);
         self.draw_shown();
         crate::view::compact_gone_leaves();
         self.deleting.clear();

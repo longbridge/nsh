@@ -5504,12 +5504,15 @@ expect Title blank lines: true true
 expect Label blank lines: /doc true /map.png true
 expect Literal entities: /&copy; /&#35;.png &amp;
 expect Paragraph indentation: 4 true
+expect Paragraph trailing whitespace: 1 true
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
+expect Heading whitespace: heading 2 true
 expect Multiline heading: 1 heading 2 true
 expect List item blocks: 1 heading blockquote codeBlock bulletList
 expect Adjacent lists: 2 1 5
 expect Code language: codeBlock a`b hello heading
+expect Code language whitespace: Objective C true two
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true

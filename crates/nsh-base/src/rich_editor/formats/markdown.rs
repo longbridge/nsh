@@ -2,9 +2,12 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
-//! Backticks in a code block's language are written as character references.
+//! Backticks and ASCII whitespace in a code block's language are written as
+//! character references.
 //! A character reference keeps the first space or tab on a paragraph
 //! line from turning its indentation into block syntax.
+//! A reference for the last space or tab keeps it from being trimmed
+//! or turning a soft break into a hard break.
 //! A URL in a link label keeps the enclosing link's destination and title.
 //! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
@@ -15,6 +18,7 @@
 //! controls in angle brackets.
 //! The writer escapes plain URLs and email addresses so they stay unlinked.
 //! When bold and italic start together, the longer run opens first.
+//! Headings use character references for leading and trailing spaces and tabs.
 //! Multiline headings use setext underlines where possible. A hard break
 //! at the end or in levels three to six reads back as a text newline.
 //! Adjacent lists of the same type use alternating markers so they
@@ -242,7 +246,7 @@ impl DocFormat for MarkdownFormat {
     fn is_lossless_for(&self, schema: &Schema) -> bool {
         // Underlines, custom nodes and attributes beyond those mapped have
         // no Markdown syntax; a schema without any of them still loses
-        // empty paragraphs and trailing whitespace, which Markdown
+        // empty paragraphs and whitespace-only lines, which Markdown
         // collapses, so no schema is lossless.
         let _ = schema;
         false
@@ -913,18 +917,32 @@ impl Writer<'_> {
             let mut title = self.inline(node.content(), Some(level));
             // ATX headings end at the first line break. Setext headings
             // can span lines and express the first two levels.
-            if level <= 2 && title.contains('\n') {
+            let setext = level <= 2 && title.contains('\n');
+            if !setext {
+                // A final run of hashes after a space or tab closes an ATX
+                // heading. Escaping the first hash keeps the whole run as text.
+                let end = title.trim_end_matches([' ', '\t']);
+                let before = end.trim_end_matches('#');
+                if before.len() < end.len() && before.ends_with([' ', '\t']) {
+                    title.insert(before.len(), '\\');
+                }
+            }
+            // Both forms trim whitespace. Protect just the outermost
+            // space or tab after the inline writer has closed the marks.
+            for (space, reference) in [(' ', "&#32;"), ('\t', "&#9;")] {
+                if title.starts_with(space) {
+                    title.replace_range(..1, reference);
+                }
+                if title.ends_with(space) {
+                    title.replace_range(title.len() - 1.., reference);
+                }
+            }
+            if setext {
                 title.push_str(if level == 1 { "\n===" } else { "\n---" });
-                return title;
+                title
+            } else {
+                format!("{} {title}", "#".repeat(level as usize))
             }
-            // A final run of hashes after a space or tab closes an ATX
-            // heading. Escaping the first hash keeps the whole run as text.
-            let end = title.trim_end_matches([' ', '\t']);
-            let before = end.trim_end_matches('#');
-            if before.len() < end.len() && before.ends_with([' ', '\t']) {
-                title.insert(before.len(), '\\');
-            }
-            format!("{} {title}", "#".repeat(level as usize))
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
         } else if name == n.code_block {
@@ -1127,11 +1145,12 @@ impl Writer<'_> {
                     code_span(text)
                 } else {
                     // Keep the reference outside any opening marks, like
-                    // the spaces below. Leave a blank line alone.
+                    // the spaces below. A blank last line after a break
+                    // needs its indentation too, unlike a blank paragraph.
                     let (text, line_start) = if line_start
                         && heading_level.is_none()
-                        && let Some(reference) = text.chars().next().and_then(indent_reference)
-                        && (i + 1 < block.child_count()
+                        && let Some(reference) = text.chars().next().and_then(space_reference)
+                        && (block.child_count() > 1
                             || !text.trim_start_matches([' ', '\t']).is_empty())
                     {
                         out.push_str(reference);
@@ -1170,6 +1189,11 @@ impl Writer<'_> {
             } else {
                 String::new()
             };
+            // A soft break can start the next run after trailing spaces
+            // have moved outside the previous run's closing marks.
+            if i > 0 && heading_level.is_none() && content.starts_with(['\r', '\n']) {
+                escape_trailing_space(&mut out);
+            }
             if keep < marks.len() {
                 // Keep an internal space inside the reopened run. Only
                 // the first character has to touch the delimiter.
@@ -1212,6 +1236,10 @@ impl Writer<'_> {
             out.push_str(&self.close(&mark));
         }
         out.push_str(&ws);
+        // Keep the reference outside the marks. Leave blank paragraphs alone.
+        if !ws.is_empty() && trimmed != 0 && heading_level.is_none() {
+            escape_trailing_space(&mut out);
+        }
         out
     }
 
@@ -1336,7 +1364,7 @@ fn heading_needs_references(text: &str, level: u64) -> bool {
 /// splits off the language before decoding escapes and references, so
 /// keep whitespace in that token and protect literal escapes too.
 fn code_language(lang: &str) -> Cow<'_, str> {
-    if !lang.contains('`') {
+    if !lang.bytes().any(|b| b == b'`' || b.is_ascii_whitespace()) {
         return Cow::Borrowed(lang);
     }
     let mut out = String::with_capacity(lang.len() + 4);
@@ -1386,13 +1414,21 @@ fn starts_character_reference(rest: &str) -> bool {
 
 const LINE_FEED_REFERENCE: &str = "&#10;";
 
-/// A reference at the start of a paragraph line keeps its indentation
-/// from starting a code block or exposing a block marker.
-fn indent_reference(c: char) -> Option<&'static str> {
+/// A reference protects whitespace at either end of a paragraph line.
+fn space_reference(c: char) -> Option<&'static str> {
     match c {
         ' ' => Some("&#32;"),
         '\t' => Some("&#9;"),
         _ => None,
+    }
+}
+
+/// Only the last space or tab needs a reference. The rest are then
+/// ordinary text, even before a soft break.
+fn escape_trailing_space(out: &mut String) {
+    if let Some(reference) = out.chars().next_back().and_then(space_reference) {
+        out.pop();
+        out.push_str(reference);
     }
 }
 
@@ -1521,7 +1557,7 @@ fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
             // The writer handles the initial indentation before opening
             // marks. A soft break can start another line within this node.
             if i > 0
-                && let Some(reference) = indent_reference(c)
+                && let Some(reference) = space_reference(c)
             {
                 out.push_str(reference);
                 line_start = false;
@@ -1548,6 +1584,7 @@ fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
             }
         }
         match c {
+            '\r' | '\n' if !in_label => escape_trailing_space(&mut out),
             c if inline_special(c) => out.push('\\'),
             '&' if chars
                 .get(i + 1)
@@ -1681,6 +1718,43 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_in_code_languages_stays_in_one_token() {
+        for (encoded, lang) in [
+            ("Objective&#32;C", "Objective C"),
+            ("&#9;one&#9;two&#32;", "\tone\ttwo "),
+            ("&#32;", " "),
+            ("a&#12;b", "a\x0cb"),
+            ("a&#92;*&#32;&#38;copy;", "a\\* &copy;"),
+        ] {
+            let md = format!("```{encoded}\nhello\n```\n");
+            let (doc, out) = round_trip(&md);
+            assert_eq!(
+                doc.child(0).attrs().get("language"),
+                Some(&Value::from(lang))
+            );
+            assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn line_endings_in_code_languages_stay_out_of_the_code() {
+        for (encoded, lang) in [
+            ("a&#10;b", "a\nb"),
+            ("a&#13;b", "a\rb"),
+            ("a&#13;&#10;b", "a\r\nb"),
+        ] {
+            let md = format!("~~~{encoded}\nhello\n~~~\n\n# After\n");
+            let (doc, _) = round_trip(&md);
+            assert_eq!(
+                doc.child(0).attrs().get("language"),
+                Some(&Value::from(lang))
+            );
+            assert_eq!(doc.child(0).text_content(), "hello");
+            assert_eq!(doc.child(1).ty().name(), "heading");
+        }
+    }
+
+    #[test]
     fn multiline_headings_keep_their_level_and_content() {
         for md in [
             "First\nsecond\nthird\n===\n",
@@ -1733,6 +1807,32 @@ mod tests {
     }
 
     #[test]
+    fn headings_keep_leading_and_trailing_whitespace() {
+        for md in [
+            "# &#32;# Plan\n",
+            "## Plan&#9;\n",
+            "### &#9;  Plan  &#32;\n",
+            "#### &#32;**Plan**&#9;\n",
+            "##### &#9;[Plan](/plan)&#32;\n",
+            "###### &#32;\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
+    fn multiline_headings_keep_leading_and_trailing_whitespace() {
+        for md in [
+            "&#32;First\\\nsecond&#9;\n===\n",
+            "### &#32;First&#10;second&#9;\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+        let (_, out) = round_trip("> &#9;**First**\n> second&#32;\n> ---\n");
+        assert_eq!(out, "> ## &#9;**First**&#10;second&#32;\n");
+    }
+
+    #[test]
     fn headings_keep_literal_trailing_hashes() {
         for (md, expected) in [
             ("# Version \\#\n", "# Version \\#\n"),
@@ -1752,10 +1852,8 @@ mod tests {
 
     #[test]
     fn heading_hashes_before_trailing_whitespace_are_escaped() {
-        let schema = starter::schema();
-        let f = MarkdownFormat::default();
-        let doc = f.parse(&schema, "# Version &#35;&#32;&#9;\n").unwrap();
-        assert_eq!(f.serialize(&doc).unwrap(), "# Version \\# \t\n");
+        let (_, out) = round_trip("# Version &#35;&#32;&#9;\n");
+        assert_eq!(out, "# Version \\# &#9;\n");
     }
 
     #[test]
@@ -2456,6 +2554,63 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_trailing_whitespace_round_trips() {
+        for md in [
+            "text&#32;\n",
+            "text &#32;\n",
+            "text\t&#9;\n",
+            "&#32;text&#32;\n",
+            "**bold**&#32;\n",
+            "first\\\n&#32; &#9;\n",
+            "> quote&#9;\n",
+            "- item &#32;\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_keeps_soft_breaks() {
+        for md in [
+            "first &#32;\nsecond",
+            "first&#9;\nsecond",
+            "first &#32;\rsecond",
+            "first &#32;\r\nsecond",
+            "**first &#32;\nsecond**",
+            "> first &#32;\n> second",
+            "- first &#32;\n  second",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_in_copied_inline_content() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let bold = schema.mark("bold", None).unwrap();
+        let fragment = Fragment::from(vec![
+            schema.text("first  ", vec![bold]),
+            schema.text("\nsecond\t", Vec::new()),
+        ]);
+        let md = f.serialize_fragment(&fragment);
+        assert_eq!(md, "**first** &#32;\nsecond&#9;");
+        let blocks = f.parse_fragment(&schema, &md).unwrap();
+        assert_eq!(blocks.child(0).text_content(), "first  \nsecond\t");
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_leaves_hard_breaks_and_code_alone() {
+        for md in [
+            "first  \\\nsecond\n",
+            "`first  \nsecond`\n",
+            "```rs\nfirst  \nsecond\t\n```\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
     fn whitespace_moves_outside_marks() {
         let schema = starter::schema();
         let bold = schema.mark("bold", None).unwrap();
@@ -2534,7 +2689,7 @@ mod tests {
                     schema.text(" ", vec![bold.clone()]),
                 ]
             ),
-            "*foo* \n"
+            "*foo*&#32;\n"
         );
 
         // 2. Whitespace-only marked text before another marked node opens cleanly on text.
