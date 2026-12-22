@@ -3737,18 +3737,42 @@ impl NshView {
         self.ns().layer()
     }
 
-    /// Its content layer, made but never drawn, does not draw in the next
-    /// commit: it is out of sight, and draws when it shows
+    /// Drops an out-of-sight stale text layer's outdated picture (`contents`),
+    /// or cancels a pending first draw on a non-text content layer
     /// ([`crate::mount::Mounter::revisit`]).
-    pub(crate) fn skip_first_draw(&self) {
-        if let Some((layer, _)) = self.ivars().content.borrow().as_deref()
-            && layer.needsDisplay()
-            // SAFETY: only whether it has contents is read.
-            && unsafe { layer.contents() }.is_none()
-        {
-            // Setting `contents` takes back `setNeedsDisplay`.
-            // SAFETY: no contents is a valid `contents`.
-            unsafe { layer.setContents(None) };
+    ///
+    /// Text content layers use `kCAGravityBottomLeft` (unscaled, pinned to the
+    /// visual top left) and leave `masksToBounds` off unless the view clips
+    /// (#5335, #5341). Keeping an outdated bitmap on a deferred text lets a previously
+    /// taller or wider picture protrude past a resized box into the viewport,
+    /// and keeps pinning its shared atlas or pooled `IOSurface`.
+    pub(crate) fn drop_stale_content(&self) {
+        let is_text = self.kind() == ViewKind::Text || self.state().text.is_some();
+        if let Some((layer, _)) = self.ivars().content.borrow().as_deref() {
+            if is_text {
+                // SAFETY: reading `contents` and clearing it drops any outdated
+                // bitmap / `IOSurface` and also takes back any pending
+                // `setNeedsDisplay` so Core Animation does not draw while
+                // waiting out of sight.
+                if layer.needsDisplay() || unsafe { layer.contents() }.is_some() {
+                    unsafe { layer.setContents(None) };
+                }
+                // It shows no atlas place any more: what Core Animation draws
+                // into it later is all of its picture (#5097).
+                if layer.contentsRect() != crate::text::UNIT_RECT {
+                    layer.setContentsRect(crate::text::UNIT_RECT);
+                }
+            } else if layer.needsDisplay()
+                // SAFETY: only whether it has contents is read.
+                && unsafe { layer.contents() }.is_none()
+            {
+                // Setting `contents` takes back `setNeedsDisplay`.
+                // SAFETY: no contents is a valid `contents`.
+                unsafe { layer.setContents(None) };
+            }
+        }
+        if is_text {
+            self.ivars().rastered.set(false);
         }
     }
 
@@ -3925,6 +3949,7 @@ impl NshView {
         }
         match top.ivars().upgrade_surface() {
             Some(surface) => {
+                self.drop_stale_content();
                 self.set_stale(true);
                 surface.draw_when_shown(self.clone());
             }
@@ -4042,6 +4067,7 @@ impl NshView {
         if crate::canvas::tiles::update(self, true) {
             return;
         }
+        let stale = self.is_stale();
         let update = |layer: &CALayer, clear_painted: bool| {
             let factor = content_density(scale, zoom, layer.bounds().size);
             if layer.contentsScale() != factor {
@@ -4049,7 +4075,9 @@ impl NshView {
                     self.clear_canvas_painted();
                 }
                 layer.setContentsScale(factor);
-                layer.setNeedsDisplay();
+                if !stale {
+                    layer.setNeedsDisplay();
+                }
             }
         };
         if let Some((layer, _)) = self.ivars().content.borrow().as_deref() {

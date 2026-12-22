@@ -195,9 +195,11 @@ impl Mounter {
             // to a later one: only a text's first drawing may show it.
             crate::text::drop_raster(view);
         } else {
-            // Drawn when it shows, if ever: no picture waits for it.
+            // Drawn when it shows, if ever: no pending raster waits for it,
+            // and a stale text drops its old picture so an unscaled
+            // `kCAGravityBottomLeft` bitmap cannot protrude past a resized box.
             crate::text::drop_raster(view);
-            view.skip_first_draw();
+            view.drop_stale_content();
             if view.set_stale(true) {
                 self.stale.borrow_mut().push(view.clone());
             }

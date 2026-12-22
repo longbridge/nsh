@@ -444,10 +444,15 @@ mod macos {
         CHANGED.store(true, Ordering::SeqCst);
         until("the change", || value(&label).as_deref() == Some("Trades"));
         spin(0.2);
-        assert_eq!(picture(&label), before, "the text was drawn while hidden");
+        assert!(
+            !drawn(&label),
+            "stale hidden text drops its old picture and does not draw while hidden"
+        );
 
         root.setHidden(false);
-        until("the new text's drawing", || picture(&label) != before);
+        until("the new text's drawing", || {
+            drawn(&label) && picture(&label) != before
+        });
 
         app.stop();
         window.close();
@@ -487,11 +492,16 @@ mod macos {
         // The text beside, always shown, draws the change once it is mounted.
         until("the change", || picture(&beside) != beside_before);
         spin(0.2);
-        assert_eq!(picture(&label), before, "the text was drawn while hidden");
+        assert!(
+            !drawn(&label),
+            "stale hidden text drops its old picture and does not draw while hidden"
+        );
 
         INVISIBLE.store(false, Ordering::SeqCst);
         until("the view shown", || !page.isHidden());
-        until("the new text's drawing", || picture(&label) != before);
+        until("the new text's drawing", || {
+            drawn(&label) && picture(&label) != before
+        });
 
         app.stop();
         window.close();
