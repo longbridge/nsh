@@ -176,7 +176,7 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 | `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS、Android、Windows 和 Web |
 | `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片 |
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
-| `share` | `Share` | 在 iOS、Android、macOS 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
+| `share` | `Share` | 在 iOS、Android、macOS、Windows 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
 
 ### Camera
@@ -353,7 +353,7 @@ function closeConversation(threadId: string) {
 
 ### Share
 
-`Share` 把文本、链接或本地文件交给系统的分享面板，由用户继续发送：发给另一个应用、消息、邮件、AirDrop 或存成文件。iOS 上是 `UIActivityViewController`，Android 上是 `Intent.ACTION_SEND` 的选择器，macOS 上是分享菜单（`NSSharingServicePicker`），浏览器里是 `navigator.share`。
+`Share` 把文本、链接或本地文件交给系统的分享面板，由用户继续发送：发给另一个应用、消息、邮件、AirDrop 或存成文件。iOS 上是 `UIActivityViewController`，Android 上是 `Intent.ACTION_SEND` 的选择器，macOS 上是分享菜单（`NSSharingServicePicker`），Windows 上是系统分享面板（`DataTransferManager`），浏览器里是 `navigator.share`。
 
 ```sh
 nsh add nsh-extra --features share
@@ -407,11 +407,11 @@ function ShareButton(props: { trip: string }) {
 }
 ```
 
-- `show` 以用户的操作 resolve：`"shared"`，带上用户分享到的 `target`（iOS 上是 activity type，Android 上是应用的包名，macOS 上是服务的标题，平台不告诉时为 `null`）；或 `"dismissed"`，表示用户关掉了面板。关掉面板是用户的回答，不是失败。`"shared"` 的含义以平台能知道的为准：iOS 上目标已完成分享（取消的邮件为 `"dismissed"`）；macOS 上服务报告已完成，或服务没有报告结果而用户回到了弹出菜单的窗口（拷贝、加入列表之后，邮件草稿仍开着时也算），服务报告取消、或没有报告且用户十分钟内没有回来时为 `"dismissed"`；Android 上用户选了一个应用，Android 不告诉该应用之后做了什么；Web 上 `navigator.share` 已 resolve。
+- `show` 以用户的操作 resolve：`"shared"`，带上用户分享到的 `target`（iOS 上是 activity type，Android 上是应用的包名，macOS 上是服务的标题，Windows 上是所选应用的名称或 `AppUserModelId`，平台不告诉时为 `null`）；或 `"dismissed"`，表示用户关掉了面板。关掉面板是用户的回答，不是失败。`"shared"` 的含义以平台能知道的为准：iOS 上目标已完成分享（取消的邮件为 `"dismissed"`）；macOS 上服务报告已完成，或服务没有报告结果而用户回到了弹出菜单的窗口（拷贝、加入列表之后，邮件草稿仍开着时也算），服务报告取消、或没有报告且用户十分钟内没有回来时为 `"dismissed"`；Windows 上系统报告已完成，或用户选了目标后回到窗口（或窗口已关闭），取消、关闭面板或十分钟内没有回来时为 `"dismissed"`；Android 上用户选了一个应用，Android 不告诉该应用之后做了什么；Web 上 `navigator.share` 已 resolve。
 - `show` 在以下情况 reject：`text`、`url`、`files` 一个都没有（空文本视同没有），或 URL 解析不了、会运行代码（`javascript:`）、指向本地文件（`file:`；请用 `files` 分享）时为 `TypeError`；超过 100 个文件、文本或标题超过 1 MiB、URL 超过 16 KiB 时为 `RangeError`；`capabilities.fs.read` 没有授予的文件为 `ERR_ACCESS_DENIED`，不存在的文件为 `ENOENT`，文件夹为 `EISDIR`；没有分享面板的地方，或平台不分享的内容（Android 应用自有存储之外的文件、浏览器里的文件、浏览器在此不允许分享或仍在显示之前那次分享的面板）为 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。
-- 面板打开时再调用 `show`，之前的 promise 立即 resolve 为 `"dismissed"`。iOS 和 macOS 上新面板取代旧面板；Android 和 Web 上旧面板留到用户关掉为止，旧面板打开期间浏览器拒绝新的分享。
+- 面板打开时再调用 `show`，之前的 promise 立即 resolve 为 `"dismissed"`。iOS、macOS 和 Windows 上新面板取代旧面板；Android 和 Web 上旧面板留到用户关掉为止，旧面板打开期间浏览器拒绝新的分享。
 - iPad 和 macOS 上面板是 popover：把打开它的视图（分享按钮，可以在页面、标题栏、对话框或另一个窗口里）交给 `anchor`，没有时显示在窗口中央。
-- 应用的能力授予了分享时，iOS、Android、macOS（AppKit 窗口）以及提供 `navigator.share` 且页面允许 `web-share` 的浏览器里 `available()` resolve 为 `true`；Windows、Linux、GPUI 窗口、终端应用，以及测试作答之前的无界面运行中为 `false`，此时 `show` 以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject，应用可以提供别的方式（比如复制链接）。
+- 应用的能力授予了分享时，iOS、Android、macOS（AppKit 窗口）、支持分享面板的 Windows 以及提供 `navigator.share` 且页面允许 `web-share` 的浏览器里 `available()` resolve 为 `true`；Linux、GPUI 窗口、终端应用，以及测试作答之前的无界面运行中为 `false`，此时 `show` 以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject，应用可以提供别的方式（比如复制链接）。
 - 声明了 `"capabilities"` 的应用用 [`"share": true`](./sandbox-and-capabilities.md#share) 授予 `Share`，分享的每个文件也要能被 `fs.read` 读取。没有授予时 `available()` resolve 为 `false`，`show` 以一个 `Error` reject，其 `code` 为 `"ERR_ACCESS_DENIED"`，`permission` 为 `"share"`。
 
 | 平台 | 分享面板 | 文件 |
@@ -419,6 +419,7 @@ function ShareButton(props: { trip: string }) {
 | iOS | `UIActivityViewController`；iPad 上是 popover | 应用能读的任何文件 |
 | Android | `ACTION_SEND` 的选择器（多个文件时 `ACTION_SEND_MULTIPLE`） | 应用自己存储中的文件（`process.dataDir`、缓存），以 `content:` URI 分享 |
 | macOS | 分享菜单 `NSSharingServicePicker` | 应用能读的任何文件 |
+| Windows | 分享面板 `DataTransferManager` | 应用能读的任何文件 |
 | Web | 浏览器提供的 `navigator.share`，且页面允许 `web-share` | 文本和链接 |
 
 这个 feature 不需要任何声明。iOS 上，应用说明了写入相册的理由时，面板才提供把图片存到“照片”：在 `ios.infoPlist` 中写 `NSPhotoLibraryAddUsageDescription`（[Info.plist 键与 entitlements](./packaging.md#infoplist-键与-entitlements)）。

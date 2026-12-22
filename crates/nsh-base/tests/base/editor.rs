@@ -3055,6 +3055,53 @@ fn a_new_text_restores_the_same_line_at_the_top_and_the_same_folds() {
     assert!(app.screen().texts().iter().all(|t| t.trim() != "beta 61"));
 }
 
+#[component]
+fn RestoreValueAfterRefCall() -> impl IntoElement {
+    let value = signal(SharedString::from("original text"));
+    let presses = signal(0);
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            editor()
+                .component_ref(&ed)
+                .value(move || value.get())
+                .h(px(120.0)),
+        )
+        .child(
+            view()
+                .test_id("restore-value")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || {
+                    let api = ed.api::<EditorApi>().expect("mounted editor");
+                    value.set("temporary text".into());
+                    api.set_folds(Vec::new());
+                    value.set("original text".into());
+                    presses.update(|count| *count += 1);
+                }),
+        )
+        .child(text(move || format!("Presses: {}", presses.get())))
+}
+
+#[test]
+fn a_value_set_back_after_a_ref_call_in_the_same_turn_is_displayed() {
+    let mut app = start_sized::<RestoreValueAfterRefCall>((), 400.0, 400.0);
+    app.wait_for("id:restore-value").unwrap();
+    for count in 1..=2 {
+        app.press("id:restore-value").unwrap();
+        let marker = format!("Presses: {count}");
+        app.wait_until(&marker, Duration::from_secs(5), |s| {
+            s.texts().iter().any(|text| text.trim() == marker)
+        })
+        .unwrap();
+        let texts = app.screen().texts();
+        assert!(
+            texts.iter().any(|text| text.trim() == "original text"),
+            "expected original text after press {count}, got {texts:?}"
+        );
+    }
+}
+
 /// A reveal the app asks for after the editor is rendered is the last
 /// request: it wins over the line at the top.
 #[test]

@@ -680,86 +680,93 @@ impl<M: TextEngine> Core<M> {
     /// growing content comes first (it is queued already), a scroll back
     /// goes before the view's content shrinks.
     pub(super) fn send_outer_scrolls(&mut self) {
-        let batch = self.batches;
         for view in std::mem::take(&mut self.outer_asked) {
-            let Some(node) = self.nodes.get_mut(view as usize) else {
-                continue;
-            };
-            let id = node.id;
-            let Some(scroll) = node.scroll.as_mut() else {
-                continue;
-            };
-            let Some(asked) = scroll.asked.take() else {
-                continue;
-            };
-            let horizontal = scroll.horizontal;
-            let content_item = scroll.content_item.filter(|&(b, _)| b == batch);
-            let bounds = scroll_bounds(&self.nodes[view as usize]);
-            let along = |v: f32| {
-                if horizontal {
-                    (Points(v), Points::ZERO)
-                } else {
-                    (Points::ZERO, Points(v))
-                }
-            };
-            // Emit relative compensation before any `ScrollTo` so mount order
-            // always matches issued sequence numbers: an instant `ScrollTo`
-            // absorbs `asked.by` into one clamped jump, while an animated
-            // `ScrollTo` starts from the compensated offset and lands at the
-            // clamped `to + asked.by`.
-            let (to, by) = match asked.to {
-                Some((to, animated)) => (
-                    Some((clamp_bounds(to + asked.by, bounds), animated)),
-                    if animated { asked.by } else { 0.0 },
-                ),
-                None => (None, asked.by),
-            };
-            if by != 0.0 {
-                let node = &mut self.nodes[view as usize];
-                match node.list.as_mut() {
-                    Some(own) => own.issue_scroll_by(by),
-                    None => issue(node.scroll.as_mut().expect("scroll"), PendingScroll::By(by)),
-                }
-                let (dx, dy) = along(by);
-                let item = MountItem::ScrollBy { id, dx, dy };
-                let before = (by < 0.0)
-                    .then_some(content_item)
-                    .flatten()
-                    .and_then(|(_, i)| {
-                        let start = i.max(self.after_mounted_scroll(id));
-                        let at = self.mount.get(start..)?.iter().position(
-                            |m| matches!(m, MountItem::ScrollContent { id: c, .. } if *c == id),
-                        )?;
-                        Some(start + at)
-                    });
-                match before {
-                    Some(at) => self.mount.insert(at, item),
-                    None => self.mount.push(item),
-                }
+            self.send_outer_scroll(view);
+        }
+    }
+
+    /// Sends what was asked of scroll view `view` so far in this commit
+    /// (nothing when nothing was). An app's own `ScrollTo` calls it first,
+    /// so the scrolls reach the output in the order the app asked them.
+    pub(super) fn send_outer_scroll(&mut self, view: Key) {
+        let batch = self.batches;
+        let Some(node) = self.nodes.get_mut(view as usize) else {
+            return;
+        };
+        let id = node.id;
+        let Some(scroll) = node.scroll.as_mut() else {
+            return;
+        };
+        let Some(asked) = scroll.asked.take() else {
+            return;
+        };
+        let horizontal = scroll.horizontal;
+        let content_item = scroll.content_item.filter(|&(b, _)| b == batch);
+        let bounds = scroll_bounds(&self.nodes[view as usize]);
+        let along = |v: f32| {
+            if horizontal {
+                (Points(v), Points::ZERO)
+            } else {
+                (Points::ZERO, Points(v))
             }
-            if let Some((to, animated)) = to {
-                let node = &mut self.nodes[view as usize];
-                match node.list.as_mut() {
-                    Some(own) => {
-                        if !animated {
-                            own.jump(to);
-                        }
-                        own.issue_scroll_to(to, animated);
-                    }
-                    None => issue(
-                        node.scroll.as_mut().expect("scroll"),
-                        PendingScroll::To {
-                            offset: to,
-                            animated,
-                        },
-                    ),
-                }
-                let (x, y) = along(to);
-                self.mount.push(MountItem::Command {
-                    id,
-                    command: Command::ScrollTo { x, y, animated },
+        };
+        // Emit relative compensation before any `ScrollTo` so mount order
+        // always matches issued sequence numbers: an instant `ScrollTo`
+        // absorbs `asked.by` into one clamped jump, while an animated
+        // `ScrollTo` starts from the compensated offset and lands at the
+        // clamped `to + asked.by`.
+        let (to, by) = match asked.to {
+            Some((to, animated)) => (
+                Some((clamp_bounds(to + asked.by, bounds), animated)),
+                if animated { asked.by } else { 0.0 },
+            ),
+            None => (None, asked.by),
+        };
+        if by != 0.0 {
+            let node = &mut self.nodes[view as usize];
+            match node.list.as_mut() {
+                Some(own) => own.issue_scroll_by(by),
+                None => issue(node.scroll.as_mut().expect("scroll"), PendingScroll::By(by)),
+            }
+            let (dx, dy) = along(by);
+            let item = MountItem::ScrollBy { id, dx, dy };
+            let before = (by < 0.0)
+                .then_some(content_item)
+                .flatten()
+                .and_then(|(_, i)| {
+                    let start = i.max(self.after_mounted_scroll(id));
+                    let at = self.mount.get(start..)?.iter().position(
+                        |m| matches!(m, MountItem::ScrollContent { id: c, .. } if *c == id),
+                    )?;
+                    Some(start + at)
                 });
+            match before {
+                Some(at) => self.mount.insert(at, item),
+                None => self.mount.push(item),
             }
+        }
+        if let Some((to, animated)) = to {
+            let node = &mut self.nodes[view as usize];
+            match node.list.as_mut() {
+                Some(own) => {
+                    if !animated {
+                        own.jump(to);
+                    }
+                    own.issue_scroll_to(to, animated);
+                }
+                None => issue(
+                    node.scroll.as_mut().expect("scroll"),
+                    PendingScroll::To {
+                        offset: to,
+                        animated,
+                    },
+                ),
+            }
+            let (x, y) = along(to);
+            self.mount.push(MountItem::Command {
+                id,
+                command: Command::ScrollTo { x, y, animated },
+            });
         }
     }
 

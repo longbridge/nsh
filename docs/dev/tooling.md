@@ -1042,8 +1042,10 @@ the header's back button (the bar button carrying the back chevron's mask); dial
 The system's appearance is the simulator's: the CLI switches it (`simctl ui appearance`) and restores it after the
 app; the screen keeps its device's size. Android (`nsh-platform-android`, feature `dev`; `TestAgent.java`;
 `nsh-cli/src/test_android.rs`): the CLI installs the host on the device `--device` or `ANDROID_SERIAL` names, else the
-first one `adb devices` lists (`android::device`), and starts it per
-`open` with the dev server's port forwarded (`adb reverse`) and a data directory of its own in the host's cache
+first one `adb devices` lists (`android::device`). Local Android Emulator tests (`emulator-<port>`) reach the
+loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
+`127.0.0.1`. The route selects the test APK's network security configuration and is part of its build stamp.
+Each `open` starts the host with a data directory of its own in the host's cache
 (`dataDir`, emptied as it starts and kept when Android restores the activity after killing its process). As `nsh run --target android` does for a TSX app, it passes the variables of its
 environment that the app's `capabilities.process.env` declares as `nsh.env.<name>` string extras
 (`run::android_app_env`; values quoted for the device's shell, which `adb shell` hands the command line), and

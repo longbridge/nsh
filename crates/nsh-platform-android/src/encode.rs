@@ -895,6 +895,7 @@ pub(crate) fn encode(
                     | Command::Measure { .. }
                     | Command::MeasureScrollPosition { .. }
                     | Command::ScrollToEnd { .. }
+                    | Command::ScrollBy { .. }
                     // Desktops only.
                     | Command::Desktop(_)
                     // The app's address: Android keeps none (App Links only
