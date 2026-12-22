@@ -65,8 +65,12 @@ def main():
         runner = shutil.which(command[0])
         if runner is None:
             parser.error(f"no runner at {command[0]}")
-        package = tempfile.TemporaryDirectory(prefix="nsh-memory-")
-        launched = shutil.copy2(runner, package.name)
+        # Not in the system's temporary directory, and written out: the pages of a
+        # file on tmpfs, or not yet on disk, count as the process' private dirty memory.
+        package = tempfile.TemporaryDirectory(prefix="nsh-memory-", dir=args.out.parent)
+        launched = shutil.copy2(runner, Path(package.name).resolve())
+        with open(launched, "rb+") as copy:
+            os.fsync(copy.fileno())
         (Path(package.name) / "nsh").symlink_to(args.bundle.resolve(), target_is_directory=True)
     report = {"command": command, "bundle": str(args.bundle.resolve()) if args.bundle else None,
               "uname": list(os.uname()), "size": args.size,
