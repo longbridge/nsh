@@ -3968,10 +3968,7 @@ impl ModalHost {
                 (size.height - 60.0).max(0.0),
             ));
         }
-        controller.setModalTransitionStyle(match c.animation {
-            ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
-            _ => UIModalTransitionStyle::CoverVertical,
-        });
+        controller.setModalTransitionStyle(transition_style(c.animation));
         controller.ivars().return_focus.set(voice_over_focus());
         if let Some(view) = controller.view() {
             let color = if sheet {
@@ -4024,6 +4021,11 @@ impl ModalHost {
         if self.presented && !self.controller.ivars().closed.get() {
             self.controller.apply_sheet(&config, Some(&self.config));
         }
+        // UIKit reads it again as the modal goes.
+        if config.animation != self.config.animation {
+            self.controller
+                .setModalTransitionStyle(transition_style(config.animation));
+        }
         self.config = config;
     }
 
@@ -4052,6 +4054,14 @@ impl ModalHost {
         // modal together). The presenter dismisses this modal and every
         // controller above it.
         dismiss_settled(self.controller.clone(), animated, block, false);
+    }
+}
+
+/// How UIKit brings a modal of `animation` in and takes it away.
+fn transition_style(animation: ModalAnimation) -> UIModalTransitionStyle {
+    match animation {
+        ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
+        _ => UIModalTransitionStyle::CoverVertical,
     }
 }
 
