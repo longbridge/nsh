@@ -882,6 +882,8 @@ fn clip_path(clip: &ClipPath) -> String {
     };
     let clip = match clip {
         ClipPath::Inset(clip) => clip,
+        // CSS has no polygon without points: it keeps nothing.
+        ClipPath::Polygon { points, .. } if points.is_empty() => return "inset(100%)".into(),
         ClipPath::Polygon {
             fill_rule, points, ..
         } => {
@@ -2764,6 +2766,10 @@ mod tests {
         assert!(
             css.contains("clip-path:polygon(evenodd,0px 0px,calc(-16px + 100%) 0px,100% 50%);"),
             "{css}"
+        );
+        assert_eq!(
+            clip_path(&ClipPath::polygon(FillRule::NonZero, [])),
+            "inset(100%)"
         );
         // `none` writes nothing.
         style
