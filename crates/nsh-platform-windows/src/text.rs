@@ -2995,6 +2995,7 @@ impl DWriteTextEngine {
             ascent: m.ascent * size,
             descent: m.descent * size,
             line_height: style.line_height.0,
+            baseline_shift: style.baseline_shift.0,
         }
     }
 
@@ -3018,7 +3019,8 @@ impl DWriteTextEngine {
             let first = p.spans.partition_point(|s| s.end <= start);
             for s in p.spans[first..].iter().take_while(|s| s.start < end) {
                 let (a, b) = (s.start.max(start), s.end.min(end));
-                if s.line_height <= 0.0 && placeholders(a, b) >= b - a {
+                if (s.line_height <= 0.0 || s.baseline_shift != 0.0) && placeholders(a, b) >= b - a
+                {
                     continue;
                 }
                 let (up, down) = s.extents();
