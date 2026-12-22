@@ -971,7 +971,7 @@ impl HitArea {
     /// hit slop and its children's overflow included (CSS's `clip-path`).
     pub fn clipped(
         self,
-        clip: Option<&crate::ClipInset>,
+        clip: Option<&crate::ClipPath>,
         p: Point<Points>,
         size: Size<Points>,
     ) -> Self {
@@ -2030,9 +2030,10 @@ mod tests {
         let s = size(Points(100.0), Points(100.0));
         let slop = EdgeInsets::all(Points(5.0));
         let overflow = Bounds::new(p(0.0, 100.0), size(Points(100.0), Points(50.0)));
-        let clip = crate::ClipInset::new()
+        let clip: crate::ClipPath = crate::ClipInset::new()
             .left(crate::geometry::percentage(0.5))
-            .rounded(Points(10.0));
+            .rounded(Points(10.0))
+            .into();
         let at = |x, y| {
             hit_area(p(x, y), s, slop, Some(overflow), false, true).clipped(Some(&clip), p(x, y), s)
         };

@@ -21,8 +21,8 @@ use std::{
 
 use super::{IntoReactive, Reactive, SharedString};
 use crate::{
-    BlendMode, BoxShadow, ClipInset, Cursor, FontVariant, ObjectPosition, TransformOrigin,
-    TransitionProps,
+    BlendMode, BoxShadow, ClipInset, ClipPath, Cursor, FontVariant, ObjectPosition,
+    TransformOrigin, TransitionProps,
     color::{Hsla, Rgba, transparent_black},
     effects::{
         ColorStop, Filter, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
@@ -866,6 +866,7 @@ crate::static_reactive!(Percentage: Percentage);
 crate::static_reactive!(u16: u16);
 crate::static_reactive!(i16: i16);
 crate::static_reactive!(ClipInset: ClipInset);
+crate::static_reactive!(ClipPath: ClipPath, ClipInset);
 
 /// A bound part of a style: it adds its declarations to a style, reading
 /// the signals it binds (run again when they change).
@@ -3067,13 +3068,13 @@ pub trait Styled: Sized {
     }
 
     /// Clips everything it draws, the elements in it included, to `clip`
-    /// (CSS's `clip-path: inset(..)`): a rectangle inset from its box with
-    /// rounded corners, outside which presses reach neither it nor what is
-    /// in it. Its changes animate with [`Styled::transition_clip_path`]
+    /// (CSS's `clip-path`), outside which presses reach neither it nor what
+    /// is in it: a [`ClipInset`], a rectangle inset from its box with rounded
+    /// corners, or a [`ClipPath::polygon`]. Its changes animate with [`Styled::transition_clip_path`]
     /// (or [`Styled::transition_all`]), so a panel opens out of a corner:
     /// `.clip_path(ClipInset::new().bottom(percentage(1.0)).left(percentage(1.0)).rounded(px(12.0)))`
     /// while closed, `.clip_path(ClipInset::new().rounded(px(12.0)))` open.
-    fn clip_path(mut self, clip: impl IntoReactive<ClipInset>) -> Self {
+    fn clip_path(mut self, clip: impl IntoReactive<ClipPath>) -> Self {
         self.style().bind_value(clip, |s, clip| {
             s.value(StyleKey::ClipPath, PropertyValue::ClipPath(Some(clip)));
         });

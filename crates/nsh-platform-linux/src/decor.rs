@@ -31,7 +31,8 @@ use std::{cell::RefCell, collections::VecDeque};
 
 use gtk4::{self as gtk, gdk, graphene, gsk, prelude::*};
 use nsh_core::{
-    BorderStyle, Color, Filter, Gradient, GradientKind, GradientSize,
+    BorderStyle, ClipPath, Color, Filter, Gradient, GradientKind, GradientSize,
+    canvas::FillRule,
     geometry::{Corners, Percentage, Points, Radians, Size, bounds, deg, point, size},
     shape::{self, Segment},
 };
@@ -302,6 +303,43 @@ pub(crate) fn push_clip(snapshot: &gtk::Snapshot, state: &ViewState) {
         Some(shape) => snapshot.push_fill(&shape.path(), gsk::FillRule::Winding),
         None => snapshot.push_rounded_clip(&state.rounded_bounds()),
     }
+}
+
+/// Clips what follows to `clip`'s outline in a box of `size`, until the
+/// snapshot pops it.
+pub(crate) fn push_clip_path(snapshot: &gtk4::Snapshot, clip: &ClipPath, size: Size<Points>) {
+    // GSK keeps a path's raster by the path's identity: the outline of a clip
+    // that stays is made once, however often what is in it draws again.
+    const CLIPS: usize = 32;
+    thread_local! {
+        static OUTLINES: RefCell<VecDeque<(ClipPath, Size<Points>, gsk::Path)>> =
+            const { RefCell::new(VecDeque::new()) };
+    }
+    let path = OUTLINES.with_borrow_mut(|cache| {
+        if let Some(i) = cache.iter().position(|(c, s, _)| *s == size && c == clip)
+            && let Some(entry) = cache.remove(i)
+        {
+            let path = entry.2.clone();
+            cache.push_front(entry);
+            return path;
+        }
+        let path = gsk::PathBuilder::new();
+        clip.outline(size, &mut |s| match s {
+            Segment::Move(p) => path.move_to(p.x.0, p.y.0),
+            Segment::Line(p) => path.line_to(p.x.0, p.y.0),
+            Segment::Cubic([a, b, p]) => path.cubic_to(a.x.0, a.y.0, b.x.0, b.y.0, p.x.0, p.y.0),
+            Segment::Close => path.close(),
+        });
+        let path = path.to_path();
+        cache.truncate(CLIPS - 1);
+        cache.push_front((clip.clone(), size, path.clone()));
+        path
+    });
+    let rule = match clip.fill_rule() {
+        FillRule::NonZero => gsk::FillRule::Winding,
+        FillRule::EvenOdd => gsk::FillRule::EvenOdd,
+    };
+    snapshot.push_fill(&path, rule);
 }
 
 /// Masks what follows with the view's `maskImage`, until the matching pop;

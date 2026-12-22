@@ -1684,14 +1684,21 @@ final class Mounter {
         boolean originYFraction = b.getInt() == 1;
         float originY = b.getFloat();
         boolean backfaceHidden = b.getInt() != 0;
-        // `clipPath`: whether there is one, then its offsets, fractions and
-        // radii (`encode.rs` `view_style`).
-        boolean hasClip = b.getInt() != 0;
-        float[] clip = new float[12];
-        for (int i = 0; i < 12; i++) clip[i] = b.getFloat();
-        for (int i = 0; i < 4; i++) {
-            clip[i] *= density;
-            clip[8 + i] *= density;
+        // `clipPath`: its kind, then its numbers (`encode.rs` `clip_path`),
+        // the lengths among them to pixels.
+        int clipKind = b.getInt();
+        float[] clip = null;
+        if (clipKind == Decor.CLIP_INSET) {
+            clip = new float[12];
+            for (int i = 0; i < 12; i++) clip[i] = b.getFloat();
+            for (int i = 0; i < 4; i++) {
+                clip[i] *= density;
+                clip[8 + i] *= density;
+            }
+        } else if (clipKind != 0) {
+            clip = new float[b.getInt() * 4];
+            for (int i = 0; i < clip.length; i++) clip[i] = b.getFloat();
+            for (int i = 0; i < clip.length / 2; i++) clip[i] *= density;
         }
         Effects fx = Effects.read(b, density);
         d.opacity = opacity;
@@ -1719,7 +1726,8 @@ final class Mounter {
             decor.originY = originYFraction ? originY : originY * density;
             decor.originYFraction = originYFraction;
             decor.backfaceHidden = backfaceHidden;
-            decor.clipPath = hasClip ? clip : null;
+            decor.clipPath = clip;
+            decor.clipKind = clipKind;
             if (!stacks.isEmpty() && decor.hidden != fx.hidden) bottomBarDirty = true;
             decor.hidden = fx.hidden;
             decor.boxShadows = fx.shadows;
@@ -1773,11 +1781,13 @@ final class Mounter {
         final float[] borderWidths = new float[4];
         /** The clip path on screen (mid-transition included), or null. */
         final float[] clipPath;
+        final int clipKind;
         final float opacity, tx, ty, sx, sy, rotate, skew;
 
         Snapshot(View v, Decor decor, Dynamic d) {
             fill = decor != null ? decor.fill : 0;
             clipPath = decor != null && decor.clipPath != null ? decor.clipPath.clone() : null;
+            clipKind = decor != null ? decor.clipKind : 0;
             if (decor != null) {
                 System.arraycopy(decor.borderColors, 0, borderColors, 0, 4);
                 System.arraycopy(decor.radii, 0, radii, 0, 4);
@@ -1825,10 +1835,12 @@ final class Mounter {
         final float[] widths = decor != null ? decor.borderWidths.clone() : new float[4];
         final int props = fx.transitionProps;
         boolean colors = (props & 1) != 0, opacity = (props & 2) != 0, transform = (props & 4) != 0, shape = (props & 16) != 0;
-        // The clip path moves edge by edge (`TransitionProps::CLIP_PATH`);
-        // to or from none it changes at once, as in CSS.
+        // The clip path moves edge by edge, or point by point
+        // (`TransitionProps::CLIP_PATH`); to or from none or another kind of
+        // shape it changes at once, as in CSS (`ClipPath::interpolates`).
         final float[] clipTo = decor != null ? decor.clipPath : null;
         final boolean clip = (props & 32) != 0 && clipTo != null && from.clipPath != null
+                && decor.clipKind == from.clipKind && clipTo.length == from.clipPath.length
                 && !java.util.Arrays.equals(clipTo, from.clipPath);
         final float[] clipNow = clip ? from.clipPath.clone() : null;
         ValueAnimator a = ValueAnimator.ofFloat(0, 1);
@@ -1854,8 +1866,10 @@ final class Mounter {
                     rippleMaskDirty(id);
                 }
                 if (clip) {
-                    for (int i = 0; i < 12; i++) clipNow[i] = from.clipPath[i] + (clipTo[i] - from.clipPath[i]) * t;
-                    for (int i = 8; i < 12; i++) clipNow[i] = Math.max(0, clipNow[i]);
+                    for (int i = 0; i < clipNow.length; i++) clipNow[i] = from.clipPath[i] + (clipTo[i] - from.clipPath[i]) * t;
+                    if (from.clipKind == Decor.CLIP_INSET) {
+                        for (int i = 8; i < 12; i++) clipNow[i] = Math.max(0, clipNow[i]);
+                    }
                     decor.clipPath = clipNow;
                 }
             }

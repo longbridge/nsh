@@ -38,7 +38,7 @@ mod motion_cache;
 
 use std::{cell::RefCell, rc::Rc};
 
-use nsh_core::{BlendMode, Bounds, Color, CornerRadii, Points, Size, ViewKind};
+use nsh_core::{BlendMode, Bounds, ClipPath, Color, CornerRadii, Points, Size, ViewKind};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
@@ -1469,7 +1469,8 @@ fn draw_view_inner(
     let faded = opacity < 1.0 && !layered && paints_one_shape(view, &state);
     // `clipPath`: everything below is drawn inside it, the view's shadows,
     // border and children included.
-    let clip_path = state.style.clip_path().map(|c| c.resolve(state.frame.size));
+    let clip_path = state.style.clip_path().cloned();
+    let clip_size = state.frame.size;
     drop(state);
     cx.set_transform(world);
     let grouped = opacity < 1.0 && !faded;
@@ -1487,8 +1488,13 @@ fn draw_view_inner(
             cx.rounded_geometry(crate::geom::rect(0.0, 0.0, w, h), CornerRadii::default());
         cx.push_mask(brush, geometry, rect_f(0.0, 0.0, w, h));
     }
-    if let Some((rect, radii)) = clip_path {
-        cx.push_clip_rounded(rect, radii);
+    match &clip_path {
+        Some(ClipPath::Inset(inset)) => {
+            let (rect, radii) = inset.resolve(clip_size);
+            cx.push_clip_rounded(rect, radii);
+        }
+        Some(clip) => crate::decor::push_clip_path(cx, clip, clip_size),
+        None => {}
     }
     let (alpha, fade) = (cx.alpha, cx.fade);
     cx.alpha *= opacity;

@@ -12,10 +12,11 @@
 use std::{cell::RefCell, fmt::Write as _, sync::Arc};
 
 use nsh_core::{
-    BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
+    BorderStyle, ClipPath, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
     GradientKind, GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition,
     MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
     Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
+    canvas::FillRule,
     element::PropEnum,
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
     shader::ShaderLayer,
@@ -867,22 +868,39 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     (css, border)
 }
 
-/// CSS's `inset()` of a clip path: each edge its points plus its fraction
-/// of the box (`calc()` when it has both, as an interpolated inset does),
-/// then the corners' radii.
-fn clip_path(clip: &ClipInset) -> String {
-    let edge = |o: Points, f: Percentage| match (o.0 != 0.0, f.0 != 0.0) {
+/// A clip path in CSS. Each edge or coordinate is its points plus its
+/// fraction of the box (`calc()` when it has both).
+fn clip_path(clip: &ClipPath) -> String {
+    let length = |o: Points, f: Percentage| match (o.0 != 0.0, f.0 != 0.0) {
         (true, true) => format!("calc({}px + {}%)", o.0, f.0 * 100.0),
         (false, true) => format!("{}%", f.0 * 100.0),
         _ => format!("{}px", o.0),
     };
+    let clip = match clip {
+        ClipPath::Inset(clip) => clip,
+        ClipPath::Polygon {
+            fill_rule, points, ..
+        } => {
+            let mut css = String::from(match fill_rule {
+                FillRule::NonZero => "polygon(nonzero",
+                FillRule::EvenOdd => "polygon(evenodd",
+            });
+            for (f, o) in points.iter() {
+                let _ = write!(css, ",{} {}", length(o.x, f.x), length(o.y, f.y));
+            }
+            css.push(')');
+            return css;
+        }
+        // `#[non_exhaustive]`: core has no other shape.
+        _ => return "none".into(),
+    };
     let (o, f, r) = (clip.offsets, clip.fractions, clip.radii);
     format!(
         "inset({} {} {} {} round {}px {}px {}px {}px)",
-        edge(o.top, f.top),
-        edge(o.right, f.right),
-        edge(o.bottom, f.bottom),
-        edge(o.left, f.left),
+        length(o.top, f.top),
+        length(o.right, f.right),
+        length(o.bottom, f.bottom),
+        length(o.left, f.left),
         r.top_left.0,
         r.top_right.0,
         r.bottom_right.0,
@@ -2705,18 +2723,29 @@ mod tests {
         );
         assert!(css.contains("transition-property:clip-path;"), "{css}");
         // Between a length and a percentage, an edge is both: `calc()`.
-        let half = ClipInset::new()
+        let half = nsh_core::ClipInset::new()
             .bottom(nsh_core::geometry::percentage(1.0))
-            .lerp(&ClipInset::new().bottom(Points(10.0)), 0.5);
+            .lerp(&nsh_core::ClipInset::new().bottom(Points(10.0)), 0.5);
         assert_eq!(
-            clip_path(&half),
+            clip_path(&half.into()),
             "inset(0px 0px calc(5px + 50%) 0px round 0px 0px 0px 0px)"
+        );
+        style
+            .set(
+                "clipPath",
+                nsh_core::StyleValue::Str("polygon(evenodd, 0 0, calc(100% - 16px) 0, 100% 50%)"),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("clip-path:polygon(evenodd,0px 0px,calc(-16px + 100%) 0px,100% 50%);"),
+            "{css}"
         );
         // `none` writes nothing.
         style
             .set("clipPath", nsh_core::StyleValue::Str("none"))
             .unwrap();
-        assert!(!view_css(&style.view).0.contains("clip-path:inset"));
+        assert!(!view_css(&style.view).0.contains("clip-path:"));
     }
 
     #[test]

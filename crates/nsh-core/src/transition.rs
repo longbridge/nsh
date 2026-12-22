@@ -1211,11 +1211,11 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
         || (props.has(TransitionProps::SHADOW) && box_shadows(a) != box_shadows(b))
         || (props.has(TransitionProps::FILTER)
             && matches!((blur_radius(a), blur_radius(b)), (Some(a), Some(b)) if a != b))
-        // To or from `none` it changes at once, as in CSS.
+        // To or from `none`, or another kind of shape, it changes at once,
+        // as in CSS.
         || (props.has(TransitionProps::CLIP_PATH)
-            && a.clip_path().is_some()
-            && b.clip_path().is_some()
-            && a.clip_path() != b.clip_path())
+            && matches!((a.clip_path(), b.clip_path()),
+                (Some(a), Some(b)) if a != b && a.interpolates(b)))
         || (props.has(TransitionProps::MASK) && {
             let (ma, mb) = (mask_images(a), mask_images(b));
             ma != mb && lerp_masks(ma, mb, 0.0).is_some()
@@ -1282,9 +1282,10 @@ fn lerp_style(
     if props.has(TransitionProps::CLIP_PATH)
         && let (Some(a), Some(b)) = (from.clip_path(), to.clip_path())
         && a != b
+        && let Some(clip) = a.lerp(b, t)
     {
         let effects = Arc::make_mut(out.effects.get_or_insert_with(Default::default));
-        effects.clip_path = Some(a.lerp(b, t));
+        effects.clip_path = Some(clip);
     }
     if props.has(TransitionProps::MASK) {
         let (ma, mb) = (mask_images(from), mask_images(to));
@@ -1808,8 +1809,8 @@ mod tests {
 
     #[test]
     fn a_clip_path_opens_out_of_a_corner() {
-        use crate::{ClipInset, geometry::percentage};
-        let clipped = |clip: Option<ClipInset>, properties: u8| {
+        use crate::{ClipInset, ClipPath, geometry::percentage};
+        let clipped = |clip: Option<ClipPath>, properties: u8| {
             let mut style = transitioning(properties);
             style.effects = crate::effects::shared(crate::Effects {
                 clip_path: clip,
@@ -1817,13 +1818,14 @@ mod tests {
             });
             style
         };
-        let shut = ClipInset::new()
+        let shut: ClipPath = ClipInset::new()
             .bottom(percentage(1.0))
             .left(percentage(1.0))
-            .rounded(Points(12.0));
-        let open = ClipInset::new().rounded(Points(12.0));
-        let old = clipped(Some(shut), TransitionProps::CLIP_PATH);
-        let mut style = Box::new(clipped(Some(open), TransitionProps::CLIP_PATH));
+            .rounded(Points(12.0))
+            .into();
+        let open: ClipPath = ClipInset::new().rounded(Points(12.0)).into();
+        let old = clipped(Some(shut.clone()), TransitionProps::CLIP_PATH);
+        let mut style = Box::new(clipped(Some(open.clone()), TransitionProps::CLIP_PATH));
         let mut live = Live::default();
         live.restyle(restyle(&old, &mut style, false).expect("it transitions"));
         // The old shape shows until the first frame, then each edge moves
@@ -1832,7 +1834,9 @@ mod tests {
         let mut frame = Bounds::default();
         live.step(1000.0, &mut frame, &mut style);
         live.step(1075.0, &mut frame, &mut style);
-        let half = style.clip_path().copied().unwrap();
+        let Some(ClipPath::Inset(half)) = style.clip_path().cloned() else {
+            panic!("no inset");
+        };
         assert_eq!(half.fractions.left, percentage(0.5));
         assert_eq!(half.fractions.bottom, percentage(0.5));
         assert_eq!(half.fractions.top, percentage(0.0));
@@ -1850,21 +1854,83 @@ mod tests {
         assert_eq!(style.clip_path(), Some(&open));
 
         // Not named, or to and from `none`, it changes at once, as in CSS.
-        let mut style = Box::new(clipped(Some(open), TransitionProps::SHAPE));
+        let mut style = Box::new(clipped(Some(open.clone()), TransitionProps::SHAPE));
         assert!(
             restyle(
-                &clipped(Some(shut), TransitionProps::SHAPE),
+                &clipped(Some(shut.clone()), TransitionProps::SHAPE),
                 &mut style,
                 false
             )
             .is_none()
         );
-        let mut style = Box::new(clipped(Some(open), TransitionProps::ALL));
+        let mut style = Box::new(clipped(Some(open.clone()), TransitionProps::ALL));
         let mut old = clipped(None, TransitionProps::ALL);
         old.opacity = 0.5;
         let restyled = restyle(&old, &mut style, false).expect("the opacity transitions");
         assert_eq!(style.clip_path(), Some(&open));
         drop(restyled);
+    }
+
+    #[test]
+    fn a_polygon_clip_path_moves_point_by_point() {
+        use crate::{
+            ClipInset, ClipPath,
+            canvas::FillRule,
+            geometry::{percentage, px},
+        };
+        let clipped = |clip: &ClipPath| {
+            let mut style = transitioning(TransitionProps::CLIP_PATH);
+            style.effects = crate::effects::shared(crate::Effects {
+                clip_path: Some(clip.clone()),
+                ..Default::default()
+            });
+            style
+        };
+        let corner = |rule, cut: f32| {
+            let at = |x, y| point(percentage(x), percentage(y));
+            ClipPath::polygon(
+                rule,
+                [
+                    (at(0.0, 0.0), point(px(0.0), px(0.0))),
+                    (at(1.0, 0.0), point(px(-cut), px(0.0))),
+                    (at(1.0, 0.0), point(px(0.0), px(cut))),
+                    (at(1.0, 1.0), point(px(0.0), px(0.0))),
+                ],
+            )
+        };
+        let (from, to) = (
+            corner(FillRule::NonZero, 0.0),
+            corner(FillRule::NonZero, 20.0),
+        );
+        let mut style = Box::new(clipped(&to));
+        let mut live = Live::default();
+        live.restyle(restyle(&clipped(&from), &mut style, false).expect("it transitions"));
+        let mut frame = Bounds::default();
+        live.step(1000.0, &mut frame, &mut style);
+        live.step(1075.0, &mut frame, &mut style);
+        assert_eq!(
+            style.clip_path(),
+            Some(&corner(FillRule::NonZero, 10.0)),
+            "halfway"
+        );
+        assert!(live.step(1200.0, &mut frame, &mut style).finished);
+        assert_eq!(style.clip_path(), Some(&to));
+
+        // Another shape, fill rule or number of points applies at once, as
+        // in CSS.
+        let ClipPath::Polygon { points, .. } = &from else {
+            unreachable!()
+        };
+        for other in [
+            ClipInset::new().into(),
+            corner(FillRule::EvenOdd, 0.0),
+            ClipPath::polygon(FillRule::NonZero, points[..3].iter().copied()),
+        ] {
+            assert_eq!(other.lerp(&to, 0.5), None);
+            let mut style = Box::new(clipped(&to));
+            assert!(restyle(&clipped(&other), &mut style, false).is_none());
+            assert_eq!(style.clip_path(), Some(&to));
+        }
     }
 
     #[test]

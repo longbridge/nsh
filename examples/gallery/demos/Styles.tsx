@@ -460,16 +460,20 @@ function Layers() {
 }
 
 /**
- * `clipPath: inset(...)`: a panel opening out of the corner it is anchored
- * to, and a wipe between two photographs, both transitioned by name.
+ * `clipPath`: a panel opening out of the corner it is anchored to and a wipe
+ * between two photographs (`inset(...)`), a card with its corners cut off by
+ * a fixed length and a photograph with a slanted edge (`polygon(...)`), each
+ * transitioned by name.
  */
 function ClipPath() {
   const open = signal(false);
   const wipe = signal(30);
+  const cut = signal(18);
+  const slant = signal(24);
   const motion = { transitionProperty: "clip-path", transitionDuration: 420, transitionTimingFunction: "cubic-bezier(0.32, 0.72, 0, 1)" } as const;
   const fill = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 } as const;
   return (
-    <Card icon="styles" title="Clip path" subtitle="clipPath: inset() · transition">
+    <Card icon="styles" title="Clip path" subtitle="clipPath: inset() · polygon() · transition">
       <Grid>
         <Tile label={open() ? "Open" : "Closed"} code={open() ? "inset(0 round 16px)" : "inset(0 0 100% 100% round 16px)"} note={hint("Tap to open", "Click to open")} onPress={() => open.set(!open())}>
           <View style={{ width: 132, height: 84 }}>
@@ -501,6 +505,33 @@ function ClipPath() {
           <View style={{ width: 132, height: 84, borderRadius: 14, borderCurve: "continuous", overflow: "hidden", backgroundColor: colors.surface }}>
             <Image src={photoUrl("day", "small")} style={{ ...fill, objectFit: "cover" }} />
             <Image testID="wipe" src={photoUrl("moon", "small")} style={{ ...fill, objectFit: "cover", clipPath: `inset(0 ${100 - wipe()}% 0 0)`, ...motion }} />
+          </View>
+        </Tile>
+        <Tile label="Cut corners" code={`calc(100% - ${cut()}px)`} note={hint("Tap to cut less or more", "Click to cut less or more")} onPress={() => cut.set(cut() === 18 ? 6 : 18)}>
+          <View
+            testID="cut"
+            style={{
+              width: 132,
+              height: 84,
+              padding: 12,
+              gap: 6,
+              justifyContent: "flex-end",
+              backgroundImage: `linear-gradient(135deg, ${colors.accentFill}, ${colors.info})`,
+              clipPath: `polygon(0 0, calc(100% - ${cut()}px) 0, 100% ${cut()}px, 100% 100%, ${cut()}px 100%, 0 calc(100% - ${cut()}px))`,
+              ...motion,
+            }}
+          >
+            <Text style={{ fontSize: 13, fontWeight: "700", color: colors.onAccent, marginLeft: 12 }}>Ticket</Text>
+          </View>
+        </Tile>
+        <Tile label="Slanted edge" code={`polygon(${slant()}% 0, …)`} note={hint("Tap to turn the edge", "Click to turn the edge")} onPress={() => slant.set(slant() === 24 ? 0 : 24)}>
+          <View style={{ width: 132, height: 84, borderRadius: 14, borderCurve: "continuous", overflow: "hidden", backgroundColor: colors.surface }}>
+            <Image src={photoUrl("moon", "small")} style={{ ...fill, objectFit: "cover" }} />
+            <Image
+              testID="slant"
+              src={photoUrl("day", "small")}
+              style={{ ...fill, objectFit: "cover", clipPath: `polygon(${38 + slant()}% 0, 100% 0, 100% 100%, ${62 - slant()}% 100%)`, ...motion }}
+            />
           </View>
         </Tile>
       </Grid>

@@ -25,9 +25,10 @@
 use std::cell::Cell;
 
 use nsh_core::{
-    BlendMode, BorderStyle, BoxShadow, ClipInset, Color, CornerRadii, Filter, GlassEffect,
-    Gradient, GradientKind, GradientSize, MacOsBackdrop, MacOsBackdropBlending,
-    MacOsBackdropMaterial, MacOsBackdropState, ViewStyle,
+    BlendMode, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, Filter, GlassEffect, Gradient,
+    GradientKind, GradientSize, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial,
+    MacOsBackdropState, ViewStyle,
+    canvas::FillRule,
     geometry::{Points, px},
 };
 use objc2::{
@@ -46,8 +47,9 @@ use objc2_foundation::{
     NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSString, ns_string,
 };
 use objc2_quartz_core::{
-    CAGradientLayer, CALayer, CAShapeLayer, kCAFillRuleEvenOdd, kCAGradientLayerAxial,
-    kCAGradientLayerConic, kCAGradientLayerRadial, kCALineCapButt, kCALineCapRound,
+    CAGradientLayer, CALayer, CAShapeLayer, CAShapeLayerFillRule, kCAFillRuleEvenOdd,
+    kCAFillRuleNonZero, kCAGradientLayerAxial, kCAGradientLayerConic, kCAGradientLayerRadial,
+    kCALineCapButt, kCALineCapRound,
 };
 
 use crate::{
@@ -698,8 +700,8 @@ pub(crate) fn drop_shadow(style: &ViewStyle) -> Option<(f32, f32, f32, Color)> {
 }
 
 /// `clip`'s outline in a box of `size`, as a path
-/// ([`ClipInset::outline`]).
-fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
+/// ([`ClipPath::outline`]).
+fn clip_outline(clip: &ClipPath, size: CGSize) -> CFRetained<CGMutablePath> {
     use nsh_core::{Point, shape::Segment};
     let path = CGMutablePath::new();
     let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
@@ -726,6 +728,17 @@ fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
         }
     });
     path
+}
+
+/// `clip`'s fill rule as Core Animation's.
+fn clip_fill_rule(clip: &ClipPath) -> &'static CAShapeLayerFillRule {
+    // SAFETY: reading Core Animation's constants.
+    unsafe {
+        match clip.fill_rule() {
+            FillRule::NonZero => kCAFillRuleNonZero,
+            FillRule::EvenOdd => kCAFillRuleEvenOdd,
+        }
+    }
 }
 
 impl Visual {
@@ -905,7 +918,7 @@ impl Visual {
         &mut self,
         layer: &CALayer,
         masks: &[Gradient],
-        clip: Option<&ClipInset>,
+        clip: Option<&ClipPath>,
         local: CGRect,
         corner: Option<&CALayer>,
     ) {
@@ -933,6 +946,7 @@ impl Visual {
                 let s = self.clip.get_or_insert_with(CAShapeLayer::new);
                 s.setFrame(local);
                 s.setPath(Some(&clip_outline(clip, local.size)));
+                s.setFillRule(clip_fill_rule(clip));
                 Some(s.clone())
             }
             None => self.clip.take().and(None),

@@ -44,13 +44,18 @@ final class Decor extends Drawable {
 
     /** 0 solid, 1 dashed, 2 dotted. */
     int borderStyle;
+    static final int CLIP_INSET = 1;
+    private static final int CLIP_EVEN_ODD = 3;
     /**
-     * `clipPath` (CSS's `inset()`), or null: each edge's offset (px) top,
-     * right, bottom, left, then each edge's fraction of the width or height
-     * in the same order, then the radii (px) from the top left. As the
-     * core's `ClipInset`.
+     * `clipPath` (the core's `ClipPath`), or null. {@link #CLIP_INSET}: each
+     * edge's offset (px) top, right, bottom, left, then each edge's fraction
+     * of the width or height in the same order, then the radii (px) from the
+     * top left. A polygon: each point's offset (px) x, y, then each point's
+     * fraction of the width and height.
      */
     float[] clipPath;
+    /** Which shape {@link #clipPath} is: `encode.rs`'s `clip_path`. */
+    int clipKind = CLIP_INSET;
 
     private Path clipShape;
     private RectF clipRect;
@@ -120,12 +125,50 @@ final class Decor extends Drawable {
         }
     }
 
+    /** The clip polygon's point at {@code i} of {@link #clipPath}, in a box {@code w} wide. */
+    private float clipX(int i, float w) {
+        return clipPath[i] + clipPath[clipPath.length / 2 + i] * w;
+    }
+
+    private float clipY(int i, float h) {
+        return clipPath[i + 1] + clipPath[clipPath.length / 2 + i + 1] * h;
+    }
+
+    /** Whether the clip polygon leaves ({@code x}, {@code y}) out, as the core's `ClipPath::contains`. */
+    private boolean outsidePolygon(float w, float h, float x, float y) {
+        int n = clipPath.length / 2;
+        if (n == 0) return true;
+        int crossings = 0, winding = 0;
+        float ax = clipX(n - 2, w), ay = clipY(n - 2, h);
+        for (int i = 0; i < n; i += 2) {
+            float bx = clipX(i, w), by = clipY(i, h);
+            if (ay <= y != by <= y && x < ax + (bx - ax) * ((y - ay) / (by - ay))) {
+                crossings++;
+                winding += by > ay ? 1 : -1;
+            }
+            ax = bx;
+            ay = by;
+        }
+        return clipKind == CLIP_EVEN_ODD ? crossings % 2 == 0 : winding == 0;
+    }
+
     /** The clip path's outline in a box of {@code w} x {@code h}. */
     Path clipShape(float w, float h) {
-        resolveClip(w, h);
         Path p = clipShape;
         if (p == null) clipShape = p = new Path();
         else p.reset();
+        if (clipKind != CLIP_INSET) {
+            p.setFillType(clipKind == CLIP_EVEN_ODD ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
+            for (int i = 0; i < clipPath.length / 2; i += 2) {
+                float x = clipX(i, w), y = clipY(i, h);
+                if (i == 0) p.moveTo(x, y);
+                else p.lineTo(x, y);
+            }
+            p.close();
+            return p;
+        }
+        p.setFillType(Path.FillType.WINDING);
+        resolveClip(w, h);
         p.addRoundRect(clipRect, clipRadii, Path.Direction.CW);
         return p;
     }
@@ -136,6 +179,7 @@ final class Decor extends Drawable {
      */
     boolean clipsOut(View v, float x, float y) {
         if (clipPath == null) return false;
+        if (clipKind != CLIP_INSET) return outsidePolygon(v.getWidth(), v.getHeight(), x, y);
         resolveClip(v.getWidth(), v.getHeight());
         RectF b = clipRect;
         if (!(x >= b.left && y >= b.top && x < b.right && y < b.bottom)) return true;
