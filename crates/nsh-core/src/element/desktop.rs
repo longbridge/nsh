@@ -210,7 +210,8 @@ pub fn current_window() -> WindowRef {
 /// The ref of a window JS opened (`<Window>` of `nsh/desktop`) at node
 /// `node`, under its own owner, for the Rust components rendered inside it:
 /// [`current_window`] finds it as it finds a [`window`]'s, with the state
-/// and title bar area `reported` gives and [`WindowRef::report`] keeps.
+/// and title bar area `reported` gives and [`WindowRef::report`] keeps, and
+/// the close presses that reports.
 /// Commands go to the node; JS keeps its own handle of the window.
 pub(crate) fn js_window(
     id: &str,
@@ -230,7 +231,7 @@ pub(crate) fn js_window(
                 state: Some(super::signal(reported.0)),
                 title_bar: Some(super::signal(reported.1)),
                 close: None,
-                close_press: None,
+                close_press: Some(super::signal((0, CloseReason::default()))),
                 early: None,
             };
             super::provide_context(this.clone());
@@ -355,7 +356,8 @@ impl WindowRef {
     }
 
     /// What the platform reported of a window JS opened
-    /// ([`js_window`]): its state and title bar area follow.
+    /// ([`js_window`]): its state and title bar area follow, and what
+    /// listens to its close presses hears them.
     pub(crate) fn report(&self, event: &WindowEvent) {
         match event {
             WindowEvent::State(next) => {
@@ -368,7 +370,17 @@ impl WindowRef {
                     title_bar.try_set(*area);
                 }
             }
-            _ => {}
+            WindowEvent::ClosePress { reason } => {
+                if let Some(close_press) = self.close_press.filter(Signal::is_live) {
+                    close_press.update(|(count, last)| {
+                        *count += 1;
+                        *last = *reason;
+                    });
+                }
+            }
+            // The core drops the ref of a closed window; the others are the
+            // root's.
+            WindowEvent::Closed { .. } | WindowEvent::QuitRequest | WindowEvent::Reopen => {}
         }
     }
 
@@ -465,9 +477,15 @@ impl WindowRef {
         let signal = self
             .close_press
             .unwrap_or_else(super::ambient::main_close_press_signal);
+        // Closed: no one presses it any more.
+        if !signal.is_live() {
+            return;
+        }
         let seen = super::stored(signal.with_untracked(|(count, _)| *count));
         super::effect(move || {
-            let (count, reason) = signal.get();
+            let Some((count, reason)) = signal.try_get() else {
+                return;
+            };
             if seen.replace(count) != count {
                 super::untracked(|| f(reason));
             }
