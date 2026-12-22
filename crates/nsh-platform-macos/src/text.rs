@@ -330,22 +330,20 @@ fn font_weight(weight: u16) -> NSFontWeight {
 pub(crate) fn cg_color(color: Color) -> CFRetained<CGColor> {
     const KEPT: usize = 16;
     thread_local! {
-        /// The colors, and which goes next.
-        static COLORS: RefCell<(Vec<(Color, CFRetained<CGColor>)>, usize)> =
-            const { RefCell::new((Vec::new(), 0)) };
+        /// Oldest first.
+        static COLORS: RefCell<Vec<(Color, CFRetained<CGColor>)>> =
+            const { RefCell::new(Vec::new()) };
     }
-    COLORS.with_borrow_mut(|(kept, next)| {
+    COLORS.with_borrow_mut(|kept| {
         if let Some((_, made)) = kept.iter().find(|(c, _)| *c == color) {
             return made.clone();
         }
         let (r, g, b, a) = color.to_f64();
         let made = CGColor::new_srgb(r, g, b, a);
-        if kept.len() < KEPT {
-            kept.push((color, made.clone()));
-        } else {
-            kept[*next] = (color, made.clone());
-            *next = (*next + 1) % KEPT;
+        if kept.len() == KEPT {
+            kept.remove(0);
         }
+        kept.push((color, made.clone()));
         made
     })
 }
