@@ -6,6 +6,8 @@
 //! character references.
 //! A character reference keeps the first space or tab on a paragraph
 //! line from turning its indentation into block syntax.
+//! A reference for the last space or tab keeps it from being trimmed
+//! or turning a soft break into a hard break.
 //! A URL in a link label keeps the enclosing link's destination and title.
 //! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
@@ -243,7 +245,7 @@ impl DocFormat for MarkdownFormat {
     fn is_lossless_for(&self, schema: &Schema) -> bool {
         // Underlines, custom nodes and attributes beyond those mapped have
         // no Markdown syntax; a schema without any of them still loses
-        // empty paragraphs and trailing whitespace, which Markdown
+        // empty paragraphs and whitespace-only lines, which Markdown
         // collapses, so no schema is lossless.
         let _ = schema;
         false
@@ -1128,11 +1130,12 @@ impl Writer<'_> {
                     code_span(text)
                 } else {
                     // Keep the reference outside any opening marks, like
-                    // the spaces below. Leave a blank line alone.
+                    // the spaces below. A blank last line after a break
+                    // needs its indentation too, unlike a blank paragraph.
                     let (text, line_start) = if line_start
                         && heading_level.is_none()
-                        && let Some(reference) = text.chars().next().and_then(indent_reference)
-                        && (i + 1 < block.child_count()
+                        && let Some(reference) = text.chars().next().and_then(space_reference)
+                        && (block.child_count() > 1
                             || !text.trim_start_matches([' ', '\t']).is_empty())
                     {
                         out.push_str(reference);
@@ -1171,6 +1174,11 @@ impl Writer<'_> {
             } else {
                 String::new()
             };
+            // A soft break can start the next run after trailing spaces
+            // have moved outside the previous run's closing marks.
+            if i > 0 && heading_level.is_none() && content.starts_with(['\r', '\n']) {
+                escape_trailing_space(&mut out);
+            }
             if keep < marks.len() {
                 // Keep an internal space inside the reopened run. Only
                 // the first character has to touch the delimiter.
@@ -1213,6 +1221,10 @@ impl Writer<'_> {
             out.push_str(&self.close(&mark));
         }
         out.push_str(&ws);
+        // Keep the reference outside the marks. Leave blank paragraphs alone.
+        if !ws.is_empty() && trimmed != 0 && heading_level.is_none() {
+            escape_trailing_space(&mut out);
+        }
         out
     }
 
@@ -1387,13 +1399,21 @@ fn starts_character_reference(rest: &str) -> bool {
 
 const LINE_FEED_REFERENCE: &str = "&#10;";
 
-/// A reference at the start of a paragraph line keeps its indentation
-/// from starting a code block or exposing a block marker.
-fn indent_reference(c: char) -> Option<&'static str> {
+/// A reference protects whitespace at either end of a paragraph line.
+fn space_reference(c: char) -> Option<&'static str> {
     match c {
         ' ' => Some("&#32;"),
         '\t' => Some("&#9;"),
         _ => None,
+    }
+}
+
+/// Only the last space or tab needs a reference. The rest are then
+/// ordinary text, even before a soft break.
+fn escape_trailing_space(out: &mut String) {
+    if let Some(reference) = out.chars().next_back().and_then(space_reference) {
+        out.pop();
+        out.push_str(reference);
     }
 }
 
@@ -1522,7 +1542,7 @@ fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
             // The writer handles the initial indentation before opening
             // marks. A soft break can start another line within this node.
             if i > 0
-                && let Some(reference) = indent_reference(c)
+                && let Some(reference) = space_reference(c)
             {
                 out.push_str(reference);
                 line_start = false;
@@ -1549,6 +1569,7 @@ fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
             }
         }
         match c {
+            '\r' | '\n' if !in_label => escape_trailing_space(&mut out),
             c if inline_special(c) => out.push('\\'),
             '&' if chars
                 .get(i + 1)
@@ -2494,6 +2515,63 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_trailing_whitespace_round_trips() {
+        for md in [
+            "text&#32;\n",
+            "text &#32;\n",
+            "text\t&#9;\n",
+            "&#32;text&#32;\n",
+            "**bold**&#32;\n",
+            "first\\\n&#32; &#9;\n",
+            "> quote&#9;\n",
+            "- item &#32;\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_keeps_soft_breaks() {
+        for md in [
+            "first &#32;\nsecond",
+            "first&#9;\nsecond",
+            "first &#32;\rsecond",
+            "first &#32;\r\nsecond",
+            "**first &#32;\nsecond**",
+            "> first &#32;\n> second",
+            "- first &#32;\n  second",
+        ] {
+            round_trip(md);
+        }
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_in_copied_inline_content() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        let bold = schema.mark("bold", None).unwrap();
+        let fragment = Fragment::from(vec![
+            schema.text("first  ", vec![bold]),
+            schema.text("\nsecond\t", Vec::new()),
+        ]);
+        let md = f.serialize_fragment(&fragment);
+        assert_eq!(md, "**first** &#32;\nsecond&#9;");
+        let blocks = f.parse_fragment(&schema, &md).unwrap();
+        assert_eq!(blocks.child(0).text_content(), "first  \nsecond\t");
+    }
+
+    #[test]
+    fn paragraph_trailing_whitespace_leaves_hard_breaks_and_code_alone() {
+        for md in [
+            "first  \\\nsecond\n",
+            "`first  \nsecond`\n",
+            "```rs\nfirst  \nsecond\t\n```\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+    }
+
+    #[test]
     fn whitespace_moves_outside_marks() {
         let schema = starter::schema();
         let bold = schema.mark("bold", None).unwrap();
@@ -2572,7 +2650,7 @@ mod tests {
                     schema.text(" ", vec![bold.clone()]),
                 ]
             ),
-            "*foo* \n"
+            "*foo*&#32;\n"
         );
 
         // 2. Whitespace-only marked text before another marked node opens cleanly on text.
