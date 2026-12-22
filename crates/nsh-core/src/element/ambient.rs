@@ -2381,10 +2381,44 @@ pub fn watch_order(
     elements: impl Fn() -> Vec<super::ElementRef> + 'static,
     handler: impl Fn(&[usize]) + 'static,
 ) -> super::OrderWatch {
+    add_order_watch(elements, false, move |order, _| {
+        // In order already (what the watch keeps sorted stays so): nothing
+        // to tell, no round to run.
+        if order.iter().enumerate().all(|(at, &i)| at == i) {
+            return false;
+        }
+        handler(order);
+        true
+    })
+}
+
+/// [`watch_order`] that also follows the elements out of the tree and back:
+/// a component TSX removes lives on while JS holds its node (a kept `ref`),
+/// and may be inserted again. `handler` hears, each time the core looks,
+/// the order and which elements of the list are on a node out of the tree
+/// (not those on no node yet), and returns whether it changed anything. The
+/// core looks after a round that took a node out of the subtree the
+/// elements share too, and while an element is away, after any that put a
+/// node in or took one out.
+#[doc(hidden)]
+pub fn watch_placement(
+    elements: impl Fn() -> Vec<super::ElementRef> + 'static,
+    handler: impl Fn(&[usize], &[bool]) -> bool + 'static,
+) -> super::OrderWatch {
+    add_order_watch(elements, true, handler)
+}
+
+fn add_order_watch(
+    elements: impl Fn() -> Vec<super::ElementRef> + 'static,
+    placement: bool,
+    handler: impl Fn(&[usize], &[bool]) -> bool + 'static,
+) -> super::OrderWatch {
     let owner = Owner::current();
-    let handler = Rc::new(move |order: &[usize]| owner.run(|| handler(order)));
+    let handler = Rc::new(move |order: &[usize], away: &[bool]| owner.run(|| handler(order, away)));
     let watches = executor().watches.clone();
-    let (id, dirty) = watches.borrow_mut().add_order(Rc::new(elements), handler);
+    let (id, dirty) = watches
+        .borrow_mut()
+        .add_order(Rc::new(elements), handler, placement);
     let weak = Rc::downgrade(&watches);
     cleanup(move || {
         if let Some(watches) = weak.upgrade() {
