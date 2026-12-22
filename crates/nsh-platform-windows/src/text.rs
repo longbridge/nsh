@@ -1821,6 +1821,7 @@ fn paragraphs(text: &[u16]) -> Vec<(u32, u32, u32)> {
 /// A text with its leading margins (`textIndent`): what a layout is made of,
 /// the parts of the original in it, the original offset of each of its
 /// offsets, and where its margins are.
+#[derive(Clone)]
 struct Indented {
     /// The text the layout is made of (empty when there are no margins: the
     /// original text is then the layout's).
@@ -2165,6 +2166,16 @@ pub struct Prepared {
     /// The paragraphs before this text, kept typeset: it is the tail of a
     /// text that grew ([`grown`]).
     grown: Option<Rc<grown::Grown>>,
+    /// Per-direction chunks when `writing_direction` is `None` and paragraphs
+    /// resolve to both LTR and RTL. `None` keeps the single-layout fast path.
+    bidi: Option<Vec<BidiChunk>>,
+}
+
+/// A maximal contiguous run of paragraphs sharing one resolved base direction.
+struct BidiChunk {
+    start: u32,
+    rtl: bool,
+    prepared: Prepared,
 }
 
 impl Prepared {
@@ -2184,6 +2195,10 @@ impl Prepared {
 
     fn has_dwrite(&self) -> bool {
         self.transient.dwrite.borrow().is_some()
+            || self
+                .bidi
+                .as_ref()
+                .is_some_and(|chunks| chunks.iter().any(|c| c.prepared.has_dwrite()))
     }
 
     #[cfg(test)]
@@ -2222,20 +2237,100 @@ pub struct DWriteTextEngine {
     grown: RefCell<Vec<Rc<grown::Grown>>>,
 }
 
-/// The first strong direction of `s`: right to left for Hebrew and Arabic
-/// letters, left to right for other letters.
-fn first_strong(s: &str) -> Option<bool> {
-    s.chars().find_map(|c| {
-        let u = c as u32;
-        if matches!(u, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
-        {
-            Some(true)
-        } else if c.is_alphabetic() {
-            Some(false)
-        } else {
-            None
+/// The paragraph's base direction from its first strong character outside
+/// directional isolates (UAX #9 rules P2 and P3): `Some(true)` for `R`/`AL`,
+/// `Some(false)` for `L`, or `None` when none appears before a paragraph
+/// separator.
+fn paragraph_strong_rtl(units: &[u16]) -> Option<bool> {
+    use unicode_bidi::BidiClass::{AL, B, FSI, L, LRI, PDI, R, RLI};
+    let mut isolates = 0u32;
+    for c in char::decode_utf16(units.iter().copied()) {
+        // An unpaired surrogate is no strong character.
+        let Ok(c) = c else { continue };
+        match unicode_bidi::bidi_class(c) {
+            LRI | RLI | FSI => isolates += 1,
+            PDI => isolates = isolates.saturating_sub(1),
+            L if isolates == 0 => return Some(false),
+            R | AL if isolates == 0 => return Some(true),
+            B => break,
+            _ => {}
         }
-    })
+    }
+    None
+}
+
+/// Maximal contiguous UTF-16 ranges `(start, end, rtl)` of paragraphs sharing
+/// a resolved base direction when `writing_direction` is `None`.
+///
+/// Reuses [`paragraphs`] (`\r`, `\n`, `\r\n`, and `U+2029`) so chunks match
+/// DirectWrite's paragraph breaks and keep `U+2028` within its paragraph.
+/// `U+0085` is not split here to stay aligned with [`paragraphs`] and `grown`.
+fn direction_chunks(units: &[u16], default_rtl: bool) -> Vec<(u32, u32, bool)> {
+    let mut chunks: Vec<(u32, u32, bool)> = Vec::new();
+    for (start, content_end, end) in paragraphs(units) {
+        let rtl = paragraph_strong_rtl(&units[start as usize..content_end as usize])
+            .unwrap_or(default_rtl);
+        if let Some(last) = chunks.last_mut()
+            && last.2 == rtl
+        {
+            last.1 = end;
+        } else {
+            chunks.push((start, end, rtl));
+        }
+    }
+    chunks
+}
+
+/// `t`'s UTF-16 units `start..end` as a standalone [`AttributedText`] with
+/// `writing_direction` and `t`'s root strut, plus their rebased alignments
+/// (`align` and `baseline`; pass the original alignments with `start` as
+/// `alignment_base` to `prepare_single` to preserve `shift`, whose setter is
+/// crate-private in `nsh-core`).
+fn slice_text(
+    t: &AttributedText,
+    units: &[u16],
+    alignments: &nsh_core::AttachmentAlignments,
+    writing_direction: Option<bool>,
+    (start, end): (u32, u32),
+) -> (AttributedText, nsh_core::AttachmentAlignments) {
+    let mut own = nsh_core::AttachmentAlignments::default();
+    let mut attachments = Vec::new();
+    for a in t
+        .attachments
+        .iter()
+        .filter(|a| (start..end).contains(&a.index))
+    {
+        own.set(a.index - start, alignments.get(a.index));
+        own.set_baseline(a.index - start, alignments.baseline(a.index));
+        attachments.push(nsh_core::TextAttachment {
+            index: a.index - start,
+            ..*a
+        });
+    }
+    let text = AttributedText {
+        text: String::from_utf16_lossy(&units[start as usize..end as usize]),
+        spans: t
+            .spans
+            .iter()
+            .filter(|s| s.start < end && s.end > start)
+            .map(|s| TextSpan {
+                start: s.start.max(start) - start,
+                end: s.end.min(end) - start,
+                style: s.style,
+            })
+            .collect(),
+        attachments,
+        paragraph_strut: Some(t.paragraph_strut_or_first()),
+        align: t.align,
+        max_lines: t.max_lines,
+        ellipsize: t.ellipsize,
+        no_wrap: t.no_wrap,
+        writing_direction,
+        rtl: t.rtl,
+        locale: t.locale,
+        ..AttributedText::default()
+    };
+    (text, own)
 }
 
 /// The index of the span containing the UTF-16 offset `index` (the last
@@ -2690,6 +2785,9 @@ impl DWriteTextEngine {
     /// Builds `p`'s DirectWrite layout and format on demand if not currently
     /// resident; false when DirectWrite cannot create them.
     fn ensure_dwrite(&self, p: &Prepared) -> bool {
+        if p.bidi.is_some() {
+            return false;
+        }
         if p.transient.dwrite.borrow().is_some() {
             return true;
         }
@@ -2763,6 +2861,19 @@ impl DWriteTextEngine {
 
     #[cfg(test)]
     fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
+        if let Some(chunks) = &p.bidi {
+            let mut total = 0usize;
+            for (k, chunk) in chunks.iter().enumerate() {
+                let is_last = k + 1 == chunks.len();
+                total += self
+                    .configure(&chunk.prepared, width)
+                    .saturating_sub(usize::from(!is_last));
+            }
+            return match p.max_lines {
+                0 => total,
+                n => total.min(n as usize),
+            };
+        }
         if !self.ensure_dwrite(p) {
             return 0;
         }
@@ -3253,6 +3364,108 @@ impl DWriteTextEngine {
         TextLayout(Arc::new(out))
     }
 
+    /// A copy of a single-direction chunk configured to stop at `max_lines`
+    /// while keeping `parent_max_lines` on `attributed` so single-line
+    /// `NO_WRAP` trimming matches the whole text rather than turning on for
+    /// a remaining-line budget of 1 inside a multi-line text.
+    fn capped_chunk(cp: &Prepared, max_lines: u32, parent_max_lines: u32) -> Prepared {
+        let mut attributed = (*cp.attributed).clone();
+        attributed.max_lines = parent_max_lines;
+        let ellipsis = parent_max_lines > 0 && attributed.ellipsize != EllipsizeMode::Clip;
+        Prepared {
+            text: cp.text.clone(),
+            indented: cp.indented.clone(),
+            rtl: cp.rtl,
+            paragraphs: cp.paragraphs,
+            ellipsis,
+            transient: PreparedTransient::new(),
+            pending_measure_width: Cell::new(None),
+            last_layout_key: Cell::new(None),
+            spans: cp.spans.clone(),
+            base: cp.base,
+            strut: cp.strut,
+            attachments: cp.attachments.clone(),
+            no_wrap: cp.no_wrap,
+            max_lines,
+            cut: false,
+            attributed: Box::new(attributed),
+            base_size: cp.base_size,
+            grown: None,
+            bidi: None,
+        }
+    }
+
+    fn lay_out_bidi(
+        &self,
+        p: &Prepared,
+        chunks: &[BidiChunk],
+        size: Size<Points>,
+        policy: ReleasePolicy,
+        from: (u32, f32),
+    ) -> WinLayout {
+        let mut out = WinLayout::default();
+        let mut remaining = if p.max_lines == 0 {
+            usize::MAX
+        } else {
+            p.max_lines as usize
+        };
+        let mut y = from.1;
+        for (k, chunk) in chunks.iter().enumerate() {
+            let is_last = k + 1 == chunks.len();
+            let cp = &chunk.prepared;
+            let needs_cap = if remaining == usize::MAX {
+                false
+            } else {
+                if !self.ensure_dwrite(cp) {
+                    out.attachments
+                        .resize(out.attachments.len() + cp.attachments.len(), None);
+                    continue;
+                }
+                let dwrite = cp.transient.dwrite.borrow();
+                let Some(dw) = dwrite.as_ref() else {
+                    out.attachments
+                        .resize(out.attachments.len() + cp.attachments.len(), None);
+                    continue;
+                };
+                let shown = self.configure_layout(cp, &dw.layout, Some(size.width.0));
+                // Non-final chunks end in a paragraph break, so DirectWrite
+                // appends a trailing empty line that belongs to the next chunk.
+                let real_lines = shown.saturating_sub(usize::from(!is_last));
+                real_lines > remaining || (real_lines == remaining && !is_last)
+            };
+            let chunk_from = (from.0 + chunk.start, y);
+            if needs_cap {
+                if matches!(policy, ReleasePolicy::Adaptive) {
+                    cp.transient.release();
+                }
+                let capped = Self::capped_chunk(cp, remaining as u32, p.max_lines);
+                let laid = self.lay_out(&capped, size, ReleasePolicy::Adaptive, chunk_from);
+                out.append(&laid);
+                out.attachments.resize(p.attachments.len(), None);
+                break;
+            }
+            let mut laid = self.lay_out(cp, size, policy, chunk_from);
+            if !is_last {
+                let Some(last) = laid.lines.pop() else {
+                    out.attachments
+                        .resize(out.attachments.len() + cp.attachments.len(), None);
+                    continue;
+                };
+                y = last.info.y.0;
+            }
+            let count = laid.lines.len();
+            out.append(&laid);
+            if remaining != usize::MAX {
+                remaining = remaining.saturating_sub(count);
+                if remaining == 0 {
+                    out.attachments.resize(p.attachments.len(), None);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// `p` laid out at `size`, its offsets and y starting from `from` (a
     /// grown text's pieces and tail start where those before them end).
     fn lay_out(
@@ -3262,6 +3475,9 @@ impl DWriteTextEngine {
         policy: ReleasePolicy,
         from: (u32, f32),
     ) -> WinLayout {
+        if let Some(chunks) = &p.bidi {
+            return self.lay_out_bidi(p, chunks, size, policy, from);
+        }
         if !self.ensure_dwrite(p) {
             return WinLayout::default();
         }
@@ -3757,10 +3973,53 @@ impl DWriteTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
         indent: Option<Points>,
     ) -> Prepared {
+        self.prepare_single(t, alignments, 0, indent)
+    }
+
+    /// Like [`Self::prepare_alone`], resolving attachment alignments at
+    /// `alignment_base + a.index` so sliced bidi chunks preserve
+    /// `AttachmentAlignments::shift`.
+    fn prepare_single(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        alignment_base: u32,
+        indent: Option<Points>,
+    ) -> Prepared {
         let text: Vec<u16> = t.text.encode_utf16().collect();
-        let rtl = t
-            .writing_direction
-            .unwrap_or_else(|| first_strong(&t.text).unwrap_or(t.rtl));
+        let (rtl, bidi) = match t.writing_direction {
+            Some(rtl) => (rtl, None),
+            None => {
+                let chunks = direction_chunks(&text, t.rtl);
+                if chunks.len() <= 1 {
+                    (chunks.first().map_or(t.rtl, |c| c.2), None)
+                } else {
+                    let first_rtl = chunks[0].2;
+                    let chunks = chunks
+                        .into_iter()
+                        .map(|(start, end, chunk_rtl)| {
+                            let (chunk_text, _) =
+                                slice_text(t, &text, alignments, Some(chunk_rtl), (start, end));
+                            let chunk_text = AttributedText {
+                                max_lines: 0,
+                                ..chunk_text
+                            };
+                            BidiChunk {
+                                start,
+                                rtl: chunk_rtl,
+                                prepared: self.prepare_single(
+                                    &chunk_text,
+                                    alignments,
+                                    alignment_base + start,
+                                    indent,
+                                ),
+                            }
+                        })
+                        .collect();
+                    (first_rtl, Some(chunks))
+                }
+            }
+        };
         let spans: Vec<SpanBox> = t
             .spans
             .iter()
@@ -3794,7 +4053,7 @@ impl DWriteTextEngine {
         // which DirectWrite breaks and justifies the first line within.
         let indent = indent.map_or(0.0, |indent| indent.0);
         let margin = indent > 0.0 && !text.is_empty();
-        let indented = if margin {
+        let indented = if margin && bidi.is_none() {
             indented(&text, indent)
         } else {
             Indented::plain(len)
@@ -3822,7 +4081,11 @@ impl DWriteTextEngine {
                 .attachments
                 .iter()
                 .map(|a| {
-                    let font = if alignments.get(a.index) == nsh_core::VerticalAlign::Baseline {
+                    let orig = nsh_core::TextAttachment {
+                        index: a.index + alignment_base,
+                        ..*a
+                    };
+                    let font = if alignments.get(orig.index) == nsh_core::VerticalAlign::Baseline {
                         nsh_core::FontExtent::default()
                     } else {
                         let style = t
@@ -3836,12 +4099,12 @@ impl DWriteTextEngine {
                             Points(m.x * size),
                         )
                     };
-                    let (up, down) = alignments.extent(a, font);
+                    let (up, down) = alignments.extent(&orig, font);
                     AttachmentBox {
                         index: a.index,
                         width: a.width.0,
                         height: a.height.0,
-                        top: alignments.ascent(a, font).0,
+                        top: alignments.ascent(&orig, font).0,
                         up: up.0,
                         down: down.0,
                     }
@@ -3853,7 +4116,75 @@ impl DWriteTextEngine {
             attributed: Box::new(t.clone()),
             base_size: root_strut.font_size.0,
             grown: None,
+            bidi,
         }
+    }
+
+    fn measure_bidi(
+        &self,
+        p: &Prepared,
+        chunks: &[BidiChunk],
+        max_width: Option<f32>,
+        mut height: f32,
+        mut width_acc: grown::PiecesWidth,
+    ) -> Size<Points> {
+        let mut remaining = if p.max_lines == 0 {
+            usize::MAX
+        } else {
+            p.max_lines as usize
+        };
+        for (k, chunk) in chunks.iter().enumerate() {
+            let is_last = k + 1 == chunks.len();
+            let cp = &chunk.prepared;
+            cp.pending_measure_width.set(max_width.map(width_bits));
+            if !self.ensure_dwrite(cp) {
+                continue;
+            }
+            let measured = {
+                let dwrite = cp.transient.dwrite.borrow();
+                let Some(dw) = dwrite.as_ref() else {
+                    continue;
+                };
+                let shown = self.configure_layout(cp, &dw.layout, max_width);
+                let real_lines = shown.saturating_sub(usize::from(!is_last));
+                if real_lines > remaining || (real_lines == remaining && !is_last) {
+                    None
+                } else {
+                    let lines = cp.transient.lines.borrow();
+                    for h in Self::line_heights(cp, &lines[..real_lines]) {
+                        height += h;
+                    }
+                    let m = Self::metrics(&dw.layout);
+                    Some((
+                        real_lines,
+                        (m.left, m.left + m.widthIncludingTrailingWhitespace),
+                        m.widthIncludingTrailingWhitespace,
+                    ))
+                }
+            };
+            if let Some((real_lines, extent, w)) = measured {
+                width_acc.push(chunk.rtl, extent, w);
+                if remaining != usize::MAX {
+                    remaining -= real_lines;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            } else {
+                let capped = Self::capped_chunk(cp, remaining as u32, p.max_lines);
+                let size = self.measure_exact(&capped, max_width.map(Points));
+                height += size.height.0;
+                width_acc.push_width(size.width.0);
+                break;
+            }
+        }
+        let mut width = width_acc.finish();
+        if let Some(max) = max_width
+            && !p.no_wrap
+        {
+            width = width.min(max.max(0.0));
+        }
+        Size::new(Points(width), Points(height))
     }
 
     fn measure_exact(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -3865,6 +4196,9 @@ impl DWriteTextEngine {
             .grown
             .as_ref()
             .map(|grown| self.measure_pieces(grown, max_width, &mut height));
+        if let Some(chunks) = &p.bidi {
+            return self.measure_bidi(p, chunks, max_width, height, pieces.unwrap_or_default());
+        }
         if !self.ensure_dwrite(p) {
             return Size::new(px(0.0), px(0.0));
         }
@@ -3892,8 +4226,13 @@ impl DWriteTextEngine {
             let m = Self::metrics(layout);
             // DirectWrite's width spans all lines, trailing whitespace as aligned.
             match pieces {
-                Some((left, right)) => {
-                    right.max(m.left + m.widthIncludingTrailingWhitespace) - left.min(m.left)
+                Some(mut acc) => {
+                    acc.push(
+                        p.rtl,
+                        (m.left, m.left + m.widthIncludingTrailingWhitespace),
+                        m.widthIncludingTrailingWhitespace,
+                    );
+                    acc.finish()
                 }
                 None => m.widthIncludingTrailingWhitespace,
             }
@@ -6646,10 +6985,465 @@ mod tests {
 
     #[test]
     fn directions() {
-        assert_eq!(first_strong("123 hello"), Some(false));
-        assert_eq!(first_strong("123 שלום"), Some(true));
-        assert_eq!(first_strong("مرحبا hello"), Some(true));
-        assert_eq!(first_strong("123 !"), None);
+        let u16s = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(paragraph_strong_rtl(&u16s("123 hello")), Some(false));
+        assert_eq!(paragraph_strong_rtl(&u16s("123 שלום")), Some(true));
+        assert_eq!(paragraph_strong_rtl(&u16s("مرحبا hello")), Some(true));
+        assert_eq!(paragraph_strong_rtl(&u16s("123 !")), None);
+        // UAX #9 P2: skip LRI/RLI/FSI..PDI isolates and unpaired surrogates.
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("\u{2067}Hello\u{2069} مرحبا")),
+            Some(true)
+        );
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("\u{2067}مرحبا\u{2069} Hello")),
+            Some(false)
+        );
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("\u{2066}\u{2067}مرحبا\u{2069} x\u{2069} مرحبا")),
+            Some(true)
+        );
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("\u{2068}Hello\u{2069} שלום")),
+            Some(true)
+        );
+        assert_eq!(paragraph_strong_rtl(&u16s("\u{2067}Hello")), None);
+        assert_eq!(paragraph_strong_rtl(&u16s("\u{2069}Hello")), Some(false));
+        assert_eq!(paragraph_strong_rtl(&[0xD800, 'م' as u16]), Some(true));
+        // U+2028 stays within the paragraph; BidiClass::B terminates the scan.
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("Hello\u{2028}مرحبا")),
+            Some(false)
+        );
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("مرحبا\u{2028}Hello")),
+            Some(true)
+        );
+        assert_eq!(paragraph_strong_rtl(&u16s("123\nمرحبا")), None);
+        assert_eq!(paragraph_strong_rtl(&u16s("123\u{0085}مرحبا")), None);
+    }
+
+    #[test]
+    fn per_paragraph_bidi_direction_and_alignment() {
+        let engine = engine();
+        let box_w = 260.0;
+        let sample = "Hello world\nمرحبا بالعالم\nAnother English\nשלום עולם";
+        let first_bidi = |l: &WinLayout, k: usize| {
+            let line = &l.lines[k];
+            l.runs[line.runs.clone()]
+                .iter()
+                .find(|r| !r.sign)
+                .expect("line has a run")
+                .bidi
+        };
+
+        // Natural direction with Auto alignment in an LTR container.
+        let mut t = text(&[(sample, plain(14.0))]);
+        t.align = TextAlign::Auto;
+        t.writing_direction = None;
+        t.rtl = false;
+        let p = engine.prepare(&t);
+        assert!(p.bidi.is_some());
+        let measured = engine.measure(&p, Some(px(box_w)));
+        let laid = engine.layout(&p, Size::new(px(box_w), measured.height));
+        let l = laid.downcast::<WinLayout>().expect("laid");
+        assert_eq!(l.lines.len(), 4);
+        for (k, expected_rtl) in [false, true, false, true].into_iter().enumerate() {
+            let info = &l.lines[k].info;
+            assert_eq!(first_bidi(l, k), u32::from(expected_rtl), "line {k}");
+            if expected_rtl {
+                assert!(
+                    (info.x.0 + info.width.0 - box_w).abs() < 2.0,
+                    "line {k}: {info:?}"
+                );
+            } else {
+                assert!(info.x.0 < 2.0, "line {k}: {info:?}");
+            }
+        }
+
+        // Explicit writing_direction overrides every paragraph on the fast path.
+        for forced_rtl in [false, true] {
+            let mut t = text(&[(sample, plain(14.0))]);
+            t.align = TextAlign::Auto;
+            t.writing_direction = Some(forced_rtl);
+            t.rtl = false;
+            let p = engine.prepare(&t);
+            assert!(p.bidi.is_none());
+            let measured = engine.measure(&p, Some(px(box_w)));
+            let laid = engine.layout(&p, Size::new(px(box_w), measured.height));
+            let l = laid.downcast::<WinLayout>().expect("laid");
+            assert_eq!(l.lines.len(), 4);
+            for (k, line) in l.lines.iter().enumerate() {
+                let info = &line.info;
+                if forced_rtl {
+                    assert!(
+                        (info.x.0 + info.width.0 - box_w).abs() < 2.0,
+                        "forced rtl line {k}: {info:?}"
+                    );
+                } else {
+                    assert!(info.x.0 < 2.0, "forced ltr line {k}: {info:?}");
+                }
+            }
+        }
+
+        // Explicit physical alignments apply uniformly while keeping per-paragraph bidi levels.
+        for align in [TextAlign::Left, TextAlign::Right, TextAlign::Center] {
+            let mut t = text(&[(sample, plain(14.0))]);
+            t.align = align;
+            t.writing_direction = None;
+            t.rtl = false;
+            let p = engine.prepare(&t);
+            assert!(p.bidi.is_some());
+            let measured = engine.measure(&p, Some(px(box_w)));
+            let laid = engine.layout(&p, Size::new(px(box_w), measured.height));
+            let l = laid.downcast::<WinLayout>().expect("laid");
+            assert_eq!(l.lines.len(), 4);
+            for (k, expected_rtl) in [false, true, false, true].into_iter().enumerate() {
+                let info = &l.lines[k].info;
+                assert_eq!(
+                    first_bidi(l, k),
+                    u32::from(expected_rtl),
+                    "{align:?} line {k}"
+                );
+                match align {
+                    TextAlign::Left => assert!(info.x.0 < 2.0, "{align:?} line {k}: {info:?}"),
+                    TextAlign::Right => assert!(
+                        (info.x.0 + info.width.0 - box_w).abs() < 2.0,
+                        "{align:?} line {k}: {info:?}"
+                    ),
+                    TextAlign::Center => assert!(
+                        (info.x.0 + info.width.0 / 2.0 - box_w / 2.0).abs() < 2.0,
+                        "{align:?} line {k}: {info:?}"
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Auto alignment in an RTL container aligns all lines right while
+        // preserving each paragraph's own reading direction.
+        let mut t = text(&[(sample, plain(14.0))]);
+        t.align = TextAlign::Auto;
+        t.writing_direction = None;
+        t.rtl = true;
+        let p = engine.prepare(&t);
+        assert!(p.bidi.is_some());
+        let measured = engine.measure(&p, Some(px(box_w)));
+        let laid = engine.layout(&p, Size::new(px(box_w), measured.height));
+        let l = laid.downcast::<WinLayout>().expect("laid");
+        assert_eq!(l.lines.len(), 4);
+        for (k, expected_rtl) in [false, true, false, true].into_iter().enumerate() {
+            let info = &l.lines[k].info;
+            assert_eq!(
+                first_bidi(l, k),
+                u32::from(expected_rtl),
+                "rtl container line {k}"
+            );
+            assert!(
+                (info.x.0 + info.width.0 - box_w).abs() < 2.0,
+                "rtl container line {k}: {info:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_paragraph_bidi_isolates_neutral_and_line_separator() {
+        let engine = engine();
+        let box_w = 260.0;
+
+        // Isolates hide the leading opposite-direction word during direction resolution.
+        let mut isolated = text(&[(
+            "\u{2067}Hello\u{2069} مرحبا\n\u{2067}مرحبا\u{2069} Hello",
+            plain(14.0),
+        )]);
+        isolated.align = TextAlign::Auto;
+        let p = engine.prepare(&isolated);
+        assert!(p.bidi.is_some());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].x.0 + lines[0].width.0 - box_w).abs() < 2.0);
+        assert!(lines[1].x.0 < 2.0);
+
+        // Neutral paragraph falls back to container `rtl`.
+        let mut neutral_ltr = text(&[("12345\nمرحبا", plain(14.0))]);
+        neutral_ltr.align = TextAlign::Auto;
+        neutral_ltr.rtl = false;
+        let p = engine.prepare(&neutral_ltr);
+        assert!(p.bidi.is_some());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].x.0 < 2.0);
+        assert!((lines[1].x.0 + lines[1].width.0 - box_w).abs() < 2.0);
+
+        let mut neutral_rtl = text(&[("12345\nمرحبا", plain(14.0))]);
+        neutral_rtl.align = TextAlign::Auto;
+        neutral_rtl.rtl = true;
+        let p = engine.prepare(&neutral_rtl);
+        assert!(p.bidi.is_none());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].x.0 + lines[0].width.0 - box_w).abs() < 2.0);
+        assert!((lines[1].x.0 + lines[1].width.0 - box_w).abs() < 2.0);
+
+        // U+2028 splits lines without resetting the paragraph direction.
+        let mut line_sep = text(&[("Hello\u{2028}مرحبا\nمرحبا\u{2028}Hello", plain(14.0))]);
+        line_sep.align = TextAlign::Auto;
+        let p = engine.prepare(&line_sep);
+        assert!(p.bidi.is_some());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].x.0 < 2.0 && lines[1].x.0 < 2.0, "{lines:?}");
+        assert!(
+            (lines[2].x.0 + lines[2].width.0 - box_w).abs() < 2.0
+                && (lines[3].x.0 + lines[3].width.0 - box_w).abs() < 2.0,
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn per_paragraph_bidi_indent() {
+        let engine = engine();
+        let box_w = 260.0;
+        let indent = 24.0;
+        let mut t = text(&[("Hello world\nمرحبا بالعالم", plain(14.0))]);
+        t.align = TextAlign::Auto;
+        let mut options = nsh_core::TextOptions::default();
+        options.indent = Some(px(indent));
+        let p = engine.prepare_with(&t, &nsh_core::AttachmentAlignments::default(), &options);
+        assert!(p.bidi.is_some());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].x.0 >= indent - 1.0, "{:?}", lines[0]);
+        assert!(lines[0].x.0 < indent + 8.0, "{:?}", lines[0]);
+        assert!(
+            lines[1].x.0 + lines[1].width.0 <= box_w - indent + 1.0,
+            "{:?}",
+            lines[1]
+        );
+        assert!(lines[1].x.0 > 100.0, "{:?}", lines[1]);
+    }
+
+    #[test]
+    fn per_paragraph_bidi_max_lines_and_attachments() {
+        let engine = engine();
+
+        // Truncation inside chunk 0.
+        let mut inside0 = text(&[(
+            "Hello world wraps across lines here\nمرحبا بالعالم",
+            plain(14.0),
+        )]);
+        inside0.max_lines = 1;
+        inside0.ellipsize = EllipsizeMode::Tail;
+        let p = engine.prepare(&inside0);
+        let m = engine.measure(&p, Some(px(100.0)));
+        let laid = engine.layout(&p, Size::new(px(100.0), m.height));
+        let l = laid.downcast::<WinLayout>().expect("laid");
+        assert_eq!(l.lines.len(), 1);
+        assert!(l.runs.iter().any(|r| r.sign));
+
+        // Boundary truncation (`real_lines == remaining && !is_last`) plus attachments.
+        let style = plain(14.0);
+        let single_with_att = |prefix: &str| {
+            let mut single = AttributedText::default();
+            let mut single_align = nsh_core::AttachmentAlignments::default();
+            single.push(prefix, style);
+            single_align.push(
+                &mut single,
+                nsh_core::geometry::size(Points(12.0), Points(12.0)),
+                nsh_core::VerticalAlign::Baseline,
+                style,
+            );
+            engine
+                .measure_exact(&engine.prepare_aligned(&single, &single_align), None)
+                .width
+                .0
+        };
+        let hello_w = single_with_att("Hi ");
+        let arabic_w = single_with_att("م ");
+        let mut at_boundary = AttributedText::default();
+        let mut alignments = nsh_core::AttachmentAlignments::default();
+        at_boundary.push("Hi ", style);
+        alignments.push(
+            &mut at_boundary,
+            nsh_core::geometry::size(Points(12.0), Points(12.0)),
+            nsh_core::VerticalAlign::Baseline,
+            style,
+        );
+        at_boundary.push("\nم ", style);
+        alignments.push(
+            &mut at_boundary,
+            nsh_core::geometry::size(Points(12.0), Points(12.0)),
+            nsh_core::VerticalAlign::Baseline,
+            style,
+        );
+        at_boundary.push("\nW ", style);
+        alignments.push(
+            &mut at_boundary,
+            nsh_core::geometry::size(Points(12.0), Points(12.0)),
+            nsh_core::VerticalAlign::Baseline,
+            style,
+        );
+        at_boundary.ellipsize = EllipsizeMode::Tail;
+        at_boundary.align = TextAlign::Auto;
+
+        // Uncapped: all 3 attachments placed on their respective lines.
+        let p0 = engine.prepare_aligned(&at_boundary, &alignments);
+        assert!(p0.bidi.is_some());
+        let m0 = engine.measure(&p0, Some(px(260.0)));
+        let l0 = engine.layout(&p0, Size::new(px(260.0), m0.height));
+        let a0 = engine.attachments(&l0);
+        assert_eq!(a0.len(), 3);
+        let y0 = a0[0].expect("att 0").y;
+        let y1 = a0[1].expect("att 1").y;
+        let y2 = a0[2].expect("att 2").y;
+        assert!(y0 < y1 && y1 < y2, "{a0:?}");
+
+        // Capped at chunk 0 boundary: paragraph_cut ellipsis and trailing attachments None.
+        let mut c1 = at_boundary.clone();
+        c1.max_lines = 1;
+        let p1 = engine.prepare_aligned(&c1, &alignments);
+        let m1 = engine.measure(&p1, Some(px(260.0)));
+        let l1 = engine.layout(&p1, Size::new(px(260.0), m1.height));
+        let lines1 = engine.lines(&l1);
+        assert_eq!(lines1.len(), 1);
+        assert!(
+            lines1[0].width.0 > hello_w + 1.0,
+            "expected paragraph_cut ellipsis: {:?} vs {hello_w}",
+            lines1[0]
+        );
+        let a1 = engine.attachments(&l1);
+        assert_eq!(a1.len(), 3);
+        assert!(
+            a1[0].is_some() && a1[1].is_none() && a1[2].is_none(),
+            "{a1:?}"
+        );
+
+        // Capped at chunk 1 boundary: line 1 keeps RTL alignment and gets ellipsis.
+        let mut c2 = at_boundary.clone();
+        c2.max_lines = 2;
+        let p2 = engine.prepare_aligned(&c2, &alignments);
+        let m2 = engine.measure(&p2, Some(px(260.0)));
+        let l2 = engine.layout(&p2, Size::new(px(260.0), m2.height));
+        let lines2 = engine.lines(&l2);
+        assert_eq!(lines2.len(), 2);
+        assert!(lines2[0].x.0 < 2.0);
+        assert!((lines2[1].x.0 + lines2[1].width.0 - 260.0).abs() < 2.0);
+        assert!(
+            lines2[1].width.0 > arabic_w + 1.0,
+            "expected paragraph_cut ellipsis on line 1: {:?} vs {arabic_w}",
+            lines2[1]
+        );
+        let a2 = engine.attachments(&l2);
+        assert_eq!(a2.len(), 3);
+        assert!(
+            a2[0].is_some() && a2[1].is_some() && a2[2].is_none(),
+            "{a2:?}"
+        );
+
+        // Truncation inside chunk 1.
+        let mut inside1 = text(&[(
+            "Hello\nمرحبا بالعالم الطويل جدا جدا جدا جدا جدا جدا",
+            plain(14.0),
+        )]);
+        inside1.max_lines = 2;
+        inside1.ellipsize = EllipsizeMode::Tail;
+        let p = engine.prepare(&inside1);
+        let m = engine.measure(&p, Some(px(120.0)));
+        let laid = engine.layout(&p, Size::new(px(120.0), m.height));
+        let l = laid.downcast::<WinLayout>().expect("laid");
+        assert_eq!(l.lines.len(), 2);
+        assert!(l.lines[0].info.x.0 < 2.0);
+        assert!((l.lines[1].info.x.0 + l.lines[1].info.width.0 - 120.0).abs() < 2.0);
+        assert!(l.runs[l.lines[1].runs.clone()].iter().any(|r| r.sign));
+    }
+
+    #[test]
+    fn per_paragraph_bidi_measure_first_baseline_and_geometry() {
+        let engine = engine();
+        let line0 = "Hello world";
+        let line1 = "مرحبا بالعالم";
+        let combined = format!("{line0}\n{line1}");
+        let split = (line0.encode_utf16().count() + 1) as u32;
+        let total_len = combined.encode_utf16().count() as u32;
+
+        let mut t = text(&[(&combined, plain(14.0))]);
+        t.align = TextAlign::Auto;
+        let p = engine.prepare(&t);
+        assert!(p.bidi.is_some());
+
+        // Unbounded measure must stay finite and match the wider paragraph.
+        let natural = engine.measure(&p, None);
+        let w0 = engine
+            .measure_exact(&engine.prepare(&text(&[(line0, plain(14.0))])), None)
+            .width
+            .0;
+        let w1 = engine
+            .measure_exact(&engine.prepare(&text(&[(line1, plain(14.0))])), None)
+            .width
+            .0;
+        let expected_w = w0.max(w1).ceil();
+        assert!(
+            natural.width.0 > 0.0 && natural.width.0 < 1000.0,
+            "{natural:?}"
+        );
+        assert!(
+            (natural.width.0 - expected_w).abs() <= 1.0,
+            "{natural:?} vs {expected_w}"
+        );
+
+        // first_baseline agrees with line 0.
+        let box_w = 260.0;
+        let baseline = engine
+            .first_baseline(&p, px(box_w))
+            .expect("first baseline");
+        let m = engine.measure(&p, Some(px(box_w)));
+        let laid = engine.layout(&p, Size::new(px(box_w), m.height));
+        let lines = engine.lines(&laid);
+        assert_eq!(lines.len(), 2);
+        assert!((baseline.0 - (lines[0].y + lines[0].ascender).0).abs() < 0.01);
+
+        // caret_rect, hit_test, and range_rects span both chunks cleanly.
+        let c0 = engine
+            .caret_rect(&laid, TextPosition::new(0, Affinity::Downstream))
+            .expect("caret 0");
+        let c1 = engine
+            .caret_rect(&laid, TextPosition::new(split, Affinity::Downstream))
+            .expect("caret split");
+        assert!(c0.origin.x.0 < 2.0, "{c0:?}");
+        assert!(c1.origin.x.0 > 100.0, "{c1:?}");
+
+        let hit0 = engine.hit_test(
+            &laid,
+            nsh_core::geometry::point(Points(0.5), Points(lines[0].y.0 + 1.0)),
+        );
+        let hit1 = engine.hit_test(
+            &laid,
+            nsh_core::geometry::point(
+                Points(lines[1].x.0 + lines[1].width.0 / 2.0),
+                Points(lines[1].y.0 + 1.0),
+            ),
+        );
+        assert_eq!(hit0.offset, 0);
+        assert!(hit1.offset >= split && hit1.offset <= total_len, "{hit1:?}");
+
+        let mut rects = Vec::new();
+        engine.range_rects(&laid, 0..total_len, &mut rects);
+        assert!(rects.len() >= 2, "{rects:?}");
+        assert!(
+            rects
+                .iter()
+                .any(|r| (r.origin.y.0 - lines[0].y.0).abs() < 0.5)
+        );
+        assert!(
+            rects
+                .iter()
+                .any(|r| (r.origin.y.0 - lines[1].y.0).abs() < 0.5)
+        );
     }
 
     /// [`offset_map`] answers what [`from_cut`] does, margins and cuts alike.
