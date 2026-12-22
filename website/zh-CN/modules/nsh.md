@@ -1123,6 +1123,14 @@ const fontScale: Accessor<number>;
 
 用户偏好的文字大小相对于默认大小的比例（`1` 为默认；iOS 上是动态字体，Android 上是字体大小设置），或嵌入它的应用设置的文字大小；应用设置了自己的文字大小时为应用的值（[`setFontScale`](#setfontscale)）。响应式。Rust：`font_scale() -> f32`。除非设置了 `allowFontScaling={false}`，文本本身已经会随之缩放；当其他尺寸（例如文字旁边的图标）也需要跟随时再读取它。在 Android 14 及以上，大字放大的倍数小于这个数：为 2 时，24 点的标题按 36 点绘制，旁边用 `fontScale()` 计算尺寸的图标却会放大到 48 点（[文字大小](../docs/device-and-environment.md#文字大小)）。
 
+### uiScale
+
+```ts
+const uiScale: Accessor<number>;
+```
+
+绘制应用时相对于平台点的放大倍数（`1` 为默认）：应用自己的[界面缩放](../docs/device-and-environment.md#界面缩放)（[`setUiScale`](#setuiscale)），否则是嵌入它的应用设置的。响应式。Rust：`ui_scale() -> f32`。长度不需要换算：无论倍数是多少，应用都按自己的点布局、测量和接收事件。它用来换算始终使用屏幕的点的值，例如窗口的位置和尺寸。
+
 ### locale
 
 ```ts
@@ -1245,6 +1253,14 @@ function setFontScale(scale: number | "system"): void;
 ```
 
 无论用户的文字大小设置如何，立即让应用的文字按 `scale` 倍显示：`fontScale()` 读到这个值，所有允许字体缩放的文字重新排版，和用户修改设置时一样；长度和 `rem` 保持不变。系统设置变化时它保持不变，也优先于宿主应用设置的文字大小；`"system"` 恢复跟随它们。桌面应用用它给用户提供自己的文字大小设置（在 macOS 上，不设置它时 `fontScale()` 为 1）。传入的值不是大于 0 的有限数时抛出 `TypeError`。Rust：`set_font_scale(Some(1.3))`（`None` 表示跟随系统）。
+
+### setUiScale
+
+```ts
+function setUiScale(scale: number | "system"): void;
+```
+
+把应用放大为 `scale` 倍，即代码编辑器和浏览器那样的[界面缩放](../docs/device-and-environment.md#界面缩放)：文字、间距、尺寸、边框和图片一起放大，应用在相应缩小的窗口中布局。`uiScale()`、`windowSize()`、`pixelRatio()` 和环境中的其他长度立即读到新值，应用的所有窗口都一样。它优先于宿主应用的缩放；`"system"` 恢复为宿主的缩放（没有时为 `1`）。文字的大小由它和 `fontScale()` 相乘得出。超出 0.5 到 3 的值取边界值；传入的值不是大于 0 的有限数时抛出 `TypeError`。Rust：`set_ui_scale(Some(1.25))`（`None` 表示跟随宿主应用）。
 
 ### fpsEnabled 和 setFpsEnabled
 

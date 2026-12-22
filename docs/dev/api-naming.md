@@ -200,10 +200,12 @@ go elsewhere under these rules rather than into them.
   contents; Rust's `FilePickRequest` has no folder mode either. `OpenDialog` / `SaveDialog` are only the requests
   `FileDialog` sends the platform (no builders), so Rust has one dialog vocabulary.
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
-  `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`, `setFontScale`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
+  `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`, `setFontScale`, `setUiScale`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).
-  Rust's counterpart to `setFontScale` is `element::set_font_scale(Option<f32>)` in the prelude.
-  Both JS runtimes call that same function. `None` follows the system or embedding app again.
+  Rust's counterparts to `setFontScale` and `setUiScale` are `element::set_font_scale(Option<f32>)` and
+  `element::set_ui_scale(Option<f32>)` in the prelude. Both JS runtimes call those same functions. `None` follows the
+  system or embedding app again. `setUiScale` shares its name with the embedding APIs' (`AppView::set_ui_scale`), as
+  the two set the same scale.
   The user's accent is `accentColor()`, CSS's `AccentColor` system color as a value (React Native has it only as
   `PlatformColor` names, one per platform); Rust's `accent_color()` gives both shades as an `AdaptiveColor`, as
   theme colors are.

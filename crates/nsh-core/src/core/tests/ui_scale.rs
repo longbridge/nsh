@@ -520,6 +520,126 @@ fn events_come_back_in_the_apps_points() {
     assert_eq!(fields[0].1, PayloadValue::Point(point(px(10.0), px(20.0))));
     assert_eq!(fields[1].1, PayloadValue::Size(size_pt(100.0, 50.0)));
     assert_eq!(fields[2].1, PayloadValue::Number(3.0));
+
+    // The room the window's buttons take in the app's own title bar.
+    let mut payload = EventPayload::Window(Box::new(crate::desktop::WindowEvent::TitleBar(
+        crate::geometry::Edges {
+            top: px(50.0),
+            left: px(75.0),
+            ..Default::default()
+        },
+    )));
+    payload.unscale(1.25);
+    assert!(matches!(
+        &payload,
+        EventPayload::Window(event) if matches!(
+            **event,
+            crate::desktop::WindowEvent::TitleBar(area)
+                if area.top == px(40.0) && area.left == px(60.0)
+        )
+    ));
+}
+
+/// A window's frame is in the screen's points at every scale; the bar the
+/// app draws in it and the content it fits are in the app's, and go out
+/// again when the scale changes.
+#[test]
+fn a_windows_own_bar_and_fitted_content_follow_the_scale() {
+    use StyleValue::{Number, Str};
+
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, SizeToContent, TitleBarOptions, TitleBarStyle,
+        WindowAttributes, WindowRequest,
+    };
+
+    let mut c = approx();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_ui_scale(1.5);
+    let bar = |height: f32, x: f32, y: f32| TitleBarOptions {
+        style: TitleBarStyle::Hidden,
+        height: Some(px(height)),
+        controls_offset: Some(point(px(x), px(y))),
+        ..Default::default()
+    };
+    let min_size = Some(Some(size_pt(480.0, 200.0)));
+    let mut open = OpenWindow {
+        implicit: true,
+        ..OpenWindow::default()
+    };
+    open.options.id = "main".into();
+    open.options.default_size = Some(size_pt(600.0, 300.0));
+    open.options.attributes = WindowAttributes {
+        min_size,
+        size_to_content: Some(SizeToContent::Height),
+        title_bar: Some(bar(40.0, 16.0, 12.0)),
+        ..Default::default()
+    };
+    add(&mut c, 2, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        2,
+        &[("width", Str("100%")), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }],
+    );
+    let commands = |batch: &MountBatch| -> Vec<DesktopCommand> {
+        batch
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Desktop(command),
+                } => Some((**command).clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let fitted = |height: f32| {
+        DesktopCommand::Request(WindowRequest::SetContentSize {
+            width: None,
+            height: Some(px(height)),
+        })
+    };
+
+    let batch = c.commit().unwrap();
+    let sent = commands(&batch);
+    let opened = sent.iter().find_map(|command| match command {
+        DesktopCommand::OpenWindow(open) => Some(&open.options),
+        _ => None,
+    });
+    let options = opened.expect("the window opens");
+    assert_eq!(options.default_size, Some(size_pt(600.0, 300.0)));
+    assert_eq!(options.attributes.min_size, min_size);
+    assert_eq!(options.attributes.title_bar, Some(bar(60.0, 24.0, 18.0)));
+    assert!(sent.contains(&fitted(150.0)), "{sent:?}");
+    // Laid out as wide as it opens, before the platform reports its size.
+    assert_eq!(frame_of(&batch, 3).map(|f| f.size.width), Some(px(600.0)));
+
+    c.set_ui_scale(2.0);
+    let batch = c.commit().unwrap();
+    let sent = commands(&batch);
+    assert_eq!(
+        sent,
+        [
+            DesktopCommand::SetAttributes(Box::new(WindowAttributes {
+                title_bar: Some(bar(80.0, 32.0, 24.0)),
+                ..Default::default()
+            })),
+            fitted(200.0),
+        ]
+    );
+    assert_eq!(frame_of(&batch, 3).map(|f| f.size.width), Some(px(600.0)));
 }
 
 #[test]

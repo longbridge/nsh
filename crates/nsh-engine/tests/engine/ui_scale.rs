@@ -1,14 +1,15 @@
-//! An embedding app's UI scale (`Environment::ui_scale`, the platforms'
-//! `set_ui_scale`): the app lays out and reads its window, pixel ratio and
-//! events in its own points while the platform gets its own, and a change
-//! lays the views out again where they are.
+//! The UI scale an embedding app gives (`Environment::ui_scale`, the
+//! platforms' `set_ui_scale`) or the app asks for (`setUiScale`): the app
+//! lays out and reads its window, pixel ratio and events in its own points
+//! while the platform gets its own, and a change lays the views out again
+//! where they are.
 
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use nsh_core::{
-    ApproxTextEngine, Bounds, EventKind, EventPayload, MountBatch, MountItem, MouseEvent, NodeId,
-    Points, Size, geometry::px, keymap::Modifiers,
+    ApproxTextEngine, Bounds, Command, EventKind, EventPayload, MountBatch, MountItem, MouseEvent,
+    NodeId, Points, Size, geometry::px, keymap::Modifiers,
 };
 use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
 
@@ -104,13 +105,15 @@ fn start_source(
 }
 
 /// What the batches tell until the log text satisfies `done`: the log, the
-/// last frame of view `box` and its id, the last font size of the log.
+/// last frame of view `box` and its id, the last font size of the log, the
+/// window the app opened.
 #[derive(Default)]
 struct Seen {
     log: String,
     frame: Option<Bounds<Points>>,
     font: Option<f32>,
     box_id: Option<NodeId>,
+    window: Option<NodeId>,
 }
 
 fn until(rx: &Receiver<MountBatch>, seen: &mut Seen, done: impl Fn(&Seen) -> bool) {
@@ -127,6 +130,12 @@ fn until(rx: &Receiver<MountBatch>, seen: &mut Seen, done: impl Fn(&Seen) -> boo
                 MountItem::Text { text, .. } if text.text.starts_with("log ") => {
                     seen.log = text.text.clone();
                     seen.font = Some(text.spans[0].style.font_size.0);
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(command),
+                } if matches!(**command, nsh_core::desktop::DesktopCommand::OpenWindow(_)) => {
+                    seen.window = Some(*id);
                 }
                 _ => {}
             }
@@ -203,6 +212,138 @@ fn a_new_scale_lays_the_app_out_again() {
     engine.control().set_environment(environment(f32::NAN));
     until(&rx, &mut seen, |s| s.log.starts_with("log 400x800 @2 "));
     assert_eq!(seen.frame.unwrap().size.width, px(100.0));
+}
+
+const ZOOM_APP: &str = r#"import { mount, pixelRatio, setUiScale, signal, Text, uiScale, View, windowSize } from "nsh";
+
+const refused = [0, -1, NaN, Infinity, 1e300, "large", null].filter((scale) => {
+  try {
+    setUiScale(scale as number);
+    return false;
+  } catch (e) {
+    return e instanceof TypeError;
+  }
+}).length;
+setUiScale(1.25);
+const steps = ["system", 10] as const;
+const step = signal(0);
+
+function App() {
+  const first = `${windowSize().width}@${pixelRatio()}`;
+  return (
+    <View>
+      <View
+        testID="box"
+        style={{ width: 100, height: 40 }}
+        onPress={() => {
+          setUiScale(steps[step()]);
+          step.set(step() + 1);
+        }}
+      />
+      <Text style={{ fontSize: 14 }}>
+        {`log ${windowSize().width}x${windowSize().height} @${pixelRatio()} scale ${uiScale()} first ${first} refused ${refused}`}
+      </Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// The app's own zoom holds over the embedding app's until it gives it back.
+#[test]
+fn the_apps_ui_scale_overrides_the_embedding_apps() {
+    let (engine, rx) = start_source("own", ZOOM_APP, environment(2.0), false);
+    let mut seen = Seen::default();
+    // Asked for before the app mounts, its first render already reads it.
+    until(&rx, &mut seen, |s| {
+        s.log == "log 320x640 @2.5 scale 1.25 first 320@2.5 refused 7" && s.frame.is_some()
+    });
+    assert_eq!(seen.frame.unwrap().size.width, px(125.0));
+    assert_eq!(seen.font, Some(17.5));
+
+    // The embedding app zooms and the window grows: only the window follows.
+    engine.control().set_environment(Environment {
+        window: Size::new(px(500.0), px(800.0)),
+        ..environment(0.5)
+    });
+    until(&rx, &mut seen, |s| {
+        s.log.starts_with("log 400x640 @2.5 scale 1.25 ")
+    });
+    assert_eq!(seen.frame.unwrap().size.width, px(125.0));
+
+    // `setUiScale("system")`: the embedding app's again.
+    let press = |seen: &Seen| {
+        engine
+            .control()
+            .dispatch_event(seen.box_id.unwrap(), EventKind::Press, EventPayload::None);
+    };
+    press(&seen);
+    until(&rx, &mut seen, |s| {
+        s.log.starts_with("log 1000x1600 @1 scale 0.5 ")
+    });
+    assert_eq!(seen.frame.unwrap().size.width, px(50.0));
+
+    // Out of range, it is held to it.
+    press(&seen);
+    until(&rx, &mut seen, |s| s.log.contains(" scale 3 "));
+    assert_eq!(seen.frame.unwrap().size.width, px(300.0));
+}
+
+const TITLE_BAR_APP: &str = r#"import { mount, setUiScale, Text, View } from "nsh";
+import { currentWindow, Window } from "nsh/desktop";
+
+function Bar() {
+  const win = currentWindow();
+  return (
+    <View testID="box" onPress={() => setUiScale(1.25)}>
+      <Text>{`log ${win.titleBar().height},${win.titleBar().left}`}</Text>
+    </View>
+  );
+}
+
+mount(() => (
+  <Window id="main" defaultSize={{ width: 400, height: 300 }} titleBar={{ style: "hidden", height: 40 }}>
+    <Bar />
+  </Window>
+));
+"#;
+
+/// The room a window's buttons take is the same on the screen at every
+/// scale, so the app reads another one after a change, though the platform
+/// reports none.
+#[test]
+fn a_windows_title_bar_area_follows_ui_scale() {
+    use nsh_core::{
+        desktop::WindowEvent,
+        geometry::Edges,
+        platform::{Idiom, Os},
+    };
+
+    let environment = Environment {
+        os: Os::MacOs,
+        idiom: Idiom::Desktop,
+        ..environment(1.0)
+    };
+    let (engine, rx) = start_source("title-bar", TITLE_BAR_APP, environment, false);
+    let mut seen = Seen::default();
+    until(&rx, &mut seen, |s| {
+        s.log == "log 0,0" && s.window.is_some() && s.box_id.is_some()
+    });
+    engine.control().dispatch_event(
+        seen.window.unwrap(),
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::TitleBar(Edges {
+            top: px(50.0),
+            left: px(75.0),
+            ..Default::default()
+        }))),
+    );
+    until(&rx, &mut seen, |s| s.log == "log 50,75");
+    engine
+        .control()
+        .dispatch_event(seen.box_id.unwrap(), EventKind::Press, EventPayload::None);
+    until(&rx, &mut seen, |s| s.log == "log 40,60");
 }
 
 const SCREEN_INSETS_APP: &str = r#"import { mount, safeAreaInsets, Text, View } from "nsh";

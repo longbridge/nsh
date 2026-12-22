@@ -39,6 +39,9 @@ pub struct Environment {
     /// ([`crate::platform::Environment::font_curve`]).
     #[doc(hidden)]
     pub font_curve: Option<[Points; 9]>,
+    /// How much larger than the platform's points the app is drawn
+    /// ([`crate::platform::Environment::ui_scale`]).
+    pub ui_scale: f32,
     /// Less motion asked for.
     pub reduce_motion: bool,
     /// A screen reader runs.
@@ -161,6 +164,7 @@ impl Default for Environment {
             accent_color: None,
             font_scale: 1.0,
             font_curve: None,
+            ui_scale: 1.0,
             reduce_motion: false,
             screen_reader: false,
             reads_active_descendants: false,

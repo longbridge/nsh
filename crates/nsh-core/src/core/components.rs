@@ -1699,6 +1699,9 @@ pub(super) struct Components {
     /// The app's new translations show its text in a language of the other
     /// direction, for the engine ([`Core::apply_environment_requests`]).
     direction_request: bool,
+    /// The UI scale the app asked for (`Some(None)`: the embedding app's
+    /// again), for the engine ([`Core::apply_environment_requests`]).
+    pub(super) ui_scale_request: Option<Option<f32>>,
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
@@ -1912,6 +1915,7 @@ impl Default for Components {
             locale_request: None,
             font_scale_request: None,
             direction_request: false,
+            ui_scale_request: None,
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
@@ -2394,7 +2398,7 @@ impl<M: TextEngine> Core<M> {
         self.components.locale_request.take()
     }
 
-    /// Drains both app overrides together. Even a reset to the previous
+    /// Drains the app's overrides together. Even a reset to the previous
     /// value needs a report: JS may have shown another value this turn.
     /// Also `true` when new translations change the layout direction
     /// ([`Self::lays_out_rtl`]).
@@ -2410,6 +2414,10 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(scale) = self.components.font_scale_request.take() {
             app.font_scale = scale.filter(|s| s.is_finite() && *s > 0.0);
+            requested = true;
+        }
+        if let Some(scale) = self.components.ui_scale_request.take() {
+            app.ui_scale = scale.filter(|s| s.is_finite() && *s > 0.0);
             requested = true;
         }
         requested
@@ -9838,6 +9846,7 @@ impl<M: TextEngine> Core<M> {
             Action::TranslationsChanged(before) => self.translations_changed(&before),
             Action::Locale(locale) => self.components.locale_request = Some(locale),
             Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
+            Action::UiScale(scale) => self.components.ui_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
             #[cfg(not(target_arch = "wasm32"))]
             Action::VideoWritten(written) => self.video_written(written),

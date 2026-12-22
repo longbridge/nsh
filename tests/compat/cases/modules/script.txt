@@ -274,6 +274,7 @@ expect Select named: ios
 expect Select mobile: mobile
 expect Ratio: 1
 expect Font scale: 1
+expect UI scale: 1
 expect Window: 390x844
 expect Size classes: compact regular
 expect Scheme: light
@@ -296,6 +297,15 @@ expect Font scale: 1.3
 tap id:system-text
 expect Font scale: 1
 absent Font scale: 1.3
+# The app's own zoom, in a window that many times larger, then none again.
+tap id:zoom-out
+expect UI scale: 0.5
+expect Window: 780x1688
+expect Ratio: 0.5
+tap id:system-zoom
+expect UI scale: 1
+expect Window: 390x844
+absent UI scale: 0.5
 # openUrl: a promise for a web page, rejected with a TypeError for a
 # `javascript:` URL.
 expect Open: not opened
@@ -309,6 +319,8 @@ covers [nsh] setColorScheme
 covers [nsh] accentColor
 covers [nsh] fontScale
 covers [nsh] setFontScale
+covers [nsh] uiScale
+covers [nsh] setUiScale
 covers [nsh] windowSize
 covers [nsh] horizontalSizeClass
 covers [nsh] verticalSizeClass

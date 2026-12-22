@@ -299,6 +299,9 @@ pub(crate) enum Action {
     /// Shows the app's text at a size of its own whatever the user's
     /// (`None`: the user's again).
     FontScale(Option<f32>),
+    /// Draws the app at an interface zoom of its own whatever the embedding
+    /// app's (`None`: the embedding app's again).
+    UiScale(Option<f32>),
     /// Draws the scroll views' bars with the built-in bar the source makes
     /// of the theme, or (no theme) with the platform's indicator.
     BuiltInScrollbars(super::ScrollbarSource, Option<super::AnyValue>),

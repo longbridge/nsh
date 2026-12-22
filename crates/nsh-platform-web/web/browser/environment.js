@@ -26,7 +26,8 @@ export function createEnvironment(reactive, invoke, dom, wake) {
   const initial = { window: { width: 0, height: 0 }, safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
     reservedRegions: [],
     titleBar: { height: 0, left: 0, right: 0 }, keyboard: { height: 0, duration: 0.25 },
-    colorScheme: "light", accentColor: null, fontScale: 1, pixelRatio: 1, locale: "en-US", reduceMotion: false, screenReader: false, host: false,
+    colorScheme: "light", accentColor: null, fontScale: 1, uiScale: 1, pixelRatio: 1, locale: "en-US", reduceMotion: false,
+    screenReader: false, host: false,
     lifecycle: "active", shaders: true, wakeCount: 0,
     network: { online: true, kind: "unknown", expensive: false, constrained: false, cellularData: "unknown" },
     horizontalSizeClass: "compact", verticalSizeClass: "compact",
@@ -58,16 +59,42 @@ export function createEnvironment(reactive, invoke, dom, wake) {
     dom.rootProp("appearance", scheme);
     fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
   };
-  // nsh-js's `setFontScale` (`env.rs`), checked as the f32 the core keeps:
-  // shown at once; the engine keeps it over what it reports, and reports
-  // the system's again for "system".
-  let requestedFontScale = null;
-  const setFontScale = scale => {
+  // The exact numbers the app asked for (`setFontScale`, `setUiScale`),
+  // which the engine echoes as the f32 it keeps.
+  const requested = { fontScale: null, uiScale: null };
+  // Writes a part of the environment when it changed: a value, or an
+  // object's member (the locale settings' languages: one of them, or their
+  // number; a reserved region's bounds, down to its origin).
+  const show = (name, value) => {
+    const asked = requested[name];
+    if (typeof asked === "number") {
+      // Keep the exact JS preset when the engine echoes its f32.
+      // A different scale (for instance from Rust) still wins.
+      if (value === Math.fround(asked)) value = asked;
+      else requested[name] = null;
+    }
+    if (!same(value, reactive.untracked(fields[name]), 4)) fields[name].set(value);
+  };
+  // The scale nsh-js's `setFontScale` and `setUiScale` (`env.rs`) take,
+  // checked as the f32 the core keeps; `null` for "system".
+  const readScale = (name, scale) => {
     const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
-    if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError('setFontScale: expected a finite number above 0 or "system"');
-    requestedFontScale = scale === "system" ? null : scale;
-    if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
-    write(410, [requestedFontScale]);
+    if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError(`${name}: expected a finite number above 0 or "system"`);
+    return scale === "system" ? null : scale;
+  };
+  // Shown at once; the engine keeps it over what it reports, and reports
+  // the system's again for "system".
+  const setFontScale = scale => {
+    requested.fontScale = readScale("setFontScale", scale);
+    if (requested.fontScale !== null) show("fontScale", Math.fround(scale));
+    write(410, [requested.fontScale]);
+  };
+  // As `setFontScale`, with the lengths the scale changes: the engine says
+  // what they are at it, held to the range it draws at.
+  const setUiScale = scale => {
+    requested.uiScale = readScale("setUiScale", scale);
+    const lengths = write(413, [requested.uiScale]);
+    if (lengths) reactive.batch(() => { for (const [name, value] of Object.entries(lengths)) show(name, value); });
   };
   // The exports nsh-js's `env.rs` declares for `nsh/device` and
   // `nsh/accessibility` (`DEVICE_EXPORTS`, `ACCESSIBILITY_EXPORTS`), which
@@ -85,7 +112,7 @@ export function createEnvironment(reactive, invoke, dom, wake) {
     },
     // What the engine reports; a page has none to report (an empty list).
     reservedRegions: () => fields.reservedRegions(),
-    fontScale: () => fields.fontScale(), setFontScale, pixelRatio: () => fields.pixelRatio(), locale: () => fields.locale(),
+    fontScale: () => fields.fontScale(), setFontScale, uiScale: () => fields.uiScale(), setUiScale, pixelRatio: () => fields.pixelRatio(), locale: () => fields.locale(),
     localeSettings: () => fields.localeSettings(), lifecycle: () => fields.lifecycle(), platform,
     shadersAvailable: () => fields.shaders(),
     // The engine's count; a page has no system sleep to hear, so it stays 0.
@@ -126,19 +153,8 @@ export function createEnvironment(reactive, invoke, dom, wake) {
       systemScheme = next.colorScheme;
       Object.assign(platform, { ...next.platform, version: "0.0", catalyst: false });
       reactive.batch(() => {
-        for (const [name, signal] of Object.entries(fields)) {
-          let value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
-          // Keep the exact JS preset when the engine echoes its f32.
-          // A different scale (for instance from Rust) still wins.
-          if (name === "fontScale" && requestedFontScale !== null) {
-            if (value === Math.fround(requestedFontScale)) value = requestedFontScale;
-            else requestedFontScale = null;
-          }
-          const previous = reactive.untracked(signal);
-          // A part is written when it changed: a value, or an object's
-          // member (the locale settings' languages: one of them, or their
-          // number; a reserved region's bounds, down to its origin).
-          if (!same(value, previous, 4)) signal.set(value);
+        for (const name of Object.keys(fields)) {
+          show(name, name === "colorScheme" && appearance !== "system" ? appearance : next[name]);
         }
       });
       dom.rootProp("layoutDirectionRtl", next.rtl);

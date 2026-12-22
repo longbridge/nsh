@@ -6201,6 +6201,7 @@
 			colorScheme: "light",
 			accentColor: null,
 			fontScale: 1,
+			uiScale: 1,
 			pixelRatio: 1,
 			locale: "en-US",
 			reduceMotion: false,
@@ -6261,13 +6262,34 @@
 			dom.rootProp("appearance", scheme);
 			fields.colorScheme.set(scheme === "system" ? systemScheme : scheme);
 		};
-		let requestedFontScale = null;
-		const setFontScale = (scale) => {
+		const requested = {
+			fontScale: null,
+			uiScale: null
+		};
+		const show = (name, value) => {
+			const asked = requested[name];
+			if (typeof asked === "number") {
+				if (value === Math.fround(asked)) value = asked;
+				else requested[name] = null;
+			}
+			if (!same(value, reactive.untracked(fields[name]), 4)) fields[name].set(value);
+		};
+		const readScale = (name, scale) => {
 			const f32 = typeof scale === "number" ? Math.fround(scale) : NaN;
-			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError("setFontScale: expected a finite number above 0 or \"system\"");
-			requestedFontScale = scale === "system" ? null : scale;
-			if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
-			write(410, [requestedFontScale]);
+			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError(`${name}: expected a finite number above 0 or "system"`);
+			return scale === "system" ? null : scale;
+		};
+		const setFontScale = (scale) => {
+			requested.fontScale = readScale("setFontScale", scale);
+			if (requested.fontScale !== null) show("fontScale", Math.fround(scale));
+			write(410, [requested.fontScale]);
+		};
+		const setUiScale = (scale) => {
+			requested.uiScale = readScale("setUiScale", scale);
+			const lengths = write(413, [requested.uiScale]);
+			if (lengths) reactive.batch(() => {
+				for (const [name, value] of Object.entries(lengths)) show(name, value);
+			});
 		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
@@ -6282,6 +6304,8 @@
 			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
 			setFontScale,
+			uiScale: () => fields.uiScale(),
+			setUiScale,
 			pixelRatio: () => fields.pixelRatio(),
 			locale: () => fields.locale(),
 			localeSettings: () => fields.localeSettings(),
@@ -6337,15 +6361,7 @@
 					catalyst: false
 				});
 				reactive.batch(() => {
-					for (const [name, signal] of Object.entries(fields)) {
-						let value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
-						if (name === "fontScale" && requestedFontScale !== null) {
-							if (value === Math.fround(requestedFontScale)) value = requestedFontScale;
-							else requestedFontScale = null;
-						}
-						const previous = reactive.untracked(signal);
-						if (!same(value, previous, 4)) signal.set(value);
-					}
+					for (const name of Object.keys(fields)) show(name, name === "colorScheme" && appearance !== "system" ? appearance : next[name]);
 				});
 				dom.rootProp("layoutDirectionRtl", next.rtl);
 			},

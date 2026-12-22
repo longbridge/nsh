@@ -265,6 +265,7 @@ platform::PerfStats.fps                                          # a frame rate 
 platform::PerfStats.refresh_rate                                 # a refresh rate (Hz)
 platform::PerfStats::new(fps)                                    # a frame rate (frames per second)
 platform::Environment.ui_scale                                   # a UI scale factor
+platform::Environment::rescaled(scale)                           # a UI scale factor
 platform::HostEnvironment.ui_scale                               # a UI scale factor
 platform::UI_SCALE_RANGE                                         # UI scale factors
 platform::clamp_ui_scale ->                                      # a UI scale factor
@@ -414,6 +415,8 @@ element::ambient::font_scale ->                                       # a font s
 element::ambient::keyboard_duration ->                                # time
 element::ambient::pixel_ratio ->                                      # device pixels per point
 element::ambient::set_font_scale(scale)                               # a font scale factor
+element::ambient::set_ui_scale(scale)                                 # a UI scale factor
+element::ambient::ui_scale ->                                         # a UI scale factor
 element::animated::AnimatedNode::interpolate(input)                   # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate(output)                  # an animated value (any quantity)
 element::animated::AnimatedNode::interpolate_colors(input)            # an animated value (any quantity)
@@ -493,6 +496,7 @@ element::element_ref::ElementRef::zoom_to(scale)                      # a zoom s
 element::env::Environment.font_scale                                  # a font scale factor
 element::env::Environment.keyboard_duration                           # time
 element::env::Environment.pixel_ratio                                 # device pixels per point
+element::env::Environment.ui_scale                                    # a UI scale factor
 element::events::GestureEvent.velocity                                # a rate or a physical constant of an animation
 element::events::ImageProgress.loaded                                 # byte counts
 element::events::ImageProgress.total                                  # byte counts

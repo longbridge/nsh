@@ -597,9 +597,14 @@ impl<M: TextEngine> Core<M> {
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID
                 && let Some(backend) = &self.window_backend
-                && let Command::Desktop(desktop) = &command
+                && let Command::Desktop(desktop) = &mut command
                 && desktop.is_window_command()
             {
+                // It does not leave with the batch, which is converted as a
+                // whole ([`Core::scale_mount`]).
+                if self.ui_scale != 1.0 {
+                    super::ui_scale::desktop_command(desktop, self.ui_scale);
+                }
                 backend.command(id, desktop);
                 continue;
             }

@@ -14,6 +14,28 @@ use super::{
     Runtime, events,
     values::{Value, invoke},
 };
+/// The parts of the environment the UI scale changes, as the page reads them.
+pub(super) fn lengths(e: &Environment) -> serde_json::Map<String, serde_json::Value> {
+    let data = serde_json::json!({
+        "uiScale":e.ui_scale,
+        "window":{"width":e.window.width.0,"height":e.window.height.0},
+        "safeArea":{"top":e.safe_area.top.0,"right":e.safe_area.right.0,"bottom":e.safe_area.bottom.0,"left":e.safe_area.left.0},
+        "reservedRegions":e.reserved_regions.iter().map(|r| serde_json::json!({
+            "kind":r.kind.name(),
+            "bounds":{"origin":{"x":r.bounds.origin.x.0,"y":r.bounds.origin.y.0},"size":{"width":r.bounds.size.width.0,"height":r.bounds.size.height.0}}
+        })).collect::<Vec<_>>(),
+        "titleBar":{"height":e.title_bar.top.0,"left":e.title_bar.left.0,"right":e.title_bar.right.0},
+        "keyboard":{"height":e.keyboard_height.0,"duration":e.keyboard_duration},
+        "pixelRatio":e.pixel_ratio,
+        "horizontalSizeClass":e.horizontal_size_class().name(),
+        "verticalSizeClass":e.vertical_size_class().name(),
+    });
+    match data {
+        serde_json::Value::Object(fields) => fields,
+        _ => serde_json::Map::new(),
+    }
+}
+
 impl Runtime {
     pub(super) fn notify(&self, name: &str, args: impl IntoIterator<Item = Value>) {
         if self.bindings.stopped.get() {
@@ -253,26 +275,17 @@ impl Host for Runtime {
     }
     fn set_environment(&self, e: &Environment) {
         super::set_apple_keyboard(e.apple_keyboard);
-        let data = serde_json::json!({
-            "window":{"width":e.window.width.0,"height":e.window.height.0},
-            "safeArea":{"top":e.safe_area.top.0,"right":e.safe_area.right.0,"bottom":e.safe_area.bottom.0,"left":e.safe_area.left.0},
-            "reservedRegions":e.reserved_regions.iter().map(|r| serde_json::json!({
-                "kind":r.kind.name(),
-                "bounds":{"origin":{"x":r.bounds.origin.x.0,"y":r.bounds.origin.y.0},"size":{"width":r.bounds.size.width.0,"height":r.bounds.size.height.0}}
-            })).collect::<Vec<_>>(),
-            "titleBar":{"height":e.title_bar.top.0,"left":e.title_bar.left.0,"right":e.title_bar.right.0},
-            "keyboard":{"height":e.keyboard_height.0,"duration":e.keyboard_duration},
+        self.environment.set(Some(*e));
+        let mut data = serde_json::json!({
             "colorScheme":if e.color_scheme==nsh_engine::ColorScheme::Dark {"dark"}else{"light"},
             "accentColor":e.accent_color.map(|c| serde_json::json!({"light":c.light.to_hex(),"dark":c.dark.to_hex()})),
-            "fontScale":e.font_scale,"rtl":e.rtl,"reduceMotion":e.reduce_motion,"pixelRatio":e.pixel_ratio,
+            "fontScale":e.font_scale,"rtl":e.rtl,"reduceMotion":e.reduce_motion,
             "screenReader":e.screen_reader,"locale":e.locale.as_str(),"host":e.host,"lifecycle":e.lifecycle.name(),
             "shaders":e.shaders,"wakeCount":e.wake_count,
             "network":{
                 "online":e.network.online(),"kind":e.network.kind.name(),"expensive":e.network.expensive,
                 "constrained":e.network.constrained,"cellularData":e.network.cellular_data.name()
             },
-            "horizontalSizeClass":e.horizontal_size_class().name(),
-            "verticalSizeClass":e.vertical_size_class().name(),
             "localeSettings":{
                 "languages":e.locale_settings.languages.iter().map(|l| l.as_str().to_owned()).collect::<Vec<_>>(),
                 "timeZone":e.locale_settings.time_zone.as_str(),
@@ -281,6 +294,9 @@ impl Host for Runtime {
             },
             "platform":{"name":e.platform_name(),"os":"web","version":e.os_version.0,"idiom":format!("{:?}",e.reported_idiom()).to_lowercase(),"desktop":e.desktop(),"appleKeyboard":e.apple_keyboard}
         });
+        if let Some(fields) = data.as_object_mut() {
+            fields.extend(lengths(e));
+        }
         self.event(
             "environment",
             self.bindings

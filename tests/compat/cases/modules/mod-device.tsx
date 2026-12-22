@@ -1,10 +1,10 @@
 // A case of the API's test suite (docs/dev/compatibility.md): `nsh/device`
 // as the headless runtime reports it (iOS, a phone, 1 pixel per point, the
-// script's viewport; mobile, so `platform.desktop` is false; no accent color, as on iOS; the app in use; no wake from sleep yet; a network of a kind the runtime does not know, which counts as online; the locale settings of en-US in UTC; `Intl` formats local time in the zone it names), the color scheme and the text size an app sets and
+// script's viewport; mobile, so `platform.desktop` is false; no accent color, as on iOS; the app in use; no wake from sleep yet; a network of a kind the runtime does not know, which counts as online; the locale settings of en-US in UTC; `Intl` formats local time in the zone it names), the color scheme, the text size and the interface zoom an app sets and
 // `openUrl`: a promise for a URL it opens (the headless runtime answers none), one rejected with a `TypeError` for
 // a URL it never opens (it never throws). Its script checks each.
 import { Text, View, signal } from "nsh";
-import { accentColor, horizontalSizeClass, verticalSizeClass, colorScheme, fontScale, lifecycle, localeSettings, network, openUrl, pixelRatio, platform, setColorScheme, setFontScale, wakeCount, windowSize } from "nsh";
+import { accentColor, horizontalSizeClass, verticalSizeClass, colorScheme, fontScale, lifecycle, localeSettings, network, openUrl, pixelRatio, platform, setColorScheme, setFontScale, setUiScale, uiScale, wakeCount, windowSize } from "nsh";
 
 // Whether `Intl`'s local time is in the zone it names: formatting in that zone
 // writes what local time does (in 1970, a summer and a winter), on a machine in
@@ -31,6 +31,7 @@ function App() {
       <Text>{`Select mobile: ${platform.select({ mobile: "mobile", desktop: "desktop" })}`}</Text>
       <Text>{`Ratio: ${pixelRatio()}`}</Text>
       <Text>{`Font scale: ${fontScale()}`}</Text>
+      <Text>{`UI scale: ${uiScale()}`}</Text>
       <Text>{`Window: ${windowSize().width}x${windowSize().height}`}</Text>
       <Text>{`Size classes: ${horizontalSizeClass()} ${verticalSizeClass()}`}</Text>
       <Text>{`Scheme: ${colorScheme()}`}</Text>
@@ -53,6 +54,12 @@ function App() {
       </View>
       <View testID="system-text" onPress={() => setFontScale("system")}>
         <Text>The system's text size</Text>
+      </View>
+      <View testID="zoom-out" onPress={() => setUiScale(0.5)}>
+        <Text>Zoom out</Text>
+      </View>
+      <View testID="system-zoom" onPress={() => setUiScale("system")}>
+        <Text>No zoom</Text>
       </View>
       <Text>{`Open: ${opened()}`}</Text>
       <View
