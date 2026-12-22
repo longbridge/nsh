@@ -2589,10 +2589,45 @@ impl WebItem {
             }
             Ok(())
         }));
+        // The window never hears the keys the page has: the app's shortcuts
+        // take theirs first here.
+        let weak = Rc::downgrade(self);
+        let key = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let (Some(item), Some(args)) = (weak.upgrade(), args) else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+            let mut vk = 0;
+            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+            // SAFETY: WebView2 getters on the event's live object.
+            unsafe {
+                args.KeyEventKind(&mut kind)?;
+                args.VirtualKey(&mut vk)?;
+                args.PhysicalKeyStatus(&mut status)?;
+            }
+            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+            {
+                return Ok(());
+            }
+            if let (Some(surface), Some((window, _))) = (item.surface.upgrade(), item.host.get())
+                && crate::keymap::component_key(
+                    &surface,
+                    window,
+                    vk as u16,
+                    status.WasKeyDown.as_bool(),
+                )
+            {
+                // SAFETY: a WebView2 call on the event's live object.
+                unsafe { args.SetHandled(true)? };
+            }
+            Ok(())
+        }));
         // SAFETY: WebView2 calls on the live controllers; the handlers hold
         // the item weakly.
         unsafe {
             let _ = composition.add_CursorChanged(&cursor, &mut token);
+            let _ = controller.add_AcceleratorKeyPressed(&key, &mut token);
             let _ = controller.add_GotFocus(&got, &mut token);
             let _ = controller.add_LostFocus(&lost, &mut token);
             let _ = controller.add_MoveFocusRequested(&tab_out, &mut token);

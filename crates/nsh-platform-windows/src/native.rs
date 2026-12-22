@@ -503,6 +503,23 @@ impl ComponentContext {
         });
     }
 
+    /// Whether one of the app's shortcuts (`nsh`'s `keymap`) takes the key
+    /// down the component's own window got (virtual key `vk`, an
+    /// auto-repeat with `repeat`), with the modifiers held now. The window
+    /// the component is in never hears those keys, so a component that
+    /// takes the keyboard asks before it uses one. It counts as a focused
+    /// text input (`when`). On the UI thread only: false elsewhere.
+    pub fn shortcut(&self, vk: u16, repeat: bool) -> bool {
+        let Some(surface) = Surface::by_key(self.surface) else {
+            return false;
+        };
+        let Some(view) = surface.view(self.id) else {
+            return false;
+        };
+        let window = crate::app_window::window_of(&surface, &view);
+        crate::keymap::component_key(&surface, window, vk, repeat)
+    }
+
     /// What the component draws changed: its view draws again, only where
     /// it is (from any thread).
     pub fn redraw(&self) {
