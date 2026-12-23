@@ -350,6 +350,22 @@ pub(crate) fn focus_text_target(surface: &Surface) -> bool {
     text_target(surface, &view).is_some_and(|input| move_into(surface, window, &input))
 }
 
+/// The custom views of `surface` that hold a window's keyboard focus and
+/// listen with `onTextInput`.
+pub(crate) fn ime_focused_views(surface: &Surface) -> Vec<NshView> {
+    surface
+        .keyboard
+        .focus
+        .borrow()
+        .values()
+        .filter(|view| {
+            view.state().kind != nsh_core::ViewKind::Input
+                && view.state().events.contains(nsh_core::EventKind::TextInput)
+        })
+        .cloned()
+        .collect()
+}
+
 /// The focused custom view of window `window`, if it is still a stop
 /// (a view that lost `focusable`, was hidden or was removed loses the
 /// focus quietly).
@@ -436,7 +452,26 @@ fn passing_field(surface: &Surface, window: NodeId, event: &KeyEvent) -> Option<
 /// `Input` that lets this key pass to its keyboard ancestors
 /// ([`passing_field`]).
 fn event_target(surface: &Surface, window: NodeId, event: &KeyEvent) -> Option<NshView> {
+    // A focused listening view keeps the keys it composes and its direct
+    // typing keys (including Space), as a field keeps the keys it edits:
+    // during composition no raw key reaches it or its ancestors, and direct
+    // typing arrives solely through `WM_CHAR` -> `onTextInput`.
+    if crate::text_input::ime_focused_in(surface, window).is_some()
+        && (crate::text_input::ime_composing_in(surface, window)
+            || event.vk == crate::keymap::VK_PROCESSKEY
+            || (event.down && types_text_input(event)))
+    {
+        return None;
+    }
     key_target(surface, window).or_else(|| passing_field(surface, window, event))
+}
+
+/// Whether `event` types text into a focused listening custom view
+/// (`onTextInput`): everything [`types_text`] takes plus plain Space.
+fn types_text_input(event: &KeyEvent) -> bool {
+    let plain_space =
+        event.vk == 0x20 && !event.modifiers.ctrl && !event.modifiers.alt && !event.modifiers.meta;
+    plain_space || types_text(event)
 }
 
 /// Whether the focus held for `view` is still valid: a stop, and not
@@ -700,6 +735,7 @@ fn focus_view(
     if reveal {
         crate::scroll::reveal(surface, view);
     }
+    crate::text_input::update_ime(surface);
     view.changed();
 }
 
@@ -736,6 +772,7 @@ pub(crate) fn blur(surface: &Surface, view: &NshView) {
             .remove(&window);
         surface.keyboard.focus.borrow_mut().remove(&window);
         blur_view(surface, view);
+        crate::text_input::update_ime(surface);
     }
 }
 
@@ -755,6 +792,7 @@ pub(crate) fn blur_within(surface: &Surface, ancestor: &NshView) {
             .map(|(window, view)| (*window, view.clone()))
             .collect()
     };
+    let any = !affected.is_empty();
     for (window, view) in affected {
         surface
             .keyboard
@@ -763,6 +801,9 @@ pub(crate) fn blur_within(surface: &Surface, ancestor: &NshView) {
             .remove(&window);
         surface.keyboard.focus.borrow_mut().remove(&window);
         blur_view(surface, &view);
+    }
+    if any {
+        crate::text_input::update_ime(surface);
     }
 }
 
@@ -787,6 +828,9 @@ pub(crate) fn forget(surface: &Surface, view: &NshView) {
             .borrow_mut()
             .retain(|window| focus.contains_key(window));
     }
+    if !forgotten.is_empty() {
+        crate::text_input::update_ime(surface);
+    }
     for focused in forgotten {
         for item in hosted(&focused) {
             item.blur();
@@ -803,6 +847,7 @@ pub(crate) fn forget_window(surface: &Surface, window: NodeId) {
         .remove(&window);
     let removed = surface.keyboard.focus.borrow_mut().remove(&window);
     if let Some(view) = removed {
+        crate::text_input::update_ime(surface);
         for item in hosted(&view) {
             item.blur();
         }
@@ -827,6 +872,9 @@ pub(crate) fn take_focused_hosted(surface: &Surface, view: &NshView) -> bool {
             focus.remove(&window)
         })
     };
+    if removed.is_some() {
+        crate::text_input::update_ime(surface);
+    }
     removed.is_some_and(|v| hosts_focus(&v.state()))
 }
 
@@ -875,6 +923,7 @@ fn clear(surface: &Surface, window: NodeId) {
     let view = surface.keyboard.focus.borrow_mut().remove(&window);
     if let Some(view) = view {
         blur_view(surface, &view);
+        crate::text_input::update_ime(surface);
     }
 }
 
@@ -1467,7 +1516,8 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
         && (types_text(event) || packet_types_text(surface, window, event))
         && text_target(surface, &view).is_some_and(|input| move_into(surface, window, &input));
     let mut key = core_event(event, true, captured || typed_into);
-    key.is_composing |= crate::text_input::is_composing(&view);
+    key.is_composing |=
+        crate::text_input::is_composing(&view) || crate::text_input::ime_composing(surface);
     key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyDown, EventPayload::Key(key));
     // A captured key was never translated into characters
@@ -1486,6 +1536,7 @@ pub(crate) fn focused_control(surface: &Surface) -> Option<NshView> {
     let takes_presses = {
         let state = view.state();
         state.events.contains(EventKind::Press)
+            && !state.events.contains(EventKind::TextInput)
             && !state.props.accessibility.state.disabled
             && !is_hosted(&state)
     };
@@ -1753,6 +1804,324 @@ mod tests {
         fn blur(&self) {
             self.0.borrow_mut().push(None);
         }
+    }
+
+    /// A focusable view that listens with `onTextInput` holds an input
+    /// context while focused: the IME composes on the window, keys during
+    /// the composition stay the IME's, and the committed string and a
+    /// directly typed character both come as `onTextInput`. A view without
+    /// the listener keeps the IME detached and hears nothing; subscribing or
+    /// unsubscribing while focused associates or cancels at once, switching
+    /// between two listening views cancels the first, and moving the focus
+    /// off cancels what was composed and detaches the context (#6143).
+    #[test]
+    fn listening_view_takes_input_method_text_while_focused() {
+        use nsh_core::{EventKind, EventPayload, PayloadValue};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::{
+                Input::Ime::{CPS_CANCEL, GCS_RESULTSTR, ImmGetContext, ImmReleaseContext},
+                WindowsAndMessaging::{
+                    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+                },
+            },
+        };
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let plain = focusable(surface, 2);
+        let opted = focusable(surface, 3);
+        opted.state_mut().events.set(EventKind::TextInput, true);
+        opted.state_mut().events.set(EventKind::KeyDown, true);
+        opted
+            .state_mut()
+            .events
+            .set(EventKind::CompositionChange, true);
+        let other = focusable(surface, 4);
+        other.state_mut().events.set(EventKind::TextInput, true);
+        other
+            .state_mut()
+            .events
+            .set(EventKind::CompositionChange, true);
+        surface.record_events();
+        let hwnd = surface.hwnd();
+        // No TextInput listener: no context, and a typed character reaches no listener.
+        let (_, associations) =
+            crate::text_input::record_ime_associations_for_test(|| focus_control(surface, &plain));
+        assert_eq!(associations.last(), Some(&(hwnd, false)));
+        assert!(associations.iter().all(|&(w, _)| w == hwnd));
+        surface.take_events();
+        crate::text_input::char_input(surface, "a");
+        assert!(surface.take_events().is_empty());
+        // Subscribing while focused associates at once; unsubscribing detaches.
+        let mut mask = EventMask::default();
+        mask.set(EventKind::TextInput, true);
+        let (_, associations) = crate::text_input::record_ime_associations_for_test(|| {
+            apply(
+                surface,
+                &[MountItem::Events {
+                    id: 2,
+                    events: mask,
+                }],
+            );
+        });
+        assert_eq!(associations.last(), Some(&(hwnd, true)));
+        let (_, associations) = crate::text_input::record_ime_associations_for_test(|| {
+            apply(
+                surface,
+                &[MountItem::Events {
+                    id: 2,
+                    events: EventMask::default(),
+                }],
+            );
+        });
+        assert_eq!(associations.last(), Some(&(hwnd, false)));
+        surface.take_events();
+        // Listening: focusing associates the window's context.
+        let (_, associations) =
+            crate::text_input::record_ime_associations_for_test(|| focus_control(surface, &opted));
+        assert_eq!(associations.last(), Some(&(hwnd, true)));
+        // SAFETY: querying the context of the test's own live window.
+        let himc = unsafe { ImmGetContext(hwnd) };
+        assert!(!himc.is_invalid(), "the window holds an IME context");
+        // SAFETY: releasing the context just acquired.
+        let _ = unsafe { ImmReleaseContext(hwnd, himc) };
+        surface.take_events();
+        // A composition opens, and keys stay the IME's while it runs.
+        let _ =
+            crate::text_input::ime(surface, hwnd, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+        assert!(crate::text_input::ime_composing(surface));
+        assert!(crate::text_input::composing_focused_in(surface, ROOT_ID));
+        assert_eq!(
+            surface.take_events(),
+            [(
+                3,
+                EventKind::CompositionChange,
+                EventPayload::Map(vec![
+                    ("composing", PayloadValue::Bool(true)),
+                    ("text", PayloadValue::Str(String::new())),
+                ]),
+            )]
+        );
+        // While composing, raw keys stay the IME's: no KeyDown reaches the view.
+        surface.take_events();
+        assert!(!press(surface, &key(0x41)));
+        assert!(surface.take_events().is_empty());
+        assert!(!press(surface, &key(crate::keymap::VK_PROCESSKEY)));
+        assert!(surface.take_events().is_empty());
+        // The composition's change reports its text.
+        crate::text_input::set_ime_result_for_test("wen");
+        let _ = crate::text_input::ime(surface, hwnd, WM_IME_COMPOSITION, WPARAM(0), LPARAM(0));
+        assert_eq!(
+            surface.take_events(),
+            [(
+                3,
+                EventKind::CompositionChange,
+                EventPayload::Map(vec![
+                    ("composing", PayloadValue::Bool(true)),
+                    ("text", PayloadValue::Str("wen".into())),
+                ]),
+            )]
+        );
+        // Committing "文" reports it and ends the composition.
+        crate::text_input::set_ime_result_for_test("文");
+        let _ = crate::text_input::ime(
+            surface,
+            hwnd,
+            WM_IME_COMPOSITION,
+            WPARAM(0),
+            LPARAM(GCS_RESULTSTR.0 as isize),
+        );
+        assert_eq!(
+            surface.take_events(),
+            [(
+                3,
+                EventKind::TextInput,
+                EventPayload::Map(vec![("text", PayloadValue::Str("文".into()))]),
+            )]
+        );
+        assert!(!crate::text_input::ime_composing(surface));
+        // The composition's end follows the commit.
+        let _ = crate::text_input::ime(surface, hwnd, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
+        assert_eq!(
+            surface.take_events(),
+            [(
+                3,
+                EventKind::CompositionChange,
+                EventPayload::Map(vec![
+                    ("composing", PayloadValue::Bool(false)),
+                    ("text", PayloadValue::Str(String::new())),
+                ]),
+            )]
+        );
+        // A directly typed character comes as the same event.
+        crate::text_input::char_input(surface, "a");
+        assert_eq!(
+            surface.take_events(),
+            [(
+                3,
+                EventKind::TextInput,
+                EventPayload::Map(vec![("text", PayloadValue::Str("a".into()))]),
+            )]
+        );
+        // Unsubscribing mid-composition cancels it at once: the end reports, the
+        // context detaches, and a later result reaches no listener.
+        let _ =
+            crate::text_input::ime(surface, hwnd, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+        surface.take_events();
+        let (associations, notifications) =
+            crate::text_input::record_composition_notifications_for_test(false, || {
+                let (_, associations) = crate::text_input::record_ime_associations_for_test(|| {
+                    let mut mask = EventMask::default();
+                    mask.set(EventKind::KeyDown, true);
+                    mask.set(EventKind::CompositionChange, true);
+                    apply(
+                        surface,
+                        &[MountItem::Events {
+                            id: 3,
+                            events: mask,
+                        }],
+                    );
+                });
+                associations
+            });
+        assert!(
+            notifications.contains(&(hwnd, CPS_CANCEL)),
+            "{notifications:?}"
+        );
+        assert_eq!(associations.last(), Some(&(hwnd, false)));
+        assert!(surface.take_events().contains(&(
+            3,
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        )));
+        assert!(!crate::text_input::ime_composing(surface));
+        crate::text_input::set_ime_result_for_test("文");
+        let _ = crate::text_input::ime(
+            surface,
+            hwnd,
+            WM_IME_COMPOSITION,
+            WPARAM(0),
+            LPARAM(GCS_RESULTSTR.0 as isize),
+        );
+        let _ = crate::text_input::ime(surface, hwnd, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
+        assert!(surface.take_events().iter().all(|(_, kind, _)| {
+            *kind != EventKind::TextInput && *kind != EventKind::CompositionChange
+        }));
+        // Resubscribe for the segments below.
+        let mut mask = EventMask::default();
+        mask.set(EventKind::TextInput, true);
+        mask.set(EventKind::KeyDown, true);
+        mask.set(EventKind::CompositionChange, true);
+        apply(
+            surface,
+            &[MountItem::Events {
+                id: 3,
+                events: mask,
+            }],
+        );
+        surface.take_events();
+        // Switching to another listening view in the same window cancels the
+        // first view's composition; the window stays associated.
+        let _ =
+            crate::text_input::ime(surface, hwnd, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+        surface.take_events();
+        let (associations, notifications) =
+            crate::text_input::record_composition_notifications_for_test(false, || {
+                let (_, associations) = crate::text_input::record_ime_associations_for_test(|| {
+                    focus_control(surface, &other)
+                });
+                associations
+            });
+        assert!(
+            notifications.contains(&(hwnd, CPS_CANCEL)),
+            "{notifications:?}"
+        );
+        assert_eq!(associations.last(), Some(&(hwnd, true)));
+        assert!(surface.take_events().contains(&(
+            3,
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        )));
+        assert!(!crate::text_input::ime_composing(surface));
+        // The new view composes and ends cleanly.
+        let _ =
+            crate::text_input::ime(surface, hwnd, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+        assert!(surface.take_events().contains(&(
+            4,
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(true)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        )));
+        let _ = crate::text_input::ime(surface, hwnd, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
+        assert!(surface.take_events().contains(&(
+            4,
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        )));
+        assert!(focus_control(surface, &opted));
+        surface.take_events();
+        // Moving the focus cancels a composition in progress and detaches.
+        let _ =
+            crate::text_input::ime(surface, hwnd, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+        let (associations, notifications) =
+            crate::text_input::record_composition_notifications_for_test(false, || {
+                let (_, associations) = crate::text_input::record_ime_associations_for_test(|| {
+                    focus_control(surface, &plain)
+                });
+                associations
+            });
+        assert!(
+            notifications.contains(&(hwnd, CPS_CANCEL)),
+            "{notifications:?}"
+        );
+        assert!(!associations.is_empty());
+        assert!(associations.iter().all(|&(w, on)| w == hwnd && !on));
+        assert!(!crate::text_input::ime_composing(surface));
+        assert!(surface.take_events().contains(&(
+            3,
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        )));
+
+        // The window losing the focus cancels a composition in progress.
+        assert!(focus_control(surface, &opted));
+        surface.take_events();
+        let _ =
+            crate::text_input::ime(surface, hwnd, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+        assert!(crate::text_input::ime_composing(surface));
+        let (_, notifications) =
+            crate::text_input::record_composition_notifications_for_test(false, || {
+                crate::text_input::window_focus(surface, false)
+            });
+        assert!(
+            notifications.contains(&(hwnd, CPS_CANCEL)),
+            "{notifications:?}"
+        );
+        assert!(!crate::text_input::ime_composing(surface));
+        assert!(surface.take_events().contains(&(
+            3,
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        )));
     }
 
     #[test]

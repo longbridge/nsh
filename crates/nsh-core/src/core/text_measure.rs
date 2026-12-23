@@ -979,6 +979,21 @@ pub(super) fn leaf_measure<'a, M: TextEngine>(
     }
 }
 
+/// The width of a leaf's content box when its style alone says it: a width
+/// in points, less the padding and border in points. It is the width its
+/// text is measured in unless its parent shrinks or grows it.
+pub(super) fn styled_content_width(style: &taffy::Style) -> Option<f32> {
+    use taffy::{MaybeResolve as _, ResolveOrZero as _};
+    let width: f32 = style.size.width.maybe_resolve(None, |_, _| 0.0)?;
+    let inset = (style.padding.resolve_or_zero(None, |_, _| 0.0)
+        + style.border.resolve_or_zero(None, |_, _| 0.0))
+    .horizontal_axis_sum();
+    Some(match style.box_sizing {
+        taffy::BoxSizing::BorderBox => (width - inset).max(0.0),
+        taffy::BoxSizing::ContentBox => width,
+    })
+}
+
 /// A leaf's layout (`taffy::compute_leaf_layout`): Taffy resolves its
 /// style's sizes, padding, border, minimums, maximums and aspect ratio;
 /// only its content (a text, an image's natural size, a native

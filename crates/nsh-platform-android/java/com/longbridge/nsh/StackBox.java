@@ -845,7 +845,8 @@ final class StackBox extends FrameLayout implements Node {
     static final class ScreenBox extends ViewGroup implements Node {
         final int id;
         final Box root;
-        final Toolbar toolbar;
+        /** Made again for another display density ({@link #makeToolbar}). */
+        Toolbar toolbar;
         int animation;
         boolean hidesBottomBar;
         /** `ScreenOptions.heroLinks`: the heroes a pop of this page flies back ({@link HeroFlight}). */
@@ -853,7 +854,7 @@ final class StackBox extends FrameLayout implements Node {
         boolean gestureEnabled = true;
         /** `popOnBack` false: the back buttons only send `onBackPress`. */
         boolean preventBack;
-        private final BackArrow arrow;
+        private BackArrow arrow;
         /**
          * The title when the page has a `headerLeft` and a plain `title`: the
          * toolbar lays its own title out before the views it holds, so the
@@ -869,7 +870,7 @@ final class StackBox extends FrameLayout implements Node {
          */
         private final HeaderRow leadRow;
         /** The toolbar's start content inset from its theme, kept for a page without a leading item. */
-        private final int themeInsetStart;
+        private int themeInsetStart;
         /**
          * The title when the page centers it (`headerTitleAlign` "center"): the
          * toolbar's own title always starts at the leading edge, while a view it
@@ -894,24 +895,41 @@ final class StackBox extends FrameLayout implements Node {
             this.mounter = mounter;
             root = new Box(context, mounter, id);
             addView(root);
-            toolbar = new Toolbar(context);
-            arrow = new BackArrow(mounter.density);
-            toolbar.setNavigationOnClickListener(v -> {
-                if (getParent() instanceof StackBox) ((StackBox) getParent()).back();
-            });
-            addView(toolbar, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0));
+            makeToolbar();
             leadTitle = new android.widget.TextView(context);
             leadTitle.setSingleLine(true);
             leadTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
             leadRow = new HeaderRow(context);
             leadRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
-            themeInsetStart = toolbar.getContentInsetStart();
             centerTitle = new android.widget.TextView(context);
             centerTitle.setSingleLine(true);
             centerTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
             titleStyle();
             colors();
         }
+
+        /**
+         * The toolbar and its up arrow for the display's density. A toolbar reads its insets, its title's margins and
+         * its navigation button's size from the theme in pixels when it is made, and has no way to read them again.
+         */
+        private void makeToolbar() {
+            Toolbar old = toolbar;
+            toolbar = new Toolbar(getContext());
+            arrow = new BackArrow(mounter.density);
+            themeInsetStart = toolbar.getContentInsetStart();
+            toolbar.setNavigationOnClickListener(v -> {
+                if (getParent() instanceof StackBox) ((StackBox) getParent()).back();
+            });
+            int at = old == null ? -1 : indexOfChild(old);
+            if (old != null) {
+                old.removeAllViews();
+                removeView(old);
+            }
+            addView(toolbar, at, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0));
+        }
+
+        /** Applies the last {@link #configure} again, to a toolbar made since. */
+        private Runnable configured;
 
         /** The configuration {@link #titleStyle} read its style in. */
         private android.content.res.Configuration styledIn;
@@ -941,9 +959,13 @@ final class StackBox extends FrameLayout implements Node {
 
         /** Styles the titles again if the configuration changed since (a text appearance resets their colors). */
         private void restyle() {
-            if (styledIn.diff(getResources().getConfiguration()) == 0) return;
+            android.content.res.Configuration config = getResources().getConfiguration();
+            if (styledIn.diff(config) == 0) return;
+            boolean rescaled = styledIn.densityDpi != config.densityDpi;
+            if (rescaled) makeToolbar();
             titleStyle();
             colors();
+            if (rescaled && configured != null) configured.run();
         }
 
         @Override
@@ -1159,6 +1181,9 @@ final class StackBox extends FrameLayout implements Node {
                        int tint, int background, int titleColor, boolean backVisible, boolean gesture,
                        boolean preventBack, int animation, int left, int right, int titleView, float headerHeight,
                        boolean centered, boolean hidesBottomBar, boolean canGoBack, String backTitle) {
+            configured = () -> configure(m, title, shown, transparent, backgroundOnScroll, tint, background, titleColor,
+                    backVisible, gesture, preventBack, animation, left, right, titleView, headerHeight, centered,
+                    hidesBottomBar, canGoBack, backTitle);
             this.animation = animation;
             this.hidesBottomBar = hidesBottomBar;
             this.gestureEnabled = gesture;

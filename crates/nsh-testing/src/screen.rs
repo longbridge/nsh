@@ -392,6 +392,10 @@ struct View {
     /// soft-wrapped line's later parts): a copy joins them with nothing
     /// between.
     continues_text: bool,
+    /// Every line a selectable view shows (`ViewProps::selection_document`).
+    selection_document: Option<nsh_core::selection::SelectionDocument>,
+    /// The line of it a text shows (`ViewProps::document_line`).
+    document_line: Option<u32>,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
     /// The interaction states it is in (of those it tracks).
@@ -408,7 +412,7 @@ struct View {
     /// bottom left).
     corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
-    clip_path: Option<nsh_core::ClipInset>,
+    clip_path: Option<nsh_core::ClipPath>,
     /// Its `transform` and `transformOrigin`: where it is drawn, and so
     /// where a pointer finds it, unlike its frame.
     transform: nsh_core::Transform,
@@ -927,7 +931,7 @@ impl Screen {
                 let c = style.corner_radius;
                 view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
                     .map(|r| r.unwrap_or(style.border_radius));
-                view.clip_path = style.clip_path().copied();
+                view.clip_path = style.clip_path().cloned();
                 view.transform = style.transform;
                 view.transform_origin = style.transform_origin;
                 view.opacity = Some(style.opacity);
@@ -970,6 +974,9 @@ impl Screen {
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
                 view.continues_text = props.continues_text;
+                view.selection_document
+                    .clone_from(&props.selection_document);
+                view.document_line = props.document_line;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
@@ -2983,6 +2990,20 @@ impl Screen {
         self.nodes.get(&id).is_some_and(|v| v.continues_text)
     }
 
+    /// Every line selectable view `area` shows, when it mounts only those
+    /// in view (`ViewProps::selection_document`).
+    pub(crate) fn selection_document(
+        &self,
+        area: NodeId,
+    ) -> Option<nsh_core::selection::SelectionDocument> {
+        self.nodes.get(&area)?.selection_document.clone()
+    }
+
+    /// The line of its area's document text view `id` shows.
+    pub(crate) fn document_line(&self, id: NodeId) -> Option<u32> {
+        self.nodes.get(&id)?.document_line
+    }
+
     /// The texts of selectable view `area` that take part in its selection,
     /// in document order, as the backends list them
     /// (`selection::list_texts`): each text view, its text, its content box
@@ -3408,7 +3429,7 @@ impl Screen {
             || view.is_some_and(|v| Bounds::new(Point::default(), v.frame.size).contains(&at));
         // Outside its clip path, neither it nor what it holds.
         if let Some(view) = view
-            && let Some(clip) = view.clip_path
+            && let Some(clip) = &view.clip_path
             && !clip.contains(view.frame.size, at)
         {
             return None;

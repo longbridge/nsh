@@ -40,8 +40,8 @@ use nsh_core::{
     AttributedText, Bounds, Color, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
     geometry::{Percentage, bounds, point, px, size},
     selection::{
-        Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, autoscroll_step,
-        handle_color, highlight_color, marker_of, reading_order, reorder,
+        Handle, KeptRows, SelectionDocument, SelectionModel, SelectionTexts, TextPosition,
+        autoscroll_step, handle_color, highlight_color, marker_of, reading_order, reorder,
     },
 };
 use nsh_engine::EngineControl;
@@ -64,7 +64,7 @@ use objc2_ui_kit::{
     UITraitEnvironment, UIView,
 };
 
-use crate::{native_view::NshView, text_view::TextView};
+use crate::{native_view::NshView, text_selection::OutsideTap, text_view::TextView};
 
 /// The opacity UIKit highlights a selection with, of the tint (an opaque
 /// `selectionColor`; a translucent one is drawn as written).
@@ -94,6 +94,8 @@ struct Entry {
     continues: bool,
     /// The list marker beside it (`selection::marker_of`).
     marker: Option<String>,
+    /// The line of the area's document it shows (`ViewProps::document_line`).
+    line: Option<u32>,
 }
 
 /// The texts of an area as the model sees them.
@@ -101,6 +103,8 @@ struct Entry {
 struct AreaTexts {
     area: Option<Retained<UIView>>,
     entries: Vec<Entry>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 fn cg(p: Point<Points>) -> CGPoint {
@@ -166,6 +170,14 @@ impl SelectionTexts for AreaTexts {
         self.entries[i].continues
     }
 
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.entries[i].line
+    }
+
     fn marker(&self, i: usize) -> Option<&str> {
         self.entries[i].marker.as_deref()
     }
@@ -212,6 +224,7 @@ impl AreaTexts {
                     }
                     out.push(Entry {
                         continues: text.continues_text(),
+                        line: text.document_line(),
                         view: text.retain(),
                         marker: marker_of(chrome.take().as_ref(), frame),
                         text: content,
@@ -231,12 +244,17 @@ impl AreaTexts {
         Self {
             area: Some(area.retain()),
             entries,
+            document: area
+                .downcast_ref::<NshView>()
+                .and_then(NshView::selection_document),
         }
     }
 
-    /// Whether `other` lists the same texts with the same contents.
+    /// Whether `other` lists the same texts with the same contents, of the
+    /// same document.
     fn same_texts(&self, other: &Self) -> bool {
-        self.entries.len() == other.entries.len()
+        self.document == other.document
+            && self.entries.len() == other.entries.len()
             && self.entries.iter().zip(&other.entries).all(|(a, b)| {
                 Retained::as_ptr(&a.view) == Retained::as_ptr(&b.view)
                     && std::sync::Arc::ptr_eq(&a.text, &b.text)
@@ -313,7 +331,7 @@ fn scrolled_to(scroll: &UIScrollView, d: CGPoint) -> CGPoint {
 /// (a view or ancestor with an enabled `PressRecognizer` handling taps, or a
 /// pressable link span). When none exists, pointer drags select immediately
 /// without waiting for `PRESS_SLOP`.
-fn has_press_target(area: &UIView, location: CGPoint) -> bool {
+pub(crate) fn has_press_target(area: &UIView, location: CGPoint) -> bool {
     let hit = area.hitTest_withEvent(location, None);
     if let Some(view) = hit.as_ref()
         && let Some(text) = view.downcast_ref::<TextView>()
@@ -386,6 +404,8 @@ pub(crate) struct AreaIvars {
     feedback: RefCell<Option<Retained<UISelectionFeedbackGenerator>>>,
     /// The haptic of a long press selecting, made on first use.
     press_feedback: RefCell<Option<Retained<UIImpactFeedbackGenerator>>>,
+    /// Ends the selection from around the area, while the responder is first.
+    outside_tap: RefCell<Option<Retained<OutsideTap>>>,
     /// The area's node id.
     id: Cell<NodeId>,
     /// JS listens to the area's `onSelectionChange`.
@@ -422,11 +442,24 @@ define_class!(
             true
         }
 
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let became: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if became {
+                self.watch_outside();
+            }
+            became
+        }
+
         #[unsafe(method(resignFirstResponder))]
         fn resign_first_responder(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
             if resigned {
+                if let Some(tap) = self.ivars().outside_tap.take() {
+                    tap.detach();
+                }
                 self.clear_selection();
             }
             resigned
@@ -975,6 +1008,16 @@ impl AreaResponder {
         }
     }
 
+    /// Has a tap on the page around the area end the selection.
+    fn watch_outside(&self) {
+        let tap = self
+            .superview()
+            .and_then(|area| OutsideTap::attach(self, &area));
+        if let Some(old) = self.ivars().outside_tap.replace(tap) {
+            old.detach();
+        }
+    }
+
     /// Clears the selection (`ref.clearSelection()`).
     pub(crate) fn clear(&self) {
         self.clear_selection();
@@ -1278,6 +1321,10 @@ impl AreaResponder {
     fn all_selected(&self) -> bool {
         self.refresh_texts();
         let texts = self.ivars().texts.borrow();
+        if texts.document.is_some() {
+            // It has lines no text shows.
+            return false;
+        }
         let Some(last) = texts.entries.len().checked_sub(1) else {
             return true;
         };

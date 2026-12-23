@@ -131,8 +131,8 @@ function withinView(el, e) {
 const CARET_STYLE = [
   "direction", "boxSizing", "width", "height", "borderTopWidth", "borderRightWidth", "borderBottomWidth",
   "borderLeftWidth", "borderStyle", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "fontStyle",
-  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings", "textAlign",
-  "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
+  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings",
+  "fontVariationSettings", "textAlign", "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
 ];
 /** `accessibilityRole`s whose ARIA role has another name; others are the same. */
 const ARIA_ROLES = {
@@ -1465,6 +1465,14 @@ function ensureMeasureBox() {
   return true;
 }
 
+/** Sets a run's OpenType features and variable font axes (`FontSettings::css`), after `font`, which resets them. */
+function setFontSettings(style, settings) {
+  if (settings === "normal") return;
+  const [features, variations = "normal"] = settings.split(";");
+  style.fontFeatureSettings = features;
+  style.fontVariationSettings = variations;
+}
+
 /**
  * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
  * (`normal`, `tabular-nums`, ...), measured on a hidden span with a run's
@@ -1479,7 +1487,7 @@ function measureDrawnText(font, numeric, text, features = "normal") {
     measureSpan.style.letterSpacing = "normal";
     measureSpan.style.font = font;
     measureSpan.style.fontVariantNumeric = numeric;
-    if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
+    setFontSettings(measureSpan.style, features);
     measureSpanFont = font;
     measureSpanNumeric = numeric;
     measureSpanFeatures = features;
@@ -1510,7 +1518,7 @@ function measureDrawnBatch(styles, texts, styleIndices, out) {
       + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
     group.style.font = font;
     group.style.fontVariantNumeric = numeric;
-    if (features !== "normal") group.style.fontFeatureSettings = features;
+    setFontSettings(group.style, features);
     groups[s] = group;
     frags[s] = document.createDocumentFragment();
   }
@@ -4025,6 +4033,7 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     this.cancelAuxIn(el);
+    this.cancelImeIn(el);
     this.hideHosted(el);
     if (el._kind === "modal") {
       this.goneModals?.delete(el);
@@ -4096,6 +4105,7 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     this.cancelAuxIn(el);
+    this.cancelImeIn(el);
     this.views.delete(id);
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
@@ -4737,10 +4747,149 @@ class Player {
     // platforms. A long press still makes a button (`updateAria`).
     el._pressable = el._events.has("onPress");
     el._button = el._pressable || el._events.has("onLongPress");
+    this.updateTextInput(el);
     this.updateFocusable(el);
     this.updateTouchAction(el);
     if (el._kind === "scroll" && el._events.has("onRefresh")) this.installPull(el);
     if (!el._mouseEvents && MOUSE_EVENTS.some((e) => el._events.has(e))) this.installMouse(el);
+  }
+
+  /**
+   * A view that listens with `onTextInput` (not an `Input`): while focused,
+   * an invisible `<input>` proxy anchored at its top-left corner holds DOM
+   * focus so the browser's IME composes and places its candidate window
+   * there without touching the view's own child DOM.
+   */
+  updateTextInput(el) {
+    const listens = el._kind !== "input" && !el._field && !!el._events?.has("onTextInput");
+    if (listens && !el._textInput) {
+      el._textInput = true;
+      if (document.activeElement === el) this.activateImeProxy(el);
+    } else if (!listens && el._textInput) {
+      el._textInput = false;
+      this.deactivateImeProxy(el, true);
+    }
+  }
+
+  activateImeProxy(el) {
+    if (!el._textInput || !el.isConnected) return;
+    let proxy = el._imeProxy;
+    if (!proxy) {
+      proxy = document.createElement("input");
+      proxy.type = "text";
+      proxy.className = "nsh-ime-proxy";
+      proxy.tabIndex = -1;
+      proxy.setAttribute("aria-hidden", "true");
+      proxy.autocomplete = "off";
+      proxy.setAttribute("autocorrect", "off");
+      proxy.setAttribute("autocapitalize", "off");
+      proxy.spellcheck = false;
+      proxy.style.cssText =
+        "position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;border:0;padding:0;margin:0;overflow:hidden;font-size:16px;";
+      proxy._imeOwner = el;
+      proxy._composing = false;
+      proxy._compText = "";
+      proxy.addEventListener("compositionstart", (e) => {
+        if (!el._textInput) return;
+        proxy._composing = true;
+        proxy._compText = e.data ?? "";
+        this.textInputComposition(el, true, proxy._compText);
+      });
+      proxy.addEventListener("compositionupdate", (e) => {
+        if (!proxy._composing) return;
+        const text = e.data ?? "";
+        if (text === proxy._compText) return;
+        proxy._compText = text;
+        this.textInputComposition(el, true, text);
+      });
+      proxy.addEventListener("compositionend", (e) => {
+        if (!proxy._composing) return;
+        proxy._composing = false;
+        const text = e.data ?? proxy.value ?? "";
+        proxy._compText = "";
+        proxy.value = "";
+        if (text) this.event(el._id, "onTextInput", { text });
+        this.textInputComposition(el, false, "");
+      });
+      proxy.addEventListener("beforeinput", (e) => {
+        if (!el._textInput) return;
+        if (proxy._composing || composes(e)) return;
+        e.preventDefault();
+        if (e.inputType === "insertText" || e.inputType === "insertReplacementText") {
+          const text = e.data ?? "";
+          if (text) this.event(el._id, "onTextInput", { text });
+        }
+      });
+      proxy.addEventListener("input", () => {
+        if (!el._textInput || proxy._composing) return;
+        const text = proxy.value;
+        proxy.value = "";
+        if (text) this.event(el._id, "onTextInput", { text });
+      });
+      proxy.addEventListener("blur", () => {
+        if (proxy._imeDetaching) return;
+        this.cancelImeProxy(el, proxy);
+        this.setState(el, FOCUSED, false);
+        if (!el._keyFocus) return;
+        el._keyFocus = false;
+        this.event(el._id, "onBlur");
+      });
+      el._imeProxy = proxy;
+      el.appendChild(proxy);
+    } else if (proxy.parentNode !== el) {
+      el.appendChild(proxy);
+    }
+    if (document.activeElement === proxy) return;
+    el._imeRedirect = true;
+    try {
+      proxy.focus({ preventScroll: true });
+    } finally {
+      el._imeRedirect = false;
+    }
+  }
+
+  cancelImeProxy(el, proxy) {
+    if (!proxy || !proxy._composing) return;
+    proxy._composing = false;
+    proxy._compText = "";
+    proxy.value = "";
+    this.textInputComposition(el, false, "");
+  }
+
+  deactivateImeProxy(el, restoreFocus) {
+    const proxy = el._imeProxy;
+    if (!proxy) return;
+    const hadFocus = document.activeElement === proxy;
+    this.cancelImeProxy(el, proxy);
+    proxy._imeDetaching = true;
+    try {
+      proxy.remove();
+      el._imeProxy = null;
+      if (restoreFocus && hadFocus && el.tabIndex === 0 && el.isConnected) {
+        el._imeRestoring = true;
+        try {
+          el.focus({ preventScroll: true });
+        } finally {
+          el._imeRestoring = false;
+        }
+      }
+    } finally {
+      proxy._imeDetaching = false;
+    }
+  }
+
+  cancelImeIn(el) {
+    if (el._imeProxy) this.deactivateImeProxy(el, false);
+    for (const proxy of el.querySelectorAll?.(".nsh-ime-proxy") ?? []) {
+      const owner = proxy._imeOwner;
+      if (owner) this.deactivateImeProxy(owner, false);
+    }
+  }
+
+  textInputComposition(el, composing, text) {
+    if (el._events?.has("onCompositionChange")) {
+      this.event(el._id, "onCompositionChange", { composing, text: composing ? text : "" });
+    }
   }
 
   /**
@@ -5000,7 +5149,10 @@ class Player {
     else if (el.hasAttribute("tabindex")) el.removeAttribute("tabindex");
     // No longer a stop with the focus on it: it leaves, as on macOS (browsers
     // move it without a `blur`, which would leave `focus:` on).
-    if (!focusable && !el._a11yFocus && document.activeElement === el) el.blur();
+    if (!focusable && !el._a11yFocus) {
+      if (el._imeProxy && document.activeElement === el._imeProxy) el._imeProxy.blur();
+      else if (document.activeElement === el) el.blur();
+    }
     if (focusable && !el._focusListeners) this.installFocus(el);
     this.updateAria(el);
   }
@@ -5011,10 +5163,17 @@ class Player {
   installFocus(el) {
     el._focusListeners = true;
     el.addEventListener("focus", () => {
+      if (el._imeRestoring) return;
+      if (el._textInput) {
+        this.keyFocus(el);
+        this.activateImeProxy(el);
+        return;
+      }
       if (!el._focusCall && !el.matches(":focus-visible")) return;
       this.keyFocus(el);
     });
     el.addEventListener("blur", () => {
+      if (el._imeRedirect) return;
       this.setState(el, FOCUSED, false);
       if (!el._keyFocus) return;
       el._keyFocus = false;
@@ -5116,8 +5275,9 @@ class Player {
       (this.focusing ??= new Set()).add(el);
       return;
     }
-    if (document.activeElement === el) {
+    if (document.activeElement === el || (el._imeProxy && document.activeElement === el._imeProxy)) {
       if (!el._keyFocus) this.keyFocus(el);
+      if (el._textInput) this.activateImeProxy(el);
       return;
     }
     el._focusCall = true;
@@ -8931,9 +9091,12 @@ class Player {
   }
 
   /** How screen `screen` comes and goes: `{ duration, fade }`, or null
-   * for at once (the Linux backend's motion). */
+   * for at once. By default it slides on phones and tablets and changes at
+   * once in the desktop idiom, as on the desktops
+   * (`nsh_core::navigation::screen_motion`). */
   screenMotion(screen) {
-    const animation = screen?._screen?.animation ?? "default";
+    let animation = screen?._screen?.animation ?? "default";
+    if (animation === "default") animation = this.idiom === "desktop" ? "none" : "slide";
     if (animation === "none") return null;
     if (animation === "fade" || this.reduceMotion()) return { duration: FADE_MS, fade: true };
     return { duration: SLIDE_MS, fade: false };
@@ -8977,8 +9140,9 @@ class Player {
     }
     const motion = moved ? null : this.screenMotion(pushing ? top : old);
     if (!motion) {
-      // At once: the screen that leaves shows no more.
-      if (!pushing && old) old.style.visibility = "hidden";
+      // At once: the screen that leaves or is covered shows no more.
+      if (pushing) this.hideCovered(stack);
+      else if (old) old.style.visibility = "hidden";
       ended();
       return;
     }
@@ -9969,15 +10133,17 @@ class Player {
     this.event(ROOT_ID, "onUrlScheme", payload);
   }
 
+  /** Hides the screens of `stack` under its top one. */
+  hideCovered(stack) {
+    clearTimeout(stack._hideTimer);
+    for (const screen of this.screensOf(stack).slice(0, -1)) screen.classList.add("nsh-hidden");
+  }
+
   stackChanged(stack, added) {
     const screens = this.screensOf(stack);
     clearTimeout(stack._hideTimer);
-    // The screen under the top one shows while the top one slides.
-    stack._hideTimer = setTimeout(() => {
-      screens.forEach((screen, i) => {
-        if (i < screens.length - 1 && screen.parentNode === stack) screen.classList.add("nsh-hidden");
-      });
-    }, 400);
+    // The screen under the top one shows while the top one moves.
+    stack._hideTimer = setTimeout(() => this.hideCovered(stack), 400);
     screens.forEach((screen, i) => {
       const top = i === screens.length - 1;
       screen.classList.toggle("nsh-hidden", !(top || i === screens.length - 2));
@@ -13027,6 +13193,7 @@ class Player {
       return this.topModal() ?? this.root;
     }
     if (!this.root.contains(focus)) return null;
+    if (focus._imeOwner) return focus._imeOwner;
     // An `Input`'s field lets the keys it does not use go on to its
     // ancestors: a function key, or Tab on a single-line field
     // (`nsh_core::keyboard::input_passes_key`).
@@ -13096,8 +13263,10 @@ class Player {
     // fixed when the key was dispatched.
     const path = e.composedPath();
     const focus = path.includes(this.root) ? path[0] : document.activeElement;
+    // A listening view composing: every key is the input method's.
+    if (focus?._imeOwner && (focus._composing || composes(e))) return;
     const inRoot = path.includes(this.root) || (focus && this.root.contains(focus));
-    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, .nsh-dialog-input, [contenteditable], iframe")
+    const editing = inRoot && (!!focus?._imeOwner || !!focus.isContentEditable || !!focus.closest(".nsh-field, .nsh-dialog-input, [contenteditable], iframe")
       || (this.inComponent(focus) && focus.matches("input, textarea, select")));
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
     // The control the focus is on, which Return and Space press (a stop
@@ -13128,6 +13297,13 @@ class Player {
       return;
     }
     if (e.defaultPrevented || composes(e)) return;
+    // A listening view's typing keys go to `onTextInput` (its hidden input
+    // proxy's `beforeinput`), not as raw keys, as a field's are.
+    if (
+      focus?._imeOwner &&
+      !e.ctrlKey && !e.altKey && !e.metaKey &&
+      (e.key?.length === 1 || e.key === "Dead")
+    ) return;
     // A key the focus hears as a raw transition goes to the core with the
     // browser's own logical key and DOM code, and its canonical
     // shortcut stroke for `captureKeys`; a mounted capture rule takes it
@@ -13333,6 +13509,8 @@ class Player {
     // (`nsh_key_event`), as a browser delivers the release to whatever has
     // the focus now.
     let captured = false;
+    const activeIme = document.activeElement?._imeOwner ? document.activeElement : null;
+    if (activeIme && (activeIme._composing || composes(e))) return;
     if (this.wasm && !e.isComposing && e.keyCode !== 229 && this.takesKeys()) {
       const keyView = this.keyFocusView(e);
       if (keyView && this.keyInterest(keyView)) captured = this.rawKey(keyView, false, e, keyCode(e));

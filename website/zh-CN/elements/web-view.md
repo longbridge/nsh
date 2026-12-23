@@ -217,4 +217,5 @@ fn bridge() -> impl IntoElement {
 - iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。
 - 在 macOS 上，`onDownload` 通过 WebKit 的 `WKDownload` 保存下载内容。
 - 在 Android 上，页面的 `postMessage` 调用会到达后台线程，再按顺序转发给应用。
+- 在 Android 上，页面的 `prefers-color-scheme` 与应用显示的外观一致：跟随系统，或 `setColorScheme` 设置的外观。
 - 要给 web view 加圆角，设置圆角半径和 `overflow: "hidden"`（`.overflow_hidden()`）。

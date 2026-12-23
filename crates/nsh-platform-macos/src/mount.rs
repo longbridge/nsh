@@ -195,9 +195,11 @@ impl Mounter {
             // to a later one: only a text's first drawing may show it.
             crate::text::drop_raster(view);
         } else {
-            // Drawn when it shows, if ever: no picture waits for it.
+            // Drawn when it shows, if ever: no pending raster waits for it,
+            // and a stale text drops its old picture so an unscaled
+            // `kCAGravityBottomLeft` bitmap cannot protrude past a resized box.
             crate::text::drop_raster(view);
-            view.skip_first_draw();
+            view.drop_stale_content();
             if view.set_stale(true) {
                 self.stale.borrow_mut().push(view.clone());
             }
@@ -393,8 +395,24 @@ impl Mounter {
         });
         crate::view::VIEW_IDS.with_borrow_mut(|ids| {
             ids.clear();
+            let mut texts = rustc_hash::FxHashSet::default();
             for item in items {
                 let (id, view) = match item {
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Text,
+                    } => {
+                        texts.insert(*id);
+                        continue;
+                    }
+                    MountItem::ViewStyle { id, style } => (
+                        id,
+                        if texts.contains(id) {
+                            !crate::decor::bare_style(style)
+                        } else {
+                            !crate::decor::boxable_style(style)
+                        },
+                    ),
                     MountItem::Events { id, events } => (id, *events != Default::default()),
                     MountItem::TrackStates { id, states } => (id, *states != 0),
                     MountItem::Shader { id, layer } => (id, layer.is_some()),
@@ -777,11 +795,15 @@ impl Mounter {
             }
             MountItem::Events { id, events } => {
                 if let Some(view) = self.get(*id) {
+                    let was = view.state().events.contains(nsh_core::EventKind::TextInput);
                     view.state_mut().events = *events;
                     view.settle_leaf();
                     crate::file_drop::events_changed(surface, view);
                     crate::input::events_changed(surface, view);
                     crate::access::events_changed(view);
+                    if was != events.contains(nsh_core::EventKind::TextInput) {
+                        crate::text_input::custom_events_changed(surface, view);
+                    }
                 }
             }
             MountItem::Image {
@@ -921,7 +943,9 @@ impl Mounter {
                 let old = old
                     .as_deref()
                     .unwrap_or(crate::view::ViewState::default_props());
-                if old.selectable_view != props.selectable_view {
+                if old.selectable_view != props.selectable_view
+                    || old.selection_document != props.selection_document
+                {
                     self.selection_dirty.set(true);
                 }
                 view.settle_leaf();

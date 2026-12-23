@@ -1,10 +1,12 @@
 package com.longbridge.nsh;
 
+import android.graphics.Rect;
 import android.os.SystemClock;
 import android.util.SparseArray;
 import android.util.SparseBooleanArray;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewParent;
 
 /**
@@ -49,6 +51,10 @@ import android.view.ViewParent;
  * scrolling that way) moves the focus to the first stop on screen
  * ({@link ArrowEntry}). From then on Android's own directional navigation
  * moves it. Enter and the D-pad centre keep Android's default.
+ *
+ * <p>A scroll key that neither the app nor Android took scrolls the page
+ * ({@link #scroll}): Android's scroll views take keys only while the focus
+ * is inside them.
  *
  * <p>An uncaptured Return or Space down reaches Android's native pressed
  * state. If a repeat or release becomes captured, the native state is
@@ -224,9 +230,10 @@ final class KeyDispatch {
         if (mounter.handle() == 0 || e.getAction() != KeyEvent.ACTION_DOWN) return false;
         View focus = focus();
         int node = mounter.keyNode(focus, fallback);
+        boolean editing = node == 0 || (focus instanceof Box && ((Box) focus).wantsTextInput());
         return Native.keyShortcut(mounter.handle(), e.getKeyCode(), e.getUnicodeChar(0),
                 e.getMetaState(), fallback, mounter.control(node), e.getRepeatCount() > 0,
-                node == 0);
+                editing);
     }
 
     /** The window lost its focus or goes away: no held key has a release here. */
@@ -236,6 +243,78 @@ final class KeyDispatch {
         nativeCancelled.clear();
         back.reset();
         backDown = null;
+    }
+
+    /**
+     * A key down that neither the app nor the focused view took, the scroll
+     * views around the focus included: scrolls the innermost scroll view in
+     * the middle of the window that can move that way ({@link ScrollKeys}),
+     * as the desktops and the web do. A field or a hosted native view keeps
+     * its keys, also those it does not use. While a view has the focus an
+     * arrow moves the focus and Space presses, so both scroll only when
+     * none has; an arrow Android takes outside the app stays Android's.
+     */
+    boolean scroll(KeyEvent e) {
+        if (e.getAction() != KeyEvent.ACTION_DOWN || mounter.handle() == 0) return false;
+        int code = e.getKeyCode();
+        boolean shift = e.isShiftPressed();
+        int move = ScrollKeys.move(code, shift, e.isCtrlPressed(), e.isAltPressed() || e.isMetaPressed());
+        if (move == ScrollKeys.NONE) return false;
+        View focus = focus();
+        if (mounter.keyNode(focus, fallback) == 0) return false;
+        boolean arrow = move == ScrollKeys.LINE;
+        if ((arrow || code == ScrollKeys.SPACE) && focus != null && focus != root) return false;
+        if (arrow && elsewhere(ArrowEntry.direction(code))) return false;
+        ScrollBox box = scrollable(ScrollKeys.across(code), ScrollKeys.sign(code, shift));
+        if (box == null) return false;
+        box.keyScroll(move, ScrollKeys.sign(code, shift), ScrollKeys.across(code));
+        taken.put(code, true);
+        return true;
+    }
+
+    /**
+     * The innermost scroll view around the middle of the window that a key
+     * can move towards `sign`: for a vertical key a vertical one first,
+     * then a horizontal one, as a wheel moves those. A dialog's content may
+     * leave its window's middle free (a sheet at the bottom): there the one
+     * that shows the most.
+     */
+    private ScrollBox scrollable(boolean across, int sign) {
+        ScrollBox other = null;
+        View v = TouchTracker.deepest(root, root.getWidth() / 2f, root.getHeight() / 2f);
+        while (v != null) {
+            if (v instanceof ScrollBox) {
+                ScrollBox box = (ScrollBox) v;
+                if (box.keyScrolls(sign, across)) {
+                    if (box.horizontal() == across) return box;
+                    if (!across && other == null) other = box;
+                }
+            }
+            if (v == root) break;
+            ViewParent parent = v.getParent();
+            v = parent instanceof View ? (View) parent : null;
+        }
+        return other != null || !ModalHost.isRoot(root) ? other : largest(root, across, sign, null);
+    }
+
+    /** The scroll view along the key's axis in `v` that it can move and that shows the most, or `best`. */
+    private static ScrollBox largest(View v, boolean across, int sign, ScrollBox best) {
+        if (v.getVisibility() != View.VISIBLE) return best;
+        if (v instanceof ScrollBox) {
+            ScrollBox box = (ScrollBox) v;
+            if (box.horizontal() == across && box.keyScrolls(sign, across) && shown(box) > shown(best)) best = box;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) best = largest(group.getChildAt(i), across, sign, best);
+        }
+        return best;
+    }
+
+    /** The area (px²) of `view` on screen. */
+    private static long shown(View view) {
+        Rect rect = new Rect();
+        return view != null && view.getGlobalVisibleRect(rect) ? (long) rect.width() * rect.height() : 0;
     }
 
     private View focus() {
@@ -283,14 +362,25 @@ final class KeyDispatch {
 
     private boolean keyEvent(KeyEvent e) {
         View focus = focus();
+        Box textBox = focus instanceof Box && ((Box) focus).wantsTextInput() ? (Box) focus : null;
+        // While a listening custom view is composing, every key belongs to the IME.
+        if (textBox != null && textBox.isCustomComposing()) {
+            return false;
+        }
         int node = mounter.keyNode(focus, fallback);
-        // An input or hosted native view has the focus: it is in text, and
-        // its keys stay its own.
-        boolean editing = node == 0;
+        // An input, hosted native view, or listening custom view is in text:
+        // non-in_text shortcuts stay out of its way.
+        boolean editing = node == 0 || textBox != null;
         int code = e.getKeyCode(), meta = e.getMetaState();
         int unicode = e.getUnicodeChar(0);
         int text = sourceText(e);
         int scan = e.getScanCode();
+        boolean typingOnTextBox = textBox != null
+                && !e.isCtrlPressed()
+                && !e.isAltPressed()
+                && !e.isMetaPressed()
+                && text != 0
+                && !Character.isISOControl(text);
         if (e.getAction() == KeyEvent.ACTION_UP) {
             // The release uses the current focus, listeners and capture
             // rules, not what its down happened to do. A cancelled release
@@ -300,13 +390,13 @@ final class KeyDispatch {
             // cancelled; a cancelled up arriving after window focus loss
             // only clears held state (`Native.keyReset` already ran).
             boolean cancelled = e.isCanceled();
-            boolean raw = node > 0 && (!cancelled || root.hasWindowFocus())
+            boolean raw = !typingOnTextBox && node > 0 && (!cancelled || root.hasWindowFocus())
                     && mounter.keyListens(node, fallback);
             boolean prevented = !cancelled && raw && mounter.keyCaptured(node, fallback, e);
             return Native.keyUp(mounter.handle(), code, unicode, text, meta, scan,
                     e.getEventTime(), node, prevented, cancelled, raw);
         }
-        boolean raw = node > 0 && mounter.keyListens(node, fallback);
+        boolean raw = !typingOnTextBox && node > 0 && mounter.keyListens(node, fallback);
         boolean prevented = raw && mounter.keyCaptured(node, fallback, e);
         return Native.keyDown(mounter.handle(), code, unicode, text, meta, scan,
                 e.getEventTime(), e.getRepeatCount() > 0, editing, node, fallback,
