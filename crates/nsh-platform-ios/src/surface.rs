@@ -2,7 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     io,
     ptr::NonNull,
-    sync::Arc,
+    sync::{Arc, Condvar},
 };
 
 use block2::RcBlock;
@@ -64,6 +64,7 @@ struct MainThreadSink {
     on_error: SharedErrorHandler,
     on_hot_failed: SharedHandler,
     standalone: bool,
+    header: HeaderHeights,
     #[cfg(feature = "dev")]
     test_model: TestModel,
 }
@@ -114,6 +115,11 @@ impl MountSink for MainThreadSink {
         });
     }
 
+    fn header_heights_source(&self) -> Option<nsh_core::HeaderHeightsSource> {
+        let header = self.header.clone();
+        Some(Box::new(move || header.measured()))
+    }
+
     fn hot_update_failed(&self) {
         let handler = self.on_hot_failed.clone();
         DispatchQueue::main().exec_async(move || {
@@ -141,6 +147,8 @@ impl MountSink for MainThreadSink {
 }
 
 struct Running {
+    // Before the engine: its thread may wait for the header's heights.
+    header: ReleaseHeader,
     // Field order: the engine (and its thread) stops before the mounter goes.
     engine: Engine,
     mounter: SharedMounter,
@@ -1201,7 +1209,8 @@ impl RootView {
                 self.ivars().options.asset_base.clone(),
             ))),
             environment: self.environment(),
-            header_heights: header_heights(mtm),
+            // Whether there is a header; [`HeaderHeights`] measures it.
+            header_heights: HeaderHeights::FALLBACK,
             limits: self.ivars().options.limits,
             ui_sets: crate::ui_sets(),
             runtime: self.ivars().options.runtime.clone(),
@@ -1231,8 +1240,10 @@ impl RootView {
         {
             model.set_up_engine(&mut config);
         }
+        let header = HeaderHeights::default();
         let sink = MainThreadSink {
             mounter: mounter.clone(),
+            header: header.clone(),
             on_error: self.ivars().on_error.clone(),
             on_hot_failed: self.ivars().on_hot_failed.clone(),
             standalone: crate::app::RootController::for_surface(self).is_some(),
@@ -1296,7 +1307,11 @@ impl RootView {
             installed.measure();
         }
         *mounter.get(mtm).borrow_mut() = Some(installed);
-        *self.ivars().running.borrow_mut() = Some(Running { engine, mounter });
+        *self.ivars().running.borrow_mut() = Some(Running {
+            header: ReleaseHeader(header),
+            engine,
+            mounter,
+        });
         self.ivars().environment.set(Some(self.environment()));
         // Take hardware keys only if the host has no focused responder.
         // Defer so an autoFocus input mounted this turn keeps its focus.
@@ -1311,7 +1326,13 @@ impl RootView {
     fn stop(&self) {
         self.ivars().images.borrow_mut().take();
         let running = self.ivars().running.borrow_mut().take();
-        if let Some(Running { engine, mounter }) = running {
+        if let Some(Running {
+            header,
+            engine,
+            mounter,
+        }) = running
+        {
+            drop(header);
             drop(engine);
             // Queued batches become no-ops.
             mounter.get(self.mtm()).borrow_mut().take();
@@ -1319,6 +1340,57 @@ impl RootView {
         for view in self.subviews() {
             view.removeFromSuperview();
         }
+    }
+}
+
+/// The navigation bar's heights, measured on the main thread when the engine
+/// first lays out content below a native header. The first bar a process
+/// makes loads UIKit's bar styles, which took most of the time NSH itself
+/// adds before the first frame; an app that opens without a header does not
+/// need them.
+#[derive(Clone, Default)]
+struct HeaderHeights(Arc<(std::sync::Mutex<Option<(Points, Points)>>, Condvar)>);
+
+impl HeaderHeights {
+    /// What the engine has until it asks, and what a surface that stops
+    /// meanwhile answers.
+    const FALLBACK: (Points, Points) = (Points(44.0), Points(96.0));
+
+    /// Has the main thread measure, and waits for it (engine thread).
+    fn measured(&self) -> (Points, Points) {
+        let this = self.clone();
+        DispatchQueue::main().exec_async(move || {
+            // The surface stopped: nothing waits any more.
+            if this.known().is_none() {
+                let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+                this.answer(header_heights(mtm));
+            }
+        });
+        let (_, answered) = &*self.0;
+        answered
+            .wait_while(self.known(), |heights| heights.is_none())
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(Self::FALLBACK)
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, Option<(Points, Points)>> {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The first answer stays.
+    fn answer(&self, heights: (Points, Points)) {
+        self.known().get_or_insert(heights);
+        self.0.1.notify_all();
+    }
+}
+
+/// Answers a waiting engine thread as its surface stops on the main thread,
+/// which joins that thread and so could not measure for it.
+struct ReleaseHeader(HeaderHeights);
+
+impl Drop for ReleaseHeader {
+    fn drop(&mut self) {
+        self.0.answer(HeaderHeights::FALLBACK);
     }
 }
 

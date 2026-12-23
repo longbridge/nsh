@@ -609,6 +609,59 @@ fn a_drawn_header_hides_with_its_stack() {
     assert_eq!(frames_now[&23], hidden);
 }
 
+/// A platform that measures its header bar slowly is asked for the heights
+/// only once a screen shows the bar, then no more.
+#[test]
+fn native_header_heights_are_measured_when_a_screen_first_needs_them() {
+    let mut c = core();
+    c.set_viewport(size_pt(400.0, 800.0));
+    let measured = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = measured.clone();
+    c.__set_header_heights_source(Box::new(move || {
+        count.set(count.get() + 1);
+        (Points(54.0), Points(106.0))
+    }));
+    let header = |shown| Op::SetProp {
+        id: 3,
+        prop: Prop::Screen(crate::ScreenProp::HeaderVisible(shown)),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    for op in [
+        Op::Create {
+            id: 2,
+            tag: Tag::Stack,
+        },
+        style_op(2, &[("flex", StyleValue::Number(1.0))]),
+        Op::Create {
+            id: 3,
+            tag: Tag::Screen,
+        },
+        header(false),
+        insert(2, 3),
+        insert(ROOT_ID, 2),
+    ] {
+        c.apply(op).unwrap();
+    }
+    let _ = c.commit();
+    assert_eq!(measured.get(), 0, "no native header is shown");
+
+    let height = |batch: Option<MountBatch>| {
+        batch.unwrap().items.iter().find_map(|item| match item {
+            MountItem::ScreenConfig { id: 3, config } => Some(config.header_height),
+            _ => None,
+        })
+    };
+    c.apply(header(true)).unwrap();
+    assert_eq!(height(c.commit()), Some(Points(54.0)));
+    c.set_viewport(size_pt(500.0, 800.0));
+    let _ = c.commit();
+    assert_eq!(measured.get(), 1, "measured once");
+}
+
 /// A native header item (`HeaderSlot::Left` / `Right`) is laid out on its own
 /// at `MaxContent`, independent of its screen's size. When its stack starts
 /// hidden with `display: none` (an inactive top-level tab), `emit_frames`
