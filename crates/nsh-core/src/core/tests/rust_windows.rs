@@ -1067,6 +1067,117 @@ fn the_contexts_of_a_js_window_go_with_its_node() {
     look_again(&mut c, 2);
 }
 
+/// [`PlacesAgain`], but it provides nothing.
+#[component]
+fn PlacesAgainPlainly(props: AroundWindowProps) -> impl IntoElement {
+    let places = signal(0);
+    PLACES.set(Some(places));
+    let children = props.children;
+    view().child(crate::element::dynamic(move || {
+        places.get();
+        view().child(children)
+    }))
+}
+
+/// A component in a window JS opened goes on with its state when what the
+/// window is placed in, which provides nothing, places it again or is made
+/// again, whatever mounts in the window later; under one that provides
+/// something, it is made again and sees that.
+#[test]
+fn a_component_in_a_js_window_is_made_again_only_for_another_context() {
+    const AROUND: NodeId = 2;
+    const WINDOW: NodeId = 4;
+    HEARD.with(|h| h.borrow_mut().clear());
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    let mut registry = crate::element::Registry::new();
+    registry.register::<PlacesAgain>();
+    registry.register::<PlacesAgainPlainly>();
+    registry.register::<LooksAgain>();
+    c.set_components(registry);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let host = |id, name: &str| {
+        [
+            Op::Create { id, tag: Tag::View },
+            Op::SetProp {
+                id,
+                prop: crate::Prop::Component(name.into()),
+            },
+        ]
+    };
+    let looks = |id| {
+        let mut ops = Vec::from(host(id, std::any::type_name::<LooksAgain>()));
+        ops.push(insert(WINDOW, id));
+        ops
+    };
+    let plainly = std::any::type_name::<PlacesAgainPlainly>();
+    let heard = || HEARD.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    let mut open = OpenWindow::default();
+    open.options.id = "inner".into();
+    let mut ops = Vec::from(host(AROUND, plainly));
+    ops.extend([
+        Op::Create {
+            id: WINDOW,
+            tag: Tag::Modal,
+        },
+        Op::Command {
+            id: WINDOW,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        },
+        insert(AROUND, WINDOW),
+        insert(ROOT_ID, AROUND),
+    ]);
+    ops.extend(looks(6));
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    let nothing = "0: None in inner";
+    assert_eq!(heard(), [nothing]);
+
+    // Placed again by the same one.
+    {
+        let _entered = c.components.runtime.enter();
+        PLACES.get().expect("made").set(1);
+    }
+    while c.commit().is_some() {}
+    apply(&mut c, looks(8));
+    while c.commit().is_some() {}
+    assert_eq!(heard(), [nothing], "only the new one mounts");
+
+    // In another.
+    let moved = |c: &mut Core<FakeEngine>, old, new, name: &str| {
+        let mut ops = Vec::from(host(new, name));
+        ops.extend([
+            insert(new, WINDOW),
+            insert(ROOT_ID, new),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: old,
+            },
+            Op::Release { id: old },
+        ]);
+        apply(c, ops);
+        while c.commit().is_some() {}
+    };
+    moved(&mut c, AROUND, 20, plainly);
+    apply(&mut c, looks(10));
+    while c.commit().is_some() {}
+    assert_eq!(heard(), [nothing], "only the new one mounts");
+
+    // In one that provides something.
+    moved(&mut c, 20, 22, std::any::type_name::<PlacesAgain>());
+    let mut all = heard();
+    all.sort();
+    let provided = "0: Some(Placement(0)) in inner";
+    assert_eq!(all, [provided, provided, provided, "gone", "gone", "gone"]);
+}
+
 /// The root's desktop commands that are not about a window.
 fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
     batch
