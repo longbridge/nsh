@@ -3630,11 +3630,14 @@ pub(crate) mod tests {
     /// frame before it is visible again, so it never shows empty (#7442).
     #[test]
     fn a_hidden_app_window_is_drawn_before_it_shows_again() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface();
         let hwnd = open_test_window(surface, 7, None);
-        set_test_show_state(surface, 7, 2);
         let window = get(surface, 7).unwrap();
+        window.show_state.set(ShowState::Opened);
         let request = |request| {
             command(surface, 7, None, &DesktopCommand::Request(request));
         };
@@ -3646,16 +3649,13 @@ pub(crate) mod tests {
                 .is_some_and(|chain| chain.shows_a_frame())
         };
         request(WindowRequest::Show);
-        pump();
         assert!(drawn(), "shown at first");
         for reveal in [WindowRequest::Show, WindowRequest::Focus] {
             request(WindowRequest::Hide);
-            pump();
             assert!(window.swap.borrow().is_none(), "hidden, it keeps none");
             let name = format!("{reveal:?}");
             let seen = as_it_shows(hwnd, drawn, || request(reveal));
             assert_eq!(seen, [true], "{name}");
-            pump();
             assert!(drawn(), "{name}: it stays");
         }
         close_all(surface);
