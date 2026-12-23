@@ -5325,8 +5325,8 @@ class Player {
     // its view is no button around it. Nor is a view that is no element
     // (`accessible: false`), as on the other platforms: what it holds is
     // read on its own (a rich editor's text area, which places its caret).
-    const button = el._button && el._kind !== "input" && p.accessible !== false;
-    const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : button ? "button" : null);
+    const pressable = el._button && el._kind !== "input" && p.accessible !== false;
+    const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : pressable ? "button" : null);
     // A combo box or text box that is an input is its field, which keeps
     // the focus (`fieldAria`); the view around it is no second element.
     set("role", el._field && (p.role === "combobox" || p.role === "textbox") ? null : role);
@@ -5338,13 +5338,24 @@ class Player {
     // too: ARIA applies an ancestor's `aria-disabled` only to descendants
     // that can take the focus, and Chromium follows that.
     set("aria-disabled", (p.disabled || el._keysOff) && "true");
-    set("aria-selected", p.selected && "true");
+    // ARIA has no `aria-selected` on a button, so nobody hears it there: a
+    // selected button is a pressed one. Only `true` arrives, so one says it is
+    // not pressed once it has been: before that it may be no toggle button. The
+    // current item of a set (a pagination's page) is read as current already,
+    // and what opens something (a popup, a disclosure), selected while that is
+    // open, as expanded: `aria-pressed` would make it a toggle button instead.
+    const button = role === "button";
+    if (!button) el._toggled = false;
+    const said = p.current || p.hasPopup || p.expanded != null;
+    if (button && p.selected && !said) el._toggled = true;
+    const toggled = el._toggled && !said ? String(!!p.selected) : null;
+    set("aria-selected", !button && p.selected && "true");
     set("aria-checked", p.checked);
     set("aria-busy", p.busy && "true");
     // `false` too: a collapsed combo box or disclosure says so.
     set("aria-expanded", p.expanded == null ? null : String(p.expanded));
     set("aria-haspopup", p.hasPopup && "true");
-    set("aria-pressed", p.pressed);
+    set("aria-pressed", p.pressed ?? toggled);
     set("aria-current", p.current);
     set("aria-invalid", p.invalid && "true");
     if (el._field) this.fieldAria(el, el._field);
