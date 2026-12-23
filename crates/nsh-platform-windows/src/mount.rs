@@ -614,6 +614,7 @@ impl Mounter {
                 let mut old = std::mem::replace(&mut view.state_mut().props, props.clone());
                 if old.selectable_view != props.selectable_view
                     || old.continues_text != props.continues_text
+                    || old.selection_document != props.selection_document
                 {
                     self.mark_selection_dirty(surface);
                 }

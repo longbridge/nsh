@@ -4566,6 +4566,15 @@ pub enum Prop {
     /// them ([`crate::selection`]). Set by components
     /// (`Element::continues_text`), never by JS.
     ContinuesText(bool),
+    /// Every line a selectable view that mounts only those in view shows
+    /// ([`crate::selection::SelectionDocument`]). Set by components
+    /// (`Element::__selection_document`), never by JS.
+    #[doc(hidden)]
+    SelectionDocument(Option<crate::selection::SelectionDocument>),
+    /// The line of its area's document a text shows. Set by components
+    /// (`Element::__document_line`), never by JS.
+    #[doc(hidden)]
+    DocumentLine(Option<u32>),
     /// The view's children take its own position among its siblings
     /// (`first:`, `last:`, `odd:`, `even:`, `only:`), not theirs among
     /// its children: a node that only wraps its content. Set by

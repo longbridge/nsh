@@ -421,6 +421,17 @@ impl Headless {
                     }
                     break 'defaults;
                 }
+                // Select All and Copy act on the selectable view last
+                // pressed, as on the desktops.
+                if self.environment.desktop() {
+                    let os = self.environment.os;
+                    let is = |keys: &str| Keystroke::parse(keys, os).is_ok_and(|k| k == stroke);
+                    if (is("mod+a") && self.select_all_active())
+                        || (is("mod+c") && self.copy_selection())
+                    {
+                        break 'defaults;
+                    }
+                }
                 if stroke.key == keymap::Key::Escape
                     && plain
                     && !m.shift

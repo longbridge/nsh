@@ -35,7 +35,7 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native void nativeDestroy(long handle);
 
-    private static native boolean nativeSetTexts(long handle, SelectableView area, String[] contents, int[] keys, boolean[] continues, float[] frames, String[] chromes, float[] chromeFrames);
+    private static native boolean nativeSetTexts(long handle, SelectableView area, String[] contents, int[] keys, boolean[] continues, int document, int[] lines, float[] frames, String[] chromes, float[] chromeFrames);
 
     private static native boolean nativeGesture(long handle, SelectableView area, float[] frames, int kind, float x, float y);
 
@@ -85,6 +85,8 @@ final class SelectableView implements SelectionHandle.Owner {
     android.view.ActionMode mode;
     /** The app's items of the menu (`selectionMenu`), after the system's. */
     MenuEntry[] menu = new MenuEntry[0];
+    /** Every line the view shows, when it mounts only those in view ({@code encode.rs}'s token), 0 none. */
+    private int document;
 
     /** An item of the app's (`id` -1: a separator, which starts a new group). */
     static final class MenuEntry {
@@ -302,7 +304,7 @@ final class SelectableView implements SelectionHandle.Owner {
         collect();
         if (texts.isEmpty()) return false;
         if (handle == 0) handle = nativeCreate();
-        nativeSetTexts(handle, this, contents(), keys(), continues(), frames(), chromeTexts(), chromeFrames());
+        nativeSetTexts(handle, this, contents(), keys(), continues(), document, lines(), frames(), chromeTexts(), chromeFrames());
         if (mounter.selectedArea != null && mounter.selectedArea != this) mounter.selectedArea.clear();
         mounter.selectedArea = this;
         mounter.keepSelection();
@@ -366,6 +368,15 @@ final class SelectableView implements SelectionHandle.Owner {
         view.post(recollect);
     }
 
+    /** The view's lines are now {@code token}'s: the selection follows, though no text here may have changed. */
+    void setDocument(int token) {
+        if (document == token) return;
+        document = token;
+        if (handle == 0 || recollectPosted) return;
+        recollectPosted = true;
+        view.post(recollect);
+    }
+
     private boolean inside(View v) {
         for (Object p = v; p instanceof View; p = ((View) p).getParent()) {
             if (p == view) return true;
@@ -381,11 +392,12 @@ final class SelectableView implements SelectionHandle.Owner {
             return;
         }
         collect();
-        if (texts.isEmpty()) {
+        // With a document, the selection may be in lines no text shows now.
+        if (texts.isEmpty() && document == 0) {
             clear();
             return;
         }
-        nativeSetTexts(handle, this, contents(), keys(), continues(), frames(), chromeTexts(), chromeFrames());
+        nativeSetTexts(handle, this, contents(), keys(), continues(), document, lines(), frames(), chromeTexts(), chromeFrames());
         update();
         if (empty() && !extending) clear();
     }
@@ -474,6 +486,13 @@ final class SelectableView implements SelectionHandle.Owner {
     private boolean[] continues() {
         boolean[] out = new boolean[texts.size()];
         for (int i = 0; i < out.length; i++) out[i] = texts.get(i).continuesText;
+        return out;
+    }
+
+    /** The line of the area's document each text shows (-1 none). */
+    private int[] lines() {
+        int[] out = new int[texts.size()];
+        for (int i = 0; i < out.length; i++) out[i] = texts.get(i).documentLine;
         return out;
     }
 
@@ -767,7 +786,8 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private boolean selectsAll(int[] b) {
         int last = texts.size() - 1;
-        if (b == null || last < 0) return false;
+        // A document has lines no text shows.
+        if (b == null || last < 0 || document != 0) return false;
         Layout layout = texts.get(last).layout();
         return b[0] == 0 && b[1] == 0 && b[2] == last && layout != null && b[3] >= layout.getText().length();
     }
