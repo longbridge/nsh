@@ -9,7 +9,7 @@
 //! Document positions and visual places stay apart: a position at a line
 //! wrap is two places, which the selection's affinity tells apart.
 
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap};
 
 use nsh_core::{TextGeometry, TextLine, TextLineBreak, TextPosition, prelude::*};
 
@@ -142,7 +142,7 @@ pub(crate) struct Geometry {
     pub(crate) frames: rustc_hash::FxHashMap<u64, (Option<u64>, Bounds<Points>)>,
     /// The room each top-level block takes, as the window of a long document
     /// counts it ([`Geometry::measure_blocks`]); kept while it is unmounted.
-    pub(crate) block_rooms: rustc_hash::FxHashMap<u64, BlockRoom>,
+    pub(crate) block_rooms: RefCell<rustc_hash::FxHashMap<u64, BlockRoom>>,
     /// Where a block's children start in its box, when they sit in a
     /// holder that is not the block's own origin (a task item's content,
     /// after its checkbox): their frames are in the holder, not the block.
@@ -279,7 +279,8 @@ impl Geometry {
     /// together, `step` of them, are noted together: pitches from one layout
     /// add up to the way it had between them, whatever each was rounded to,
     /// so the spacer that takes their place is as high within a pixel.
-    pub(super) fn measure_blocks(&mut self, mounted: &[BlockItem], step: usize, pixel_ratio: f32) {
+    pub(super) fn measure_blocks(&self, mounted: &[BlockItem], step: usize, pixel_ratio: f32) {
+        let mut known_rooms = self.block_rooms.borrow_mut();
         let frames: Vec<Option<(f32, f32)>> = mounted
             .iter()
             .map(|item| match self.frames.get(&item.id) {
@@ -318,7 +319,7 @@ impl Geometry {
                 let &Some((height, pitch)) = room else {
                     return false;
                 };
-                let Some(known) = self.block_rooms.get(&item.id) else {
+                let Some(known) = known_rooms.get(&item.id) else {
                     return true;
                 };
                 let by = pitch.map_or(0.0, |pitch| pitch - known.pitch);
@@ -332,7 +333,7 @@ impl Geometry {
                 let &Some((height, pitch)) = room else {
                     continue;
                 };
-                let room = match (pitch, self.block_rooms.get(&item.id)) {
+                let room = match (pitch, known_rooms.get(&item.id)) {
                     (Some(pitch), _) => BlockRoom {
                         height,
                         pitch,
@@ -341,7 +342,7 @@ impl Geometry {
                     (None, Some(known)) if !differs(height - known.height) => continue,
                     (None, _) => BlockRoom::guess(height, height + gap),
                 };
-                self.block_rooms.insert(item.id, room);
+                known_rooms.insert(item.id, room);
             }
         }
     }

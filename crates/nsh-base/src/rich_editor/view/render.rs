@@ -682,13 +682,17 @@ struct Window {
     below: f32,
 }
 
-/// The room each top-level block takes: the average of the others for a
-/// block never laid out.
-fn block_rooms(geo: &Geometry, items: &[BlockItem]) -> Vec<BlockRoom> {
+/// The room each top-level block takes, by the last layout's frames: the
+/// average of the others for a block never laid out.
+fn block_rooms(rv: &Rv, geo: &Geometry, items: &[BlockItem]) -> Vec<BlockRoom> {
+    let (start, end) = rv.mounted_window.get();
+    let mounted = items.get(start..end.min(items.len())).unwrap_or_default();
+    geo.measure_blocks(mounted, WINDOW_STEP, nsh_core::element::pixel_ratio());
     // Each block's room, looked up once.
+    let rooms = geo.block_rooms.borrow();
     let known: Vec<Option<BlockRoom>> = items
         .iter()
-        .map(|item| geo.block_rooms.get(&item.id).copied())
+        .map(|item| rooms.get(&item.id).copied())
         .collect();
     let (mut height, mut pitch, mut count) = (0.0f32, 0.0f32, 0usize);
     for room in known.iter().flatten() {
@@ -738,11 +742,8 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         };
     }
     let (pitches, inset) = {
-        let mut geo = rv.geo.borrow_mut();
-        let (start, end) = rv.mounted_window.get();
-        let mounted = items.get(start..end.min(n)).unwrap_or_default();
-        geo.measure_blocks(mounted, WINDOW_STEP, nsh_core::element::pixel_ratio());
-        let rooms = block_rooms(&geo, items);
+        let geo = rv.geo.borrow();
+        let rooms = block_rooms(rv, &geo, items);
         let pitches: Vec<f32> = rooms.iter().map(|room| room.pitch).collect();
         let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
         (pitches, inset)
@@ -834,7 +835,7 @@ pub(super) fn estimate_block_rect(rv: &Rv, index: usize) -> Bounds<Points> {
     let tree = rv.tree.borrow();
     let items = &tree.children[&DOC];
     let geo = rv.geo.borrow();
-    let rooms = block_rooms(&geo, items);
+    let rooms = block_rooms(rv, &geo, items);
     let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
     let y: f32 = rooms[..index].iter().map(|room| room.pitch).sum();
     Bounds::new(
@@ -3269,7 +3270,7 @@ impl Rv {
         }
         let was = geo.frames.insert(id, (parent, frame));
         if parent != Some(DOC) {
-            geo.block_rooms.remove(&id);
+            geo.block_rooms.get_mut().remove(&id);
         }
         drop(geo);
         if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
