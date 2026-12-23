@@ -1,5 +1,12 @@
 // Inspired by Asset table that files rows into folders by Divan Raj: https://kitesmotion.com/a/asset-table-that-files-rows-into-folders-303798
-
+//
+// A month's receipts, sorted into categories. Tick some and drag them onto a
+// category, press it, or use its number key; the whole selection goes along,
+// and every move can be undone.
+//
+// What to take: `Tray` is a category that rows are dropped on, `Row` a row that
+// can be dragged, ticked or reached by key. `App` keeps the selection and the
+// undo.
 import {
   announce,
   computed,
@@ -235,22 +242,22 @@ const CATEGORIES: Category[] = [
 
 const RECEIPTS: Receipt[] = (
   [
-    ["Northline Rail", "2 Dec", 8640, null],
-    ["Tallow & Reed Paper Merchants, Harbour Street", "2 Dec", 21475, null],
-    ["Corner Table", "3 Dec", 4280, null],
-    ["Plotwise, yearly plan", "4 Dec", 14400, null],
-    ["Halden Taxi", "4 Dec", 1950, null],
-    ["Fernhill Timber", "5 Dec", 38620, null],
-    ["Quay Street Coffee", "8 Dec", 1125, null],
-    ["Inkwell Fonts", "9 Dec", 5900, null],
-    ["Hotel Meridian", "10 Dec", 23800, null],
-    ["Brass & Bolt Hardware", "11 Dec", 6735, null],
-    ["Lantern Noodles", "11 Dec", 3690, null],
-    ["Stackroom Backup", "12 Dec", 1200, null],
-    ["Northline Rail", "20 Nov", 7420, "travel"],
-    ["Fernhill Timber", "24 Nov", 19950, "materials"],
-    ["Copperfield Glass", "26 Nov", 12380, "materials"],
-    ["Stackroom Backup", "12 Nov", 1200, "software"],
+    ["Train tickets", "2 Dec", 8640, null],
+    ["Paper merchant, four reams and a box of card", "2 Dec", 21475, null],
+    ["Corner café", "3 Dec", 4280, null],
+    ["Floor plan app, yearly", "4 Dec", 14400, null],
+    ["Taxi, station", "4 Dec", 1950, null],
+    ["Timber yard", "5 Dec", 38620, null],
+    ["Coffee, site visit", "8 Dec", 1125, null],
+    ["Two fonts", "9 Dec", 5900, null],
+    ["Hotel, one night", "10 Dec", 23800, null],
+    ["Hardware shop", "11 Dec", 6735, null],
+    ["Noodles for five", "11 Dec", 3690, null],
+    ["Cloud backup", "12 Dec", 1200, null],
+    ["Train tickets", "20 Nov", 7420, "travel"],
+    ["Timber yard", "24 Nov", 19950, "materials"],
+    ["Glass cutter", "26 Nov", 12380, "materials"],
+    ["Cloud backup", "12 Nov", 1200, "software"],
   ] as [string, string, number, string | null][]
 ).map(([from, day, cents, tray], i) => ({ id: `r${i}`, from, day, cents, tray }));
 

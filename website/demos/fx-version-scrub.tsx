@@ -1,11 +1,15 @@
 // Our own idea.
-import { colorScheme, createAnimatedValue, mount, reduceMotion, Scroll, signal, Text, View, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // The history of a page, read by dragging along it. All its versions are set
 // before anything moves; the finger writes one animated value, and every word
-// reads its place and its visibility from it. Words that changed go and come, the
-// ones beside them close up, and lines that did not change stay where they are.
+// reads its place and its visibility from it. Words that changed go and come,
+// the ones beside them close up, and lines that did not change stay where they
+// are.
+//
+// What to take: `Page` sets all versions of a text on top of each other and
+// moves the words between them with one value.
+import { colorScheme, createAnimatedValue, mount, reduceMotion, Scroll, signal, Text, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 type Version = { by: string; when: string; note: string; name?: string; of?: string; text: string[] };
 
@@ -361,7 +365,7 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
       <Scroll style={{ position: "absolute", left: 0, top: 0, width: pageWidth, height: pageHeight }}>
         <View style={{ width: pageWidth, minHeight: pageHeight, alignItems: "center", paddingTop: roomy ? 40 : 0 }}>
           <View style={{ width: roomy ? column + 112 : pageWidth, minHeight: pageHeight - (roomy ? 40 : 0), paddingTop: roomy ? 52 : 28, paddingLeft: roomy ? 56 : 24, paddingBottom: 24, backgroundColor: theme.page, borderTopLeftRadius: roomy ? 6 : 0, borderTopRightRadius: roomy ? 6 : 0 }}>
-            <View testID="page" accessible accessibilityLabel={now().text.filter(Boolean).join("\n")} style={{ width: column, height: tall, opacity: shown }}>
+            <View accessible accessibilityLabel={now().text.filter(Boolean).join("\n")} style={{ width: column, height: tall, opacity: shown }}>
               <View style={{ position: "absolute", left: 0, top: 0, width: column, height: tall, opacity: looking() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160 }}>
                 {pages.added.map((mark) => (
                   <View style={{ position: "absolute", left: mark.x - 3, top: mark.y + (mark.style.line - mark.style.size * 1.36) / 2, width: mark.width + 6, height: mark.style.size * 1.36, borderRadius: 4, backgroundColor: theme.mark, opacity: seen(mark.version, mark.version) }} />
@@ -387,7 +391,7 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
             <Text allowFontScaling={false} style={{ fontSize: 13, lineHeight: 16, fontWeight: "600", color: theme.ink }}>{now().by}</Text>
           </View>
           <View accessibilityLiveRegion="polite" style={{ flex: 1, gap: 1 }}>
-            <Text testID="note" style={{ numberOfLines: 1, fontSize: 15, lineHeight: 20, fontWeight: "600", color: theme.ink }}>{now().note}</Text>
+            <Text style={{ numberOfLines: 1, fontSize: 15, lineHeight: 20, fontWeight: "600", color: theme.ink }}>{now().note}</Text>
             <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 18, color: theme.quiet }}>{`${PEOPLE[now().by]}, ${now().when}`}</Text>
           </View>
           <If when={restored() || at() !== last} else={<Text style={{ fontSize: 13, lineHeight: 18, color: theme.quiet }}>Current</Text>}>
@@ -406,10 +410,9 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
             </Button>
           </If>
         </View>
-        <Text testID="change" style={{ height: 18, marginTop: 4, marginLeft: 48, fontSize: 13, lineHeight: 18, color: theme.quiet }}>{change()}</Text>
+        <Text style={{ height: 18, marginTop: 4, marginLeft: 48, fontSize: 13, lineHeight: 18, color: theme.quiet }}>{change()}</Text>
 
         <View
-          testID="timeline"
           role="adjustable"
           accessibilityLabel="Versions of the page"
           accessibilityValue={{ min: 0, max: last, now: at(), text: `${at() + 1} of ${last + 1}. ${now().name ? `${now().name}. ` : ""}${now().note}, ${PEOPLE[now().by]}, ${now().when}. ${change()}` }}

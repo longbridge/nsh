@@ -1,4 +1,11 @@
 // Inspired by Job card that expands into the vacancy by prosku.a: https://kitesmotion.com/a/job-card-that-expands-into-the-vacancy-800892
+//
+// Walks for the weekend. A card is the first page of its walk: pressed, it grows to the whole screen with everything it
+// shows staying in sight, the profile rises and the rest appears below. Dragging down takes the page along with the
+// finger and lets it fall back into its place in the list.
+//
+// What to take: `createWalks` keeps what is saved and planned, `createOpening` which card is open and where it came
+// from.
 import {
   type AnimatedNode,
   type AnimatedValue,
@@ -20,12 +27,6 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button, Toggle } from "nsh/base";
-
-// Walks for the weekend. A card is the first page of its walk: pressed, it grows to the
-// whole screen with everything it shows staying in sight, the profile rises and the rest
-// appears below. Dragging down takes the page along with the finger and lets it fall back
-// into its place in the list. `createWalks` keeps what is saved and planned,
-// `createOpening` which card is open and where it came from.
 
 /** Springs there, or is there at once for people who ask for less motion. */
 function springTo(value: AnimatedValue, to: number, config: Parameters<AnimatedValue["spring"]>[1]) {

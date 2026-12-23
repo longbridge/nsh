@@ -1,11 +1,14 @@
 // Our own idea.
-import { colorScheme, createAnimatedValue, Image, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // Seats in a small theatre, chosen by what one sees from them. A finger on the
 // plan writes two animated values; the view of the stage and the lines of sight
-// read them, so both move with it. The words and the marked seats change when it
-// comes to other seats, and lifting it takes them.
+// read them, so both move with it. The words and the marked seats change when
+// it comes to other seats, and lifting it takes them.
+//
+// What to take: VIEW draws the stage as seen from any seat, SIGHT the lines to
+// it. `Picker` is the plan with its finger, keys and words.
+import { colorScheme, createAnimatedValue, Image, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 // The house, from the front row back: x is taken, o is free.
 type Zone = { name: string; price: number };
@@ -493,10 +496,10 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
     <View style={{ height: foot, justifyContent: "space-between", paddingTop: 14 }}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
         <View accessibilityLiveRegion="polite" style={{ flex: 1, gap: 1 }}>
-          <Text testID="seats" style={{ fontSize: 17, lineHeight: 23, fontWeight: "600", color: theme.ink }}>{title()}</Text>
+          <Text style={{ fontSize: 17, lineHeight: 23, fontWeight: "600", color: theme.ink }}>{title()}</Text>
           <Text style={{ numberOfLines: 1, fontSize: 14, lineHeight: 20, color: theme.quiet }}>{note()}</Text>
         </View>
-        <Text testID="total" style={{ fontSize: 24, lineHeight: 30, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"], opacity: offer() ? 1 : 0 }}>{total()}</Text>
+        <Text style={{ fontSize: 24, lineHeight: 30, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"], opacity: offer() ? 1 : 0 }}>{total()}</Text>
       </View>
       <Button
         onPress={() => held.set(!held())}
@@ -516,7 +519,6 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
   return (
     <View style={{ width: W, height: H, backgroundColor: theme.panel }}>
       <Shader
-        testID="view"
         source={VIEW}
         uniforms={{ rows: ROWS_TAKEN.map(([count, taken], i): [number, number, number, number] => [plan.rows[i], count, taken, 0]), finger, glide, plan: [plan.middle, plan.half, plan.bend, plan.pitch] }}
         role="image"
@@ -533,17 +535,16 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
         <View style={{ height: head, flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
           <View style={{ flex: 1, gap: 1 }}>
             <Text role="header" style={{ numberOfLines: 1, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink }}>The Keeper's Lamp</Text>
-            <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 18, color: theme.quiet }}>Friday 19:30, Harbour Playhouse</Text>
+            <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 18, color: theme.quiet }}>Friday 19:30, main stage</Text>
           </View>
           <View role="group" accessibilityLabel="Seats together" style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 4 }}>
             <Step label="One seat fewer" text="−" off={party() === 1 || held()} theme={theme} onPress={() => change(-1)} />
-            <Text testID="party" accessibilityLabel={`${party()} together`} style={{ width: 22, textAlign: "center", fontSize: 16, lineHeight: 22, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"] }}>{`${party()}`}</Text>
+            <Text accessibilityLabel={`${party()} together`} style={{ width: 22, textAlign: "center", fontSize: 16, lineHeight: 22, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"] }}>{`${party()}`}</Text>
             <Step label="One seat more" text="+" off={held() || !best(party() + 1) || party() === MOST} theme={theme} onPress={() => change(1)} />
           </View>
         </View>
 
         <View
-          testID="plan"
           role="adjustable"
           accessibilityLabel="Seats"
           accessibilityState={{ disabled: held() }}

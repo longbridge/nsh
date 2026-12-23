@@ -1,4 +1,10 @@
 // Inspired by To-do list where done tasks sink to the bottom by Maksym Kunytsia: https://kitesmotion.com/a/to-do-list-where-done-tasks-sink-to-the-bottom-200184
+//
+// The list a café goes through before it opens. A ticked task sinks below the ones that are left, but not at once: the
+// list holds still while somebody is still ticking, so the next task is where the finger expects it, and settles when
+// the hand rests. Unticked, a task goes back to its own place.
+//
+// What to take: `createChecklist` holds the tasks and when to settle.
 import {
   announce,
   cleanup,
@@ -17,11 +23,6 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button, Checkbox } from "nsh/base";
-
-// The list a café goes through before it opens. A ticked task sinks below the ones that
-// are left, but not at once: the list holds still while somebody is still ticking, so the
-// next task is where the finger expects it, and settles when the hand rests. Unticked, a
-// task goes back to its own place. `createChecklist` holds the tasks and when to settle.
 
 // ---------------------------------------------------------------------------------
 // Data

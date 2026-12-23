@@ -1,15 +1,19 @@
 // Recreated from Record crate you flip through by Mehdi · Motionary (@mehdi_made): https://kitesmotion.com/a/record-crate-you-flip-through-867777
-import { cleanup, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // A wooden crate of records on a sunny floor. Drag to flick through them, tap
-// to pull one out: it rises from the row, comes forward and its disc slides out.
+// to pull one out: it rises from the row, comes forward and its disc slides
+// out.
 //
 // One shader draws the room by casting a ray per point against the crate's
 // boards, thirteen sleeves and the disc, and another toward the sun through a
 // window. Two animated values run it: how far the row is flicked (the finger
-// moves it directly) and a clock for the pull. No code runs per frame.
-// The shader's children are never seen: they are the words it prints on sleeves.
+// moves it directly) and a clock for the pull. No code runs per frame. The
+// shader's children are never seen: they are the words it prints on sleeves.
+//
+// What to take: ROOM draws everything and takes the words for the sleeves from
+// its children. `App` turns the drag and the keys into its two values.
+import { cleanup, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 const STEP = 31; // points of dragging per record
 const PULL = 1.9; // seconds from the row to the disc's rest
@@ -221,8 +225,6 @@ fn cut(d: f32) -> f32 { return clamp(0.5 - d / fw, 0.0, 1.0); }
 fn rgb(h: u32) -> vec3f { return vec3f(f32(h >> 16u), f32((h >> 8u) & 255u), f32(h & 255u)) / 255.0; }
 fn bar(x: f32, a: f32, b: f32) -> f32 { return cut(max(a - x, x - b)); }
 fn box(p: vec2f, a: vec2f, b: vec2f) -> f32 { return bar(p.x, a.x, b.x) * bar(p.y, a.y, b.y); }
-/** Stripes of the width w, twice that apart, along x. */
-fn comb(x: f32, w: f32) -> f32 { return cut(abs(fract(x / (2.0 * w)) - 0.5) * 2.0 * w - w * 0.5); }
 
 fn art(i: i32, p: vec2f) -> vec3f {
   switch i {
@@ -740,7 +742,6 @@ function App() {
     <View style={{ flex: 1, height: height(), overflow: "hidden", backgroundColor: ROOMS[room()].wall }}>
       <View
         ref={stage}
-        testID="stage"
         role="adjustable"
         accessibilityLabel="Records in the crate"
         accessibilityValue={{ min: 1, max: RECORDS.length, now: at() + 1, text: `${RECORDS[at()].title} by ${RECORDS[at()].artist}` }}
@@ -808,7 +809,6 @@ function App() {
             {(item, i) => (
               <Button
                 role="radio"
-                testID={`room-${i()}`}
                 accessibilityLabel={item().name.toLowerCase()}
                 accessibilityState={{ checked: room() === i() }}
                 onPress={() => paint(i())}
@@ -835,7 +835,6 @@ function App() {
         <Text style={{ fontSize: 12, color: room() === 0 ? text() : "#1c1712", opacity: 0.62, pointerEvents: "none" }}>{out() ? "Tap to put it back" : "Drag down or up to flick through · tap to pull out"}</Text>
         <Button
           ref={button}
-          testID="pull"
           onPress={() => {
             button?.focus();
             take(!out());

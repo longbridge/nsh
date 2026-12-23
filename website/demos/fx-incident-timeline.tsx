@@ -1,12 +1,15 @@
 // Inspired by Rollback timeline by Sasha (@builtbysasha): https://www.inspora.design/posts/rollback-timeline
-import { Canvas, type CanvasRenderingContext2D, cleanup, computed, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
-import { Button, Collapsible } from "nsh/base";
-
+//
 // An agent repairs a slow search, and a person on call follows it on a phone:
 // what is wrong now, what the agent did, does and will do. It asks before the
 // one step that deletes something, and can be paused at any moment. Opening a
 // step shows what happened in it and marks its minutes on the chart.
-// The incident is simulated: `createIncident` is the part to replace.
+//
+// What to take: `StepRow`, `ResponseChart` and `Controls` show any incident
+// with the same state. The one here is simulated: `createIncident` is the part
+// to replace.
+import { Canvas, type CanvasRenderingContext2D, cleanup, computed, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import { Button, Collapsible } from "nsh/base";
 
 // ---------------------------------------------------------------------------
 // The plan
@@ -334,7 +337,7 @@ function Health(props: { incident: Incident; step: number | null }) {
   const slow = () => i.response() > NORMAL;
   return (
     <View>
-      <Text style={NOTE}>{i.mode() === "closed" ? `Incident 214, closed ${clock(i.closedAt())}` : "Incident 214, Fernway Stays"}</Text>
+      <Text style={NOTE}>{i.mode() === "closed" ? `Incident 214, closed ${clock(i.closedAt())}` : "Incident 214, booking site"}</Text>
       <Text role="header" accessibilityLiveRegion="polite" style={{ marginTop: 2, fontSize: 25, lineHeight: 32, fontWeight: "700", letterSpacing: -0.4, color: TEXT }}>{slow() ? "Search is slow" : "Search is back to normal"}</Text>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, marginTop: 10, marginBottom: 8 }}>
         <Text style={{ fontSize: 34, lineHeight: 40, fontWeight: "600", letterSpacing: -0.8, fontVariant: ["tabular-nums"], color: slow() ? SLOW : WELL }}>{`${i.response().toFixed(1)} s`}</Text>
@@ -402,7 +405,7 @@ function Question(props: { incident: Incident; ask: NonNullable<Step["ask"]>; fi
         <Text style={NOTE}>{props.ask.note}</Text>
       </View>
       <View style={{ flexDirection: "row", gap: 8 }}>
-        <Action label="Don't allow" testID="refuse" fill={props.fill} onPress={() => answer(false)} />
+        <Action label="Don't allow" fill={props.fill} onPress={() => answer(false)} />
         <Action label="Allow" testID="allow" kind="primary" fill={props.fill} onPress={() => answer(true)} />
       </View>
     </View>
@@ -457,7 +460,6 @@ function StepRow(props: { incident: Incident; at: number; open: boolean; asks: b
       >
         <Button
           ref={(r) => (row = r)}
-          testID={`step-${props.at}`}
           accessibilityLabel={`${title()}, ${stage() === "done" ? `done, ${time()}` : stage() === "now" ? `now, ${note()}` : `later, takes ${time()}`}`}
           accessibilityState={{ expanded: props.open }}
           onPress={props.onToggle}
@@ -533,11 +535,10 @@ function Controls(props: { incident: Incident; wide: boolean; main: (r: ViewRef)
           <If when={i.mode() !== "asking"}>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <If when={i.mode() === "closed"}>
-                <Action label="Reopen" testID="reopen" onPress={i.reopen} />
+                <Action label="Reopen" onPress={i.reopen} />
               </If>
               <Action
                 ref={props.main}
-                testID="action"
                 kind={i.mode() === "working" || i.mode() === "closed" ? "plain" : "primary"}
                 glyph={i.mode() === "working" ? "pause" : i.mode() === "paused" ? "play" : undefined}
                 label={{ working: "Pause", asking: "", paused: "Resume", fixed: "Close incident", closed: "Replay" }[i.mode()]}

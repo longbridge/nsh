@@ -1,11 +1,14 @@
 // Inspired by Weather Scrubber by Praneeth Jonnala: https://memorabl.es/work/weather-scrubber
+//
+// When to go out? The whole day is one chart, and a finger on it takes the
+// window to that hour: the sun crosses it, clouds and rain come and go, a lamp
+// is lit after dark. The finger writes an animated value that the mark, the dot
+// and the shader read; the words follow, on a plain panel beside the window.
+//
+// What to take: WINDOW draws the sky of any hour from the tables of the
+// forecast. `Forecast` is the chart, the finger and the words.
 import { colorScheme, createAnimatedValue, Image, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
-
-// When to go out? The whole day is one chart, and a finger on it takes the window
-// to that hour: the sun crosses it, clouds and rain come and go, a lamp is lit
-// after dark. The finger writes an animated value that the mark, the dot and the
-// shader read; the words follow, on a plain panel beside the window.
 
 const HOURS = 24;
 const LAST = HOURS - 1;
@@ -416,7 +419,6 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
     <View style={{ width: W, height: H, alignItems: "center", justifyContent: "center", backgroundColor: theme.page }}>
       <View style={{ width: card.width, height: card.height, borderRadius: W >= 900 ? 28 : 0, overflow: "hidden", backgroundColor: theme.panel, ...(W >= 900 ? { boxShadow: "0 24px 60px rgba(20,28,40,0.14)" } : {}) }}>
         <Shader
-          testID="window"
           source={WINDOW}
           uniforms={{ ...TABLES, hour: along }}
           paused={reduceMotion() || !wet()}
@@ -435,7 +437,7 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 18 }}>
-            <Text testID="temperature" style={{ width: roomy ? 142 : 118, fontSize: roomy ? 84 : 68, lineHeight: roomy ? 92 : 74, fontWeight: "300", letterSpacing: -2, color: theme.ink, fontVariant: ["tabular-nums"] }}>{degrees(now().temp)}</Text>
+            <Text style={{ width: roomy ? 142 : 118, fontSize: roomy ? 84 : 68, lineHeight: roomy ? 92 : 74, fontWeight: "300", letterSpacing: -2, color: theme.ink, fontVariant: ["tabular-nums"] }}>{degrees(now().temp)}</Text>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={{ fontSize: 17, lineHeight: 23, fontWeight: "600", color: theme.ink }}>{sky(now())}</Text>
               <Text style={{ fontSize: 15, lineHeight: 21, color: theme.quiet }}>{next(at())}</Text>

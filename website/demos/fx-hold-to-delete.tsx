@@ -1,4 +1,11 @@
 // Our own idea.
+//
+// Deleting without a dialog. While the button is held it fills, and on the project itself each thing that goes is
+// struck out in its turn, with what that means beside it; the one that stays says so. Everything is one native value,
+// so letting go plays it back from wherever it is. Only letting go of a full button deletes, and Undo takes its place.
+//
+// What to take: `HoldToDelete` is the button with its undo. `Plan` and `Row` show what goes while it fills, from the
+// same animated value.
 import {
   announce,
   cleanup,
@@ -18,11 +25,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button } from "nsh/base";
-
-// Deleting without a dialog. While the button is held it fills, and on the project itself
-// each thing that goes is struck out in its turn, with what that means beside it; the one
-// that stays says so. Everything is one native value, so letting go plays it back from
-// wherever it is. Only letting go of a full button deletes, and Undo takes its place.
 
 const HOLD = 1100;
 /** Undo waits this long, and longer while it is pointed at. */
@@ -308,7 +310,6 @@ function Card(props: { project: Project; open: boolean; focus: boolean; onOpen: 
   return (
     <View style={{ borderRadius: 18, backgroundColor: "#ffffff", boxShadow: "0 1px 2px rgba(50,40,30,0.08), 0 4px 14px rgba(50,40,30,0.05)" }}>
       <Button
-        testID={props.project.name}
         ref={(ref) => {
           if (props.focus) setTimeout(() => ref?.focus(), 0);
         }}
@@ -432,7 +433,6 @@ function App() {
             <View style={{ alignItems: "center", paddingTop: 60, gap: 8 }}>
               <Text style={{ fontSize: 15, color: QUIET }}>No projects left</Text>
               <Button
-                testID="again"
                 onPress={() => {
                   move();
                   gone.set({});

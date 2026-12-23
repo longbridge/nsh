@@ -1,8 +1,5 @@
 // Inspired by Photo Shredder by Gabriel Obholz: https://memorabl.es/work/photo-shredder
-
-import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, mount, type PanEvent, reduceMotion, Scroll, ShaderEffect, signal, Text, untracked, View, windowSize } from "nsh";
-import { Button, Checkbox } from "nsh/base";
-
+//
 // Old papers that need not be kept any longer. Tick some and shred them, or
 // push the page itself into the slot and let go. It can be stopped by hand
 // while it runs, pulled out again, and put back for ten seconds after.
@@ -10,6 +7,11 @@ import { Button, Checkbox } from "nsh/base";
 // One number moves everything: `feed`, how far the page has come down. Above
 // the slot the page is whole, below it the shader hangs it in strips, so
 // running the number backwards closes every cut.
+//
+// What to take: `Papers` takes the papers as a prop. STRIPS cuts whatever is
+// its child, so `Page` can be any view.
+import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, mount, type PanEvent, reduceMotion, Scroll, ShaderEffect, signal, Text, untracked, View, windowSize } from "nsh";
+import { Button, Checkbox } from "nsh/base";
 
 type Paper = {
   id: string;
@@ -24,14 +26,13 @@ type Paper = {
 };
 
 const PAPERS: Paper[] = [
-  { id: "lease", name: "Rental agreement, Quay 14", note: "Ended in 2018", size: "1.2 MB", from: "Harbour Row Lettings", body: "This agreement is made between the owner of the flat on the second floor of Quay 14 and the tenant named below. It starts on the date given and can be ended by either side with three months' notice in writing.", rows: [["Tenant", "I. Varga"], ["From", "1 May 2014"], ["To", "30 April 2018"], ["Rent", "€740 a month"]] },
-  { id: "pay", name: "Payslip, March 2017", note: "Kept for 8 years", size: "84 KB", from: "Ellery & Moss Joinery", body: "Pay for the month of March 2017. Please check the figures and tell the office within two weeks if anything is not right. This slip replaces the one sent on 24 March.", rows: [["Employee", "I. Varga"], ["Hours", "152"], ["Before tax", "€2,460.00"], ["Paid out", "€1,874.20"]] },
+  { id: "lease", name: "Rental agreement, flat 14", note: "Ended in 2018", size: "1.2 MB", from: "Lettings office", body: "This agreement is made between the owner of flat 14 on the second floor and the tenant named below. It starts on the date given and can be ended by either side with three months' notice in writing.", rows: [["Tenant", "I. Varga"], ["From", "1 May 2014"], ["To", "30 April 2018"], ["Rent", "€740 a month"]] },
+  { id: "pay", name: "Payslip, March 2017", note: "Kept for 8 years", size: "84 KB", from: "Joinery, pay office", body: "Pay for the month of March 2017. Please check the figures and tell the office within two weeks if anything is not right. This slip replaces the one sent on 24 March.", rows: [["Employee", "I. Varga"], ["Hours", "152"], ["Before tax", "€2,460.00"], ["Paid out", "€1,874.20"]] },
   { id: "tax", name: "Tax return 2025", note: "Keep until 2032", until: 2032, size: "640 KB", from: "Revenue Office, District 3", body: "We have received your return for the year 2025. Keep this copy and the receipts that belong to it for seven years. We may ask to see them during that time.", rows: [["Name", "I. Varga"], ["Year", "2025"], ["Received", "9 April 2026"], ["Refund", "€312.00"]] },
-  { id: "clinic", name: "Clinic letter, 2016", note: "Copy, the clinic has the original", size: "210 KB", from: "Linden Street Clinic", body: "Thank you for coming in on 11 October. The wrist has healed well and no further visits are planned. You can go back to your usual work. Please call us if the pain returns.", rows: [["Patient", "I. Varga"], ["Seen on", "11 October 2016"], ["By", "Dr. Osei"], ["Next visit", "None"]] },
-  { id: "router", name: "Router guarantee", note: "Ran out in 2017", size: "96 KB", from: "Plainwire", body: "This guarantee covers faults in material and make for two years from the day of purchase. Keep it together with the receipt. It does not cover damage by water or lightning.", rows: [["Model", "PW 20"], ["Serial", "0417 3385"], ["Bought", "6 June 2015"], ["Ends", "6 June 2017"]] },
-  { id: "card", name: "Library card form", note: "Moved away in 2018", size: "52 KB", from: "Quayside Public Library", body: "Please fill in this form and hand it in at the desk with something that shows your address. Your card will be ready in a week. Books can be kept for four weeks.", rows: [["Name", "I. Varga"], ["Address", "Quay 14"], ["Card", "20 771"], ["Issued", "2 June 2014"]] },
+  { id: "clinic", name: "Clinic letter, 2016", note: "Copy, the clinic has the original", size: "210 KB", from: "Hand clinic", body: "Thank you for coming in on 11 October. The wrist has healed well and no further visits are planned. You can go back to your usual work. Please call us if the pain returns.", rows: [["Patient", "I. Varga"], ["Seen on", "11 October 2016"], ["By", "Dr. Osei"], ["Next visit", "None"]] },
+  { id: "router", name: "Router guarantee", note: "Ran out in 2017", size: "96 KB", from: "Router maker", body: "This guarantee covers faults in material and make for two years from the day of purchase. Keep it together with the receipt. It does not cover damage by water or lightning.", rows: [["Model", "PW 20"], ["Serial", "0417 3385"], ["Bought", "6 June 2015"], ["Ends", "6 June 2017"]] },
+  { id: "card", name: "Library card form", note: "Moved away in 2018", size: "52 KB", from: "Public library", body: "Please fill in this form and hand it in at the desk with something that shows your address. Your card will be ready in a week. Books can be kept for four weeks.", rows: [["Name", "I. Varga"], ["Address", "Flat 14"], ["Card", "20 771"], ["Issued", "2 June 2014"]] },
 ];
-const paper = (id: string) => PAPERS.find((p) => p.id === id)!;
 
 const LIGHT = { page: "#eceff2", card: "#ffffff", ink: "#20262d", soft: "#5f6872", line: "#e6e9ed", hover: "#f4f6f8", chosen: "#eaf0f6", quiet: "#eef1f4", strong: "#20262d", onStrong: "#ffffff", mark: "#2f5f8a", danger: "#a8362a", bar: "#30373f", lip: "#59636e" };
 const DARK: typeof LIGHT = { page: "#14171a", card: "#1e2226", ink: "#e9ecef", soft: "#9aa3ad", line: "#2d3238", hover: "#24292e", chosen: "#27313b", quiet: "#2b3137", strong: "#e9ecef", onStrong: "#1a1e22", mark: "#8fbce4", danger: "#c4493b", bar: "#050607", lip: "#48515a" };
@@ -161,7 +162,10 @@ function Page(props: { paper: Paper; k: number }) {
 const files = (n: number) => (n === 1 ? "1 file" : `${n} files`);
 const rgb = (hex: string): [number, number, number] => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
 
-function Papers() {
+/** The list, the page and the slot it goes through. */
+function Papers(props: { papers: Paper[] }) {
+  const { papers } = props;
+  const paper = (id: string) => papers.find((p) => p.id === id)!;
   const c = () => (colorScheme() === "dark" ? DARK : LIGHT);
   const wide = () => windowSize().width >= 860;
   const k = () => (wide() ? 1 : 0.66);
@@ -169,10 +173,10 @@ function Papers() {
   const listWidth = () => (wide() ? 420 : Math.min(420, windowSize().width - 24));
 
   /** The papers still there, the ones ticked, and the ones that can be put back. */
-  const kept = signal(PAPERS.map((p) => p.id));
+  const kept = signal(papers.map((p) => p.id));
   const ticked = signal<string[]>([]);
   const shredded = signal<string[] | undefined>(undefined);
-  const shown = signal<string | undefined>(PAPERS[0].id);
+  const shown = signal<string | undefined>(papers[0].id);
   const stage = signal<"rest" | "ask" | "feeding" | "through">("rest");
   const refused = signal<string | undefined>(undefined);
 
@@ -254,7 +258,7 @@ function Papers() {
     stage.set("rest");
     limit.set(END);
     veil.set(1);
-    kept.set(PAPERS.map((p) => p.id).filter((id) => kept().includes(id) || ids.includes(id)));
+    kept.set(papers.map((p) => p.id).filter((id) => kept().includes(id) || ids.includes(id)));
     ticked.set([...ticked(), ...wereTicked]);
     shredded.set(undefined);
     if (reduceMotion()) {
@@ -336,17 +340,16 @@ function Papers() {
           <View style={{ height: wide() ? 58 : 48, justifyContent: "center", paddingLeft: 20, paddingRight: 20 }}>
             <Text role="header" style={{ fontSize: 16, lineHeight: 22, fontWeight: 600, color: c().ink }}>Papers past their time</Text>
           </View>
-          <View style={{ height: row() * PAPERS.length, overflow: "hidden" }}>
-            {PAPERS.map((p) => {
+          <View style={{ height: row() * papers.length, overflow: "hidden" }}>
+            {papers.map((p) => {
               const here = () => kept().includes(p.id);
               const on = () => ticked().includes(p.id);
               /** How many papers are above it. */
-              const place = () => PAPERS.slice(0, PAPERS.indexOf(p)).filter((other) => kept().includes(other.id)).length;
+              const place = () => papers.slice(0, papers.indexOf(p)).filter((other) => kept().includes(other.id)).length;
               return (
                 <View style={{ position: "absolute", left: 0, right: 0, top: 0, height: row(), translate: [0, row() * place()], opacity: here() ? 1 : 0, pointerEvents: here() ? "auto" : "none", transitionProperty: "opacity, translate", transitionDuration: reduceMotion() ? 0 : 220, transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)" }}>
                   <If when={here()}>
                     <Button
-                      testID={`look-${p.id}`}
                       accessibilityLabel={`Show ${p.name}`}
                       onPress={() => look(p.id)}
                       class={FOCUS}
@@ -360,7 +363,6 @@ function Papers() {
                       <Text style={{ fontSize: 12.5, lineHeight: 17, fontVariant: ["tabular-nums"], color: c().soft }}>{p.size}</Text>
                     </Button>
                     <Checkbox
-                      testID={`tick-${p.id}`}
                       accessibilityLabel={p.until ? `${p.name}, has to be kept until ${p.until}` : `Tick ${p.name}`}
                       checked={on()}
                       disabled={p.until !== undefined}
@@ -380,14 +382,13 @@ function Papers() {
             </View>
           </View>
           <View style={{ minHeight: wide() ? 72 : 64, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 20, paddingRight: 14, borderTopWidth: 1, borderTopColor: c().line }}>
-            <Text testID="message" accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 19, color: refused() ? c().ink : c().soft, numberOfLines: 2 }}>{message()}</Text>
+            <Text accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 19, color: refused() ? c().ink : c().soft, numberOfLines: 2 }}>{message()}</Text>
             <If when={stage() === "ask" || (ticked().length > 0 && shredded() !== undefined)}>
-              <Button testID="other" onPress={() => (stage() === "ask" ? stage.set("rest") : back())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 14, paddingRight: 14, borderRadius: 11, backgroundColor: c().quiet }}>
+              <Button onPress={() => (stage() === "ask" ? stage.set("rest") : back())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 14, paddingRight: 14, borderRadius: 11, backgroundColor: c().quiet }}>
                 <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: c().ink }}>{stage() === "ask" ? "Keep" : "Put back"}</Text>
               </Button>
             </If>
             <Button
-              testID="main"
               disabled={ticked().length === 0 && !undoing()}
               onPress={main}
               class={FOCUS}
@@ -408,7 +409,7 @@ function Papers() {
             importantForAccessibility="no-hide-descendants"
             style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, pointerEvents: "none" }}
           >
-            <Page paper={paper(shown() ?? PAPERS[0].id)} k={k()} />
+            <Page paper={paper(shown() ?? papers[0].id)} k={k()} />
           </ShaderEffect>
           {/* What the hand holds: the part of the page above the slot. */}
           <If when={shown() !== undefined && stage() !== "through"}>
@@ -431,4 +432,4 @@ function Papers() {
   );
 }
 
-mount(() => <Papers />);
+mount(() => <Papers papers={PAPERS} />);

@@ -8,8 +8,8 @@
 //
 // What to take: `createUploads` is the queue (progress, failure, retry) and
 // `createRoll` the choice; neither knows the screen. `Picture` shows progress
-// in the picture itself. `createLoupe` and `Loupe` look closer at anything
-// that can be drawn larger.
+// in the picture itself. `createLoupe` and `Loupe` look closer at anything that
+// can be drawn larger.
 import { announce, type AnimatedValue, cleanup, createAnimatedValue, Easing, effect, Image, mount, Picker, reduceMotion, Scroll, setColorScheme, Shader, ShaderEffect, signal, type Signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button, Toggle } from "nsh/base";
 import { desktop } from "./palette";
@@ -562,7 +562,6 @@ function Loupe(props: { loupe: LoupeState; sheet: Sheet; frames: Frame[] }) {
   const place = (value: AnimatedValue) => value.interpolate({ inputRange: [0, 1000], outputRange: [-radius, 1000 - radius], extrapolate: "extend" });
   return (
     <View
-      testID="loupe"
       accessibilityElementsHidden
       style={{
         position: "absolute", left: 0, top: 0, width: radius * 2, height: radius * 2, borderRadius: radius, zIndex: 3, pointerEvents: "none", opacity: shown,

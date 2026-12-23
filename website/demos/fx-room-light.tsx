@@ -1,4 +1,11 @@
 // Inspired by Glass Slider by Reijo Palmiste: https://memorabl.es/work/glass-slider
+//
+// A lamp on the wall is its own dimmer: a glass bead on the tube, lit as far as the bead has been drawn. The wall, the
+// shelf and what stands on it take their light from that stretch of the tube, by the distance to it, so the room itself
+// shows the level. The control is a real slider; one shader draws the room, and knows one number.
+//
+// What to take: SCENE lights the room from the slider's one number. The slider in `App` has no look of its own, so it
+// can lie over any drawing.
 import {
   computed,
   createAnimatedValue,
@@ -13,11 +20,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Slider } from "nsh/base";
-
-// A lamp on the wall is its own dimmer: a glass bead on the tube, lit as far as the
-// bead has been drawn. The wall, the shelf and what stands on it take their light from
-// that stretch of the tube, by the distance to it, so the room itself shows the level.
-// The control is a real slider; one shader draws the room, and knows one number.
 
 const ROOM = "Reading corner";
 const SCENES = [
@@ -284,14 +286,13 @@ function App() {
         <View style={{ width: Math.min(view().width - 32, 400), height: PANEL, borderRadius: 26, padding: 20, justifyContent: "space-between", backgroundColor: "#1f1c18", borderWidth: 1, borderColor: "#332e27" }}>
           <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between" }}>
             <Text style={{ fontSize: 18, fontWeight: "600", color: "#f4efe7" }}>{ROOM}</Text>
-            <Text testID="level" style={{ fontSize: 18, fontWeight: "500", color: value() === 0 ? "#a69d90" : "#f4efe7", fontVariant: ["tabular-nums"] }}>
+            <Text style={{ fontSize: 18, fontWeight: "500", color: value() === 0 ? "#a69d90" : "#f4efe7", fontVariant: ["tabular-nums"] }}>
               {value() === 0 ? "Off" : `${Math.round(value())}%`}
             </Text>
           </View>
           <View style={{ flexDirection: "row", gap: 8 }}>
             {SCENES.map((scene) => (
               <Button
-                testID={scene.name}
                 onPress={() => pick(scene.level)}
                 accessibilityState={{ selected: value() === scene.level }}
                 class="focus-visible:outline-2 focus-visible:outline-white active:scale-97"

@@ -1,16 +1,18 @@
 // Inspired by Drag to filter animation by zadriel: https://www.inspora.design/posts/drag-to-filter-animation
-
-import { Canvas, mount, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
-import { Button, Slider, type SliderRef } from "nsh/base";
-
+//
 // How long a week of orders took to arrive, and when the slow ones came in.
 // Drag over the chart to pick a stretch of minutes: the figures follow the
-// pointer, and on release the orders picked move over to the week they
-// belong to. The slider under the chart does the same from the keyboard.
+// pointer, and on release the orders picked move over to the week they belong
+// to. The slider under the chart does the same from the keyboard.
 //
-// Every dot is one order. The chart's pale dots are one drawing that stays;
-// the ones that move are views, and a transition on their `translate` carries
-// them, so a new choice midway starts from where they are.
+// Every dot is one order. The chart's pale dots are one drawing that stays; the
+// ones that move are views, and a transition on their `translate` carries them,
+// so a new choice midway starts from where they are.
+//
+// What to take: `Orders` takes the orders as a prop. `summary` and `answer`
+// turn a range into figures and words.
+import { Canvas, mount, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
+import { Button, Slider, type SliderRef } from "nsh/base";
 
 const INK = "#24272b";
 const SOFT = "#666b72";
@@ -56,21 +58,19 @@ function week(): Order[] {
   return orders;
 }
 
-const ORDERS = week();
 /** Each order's place in its column of the chart, from the bottom. */
-const RANK = (() => {
+function stack(orders: Order[]) {
   const height = new Array<number>(BINS).fill(0);
-  return ORDERS.map((order) => height[order.bin]++);
-})();
-const TALLEST = Math.max(...ORDERS.map((_, i) => RANK[i])) + 1;
+  return orders.map((order) => height[order.bin]++);
+}
 
 type Range = [number, number];
 const within = (order: Order, range: Range | undefined) => range !== undefined && order.bin >= range[0] && order.bin < range[1];
 const minutesOf = (bin: number) => FIRST + bin * STEP;
 
 /** What the orders of a range have in common. */
-function summary(range: Range | undefined) {
-  const chosen = range ? ORDERS.filter((order) => within(order, range)) : ORDERS;
+function summary(orders: Order[], range: Range | undefined) {
+  const chosen = range ? orders.filter((order) => within(order, range)) : orders;
   const sorted = chosen.map((order) => order.minutes).sort((a, b) => a - b);
   const count = chosen.length;
   const most = (values: number[], size: number) => {
@@ -81,7 +81,7 @@ function summary(range: Range | undefined) {
   };
   const day = most(chosen.map((order) => order.day), 7);
   const hour = most(chosen.map((order) => order.hour), HOURS);
-  const share = Math.round((count / ORDERS.length) * 100);
+  const share = Math.round((count / orders.length) * 100);
   return {
     count,
     share: count === 0 ? "0%" : share === 0 ? "<1%" : `${share}%`,
@@ -92,9 +92,9 @@ function summary(range: Range | undefined) {
 }
 
 /** The answer in words. */
-function answer(range: Range | undefined) {
-  if (!range) return `${ORDERS.length} orders, half of them within ${summary(undefined).middle}`;
-  const { count, day } = summary(range);
+function answer(orders: Order[], range: Range | undefined) {
+  if (!range) return `${orders.length} orders, half of them within ${summary(orders, undefined).middle}`;
+  const { count, day } = summary(orders, range);
   if (count === 0) return "No orders in this range";
   if (count === 1) return `One order, on ${DAY_NAMES[day.at]}`;
   if (day.top === count) return `All ${count} on ${DAY_NAMES[day.at]}`;
@@ -111,7 +111,11 @@ function Figure(props: { label: string; value: string }) {
   );
 }
 
-function Orders() {
+/** The chart to drag over, and the week the picked orders move to. */
+function Orders(props: { orders: Order[] }) {
+  const { orders } = props;
+  const rank = stack(orders);
+  const tallest = Math.max(...rank) + 1;
   const wide = () => windowSize().width >= 860;
   /** The width both charts are laid out in. */
   const width = () => (wide() ? 408 : Math.min(460, windowSize().width - 32 - (windowSize().width < 480 ? 28 : 48)));
@@ -119,7 +123,7 @@ function Orders() {
   const dot = () => pitch() - 2;
   const column = () => width() / BINS;
   const across = () => Math.floor(column() / pitch());
-  const chartHeight = () => (wide() ? 329 : Math.ceil(TALLEST / across()) * pitch() + 34);
+  const chartHeight = () => (wide() ? 329 : Math.ceil(tallest / across()) * pitch() + 34);
 
   // The week: a row for each day, a cell for each hour.
   const margin = 34;
@@ -135,9 +139,9 @@ function Orders() {
   let left = 0;
 
   const chartHome = (i: number): [number, number] => {
-    const order = ORDERS[i];
-    const x = order.bin * column() + (column() - across() * pitch()) / 2 + (RANK[i] % across()) * pitch();
-    return [x, chartHeight() - (Math.floor(RANK[i] / across()) + 1) * pitch()];
+    const order = orders[i];
+    const x = order.bin * column() + (column() - across() * pitch()) / 2 + (rank[i] % across()) * pitch();
+    return [x, chartHeight() - (Math.floor(rank[i] / across()) + 1) * pitch()];
   };
   /** Where the picked orders go: packed into the hour they came in, from the left. */
   const places = () => {
@@ -145,7 +149,7 @@ function Orders() {
     const filled = new Map<number, number>();
     const at = new Map<number, [number, number]>();
     const [x0, y0] = wide() ? [width() + 48, 0] : [0, chartHeight() + 92];
-    ORDERS.forEach((order) => {
+    orders.forEach((order) => {
       if (!within(order, chosen)) return;
       const key = order.day * HOURS + order.hour;
       const n = filled.get(key) ?? 0;
@@ -192,7 +196,7 @@ function Orders() {
     const now = range() ?? [0, 0];
     return Math.max(0, Math.min(width() - 104, ((now[0] + now[1]) / 2) * column() - 52));
   };
-  const facts = () => summary(range());
+  const facts = () => summary(orders, range());
 
   return (
     <Scroll style={{ flex: 1, backgroundColor: "#f4f5f6" }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 16, paddingBottom: 16 }}>
@@ -205,7 +209,7 @@ function Orders() {
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
           <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
             <Text style={{ fontSize: 13, lineHeight: 18, color: SOFT }}>Delivery times, last week</Text>
-            <Text role="header" accessibilityLiveRegion={dragging() ? "none" : "polite"} style={{ fontSize: wide() ? 22 : 18, lineHeight: wide() ? 29 : 24, fontWeight: "600", letterSpacing: -0.3, minHeight: wide() ? 29 : 48, color: INK }}>{answer(range())}</Text>
+            <Text role="header" accessibilityLiveRegion={dragging() ? "none" : "polite"} style={{ fontSize: wide() ? 22 : 18, lineHeight: wide() ? 29 : 24, fontWeight: "600", letterSpacing: -0.3, minHeight: wide() ? 29 : 48, color: INK }}>{answer(orders, range())}</Text>
           </View>
           <Button
             testID="clear"
@@ -252,7 +256,7 @@ function Orders() {
               style={{ position: "absolute", left: 0, top: 0, width: width(), height: chartHeight(), pointerEvents: "none" }}
               draw={(cx) => {
                 const now = range();
-                ORDERS.forEach((order, i) => {
+                orders.forEach((order, i) => {
                   cx.fillStyle = within(order, now) ? PICKED : PALE;
                   const [x, y] = chartHome(i);
                   cx.beginPath();
@@ -315,7 +319,7 @@ function Orders() {
 
           {/* The orders. */}
           <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ position: "absolute", left: 0, top: 0, pointerEvents: "none" }}>
-            {ORDERS.map((order, i) => (
+            {orders.map((order, i) => (
               <View
                 style={{
                   position: "absolute",
@@ -343,7 +347,7 @@ function Orders() {
 
 function App() {
   setColorScheme("light");
-  return <Orders />;
+  return <Orders orders={week()} />;
 }
 
 mount(App);

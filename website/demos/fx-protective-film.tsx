@@ -1,4 +1,13 @@
 // Inspired by Protective Film Button by ozkan: https://memorabl.es/work/protective-film-button
+//
+// A new card arrives in its protective film, and is activated by taking the
+// film off from its corner. The film is one sheet that bends round a roll: the
+// pointer holds the tab, and where the roll lies follows from that alone. A
+// shader finds, for each point, which layers of the sheet are over it. The card
+// and its texts are real.
+//
+// What to take: FILM bends a sheet round a roll wherever the pointer holds it.
+// In `App` the pull moves the tab, and past `LETS_GO` the film comes off.
 import {
   announce,
   computed,
@@ -16,12 +25,7 @@ import {
 } from "nsh";
 import { Button } from "nsh/base";
 
-// A new card arrives in its protective film, and is activated by taking the film off
-// from its corner. The film is one sheet that bends round a roll: the pointer holds
-// the tab, and where the roll lies follows from that alone. A shader finds, for each
-// point, which layers of the sheet are over it. The card and its texts are real.
-
-const CARD = { brand: "Marlo", holder: "Nora Field", number: "•••• 4821", valid: "09/31" };
+const CARD = { brand: "Debit", holder: "Nora Field", number: "•••• 4821", valid: "09/31" };
 const WIDTH = 340;
 const HEIGHT = 214;
 /** The middle of the tab, from the card's middle: just off its lower right corner. */

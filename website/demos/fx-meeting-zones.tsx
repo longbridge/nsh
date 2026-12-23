@@ -1,10 +1,16 @@
 // Our own idea.
+//
+// One hour for four cities. Every city's day is a band, moved by its time difference, so one moment is one vertical
+// line through all of them. The hour is dragged over the whole at once, natively; the texts change only when it passes
+// a quarter. Where everyone is at work the hour goes in a little ahead of the finger, and comes out a little behind it.
+//
+// What to take: BAND draws a day from its hours. In `App` the drag moves one animated value, and the texts change when
+// it passes a quarter.
 import {
   announce,
   Clipboard,
   computed,
   createAnimatedValue,
-  Easing,
   mount,
   reduceMotion,
   setColorScheme,
@@ -15,11 +21,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button } from "nsh/base";
-
-// One hour for four cities. Every city's day is a band, moved by its time difference, so
-// one moment is one vertical line through all of them. The hour is dragged over the whole
-// at once, natively; the texts change only when it passes a quarter. Where everyone is at
-// work the hour goes in a little ahead of the finger, and comes out a little behind it.
 
 const MEETING = "Design review";
 /** The day in the host's city, and the days around it. */
@@ -193,7 +194,7 @@ function App() {
       <View style={{ width: width() }}>
         <Text style={{ fontSize: 15, color: QUIET }}>{`${MEETING}, ${DAYS[1]}`}</Text>
         <Text style={{ fontSize: 34, lineHeight: 44, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"] }}>{span(start(), 0)}</Text>
-        <Text testID="status" style={{ fontSize: 17, lineHeight: 24, fontWeight: "500", color: WORD[status(start()).mood] }}>
+        <Text style={{ fontSize: 17, lineHeight: 24, fontWeight: "500", color: WORD[status(start()).mood] }}>
           {status(start()).text}
         </Text>
 
@@ -293,7 +294,6 @@ function App() {
 
         <View style={{ flexDirection: "row", gap: 10, marginTop: 14 }}>
           <Button
-            testID="best"
             onPress={() => {
               go(best());
               announce(`${span(start(), 0)}, ${status(start()).text}`);
@@ -304,7 +304,6 @@ function App() {
             <Text style={{ fontSize: 15, fontWeight: "600", color: INK }}>Nearest good time</Text>
           </Button>
           <Button
-            testID="copy"
             onPress={copy}
             class="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 active:scale-97"
             style={{ flex: 1, maxWidth: 190, height: 48, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: INK }}

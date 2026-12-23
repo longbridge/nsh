@@ -1,4 +1,11 @@
 // Inspired by Subway route timeline that expands each step by prosku.a: https://kitesmotion.com/a/subway-route-timeline-that-expands-each-step-275001
+//
+// Where a parcel is, drawn as the way it travels. Every stretch keeps its scans on the line even while it is folded, as
+// small ticks; opening it draws the ticks apart until each one stands beside its scan. The parcel sits on the line
+// where it is now, and a new scan moves it on.
+//
+// What to take: `createParcel` holds the journey, `layOut` says where all of it goes, and one layout animation moves
+// everything that changed place.
 import {
   announce,
   createAnimatedValue,
@@ -17,12 +24,6 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button } from "nsh/base";
-
-// Where a parcel is, drawn as the way it travels. Every stretch keeps its scans on the
-// line even while it is folded, as small ticks; opening it draws the ticks apart until
-// each one stands beside its scan. The parcel sits on the line where it is now, and a
-// new scan moves it on. `createParcel` holds the journey, `layOut` says where all of it
-// goes, and one layout animation moves everything that changed place.
 
 // ---------------------------------------------------------------------------------
 // Data
@@ -273,7 +274,7 @@ function Way(props: { parcel: Parcel }) {
       ))}
       <View accessible style={{ height: HEAD, marginLeft: 8 + RAIL + NODE / 2 + 6, justifyContent: "center", gap: 1 }}>
         <Text style={TITLE}>Your door</Text>
-        <Text style={NOTE}>14 Rue des Tilleuls, 2nd floor</Text>
+        <Text style={NOTE}>2nd floor, ring twice</Text>
       </View>
     </View>
   );
@@ -304,7 +305,7 @@ function Tracking(props: { legs: Leg[]; start: number }) {
         <View style={{ width: "100%", maxWidth: COLUMN }}>
           <View style={{ flexDirection: "row", alignItems: "flex-start", paddingHorizontal: 6 }}>
             <View style={{ flex: 1 }}>
-              <Text style={{ ...NOTE, fontSize: 14 }}>Oak side table · Oficina Sal</Text>
+              <Text style={{ ...NOTE, fontSize: 14 }}>Oak side table, from the workshop</Text>
               <Text role="header" style={{ marginTop: 6, fontSize: 32, lineHeight: 38, fontWeight: "600", letterSpacing: -1, color: INK }}>
                 {delivered() ? "Delivered" : "Tomorrow, 2 to 4 pm"}
               </Text>

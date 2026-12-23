@@ -1,7 +1,5 @@
 // Inspired by Frosted album case with a spinning disc by 渣渣的赛博宇宙 (@leppppp1): https://kitesmotion.com/a/frosted-album-case-with-a-spinning-disc-122642
-import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // Tickets kept in a frosted wallet. Its cover hides the seat and the code from
 // people nearby; lift it, with a tap or by its edge, and the ticket comes into
 // focus while the pass for the gate slides out below.
@@ -11,6 +9,11 @@ import { Button } from "nsh/base";
 // it. One animated value is the cover's edge, so the finger holds it directly
 // and it can be stopped or turned back at any moment. The shader's children are
 // never seen: they are the printed ticket, its pass and the words on the cover.
+//
+// What to take: SCENE draws the wallet from the cover's edge. `ticket`, `code`,
+// `pass` and `words` print what it holds, on canvases.
+import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 type Event = {
   title: [string, string];
@@ -39,7 +42,7 @@ const round = (cx: CanvasRenderingContext2D, x: number, y: number, r: number, fr
 
 const EVENTS: Event[] = [
   {
-    title: ["Paper", "Lanterns"], kind: "Concert", venue: "Harbor Hall", day: "Tonight", time: "20:00", doors: "19:15", gate: "C", row: "8", seat: "14",
+    title: ["Paper", "Lanterns"], kind: "Concert", venue: "Main Hall", day: "Tonight", time: "20:00", doors: "19:15", gate: "C", row: "8", seat: "14",
     ink: "#fbf3e2", paper: "#1f5a46", accent: "#f2b64c", haze: [0.80, 0.87, 0.83],
     draw(cx, e) {
       cx.fillStyle = e.accent;
@@ -51,7 +54,7 @@ const EVENTS: Event[] = [
     },
   },
   {
-    title: ["The Small", "Hours"], kind: "Theatre", venue: "The Annex", day: "Fri 14 Jan", time: "19:30", doors: "19:00", gate: "A", row: "3", seat: "21",
+    title: ["The Small", "Hours"], kind: "Theatre", venue: "Small Stage", day: "Fri 14 Jan", time: "19:30", doors: "19:00", gate: "A", row: "3", seat: "21",
     ink: "#fff1e8", paper: "#a8452f", accent: "#ffc9a3", haze: [0.90, 0.82, 0.77],
     draw(cx, e) {
       cx.fillStyle = e.accent;
@@ -61,7 +64,7 @@ const EVENTS: Event[] = [
     },
   },
   {
-    title: ["Open", "Water"], kind: "Film", venue: "Quay Cinema", day: "Sun 2 Feb", time: "17:45", doors: "17:20", gate: "2", row: "F", seat: "9",
+    title: ["Open", "Water"], kind: "Film", venue: "Screen 4", day: "Sun 2 Feb", time: "17:45", doors: "17:20", gate: "2", row: "F", seat: "9",
     ink: "#eef4fb", paper: "#24407a", accent: "#8fc1ee", haze: [0.80, 0.85, 0.91],
     draw(cx, e) {
       cx.fillStyle = e.accent;
@@ -404,7 +407,6 @@ function App() {
           {(item, i) => (
             <Button
               role="radio"
-              testID={`event-${i()}`}
               accessibilityLabel={`${item().day}, ${item().venue}`}
               accessibilityState={{ checked: now() === i() }}
               onPress={() => choose(i())}

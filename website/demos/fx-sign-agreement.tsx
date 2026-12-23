@@ -1,12 +1,15 @@
 // Inspired by Digital signature by keshav: https://www.inspora.design/posts/digital-signature
-import { Canvas, type CanvasRenderingContext2D, cleanup, createAnimatedValue, effect, type GestureResponderEvent, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
-import { Button, Dialog } from "nsh/base";
-
+//
 // Sign a lease on its own signature line. The pad is where the finger writes,
 // and the ink appears on the document's line at the same moment, so nobody
 // signs a box away from the paper. The pen can also write a saved signature,
 // which is the way to sign with a keyboard.
-// Sending is simulated: `send` is the only part to replace.
+//
+// What to take: `SignaturePad` with `drawInk` and `penPoint` is the pen,
+// `createSigning` the state. Sending is simulated: `send` is the only part to
+// replace.
+import { Canvas, type CanvasRenderingContext2D, cleanup, createAnimatedValue, effect, type GestureResponderEvent, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import { Button, Dialog } from "nsh/base";
 
 // ---------------------------------------------------------------------------
 // Signatures
@@ -243,7 +246,6 @@ function SignatureLine(props: { name: string; role: string; strokes: Stroke[]; s
     <View
       ref={props.ref}
       onPress={props.onPress}
-      testID={props.onPress && "line"}
       role={props.onPress ? "button" : undefined}
       accessibilityLabel={props.signed ? `${props.name}, ${props.role}, signed ${props.signed}` : `${props.name}, ${props.role}, not signed yet`}
       style={{ height: 82, borderRadius: 10, cursor: props.onPress ? "pointer" : undefined, backgroundColor: props.active || props.onPress ? WASH : "transparent" }}
@@ -279,7 +281,7 @@ function Lease(props: { signing: Signing; writing: boolean; onSign: () => void; 
   return (
     <View style={{ backgroundColor: PAPER, borderRadius: 14, paddingHorizontal: 22, paddingTop: 24, paddingBottom: 14, boxShadow: "0 1px 2px rgba(20,28,38,0.07), 0 8px 24px rgba(20,28,38,0.06)" }}>
       <Text role="header" style={{ fontFamily: SERIF, fontSize: 23, lineHeight: 30, fontWeight: "700", color: TEXT }}>Studio lease renewal</Text>
-      <Text style={{ ...NOTE, marginTop: 3 }}>Alder Yard Workspaces</Text>
+      <Text style={{ ...NOTE, marginTop: 3 }}>Shared workshop building</Text>
       <View style={{ marginTop: 16, marginBottom: 14 }}>
         <Each of={TERMS}>
           {(term) => (
@@ -309,8 +311,6 @@ function Lease(props: { signing: Signing; writing: boolean; onSign: () => void; 
 
 // ---------------------------------------------------------------------------
 // The pad
-
-
 
 function SignaturePad(props: { signing: Signing; width: number; onClose: () => void; onSigned: () => void }) {
   const s = props.signing;
@@ -354,7 +354,7 @@ function SignaturePad(props: { signing: Signing; width: number; onClose: () => v
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginRight: -14, marginBottom: 6 }}>
         <Text role="header" style={{ fontSize: 17, lineHeight: 24, fontWeight: "600", color: TEXT }}>Your signature</Text>
-        <Action label="Cancel" testID="cancel" onPress={props.onClose} />
+        <Action label="Cancel" onPress={props.onClose} />
       </View>
       <View
         testID="pad"
@@ -381,11 +381,11 @@ function SignaturePad(props: { signing: Signing; width: number; onClose: () => v
           when={empty()}
           else={
             <>
-              <Action label="Undo" testID="undo-stroke" onPress={() => {
+              <Action label="Undo" onPress={() => {
                 change(s.undoStroke);
                 if (empty()) focusSaved();
               }} />
-              <Action label="Clear" testID="clear" onPress={() => {
+              <Action label="Clear" onPress={() => {
                 change(s.clear);
                 focusSaved();
               }} />
@@ -394,7 +394,6 @@ function SignaturePad(props: { signing: Signing; width: number; onClose: () => v
         >
           <Action
             label="Use saved signature"
-            testID="saved"
             ref={(r) => (useSaved = r)}
             onPress={() => {
               change(s.writeSaved);

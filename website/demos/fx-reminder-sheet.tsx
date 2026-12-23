@@ -1,4 +1,10 @@
 // Inspired by Overdue invoices sheet that sends reminders by Divan Raj: https://kitesmotion.com/a/overdue-invoices-sheet-that-sends-reminders-466336
+//
+// Who is coming on Saturday, and one button that asks those who have not answered. The button never leaves its place:
+// it opens into the message, closes into a line that says it is done and can take it back, and ends as a note of when
+// they were last asked.
+//
+// What to take: `createReminder` is that sequence; `ReminderBar` shows it, one size after another.
 import {
   announce,
   Canvas,
@@ -20,11 +26,6 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button, Checkbox, Input } from "nsh/base";
-
-// Who is coming on Saturday, and one button that asks those who have not answered. The
-// button never leaves its place: it opens into the message, closes into a line that says
-// it is done and can take it back, and ends as a note of when they were last asked.
-// `createReminder` is that sequence; `ReminderBar` shows it, one size after another.
 
 // ---------------------------------------------------------------------------------
 // Data

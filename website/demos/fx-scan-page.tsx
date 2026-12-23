@@ -1,13 +1,13 @@
 // Our own idea.
 //
 // Scanning the family's recipes with a phone. The paper lies crooked on the
-// table, its corners are found, and one that is off is dragged into place
-// under a magnifier. Then the photo itself is pulled straight, evened out, and
-// goes on the stack. The three papers are drawn; a photo of the visitor's own
-// works the same way and never leaves the page.
+// table, its corners are found, and one that is off is dragged into place under
+// a magnifier. Then the photo itself is pulled straight, evened out, and goes
+// on the stack. The three papers are drawn; a photo of the visitor's own works
+// the same way and never leaves the page.
 //
-// What to take: SCAN straightens any picture between four corners. `Corner`
-// is a handle for the finger and the keyboard, `createScanner` the steps.
+// What to take: SCAN straightens any picture between four corners. `Corner` is
+// a handle for the finger and the keyboard, `createScanner` the steps.
 import { announce, type AnimatedValue, cleanup, createAnimatedValue, Easing, Image, mount, Picker, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
@@ -329,7 +329,6 @@ interface Shot {
 }
 
 interface Page extends Shot {
-  id: number;
   /** 0: where it was straightened, 1: on the stack. */
   stacked: AnimatedValue;
 }
@@ -357,7 +356,6 @@ function createScanner() {
   /** The corner under the magnifier. */
   const looking = signal(0);
   let now: Corners = PAPERS[0]!.found;
-  let id = 0;
   let next = 0;
   let later: { timer: ReturnType<typeof setTimeout>; run: () => void } | undefined;
   cleanup(() => clearTimeout(later?.timer));
@@ -459,7 +457,7 @@ function createScanner() {
     },
     add() {
       settle();
-      const page: Page = { ...shot(), corners: now, id: ++id, stacked: values() };
+      const page: Page = { ...shot(), corners: now, stacked: values() };
       pages.set([...pages(), page]);
       go(page.stacked, 1);
       there.set(0);

@@ -1,5 +1,12 @@
 // Inspired by One-time code input from typo to verified by Yanis Lebzar: https://kitesmotion.com/a/one-time-code-input-from-typo-to-verified-738364
-
+//
+// Parcels are handed over against a code of four digits. One lens moves over
+// the strip: it shows where the next digit goes, reads the code while it is
+// checked, takes a wrong one away and opens when it is right.
+//
+// What to take: `CodeStrip` is the whole field: give it the value, the length
+// and a state, and it says when the code is complete. `Handover` shows it in
+// use.
 import {
   announce,
   cleanup,
@@ -380,9 +387,9 @@ interface Stop {
 }
 
 const STOPS: Stop[] = [
-  { name: "Ines Adler", address: "14 Mill Lane, 2nd floor", parcels: "2 parcels", distance: "350 m", codes: ["4827", "9016"] },
-  { name: "Tomas Kestrel-Whitcombe", address: "3 Old Harbour Road, Unit 12, side door", parcels: "1 parcel", distance: "1.2 km", codes: ["3358", "7241"] },
-  { name: "Noor Haddad", address: "88 Orchard Hill", parcels: "3 parcels", distance: "600 m", codes: ["6190", "2574"] },
+  { name: "Ines Adler", address: "14 Wickerby Lane, 2nd floor", parcels: "2 parcels", distance: "350 m", codes: ["4827", "9016"] },
+  { name: "Tomas Kestrel-Whitcombe", address: "3 Old Quernstone Road, Unit 12, side door", parcels: "1 parcel", distance: "1.2 km", codes: ["3358", "7241"] },
+  { name: "Noor Haddad", address: "88 Pippinthorn Hill", parcels: "3 parcels", distance: "600 m", codes: ["6190", "2574"] },
 ];
 const FIRST = 7;
 const ROUND = 24;
