@@ -122,6 +122,9 @@ enum Target {
     Main,
     /// A window of the app's own: the dialog root carrying the ref.
     Own(ElementRef),
+    /// A window JS opened ([`js_window`]): its dialog root. The components
+    /// it is given to are JS's, which may show them in another window later.
+    Js(ElementRef),
 }
 
 /// A window (TS: `WindowRef`): the app root's ref ([`main_window`], the
@@ -227,7 +230,7 @@ pub(crate) fn js_window(
             }
             WindowRef {
                 id: Rc::from(id),
-                target: Target::Own(element),
+                target: Target::Js(element),
                 state: Some(super::signal(reported.0)),
                 title_bar: Some(super::signal(reported.1)),
                 close: None,
@@ -259,11 +262,15 @@ impl WindowRef {
         self.id.as_ref() == "main"
     }
 
-    /// The ref on a window of the app's own's dialog root (its node is the
-    /// window's root node); `None` for the app root's ref.
+    /// The ref on the dialog root of the window what is bound under it
+    /// stays in (its node is the window's root node): a [`window`]'s, whose
+    /// content goes with it. `None` for the app root's ref and for a window
+    /// JS opened: a component in it may move to another window, so its
+    /// bindings are where its host is
+    /// ([`ViewKey::window`](super::keys::ViewKey::window)).
     pub(crate) fn dialog_root(&self) -> Option<super::ElementRef> {
         match &self.target {
-            Target::Main => None,
+            Target::Main | Target::Js(_) => None,
             Target::Own(element) => Some(*element),
         }
     }
@@ -302,6 +309,7 @@ impl WindowRef {
                 }
                 _ => element.send(Command::Desktop(Box::new(command))),
             },
+            Target::Js(element) => element.send(Command::Desktop(Box::new(command))),
         }
     }
 

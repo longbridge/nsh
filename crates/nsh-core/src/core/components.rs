@@ -4023,10 +4023,11 @@ impl<M: TextEngine> Core<M> {
     /// [`crate::element::desktop::current_window`] is that window (its
     /// title bar area, its dialogs), and the rest is `above`'s, that of the
     /// component the window is placed in ([`Core::owner_above`]; detached
-    /// when there is none). One per `above`: that component may place its
-    /// children again, under another owner. It is only read from: the
-    /// component does not go with it, as JS may show it elsewhere once the
-    /// window went.
+    /// when there is none). One per live `above`: that component may place
+    /// its children again, under another owner. It is only read from, while
+    /// a component is made: the component keeps what it found there, and
+    /// does not go with it, as JS may show it elsewhere once the window
+    /// went.
     fn js_window_owner(
         &mut self,
         window: NodeId,
@@ -4068,6 +4069,15 @@ impl<M: TextEngine> Core<M> {
         if let Some((_, context)) = window.contexts.iter().find(|(a, _)| *a == above) {
             return Some(*context);
         }
+        // Nothing is made under an owner that went. Keeping its context
+        // would keep what it provided for as long as the window is open.
+        window.contexts.retain(|(above, context)| {
+            let kept = *above == crate::element::Owner::detached() || above.is_live();
+            if !kept {
+                context.dispose();
+            }
+            kept
+        });
         let context = window.this.provided_under(above);
         window.contexts.push((above, context));
         Some(context)
@@ -10880,7 +10890,8 @@ struct JsWindow {
     /// The one ref of all of them.
     this: crate::element::desktop::WindowRef,
     /// By the owner around the window: the owner that provides `this` under
-    /// it ([`Core::js_window_owner`]). Kept until the window goes.
+    /// it ([`Core::js_window_owner`]). One whose owner around went goes when
+    /// the next is made, the others with the window.
     contexts: Vec<(crate::element::Owner, crate::element::Owner)>,
 }
 
