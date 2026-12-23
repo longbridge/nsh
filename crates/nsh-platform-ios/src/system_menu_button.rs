@@ -13,7 +13,7 @@
 //! the app's content under it is drawn, not read twice.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ptr::NonNull,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -27,7 +27,7 @@ use objc2::{
     rc::{Retained, Weak},
     runtime::ProtocolObject,
 };
-use objc2_core_foundation::CGRect;
+use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSProcessInfo, NSString};
 use objc2_ui_kit::{
     UIAction, UIButton, UIColor, UIContextMenuConfiguration,
@@ -258,6 +258,8 @@ pub(crate) fn update_open(interaction: &UIContextMenuInteraction, menu: &UIMenu)
         let id = unsafe { shown.as_ref() }.identifier();
         // A submenu gone from the items stays as it was until it closes.
         find(&menu, &id).map_or(shown, |new| {
+            // SAFETY: as above.
+            let new = renewed(unsafe { shown.as_ref() }, &new);
             // A block returns its object autoreleased.
             NonNull::new(Retained::autorelease_return(new)).unwrap_or(shown)
         })
@@ -265,6 +267,56 @@ pub(crate) fn update_open(interaction: &UIContextMenuInteraction, menu: &UIMenu)
     // SAFETY: the block returns a valid menu: the one passed, or one the
     // autorelease pool keeps for the caller.
     unsafe { interaction.updateVisibleMenuWithBlock(&block) };
+}
+
+/// `new` made of the elements `shown` has already, changed to say what the
+/// new ones say: UIKit changes the rows of the elements it knows in place,
+/// and blanks and fades in the whole menu for others, even with the same
+/// identifiers.
+fn renewed(shown: &UIMenu, new: &UIMenu) -> Retained<UIMenu> {
+    let known = shown.children();
+    let children: Vec<Retained<UIMenuElement>> = new
+        .children()
+        .iter()
+        .map(|child| {
+            if let Some(action) = child.downcast_ref::<UIAction>() {
+                let known = known
+                    .iter()
+                    .filter_map(|known| known.downcast::<UIAction>().ok())
+                    .find(|known| known.identifier().isEqualToString(&action.identifier()));
+                if let Some(known) = known
+                    && keeps_open(&known) == keeps_open(action)
+                {
+                    known.setTitle(&action.title());
+                    known.setSubtitle(action.subtitle().as_deref());
+                    known.setImage(action.image().as_deref());
+                    known.setAttributes(action.attributes());
+                    known.setState(action.state());
+                    return Retained::into_super(known);
+                }
+            } else if let Some(menu) = child.downcast_ref::<UIMenu>() {
+                let known = known
+                    .iter()
+                    .filter_map(|known| known.downcast::<UIMenu>().ok())
+                    .find(|known| known.identifier().isEqualToString(&menu.identifier()));
+                if let Some(known) = known
+                    && known.options() == menu.options()
+                {
+                    return Retained::into_super(renewed(&known, menu));
+                }
+            }
+            child
+        })
+        .collect();
+    new.menuByReplacingChildren(&NSArray::from_retained_slice(&children))
+}
+
+/// Whether choosing `action` leaves the menu open: its handler tells so, and
+/// is its own for good.
+fn keeps_open(action: &UIAction) -> bool {
+    action
+        .attributes()
+        .contains(UIMenuElementAttributes::KeepsMenuPresented)
 }
 
 /// The menu identified by `id` in `menu`, itself included.
@@ -358,10 +410,17 @@ fn level(
     NSArray::from_retained_slice(&made)
 }
 
-/// Whether a button's menu is up: from `willDisplay` to `willEnd`, not
-/// while it goes, when new items are the next opening's.
+/// A button's menu while it is open.
 #[derive(Default)]
-struct Shown(Cell<bool>);
+struct Shown {
+    /// The menu is up: from `willDisplay` to `willEnd`, not while it goes,
+    /// when new items are the next opening's.
+    up: Cell<bool>,
+    /// The menu made last while one was up, the button's from the next
+    /// opening on: given to the button at once, UIKit closes the open
+    /// menu's submenu.
+    next: RefCell<Option<Retained<UIMenu>>>,
+}
 
 define_class!(
     /// The transparent button over a `MenuButton`'s content: inside its
@@ -444,6 +503,28 @@ define_class!(
             self.trigger_preview().or(button)
         }
 
+        // UIKit asks for each opening's menu, the button's.
+        #[unsafe(method_id(contextMenuInteraction:configurationForMenuAtLocation:))]
+        fn configuration_for_menu(
+            &self,
+            interaction: &UIContextMenuInteraction,
+            location: CGPoint,
+        ) -> Option<Retained<UIContextMenuConfiguration>> {
+            let next = self.ivars().next.take();
+            if let Some(menu) = next {
+                self.setMenu(Some(&menu));
+            }
+            // SAFETY: calling the superclass implementation (UIControl's
+            // delegate method, declared for subclasses to override).
+            unsafe {
+                msg_send![
+                    super(self),
+                    contextMenuInteraction: interaction,
+                    configurationForMenuAtLocation: location
+                ]
+            }
+        }
+
         #[unsafe(method(contextMenuInteraction:willDisplayMenuForConfiguration:animator:))]
         fn will_display(
             &self,
@@ -451,7 +532,7 @@ define_class!(
             configuration: &UIContextMenuConfiguration,
             animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
         ) {
-            self.ivars().0.set(true);
+            self.ivars().up.set(true);
             // SAFETY: calling the superclass implementation (UIControl's
             // delegate method, declared for subclasses to override).
             let () = unsafe {
@@ -471,7 +552,7 @@ define_class!(
             configuration: &UIContextMenuConfiguration,
             animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
         ) {
-            self.ivars().0.set(false);
+            self.ivars().up.set(false);
             // SAFETY: as above.
             let () = unsafe {
                 msg_send![
@@ -538,50 +619,41 @@ fn lists_only<T>(listed: &[*const T], me: *const T) -> bool {
 
 struct SystemMenuButton {
     button: Retained<NshMenuButton>,
-    entries: Rc<Vec<Entry>>,
-    title: String,
-    /// How many menus the props made: a menu replaced since is never made
-    /// again ([`set_menu`]).
-    made: Rc<Cell<u64>>,
-    context: ComponentContext,
+    source: Rc<Source>,
     mtm: MainThreadMarker,
 }
 
 impl SystemMenuButton {
     /// Gives the button the menu of its entries and title.
     fn make_menu(&self) {
-        self.made.set(self.made.get() + 1);
-        let source = Source {
-            entries: self.entries.clone(),
-            title: Rc::from(self.title.as_str()),
-            made: self.made.clone(),
-            context: self.context.clone(),
-        };
-        set_menu(&self.button, source, self.mtm);
+        let made = &self.source.made;
+        made.set(made.get() + 1);
+        set_menu(&self.button, &self.source, self.mtm);
     }
 }
 
-/// What a button's menu is made of.
-#[derive(Clone)]
+/// What a button's menu is made of: the props as they are now.
 struct Source {
-    entries: Rc<Vec<Entry>>,
-    title: Rc<str>,
-    made: Rc<Cell<u64>>,
+    entries: RefCell<Vec<Entry>>,
+    title: RefCell<String>,
+    /// How many menus the props made ([`set_menu`]).
+    made: Cell<u64>,
     context: ComponentContext,
 }
 
-/// Gives `button` the menu of `source`, the one it has open included. UIKit moves a single-selection
-/// menu's check itself and the button keeps its menu, so a choice there
-/// makes the menu again, which shows the app's checks; on the main queue's
-/// next turn (the chosen action belongs to the menu it replaces), and only
-/// while no newer items made another.
-fn set_menu(button: &NshMenuButton, source: Source, mtm: MainThreadMarker) {
-    let made = source.made.get();
+/// Gives `button` the menu of `source`, the one it has open included. UIKit
+/// moves a single-selection menu's check itself and the button keeps its
+/// menu, so a choice there makes the menu again, which shows the app's
+/// checks; on the main queue's next turn (the chosen action belongs to the
+/// menu it replaces), and only while no newer items made another since the
+/// choice. An open menu keeps its actions ([`renewed`]), so their handlers
+/// read `source` as they run.
+fn set_menu(button: &NshMenuButton, source: &Rc<Source>, mtm: MainThreadMarker) {
     let again = (Weak::new(button), source.clone());
-    let context = source.context.clone();
     let choose: Choose = Rc::new(move |chosen: Chosen| {
-        let single = chosen.single;
-        chosen.tell(&context);
+        let source = &again.1;
+        let (single, made) = (chosen.single, source.made.get());
+        chosen.tell(&source.context);
         if single {
             let again = MainThreadBound::new(again.clone(), mtm);
             DispatchQueue::main().exec_async(move || {
@@ -590,21 +662,30 @@ fn set_menu(button: &NshMenuButton, source: Source, mtm: MainThreadMarker) {
                 if source.made.get() == made
                     && let Some(button) = button.load()
                 {
-                    set_menu(&button, source, mtm);
+                    set_menu(&button, &source, mtm);
                 }
             });
         }
     });
-    let menu = whole_menu(&source.title, &source.entries, &choose, mtm);
-    button.setMenu(Some(&menu));
-    if button.ivars().0.get()
+    let menu = whole_menu(
+        &source.title.borrow(),
+        &source.entries.borrow(),
+        &choose,
+        mtm,
+    );
+    let shown = button.ivars();
+    if shown.up.get()
         && let Some(interaction) = button.contextMenuInteraction()
     {
-        if source.entries.is_empty() {
+        shown.next.replace(Some(menu.clone()));
+        if source.entries.borrow().is_empty() {
             interaction.dismissMenu();
         } else {
             update_open(&interaction, &menu);
         }
+    } else {
+        shown.next.take();
+        button.setMenu(Some(&menu));
     }
 }
 
@@ -617,8 +698,8 @@ impl NativeComponent for SystemMenuButton {
         match name {
             "items" => {
                 let entries = parse_items(value.and_then(JsonValue::as_array).map_or(&[], |v| v));
-                if entries != *self.entries {
-                    self.entries = Rc::new(entries);
+                if entries != *self.source.entries.borrow() {
+                    self.source.entries.replace(entries);
                     self.make_menu();
                 }
             }
@@ -627,8 +708,8 @@ impl NativeComponent for SystemMenuButton {
                     .and_then(JsonValue::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                if title != self.title {
-                    self.title = title;
+                if title != *self.source.title.borrow() {
+                    self.source.title.replace(title);
                     self.make_menu();
                 }
             }
@@ -665,10 +746,12 @@ pub(crate) fn factory() -> ComponentFactory {
         keep_item_order(&button);
         let component = SystemMenuButton {
             button,
-            entries: Rc::new(Vec::new()),
-            title: String::new(),
-            made: Rc::new(Cell::new(0)),
-            context,
+            source: Rc::new(Source {
+                entries: RefCell::default(),
+                title: RefCell::default(),
+                made: Cell::new(0),
+                context,
+            }),
             mtm,
         };
         component.make_menu();
