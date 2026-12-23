@@ -54,7 +54,9 @@ async function stylesOf(doc: Document): Promise<string> {
     if (source) {
       const needed = source.replace(/@font-face\s*\{[^}]*\}/g, (face) => {
         const value = (name: string) => face.match(new RegExp(`${name}\\s*:\\s*([^;}]+)`))?.[1];
-        return used.has(plain((value('font-family') ?? '') + (value('unicode-range') ?? 'U+0-10FFFF'))) ? face : '';
+        // As the browser writes it: a build may shorten `U+0000-00FF` to `U+??`.
+        const range = new FontFace('x', 'local(x)', { unicodeRange: value('unicode-range') ?? 'U+0-10FFFF' }).unicodeRange;
+        return used.has(plain((value('font-family') ?? '') + range)) ? face : '';
       });
       rules.push(inlineUrls(needed, base));
       continue;
@@ -167,8 +169,8 @@ async function pagePicture(doc: Document = document): Promise<string> {
       if (position === 'fixed') twin.style.cssText += `;top:${y + top}px;bottom:auto;box-sizing:border-box;height:${element.offsetHeight}px`;
       else stuck.push([element, twin, y]);
     }
-    if (element !== root && element.scrollTop) {
-      for (const child of twin.children) (child as HTMLElement).style.translate = `0 ${-element.scrollTop}px`;
+    if (element !== root && (element.scrollTop || element.scrollLeft)) {
+      for (const child of twin.children) (child as HTMLElement).style.translate = `${-element.scrollLeft}px ${-element.scrollTop}px`;
     }
     if (tag === 'canvas' || tag === 'iframe' || tag === 'img') {
       const box = element.getBoundingClientRect();
