@@ -1144,6 +1144,71 @@ function revokeInlineUrl(url) {
   if (url.startsWith("blob:")) URL.revokeObjectURL(url);
 }
 
+/**
+ * What computed style `cs` transforms `el` by when a picture paints it:
+ * `matrix` (`[a, b, c, d, e, f]`) about the point `x`, `y` of its box, and
+ * whether it does more than move it (`turns`). Null for no transform. A
+ * canvas draws no perspective: the matrix is the projection's slope at the
+ * transform's origin.
+ */
+function paintTransform(cs, el) {
+  const set = (v) => (v && v !== "none" ? v : "");
+  const translate = set(cs.translate), rotate = set(cs.rotate), scale = set(cs.scale), transform = set(cs.transform);
+  if (!translate && !rotate && !scale && !transform) return null;
+  // The properties as functions: `rotate` is an angle, or an axis (a letter
+  // or a vector) and an angle.
+  const turn = rotate.split(" ");
+  const angle = turn.pop();
+  const axis = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[turn[0]] ?? (turn.length ? turn : [0, 0, 1]);
+  const [sx, sy = sx, sz = 1] = scale.split(" ");
+  const m = new DOMMatrix([
+    rotate && `rotate3d(${axis.join()},${angle})`,
+    scale && `scale3d(${sx},${sy},${sz})`,
+    transform,
+  ].filter(Boolean).join(" "));
+  const [tx, ty = 0] = translate.split(" ").map((v, i) =>
+    (v.endsWith("%") ? (parseFloat(v) / 100) * (i ? el.offsetHeight : el.offsetWidth) : parseFloat(v) || 0));
+  const [x = 0, y = 0] = (cs.transformOrigin ?? "").split(" ").map((v) => parseFloat(v) || 0);
+  const k = m.m44, k2 = k * k;
+  const a = (m.m11 * k - m.m41 * m.m14) / k2, b = (m.m12 * k - m.m42 * m.m14) / k2;
+  const c = (m.m21 * k - m.m41 * m.m24) / k2, d = (m.m22 * k - m.m42 * m.m24) / k2;
+  const same = (v, to) => Math.abs(v - to) < 1e-6;
+  return {
+    matrix: [a, b, c, d, m.m41 / k + tx, m.m42 / k + ty],
+    x,
+    y,
+    turns: !(same(a, 1) && same(b, 0) && same(c, 0) && same(d, 1)),
+    // Its back faces the viewer: a hidden one draws nothing.
+    away: cs.backfaceVisibility === "hidden" && m.inverse().m33 < 0,
+  };
+}
+
+/** `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where its parent's content starts (`contentOrigin`). */
+function layoutBox(el) {
+  // Inside an inline SVG: nothing a picture paints.
+  if (el.offsetWidth === undefined) return [0, 0, 0, 0];
+  const cs = getComputedStyle(el);
+  const px = (v, whole) => {
+    const n = parseFloat(v);
+    return Number.isNaN(n) ? whole : n;
+  };
+  // The offsets are whole points, the styles are not.
+  const border = cs.boxSizing === "border-box";
+  const w = border ? px(cs.width, el.offsetWidth) : el.offsetWidth;
+  const h = border ? px(cs.height, el.offsetHeight) : el.offsetHeight;
+  if (cs.position === "absolute" || cs.position === "fixed") {
+    return [px(cs.left, el.offsetLeft) + px(cs.marginLeft, 0), px(cs.top, el.offsetTop) + px(cs.marginTop, 0), w, h];
+  }
+  const parent = el.parentElement;
+  if (el.offsetParent === parent) return [el.offsetLeft, el.offsetTop, w, h];
+  return [el.offsetLeft - parent.offsetLeft - parent.clientLeft, el.offsetTop - parent.offsetTop - parent.clientTop, w, h];
+}
+
+/** Where the content of `el` starts (inside its border, as scrolled), its box at `x`, `y`. */
+function contentOrigin(el, x, y) {
+  return [x + el.clientLeft - el.scrollLeft, y + el.clientTop - el.scrollTop];
+}
+
 /** The class of CSS text `text` (as the engine names them), defined when
  * new; `weight` repeats it in the selector, over the views' style classes. */
 function cssClass(text, weight = 2) {
@@ -6017,7 +6082,7 @@ class Player {
       from.cx.setTransform(1, 0, 0, 1, 0, 0);
       from.cx.drawImage(el._shaderCanvas, 0, 0, from.canvas.width, from.canvas.height);
     } else {
-      this.paintHost(from.cx, host, host.getBoundingClientRect(), null, host);
+      this.paintHost(from.cx, host, null, host);
     }
     s.fresh[2] = true;
     s.running = { start: performance.now(), ms: Math.max(1, ms), reverse: false };
@@ -6055,15 +6120,18 @@ class Player {
     if (this.reduceMotion()) return false;
     const r = host.getBoundingClientRect();
     if (!r.width || !r.height || !this.shaderDraws(nav.layer)) return false;
+    // In the host's own points, whatever transforms it is under.
+    this.watchPaint();
+    const [w, h] = this.turned(host) ? [host.offsetWidth, host.offsetHeight] : [r.width, r.height];
     const o = document.createElement("div");
     o.className = "nsh-nav-shader";
-    Object.assign(o.style, { position: "absolute", left: "0", top: "0", width: `${r.width}px`, height: `${r.height}px`, zIndex: "2147483001", pointerEvents: "none" });
+    Object.assign(o.style, { position: "absolute", left: "0", top: "0", width: `${w}px`, height: `${h}px`, zIndex: "2147483001", pointerEvents: "none" });
     const canvas = document.createElement("canvas");
     canvas.className = "nsh-fill";
     canvas._shaderOutput = true;
     o.append(canvas);
     const layer = { ...nav.layer, role: 2, overflow: 0 };
-    o._frame = [0, 0, r.width, r.height];
+    o._frame = [0, 0, w, h];
     o._shaderCanvas = canvas;
     o._shaderVisible = true;
     o._shader = {
@@ -6090,10 +6158,10 @@ class Player {
       reads: 0,
       nav: true,
     };
-    const from = this.pictureCanvas(o, 2, [r.width, r.height, 0]);
-    this.paintHost(from.cx, host, r, upper, null);
-    const to = this.pictureCanvas(o, 3, [r.width, r.height, 0]);
-    this.paintHost(to.cx, host, r, null, null);
+    const from = this.pictureCanvas(o, 2, [w, h, 0]);
+    this.paintHost(from.cx, host, upper, null);
+    const to = this.pictureCanvas(o, 3, [w, h, 0]);
+    this.paintHost(to.cx, host, null, null);
     host.append(o);
     if (!this.renderShader(o, performance.now())) {
       o.remove();
@@ -6122,14 +6190,16 @@ class Player {
 
   /**
    * Paints `host`'s children up to `stop` for a picture: an effect's (or
-   * the root with a screen effect) as they show without the effect.
+   * the root with a screen effect) as they show without the effect. `cx`
+   * is in points from the top-left of `over`: `host` itself, a view in it
+   * (a backdrop's reader), or a point of the window (`{ left, top }`) for a
+   * host under no transform. The picture is in the own coordinates of
+   * `over`, so it is the same whatever the transforms above it are.
    */
-  paintHost(cx, host, r, stop, owner) {
+  paintHost(cx, host, stop, owner, over = host) {
     // A canvas changed since the last frame shows its new drawing.
     this.flushDraws();
     this.watchPaint();
-    // What changed since the last picture: its styles are read again.
-    this.touchAll(this._paintObserver.takeRecords());
     let touched = 0;
     for (let n = host; n; n = n.parentElement) touched = Math.max(touched, n._touched ?? 0);
     const lifted = host.classList.contains("nsh-fx");
@@ -6138,7 +6208,18 @@ class Player {
       host.classList.remove("nsh-fx");
     }
     try {
-      this.paintTree(cx, host, r, 1, stop, owner, touched);
+      const view = over === host || over.parentElement !== undefined;
+      if (!view || !this.turned(over)) {
+        this.paintTree(cx, host, view ? over.getBoundingClientRect() : over, 1, stop, owner, touched);
+        return;
+      }
+      if (over !== host) {
+        // The host as it is seen from `over`.
+        const back = this.placeIn(over, host).inverse();
+        if (!Number.isFinite(back.a)) return;
+        cx.transform(back.a, back.b, back.c, back.d, back.e, back.f);
+      }
+      this.paintTree(cx, host, host.getBoundingClientRect(), 1, stop, owner, touched, over === host || this.turned(host) ? contentOrigin(host, 0, 0) : null);
     } finally {
       if (lifted) {
         host.classList.add("nsh-fx");
@@ -6150,14 +6231,71 @@ class Player {
     }
   }
 
+  /** The transform `el` paints with (`paintTransform`), `cs` its paint style. */
+  transformOf(el, cs) {
+    return this.moving?.has(el) ? paintTransform(getComputedStyle(el), el) : cs.transform;
+  }
+
+  /**
+   * Whether `el` or an ancestor (the page's around the root among them) is
+   * rotated, scaled or skewed: its rectangle in the window is then not its
+   * box. A move alone does not count.
+   */
+  turned(el) {
+    const path = [];
+    for (let n = el; n; n = n.parentElement) path.push(n);
+    // Kept styles are the root's and what it holds (`watchPaint`).
+    let kept = false;
+    let touched = 0;
+    for (let i = path.length - 1; i >= 0; i--) {
+      const n = path[i];
+      kept ||= n === this.root;
+      touched = Math.max(touched, n._touched ?? 0);
+      const t = kept ? this.transformOf(n, this.paintStyle(n, touched)) : paintTransform(getComputedStyle(n), n);
+      if (t?.turns) return true;
+    }
+    return false;
+  }
+
+  /** The matrix from `el`'s own points (from its top-left) to `host`'s, which holds it: layout and transforms between them. */
+  placeIn(el, host) {
+    const path = [];
+    for (let n = el; n !== host; n = n.parentElement) path.push(n);
+    const m = new DOMMatrix();
+    let at = contentOrigin(host, 0, 0);
+    let x = 0, y = 0;
+    for (let i = path.length - 1; i >= 0; i--) {
+      const n = path[i];
+      const box = layoutBox(n);
+      x = at[0] + box[0];
+      y = at[1] + box[1];
+      const t = paintTransform(getComputedStyle(n), n);
+      if (t) {
+        m.translateSelf(x + t.x, y + t.y);
+        m.multiplySelf(new DOMMatrix(t.matrix));
+        m.translateSelf(-x - t.x, -y - t.y);
+      }
+      at = contentOrigin(n, x, y);
+    }
+    return m.translateSelf(x, y);
+  }
+
   /**
    * Notices the changes in the surface that make a kept paint style
    * (`paintStyle`) stale: each mutation stamps its element (`_touched`),
    * which stales its own style and its descendants'; a change of the color
-   * scheme stales all.
+   * scheme stales all. Called before painting reads any: what changed since
+   * the last picture is read again, and `moving` holds the elements an
+   * animation or a CSS transition of the browser's runs on now, whose
+   * transforms change with no mutation (null for none).
    */
   watchPaint() {
-    if (this._paintObserver) return;
+    const running = this.root?.getAnimations?.({ subtree: true });
+    this.moving = running?.length ? new Set(running.map((a) => a.effect?.target)) : null;
+    if (this._paintObserver) {
+      this.touchAll(this._paintObserver.takeRecords());
+      return;
+    }
     this.paintGen = 0;
     this.paintReset = 0;
     this._paintObserver = new MutationObserver((list) => this.touchAll(list));
@@ -6217,6 +6355,7 @@ class Player {
       font: cs.font,
       color: cs.color,
       objectFit: cs.objectFit,
+      transform: paintTransform(cs, el),
     };
     el._paintStyle = style;
     return style;
@@ -6344,6 +6483,7 @@ class Player {
       else others.push({ el, box });
     }
     if (due.length < 2) return;
+    this.watchPaint();
     const drawn = [...due, ...others];
     for (const d of drawn) {
       const [w, h, m] = d.box;
@@ -6357,7 +6497,8 @@ class Player {
       d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
-    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
+    // One under a transform paints its own, in its own coordinates.
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el));
     if (apart.length < 2) return;
     for (const set of this.backdropSets(apart)) {
       const { x, y, w, h, at, ratio } = set;
@@ -6385,7 +6526,7 @@ class Player {
         d.el._shader.stale &= ~2;
       }
       // The surface up to each view, as it shows without a screen effect.
-      this.paintHost(cx, this.root, { left: x, top: y }, stops, this.root);
+      this.paintHost(cx, this.root, stops, this.root, { left: x, top: y });
       // Views painting never reached (in a subtree that does not show) have
       // the whole surface, as painting up to them gives.
       for (const snap of stops.values()) snap();
@@ -6450,17 +6591,16 @@ class Player {
     if (!stale || !box || s.nav) return;
     const transition = role === 2 || role === 4;
     const host = this.shaderHost(el);
-    const base = host.getBoundingClientRect();
     const children = transition ? (s.running && !s.running.held ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
     if (children) {
       const { cx } = this.pictureCanvas(el, transition ? 3 : 0, box);
-      this.paintHost(cx, host, base, null, host);
+      this.paintHost(cx, host, null, host);
     }
     if (stale & 2) {
       const { cx } = this.pictureCanvas(el, 1, box);
       // The surface up to the view (what draws after it is above it), as
       // it shows without a screen effect.
-      this.paintHost(cx, this.root, el.getBoundingClientRect(), el, this.root);
+      this.paintHost(cx, this.root, el, this.root, el);
     }
   }
 
@@ -6468,13 +6608,17 @@ class Player {
    * Paints `node`'s children into `cx`, in points from `base`'s top-left:
    * backgrounds, rounded corners, borders, outlines, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
-   * their opacities. Stops at `stop` (returns true); skips `owner`'s own
-   * shader canvas. Rotations, gradients and shadows are left out. `stop`
+   * their opacities and transforms (perspective as it is at the
+   * transform's origin). Stops at `stop` (returns true); skips `owner`'s own
+   * shader canvas. Gradients and shadows are left out. Boxes are the
+   * window's rectangles where nothing is transformed; from a rotated,
+   * scaled or skewed view down they are its layout's, drawn through its
+   * matrix, and `within` is where `node`'s content starts in `cx`. `stop`
    * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
    * each is called where painting would stop at its element, which leaves
    * the map; painting stops once the map is empty.
    */
-  paintTree(cx, node, base, opacity, stop, owner, touched = Infinity) {
+  paintTree(cx, node, base, opacity, stop, owner, touched = Infinity, within = null) {
     const stops = stop instanceof Map ? stop : null;
     for (const child of node.children) {
       if (stops) {
@@ -6490,8 +6634,9 @@ class Player {
       const stamp = Math.max(touched, child._touched ?? 0);
       const cs = this.paintStyle(child, stamp);
       if (!cs.shown) continue;
+      const t = this.transformOf(child, cs);
       const alpha = opacity * cs.opacity;
-      if (alpha <= 0 || cs.hidden) {
+      if (alpha <= 0 || cs.hidden || t?.away) {
         if (stops) {
           for (const [el, snap] of stops) {
             if (child.contains(el)) {
@@ -6505,14 +6650,34 @@ class Player {
       }
       // Boxes come from the layout the first one reads (painting writes
       // nothing that would lay it out again).
-      const r = child.getBoundingClientRect();
-      const x = r.left - base.left, y = r.top - base.top, w = r.width, h = r.height;
+      let at = within;
+      if (t?.turns && !at) {
+        const r = node.getBoundingClientRect();
+        at = contentOrigin(node, r.left - base.left, r.top - base.top);
+      }
+      let x, y, w, h;
+      if (at) {
+        [x, y, w, h] = layoutBox(child);
+        x += at[0];
+        y += at[1];
+      } else {
+        const r = child.getBoundingClientRect();
+        x = r.left - base.left;
+        y = r.top - base.top;
+        w = r.width;
+        h = r.height;
+      }
       const radii = cs.radii.map((v) => Math.min(v, w / 2, h / 2));
       const shape = () => {
         cx.beginPath();
         cx.roundRect(x, y, w, h, radii);
       };
       cx.save();
+      if (at && t) {
+        cx.translate(x + t.x, y + t.y);
+        cx.transform(...t.matrix);
+        cx.translate(-x - t.x, -y - t.y);
+      }
       cx.globalAlpha = alpha;
       if (cs.background) {
         cx.fillStyle = cs.background;
@@ -6583,7 +6748,7 @@ class Player {
         shape();
         cx.clip();
       }
-      const done = this.paintTree(cx, child, base, alpha, stop, owner, stamp);
+      const done = this.paintTree(cx, child, base, alpha, stop, owner, stamp, at && contentOrigin(child, x, y));
       cx.restore();
       if (done) return true;
     }

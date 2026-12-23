@@ -473,17 +473,18 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
 `ShaderInput` and `NavShader` are `["sht", id, ms]`, `["shi", id]` and `["shn", id, layer, ms]`.
 
 - **Pictures.** `paintTree` paints a view's children into a 2D canvas in points (backgrounds, rounded corners,
-  uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text runs, clipping
-  and opacity; no rotations, gradients or shadows; cross-origin images without CORS are left out so the canvas stays
-  readable, and so are the app's canvases that drew one, which `draw` marks `_tainted` for good, as the browser never
-  clears its own flag). Pictures cover the box plus `overflow` on each side and are uploaded premultiplied
+  uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text runs, clipping,
+  opacity and the views' own transforms, perspective approximated; no gradients or shadows; cross-origin images
+  without CORS are left out so the canvas stays readable, and so are the app's canvases that drew one, which `draw`
+  marks `_tainted` for good, as the browser never clears its own flag). Pictures cover the box plus `overflow` on each side and are uploaded premultiplied
   (`UNPACK_PREMULTIPLY_ALPHA_WEBGL`), linear and clamped, to the program's sampler uniforms; an input without a
   picture reads a transparent texture. What each element paints with from its computed style is kept
   (`paintStyle`) until a change reaches it: one `MutationObserver` on the root (`watchPaint`) stamps each element a
   mutation changes (`_touched`), and a kept style is read again when it or an ancestor carries a newer stamp, or the
   color scheme changed; the boxes come from `getBoundingClientRect`, after the one layout the first read makes
-  (painting writes nothing). A picture's canvas is resized only when its size changes (setting a canvas's size
-  reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer per view.
+  (painting writes nothing). A picture is in its view's own coordinates: under a rotated or scaled
+  ancestor the boxes come from the layout and the transforms instead. A picture's canvas is resized only when its
+  size changes (setting a canvas's size reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer per view.
 - **Effects.** The output canvas (`nsh-fx-out`) is appended over the children and grows by the overflow; the view
   has `nsh-fx`, which puts its children at opacity 0 (they keep their pointer events and hit testing under the
   canvas) and isolates its stacking. While `paintHost` paints them it lifts `nsh-fx` (`nsh-painting` turns CSS
