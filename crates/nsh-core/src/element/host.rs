@@ -514,6 +514,8 @@ pub fn shader_effect() -> ShaderView {
 /// drew, `sample_to` what they draw now, `nsh.progress` how far it is.
 /// Without a program it cross-fades ([`ShaderView::fallback`]).
 pub fn shader_transition() -> ShaderView {
+    // The default cross-fade compiles in the core.
+    crate::shader::link_compiler();
     shader_view(Tag::ShaderTransition)
 }
 
@@ -527,6 +529,8 @@ pub fn screen_effect() -> ShaderView {
 /// [`ShaderView::value`] changes, as [`shader_transition`] does for its
 /// children. It takes no space and has no children.
 pub fn screen_transition() -> ShaderView {
+    // The default cross-fade compiles in the core.
+    crate::shader::link_compiler();
     shader_view(Tag::ScreenTransition)
 }
 
@@ -1277,7 +1281,9 @@ impl NavPage {
         self.bind_prop(pop, |v| Prop::Screen(ScreenProp::PopOnBack(v)))
     }
 
-    /// How the screen enters and leaves.
+    /// How the screen enters and leaves (default
+    /// [`ScreenAnimation::Default`]: the system's transition on mobile, no
+    /// animation on desktop).
     pub fn animation(self, animation: impl IntoReactive<ScreenAnimation>) -> Self {
         self.bind_prop(animation, |a| Prop::Screen(ScreenProp::Animation(a)))
     }

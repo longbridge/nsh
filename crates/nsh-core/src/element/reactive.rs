@@ -1800,7 +1800,7 @@ impl IntoReactive<String> for &String {
         Reactive::Static(self.clone())
     }
 }
-static_reactive!(super::SharedString: super::SharedString, String, &'static str);
+static_reactive!(super::SharedString: super::SharedString, String, &'static str, crate::FontFeatureSettings);
 
 /// A string where an optional one goes (`.app_class("text-sm")`).
 macro_rules! some_shared_string {

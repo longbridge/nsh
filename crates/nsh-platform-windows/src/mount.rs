@@ -6,8 +6,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use nsh_core::{
-    Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, Transform, TransformKind, ViewKind,
-    ViewStyle,
+    Command, EventKind, EventPayload, LayoutAnimation, MountItem, NodeId, ROOT_ID, Transform,
+    TransformKind, ViewKind, ViewStyle,
     detach_batch::{DetachAction, DetachBatch},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -106,6 +106,10 @@ pub(crate) struct Mounter {
     /// structure, or hover tracking and should schedule a coalesced hover and
     /// cursor repick at [`Self::end_batch`].
     content_changed: bool,
+    /// The views that lost the keyboard focus as this batch took them out of
+    /// the tree, and whether it put them in a parent again
+    /// ([`Self::report_moved_blurs`]).
+    unfocused: Vec<(NshView, bool)>,
 }
 
 /// Items known never to alter text content, tree topology, or view geometry.
@@ -169,6 +173,7 @@ impl Mounter {
             selection_dirty: false,
             bars_moved: false,
             content_changed: false,
+            unfocused: Vec::new(),
         }
     }
 
@@ -217,6 +222,23 @@ impl Mounter {
         self.dirty_sticky.clear();
         self.bars_moved = false;
         self.content_changed = false;
+        self.unfocused.clear();
+    }
+
+    /// The focused views the batch moved, taken out of the tree and put back
+    /// in it, hear their blur. The core blurs a view left out of any window
+    /// itself (one still in it only as its removal animates too), and a
+    /// deleted one hears none.
+    fn report_moved_blurs(&mut self, surface: &Surface) {
+        let views = &self.views;
+        let moved = self.unfocused.extract_if(.., |(view, moved)| {
+            *moved && view.attached() && !crate::transition::animating_out(view)
+        });
+        for (view, _) in moved {
+            if views.get(view.id()).as_ref() == Some(&view) {
+                surface.event(view.id(), EventKind::Blur, EventPayload::None);
+            }
+        }
     }
 
     /// The batch is applied.
@@ -224,6 +246,8 @@ impl Mounter {
         self.in_batch = false;
         let content_changed = std::mem::replace(&mut self.content_changed, false);
         self.flush_unparents();
+        self.report_moved_blurs(surface);
+        self.unfocused.clear();
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
                 if let Some(view) = self.views.get(id) {
@@ -308,6 +332,9 @@ impl Mounter {
                     self.bars_moved = true;
                 }
                 self.content_changed = true;
+                for (view, moved) in &mut self.unfocused {
+                    *moved |= crate::input::holds(child, view);
+                }
                 match child.kind() {
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
@@ -333,7 +360,9 @@ impl Mounter {
             MountItem::Remove { id } => {
                 if let Some(view) = self.get(*id) {
                     self.content_changed = true;
-                    crate::input::removed(surface, &view);
+                    if let Some(focused) = crate::input::removed(surface, &view) {
+                        self.unfocused.push((focused, false));
+                    }
                     crate::navigation::removing(surface, &view);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
@@ -346,7 +375,9 @@ impl Mounter {
                 crate::file_drop::deleted(surface, *id);
                 if let Some(view) = self.views.remove(*id) {
                     self.content_changed = true;
-                    crate::input::removed(surface, &view);
+                    if let Some(focused) = crate::input::removed(surface, &view) {
+                        self.unfocused.push((focused, false));
+                    }
                     crate::navigation::removing(surface, &view);
                     crate::access::deleted(&view);
                     crate::native::deleted(surface, &view);
@@ -488,11 +519,15 @@ impl Mounter {
             }
             MountItem::Events { id, events } => {
                 if let Some(view) = &self.get(*id) {
+                    let was = view.state().events.contains(nsh_core::EventKind::TextInput);
                     view.state_mut().events = *events;
                     crate::input::events_changed(surface, view);
                     crate::file_drop::events_changed(surface, view);
                     crate::access::events_changed(view);
                     crate::native::events_changed(surface, view);
+                    if was != events.contains(nsh_core::EventKind::TextInput) {
+                        crate::text_input::update_ime(surface);
+                    }
                     self.content_changed = true;
                 }
             }
@@ -681,6 +716,8 @@ impl Mounter {
                 }
             }
             MountItem::Command { id, command } => {
+                // Before the focus it may give one of them again.
+                self.report_moved_blurs(surface);
                 self.command(surface, *id, command);
                 if command_moves_content(command) {
                     self.content_changed = true;
@@ -716,6 +753,10 @@ impl Mounter {
     /// `Remove` / `Delete` items, flushing immediately for modals, headers, and
     /// navigation stacks whose handlers inspect sibling order right away.
     fn detach_batched(&mut self, surface: &Rc<Surface>, view: &NshView) {
+        if view.kind() == ViewKind::Modal {
+            // Before the focus its dismissal gives back.
+            self.report_moved_blurs(surface);
+        }
         if !self.in_batch {
             self.detach(surface, view);
             return;

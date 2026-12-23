@@ -2209,6 +2209,58 @@ fn font_feature_settings_are_available_on_mounted_text() {
 }
 
 #[test]
+fn font_variation_settings_inherit_as_a_whole_and_reset() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "[font-variation-settings:'GRAD'_150,'wdth'_75]");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "Selected".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let mounted = |c: &mut Core<_>| {
+        let batch = c.commit().unwrap();
+        batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id: 3, text, .. } => {
+                    Some(text.spans[0].style.font_variation_settings.css())
+                }
+                _ => None,
+            })
+            .expect("the text is mounted again")
+    };
+    assert_eq!(mounted(&mut c), "\"GRAD\" 150, \"wdth\" 75");
+    for (own, css) in [
+        (StyleValue::Str("'wdth' 60"), "\"wdth\" 60"),
+        (StyleValue::Str("normal"), "normal"),
+        (StyleValue::Null, "\"GRAD\" 150, \"wdth\" 75"),
+    ] {
+        c.apply(style_op(3, &[("fontVariationSettings", own)]))
+            .unwrap();
+        assert_eq!(mounted(&mut c), css);
+    }
+}
+
+#[test]
 fn font_smoothing_defaults_to_platform_rendering_and_a_span_can_use_auto() {
     assert_eq!(crate::FontSmoothing::default(), crate::FontSmoothing::Auto);
     // Only `auto` and `antialiased`: CSS's `subpixel-antialiased` draws as

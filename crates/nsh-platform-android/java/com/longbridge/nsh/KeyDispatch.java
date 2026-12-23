@@ -230,9 +230,10 @@ final class KeyDispatch {
         if (mounter.handle() == 0 || e.getAction() != KeyEvent.ACTION_DOWN) return false;
         View focus = focus();
         int node = mounter.keyNode(focus, fallback);
+        boolean editing = node == 0 || (focus instanceof Box && ((Box) focus).wantsTextInput());
         return Native.keyShortcut(mounter.handle(), e.getKeyCode(), e.getUnicodeChar(0),
                 e.getMetaState(), fallback, mounter.control(node), e.getRepeatCount() > 0,
-                node == 0);
+                editing);
     }
 
     /** The window lost its focus or goes away: no held key has a release here. */
@@ -361,14 +362,25 @@ final class KeyDispatch {
 
     private boolean keyEvent(KeyEvent e) {
         View focus = focus();
+        Box textBox = focus instanceof Box && ((Box) focus).wantsTextInput() ? (Box) focus : null;
+        // While a listening custom view is composing, every key belongs to the IME.
+        if (textBox != null && textBox.isCustomComposing()) {
+            return false;
+        }
         int node = mounter.keyNode(focus, fallback);
-        // An input or hosted native view has the focus: it is in text, and
-        // its keys stay its own.
-        boolean editing = node == 0;
+        // An input, hosted native view, or listening custom view is in text:
+        // non-in_text shortcuts stay out of its way.
+        boolean editing = node == 0 || textBox != null;
         int code = e.getKeyCode(), meta = e.getMetaState();
         int unicode = e.getUnicodeChar(0);
         int text = sourceText(e);
         int scan = e.getScanCode();
+        boolean typingOnTextBox = textBox != null
+                && !e.isCtrlPressed()
+                && !e.isAltPressed()
+                && !e.isMetaPressed()
+                && text != 0
+                && !Character.isISOControl(text);
         if (e.getAction() == KeyEvent.ACTION_UP) {
             // The release uses the current focus, listeners and capture
             // rules, not what its down happened to do. A cancelled release
@@ -378,13 +390,13 @@ final class KeyDispatch {
             // cancelled; a cancelled up arriving after window focus loss
             // only clears held state (`Native.keyReset` already ran).
             boolean cancelled = e.isCanceled();
-            boolean raw = node > 0 && (!cancelled || root.hasWindowFocus())
+            boolean raw = !typingOnTextBox && node > 0 && (!cancelled || root.hasWindowFocus())
                     && mounter.keyListens(node, fallback);
             boolean prevented = !cancelled && raw && mounter.keyCaptured(node, fallback, e);
             return Native.keyUp(mounter.handle(), code, unicode, text, meta, scan,
                     e.getEventTime(), node, prevented, cancelled, raw);
         }
-        boolean raw = node > 0 && mounter.keyListens(node, fallback);
+        boolean raw = !typingOnTextBox && node > 0 && mounter.keyListens(node, fallback);
         boolean prevented = raw && mounter.keyCaptured(node, fallback, e);
         return Native.keyDown(mounter.handle(), code, unicode, text, meta, scan,
                 e.getEventTime(), e.getRepeatCount() > 0, editing, node, fallback,

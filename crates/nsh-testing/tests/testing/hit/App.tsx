@@ -99,6 +99,14 @@ function App() {
       <View style={box(210, 270, 180, 70)} onPress={() => pressed.set("hit layer")}>
         <Text>Layer cover</Text>
       </View>
+      {/* A row whose middle the hit slop of a later view takes. */}
+      <View testID="row" style={box(10, 600, 120, 20)} onPress={() => pressed.set("row")} />
+      <View
+        testID="slop"
+        hitSlop={20}
+        style={box(10, 624, 120, 20)}
+        onPress={(e) => pressed.set(`slop at ${e.position.x} ${e.position.y}`)}
+      />
       <Text>{`Pressed: ${pressed()}`}</Text>
     </View>
   );

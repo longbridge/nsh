@@ -604,6 +604,7 @@ final class Mounter {
                     int id = b.getInt();
                     long mask = (b.getInt() & 0xffffffffL) | ((long) b.getInt() << 32);
                     long high = (b.getInt() & 0xffffffffL) | ((long) b.getInt() << 32);
+                    boolean hadTextInput = wants(id, Native.TEXT_INPUT);
                     if (high != 0) eventsHigh.put(id, high);
                     else eventsHigh.delete(id);
                     long touch = 1L << Native.TOUCH;
@@ -614,6 +615,10 @@ final class Mounter {
                     if (v instanceof Box) {
                         ((Box) v).events = mask;
                         v.setClickable((mask & (1L << Native.PRESS)) != 0);
+                        boolean nowTextInput = wants(id, Native.TEXT_INPUT);
+                        if (hadTextInput != nowTextInput) {
+                            ((Box) v).textInputEventsChanged(nowTextInput);
+                        }
                     }
                     if (v instanceof ScrollBox) {
                         ((ScrollBox) v).events = mask;
@@ -2512,14 +2517,16 @@ final class Mounter {
         int selectionDocument = b.getInt();
         int documentLine = b.getInt();
         // `selectionMenu` (`encode.rs` `selection_menu`): the count, then per
-        // item its id (-1 a separator), whether it is enabled and its label.
+        // item its id (-1 a separator), whether it is enabled, its label and its
+        // icon's URI (-1: none).
         int menuCount = b.getInt();
         SelectableView.MenuEntry[] selectionMenu = new SelectableView.MenuEntry[menuCount];
         for (int i = 0; i < menuCount; i++) {
             int itemId = b.getInt();
             boolean enabled = b.getInt() != 0;
             String label = string(objects, b.getInt());
-            selectionMenu[i] = new SelectableView.MenuEntry(itemId, enabled, label);
+            String icon = string(objects, b.getInt());
+            selectionMenu[i] = new SelectableView.MenuEntry(itemId, enabled, label, icon);
         }
         // `captureKeys` (`encode.rs` `key_capture`): mode, then for keys
         // the count and each canonical key id and modifiers.
@@ -3696,7 +3703,7 @@ final class Mounter {
         boolean pasteInserts = b.getInt() != 0;
         int pasteMaxSize = b.getInt();
         boolean scrollbarVisible = b.getInt() != 0, reportScroll = b.getInt() != 0;
-        String fontFeatures = optString(b, objects);
+        String fontFeatures = optString(b, objects), fontAxes = optString(b, objects);
         if (!(v instanceof InputBox)) return;
         if (autoFocus && !((InputBox) v).isConfigured()) focusAsked = true;
         ((InputBox) v).pasteInserts = pasteInserts;
@@ -3709,7 +3716,7 @@ final class Mounter {
         ((InputBox) v).configure(size, weight, italic, color, family, spacing, align, placeholder,
                 hasPlaceholderColor, placeholderColor, secure, keyboard, returnKey, capitalize, autoCorrect,
                 multiline, maxLength, editable, autoFocus, selectOnFocus, hasSelection, selection, hasCaret, caret, submit,
-                inputRtl, fontFeatures);
+                inputRtl, fontFeatures, fontAxes);
         // An editor's sink (no caret, no visible text: the editor draws
         // both) is a point wide. Wrapped there, its text is a character a
         // line, and each key breaks every line again on the UI thread

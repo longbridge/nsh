@@ -1683,7 +1683,7 @@ fn windows_hearing_close_presses(
     );
     let mut windows: Vec<OpenedWindow> = Vec::new();
     let mut shown = false;
-    for b in crate::components::until(&rx, |_| false) {
+    for b in crate::components::settle(&rx) {
         shown |= crate::components::shows(&b, ready);
         for item in b.items {
             let MountItem::Command {
@@ -1724,7 +1724,7 @@ fn press_close(engine: &Engine, id: nsh_core::NodeId, reason: nsh_core::desktop:
 
 /// The texts that changed until nothing comes any more, sorted.
 fn changed_texts(rx: &crossbeam_channel::Receiver<nsh_core::MountBatch>) -> Vec<String> {
-    let mut texts: Vec<String> = crate::components::until(rx, |_| false)
+    let mut texts: Vec<String> = crate::components::settle(rx)
         .into_iter()
         .flat_map(|b| b.items)
         .filter_map(|item| match item {
@@ -1799,7 +1799,7 @@ fn only_the_pressed_window_hears(app: &str) {
             cause: WindowCloseCause::ClosePress,
         })),
     );
-    let removed: Vec<_> = crate::components::until(&rx, |_| false)
+    let removed: Vec<_> = crate::components::settle(&rx)
         .into_iter()
         .flat_map(|b| b.items)
         .filter_map(|item| match item {

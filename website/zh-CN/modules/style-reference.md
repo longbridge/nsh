@@ -449,6 +449,7 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 | `fontStyle` | `"normal" \| "italic"` | `.italic()` | 斜体。 |
 | `fontVariant` | `FontVariantName[] \| string` | `.small_caps()`、`.oldstyle_nums()`、`.lining_nums()`、`.tabular_nums()`、`.proportional_nums()` | OpenType 数字与字母形式，可以是列表（`["tabular-nums"]`），也可以是用空格分隔的 CSS 名称（`"tabular-nums small-caps"`）。`tabular-nums` 让数字等宽，适合计数器和计时器。 |
 | `fontFeatureSettings` | `string` | `.font_feature_settings(settings)` | 可继承的 OpenType 特性设置，例如 `'liga' off, 'ss01' 2`。标签须为四个 ASCII 字母、数字或下划线，数值范围为 0 到 2,147,483,647。显式标签覆盖 `fontVariant`，`normal` 清除继承的显式设置。限制及平台差异见[字体](../docs/fonts.md#字体特性)。 |
+| `fontVariationSettings` | `string` | `.font_variation_settings(settings)` | 可继承的可变字体轴，例如 `'GRAD' 150, 'wdth' 75`；`normal` 清除设置。其中的 `wght` 优先于 `fontWeight`，字体没有的轴不起作用。见[可变字体](../docs/fonts.md#可变字体)。 |
 | `fontSmoothing` | `"auto" \| "antialiased"` | `.font_smoothing(FontSmoothing::Antialiased)` | 会继承。默认值 `"auto"` 使用平台原有的渲染方式。选用 `"antialiased"` 可在 macOS 上开启灰度抗锯齿，笔画看起来更轻。这个设置在 macOS 的浏览器上生效。 |
 
 ### 间距与对齐

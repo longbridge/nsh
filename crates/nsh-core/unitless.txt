@@ -330,6 +330,7 @@ shader::ShaderLayer::with_render_scale(scale)                    # a fraction of
 ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio
 shape::SMOOTHING                                                 # a corner smoothing factor
 style::Color::to_f64 ->                                          # color components
+style::FontVariationSettings::axes ->                             # axis values, in the units each axis defines
 style::LineHeight::Em.0                                          # a multiple of the element's font size
 style::LineHeight::Multiple.0                                    # a multiple of the font size
 style::PropertyValue::Easing.0                                   # easing curve coordinates (unit square)

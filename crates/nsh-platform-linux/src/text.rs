@@ -153,6 +153,18 @@ pub(crate) fn font_description(
         pango::Style::Normal
     });
     desc.set_absolute_size(f64::from(style.font_size.0) * f64::from(pango::SCALE));
+    if style.font_variation_settings != Default::default() {
+        // Over the weight's own `wght`, as in CSS.
+        use std::fmt::Write;
+        let mut axes = String::new();
+        for (tag, value) in style.font_variation_settings.axes() {
+            if !axes.is_empty() {
+                axes.push(',');
+            }
+            let _ = write!(axes, "{}={value}", tag.escape_ascii());
+        }
+        desc.set_variations(Some(&axes));
+    }
     desc
 }
 
@@ -1649,7 +1661,13 @@ impl TextEngine for PangoTextEngine {
                 attr.set_end_index(end);
                 attrs.insert(attr);
             };
-            let desc = font_description(style, &self.ui_family);
+            let mut desc = font_description(style, &self.ui_family);
+            if style.font_variation_settings == Default::default()
+                && root_strut.font_variation_settings != Default::default()
+            {
+                // Unset, they would be the base font's.
+                desc.set_variations(Some(""));
+            }
             insert(pango::AttrFontDesc::new(&desc).into());
             if style.letter_spacing.0 != 0.0 {
                 insert(pango::AttrInt::new_letter_spacing(to_pango(style.letter_spacing.0)).into());
@@ -3438,16 +3456,27 @@ impl Selection {
             let Some(view) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            let root = c.widget();
-            let inside = root
-                .as_ref()
+            let stays = c
+                .widget()
                 .and_then(|root| {
                     let (x, y) = event.position()?;
                     let (sx, sy) = root.native()?.surface_transform();
-                    root.pick(x - sx, y - sy, gtk::PickFlags::DEFAULT)
+                    let (x, y) = (x - sx, y - sy);
+                    let hit = root.pick(x, y, gtk::PickFlags::DEFAULT)?;
+                    if hit == *view.upcast_ref::<gtk::Widget>() || hit.is_ancestor(&view) {
+                        return Some(true);
+                    }
+                    // A control may act on what is selected.
+                    let mut top = view.clone();
+                    while let Some(parent) = top.parent_view() {
+                        top = parent;
+                    }
+                    let at = gtk::graphene::Point::new(x as f32, y as f32);
+                    let at = root.compute_point(&top, &at)?;
+                    Some(crate::input::press_keeps_selection(&top, at.x(), at.y()))
                 })
-                .is_some_and(|w| w == *view.upcast_ref::<gtk::Widget>() || w.is_ancestor(&view));
-            if !inside {
+                .unwrap_or_default();
+            if !stays {
                 // Later: the controller is not removed while it runs.
                 glib::idle_add_local_once(move || select(&view, None));
             }
@@ -3518,6 +3547,11 @@ fn select(view: &NshView, range: Option<(u32, u32)>) {
             s.release(view);
         }
     }
+}
+
+/// Clears the selection of `view`'s own text, and its focus with it.
+pub(crate) fn clear_selection(view: &NshView) {
+    select(view, None);
 }
 
 /// A press of the primary button (`n`: the click count).
@@ -4255,6 +4289,50 @@ mod tests {
         assert!(width("'sups' 1") > normal);
         assert_eq!(width("'sups' 0"), normal);
         assert_eq!(width("normal"), normal);
+    }
+
+    #[test]
+    fn font_variations_change_measured_width() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        // Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+        engine
+            .register_font(include_bytes!(
+                "../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf"
+            ))
+            .unwrap();
+        let width = |axes, font_weight| {
+            let style = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+                font_size: Points(40.0),
+                font_weight,
+                font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                ..Default::default()
+            };
+            engine
+                .measure(&engine.prepare(&text(&[("HHHHHHHH", style)])), None)
+                .width
+        };
+        let normal = width("normal", 400);
+        // Both ends of the axis: the platform may pick one by the font size.
+        let small = width("'opsz' 14", 400);
+        let display = width("'opsz' 32", 400);
+        assert!((display - small).abs() > Points(1.0));
+        // The weight stays, and a `wght` axis wins over it, as in CSS.
+        let bold = width("normal", 900);
+        assert!((bold - normal).abs() > Points(1.0));
+        assert!((width("'opsz' 32", 900) - display).abs() > Points(1.0));
+        assert_eq!(width("'wght' 900", 400), bold);
+        assert_eq!(width("normal", 400), normal);
+        // A nested `normal` resets the paragraph's.
+        let style = |axes| ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+            font_size: Points(40.0),
+            font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+            ..Default::default()
+        };
+        let mut nested = text(&[("HHHHHHHH", style("normal"))]);
+        nested.paragraph_strut = Some(style("'wght' 900"));
+        assert_eq!(engine.measure(&engine.prepare(&nested), None).width, normal);
     }
 
     /// Sweeps `t` from 400pt down to 35pt and back up in sub-point steps,

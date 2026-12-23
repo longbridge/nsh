@@ -323,6 +323,11 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
     };
     assert_eq!(checked.icon, None);
     assert_eq!(icons(&checked.menu), ["https://cdn.example.com/a.png"]);
+    let Prop::SelectionMenu(checked) = c.check_prop(0, Prop::SelectionMenu(items().to_vec()))
+    else {
+        unreachable!()
+    };
+    assert_eq!(icons(&checked), ["https://cdn.example.com/a.png"]);
     // Without capabilities every icon loads as written.
     c.set_access(Arc::default());
     let mut menu = DesktopCommand::SetMenu(Some(items()));
