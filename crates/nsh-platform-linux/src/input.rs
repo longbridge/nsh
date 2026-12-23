@@ -2010,7 +2010,7 @@ fn rects_in(
         );
         // A `clipPath` bounds the view, its hit slop and what is in it.
         if let Some(clip) = s.style.clip_path() {
-            let b = clip.resolve(s.frame.size).0;
+            let b = clip.bounds(s.frame.size);
             let b = mapped(b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
             match within(b, limit) {
                 Some(l) => limit = Some(l),

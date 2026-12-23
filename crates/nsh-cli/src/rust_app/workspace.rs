@@ -241,20 +241,29 @@ incremental = false
                 self.app_components(android, "nsh", "android"),
             ),
         )?;
-        self.follow_nsh_patches(ws);
+        self.share_nsh(ws);
         self.unify_features(ws);
         Ok(())
     }
 
     /// Has the lock of the generated workspace `ws` take nsh's crates from
-    /// the patches its manifest has for them ([`crate::nsh_lock`]), when it
-    /// has any: built against a checkout, or a nightly with nshm.
-    pub(super) fn follow_nsh_patches(&self, ws: &Path) {
-        let patched = self.nsh.source().is_some() || self.nightly_patched();
-        if patched {
-            let names: Vec<&str> = NSH_CRATES.iter().chain(OWN_NSHM).copied().collect();
-            crate::nsh_lock::follow_patches(ws, &names, VERSION);
+    /// the nsh that builds the app ([`crate::nsh_lock`]), so all its crates
+    /// share one core: from the patches its manifest has for them, when it
+    /// has any (built against a checkout, or a nightly with nshm), or at the
+    /// release its generated crates ask crates.io for.
+    pub(super) fn share_nsh(&self, ws: &Path) {
+        let names = || -> Vec<&str> { NSH_CRATES.iter().chain(OWN_NSHM).copied().collect() };
+        if self.nsh.source().is_some() || self.nightly_patched() {
+            crate::nsh_lock::follow_patches(ws, &names(), VERSION);
+        } else if self.nsh == Nsh::Registry && self.links_others() {
+            crate::nsh_lock::share_release(ws, &names(), VERSION);
         }
+    }
+
+    /// Whether crates other than nsh's own, which may ask for nsh from
+    /// crates.io, are linked: the app's own crates or its nshm.
+    fn links_others(&self) -> bool {
+        !self.modules.is_empty() || self.crates.iter().any(|c| !c.is_nsh())
     }
 
     /// Whether the workspace sends crates.io's nsh to a nightly's commit:
@@ -262,8 +271,7 @@ incremental = false
     /// ask for nsh from crates.io (the app's own crates, [`Nsh::for_app`],
     /// or its nshm).
     pub(super) fn nightly_patched(&self) -> bool {
-        matches!(self.nsh, Nsh::Nightly(_))
-            && (!self.modules.is_empty() || self.crates.iter().any(|c| !c.is_nsh()))
+        matches!(self.nsh, Nsh::Nightly(_)) && self.links_others()
     }
 
     /// Whether one of the app's crates ships an SVG file under its
@@ -1065,7 +1073,7 @@ opt-level = \"s\"
             true,
         )?;
         self.write_host(&ws, "gpui-host", "nsh-gpui-host", "development host", true)?;
-        self.follow_nsh_patches(&ws);
+        self.share_nsh(&ws);
         Ok(ws)
     }
 
@@ -1083,7 +1091,7 @@ opt-level = \"s\"
             false,
         )?;
         self.write_tui_host(&ws)?;
-        self.follow_nsh_patches(&ws);
+        self.share_nsh(&ws);
         Ok(ws)
     }
 

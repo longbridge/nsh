@@ -5270,7 +5270,11 @@ mod tests {
         let item: Rc<dyn Hosted> = Rc::new(Square);
         a.set_native(&item, rect(0.0, 0.0, 100.0, 100.0));
         a.state_mut().style.effects = Some(Arc::new(nsh_core::Effects {
-            clip_path: Some(nsh_core::ClipInset::new().left(nsh_core::geometry::percentage(0.5))),
+            clip_path: Some(
+                nsh_core::ClipInset::new()
+                    .left(nsh_core::geometry::percentage(0.5))
+                    .into(),
+            ),
             ..Default::default()
         }));
 

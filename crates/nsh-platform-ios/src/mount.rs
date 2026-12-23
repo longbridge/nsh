@@ -3736,7 +3736,7 @@ impl Mounter {
             .transition
             .filter(|t| t.run_ms() > 0.0 && s.styled && view.window().is_some());
         if let Some(nsh) = s.native.nsh() {
-            nsh.set_clip_path(style.clip_path().copied());
+            nsh.set_clip_path(style.clip_path().cloned());
         }
         s.style = style;
         s.styled = true;
