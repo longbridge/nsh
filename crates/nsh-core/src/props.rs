@@ -945,8 +945,9 @@ pub enum LayoutCurve {
     /// A spring's physics ([`LayoutTransition::spring`]): it times itself,
     /// lasting until it settles ([`Spring::settle_ms`]), and moves the same
     /// on every platform. The transition's `duration_ms` is not used. Its
-    /// `velocity` and `frame_rate` are not either: a layout moves from rest
-    /// at the screen's rate. JS names it with a `type: "spring"` phase's
+    /// `velocity` and `frame_rate` are not either: a layout moves from rest,
+    /// or on the desktops at the speed of a spring it interrupts, at the
+    /// screen's rate. JS names it with a `type: "spring"` phase's
     /// `stiffness`, `damping` or `mass`.
     ///
     /// [`Spring::settle_ms`]: crate::element::Spring::settle_ms
