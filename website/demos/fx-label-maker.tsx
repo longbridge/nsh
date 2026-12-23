@@ -11,7 +11,7 @@
 // What to take: `Tape` with TAPE and `DIES` turns a label into an embossed
 // strip, at any scale, flat or round something. `createStrip` and `StripView`
 // feed it, tear it off and let it fly.
-import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type InputRef, mount, reduceMotion, safeArea, Scroll, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, cleanup, computed, createAnimatedValue, Easing, effect, type InputRef, mount, reduceMotion, safeArea, Scroll, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { Button, Input, Radio, RadioGroup } from "nsh/base";
 
 // ---- Light and materials ---------------------------------------------------------
@@ -688,6 +688,9 @@ function Screen(props: { stage: Stage }) {
   let turned = 0;
   let pace = 120;
   let flight: { strip: Strip; land: () => void } | undefined;
+  let landing: ReturnType<typeof setTimeout> | undefined;
+  let gone: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => (clearTimeout(landing), clearTimeout(gone)));
   let field: InputRef | undefined;
   let tape: ViewRef | undefined;
   let takeOff: ViewRef | undefined;
@@ -772,15 +775,16 @@ function Screen(props: { stage: Stage }) {
     const to = place(made, thing);
     const down = !from;
     let over = false;
-    const clear = setTimeout(() => land(), 460);
+    const mine = setTimeout(() => land(), 460);
+    landing = mine;
     const land = () => {
       if (over) return;
       over = true;
-      clearTimeout(clear);
+      clearTimeout(mine);
       flight = undefined;
       landed();
       // The label on the thing is drawn before the strip over it goes.
-      setTimeout(() => !flight && flown.set(-1), 60);
+      gone = setTimeout(() => !flight && flown.set(-1), 60);
     };
     flight = { strip, land };
     strip.restX.spring(to.x, { ...FLY, velocity: from?.speedX ?? 0 });

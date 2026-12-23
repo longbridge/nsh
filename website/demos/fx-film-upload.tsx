@@ -10,9 +10,8 @@
 // `createRoll` the choice; neither knows the screen. `Picture` shows progress
 // in the picture itself. `createLoupe` and `Loupe` look closer at anything that
 // can be drawn larger.
-import { announce, type AnimatedValue, cleanup, createAnimatedValue, Easing, effect, Image, mount, Picker, reduceMotion, Scroll, setColorScheme, Shader, ShaderEffect, signal, type Signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { type AnimatedValue, announce, cleanup, createAnimatedValue, Easing, effect, Image, mount, Picker, platform, reduceMotion, Scroll, setColorScheme, Shader, ShaderEffect, signal, type Signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button, Toggle } from "nsh/base";
-import { desktop } from "./palette";
 
 // ---- Pictures --------------------------------------------------------------
 
@@ -499,7 +498,7 @@ const FILM = "#1a1715";
 const AMBER = "#f3b765";
 const DIM = "#b0a698";
 const RED = "#a8281b";
-const TOUCH = desktop ? 36 : 44;
+const TOUCH = platform.desktop ? 36 : 44;
 const FOCUS = { outlineWidth: 2, outlineColor: "#2b6fd6", outlineOffset: 2 } as const;
 
 function Picture(props: { frame: Frame; width: number; onError?: () => void }) {
@@ -687,7 +686,7 @@ function App() {
     if (looked || !frames().length) return;
     looked = true;
     look();
-    loupe.show(!desktop);
+    loupe.show(!platform.desktop);
   };
   const lower = () => {
     clearTimeout(holding);
@@ -752,7 +751,7 @@ function App() {
               over.set(false);
               take(e.files);
             }}
-            pan={desktop ? { x: dragX, y: dragY } : undefined}
+            pan={platform.desktop ? { x: dragX, y: dragY } : undefined}
             onTouchStart={(e) => {
               last = { x: e.pageX, y: e.pageY };
               sheetRef?.measure().then((m) => {
@@ -763,16 +762,16 @@ function App() {
               clearTimeout(holding);
               holding = setTimeout(raise, HOLD);
             }}
-            onPanStart={desktop ? raise : undefined}
+            onPanStart={platform.desktop ? raise : undefined}
             onTouchMove={(e) => {
               const moved = Math.abs(e.pageX - last.x) + Math.abs(e.pageY - last.y);
-              if (!looked && !desktop && moved > 6) clearTimeout(holding);
+              if (!looked && !platform.desktop && moved > 6) clearTimeout(holding);
               last = { x: e.pageX, y: e.pageY };
               if (looked) look();
             }}
             onTouchEnd={lower}
             onTouchCancel={lower}
-            onPanEnd={desktop ? lower : undefined}
+            onPanEnd={platform.desktop ? lower : undefined}
             style={{ width: width(), height: sheet().height, borderRadius: 3, outlineWidth: over() ? 3 : 0, outlineColor: "#2b6fd6", outlineOffset: 6 }}
           >
             <Strips sheet={sheet()} zoom={1} />

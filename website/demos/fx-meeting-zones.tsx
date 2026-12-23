@@ -6,6 +6,7 @@
 // it passes a quarter.
 import {
   announce,
+  cleanup,
   Clipboard,
   computed,
   createAnimatedValue,
@@ -176,6 +177,7 @@ function App() {
   const best = () => GOOD.map((g) => (start() > g.to ? g.to : Math.max(start(), g.from))).sort((a, b) => Math.abs(a - start()) - Math.abs(b - start()))[0];
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(timer));
   const copy = async () => {
     const lines = CITIES.map((city) => {
       const other = day(start(), city.ahead) !== DAYS[1] ? `, ${day(start(), city.ahead)}` : "";

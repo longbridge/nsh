@@ -9,7 +9,7 @@
 // What to take: `Requests` takes the letters and the labels of the fields.
 // `find` gives the boxes of some words in a laid-out text, over all their
 // lines.
-import { type CanvasRenderingContext2D, Canvas, colorScheme, createAnimatedValue, Easing, mount, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { Canvas, type CanvasRenderingContext2D, cleanup, colorScheme, createAnimatedValue, Easing, mount, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button, Input } from "nsh/base";
 
 type Field = {
@@ -128,7 +128,8 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
   const update = (id: string, change: Partial<Progress>) => progress.set({ ...untracked(progress), [id]: { ...untracked(progress)[id], ...change } });
 
   const lines = signal<Line[]>([]);
-  const ruler = signal<CanvasRenderingContext2D | undefined>(undefined);
+  /** Where the words of every field are, in the board's points, and the lines they were found in. */
+  const found = signal<{ lines: Line[]; boxes: Box[][][] }>({ lines: [], boxes: [] });
   const letterHeight = signal(400);
   const inputs: { focus(): void }[] = [];
 
@@ -161,14 +162,16 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
   const left = () => labels.map((_, i) => i).filter(open);
   const booked = () => mine().state === "booked";
 
-  /** The boxes of a field's words, in the board's points. */
-  const boxes = (i: number): Box[][] => {
-    const cx = ruler();
-    if (!cx || lines().length === 0) return [];
+  /** The boxes of a field's words. */
+  const boxes = (i: number): Box[][] => (found().lines === lines() ? (found().boxes[i] ?? []) : []);
+  /** Finds them, with the canvas's own measure of the text. */
+  const locate = (cx: CanvasRenderingContext2D) => {
     cx.font = `${SIZE}px ${FONT}`;
-    const { text } = current();
     const measure = (part: string) => cx.measureText(part).width;
-    return field(i).from.map((words) => find(words, text, lines(), measure).map((box) => ({ ...box, x: box.x + pad(), y: box.y + HEAD })));
+    const { text, fields } = current();
+    const place = (words: string) => find(words, text, lines(), measure).map((box) => ({ ...box, x: box.x + pad(), y: box.y + HEAD }));
+    const next = { lines: lines(), boxes: fields.map((f) => f.from.map(place)) };
+    untracked(() => found.set(next));
   };
   const marks = () =>
     labels.flatMap((_, i) => (i < mine().shown ? boxes(i).map((parts, n) => ({ i, parts, words: field(i).from[n], twin: current().fields.slice(0, i).some((other) => other.from.includes(field(i).from[n])) })) : []));
@@ -178,6 +181,9 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
   const sheetTop = () => (wide() ? 0 : letterHeight() + 12);
   const rowMiddle = (i: number) => sheetTop() + HEAD + ROW * i + ROW / 2;
 
+  /** What reads each letter. */
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  cleanup(() => timers.forEach((timer) => clearTimeout(timer)));
   let turn = 0;
   /** One letter fails the first time, to show what that looks like. */
   let tried = false;
@@ -202,9 +208,9 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
       if (mineNow === turn) {
         tracing.set(done || current().fields[shown - 1].from.length === 0 ? undefined : shown - 1);
       }
-      if (!done) setTimeout(next, 90);
+      if (!done) timers.set(id, setTimeout(next, 90));
     };
-    setTimeout(next, failing ? 700 : 260);
+    timers.set(id, setTimeout(next, failing ? 700 : 260));
   };
   const show = (request: Request) => {
     turn++;
@@ -394,11 +400,11 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
             </View>
           </View>
 
+          <Canvas style={{ position: "absolute", width: 1, height: 1, pointerEvents: "none" }} draw={locate} />
           {/* The lines: all of them quietly in the gap, the active one from word to value. */}
           <Canvas
             style={{ position: "absolute", left: 0, top: 0, width: sheetLeft() + sheetWidth(), height: boardHeight(), pointerEvents: "none" }}
             draw={(cx) => {
-              if (untracked(ruler) === undefined) setTimeout(() => ruler.set(cx), 0);
               if (!wide()) return;
               cx.lineWidth = 1;
               cx.strokeStyle = c().link;

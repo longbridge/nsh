@@ -321,7 +321,9 @@ function Card(props: { order: Order; state: BoardState; upright: boolean }) {
   const lean = motion.x.sub(motion.late).mul(motion.raised).interpolate({ inputRange: [-70, 70], outputRange: reduceMotion() ? ["0deg", "0deg"] : ["-7deg", "7deg"] });
 
   // Only once this pull is over: the card must not take up what is left of it.
-  const free = () => loose() === id && setTimeout(() => loose.set(""), 60);
+  let freeing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(freeing));
+  const free = () => loose() === id && (freeing = setTimeout(() => loose.set(""), 60));
 
   return (
     <View

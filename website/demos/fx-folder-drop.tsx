@@ -9,9 +9,8 @@
 // What to take: `createCabinet` is the state (what is open, what lies where,
 // undo). `Sheet` shows one level and holds the next one inside it, so a whole
 // branch moves as one. The drags are the view's own drag and drop props.
-import { announce, type AnimatedValue, createAnimatedValue, cleanup, Easing, LayoutAnimation, mount, reduceMotion, Scroll, setColorScheme, signal, type Signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { type AnimatedValue, announce, Canvas, cleanup, createAnimatedValue, Easing, LayoutAnimation, mount, Path2D, platform, reduceMotion, Scroll, setColorScheme, signal, type Signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button } from "nsh/base";
-import { desktop, Icon, type IconName } from "./palette";
 
 // ---- State -----------------------------------------------------------------
 
@@ -26,6 +25,31 @@ interface Hue {
   icon: string;
   head: string;
   sheet: string;
+}
+
+/** Line icons in a box of 20 points. */
+const ICONS = {
+  folder: "M2.5 6V15L3.5 16H16.5L17.5 15V7.5L16.5 6.5H9.5L8 4.5H3.5L2.5 6",
+  layers: "M10 3 17 7 10 11 3 7 10 3M3 10.5 10 14.5 17 10.5M3 14 10 18 17 14",
+  lock: "M6 9H14A2 2 0 0 1 16 11V15.5A2 2 0 0 1 14 17.5H6A2 2 0 0 1 4 15.5V11A2 2 0 0 1 6 9ZM6.5 9V6.5A3.5 3.5 0 0 1 13.5 6.5V9",
+  "chevron-up": "M5 12.5 10 7.5 15 12.5",
+  "chevron-down": "M5 7.5 10 12.5 15 7.5",
+};
+type IconName = keyof typeof ICONS;
+
+function Icon(props: { name: IconName; size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.6;
+        cx.lineCap = cx.lineJoin = "round";
+        cx.stroke(new Path2D(ICONS[props.name]));
+      }}
+    />
+  );
 }
 
 interface Folder {
@@ -439,6 +463,7 @@ function InboxRow(props: { cabinet: Cabinet; paper: Paper }) {
 
 // ---- The app ---------------------------------------------------------------
 
+// Only to tell them apart, so one count does for all.
 let ids = 0;
 const paper = (name: string, from: string, date: string): Paper => ({ id: ids++, name, from, date });
 
@@ -452,7 +477,8 @@ const folder = (name: string, hue: Hue, folders: Folder[] = [], papers: Paper[] 
 const years = (hue: Hue, name: string, from: string) =>
   [2026, 2025].map((year) => folder(`${year}`, hue, [], ["Nov", "Aug", "May", "Feb"].map((month) => paper(`${name}, ${month} ${year}`, from, `${month} ${year}`))));
 
-const CABINET = folder("Cabinet", PLAIN, [
+// Made anew for every page: the folders hold what is filed.
+const sampleCabinet = () => folder("Cabinet", PLAIN, [
   folder("Home", CLAY, [
     folder("Water", CLAY, years(CLAY, "Water bill", "Water company")),
     folder("Energy", CLAY, years(CLAY, "Energy bill", "Power company")),
@@ -480,7 +506,7 @@ const INBOX = [
 function App() {
   setColorScheme("light");
   const inbox = signal(INBOX);
-  const cabinet = createCabinet(CABINET, inbox);
+  const cabinet = createCabinet(sampleCabinet(), inbox);
   const wide = () => windowSize().width >= 760;
   const full = () => Math.min(400, windowSize().width - 32);
 
@@ -519,7 +545,7 @@ function App() {
                 <Text style={{ fontSize: 13, lineHeight: 18, color: cabinet.problem() ? "#a02f22" : MUTED, numberOfLines: 2 }}>{status()}</Text>
               </View>
               <If when={cabinet.last() && !cabinet.problem()}>
-                <Button onPress={cabinet.undo} hitSlop={desktop ? 0 : 6} hoverStyle={{ backgroundColor: "#d5d9e5" }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS} style={{ height: 32, paddingHorizontal: 12, borderRadius: 8, justifyContent: "center", backgroundColor: "#dfe2ec" }}>
+                <Button onPress={cabinet.undo} hitSlop={platform.desktop ? 0 : 6} hoverStyle={{ backgroundColor: "#d5d9e5" }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS} style={{ height: 32, paddingHorizontal: 12, borderRadius: 8, justifyContent: "center", backgroundColor: "#dfe2ec" }}>
                   <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: INK }}>Undo</Text>
                 </Button>
               </If>

@@ -11,6 +11,7 @@ import {
   announce,
   computed,
   createAnimatedValue,
+  Image,
   LayoutAnimation,
   mount,
   reduceMotion,
@@ -22,7 +23,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Checkbox } from "nsh/base";
-import { CheckMark } from "./palette";
 
 const INK = "#1c1b22";
 const MUTED = "#65626d";
@@ -52,6 +52,11 @@ const count = (n: number) => `${n} ${n === 1 ? "receipt" : "receipts"}`;
 const sum = (receipts: Receipt[]) => receipts.reduce((all, r) => all + r.cents, 0);
 
 const SLIP = { width: 176, height: 54 };
+
+const CHECK = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M4.5 10.5 8.5 14 15.5 6" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+)}`;
+const CheckMark = () => <Image src={CHECK} style={{ pointerEvents: "none", width: 16, height: 16, tintColor: "#ffffff" }} />;
 
 /** A few paper slips on top of each other: what is being moved, however many. */
 function Slips(props: { receipts: Receipt[] }) {
@@ -113,7 +118,7 @@ function Row(props: RowProps) {
         class={`flex-row items-center px-4 ${props.picked ? "bg-[#efedfa]" : "hover:bg-[#f7f6f9]"} active:bg-[#e8e5f6] ${FOCUS}`}
         style={{ height: 60, gap: 14, borderBottomWidth: 1, borderColor: RULE, cursor: "pointer" }}
         indicatorClass="size-5 items-center justify-center rounded-md border-[1.5px] border-[#8b8794] checked:border-[#4338a8] checked:bg-[#4338a8]"
-        indicator={<If when={props.picked}><CheckMark size={16} tint="#ffffff" weight={2.4} /></If>}
+        indicator={<If when={props.picked}><CheckMark /></If>}
       >
         <View style={{ flex: 1 }}>
           <Text style={{ numberOfLines: 1, fontSize: 15, lineHeight: 21, fontWeight: "500", color: INK }}>{props.receipt.from}</Text>
@@ -382,7 +387,7 @@ function App() {
               indicatorClass="size-5 items-center justify-center rounded-md border-[1.5px] border-[#8b8794] checked:border-[#4338a8] checked:bg-[#4338a8] indeterminate:border-[#4338a8] indeterminate:bg-[#4338a8]"
               indicator={
                 <>
-                  <If when={chosen().length > 0 && chosen().length === listed().length}><CheckMark size={16} tint="#ffffff" weight={2.4} /></If>
+                  <If when={chosen().length > 0 && chosen().length === listed().length}><CheckMark /></If>
                   <If when={chosen().length > 0 && chosen().length < listed().length}><View style={{ width: 9, height: 2, borderRadius: 1, backgroundColor: "#ffffff" }} /></If>
                 </>
               }

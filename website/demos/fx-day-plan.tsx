@@ -77,6 +77,7 @@ STREETS.forEach((street, s) =>
 
 type Way = { metres: number; line: Point[] };
 const METRES = 1.95; // in a unit of the map
+// Ways once found are kept: the streets never change.
 const ways = new Map<string, Way>();
 /** The shortest way along the streets. */
 function walkBetween(from: Corner, to: Corner): Way {

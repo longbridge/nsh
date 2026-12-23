@@ -10,6 +10,7 @@ import {
   type AnimatedNode,
   type AnimatedValue,
   announce,
+  cleanup,
   createAnimatedValue,
   Image,
   LayoutAnimation,
@@ -172,6 +173,7 @@ function createOpening() {
   const pulled = createAnimatedValue(0);
   let card: ViewRef | undefined;
   let round = 0;
+  cleanup(() => ++round);
   return {
     walk,
     from,
@@ -342,7 +344,8 @@ function WalkPage(props: { walk: Walk; walks: Walks; opening: Opening; screen: {
   };
 
   let first: ViewRef | undefined;
-  setTimeout(() => first?.focus(), 0);
+  const soon = setTimeout(() => first?.focus(), 0);
+  cleanup(() => clearTimeout(soon));
 
   return (
     <View

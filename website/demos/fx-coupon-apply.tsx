@@ -1,4 +1,4 @@
-// Inspired by Coupon that turns into dust by Mehran (x.com/AetherMaker): https://kitesmotion.com/a/coupon-that-turns-into-dust-078451
+// Inspired by Coupon that turns into dust by Mehran (@AetherMaker): https://kitesmotion.com/a/coupon-that-turns-into-dust-078451
 //
 // A voucher that becomes a line of the bill. Vouchers hang under the bill as
 // luggage tags: tap one and it moves up into the bill, small, next to what it
@@ -14,14 +14,15 @@
 // next amount. The trip and its prices are only around them.
 
 import {
-  announce,
   type AnimatedValue,
+  announce,
   Canvas,
   type CanvasRenderingContext2D,
   createAnimatedValue,
   effect,
   keymap,
   mount,
+  Path2D,
   reduceMotion,
   Scroll,
   setColorScheme,
@@ -33,7 +34,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
-import { Icon } from "./palette";
 
 const INK = "#0b1614";
 const CARD = "#142321";
@@ -117,6 +117,30 @@ const SLOTS: Slot[] = [
   { key: "-2", place: -2 },
 ];
 const FACE: TextStyle = { fontWeight: "600", fontVariant: ["tabular-nums"], color: TEXT };
+
+/** Line icons in a box of 20 points. */
+const ICONS = {
+  close: "M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5",
+  plus: "M10 4V16M4 10H16",
+  minus: "M4 10H16",
+  check: "M4.5 10.5 8.5 14 15.5 6",
+};
+type IconName = keyof typeof ICONS;
+
+function Icon(props: { name: IconName; size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.6;
+        cx.lineCap = cx.lineJoin = "round";
+        cx.stroke(new Path2D(ICONS[props.name]));
+      }}
+    />
+  );
+}
 
 function RollingTotal(props: { amount: number; size: number; line: number }) {
   const { size, line } = props;

@@ -18,6 +18,7 @@ import {
   type CanvasRenderingContext2D,
   createAnimatedValue,
   mount,
+  Path2D,
   reduceMotion,
   Scroll,
   type ScrollRef,
@@ -31,7 +32,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button } from "nsh/base";
-import { focusRing, Icon } from "./palette";
 
 const BAR = 60;
 const ROW = 48;
@@ -92,6 +92,7 @@ fn relit(c: vec3f, l: f32) -> vec3f {
 }
 
 // What is behind the whole glass: how light (0 makes it dark glass, 1 light), and how colorful.
+// The same for every pixel, yet worked out at each: a shader has no step that runs once a frame.
 fn surroundings() -> vec2f {
   let tall = height();
   var light = 0.0;
@@ -421,6 +422,28 @@ const PICTURES: { at: number; label: string; draw: Draw }[] = [
   { at: 4, label: "Picture: a house at night with the lamps lit", draw: night },
 ];
 
+/** Line icons in a box of 20 points. */
+const ICONS = {
+  "chevron-up": "M5 12.5 10 7.5 15 12.5",
+  "chevron-down": "M5 7.5 10 12.5 15 7.5",
+};
+type IconName = keyof typeof ICONS;
+
+function Icon(props: { name: IconName; size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.6;
+        cx.lineCap = cx.lineJoin = "round";
+        cx.stroke(new Path2D(ICONS[props.name]));
+      }}
+    />
+  );
+}
+
 /** Fills a phone from edge to edge and stands in the column of a wide window. */
 function Picture(props: { label: string; draw: Draw; height: number }) {
   const wide = () => windowSize().width > 640;
@@ -576,7 +599,7 @@ function App() {
               accessibilityState={{ expanded: open() }}
               onPress={() => settle(!open())}
               style={{ height: BAR, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 52, paddingRight: 16, borderRadius: 30, backgroundColor: PLAIN }}
-              focusVisibleStyle={focusRing()}
+              focusVisibleStyle={{ borderColor: "#a3a8b2", outlineStyle: "solid", outlineWidth: 3, outlineColor: "rgba(100,110,130,0.14)" }}
             >
               <Text style={{ flex: 1, fontSize: 16, fontWeight: "600", color: ON_GLASS, numberOfLines: 1 }}>{CHAPTERS[chapter()].title}</Text>
               <Text style={{ fontSize: 14, color: ON_GLASS }}>{left() ? `${left()} min left` : "Finished"}</Text>

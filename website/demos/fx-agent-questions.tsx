@@ -9,6 +9,7 @@
 
 import {
   announce,
+  Canvas,
   cleanup,
   computed,
   createAnimatedValue,
@@ -16,6 +17,7 @@ import {
   LayoutAnimation,
   type LayoutAnimationAnimation,
   mount,
+  Path2D,
   reduceMotion,
   Scroll,
   setColorScheme,
@@ -25,7 +27,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Input } from "nsh/base";
-import { Icon } from "./palette";
 
 const INK = "#25221c";
 const MUTED = "#6a6459";
@@ -34,6 +35,22 @@ const EDGE = "#e3ded3";
 const ACCENT = "#9c3d1a";
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9c3d1a]";
 const GLIDE: LayoutAnimationAnimation = { type: "bezier", bezier: [0.2, 0.7, 0.2, 1], duration: 220 };
+
+/** An arrow up, in a box of 20 points. */
+function ArrowUp(props: { size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 2;
+        cx.lineCap = cx.lineJoin = "round";
+        cx.stroke(new Path2D("M10 16V4M5 9 10 4 15 9"));
+      }}
+    />
+  );
+}
 
 /** Comes in with a short fade. The words that move in from elsewhere do not: they are seen all the way. */
 function Appear(props: { children: JSX.Element }) {
@@ -378,7 +395,7 @@ function App() {
               class={`size-10 items-center justify-center rounded-full transition-colors duration-100 ${sendable() ? "bg-[#25221c] hover:bg-[#3b372e] active:bg-black" : "bg-[#efeae0]"} ${FOCUS}`}
               style={{ cursor: sendable() ? "pointer" : "default" }}
             >
-              <Icon name="arrow-up" size={18} tint={sendable() ? "#ffffff" : "#8b8475"} weight={2} />
+              <ArrowUp size={18} tint={sendable() ? "#ffffff" : "#8b8475"} />
             </Button>
           </View>
         </View>

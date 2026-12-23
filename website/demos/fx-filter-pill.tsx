@@ -9,11 +9,13 @@
 
 import {
   announce,
+  Canvas,
   computed,
   createAnimatedValue,
   LayoutAnimation,
   type LayoutAnimationAnimation,
   mount,
+  Path2D,
   reduceMotion,
   Scroll,
   type ScrollRef,
@@ -24,7 +26,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Toggle } from "nsh/base";
-import { Icon } from "./palette";
 
 const INK = "#13242f";
 const MUTED = "#4d6270";
@@ -46,6 +47,22 @@ export interface FilterGroup {
   /** One at a time: another choice takes the place of the first. */
   single?: boolean;
   filters: Filter[];
+}
+
+/** A cross, in a box of 20 points. */
+function Cross(props: { size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.8;
+        cx.lineCap = cx.lineJoin = "round";
+        cx.stroke(new Path2D("M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5"));
+      }}
+    />
+  );
 }
 
 export function FilterChip(props: { filter: Filter; chosen: boolean; leaves: number; onToggle: () => void }) {
@@ -131,7 +148,7 @@ export function ResultBar(props: { count: number; noun: [one: string, many: stri
               style={{ height: 40, flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 13, paddingRight: 9, borderRadius: 14, backgroundColor: PART, pointerEvents: "none" }}
             >
               <Text style={{ fontSize: 15, lineHeight: 21, color: "#ffffff" }}>{filter().label}</Text>
-              <Icon name="close" size={14} weight={1.8} tint="#d5e6f0" />
+              <Cross size={14} tint="#d5e6f0" />
             </View>
           </Button>
         )}

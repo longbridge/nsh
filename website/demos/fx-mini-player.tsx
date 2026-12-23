@@ -12,9 +12,8 @@
 // `between`) and `settle`, which lets go of it; then the view that pans `y`, with
 // its two layers and the cover. The list behind it can be any page.
 
-import { type AnimatedNode, cleanup, createAnimatedValue, Easing, effect, type JSX, mount, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, windowSize } from "nsh";
+import { type AnimatedNode, Canvas, cleanup, createAnimatedValue, Easing, effect, type JSX, mount, Path2D, platform, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewStyle, windowSize } from "nsh";
 import { Button, Slider } from "nsh/base";
-import { focusRing, Icon, sliderFill, sliderLook } from "./palette";
 
 const PAGE = "#0e1016";
 const SURFACE = "#14171d";
@@ -134,6 +133,60 @@ const smoothstep = (from: number, to: number, v: number) => {
   return t * t * (3 - 2 * t);
 };
 
+/** Line icons in a box of 20 points. */
+const ICONS = {
+  play: "M6.5 4.5 15.5 10 6.5 15.5Z",
+  pause: "M5.5 4.5H8.5V15.5H5.5ZM11.5 4.5H14.5V15.5H11.5Z",
+  "chevron-down": "M5 7.5 10 12.5 15 7.5",
+  heart: "M10 16.5C3 11.5 3.2 4.8 7 4.8C8.6 4.8 9.5 5.8 10 7C10.5 5.8 11.4 4.8 13 4.8C16.8 4.8 17 11.5 10 16.5",
+};
+type IconName = keyof typeof ICONS;
+
+function Icon(props: { name: IconName; size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        if (props.name === "play" || props.name === "pause") {
+          cx.fillStyle = props.tint;
+          cx.fill(new Path2D(ICONS[props.name]));
+          return;
+        }
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.6;
+        cx.lineCap = cx.lineJoin = "round";
+        cx.stroke(new Path2D(ICONS[props.name]));
+      }}
+    />
+  );
+}
+
+/** The keyboard's focus. */
+const FOCUS: ViewStyle = { borderColor: "#5d636e", outlineStyle: "solid", outlineWidth: 3, outlineColor: "rgba(160,170,190,0.14)" };
+
+/** The parts of the position's slider: a thin rail and a round thumb, larger for a finger. */
+const THUMB_SIZE = platform.desktop ? 14 : 20;
+const SLIDER = {
+  trackClass: `justify-center cursor-pointer ${platform.desktop ? "h-5 px-[7px]" : "h-8 px-[10px]"}`,
+  indicatorClass: `rounded-full ${platform.desktop ? "h-1.5" : "h-2"}`,
+  indicatorStyle: { backgroundColor: "#33363c", boxShadow: "inset 0 0 0 1px #3d4046, inset 0 1px 1px rgba(0,0,0,0.25)" },
+  rangeClass: "rounded-full",
+  rangeStyle: { backgroundImage: "linear-gradient(180deg, #ced2da 0%, #bfc4cd 100%)", borderWidth: 1, borderColor: "#b4b9c3" },
+  thumbClass:
+    "rounded-full transition duration-150 motion-reduce:transition-none hover:brightness-105 active:brightness-95 " +
+    "focus-visible:outline-3 focus-visible:outline-[#5d636e]/50",
+  thumbStyle: {
+    width: THUMB_SIZE,
+    height: THUMB_SIZE,
+    borderWidth: 1,
+    borderColor: "#c6c9cf",
+    backgroundColor: "#dfe1e5",
+    backgroundImage: "linear-gradient(180deg, #eceef0 0%, #d6d9de 100%)",
+    boxShadow: "0 1px 2px rgba(0,0,0,0.4)",
+  },
+};
+
 /** Two triangles: the next track, or (`back`) the one before. */
 function Skip(props: { size: number; back?: boolean }) {
   return (
@@ -154,7 +207,7 @@ function Glyph(props: { label: string; size: number; onPress: () => void; childr
       style={{ width: props.size, height: props.size, borderRadius: props.size / 2, alignItems: "center", justifyContent: "center", transitionProperty: "transform, colors", transitionDuration: 140 }}
       hoverStyle={{ backgroundColor: "rgba(255,255,255,0.07)" }}
       activeStyle={{ scale: 0.94, backgroundColor: "rgba(255,255,255,0.12)" }}
-      focusVisibleStyle={focusRing()}
+      focusVisibleStyle={FOCUS}
     >
       {props.children}
     </Button>
@@ -172,17 +225,24 @@ function Playing(props: { playing: boolean }) {
   );
 }
 
-// What plays, kept here: the player is laid out again when the window changes.
-const track = signal(0);
-const before = signal(0);
-const way = signal(1);
-const playing = signal(true);
-const at = signal(38);
-const open = signal(false);
+/** What plays. `App` holds it: the player is made again when the window changes its size. */
+function createPlayback() {
+  return {
+    track: signal(0),
+    /** The track before, while the covers change, and the way they go. */
+    before: signal(0),
+    way: signal(1),
+    playing: signal(true),
+    /** In seconds. */
+    at: signal(38),
+    open: signal(false),
+    liked: signal<Record<number, boolean>>({ 0: true }),
+  };
+}
+type Playback = ReturnType<typeof createPlayback>;
 
-const liked = signal<Record<number, boolean>>({ 0: true });
-
-function Player(props: { width: number; height: number }) {
+function Player(props: { playback: Playback; width: number; height: number }) {
+  const { track, before, way, playing, at, open, liked } = props.playback;
   const W = props.width;
   const H = props.height;
   const DOWN = H - BAR - MARGIN;
@@ -263,7 +323,7 @@ function Player(props: { width: number; height: number }) {
                 style={{ flexDirection: "row", alignItems: "center", gap: 14, height: 72, paddingHorizontal: 8, borderRadius: 14 }}
                 hoverStyle={{ backgroundColor: "rgba(255,255,255,0.04)" }}
                 activeStyle={{ backgroundColor: "rgba(255,255,255,0.08)" }}
-                focusVisibleStyle={focusRing()}
+                focusVisibleStyle={FOCUS}
               >
                 <Shader source={COVER} uniforms={{ was: index(), now: index(), turn: 1, way: 1, radius: 9 }} style={{ width: 54, height: 54 }} />
                 <View style={{ flex: 1, gap: 2 }}>
@@ -338,7 +398,7 @@ function Player(props: { width: number; height: number }) {
               onPress={() => liked.set({ ...liked(), [track()]: !liked()[track()] })}
               style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" }}
               activeStyle={{ scale: 0.92 }}
-              focusVisibleStyle={focusRing()}
+              focusVisibleStyle={FOCUS}
             >
               <Icon name="heart" size={24} tint={liked()[track()] ? "#f0958c" : "rgba(255,255,255,0.6)"} />
             </Button>
@@ -350,8 +410,7 @@ function Player(props: { width: number; height: number }) {
                 max={song().length}
                 onChange={({ value }) => at.set(value as number)}
                 accessibilityLabel="Playback position"
-                rangeStyle={sliderFill(0, at() / song().length)}
-                {...sliderLook()}
+                {...SLIDER}
               />
             </View>
             <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
@@ -393,7 +452,7 @@ function Player(props: { width: number; height: number }) {
             accessibilityLabel={`Open Now Playing: ${song().title}, ${song().artist}`}
             onPress={() => settle(true)}
             style={{ flex: 1, height: BAR, borderRadius: 20 }}
-            focusVisibleStyle={focusRing()}
+            focusVisibleStyle={FOCUS}
           />
           <Glyph label={playing() ? "Pause" : "Play"} size={44} onPress={() => playing.set(!playing())}>
             {toggle(24)}
@@ -468,13 +527,14 @@ const full = () => windowSize().width < 520;
 
 function App() {
   setColorScheme("dark");
+  const playback = createPlayback();
   const width = () => (full() ? windowSize().width : 430);
   const height = () => (full() ? windowSize().height : Math.min(880, windowSize().height - 32));
   return (
     <View style={{ flex: 1, backgroundColor: PAGE, alignItems: "center", justifyContent: "center" }}>
       {/* Laid out in points: made again when the window's size changes. */}
       <Each of={[{ width: width(), height: height() }]} key={(size) => `${size.width}x${size.height}`}>
-        {(size) => <Player width={size().width} height={size().height} />}
+        {(size) => <Player playback={playback} width={size().width} height={size().height} />}
       </Each>
     </View>
   );

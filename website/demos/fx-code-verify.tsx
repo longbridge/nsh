@@ -12,6 +12,7 @@ import {
   cleanup,
   createAnimatedValue,
   effect,
+  Image,
   type JSX,
   mount,
   reduceMotion,
@@ -25,7 +26,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Input } from "nsh/base";
-import { CheckMark } from "./palette";
 
 const INK = "#16222e";
 const MUTED = "#566473";
@@ -78,6 +78,11 @@ interface Place {
   shown: boolean;
   wrong: boolean;
 }
+
+/** A check mark, white. */
+const CHECK = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M4.5 10.5 8.5 14 15.5 6" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+)}`;
 
 export function CodeStrip(props: CodeStripProps) {
   const last = props.length - 1;
@@ -291,7 +296,7 @@ export function CodeStrip(props: CodeStripProps) {
           <View
             style={{ flexDirection: "row", alignItems: "center", gap: 9, opacity: cover() === "open" ? 1 : 0, ...change("opacity", cover() === "open" ? 140 : 60, cover() === "open" ? 110 : 0) }}
           >
-            <CheckMark size={22} tint="#ffffff" weight={2.2} />
+            <Image src={CHECK} style={{ pointerEvents: "none", width: 22, height: 22, tintColor: "#ffffff" }} />
             <Text style={{ fontSize: 18, lineHeight: 26, fontWeight: "600", color: "#ffffff" }}>{props.done}</Text>
           </View>
         </View>
@@ -438,6 +443,7 @@ function Handover() {
 
   /** Which answer is waited for: changing the code drops the last. */
   let asked = 0;
+  cleanup(() => ++asked);
   const verify = async (value: string) => {
     const mine = ++asked;
     state.set("checking");

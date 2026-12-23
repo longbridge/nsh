@@ -7,9 +7,8 @@
 // What to take: `rest`, which says where the edge comes to lie, with the widths above
 // it; `Row` and `Mark`; and the `ResizablePanelGroup` in `App`.
 
-import { cleanup, computed, keymap, LayoutAnimation, mount, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
+import { Canvas, cleanup, computed, keymap, LayoutAnimation, mount, Path2D, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
 import { Button, Input, ResizablePanel, ResizablePanelGroup, Tooltip } from "nsh/base";
-import { Icon } from "./palette";
 
 const INK = "#231c2e";
 const MUTED = "#675e73";
@@ -28,6 +27,28 @@ const TIMES = 248;
 const HALFWAY = 150;
 /** What one press of an arrow key on the edge moves it by. */
 const KEY_STEP = 10;
+
+/** Line icons in a box of 20 points. */
+const ICONS = {
+  "arrow-up": "M10 16V4M5 9 10 4 15 9",
+  sidebar: "M6 4H14A3 3 0 0 1 17 7V13A3 3 0 0 1 14 16H6A3 3 0 0 1 3 13V7A3 3 0 0 1 6 4ZM8 4V16",
+};
+type IconName = keyof typeof ICONS;
+
+function Icon(props: { name: IconName; size: number; tint: string; weight?: number }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = props.weight ?? 1.6;
+        cx.lineCap = cx.lineJoin = "round";
+        cx.stroke(new Path2D(ICONS[props.name]));
+      }}
+    />
+  );
+}
 
 /** Where an edge let go at `to` comes to rest, having started from `from`. */
 function rest(from: number, to: number, last: number, most: number): number {
@@ -182,12 +203,15 @@ function App() {
   };
   const reopened = () => (phone() ? most() : Math.min(open(), most()));
   const toggle = (animated: boolean) => settle(width() === RAIL ? reopened() : RAIL, animated);
+  let soon: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(soon));
   const letGo = (size: number) => {
     let to = rest(width(), size, reopened(), most());
     if (phone() && to > RAIL) to = most();
     // First where the finger left it, so that going back to the same width is a change too.
     width.set(size);
-    setTimeout(() => settle(to, Math.abs(to - size) > 1), 0);
+    clearTimeout(soon);
+    soon = setTimeout(() => settle(to, Math.abs(to - size) > 1), 0);
   };
   cleanup(keymap.bind("mod+b", () => toggle(false)));
 

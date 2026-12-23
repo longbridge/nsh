@@ -11,7 +11,7 @@
 //
 // What to take: `Orders` takes the orders as a prop. `summary` and `answer`
 // turn a range into figures and words.
-import { Canvas, mount, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
+import { Canvas, cleanup, mount, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
 import { Button, Slider, type SliderRef } from "nsh/base";
 
 const INK = "#24272b";
@@ -162,6 +162,7 @@ function Orders(props: { orders: Order[] }) {
   /** Orders on their way back to the chart: they stay in sight until they are there. */
   const returning = signal<Set<number>>(new Set());
   let trip = 0;
+  cleanup(() => ++trip);
   let slider!: SliderRef;
 
   const pick = (from: number, to: number) => {

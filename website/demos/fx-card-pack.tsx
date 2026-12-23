@@ -20,9 +20,8 @@
 //   `WALL`, `PACK` and `STRIP`. `drawPack` is its print.
 // - the whole of it: `PackOpening`, which is given the players and the packs.
 
-import { Animated, Canvas, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type AnimatedNode, type AnimatedValue, type CanvasRenderingContext2D, type PanEvent, type ViewRef, type ViewStyle } from "nsh";
+import { Animated, type AnimatedNode, type AnimatedValue, Canvas, type CanvasRenderingContext2D, cleanup, createAnimatedValue, Easing, effect, mount, type PanEvent, platform, reduceMotion, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type ViewRef, type ViewStyle } from "nsh";
 import { Button } from "nsh/base";
-import { button, buttonText } from "./palette";
 
 // ---- Shaders ---------------------------------------------------------------
 
@@ -1894,7 +1893,6 @@ function drawPack(cx: Pen, w: number) {
 
 // ---- Things on the mat -----------------------------------------------------
 
-const BUTTON = { height: 36, paddingHorizontal: 16 } as const;
 const LAYER = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 } as const;
 const LAMP: [number, number] = [-0.40, -0.80];
 const COUNT = 5;
@@ -2046,6 +2044,8 @@ function createPack(wide: () => number) {
   // Torn film stays torn: the furthest the finger has been. What is left of the
   // way there is held between this and 0.
   const memory = createAnimatedValue(-1_000_000);
+  let forgetting: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(forgetting));
   const furthest = finger.sub(finger.diffClamp(memory, 0));
   const guide = createAnimatedValue(0);
   const cue = createAnimatedValue(0);
@@ -2075,7 +2075,8 @@ function createPack(wide: () => number) {
       torn = 0;
       // Forget how far the last one was torn.
       memory.set(0);
-      setTimeout(() => memory.set(-1_000_000), 80);
+      clearTimeout(forgetting);
+      forgetting = setTimeout(() => memory.set(-1_000_000), 80);
     },
     /** The finger comes down `x` points from the pack's left edge. */
     grab: (x: number) => (grabbed = x),
@@ -2307,6 +2308,43 @@ function StackTop(props: {
   );
 }
 
+/** A quiet button on the mat. */
+function MatButton(props: { label: string; disabled?: boolean; onPress: () => void }) {
+  return (
+    <Button
+      disabled={props.disabled}
+      onPress={props.onPress}
+      hitSlop={platform.desktop ? 0 : 2}
+      style={{
+        height: 36,
+        paddingHorizontal: 16,
+        borderRadius: 7,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: "#454952",
+        backgroundColor: "#2c2f36",
+        backgroundImage: "linear-gradient(180deg, #32353c 0%, #2c2f36 100%)",
+        boxShadow: "0 1px 0 rgba(0,0,0,0.35)",
+        alignItems: "center",
+        justifyContent: "center",
+        transitionProperty: "background-color, border-color, box-shadow, opacity, transform",
+        transitionDuration: 150,
+        transitionTimingFunction: "ease-out",
+      }}
+      hoverStyle={props.disabled ? undefined : { borderColor: "#4f535d", backgroundColor: "#32353c", backgroundImage: "linear-gradient(180deg, #383b43 0%, #32353c 100%)" }}
+      activeStyle={
+        props.disabled
+          ? undefined
+          : { borderColor: "#3f434b", backgroundColor: "#292c32", backgroundImage: "linear-gradient(180deg, #292c32 0%, #292c32 100%)", boxShadow: "none", scale: reduceMotion() ? 1 : 0.97 }
+      }
+      disabledStyle={{ opacity: 0.5 }}
+      focusVisibleStyle={{ borderColor: "#5d636e", outlineStyle: "solid", outlineWidth: 3, outlineColor: "rgba(160,170,190,0.14)" }}
+    >
+      <Text style={{ fontSize: 14, fontWeight: "500", color: "#eeeff1" }}>{props.label}</Text>
+    </Button>
+  );
+}
+
 /** Over a card in the hand: a drag turns it, the pointer tips it a little. */
 function InHand(props: {
   card: CardMotion;
@@ -2384,6 +2422,7 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
   };
   /** Changes with each pack, so what still runs for the last one stops. */
   let run = 0;
+  cleanup(() => ++run);
 
   // ---- Sizes and places, from the middle of the stage ----
 
@@ -2692,7 +2731,10 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
       old.spin.timing(to.spin, { duration: time, easing: SLOW });
       old.lift.timing(lying * board, { duration: time, easing: SLOW });
       old.rests.timing(Math.max(0, lying * board - 0.5), { duration: time });
-      setTimeout(() => orders.update((all) => all.map((z, n) => (n === lying && picked() !== lying ? 4 + lying : z))), time);
+      const mine = run;
+      setTimeout(() => {
+        if (mine === run && picked() !== lying) orders.update((all) => all.map((z, n) => (n === lying ? 4 + lying : z)));
+      }, time);
       if (lying === i) return;
     }
     picked.set(i);
@@ -2975,19 +3017,11 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
 
       <Text style={{ pointerEvents: "none", position: "absolute", left: 20, right: 20, top: hintTop(), fontSize: 15, lineHeight: 20, color: "#d6d9e0", textAlign: "center", opacity: hintShown }}>{hint() && HINTS[hint() as keyof typeof HINTS]}</Text>
       <View style={{ pointerEvents: "box-none", position: "absolute", right: 16, bottom: 14, flexDirection: "row", gap: 8 }}>
-        {step() === "last" && (
-          <Button onPress={turnOver} {...button("secondary", { style: BUTTON })}>
-            <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Turn over</Text>
-          </Button>
-        )}
+        {step() === "last" && <MatButton label="Turn over" onPress={turnOver} />}
         {step() === "last" ? (
-          <Button onPress={() => (another(), main?.focus())} {...button("secondary", { style: BUTTON })}>
-            <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Open another</Text>
-          </Button>
+          <MatButton label="Open another" onPress={() => (another(), main?.focus())} />
         ) : (
-          <Button disabled={step() === "busy"} onPress={() => (skip(), main?.focus())} {...button("secondary", { style: BUTTON, disabled: () => step() === "busy" })}>
-            <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Skip</Text>
-          </Button>
+          <MatButton label="Skip" disabled={step() === "busy"} onPress={() => (skip(), main?.focus())} />
         )}
       </View>
     </View>

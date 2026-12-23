@@ -9,9 +9,8 @@
 // What to take: `createSending` is the job and its limits. `Block` draws a
 // picture and a height, from animated values; the finger, the slider and the
 // button all move the same height.
-import { announce, type AnimatedValue, createAnimatedValue, cleanup, Easing, effect, Image, mount, Picker, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, windowSize } from "nsh";
+import { type AnimatedValue, announce, cleanup, createAnimatedValue, Easing, effect, Image, mount, Picker, platform, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, windowSize } from "nsh";
 import { Button, Slider } from "nsh/base";
-import { desktop } from "./palette";
 
 // ---- The picture that is there at first ------------------------------------
 
@@ -504,14 +503,14 @@ function App() {
                       accessibilityState={{ checked: place() === to() }}
                       accessibilityLabel={`${to().name}, up to ${to().limit} MB`}
                       focusVisibleStyle={FOCUS}
-                      style={{ height: desktop ? 32 : 40, paddingHorizontal: 12, borderRadius: 8, justifyContent: "center", backgroundColor: place() === to() ? "#ffffff" : "#ffffff00", transitionProperty: "colors", transitionDuration: 130 }}
+                      style={{ height: platform.desktop ? 32 : 40, paddingHorizontal: 12, borderRadius: 8, justifyContent: "center", backgroundColor: place() === to() ? "#ffffff" : "#ffffff00", transitionProperty: "colors", transitionDuration: 130 }}
                     >
                       <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: place() === to() ? INK : MUTED }}>{to().name}</Text>
                     </Button>
                   )}
                 </Each>
               </View>
-              <Button onPress={main().onPress} hoverStyle={{ backgroundColor: main().solid ? "#2b6055" : "#dad6cc" }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS} style={{ height: desktop ? 38 : 46, minWidth: 116, paddingHorizontal: 16, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: main().solid ? GREEN : FIELD, transitionProperty: "colors, transform", transitionDuration: 130 }}>
+              <Button onPress={main().onPress} hoverStyle={{ backgroundColor: main().solid ? "#2b6055" : "#dad6cc" }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS} style={{ height: platform.desktop ? 38 : 46, minWidth: 116, paddingHorizontal: 16, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: main().solid ? GREEN : FIELD, transitionProperty: "colors, transform", transitionDuration: 130 }}>
                 <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "500", color: main().solid ? "#ffffff" : INK }}>{main().label}</Text>
               </Button>
             </View>
