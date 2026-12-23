@@ -1813,7 +1813,7 @@ pub(crate) fn filters_changed(view: &NshView) {
 
 /// Starts the view's pending loads once it has a size, or loads a larger
 /// size when it grew past the one shown (called whenever its decoration
-/// is applied).
+/// is applied, and when its window's density changes).
 pub(crate) fn resume(view: &NshView) {
     let (key, pending, sized) = {
         let s = view.state();
