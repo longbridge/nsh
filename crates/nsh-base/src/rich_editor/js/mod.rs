@@ -561,8 +561,9 @@ impl RichEditorSession {
     }
 
     /// Runs `command` (`toggleMark("bold")`, `chain([...])`): whether it
-    /// applied. Its transaction goes through `dispatchTransaction` when one
-    /// is set.
+    /// applied. It did not when a plugin refuses its transaction (the
+    /// character limit). Its transaction goes through `dispatchTransaction`
+    /// when one is set, and the answer is then the command's own.
     /// Throws a `TypeError` for a command the editor does not know.
     pub(crate) fn run(this: Instance<Self>, command: RichCommand) -> Result<bool, JsError> {
         let command = this.with(|e| e.command(&command))?;
