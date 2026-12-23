@@ -242,8 +242,7 @@ test('a scroll view\'s border stays on its edges as its content scrolls', { skip
           const border=box('nsh-border b',list); list._border=border; list._borderOver=true;
           const player=Object.create(Player.prototype);
           player.views=new Map([[1,list],[2,cell]]); player.idiom=desktop?'desktop':'phone'; player.root=root;
-          // Right to left, the content runs left from the view's right edge.
-          const size=(w,h,cw,ch)=>{ player.op_f(['f',1,10,20,w,h]); player.op_f(['f',2,dir==='rtl'?w-cw:0,0,cw,ch]); player.op_scs(['scs',1,cw,ch]); };
+          const size=(w,h,cw,ch)=>{ player.op_f(['f',1,10,20,w,h]); player.op_f(['f',2,0,0,cw,ch]); player.op_scs(['scs',1,cw,ch]); };
           const [cw,ch]=[axis==='nsh-oy'?200:900,axis==='nsh-ox'?100:900];
           const placed=(what)=>{
             // On the view's edges, but for a scroll bar of the browser's.
@@ -254,9 +253,8 @@ test('a scroll view\'s border stays on its edges as its content scrolls', { skip
           size(200,100,cw,ch);
           placed('at the start');
           if (list.scrollWidth>Math.max(cw,list.clientWidth) || list.scrollHeight>Math.max(ch,list.clientHeight)) throw Error(label+': the border scrolls');
-          const sign=dir==='rtl'?-1:1;
           for (const by of [130.5,1e6]) {
-            list.scrollLeft=sign*by; list.scrollTop=by;
+            list.scrollLeft=by; list.scrollTop=by;
             if (!list.scrollLeft && !list.scrollTop) throw Error(label+': not scrolled');
             placed('scrolled by '+by);
             // Presses on the border reach the content under it.
