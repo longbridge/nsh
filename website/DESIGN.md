@@ -135,6 +135,69 @@ The values below are the dark theme's.
   seven glass arches, rendered with NSH's own `<Shader>` on a soft grey-green
   wash, with the name, slogan and platforms in Figtree.
 
+## The mark
+
+The next version of the mark, where the design language starts.
+The site, the favicon and the brand page still wear the mark described under
+"Colour"; they change together, in one rollout. The files are in `design/`,
+which the build does not publish: open `design/index.html` in a browser to see
+the marks drawn by their source, `design/mark.js`.
+
+- **Shape.** The logo's own silhouette, unchanged: one unbroken glass arch
+  over a bead. In the logo the arch is never cut, coloured in parts or
+  filled with objects.
+- **Light comes from the upper left**, everywhere. The left shoulder is the
+  brightest place, the right leg the deepest; highlights sit only at the
+  upper left, are gradients rather than flat white, and stop short of the
+  outline, which stays clean and closed.
+- **On light** (`design/nsh-mark-light.png`): a fresh green glass arch and a
+  black glass bead. Pale green light falls through the arch onto the ground,
+  short and close, so the mark stays centred; the bead's own shadow is a
+  neutral grey. No dark or grey shadow around the arch.
+- **On dark** (`design/nsh-mark-dark.png`): the arch is solid, in a deeper,
+  richer green, with no cast light; the bead is white glass that lets a
+  little of the ground through.
+- **The bead contrasts with the arch**, in the logo, in lightness, never in another hue and
+  never in the arch's green. What it reflects is the arch, seen from the
+  light's side and blurred, fading out to the right. Two things it must not
+  become: an eye (a closed ring around a dark core) or a dent (a dark middle
+  in the white bead, which should look raised).
+- **Small sizes and one colour.** Below about 24px glass turns to noise, so
+  `design/nsh-icon-light.svg`, `-dark.svg` and `-auto.svg` keep the shape,
+  one green gradient and a flat bead; `design/nsh-mono.svg` is the shape in
+  `currentColor`. These four are drafts.
+
+Two glass materials (`design/glass-materials.png`), for surfaces and
+illustrations, not for the logo. They are glass first: even all the way
+through and in their own colour, without green in the arch or the bead.
+
+- **Clear**: the body is transparent and shows only the ground behind it; a
+  neutral wall and its lines of light carry the shape.
+- **White**: white throughout, with a faint cool wall. Its bead is white too
+  and mirrors a white arch.
+
+Variants (`design/mark-variants.png`) say something the logo does not, with
+the same glass, light and proportions. They never stand in for the logo:
+
+- **Progress**: the brand's green light inside a stretch of clear glass. It is
+  light, not paint: the glass keeps its wall, lines and highlights unbroken,
+  and the light is strongest in the middle of the tube and thins out slowly
+  toward the wall and along the arch.
+- **Not an alert.** A stretch of red light in clear glass looks like blood in
+  a tube. Alerts use the status colours in their own components.
+- **Colours** (`design/mark-colours.png`): red, yellow, blue, sky and violet,
+  beside the brand's green. The whole arch is one colour, clear and bright,
+  never dark or muddy. The values are `COLOURS` in `design/mark.js`.
+- **Rainbow**: for many-coloured moments. The colours follow the rainbow's
+  order along the arch and blend into each other; there are no blocks, seams
+  or dividers.
+- In the colours and the rainbow the bead is plain white glass, on light and
+  dark alike, with no colour reflected in it: the arch has colour enough.
+- **Mascot**: the bead becomes two eyes, large black glass pupils with a
+  bright highlight and a small second one. Enough white shows, as a crescent
+  on one side, to read as eyes, and no more, or they stare. Both look the
+  same way.
+
 ## Controls
 
 Every control is a component of `src/components/ui/`, after shadcn/ui:
