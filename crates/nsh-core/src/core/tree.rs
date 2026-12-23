@@ -1146,6 +1146,7 @@ impl<M: TextEngine> Core<M> {
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
         }
+        self.hide_cut_text(id);
         // So does its drag preview; a drag of it ends.
         if !self.drag.is_idle() || self.nodes[key as usize].events.contains(EventKind::Drop) {
             self.drag_released(id);

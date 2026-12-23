@@ -5,6 +5,7 @@ mod commit;
 mod components;
 mod config;
 mod cull;
+mod cut_text;
 mod drag;
 mod edge_pin;
 mod focus;
@@ -1295,7 +1296,8 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        if self.overlay_watched != 0 || self.drag_source {
+        // A text that can be cut only hears the pointer.
+        if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
             events.set(EventKind::Touch, true);
         }
         // The core raises a drag's events itself (`drag.rs`).
@@ -1311,7 +1313,7 @@ impl Node {
             }
         }
         // A disabled view still shows its hint, as the desktops' do.
-        if self.overlay_watched & overlay::watch::HINT != 0 {
+        if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
         }

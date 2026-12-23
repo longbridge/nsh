@@ -432,6 +432,7 @@ impl<M: TextEngine> Core<M> {
                 span.style = scaled(span.style, multiplier);
             }
         }
+        self.watch_cut(key, &text);
         let layout = self.nodes[key as usize]
             .layout
             .expect("text block has layout");

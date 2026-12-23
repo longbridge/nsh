@@ -868,7 +868,8 @@ impl<M: TextEngine> Core<M> {
 
     /// The text of node `id` and the nodes inside it, in tree order
     /// ([`crate::element::ElementRef::text_content`]): what `display:
-    /// none` hides is left out; empty when it is not in the tree.
+    /// none` hides is left out, as is the hint a cut text shows itself in;
+    /// empty when it is not in the tree.
     pub(super) fn text_content(&self, id: NodeId) -> String {
         let mut text = String::new();
         let Ok(key) = self.key(id) else {
@@ -877,7 +878,9 @@ impl<M: TextEngine> Core<M> {
         let mut stack = vec![key];
         while let Some(k) = stack.pop() {
             let node = &self.nodes[k as usize];
-            if node.layout.is_some_and(|l| self.layout.displays_none(l)) {
+            if node.layout.is_some_and(|l| self.layout.displays_none(l))
+                || self.is_cut_text_overlay(node.id)
+            {
                 continue;
             }
             if node.kind == Kind::RawText {
