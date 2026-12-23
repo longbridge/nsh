@@ -278,20 +278,17 @@ final class Mounter {
     int touchListeners;
     /** One per root view (the surface, modals). */
     final java.util.ArrayList<TouchTracker> touchTrackers = new java.util.ArrayList<>();
-    /** The text with a selection (one at a time, as in TextView). */
-    TextBox selectedText;
-    /** The selectable view with a selection (one per surface, a text's or an area's). */
+    /** The selectable view with a selection, a lone selectable text included (one per surface, as in TextView). */
     SelectableView selectedArea;
 
     /** Whether a text or a selectable view holds a selection (back ends it first). */
     boolean hasSelection() {
-        return selectedText != null || selectedArea != null;
+        return selectedArea != null;
     }
 
     /** Ctrl+C and Ctrl+A on the selection: its toolbar's items, whose shortcuts a floating toolbar never hears. */
     boolean selectionShortcut(android.view.KeyEvent e) {
-        android.view.ActionMode mode = selectedArea != null ? selectedArea.mode
-                : selectedText != null ? selectedText.mode : null;
+        android.view.ActionMode mode = selectedArea != null ? selectedArea.mode : null;
         if (mode == null || e.getAction() != android.view.KeyEvent.ACTION_DOWN) return false;
         android.view.Menu menu = mode.getMenu();
         menu.setQwertyMode(true);
@@ -302,10 +299,6 @@ final class Mounter {
     private boolean endSelection() {
         if (selectedArea != null) {
             selectedArea.clear();
-            return true;
-        }
-        if (selectedText != null) {
-            selectedText.clearSelection();
             return true;
         }
         return false;
@@ -358,8 +351,7 @@ final class Mounter {
     /** A finger went down at the screen point: a tap away from the selection will end it ({@link #touchUp}). */
     void touchDown(float rawX, float rawY) {
         letGlassGo();
-        tapEndsSelection = (selectedText != null && !selectedText.selectionContains(rawX, rawY))
-                || (selectedArea != null && !selectedArea.selectionContains(rawX, rawY));
+        tapEndsSelection = selectedArea != null && !selectedArea.selectionContains(rawX, rawY);
         tapX = rawX;
         tapY = rawY;
     }
@@ -378,7 +370,6 @@ final class Mounter {
         if (!tapEndsSelection) return;
         tapEndsSelection = false;
         if (!tap) return;
-        if (selectedText != null) selectedText.clearSelection();
         if (selectedArea != null) selectedArea.clear();
     }
 
