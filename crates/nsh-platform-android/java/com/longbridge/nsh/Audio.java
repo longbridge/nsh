@@ -476,6 +476,7 @@ final class Audio {
         boolean pausedByFocus;
         AudioFocusRequest focusRequest;
         boolean hasFocus;
+        final NoisyAudio noisy = new NoisyAudio(mounter.context, this::pause);
 
         final Runnable ticker = new Runnable() {
             @Override
@@ -496,6 +497,11 @@ final class Audio {
 
         boolean http() {
             return src.startsWith("http://") || src.startsWith("https://");
+        }
+
+        void setPlaying(boolean playing) {
+            this.playing = playing;
+            noisy.heard(playing && volume > 0);
         }
 
         /** The duration, or -1 for a live stream. */
@@ -526,7 +532,7 @@ final class Audio {
             if (failed || closed) return;
             failed = true;
             wantsPlay = false;
-            playing = false;
+            setPlaying(false);
             handler.removeCallbacks(ticker);
             releasePlayer();
             abandonFocus();
@@ -577,7 +583,7 @@ final class Audio {
             });
             p.setOnCompletionListener(m -> {
                 if (m != mp || looped) return;
-                playing = false;
+                setPlaying(false);
                 atEnd = true;
                 handler.removeCallbacks(ticker);
                 int duration = duration();
@@ -640,7 +646,7 @@ final class Audio {
                 wantsPlay = false;
                 requestFocus();
                 mp.start();
-                playing = true;
+                setPlaying(true);
             } catch (IllegalStateException e) {
                 fail(String.valueOf(e.getMessage()));
                 return;
@@ -685,7 +691,7 @@ final class Audio {
                     Log.w(TAG, "player " + id + " did not pause", e);
                 }
             }
-            playing = false;
+            setPlaying(false);
             handler.removeCallbacks(ticker);
             if (!keepFocus) abandonFocus();
             if (was) report(id, "paused");
@@ -711,6 +717,7 @@ final class Audio {
             this.volume = volume;
             this.rate = rate;
             this.looped = looped;
+            setPlaying(playing);
             apply();
             applyRate();
         }
@@ -719,7 +726,7 @@ final class Audio {
             if (closed) return;
             closed = true;
             wantsPlay = false;
-            playing = false;
+            setPlaying(false);
             handler.removeCallbacks(ticker);
             releasePlayer();
             abandonFocus();

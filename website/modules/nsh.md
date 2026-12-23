@@ -2719,6 +2719,9 @@ audio element (sound starts after the user's first gesture on the page). Check `
 and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_player` of `nsh_core::prelude`; TSX
 imports `Sound` and `AudioPlayer` from `nsh`.
 
+On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
+`"paused"`, and `play()` goes on.
+
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
 ```

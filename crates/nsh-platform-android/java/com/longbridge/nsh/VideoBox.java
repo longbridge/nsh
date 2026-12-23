@@ -54,6 +54,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     /** Audio focus while a `playback` video plays (`updateFocus`). */
     private AudioFocusRequest focusRequest;
     private boolean hasFocus;
+    /** Pauses it, as the controller does, when its sound would move to the speaker. */
+    private final NoisyAudio noisy;
     private int videoWidth, videoHeight;
     private MediaController controller;
     private final Runnable progress = this::progress;
@@ -61,6 +63,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     VideoBox(Context context, Mounter mounter, NshView host, int id) {
         super(context, mounter, id, new TextureView(context));
         this.host = host;
+        noisy = new NoisyAudio(context, this::pause);
         texture = (TextureView) widget;
         texture.setSurfaceTextureListener(this);
         poster = new ImageView(context);
@@ -351,7 +354,9 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
      */
     private void updateFocus() {
         MediaPlayer p = player;
-        boolean wanted = audioSession == 1 && p != null && prepared && p.isPlaying();
+        boolean playing = p != null && prepared && p.isPlaying();
+        noisy.heard(playing && !muted && volume > 0);
+        boolean wanted = audioSession == 1 && playing;
         if (wanted == hasFocus) return;
         AudioManager manager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
         if (manager == null) return;
@@ -376,6 +381,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             if (p != null && prepared && !paused && !p.isPlaying()) {
                 p.start();
                 applySpeed(p);
+                updateFocus();
             }
         } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
             // Gone for good: paused as by the controller, until the
