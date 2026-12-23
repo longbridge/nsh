@@ -331,6 +331,41 @@ pub(crate) fn note_focus_origin(open: impl Fn() -> bool + 'static, trigger: Elem
     });
 }
 
+/// Whether a popup or sheet closing gives the keyboard focus back to its
+/// trigger. Always on the desktops. On a touch screen only when a hardware
+/// keyboard gave the last input: its focus would otherwise be gone with the
+/// view it was on, and its next key would start over at the first stop on
+/// screen, while a finger's press asks for no focus on the trigger.
+pub(crate) fn gives_focus_back() -> bool {
+    is_desktop() || untracked(input_modality) == Some(nsh_core::platform::InputModality::Keyboard)
+}
+
+/// [`PopupPresence::focus_back_on_close`] for `surface`, a popup's or a
+/// sheet's part.
+pub(crate) fn focus_back_on_close(
+    surface: ElementRef,
+    open: impl Fn() -> bool + 'static,
+    back: impl Fn(bool) + 'static,
+) {
+    let inside = stored(false);
+    surface.on_focus_in(move || {
+        inside.replace(true);
+    });
+    surface.on_focus_out(move || {
+        inside.replace(false);
+    });
+    let was = stored(false);
+    effect(move || {
+        let now = open();
+        // Not cleared here: the focus watch says when the focus leaves,
+        // the part's removal on close included.
+        if was.replace(now) && !now {
+            let inside = inside.get();
+            untracked(|| back(inside));
+        }
+    });
+}
+
 /// A popup's presence (`Popover`'s, `HoverCard`'s, a desktop menu's and
 /// its submenus', `Tooltip`'s, a desktop dropdown's), as a toast's `transitionStatus` and Base UI's
 /// `data-starting-style` / `data-ending-style`: opened, it is mounted with
@@ -496,23 +531,7 @@ impl PopupPresence {
         open: impl Fn() -> bool + 'static,
         back: impl Fn(bool) + 'static,
     ) {
-        let inside = stored(false);
-        self.popup.on_focus_in(move || {
-            inside.replace(true);
-        });
-        self.popup.on_focus_out(move || {
-            inside.replace(false);
-        });
-        let was = stored(false);
-        effect(move || {
-            let now = open();
-            // Not cleared here: the focus watch says when the focus leaves,
-            // the popup part's removal on close included.
-            if was.replace(now) && !now {
-                let inside = inside.get();
-                untracked(|| back(inside));
-            }
-        });
+        focus_back_on_close(self.popup, open, back);
     }
 
     /// Makes `overlay` its popup part: the ref its exit waits for, its
@@ -1046,11 +1065,11 @@ fn presented(
     // The keyboard focus goes back as the popup closes, not once it is
     // gone: on its way out it takes no presses, nor keys. Only a popup
     // that was made: one closed before the trigger's first layout never
-    // took the focus, so it has none to give back. A sheet on the desktops
-    // (the app's `presentation`) gives it back too, for a keyboard user;
-    // on a touch screen a sheet leaves it, as it always did.
+    // took the focus, so it has none to give back. A sheet gives it back
+    // too, for a keyboard user; on a touch screen it leaves it after a
+    // finger's press ([`gives_focus_back`]).
     let panel = element_ref();
-    if !sheet || is_desktop() {
+    {
         let open = presence.open.clone();
         let back = presence.back.clone();
         let made = stored(false);
@@ -1060,7 +1079,7 @@ fn presented(
                 if (sheet && motion.shown.get()) || (!sheet && popup.mounted()) {
                     made.replace(true);
                 }
-            } else if made.replace(false) {
+            } else if made.replace(false) && (!sheet || gives_focus_back()) {
                 untracked(|| back(from));
             }
         });
