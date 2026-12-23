@@ -40,6 +40,22 @@ function App() {
       <View style={{ ...box(0, 300, 200, 70), clipPath: "inset(0 0 0 70% round 8px)" }}>
         <Text>Clipped</Text>
       </View>
+      {/* Two under a cover: an `evenodd` polygon leaves a hole in it over
+          the first. */}
+      <View style={box(10, 520, 80, 44)} onPress={() => pressed.set("hole")}>
+        <Text>Hole</Text>
+      </View>
+      <View style={box(110, 520, 80, 44)} onPress={() => pressed.set("solid")}>
+        <Text>Solid</Text>
+      </View>
+      <View
+        style={{
+          ...box(0, 500, 200, 84),
+          clipPath: "polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, 8px 8px, calc(50% - 4px) 8px, calc(50% - 4px) calc(100% - 8px), 8px calc(100% - 8px), 8px 8px)",
+        }}
+      >
+        <Text>Scrim</Text>
+      </View>
       {/* A wide target whose middle the overlay below covers: a press at a
           position reaches the part of it nothing covers. */}
       <View

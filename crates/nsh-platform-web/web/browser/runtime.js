@@ -118,7 +118,7 @@ export function createBrowserHost(player) {
       const active = () => running;
       const call = (op, args) => {
         if (!active()) throw new Error("the app was disposed");
-        return values.boundary(() => values.with([args], ([id]) => values.result(player.wasm.nsh_browser_call(op, id))), values.trace);
+        return values.boundary(() => values.with(args, ids => values.result(player.wasm.nsh_browser_call(op, ...ids))), values.trace);
       };
       const requestPump = () => { if (active()) player.requestPump(); };
       const report = error => { try { player.showError(error?.stack ?? String(error)); } catch { console.error(error); } };

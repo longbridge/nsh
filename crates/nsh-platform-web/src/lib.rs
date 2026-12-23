@@ -43,6 +43,8 @@ mod gpu;
 mod net;
 mod shader;
 mod storage;
+#[cfg(test)]
+mod test_log;
 mod text;
 mod websocket;
 

@@ -3407,6 +3407,145 @@ fn retag_in_place_preserves_order_and_avoids_shifts() {
     assert!(c.nodes[k3 as usize].layout.is_none());
 }
 
+/// What the first commit mounts and reports for node 3 in a row, a `tag`:
+/// made one, or a view that becomes one in the same batch. `rare`: it has
+/// set one of the properties few nodes set before. `rtl`: the row lays out
+/// from right to left.
+fn mounted_as(tag: Tag, retagged: bool, rare: bool, rtl: bool) -> (Vec<String>, String) {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        web_views: false,
+        ..Default::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("height", StyleValue::Number(50.0)),
+                    (
+                        "direction",
+                        StyleValue::Str(if rtl { "rtl" } else { "ltr" }),
+                    ),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: if retagged { Tag::View } else { tag },
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    if rare {
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 3,
+                prop: Prop::ParentCorners(true),
+            }],
+        );
+    }
+    let key = c.key(3).unwrap() as usize;
+    assert_eq!(retagged && !rare, retagged && c.nodes[key].rare.is_none());
+    if retagged {
+        assert!(c.retag(3, tag));
+        c.end_retags();
+    }
+    if shader_role(tag).is_some() {
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 3,
+                prop: Prop::ShaderSource(Some(
+                    "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }".into(),
+                )),
+            }],
+        );
+    }
+    let mut items: Vec<String> = c
+        .commit()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| match item {
+            // Each source set has a revision of its own.
+            MountItem::Shader {
+                id,
+                layer: Some(layer),
+            } => {
+                let mut layer = (*layer).clone();
+                layer.source_revision = 0;
+                format!("Shader {id} {layer:?}")
+            }
+            item => format!("{item:?}"),
+        })
+        .collect();
+    items.sort();
+    (items, format!("{:?}", js_events(&mut c)))
+}
+
+/// A component's root makes its host's view a node of its kind: it has all
+/// that a node made of that kind starts with.
+#[test]
+fn a_retagged_view_mounts_what_a_node_made_of_its_kind_does() {
+    let mut differ = Vec::new();
+    for tag in [
+        Tag::View,
+        Tag::Text,
+        Tag::Image,
+        Tag::Scroll,
+        Tag::List,
+        Tag::Input,
+        Tag::Stack,
+        Tag::Screen,
+        Tag::Modal,
+        Tag::HeaderItem,
+        Tag::InputAccessory,
+        Tag::Canvas,
+        Tag::WebView,
+        Tag::Video,
+        Tag::Native,
+        Tag::Overlay,
+        Tag::Shader,
+        Tag::ShaderEffect,
+        Tag::ShaderTransition,
+        Tag::ScreenEffect,
+        Tag::ScreenTransition,
+        Tag::GpuView,
+    ] {
+        for (rare, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+            let made = mounted_as(tag, false, rare, rtl);
+            let retagged = mounted_as(tag, true, rare, rtl);
+            if made != retagged {
+                differ.push(format!(
+                    "{tag:?} (rare: {rare}, rtl: {rtl})\n  made:     {made:?}\n  retagged: {retagged:?}"
+                ));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
 #[test]
 fn bulk_unmount_preserves_order_layout_spacing_and_slab_reuse() {
     for mode in ["forward", "reverse", "shuffled", "release_only"] {

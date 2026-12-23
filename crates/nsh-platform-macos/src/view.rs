@@ -56,13 +56,14 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
-    NSEvent, NSEventType, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
+    NSEvent, NSEventType, NSResponder, NSTextInputClient, NSTextInputContext, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
 use objc2_foundation::{
-    NSArray, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSObject, NSObjectProtocol, NSPoint,
+    NSRange, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::{CALayer, CALayerDelegate, CATransform3D, kCAGravityBottomLeft};
 
@@ -1039,7 +1040,119 @@ define_class!(
         }
     }
 
+    // SAFETY: AppKit invokes these SDK-typed callbacks on the main thread.
+    // `inputContext` returns `None` unless the view listens with `onTextInput`,
+    // so unsubscribed focusable views never open an input method context.
+    unsafe impl NSTextInputClient for ViewObj {
+        #[unsafe(method(insertText:replacementRange:))]
+        unsafe fn insert_text(&self, text: &AnyObject, _range: NSRange) {
+            if let Some(surface) = self.keyboard_surface() {
+                let view = NshView(self.retain());
+                if crate::text_input::custom_listening(&view)
+                    && let Some(text) = Self::client_text(text)
+                {
+                    crate::text_input::custom_insert(&surface, &view, &text);
+                }
+            }
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        unsafe fn command(&self, selector: Sel) {
+            if selector == sel!(cancelOperation:)
+                && let Some(surface) = self.keyboard_surface()
+            {
+                let view = NshView(self.retain());
+                crate::text_input::custom_cancel_view(&surface, &view);
+            }
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        unsafe fn set_marked(&self, text: &AnyObject, _selected: NSRange, _range: NSRange) {
+            if let Some(surface) = self.keyboard_surface() {
+                let view = NshView(self.retain());
+                if crate::text_input::custom_listening(&view)
+                    && let Some(text) = Self::client_text(text)
+                {
+                    crate::text_input::custom_set_marked(&surface, &view, &text);
+                }
+            }
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark(&self) {
+            if let Some(surface) = self.keyboard_surface() {
+                let view = NshView(self.retain());
+                crate::text_input::custom_finish(&surface, &view);
+            }
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selection(&self) -> NSRange {
+            match self.custom_marked() {
+                Some(text) => NSRange::new(text.encode_utf16().count(), 0),
+                None => NSRange::new(0, 0),
+            }
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            match self.custom_marked() {
+                Some(text) => NSRange::new(0, text.encode_utf16().count()),
+                None => NSRange::new(isize::MAX as usize, 0),
+            }
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked(&self) -> bool {
+            self.custom_marked().is_some()
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        unsafe fn substring(
+            &self,
+            _range: NSRange,
+            _actual: *mut NSRange,
+        ) -> Option<Retained<NSAttributedString>> {
+            None
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn attributes(&self) -> Retained<NSArray<NSAttributedStringKey>> {
+            NSArray::new()
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        unsafe fn first_rect(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
+            if !actual.is_null() {
+                // SAFETY: the caller gives a valid out pointer by contract.
+                unsafe { *actual = range };
+            }
+            let Some(window) = self.window() else {
+                return NSRect::ZERO;
+            };
+            // Top-left of this flipped view in window coordinates, then screen coordinates.
+            let in_window = self.convertRect_toView(NSRect::new(NSPoint::ZERO, NSSize::ZERO), None);
+            window.convertRectToScreen(in_window)
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index(&self, _point: NSPoint) -> usize {
+            0
+        }
+    }
+
     impl ViewObj {
+        #[unsafe(method_id(inputContext))]
+        fn input_context(&self) -> Option<Retained<NSTextInputContext>> {
+            let view = NshView(self.retain());
+            if crate::text_input::custom_listening(&view) {
+                // SAFETY: NSView's default NSTextInputContext lookup on the main thread.
+                unsafe { msg_send![super(self), inputContext] }
+            } else {
+                None
+            }
+        }
+
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -1246,6 +1359,8 @@ define_class!(
                 && let Some(surface) = self.keyboard_surface()
             {
                 let view = NshView(self.retain());
+                // The composition does not outlive the focus.
+                crate::text_input::custom_cancel_view(&surface, &view);
                 // Not when leaving the tree: its focus went unannounced
                 // (`input::removed`).
                 let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
@@ -1544,7 +1659,25 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            let handled = self.keyboard_surface().is_some_and(|surface| {
+            let surface = self.keyboard_surface();
+            // A focused view that listens with `onTextInput` gets its
+            // composing and typing keys interpreted by the input method, as
+            // a text view does; other keys report as usual.
+            if let Some(surface) = &surface {
+                let view = NshView(self.retain());
+                if crate::text_input::custom_listening(&view) {
+                    let composing = crate::text_input::custom_composing(surface, &view);
+                    let typing = crate::keyboard::types_text_input(event);
+                    if composing || typing {
+                        surface.measure(false, || {
+                            self.interpret(event);
+                            surface.revisit_if_moved();
+                        });
+                        return;
+                    }
+                }
+            }
+            let handled = surface.is_some_and(|surface| {
                 surface.measure(false, || {
                     // The raw key first, with the capture rules of the
                     // focused view: a captured key runs no default. The
@@ -2257,6 +2390,44 @@ impl ViewObj {
     // ancestors for keyboard handling; drawing and pointer hooks stay root-only.
     fn keyboard_surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.root_surface(Self::input_surface)
+    }
+
+    /// The marked text this view composes as a text input client, if any.
+    fn custom_marked(&self) -> Option<String> {
+        let surface = self.keyboard_surface()?;
+        let view = NshView(self.retain());
+        crate::text_input::custom_marked(&surface, &view)
+    }
+
+    /// Extracts plain text from an AppKit `NSTextInputClient` string argument,
+    /// which may be either an `NSString` or an `NSAttributedString`.
+    fn client_text(object: &AnyObject) -> Option<String> {
+        if let Some(string) = object.downcast_ref::<NSString>() {
+            Some(string.to_string())
+        } else {
+            object
+                .downcast_ref::<NSAttributedString>()
+                .map(|attributed| attributed.string().to_string())
+        }
+    }
+
+    /// Hands `event` to the input method, which calls this responder's
+    /// `NSTextInputClient` methods.
+    fn interpret(&self, event: &NSEvent) {
+        let events = NSArray::from_slice(&[event]);
+        // SAFETY: NSResponder's own method on the main thread.
+        let _: () = unsafe { msg_send![self, interpretKeyEvents: &*events] };
+    }
+
+    /// Discards AppKit's active marked-text session on this view, even after
+    /// `onTextInput` was removed from its event mask.
+    fn discard_marked_text(&self) {
+        // SAFETY: NSView's superclass `inputContext` on the main thread.
+        let context: Option<Retained<NSTextInputContext>> =
+            unsafe { msg_send![super(self), inputContext] };
+        if let Some(context) = context {
+            context.discardMarkedText();
+        }
     }
 
     /// `of` for this view, else for its nearest root: an ancestor, or the
@@ -3351,6 +3522,10 @@ impl NshView {
         &self.0
     }
 
+    pub(crate) fn discard_marked_text(&self) {
+        self.0.discard_marked_text();
+    }
+
     /// Its state.
     pub(crate) fn state(&self) -> Ref<'_, ViewState> {
         self.ivars().state.borrow()
@@ -4022,18 +4197,42 @@ impl NshView {
         self.ns().layer()
     }
 
-    /// Its content layer, made but never drawn, does not draw in the next
-    /// commit: it is out of sight, and draws when it shows
+    /// Drops an out-of-sight stale text layer's outdated picture (`contents`),
+    /// or cancels a pending first draw on a non-text content layer
     /// ([`crate::mount::Mounter::revisit`]).
-    pub(crate) fn skip_first_draw(&self) {
-        if let Some((layer, _)) = self.ivars().content.borrow().as_deref()
-            && layer.needsDisplay()
-            // SAFETY: only whether it has contents is read.
-            && unsafe { layer.contents() }.is_none()
-        {
-            // Setting `contents` takes back `setNeedsDisplay`.
-            // SAFETY: no contents is a valid `contents`.
-            unsafe { layer.setContents(None) };
+    ///
+    /// Text content layers use `kCAGravityBottomLeft` (unscaled, pinned to the
+    /// visual top left) and leave `masksToBounds` off unless the view clips
+    /// (#5335, #5341). Keeping an outdated bitmap on a deferred text lets a previously
+    /// taller or wider picture protrude past a resized box into the viewport,
+    /// and keeps pinning its shared atlas or pooled `IOSurface`.
+    pub(crate) fn drop_stale_content(&self) {
+        let is_text = self.kind() == ViewKind::Text || self.state().text.is_some();
+        if let Some((layer, _)) = self.ivars().content.borrow().as_deref() {
+            if is_text {
+                // SAFETY: reading `contents` and clearing it drops any outdated
+                // bitmap / `IOSurface` and also takes back any pending
+                // `setNeedsDisplay` so Core Animation does not draw while
+                // waiting out of sight.
+                if layer.needsDisplay() || unsafe { layer.contents() }.is_some() {
+                    unsafe { layer.setContents(None) };
+                }
+                // It shows no atlas place any more: what Core Animation draws
+                // into it later is all of its picture (#5097).
+                if layer.contentsRect() != crate::text::UNIT_RECT {
+                    layer.setContentsRect(crate::text::UNIT_RECT);
+                }
+            } else if layer.needsDisplay()
+                // SAFETY: only whether it has contents is read.
+                && unsafe { layer.contents() }.is_none()
+            {
+                // Setting `contents` takes back `setNeedsDisplay`.
+                // SAFETY: no contents is a valid `contents`.
+                unsafe { layer.setContents(None) };
+            }
+        }
+        if is_text {
+            self.ivars().rastered.set(false);
         }
     }
 
@@ -4212,6 +4411,7 @@ impl NshView {
         }
         match top.ivars().upgrade_surface() {
             Some(surface) => {
+                self.drop_stale_content();
                 self.set_stale(true);
                 surface.draw_when_shown(self.clone());
             }
@@ -4358,6 +4558,7 @@ impl NshView {
         if crate::canvas::tiles::update(self, true) {
             return;
         }
+        let stale = self.is_stale();
         let update = |layer: &CALayer, clear_painted: bool| {
             let factor = content_density(scale, zoom, layer.bounds().size);
             if layer.contentsScale() != factor {
@@ -4365,7 +4566,9 @@ impl NshView {
                     self.clear_canvas_painted();
                 }
                 layer.setContentsScale(factor);
-                layer.setNeedsDisplay();
+                if !stale {
+                    layer.setNeedsDisplay();
+                }
             }
         };
         if let Some((layer, _)) = self.ivars().content.borrow().as_deref() {

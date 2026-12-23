@@ -14,7 +14,7 @@ use nsh_core::{
     reactive::{self as r, Equals, Host as _, Kind},
 };
 
-use super::values::{Value, invoke};
+use super::values::{Args, Value, invoke};
 
 #[derive(Clone, Copy)]
 struct Host(*mut r::Graph<Self>);
@@ -58,7 +58,7 @@ unsafe impl r::Host for Host {
         drop(value);
     }
     fn call(self, func: &Value, previous: Value) -> Option<Value> {
-        let result = Value::array([previous]).and_then(|args| func.call(&Value(0), &args));
+        let result = func.call1(&previous);
         match result {
             Ok(value) => Some(value),
             Err(error) => {
@@ -78,9 +78,7 @@ unsafe impl r::Host for Host {
         value.truthy()
     }
     fn custom_changed(self, func: &Value, previous: Value, next: &Value) -> bool {
-        let result =
-            Value::array([previous, next.clone()]).and_then(|args| func.call(&Value(0), &args));
-        match result {
+        match func.call2(&previous, next) {
             Ok(value) => !value.truthy(),
             Err(error) => {
                 unsafe { self.graph() }.data.error.get_or_insert(error.0);
@@ -169,16 +167,14 @@ impl Runtime {
         }
         let generation = unsafe { self.host().graph() }.generation(id);
         self.handles.borrow_mut().insert(id, generation);
-        Value::array([Value::number(id.into()), Value::number(generation.into())])
+        Value::pair(id, generation)
     }
     fn node(&self, handle: &Value) -> Result<u32, PropError> {
         let id = handle
-            .index(0)?
-            .as_number()
+            .number_at(0)
             .ok_or_else(|| PropError("invalid reactive handle".into()))? as u32;
         let generation = handle
-            .index(1)?
-            .as_number()
+            .number_at(1)
             .ok_or_else(|| PropError("invalid reactive generation".into()))?
             as u32;
         if !unsafe { self.host().graph() }.live(id, generation, u32::MAX) {
@@ -254,30 +250,30 @@ impl Runtime {
         }
         Ok(())
     }
-    pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         let h = self.host();
         let result = match op {
             100 => {
                 let value = args.index(0)?;
-                let equals = Self::equals(args.index(1)?);
-                let id = unsafe { h.graph() }.signal(value, equals);
+                let equals = Self::equals(args.index(1)?.clone());
+                let id = unsafe { h.graph() }.signal(value.clone(), equals);
                 self.handle(id)
             }
             101 => {
-                let id = self.node(&args.index(0)?)?;
+                let id = self.node(args.index(0)?)?;
                 Ok(r::read(h, id))
             }
             102 => {
-                let id = self.node(&args.index(0)?)?;
+                let id = self.node(args.index(0)?)?;
                 let value = args.index(1)?;
                 r::write(h, id, value.clone());
-                Ok(value)
+                Ok(value.clone())
             }
             103 => {
                 let func = args.index(0)?;
                 let value = args.index(1)?;
-                let equals = Self::equals(args.index(2)?);
-                let id = r::memo(h, func, value, equals, true);
+                let equals = Self::equals(args.index(2)?.clone());
+                let id = r::memo(h, func.clone(), value.clone(), equals, true);
                 self.handle(id)
             }
             104 => {
@@ -288,14 +284,14 @@ impl Runtime {
                 } else {
                     Kind::Effect
                 };
-                r::effect(h, kind, func, value);
+                r::effect(h, kind, func.clone(), value.clone());
                 Ok(Value(0))
             }
             105 => {
                 let func = args.index(0)?;
                 let (owner, result) = r::with_root(h, || {
                     let handle = self.handle(self.owner())?;
-                    func.call(&Value(0), &Value::array([handle])?)
+                    func.call1(&handle)
                 });
                 if result.is_err() {
                     r::dispose_owner(h, owner);
@@ -303,23 +299,23 @@ impl Runtime {
                 result
             }
             106 => {
-                if let Ok(id) = self.node(&args.index(0)?) {
+                if let Ok(id) = self.node(args.index(0)?) {
                     self.dispose(id);
                 }
                 Ok(Value(0))
             }
             107 => {
                 let func = args.index(0)?;
-                r::batch(h, || func.call(&Value(0), &Value::array([])?))
+                r::batch(h, || func.call0())
             }
             108 => {
                 let func = args.index(0)?;
-                r::untracked(h, || func.call(&Value(0), &Value::array([])?))
+                r::untracked(h, || func.call0())
             }
             109 => {
                 let func = args.index(0)?;
                 unsafe { h.graph() }
-                    .on_cleanup(Cleanup::Browser(func))
+                    .on_cleanup(Cleanup::Browser(func.clone()))
                     .map_err(|_| PropError("cleanup requires an owner".into()))?;
                 Ok(Value(0))
             }
@@ -341,38 +337,38 @@ impl Runtime {
                 let owner = if handle.is_nullish() {
                     r::UNOWNED
                 } else {
-                    match self.node(&handle) {
+                    match self.node(handle) {
                         Ok(id) if !unsafe { h.graph() }.disposed(id) => id,
                         _ => r::UNOWNED,
                     }
                 };
                 let func = args.index(1)?;
-                r::with_owner(h, owner, || func.call(&Value(0), &Value::array([])?))
+                r::with_owner(h, owner, || func.call0())
             }
             112 => {
                 let key = args.index(0)?;
                 let mut frame = unsafe { h.graph() }.context();
                 let mut found = None;
                 while let Some(f) = frame {
-                    if h.same(&f.data.0, &key) {
+                    if h.same(&f.data.0, key) {
                         found = Some(f.data.1.clone());
                         break;
                     }
                     frame = f.parent.clone();
                 }
-                found.map_or_else(|| args.index(1), Ok)
+                found.map_or_else(|| args.index(1).cloned(), Ok)
             }
             113 => {
                 let key = args.index(0)?;
                 let value = args.index(1)?;
                 let previous = unsafe { h.graph() }
-                    .provide((key, value))
+                    .provide((key.clone(), value.clone()))
                     .map_err(|_| PropError("context requires an owner".into()))?;
                 drop(previous);
                 Ok(Value(0))
             }
             114 => {
-                let Ok(id) = self.node(&args.index(0)?) else {
+                let Ok(id) = self.node(args.index(0)?) else {
                     return Ok(Value(0));
                 };
                 let held = unsafe { h.graph() }.drop_handle(id);

@@ -385,6 +385,14 @@ struct Lift {
     alpha: f32,
 }
 
+/// AppKit can reveal the next line before the input has its new height.
+#[derive(Clone, Copy)]
+enum InsertionScroll {
+    Native,
+    Fitting(CGFloat),
+    Deferred,
+}
+
 /// The native side of an input view ([`crate::view::ViewState::input`]).
 pub(crate) struct InputState {
     editor: RefCell<Editor>,
@@ -453,6 +461,7 @@ pub(crate) struct InputState {
     pending_placeholder: Cell<bool>,
     /// A user edit was allowed and is not reported yet.
     editing: Cell<bool>,
+    insertion_scroll: Cell<InsertionScroll>,
     /// A field is taking the focus.
     focusing: Cell<bool>,
     /// `config` is restyling a field. A new placeholder makes AppKit end
@@ -2118,6 +2127,50 @@ define_text_view!(
     unsafe impl NSObjectProtocol for TextArea {}
 
     impl TextArea {
+        /// Scope the deferral to AppKit's insertion. A scroll requested by
+        /// navigation or selection outside this call still takes effect at once.
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, replacement: NSRange) {
+            let fitting = if let Some(input) = self.ivars().get().and_then(Ctx::user_edit)
+                && matches!(input.insertion_scroll.get(), InsertionScroll::Native)
+                && !self.hasMarkedText()
+                && let Some(height) = self.enclosingScrollView().map(|s| s.contentSize().height)
+                && self.frame().size.height <= height
+            {
+                input.insertion_scroll.set(InsertionScroll::Fitting(height));
+                Some(input)
+            } else {
+                None
+            };
+            // SAFETY: NSTextInputClient's method, with the arguments AppKit supplied.
+            let _: () = unsafe {
+                msg_send![super(self), insertText: string, replacementRange: replacement]
+            };
+            if let Some(input) = fitting
+                && let InsertionScroll::Deferred =
+                    input.insertion_scroll.replace(InsertionScroll::Native)
+                && let Some((surface, view, _)) = input.cx.get()
+            {
+                surface.reveal_after_edit(view.id(), input.count.get());
+            }
+        }
+
+        #[unsafe(method(scrollRectToVisible:))]
+        fn scroll_rect_to_visible(&self, rect: NSRect) -> objc2::runtime::Bool {
+            if let Some(input) = self.ivars().get().and_then(|cx| cx.input.upgrade()) {
+                match input.insertion_scroll.get() {
+                    InsertionScroll::Fitting(height) if rect.origin.y + rect.size.height > height => {
+                        input.insertion_scroll.set(InsertionScroll::Deferred);
+                        return objc2::runtime::Bool::NO;
+                    }
+                    InsertionScroll::Deferred => return objc2::runtime::Bool::NO,
+                    _ => {}
+                }
+            }
+            // SAFETY: NSView's own method, with the rectangle it was given.
+            unsafe { msg_send![super(self), scrollRectToVisible: rect] }
+        }
+
         /// TextKit 2 lays out and draws only the lines in its viewport,
         /// which follows the visible rectangle; a scroll view moving its
         /// layer rather than its bounds (`crate::scroll`) leaves that
@@ -4177,6 +4230,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             pending_locale: Cell::new(false),
             pending_placeholder: Cell::new(false),
             editing: Cell::new(false),
+            insertion_scroll: Cell::new(InsertionScroll::Native),
             focusing: Cell::new(false),
             restyling: Cell::new(false),
             rehosting: Cell::new(false),
@@ -5980,6 +6034,22 @@ pub(crate) fn animated(view: &NshView) {
     }
 }
 
+/// A growing input already reveals its selection in `place`. A constrained
+/// one may have received no new frame at all.
+pub(crate) fn reveal_after_edit(view: &NshView, count: u32) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let editor = input.editor.borrow();
+    if input.count.get() == count
+        && let Editor::Area { scroller, view, .. } = &*editor
+        && view.frame().size.height > scroller.contentSize().height
+        && editor.focused()
+    {
+        reveal_caret_later(view);
+    }
+}
+
 /// `InputContent`.
 pub(crate) fn content(view: &NshView, content: Bounds<Points>) {
     let Some(input) = view.state().input.clone() else {
@@ -6071,6 +6141,185 @@ fn commit_marked(view: &NSTextView) {
     }
     // SAFETY: an NSString over the marked range, which is in the text.
     unsafe { view.insertText_replacementRange(&composed, range) };
+}
+
+/// Active composition state for a focused custom view listening with
+/// `onTextInput`, stored per-surface in [`crate::keyboard::KeyboardState`].
+pub(crate) struct CustomIme {
+    view: NshView,
+    text: String,
+}
+
+/// Whether `view` listens with `onTextInput` and is not an `Input`.
+pub(crate) fn custom_listening(view: &NshView) -> bool {
+    let state = view.state();
+    state.kind != nsh_core::ViewKind::Input && state.events.contains(nsh_core::EventKind::TextInput)
+}
+
+/// Whether a listening custom view of `surface` is composing.
+pub(crate) fn custom_composing(surface: &Surface, view: &NshView) -> bool {
+    surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .as_ref()
+        .is_some_and(|ime| ime.view == *view)
+}
+
+/// The marked text a listening custom view of `surface` composes.
+pub(crate) fn custom_marked(surface: &Surface, view: &NshView) -> Option<String> {
+    surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .as_ref()
+        .and_then(|ime| (ime.view == *view).then(|| ime.text.clone()))
+}
+
+fn take_if_owner(surface: &Surface, view: &NshView) -> bool {
+    let mut slot = surface.keyboard.custom_ime.borrow_mut();
+    let mine = slot.as_ref().is_some_and(|ime| ime.view == *view);
+    if mine {
+        *slot = None;
+    }
+    mine
+}
+
+fn send_custom_composition(surface: &Surface, view: &NshView, composing: bool, text: &str) {
+    if view
+        .state()
+        .events
+        .contains(nsh_core::EventKind::CompositionChange)
+    {
+        surface.event(
+            view.id(),
+            nsh_core::EventKind::CompositionChange,
+            nsh_core::EventPayload::Map(vec![
+                ("composing", nsh_core::PayloadValue::Bool(composing)),
+                ("text", nsh_core::PayloadValue::Str(text.to_owned())),
+            ]),
+        );
+    }
+}
+
+/// The input method marked `text` in `view`: reports its composition
+/// starting or changing, or ending when `text` is empty.
+pub(crate) fn custom_set_marked(surface: &Surface, view: &NshView, text: &str) {
+    if text.is_empty() {
+        custom_end(surface, view);
+        return;
+    }
+    let (previous, changed) = {
+        let mut slot = surface.keyboard.custom_ime.borrow_mut();
+        match slot.as_mut() {
+            Some(ime) if ime.view == *view && ime.text == text => (None, false),
+            Some(ime) if ime.view == *view => {
+                ime.text = text.to_owned();
+                (None, true)
+            }
+            Some(ime) => {
+                let prev_view = ime.view.clone();
+                *ime = CustomIme {
+                    view: view.clone(),
+                    text: text.to_owned(),
+                };
+                (Some(prev_view), true)
+            }
+            None => {
+                *slot = Some(CustomIme {
+                    view: view.clone(),
+                    text: text.to_owned(),
+                });
+                (None, true)
+            }
+        }
+    };
+    if let Some(prev_view) = previous {
+        send_custom_composition(surface, &prev_view, false, "");
+    }
+    if changed {
+        send_custom_composition(surface, view, true, text);
+    }
+}
+
+/// The input method committed `text` in `view`: reports it as
+/// `onTextInput`, then the composition's end if one was active.
+pub(crate) fn custom_insert(surface: &Surface, view: &NshView, text: &str) {
+    let was_composing = take_if_owner(surface, view);
+    if !text.is_empty() {
+        surface.event(
+            view.id(),
+            nsh_core::EventKind::TextInput,
+            nsh_core::EventPayload::Map(vec![(
+                "text",
+                nsh_core::PayloadValue::Str(text.to_owned()),
+            )]),
+        );
+    }
+    if was_composing {
+        send_custom_composition(surface, view, false, "");
+    }
+}
+
+/// The input method finished `view`'s composition with its text as it is
+/// (`unmarkText`): the marked text is committed as if it were inserted.
+pub(crate) fn custom_finish(surface: &Surface, view: &NshView) {
+    if let Some(text) = custom_marked(surface, view) {
+        custom_insert(surface, view, &text);
+    }
+}
+
+/// Ends `view`'s custom composition if one is active (when AppKit already
+/// cleared its marked text), reporting its end exactly once.
+pub(crate) fn custom_end(surface: &Surface, view: &NshView) {
+    if take_if_owner(surface, view) {
+        send_custom_composition(surface, view, false, "");
+    }
+}
+
+/// Cancels `view`'s active custom composition (blur, handler removal, view
+/// removal, or Escape), discarding AppKit's marked-text session and reporting
+/// its end exactly once.
+pub(crate) fn custom_cancel_view(surface: &Surface, view: &NshView) {
+    if take_if_owner(surface, view) {
+        view.discard_marked_text();
+        send_custom_composition(surface, view, false, "");
+    }
+}
+
+/// Cancels whatever custom composition `surface` has in progress (its
+/// window left the focus or the surface stopped), discarding AppKit's
+/// marked-text session and reporting its end exactly once.
+pub(crate) fn custom_cancel(surface: &Surface) {
+    let ended = surface.keyboard.custom_ime.borrow_mut().take();
+    if let Some(CustomIme { view, .. }) = ended {
+        view.discard_marked_text();
+        send_custom_composition(surface, &view, false, "");
+    }
+}
+
+/// The window of `root` stopped being the key window: a composition in it
+/// is cancelled, as when its view loses the focus.
+pub(crate) fn custom_window_resigned(surface: &Surface, root: &NshView) {
+    let composing = surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .as_ref()
+        .map(|ime| ime.view.clone());
+    if let Some(view) = composing
+        && view.ns().window() == root.ns().window()
+    {
+        custom_cancel_view(surface, &view);
+    }
+}
+
+/// `view`'s mounted events changed: a listening view that loses the
+/// listener cancels its composition.
+pub(crate) fn custom_events_changed(surface: &Surface, view: &NshView) {
+    if !custom_listening(view) {
+        custom_cancel_view(surface, view);
+    }
 }
 
 /// `commitComposition`: the marked text stays in place as text (it is in

@@ -48,8 +48,8 @@ use nsh_core::{
     AttributedText, EventKind, EventPayload, NodeId, PayloadValue, TextLayout,
     geometry::{Bounds, Point, Points},
     selection::{
-        KeptRows, SelectionModel, SelectionTexts, autoscroll_step, marker_of, reading_order,
-        reorder,
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step, marker_of,
+        reading_order, reorder,
     },
 };
 use rustc_hash::FxHashMap;
@@ -124,6 +124,8 @@ struct Click {
 #[derive(Default)]
 struct Texts {
     items: Vec<Item>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 struct Item {
@@ -167,6 +169,14 @@ impl SelectionTexts for Texts {
 
     fn continues(&self, i: usize) -> bool {
         self.items[i].continues
+    }
+
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.items[i].view.state().props.document_line
     }
 
     fn marker(&self, i: usize) -> Option<&str> {
@@ -229,7 +239,10 @@ fn collect(area: &NshView) -> Texts {
     }
     let mut items = Vec::new();
     walk(area, area, &mut items, &mut None);
-    Texts { items }
+    Texts {
+        items,
+        document: area.state().props.selection_document.clone(),
+    }
 }
 
 /// The outermost selectable view around `view` (itself included).
@@ -1332,6 +1345,82 @@ The allow list is saved with one click. The Worker checks every address before i
             released(&surface);
             let (_, selected) = selected_text(&surface, area.id()).expect("a selection");
             assert_eq!(selected, "Worke");
+        });
+    }
+
+    /// A patch of 400 lines that ends in `last`, which a press anywhere in
+    /// the view changes to "changed".
+    #[cfg(feature = "editor")]
+    #[component]
+    fn LongPatch() -> impl IntoElement {
+        let patch = |last: &str| {
+            let lines: String = (1..400).map(|i| format!(" row {i}\n")).collect();
+            format!("--- a/a.txt\n+++ b/a.txt\n@@ -1,400 +1,400 @@\n{lines} {last}\n")
+        };
+        let last = signal("last");
+        view()
+            .w(px(600.0))
+            .h(px(300.0))
+            .on_press(move || last.set("changed"))
+            .child(
+                nsh_base::diff_view()
+                    .layout(nsh_base::DiffLayout::Unified)
+                    .patch(move || SharedString::from(patch(last.get())))
+                    .size_full(),
+            )
+    }
+
+    /// A patch whose last line changes, far below the rows in view, takes
+    /// the selection that ends in it away with its highlight, though no
+    /// text in the area changed: a highlight left there would copy nothing.
+    #[cfg(feature = "editor")]
+    #[test]
+    fn a_new_document_clears_a_selection_that_lost_its_end() {
+        run(|| {
+            let surface = surface();
+            surface.start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<
+                LongPatch,
+            >()));
+            let window = show(&surface);
+            window.set_default_size(700, 400);
+            let views =
+                || -> Vec<NshView> { surface.mounter.borrow().views.values().cloned().collect() };
+            let find = |s: &str| {
+                views().into_iter().find(|v| {
+                    v.is_mapped() && v.state().text.as_ref().is_some_and(|t| *t.text.text == *s)
+                })
+            };
+            let lit = || {
+                views()
+                    .iter()
+                    .filter(|v| v.state().area_selection.is_some())
+                    .count()
+            };
+            assert!(wait_until(|| find("row 3").is_some()));
+            let row = find("row 3").unwrap();
+            let area = area_of(&row).expect("the code is a selectable view");
+            select_all(&surface, area.id());
+            let (_, copied) = selected_text(&surface, area.id()).expect("a selection");
+            assert!(copied.starts_with("row 1\n") && copied.ends_with("row 399\nlast"));
+            assert!(lit() > 1);
+            assert!(find("last").is_none(), "the last row is not mounted");
+
+            let mut pressed = area.parent_view();
+            while let Some(v) = &pressed
+                && !v.state().events.contains(EventKind::Press)
+            {
+                let parent = v.parent_view();
+                pressed = parent;
+            }
+            let pressed = pressed.expect("the view that takes the press");
+            surface.event(
+                pressed.id(),
+                EventKind::Press,
+                EventPayload::Press(Default::default()),
+            );
+            assert!(wait_until(|| lit() == 0), "the highlight goes");
+            assert!(selected_text(&surface, area.id()).is_none());
+            assert_eq!(find("row 3").as_ref(), Some(&row), "its rows stay mounted");
         });
     }
 }

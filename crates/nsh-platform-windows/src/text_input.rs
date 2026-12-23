@@ -49,9 +49,12 @@
 //! Focus is one field per surface. The window's focus is followed apart
 //! from it, as on Linux: an inactive window keeps its focused field (with
 //! no caret) and gets it back when activated. The IME is enabled only
-//! while an editable, non-secure field has the focus
-//! (`ImmAssociateContextEx`), so typing elsewhere never opens a
-//! composition with nowhere to go.
+//! while an editable, non-secure field has the focus, or a custom view
+//! that listens with `onTextInput` ([`update_ime`]); typing elsewhere never
+//! opens a composition with nowhere to go. A listening custom view places
+//! the candidates at its top left, receives commits and directly typed
+//! characters as `onTextInput`, and reports its composition's start, changes
+//! and end as `onCompositionChange`.
 //!
 //! Return follows the config's `submit()`: a single line submits; a
 //! multiline input whose return submits does so on a plain return (or
@@ -89,7 +92,7 @@ use nsh_core::{
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Direct2D::{
                 Common::{
@@ -133,9 +136,11 @@ use windows::{
             },
             Input::{
                 Ime::{
-                    CPS_CANCEL, CPS_COMPLETE, HIMC, IACE_DEFAULT, ISC_SHOWUICOMPOSITIONWINDOW,
-                    ImmAssociateContextEx, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
-                    NI_COMPOSITIONSTR, NOTIFY_IME_INDEX,
+                    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL,
+                    CPS_COMPLETE, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IACE_DEFAULT,
+                    ISC_SHOWUICOMPOSITIONWINDOW, ImmAssociateContextEx, ImmGetCompositionStringW,
+                    ImmGetContext, ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow,
+                    ImmSetCompositionWindow, NI_COMPOSITIONSTR, NOTIFY_IME_INDEX,
                 },
                 KeyboardAndMouse::{
                     GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState, VK_BACK,
@@ -1444,10 +1449,7 @@ impl InputState {
             },
             SES_EX_NOACETATESELECTION as isize,
         );
-        // Spelling (and the touch keyboard's suggestions) where the app
-        // wants corrections: never in a password, shown or not.
-        let spell =
-            config.auto_correct && !config.secure && !config.visible_password() && config.editable;
+        let spell = checks_spelling(&config);
         drop(config);
         if !composing && self.applied_lcid.get() != target_lcid {
             apply_lcid_to(e, target_lcid.unwrap_or(0));
@@ -2026,6 +2028,13 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
     m
 }
 
+/// Whether RichEdit checks the spelling of a field (and the touch keyboard
+/// suggests words): where the app wants corrections, never in a password,
+/// shown or not.
+fn checks_spelling(config: &InputConfig) -> bool {
+    config.auto_correct && !config.secure && !config.visible_password() && config.editable
+}
+
 /// Applies `CFM_LCID` to both RichEdit's default format and existing runs
 /// without triggering keyboard-layout auto-switching (`SCF_NOKBUPDATE`) or
 /// polluting the user's undo stack. Keeps `ANSI_CHARSET` on `SCF_DEFAULT` so
@@ -2219,11 +2228,34 @@ impl ActiveWindow {
 }
 
 /// A surface's focused field, and which of its windows currently has the
-/// keyboard focus.
+/// keyboard focus. A listening custom view's composition rides along in
+/// `ime`.
 #[derive(Default)]
 struct Focus {
     view: Option<NshView>,
     active: ActiveWindow,
+    /// The listening custom view's composition, if any.
+    ime: CustomIme,
+}
+
+/// A custom view's IME composition: `Composing` until its commit or cancel,
+/// `Ending` while its end is still to report, then `Idle`. The context is
+/// associated by [`update_ime`]; the view is kept so the end can be reported
+/// to it after the focus has moved on.
+#[derive(Default)]
+enum CustomIme {
+    #[default]
+    Idle,
+    Composing {
+        view: NshView,
+        hwnd: HWND,
+        /// The composition text last reported (`onCompositionChange`).
+        reported: String,
+    },
+    Ending {
+        view: NshView,
+        hwnd: HWND,
+    },
 }
 
 thread_local! {
@@ -2429,6 +2461,41 @@ pub(crate) fn composing_focused_in(surface: &Surface, window: NodeId) -> bool {
     focused_in(surface, window)
         .and_then(|view| input_of(&view))
         .is_some_and(|input| input.is_composing())
+        || ime_composing_in(surface, window)
+}
+
+/// The custom view holding `window`'s keyboard focus that takes IME text
+/// (it listens with `onTextInput`): it holds an input context while focused,
+/// as a field does.
+pub(crate) fn ime_focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
+    crate::keyboard::focused_in(surface, window).filter(|view| {
+        view.state().kind != nsh_core::ViewKind::Input
+            && view.state().events.contains(EventKind::TextInput)
+    })
+}
+
+/// Whether an IME-opted-in custom view of `surface` is composing.
+pub(crate) fn ime_composing(surface: &Surface) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .is_some_and(|f| matches!(f.ime, CustomIme::Composing { .. }))
+    })
+}
+
+/// Whether the IME-opted-in custom view composing in `window` is composing
+/// there (a composition in another of the surface's windows does not count).
+pub(crate) fn ime_composing_in(surface: &Surface, window: NodeId) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .is_some_and(|state| match &state.ime {
+                CustomIme::Composing { hwnd, .. } => {
+                    crate::window::app_window_root(*hwnd).unwrap_or(nsh_core::ROOT_ID) == window
+                }
+                _ => false,
+            })
+    })
 }
 
 /// Whether the focused field in `window` is a secure text field
@@ -2688,12 +2755,36 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
 
 // --- The IME -----------------------------------------------------------------
 
+/// Whether `hwnd` holds the IME context: it shows the focused editable,
+/// non-secure field or an IME-opted-in custom view, or it is the host window
+/// (whose context RichEdit reads) while one of those shows. A secure field
+/// keeping the focus detaches the host as well, so no composition reaches it
+/// through another window's opt-in.
+fn ime_associated(
+    hwnd: HWND,
+    host: HWND,
+    field_shown: Option<HWND>,
+    custom_shown: &[HWND],
+    secure_focused: bool,
+) -> bool {
+    field_shown == Some(hwnd)
+        || custom_shown.contains(&hwnd)
+        || (!secure_focused && hwnd == host && (field_shown.is_some() || !custom_shown.is_empty()))
+}
+
 /// Enables the IME on the window showing the focused editable, non-secure
-/// field and on the host window RichEdit reads its input context from, and
-/// detaches it from every other window of the surface.
-fn update_ime(surface: &Surface) {
-    let shown = FOCUS
-        .with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))
+/// field or listening custom view, and on the host window
+/// RichEdit reads its input context from, and detaches it from every other
+/// window of the surface. A custom view's composition the surface no longer
+/// shows (its focus moved, or it opted out) is cancelled first, while its
+/// window still holds the context.
+pub(crate) fn update_ime(surface: &Surface) {
+    let focused = FOCUS.with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()));
+    let secure_focused = focused
+        .as_ref()
+        .and_then(input_of)
+        .is_some_and(|input| input.config.borrow().secure);
+    let field_shown = focused
         .filter(|v| {
             input_of(v).is_some_and(|input| {
                 let c = input.config.borrow();
@@ -2701,12 +2792,39 @@ fn update_ime(surface: &Surface) {
             })
         })
         .map(|v| crate::app_window::hwnd_showing(surface, &v));
+    let custom_views = crate::keyboard::ime_focused_views(surface);
+    let custom_shown: Vec<HWND> = custom_views
+        .iter()
+        .map(|view| crate::app_window::hwnd_showing(surface, view))
+        .filter(|hwnd| !hwnd.is_invalid())
+        .collect();
+    let stale = FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .is_some_and(|state| match &state.ime {
+                CustomIme::Composing { view, hwnd, .. } | CustomIme::Ending { view, hwnd } => {
+                    !custom_views.iter().any(|cv| {
+                        cv == view && crate::app_window::hwnd_showing(surface, cv) == *hwnd
+                    })
+                }
+                CustomIme::Idle => false,
+            })
+    });
+    if stale {
+        cancel_custom_ime(surface);
+    }
     let host = surface.hwnd();
     for hwnd in crate::app_window::hwnds(surface).into_iter().chain([host]) {
         if hwnd.is_invalid() {
             continue;
         }
-        let on = shown.is_some_and(|w| hwnd == w || hwnd == host);
+        let on = ime_associated(hwnd, host, field_shown, &custom_shown, secure_focused);
+        #[cfg(test)]
+        IME_ASSOCIATIONS.with(|log| {
+            if let Some(log) = log.borrow_mut().as_mut() {
+                log.push((hwnd.0 as isize, on));
+            }
+        });
         // SAFETY: plain calls on the surface's live windows; a null context
         // with no flags detaches the IME, IACE_DEFAULT restores the window's own.
         unsafe {
@@ -2789,6 +2907,37 @@ pub(crate) fn record_composition_notifications_for_test<T>(
 }
 
 #[cfg(test)]
+thread_local! {
+    static IME_ASSOCIATIONS: RefCell<Option<Vec<(isize, bool)>>> = const { RefCell::new(None) };
+    static IME_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_ime_associations_for_test<T>(f: impl FnOnce() -> T) -> (T, Vec<(HWND, bool)>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IME_ASSOCIATIONS.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    IME_ASSOCIATIONS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let _reset = Reset;
+    let result = f();
+    let recorded = IME_ASSOCIATIONS
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(raw, on)| (HWND(raw as *mut _), on))
+        .collect();
+    (result, recorded)
+}
+
+#[cfg(test)]
+pub(crate) fn set_ime_result_for_test(text: &str) {
+    IME_RESULT.with(|r| *r.borrow_mut() = Some(text.to_string()));
+}
+
+#[cfg(test)]
 pub(crate) fn start_ime_composition_for_test(surface: &Rc<Surface>, view: &NshView) {
     let hwnd = composition_hwnd(surface, view);
     let _ = ime(surface, hwnd, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
@@ -2809,17 +2958,10 @@ fn composition_hwnd(surface: &Surface, view: &NshView) -> HWND {
     shown
 }
 
-/// Tells the IME to finish (`CPS_COMPLETE`) or drop (`CPS_CANCEL`) what it
-/// composes on the window showing `view`.
-fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDEX) {
-    #[cfg(feature = "dev")]
-    if end_test_composition(surface, action == CPS_CANCEL) {
-        return;
-    }
-    let hwnd = composition_hwnd(surface, view);
-    if hwnd.is_invalid() {
-        return;
-    }
+/// Tells the IME on `hwnd` to finish or drop its composition. True (tests
+/// only, from the recorder) when the end should be dispatched back
+/// synchronously, as Windows does.
+fn notify_ime_hwnd(hwnd: HWND, action: NOTIFY_IME_INDEX) -> bool {
     #[cfg(test)]
     let dispatch_end = COMPOSITION_NOTIFICATIONS.with(|slot| {
         if let Some(recorder) = slot.borrow_mut().as_mut() {
@@ -2838,6 +2980,28 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
         }
     }
     #[cfg(test)]
+    {
+        dispatch_end
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Tells the IME to finish (`CPS_COMPLETE`) or drop (`CPS_CANCEL`) what it
+/// composes on the window showing `view`.
+fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDEX) {
+    #[cfg(feature = "dev")]
+    if end_test_composition(surface, action == CPS_CANCEL) {
+        return;
+    }
+    let hwnd = composition_hwnd(surface, view);
+    if hwnd.is_invalid() {
+        return;
+    }
+    let dispatch_end = notify_ime_hwnd(hwnd, action);
+    #[cfg(test)]
     if dispatch_end && let Some(surface_rc) = Surface::by_key(surface.key()) {
         // Mirror Windows synchronously dispatching WM_IME_ENDCOMPOSITION back
         // through the window procedure while ImmNotifyIME is on the stack.
@@ -2849,6 +3013,7 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
             LPARAM(0),
         );
     }
+    let _ = dispatch_end;
 }
 
 /// Ends the composition the test agent opened in the focused field, as the
@@ -2933,12 +3098,202 @@ pub(crate) fn focused_scrolled(surface: &Surface) {
         && let Some(input) = input_of(&view)
     {
         input.follow(&view);
+    } else if let Some((view, hwnd)) = FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .and_then(|state| match &state.ime {
+                CustomIme::Composing { view, hwnd, .. } | CustomIme::Ending { view, hwnd } => {
+                    Some((view.clone(), *hwnd))
+                }
+                CustomIme::Idle => None,
+            })
+    }) {
+        place_custom_ime(surface, &view, hwnd);
     }
 }
 
+/// The IME composition string `attr` (`GCS_RESULTSTR` or `GCS_COMPSTR`)
+/// waiting on `hwnd`'s context, empty when none.
+fn ime_composition_string(
+    hwnd: HWND,
+    attr: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING,
+) -> String {
+    #[cfg(test)]
+    if let Some(text) = IME_RESULT.with(|r| r.borrow_mut().take()) {
+        return text;
+    }
+    // SAFETY: the context is released after use; the string is read at the
+    // size the context reports.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return String::new();
+        }
+        let len = ImmGetCompositionStringW(himc, attr, None, 0);
+        let text = if len <= 0 {
+            String::new()
+        } else {
+            let mut units = vec![0u16; len as usize / 2];
+            let copied = ImmGetCompositionStringW(
+                himc,
+                attr,
+                Some(units.as_mut_ptr() as *mut core::ffi::c_void),
+                len as u32,
+            );
+            if copied <= 0 {
+                String::new()
+            } else {
+                units.truncate(copied as usize / 2);
+                String::from_utf16_lossy(&units)
+            }
+        };
+        let _ = ImmReleaseContext(hwnd, himc);
+        text
+    }
+}
+
+/// Sends a custom view's composition state to JS.
+fn send_custom_composition(surface: &Surface, view: &NshView, composing: bool, text: &str) {
+    send(surface, view, EventKind::CompositionChange, || {
+        EventPayload::Map(vec![
+            ("composing", PayloadValue::Bool(composing)),
+            ("text", PayloadValue::Str(text.to_owned())),
+        ])
+    });
+}
+
+fn start_custom_composition(surface: &Surface, view: &NshView, hwnd: HWND, text: &str) {
+    FOCUS.with(|f| {
+        let mut map = f.borrow_mut();
+        let state = map.entry(surface.key()).or_default();
+        state.ime = CustomIme::Composing {
+            view: view.clone(),
+            hwnd,
+            reported: text.to_owned(),
+        };
+    });
+    send_custom_composition(surface, view, true, text);
+}
+
+fn change_custom_composition(surface: &Surface, view: &NshView, text: &str) {
+    let changed = FOCUS.with(|f| {
+        let mut map = f.borrow_mut();
+        let Some(state) = map.get_mut(&surface.key()) else {
+            return false;
+        };
+        match &mut state.ime {
+            CustomIme::Composing { reported, .. } if *reported != text => {
+                *reported = text.to_owned();
+                true
+            }
+            _ => false,
+        }
+    });
+    if changed {
+        send_custom_composition(surface, view, true, text);
+    }
+}
+
+/// Ends a custom view's composition, reporting the end once.
+fn end_custom_composition(surface: &Surface, view: &NshView) {
+    let ended = FOCUS.with(|f| {
+        let mut map = f.borrow_mut();
+        let Some(state) = map.get_mut(&surface.key()) else {
+            return false;
+        };
+        matches!(
+            std::mem::replace(&mut state.ime, CustomIme::Idle),
+            CustomIme::Composing { .. } | CustomIme::Ending { .. }
+        )
+    });
+    if ended {
+        send_custom_composition(surface, view, false, "");
+    }
+}
+
+/// Cancels the custom view's composition on `surface`, if any: the IME is
+/// told first (it answers with the end), then the end is reported.
+fn cancel_custom_ime(surface: &Surface) {
+    let taken = FOCUS.with(|f| {
+        let mut map = f.borrow_mut();
+        let state = map.entry(surface.key()).or_default();
+        std::mem::replace(&mut state.ime, CustomIme::Idle)
+    });
+    match taken {
+        CustomIme::Composing { view, hwnd, .. } | CustomIme::Ending { view, hwnd } => {
+            notify_ime_hwnd(hwnd, CPS_CANCEL);
+            send_custom_composition(surface, &view, false, "");
+        }
+        CustomIme::Idle => {}
+    }
+}
+
+/// Puts the IME's composition and candidate window at the focused view's
+/// top left, in the window's client pixels.
+fn place_custom_ime(surface: &Surface, view: &NshView, hwnd: HWND) {
+    // SAFETY: plain query on a live window of this thread's surface.
+    let himc = unsafe { ImmGetContext(hwnd) };
+    if himc.is_invalid() {
+        return;
+    }
+    let scale = crate::chrome::scale_of(surface, hwnd);
+    let at = view
+        .to_root()
+        .and_then(|m| m.map(0.0, 0.0))
+        .map(|(x, y)| POINT {
+            x: (x * scale).round() as i32,
+            y: (y * scale).round() as i32,
+        })
+        .unwrap_or_default();
+    // SAFETY: plain calls on the context and window of this surface's thread;
+    // the structures are fully initialized.
+    unsafe {
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: at,
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &form);
+        let candidate = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_CANDIDATEPOS,
+            ptCurrentPos: at,
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCandidateWindow(himc, &candidate);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+/// Sends text an input method committed or a key typed directly to the
+/// focused view that listens with [`EventKind::TextInput`].
+pub(crate) fn send_text_input(surface: &Surface, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let window = surface.input_root().id();
+    let Some(view) = ime_focused_in(surface, window) else {
+        return;
+    };
+    send_text_input_to(surface, &view, text);
+}
+
+fn send_text_input_to(surface: &Surface, view: &NshView, text: &str) {
+    if text.is_empty() || !view.state().events.contains(EventKind::TextInput) {
+        return;
+    }
+    surface.event(
+        view.id(),
+        EventKind::TextInput,
+        EventPayload::Map(vec![("text", PayloadValue::Str(text.to_owned()))]),
+    );
+}
+
 /// IME messages, which RichEdit handles for the focused field (it draws
-/// the composition in place and places the candidates at its caret);
-/// `None` for default handling.
+/// the composition in place and places the candidates at its caret). On a
+/// focused listening custom view NSH reads commits itself as
+/// [`EventKind::TextInput`] and reports the composition as
+/// [`EventKind::CompositionChange`]. `None` for default handling.
 pub(crate) fn ime(
     surface: &Rc<Surface>,
     hwnd: HWND,
@@ -2947,6 +3302,79 @@ pub(crate) fn ime(
     lparam: LPARAM,
 ) -> Option<LRESULT> {
     let window = crate::window::app_window_root(hwnd).unwrap_or(nsh_core::ROOT_ID);
+    let ime_view = ime_focused_in(surface, window).or_else(|| {
+        FOCUS.with(|f| {
+            f.borrow()
+                .get(&surface.key())
+                .and_then(|state| match &state.ime {
+                    CustomIme::Composing { view, hwnd: h, .. }
+                    | CustomIme::Ending { view, hwnd: h } => (*h == hwnd
+                        && view.state().events.contains(EventKind::TextInput))
+                    .then(|| view.clone()),
+                    CustomIme::Idle => None,
+                })
+        })
+    });
+    if let Some(view) = ime_view {
+        if msg == WM_IME_SETCONTEXT {
+            if wparam.0 != 0 {
+                place_custom_ime(surface, &view, hwnd);
+            }
+            return Some(LRESULT(0));
+        }
+        match msg {
+            WM_IME_STARTCOMPOSITION => {
+                place_custom_ime(surface, &view, hwnd);
+                let text = ime_composition_string(hwnd, GCS_COMPSTR);
+                start_custom_composition(surface, &view, hwnd, &text);
+                return Some(LRESULT(0));
+            }
+            WM_IME_COMPOSITION => {
+                let flags = lparam.0 as u32;
+                if (flags & GCS_RESULTSTR.0) != 0 {
+                    let result = ime_composition_string(hwnd, GCS_RESULTSTR);
+                    let next_comp = if (flags & GCS_COMPSTR.0) != 0 {
+                        let comp = ime_composition_string(hwnd, GCS_COMPSTR);
+                        (!comp.is_empty()).then_some(comp)
+                    } else {
+                        None
+                    };
+                    if let Some(comp) = next_comp {
+                        // Multi-clause commit: keep composing the remaining clause.
+                        send_text_input_to(surface, &view, &result);
+                        place_custom_ime(surface, &view, hwnd);
+                        change_custom_composition(surface, &view, &comp);
+                    } else {
+                        FOCUS.with(|f| {
+                            let mut map = f.borrow_mut();
+                            if let Some(state) = map.get_mut(&surface.key()) {
+                                let old = std::mem::replace(&mut state.ime, CustomIme::Idle);
+                                if let CustomIme::Composing {
+                                    view: v, hwnd: h, ..
+                                } = old
+                                {
+                                    state.ime = CustomIme::Ending { view: v, hwnd: h };
+                                }
+                            }
+                        });
+                        send_text_input_to(surface, &view, &result);
+                    }
+                    return Some(LRESULT(0));
+                }
+                place_custom_ime(surface, &view, hwnd);
+                let text = ime_composition_string(hwnd, GCS_COMPSTR);
+                change_custom_composition(surface, &view, &text);
+                return Some(LRESULT(0));
+            }
+            WM_IME_ENDCOMPOSITION => {
+                end_custom_composition(surface, &view);
+                return Some(LRESULT(0));
+            }
+            // Placement calls re-enter `ime()` through IME notifications:
+            // leave the rest to the default handling.
+            _ => return None,
+        }
+    }
     let view = focused_in(surface, window)?;
     let input = input_of(&view)?;
     let lparam = if msg == WM_IME_SETCONTEXT {
@@ -3215,6 +3643,22 @@ fn uncut(input: &InputState, insert: impl FnOnce()) {
     input.set_limit(i32::MAX as u32);
     insert();
     input.set_limit(input.limit());
+}
+
+/// Runs `edit`, whose own text fits `maxLength`, and undoes the word RichEdit
+/// corrected to a longer one with it when that goes past the limit, which it
+/// does not heed for a correction: the word stays as typed, underlined.
+fn within_limit(input: &InputState, edit: impl FnOnce()) {
+    let Some(max) = input.config.borrow().max_length else {
+        edit();
+        return;
+    };
+    let before = char_count(&input.units());
+    edit();
+    let after = char_count(&input.units());
+    if after > max as usize && after > before {
+        input.send(EM_UNDO, 0, 0);
+    }
 }
 
 /// The characters (Unicode scalar values) of UTF-16 `units`; an unpaired
@@ -3546,7 +3990,12 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
 /// Characters typed (`WM_CHAR`, the script's `type`). Control characters
 /// are keys ([`key`] handles Return, Backspace and Tab).
 pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
-    let Some(view) = focused_in(surface, surface.input_root().id()) else {
+    let window = surface.input_root().id();
+    let Some(view) = focused_in(surface, window) else {
+        if crate::keyboard::focused_in(surface, window).is_some() {
+            let direct: String = text.chars().filter(|c| !c.is_control()).collect();
+            send_text_input(surface, &direct);
+        }
         return;
     };
     let Some(input) = input_of(&view) else {
@@ -3558,7 +4007,7 @@ pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
     }
     input.follow(&view);
     let fit = input.fit(&text);
-    uncut(&input, || type_text(&input, fit));
+    within_limit(&input, || uncut(&input, || type_text(&input, fit)));
     let changed = process(surface, &view, &input);
     if changed {
         key_press(surface, &view, key_of(fit));
@@ -3629,6 +4078,9 @@ pub(crate) fn window_focus_for(surface: &Rc<Surface>, window: NodeId, focused_wi
     }
     if focused_window {
         update_ime(surface);
+    } else {
+        // The IME takes no keys while another window is in front.
+        cancel_custom_ime(surface);
     }
     blink::update();
 }
@@ -4213,7 +4665,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             }
             0x59 | 0x5A => {
                 if editable && input.send(EM_CANREDO, 0, 0).0.0 != 0 {
-                    input.send(EM_REDO, 0, 0);
+                    within_limit(&input, || {
+                        input.send(EM_REDO, 0, 0);
+                    });
                     process(surface, &view, &input);
                 }
                 true
@@ -4226,8 +4680,32 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             }
             true
         }
+        // RichEdit checks and corrects only words whose characters followed
+        // a key down: with the characters alone (`char_input`) it leaves
+        // them as typed, without an underline. The key itself edits nothing
+        // there, and stays unhandled here, so that its character still comes.
+        _ if types_character(surface, event) && checks_spelling(&input.config.borrow()) => {
+            let lparam = 1
+                | (isize::from(event.scan as u8) << 16)
+                | (isize::from(event.extended) << 24)
+                | (isize::from(event.repeat) << 30);
+            input.send(WM_KEYDOWN, vk as usize, lparam);
+            false
+        }
         _ => false,
     }
+}
+
+/// Whether key down `event` queued a character for the window with the keys:
+/// not a shortcut (AltGr's Ctrl+Alt neither, which RichEdit may have one of
+/// its own for), nor a key the input method took.
+fn types_character(surface: &Surface, event: &KeyEvent) -> bool {
+    let m = event.modifiers;
+    event.translated
+        && !event.sys
+        && !(m.ctrl || m.alt || m.meta)
+        && event.vk != crate::keymap::VK_PROCESSKEY
+        && crate::keymap::has_queued_typed_char(surface, surface.input_root().id())
 }
 
 /// The top-level window that should own clipboard data copied or cut from
@@ -4452,6 +4930,23 @@ mod blink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ime_context_stays_off_a_secure_field_through_another_window() {
+        let host = HWND(0x1000 as *mut _);
+        let other = HWND(0x2000 as *mut _);
+        let field = HWND(0x3000 as *mut _);
+        // Secure field focused: the host stays detached even with an
+        // IME-opted-in custom view in another window.
+        assert!(!ime_associated(host, host, None, &[other], true));
+        assert!(!ime_associated(field, host, None, &[other], true));
+        assert!(ime_associated(other, host, None, &[other], true));
+        // Editable field: the host is associated (RichEdit reads from it).
+        assert!(ime_associated(host, host, Some(field), &[], false));
+        assert!(ime_associated(field, host, Some(field), &[], false));
+        // Nothing focused: everything detached.
+        assert!(!ime_associated(host, host, None, &[], false));
+    }
 
     /// A translucent `selectionColor` fills the selection as written, an
     /// opaque one at the desktops' 30%, both over what is behind the field
@@ -5895,6 +6390,67 @@ mod tests {
         );
         value(&view, text, 1);
         (view, input, cfg)
+    }
+
+    /// RichEdit checks the spelling only of characters that follow a key
+    /// down: a field that corrects sends it the one that queued the
+    /// character, and leaves the key unhandled so that the character comes.
+    #[test]
+    fn a_typing_key_reaches_richedit_where_spelling_is_checked() {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostMessageW};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = app.hwnd();
+        let (view, _, mut cfg) = make_input_with_family(surface, 506, "Segoe UI", "");
+        view.insert_before(&surface.root, None);
+        set_focus(surface, Some(&view));
+        let press = |modifiers: Modifiers, repeat: bool, types: bool| {
+            if types {
+                // SAFETY: posting to our own test window on this thread.
+                unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM('w' as usize), LPARAM(1)) }
+                    .unwrap();
+            }
+            crate::richedit::tests::take_key_downs();
+            let handled = key(
+                surface,
+                &KeyEvent {
+                    vk: 0x57,
+                    down: true,
+                    repeat,
+                    modifiers,
+                    scan: 0x11,
+                    extended: false,
+                    sys: false,
+                    translated: true,
+                    time: None,
+                },
+            );
+            let mut msg = MSG::default();
+            // SAFETY: removing our own message from this thread's queue.
+            let _ = unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE) };
+            assert!(!handled, "the key's character must still come");
+            crate::richedit::tests::take_key_downs()
+        };
+        let none = Modifiers::default();
+        let ctrl = Modifiers { ctrl: true, ..none };
+        let alt_gr = Modifiers { alt: true, ..ctrl };
+
+        cfg.auto_correct = true;
+        config(surface, &view, &cfg);
+        assert_eq!(press(none, false, true), [(0x57, 0x0011_0001)]);
+        assert_eq!(press(none, true, true), [(0x57, 0x4011_0001)]);
+        assert_eq!(press(none, false, false), [], "it types nothing");
+        assert_eq!(press(ctrl, false, true), [], "Ctrl's shortcuts are ours");
+        assert_eq!(press(alt_gr, false, true), [], "AltGr is Ctrl+Alt");
+
+        cfg.secure = true;
+        config(surface, &view, &cfg);
+        assert_eq!(press(none, false, true), [], "a password");
+        cfg.secure = false;
+        cfg.auto_correct = false;
+        config(surface, &view, &cfg);
+        assert_eq!(press(none, false, true), [], "autoCorrect off");
     }
 
     /// An explicit opaque `selectionColor` turns acetate selection off, so

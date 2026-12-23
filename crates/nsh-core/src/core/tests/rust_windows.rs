@@ -601,6 +601,185 @@ fn rust_listeners_hear_close_presses_of_the_main_window_and_their_own() {
     );
 }
 
+thread_local! {
+    static HEARD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static KEPT: RefCell<Vec<crate::element::desktop::WindowRef>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Records every event a window's ref tells of.
+#[component]
+fn HearsWindow() -> impl IntoElement {
+    fn heard(what: String) {
+        HEARD.with(|h| h.borrow_mut().push(what));
+    }
+    let this = current_window();
+    KEPT.with(|k| k.borrow_mut().push(this.clone()));
+    let id: Rc<str> = this.id().into();
+    this.on_close_press({
+        let id = id.clone();
+        move |reason| heard(format!("{id} close {reason:?}"))
+    });
+    this.on_focus_change({
+        let id = id.clone();
+        move |focused| heard(format!("{id} focus {focused}"))
+    });
+    this.on_mode_change({
+        let id = id.clone();
+        move |mode, minimized| heard(format!("{id} mode {mode:?} {minimized}"))
+    });
+    this.on_bounds_change({
+        let id = id.clone();
+        move |b| heard(format!("{id} bounds {}", b.size.width.0))
+    });
+    this.on_display_change(move |display| heard(format!("{id} display {}", display.0)));
+    text("Window")
+}
+
+/// Windows JS opened (nodes 2 and 6), each with a [`HearsWindow`].
+fn js_windows_with_components() -> Core<FakeEngine> {
+    HEARD.with(|h| h.borrow_mut().clear());
+    KEPT.with(|k| k.borrow_mut().clear());
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    let mut registry = crate::element::Registry::new();
+    registry.register::<HearsWindow>();
+    c.set_components(registry);
+    let mut ops = Vec::new();
+    for (window, name) in [(2, "left"), (6, "right")] {
+        let mut open = OpenWindow::default();
+        open.options.id = name.into();
+        ops.extend([
+            Op::Create {
+                id: window,
+                tag: Tag::Modal,
+            },
+            Op::Command {
+                id: window,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+            },
+            Op::Create {
+                id: window + 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: window + 2,
+                prop: crate::Prop::Component(std::any::type_name::<HearsWindow>().into()),
+            },
+            Op::Insert {
+                parent: window,
+                child: window + 2,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: window,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    assert_eq!(KEPT.with(|k| k.borrow().len()), 2);
+    c
+}
+
+/// Reports `event` of window `id`: whether the core kept it from JS, and
+/// what the components heard.
+fn report(c: &mut Core<FakeEngine>, id: NodeId, event: WindowEvent) -> (bool, Vec<String>) {
+    let taken = c.component_event(
+        id,
+        EventKind::Window,
+        &EventPayload::Window(Box::new(event)),
+    );
+    (taken, HEARD.with(|h| std::mem::take(&mut *h.borrow_mut())))
+}
+
+/// A component JS places in a window hears each event of that window as one
+/// in a Rust [`window`] does, and JS still gets them all.
+#[test]
+fn a_component_js_places_in_a_window_hears_every_event_of_it() {
+    use crate::{
+        desktop::{CloseReason, DisplayId, WindowMode, WindowPlacement, WindowState},
+        geometry::{Bounds, point},
+    };
+    let mut c = js_windows_with_components();
+    let bounds = |width: f32| Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(100.0)));
+    let mut state = WindowState::new(
+        bounds(300.0),
+        WindowPlacement::new(WindowMode::Normal, bounds(300.0)),
+    );
+    let mut heard = |event| {
+        let (taken, heard) = report(&mut c, 2, event);
+        assert!(!taken, "JS gets it too");
+        heard
+    };
+    let changed = |state: &WindowState| WindowEvent::State(Box::new(*state));
+    assert!(heard(changed(&state)).is_empty(), "the first is no change");
+    state.focused = !state.focused;
+    let focus = format!("left focus {}", state.focused);
+    assert_eq!(heard(changed(&state)), [focus]);
+    state.mode = WindowMode::Maximized;
+    assert_eq!(heard(changed(&state)), ["left mode Maximized false"]);
+    state.bounds = bounds(400.0);
+    assert_eq!(heard(changed(&state)), ["left bounds 400"]);
+    state.display = Some(DisplayId(7));
+    assert_eq!(heard(changed(&state)), ["left display 7"]);
+    for reason in [CloseReason::CloseButton, CloseReason::CloseButton] {
+        assert_eq!(
+            heard(WindowEvent::ClosePress { reason }),
+            ["left close CloseButton"]
+        );
+    }
+    // The main window's is not theirs, nor theirs the other window's.
+    let reason = CloseReason::Shortcut;
+    assert!(
+        report(&mut c, ROOT_ID, WindowEvent::ClosePress { reason })
+            .1
+            .is_empty()
+    );
+    assert_eq!(
+        report(&mut c, 6, WindowEvent::ClosePress { reason }).1,
+        ["right close Shortcut"]
+    );
+}
+
+/// A window that closes on a press is closed right after it, before the
+/// next commit: the press was heard. Its ref then hears nothing.
+#[test]
+fn a_close_press_that_closes_a_js_window_is_heard_first() {
+    use crate::desktop::CloseReason;
+    let mut c = js_windows_with_components();
+    let reason = CloseReason::CloseButton;
+    let press = WindowEvent::ClosePress { reason };
+    assert_eq!(
+        report(&mut c, 2, press.clone()).1,
+        ["left close CloseButton"]
+    );
+    let closed = WindowEvent::Closed {
+        cause: WindowCloseCause::ClosePress,
+    };
+    assert_eq!(report(&mut c, 2, closed), (false, Vec::new()));
+    let left = KEPT.with(|k| {
+        let kept = k.borrow();
+        kept.iter().find(|w| w.id() == "left").unwrap().clone()
+    });
+    let (owner, ()) = {
+        let _entered = c.components.runtime.enter();
+        crate::element::create_root(move || {
+            left.on_close_press(|_| panic!("the window closed"));
+        })
+    };
+    for id in [ROOT_ID, 2] {
+        assert!(report(&mut c, id, press.clone()).1.is_empty());
+    }
+    let _entered = c.components.runtime.enter();
+    owner.dispose();
+}
+
 /// The root's desktop commands that are not about a window.
 fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
     batch
