@@ -159,7 +159,11 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             return false;
         });
         p.setOnErrorListener((mp, what, extra) -> {
-            if (mp == player && !silenced) {
+            if (mp != player) return true;
+            // Of no more use, and released so it reports once: it can repeat the error for each track, and in its error
+            // state asking it anything (its duration, for the progress) or playing it is an error of its own.
+            release();
+            if (!silenced) {
                 mounter.eventMap(id, Native.ERROR, new String[] {"message"},
                         new Object[] {"media error " + what + " (" + extra + ")"});
             }
