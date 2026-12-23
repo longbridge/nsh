@@ -797,12 +797,15 @@ impl FrameTarget {
         }
     }
 
-    /// The frame for the last [`Self::destination`] is not coming: Android's
-    /// window gets its texture back. The others are free until submitted to.
+    /// The frame for the last [`Self::destination`] is not coming. Android's
+    /// window is configured again before its next one: dropping the texture
+    /// acquired from it does not give it back on Vulkan, only a new swapchain
+    /// does. The other destinations are free until submitted to.
     pub(crate) fn abandon(&mut self) {
         #[cfg(target_os = "android")]
         if let Some(window) = &mut self.window {
             window.current = None;
+            window.config = None;
         }
     }
 
