@@ -166,7 +166,9 @@ impl Decoration {
     ///
     /// The view is kept while the decoration is the same: the same `render`
     /// (a clone of the decoration, mapped or not), or the same `key` in its
-    /// [`spec`](Decoration::with_spec).
+    /// [`spec`](Decoration::with_spec). A key names one view in the whole
+    /// editor, whichever plugin draws it, and keeps the `class` of its box
+    /// too.
     pub fn view<E: IntoElement>(
         pos: usize,
         side: i32,

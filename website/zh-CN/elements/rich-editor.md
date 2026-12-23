@@ -450,13 +450,13 @@ function ReferenceCount(props: RichDecorationViewProps) {
 const editor = createRichEditor({ extensions: [StarterKit], plugins: [new RichEditorPlugin("references")] });
 
 editor.setDecorations("references", [
-  { from: 13, kind: "view", side: 1, view: ReferenceCount, spec: { key: "plan", class: "pl-2" } },
+  { from: 13, kind: "view", side: 1, view: ReferenceCount, spec: { key: "references-plan", class: "pl-2" } },
 ]);
 ```
 
 - 组件得到 `editor` 和 `getPos()`：它现在的位置，消失后为 `null`。
 - `side` 决定在同一位置插入的内容放在哪边：为负时在组件之后，否则在组件之前。
-- `spec.key`（字符串或数字）是组件在多次调用之间的标识。在同一块文字里用相同的 key 再次设置时，已显示的组件连同状态原样保留；没有 key 就重新创建。需要显示别的内容时，在组件里读取 signal，或者换一个 key。
+- `spec.key`（字符串或数字）是组件在多次调用之间的标识。在同一块文字里用相同的 key 再次设置时，已显示的组件连同状态和 `spec.class` 原样保留；没有 key 就重新创建。需要显示别的内容时，在组件里读取 signal，或者换一个 key。一个编辑器的所有插件共用这些 key，所以请以插件自己的 key 开头，例如 `references-plan`。
 - `spec.class` 是组件外层盒子的样式。
 
 屏幕阅读器读的是文档的文字，不读画在其中的组件：按钮能做的事，在菜单等其他地方也要提供。
@@ -470,7 +470,7 @@ Decoration::view(pos, 1, |cx| {
         .on_press(move || show_references(get_pos()))
         .child(text("3 references"))
 })
-.with_spec([("key".to_owned(), json!("plan"))].into())
+.with_spec([("key".to_owned(), json!("references-plan"))].into())
 ```
 
 #### 粘贴

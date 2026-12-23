@@ -641,7 +641,7 @@ function ReferenceCount(props: RichDecorationViewProps) {
 const editor = createRichEditor({ extensions: [StarterKit], plugins: [new RichEditorPlugin("references")] });
 
 editor.setDecorations("references", [
-  { from: 13, kind: "view", side: 1, view: ReferenceCount, spec: { key: "plan", class: "pl-2" } },
+  { from: 13, kind: "view", side: 1, view: ReferenceCount, spec: { key: "references-plan", class: "pl-2" } },
 ]);
 ```
 
@@ -649,7 +649,9 @@ editor.setDecorations("references", [
 - `side` says where content inserted at the same position goes: after the component when it is negative, before it
   otherwise.
 - `spec.key` (a string or a number) names the component across calls. Set again with the same key in the same block of
-  text, the one shown stays as it is, with its state; without a key it is made anew. When it should show something else, read a signal in it or change the key.
+  text, the one shown stays as it is, with its state and `spec.class`; without a key it is made anew. When it should show
+  something else, read a signal in it or change the key. Keys are shared by all plugins of an editor: start them with
+  the plugin's own, as in `references-plan`.
 - `spec.class` styles the box around it.
 
 A screen reader reads the document's text, not a component drawn in it: offer what its buttons do elsewhere too, such
@@ -664,7 +666,7 @@ Decoration::view(pos, 1, |cx| {
         .on_press(move || show_references(get_pos()))
         .child(text("3 references"))
 })
-.with_spec([("key".to_owned(), json!("plan"))].into())
+.with_spec([("key".to_owned(), json!("references-plan"))].into())
 ```
 
 #### Paste
