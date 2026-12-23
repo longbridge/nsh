@@ -157,6 +157,12 @@ pub(crate) fn removing(
     true
 }
 
+/// Whether `view` is in the tree only as its removal, or that of a view
+/// around it, animates.
+pub(crate) fn animating_out(view: &NshView) -> bool {
+    view.state().live.as_ref().is_some_and(|l| l.dying()) || ancestor_dying(view)
+}
+
 /// `view` is deleted and does not animate out: its animations end with it.
 /// A keyframe `animation` repeats for good, and its frame callback would
 /// keep the deleted view and the display frames going.

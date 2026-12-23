@@ -809,8 +809,9 @@ pub(crate) fn blur_within(surface: &Surface, ancestor: &NshView) {
 
 /// `view` (or one of its views) is gone: forget the focus without an
 /// event (the core blurs a focused view it took out of the window), while
-/// still blurring any hosted component that held it.
-pub(crate) fn forget(surface: &Surface, view: &NshView) {
+/// still blurring any hosted component that held it. Returns the view that
+/// had it, in the one window `view` is in.
+pub(crate) fn forget(surface: &Surface, view: &NshView) -> Option<NshView> {
     let mut forgotten = Vec::new();
     {
         let mut focus = surface.keyboard.focus.borrow_mut();
@@ -831,9 +832,10 @@ pub(crate) fn forget(surface: &Surface, view: &NshView) {
     if !forgotten.is_empty() {
         crate::text_input::update_ime(surface);
     }
-    for focused in forgotten {
-        blur_quietly(surface, &focused);
+    for focused in &forgotten {
+        blur_quietly(surface, focused);
     }
+    forgotten.pop()
 }
 
 /// The window showing dialog root `window` was destroyed.
@@ -2857,6 +2859,131 @@ mod tests {
             forget_window(&surface, ROOT_ID);
             assert_eq!(focused(view), 0, "its window closed");
         }
+    }
+
+    /// A focused view a batch takes out of one parent and puts in another
+    /// has lost the focus, which it hears once: the core, for which it never
+    /// left the window, tells nothing. Put in the new parent without being
+    /// taken out first, it keeps the focus.
+    #[test]
+    fn a_focused_view_moved_to_another_parent_hears_one_blur_or_keeps_the_focus() {
+        let surface = surface();
+        let batch = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.begin_batch();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+            mounter.end_batch(&surface);
+        };
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let remove = |id| MountItem::Remove { id };
+        let focus = |id| MountItem::Command {
+            id,
+            command: nsh_core::Command::Focus,
+        };
+        // Two parents, and in the first a view (12) with a view (13) in it,
+        // and a field (14).
+        for id in [10, 11, 12, 13] {
+            focusable(&surface, id);
+        }
+        batch(&[
+            MountItem::Create {
+                id: 14,
+                kind: ViewKind::Input,
+            },
+            insert(10, 14),
+            remove(12),
+            insert(10, 12),
+            remove(13),
+            insert(12, 13),
+        ]);
+        let field = surface.view(14).expect("the field");
+        crate::text_input::config(&surface, &field, &nsh_core::InputConfig::default());
+        for kind in [EventKind::Focus, EventKind::Blur] {
+            field.state_mut().events.set(kind, true);
+        }
+        surface.record_events();
+        let heard = || -> Vec<_> {
+            let events = surface.take_events().into_iter();
+            events
+                .filter(|(_, kind, _)| matches!(kind, EventKind::Focus | EventKind::Blur))
+                .map(|(id, kind, _)| (id, kind))
+                .collect()
+        };
+        let focused = || {
+            focused_in(&surface, ROOT_ID)
+                .or_else(|| crate::text_input::focused(&surface))
+                .map(|view| view.id())
+        };
+        // The focused view, and the one moved: itself, or the one around it.
+        for (id, moved) in [(12, 12), (13, 12), (14, 14)] {
+            let state = || surface.view(id).expect("it").state().states;
+            let bit = nsh_core::tailwind::state::FOCUSED;
+            batch(&[focus(id)]);
+            assert_eq!(heard(), [(id, EventKind::Focus)]);
+
+            batch(&[insert(11, moved)]);
+            assert_eq!(heard(), [], "{id}: put in from the old parent");
+            assert_eq!(focused(), Some(id));
+            assert_ne!(state() & bit, 0);
+
+            batch(&[remove(moved), insert(10, moved)]);
+            assert_eq!(heard(), [(id, EventKind::Blur)], "{id}: taken out first");
+            assert_eq!(focused(), None);
+            assert_eq!(state() & bit, 0);
+
+            // Focused again in the same batch: the blur comes first.
+            batch(&[focus(id)]);
+            heard();
+            batch(&[remove(moved), insert(11, moved), focus(id)]);
+            assert_eq!(heard(), [(id, EventKind::Blur), (id, EventKind::Focus)]);
+            assert_eq!(focused(), Some(id));
+
+            // Out for good, the core blurs it; back later, it hears nothing.
+            batch(&[remove(moved)]);
+            batch(&[insert(10, moved)]);
+            assert_eq!(heard(), [], "{id}: removed");
+            assert_eq!(focused(), None);
+        }
+        // In a parent that is itself put in the tree later in the batch.
+        batch(&[focus(12)]);
+        heard();
+        batch(&[remove(11), remove(12), insert(11, 12), insert(ROOT_ID, 11)]);
+        assert_eq!(heard(), [(12, EventKind::Blur)]);
+        // Out of a modal the batch dismisses: heard before the focus the
+        // modal gives back.
+        batch(&[
+            focus(12),
+            MountItem::Create {
+                id: 15,
+                kind: ViewKind::Modal,
+            },
+            insert(ROOT_ID, 15),
+            remove(14),
+            insert(15, 14),
+            focus(14),
+        ]);
+        assert_eq!(focused(), Some(14));
+        heard();
+        batch(&[remove(14), insert(10, 14), remove(15)]);
+        assert_eq!(heard(), [(14, EventKind::Blur), (12, EventKind::Focus)]);
+        // Fading out of a view that moves, it is still in the tree, but only
+        // to animate: the core blurs it.
+        batch(&[focus(13)]);
+        heard();
+        batch(&[
+            MountItem::LayoutAnimation(nsh_core::LayoutAnimation::EASE_IN_EASE_OUT),
+            remove(13),
+            remove(12),
+            insert(11, 12),
+        ]);
+        assert!(surface.view(13).expect("it").attached());
+        assert_eq!(heard(), []);
     }
 
     /// The blur in a removed modal is still reported, as the core does not

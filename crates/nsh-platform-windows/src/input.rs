@@ -769,8 +769,9 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// animation keeps them in the tree), with hover/focus states cleared
 /// without a leave or blur, as a removed DOM element. A JS cycle through a
 /// ref can keep a removed view, and its gone component's handlers, alive
-/// until a collection.
-pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
+/// until a collection. Returns the view that had the focus, which hears the
+/// blur only if the batch puts it back (`Mounter::report_moved_blurs`).
+pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> Option<NshView> {
     let input = &surface.input;
     if matches!(
         view.state().style.cursor,
@@ -783,10 +784,12 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     // its view, and the core, which blurred the removed view, would take
     // `FOCUSED` for a new focus. A modal reports the blur in it as it is
     // dismissed.
-    if view.kind() != ViewKind::Modal {
-        crate::keyboard::forget(surface, view);
-    }
-    crate::text_input::removed(surface, view);
+    let focused = if view.kind() == ViewKind::Modal {
+        None
+    } else {
+        crate::keyboard::forget(surface, view)
+    };
+    let focused = crate::text_input::removed(surface, view).or(focused);
     clear_removed_captures(surface, view);
     let mut left = Vec::new();
     input.hovered.borrow_mut().retain(|v| {
@@ -820,6 +823,7 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
         input.last_key.set(Key::Mouse);
         input.last_pen.set(None);
     }
+    focused
 }
 
 /// Whether node `id` is `root` or a mounted descendant of `root`.
