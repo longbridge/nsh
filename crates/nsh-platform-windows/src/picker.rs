@@ -4,9 +4,9 @@
 //! surface's message loop never waits in it. The picked files are read and
 //! prepared as the request says ([`nsh_core::picker::prepare_image`]: WIC
 //! applies EXIF orientation, scales down to `max_dimension`, encodes PNG as
-//! PNG and other formats as JPEG of `quality`, with an `image`-crate fallback
-//! for GIF and WebP when no WIC codec is installed) and go to the engine in
-//! one root `Pick` event.
+//! PNG and other formats as JPEG of `quality`, preserves RGB ICC color
+//! profiles, and falls back to the `image` crate for GIF and WebP when no WIC
+//! codec is installed) and go to the engine in one root `Pick` event.
 
 use std::{io::Cursor, path::PathBuf, rc::Rc};
 
@@ -24,8 +24,11 @@ use windows::{
             GUID_ContainerFormatIco, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
             GUID_ContainerFormatTiff, GUID_ContainerFormatWebp, GUID_ContainerFormatWmp,
             GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
-            GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
-            WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICConvertBitmapSource,
+            GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
+            GUID_WICPixelFormat40bppCMYKAlpha, GUID_WICPixelFormat64bppCMYK,
+            GUID_WICPixelFormat80bppCMYKAlpha, IWICBitmapFrameDecode, IWICBitmapSource,
+            IWICColorContext, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+            WICBitmapInterpolationModeFant, WICColorContextProfile, WICConvertBitmapSource,
             WICDecodeMetadataCacheOnDemand,
         },
         System::{
@@ -161,7 +164,10 @@ fn prepare_files(paths: &[PathBuf], request: &PickRequest) -> Vec<PickedFile> {
                     .inspect_err(|e| log::warn!("cannot read the picked {}: {e}", path.display()))
                     .ok()?;
                 let name = path.file_name()?.to_string_lossy().into_owned();
-                let mut file = prepare_with_wic(wic, bytes, &name, request)?;
+                let Some(mut file) = prepare_with_wic(wic, bytes, &name, request) else {
+                    log::warn!("cannot prepare the picked {}", path.display());
+                    return None;
+                };
                 file.last_modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
                 Some(file)
             })
@@ -423,9 +429,11 @@ fn encode_wic(
             (target_w, target_h)
         };
         let needs_scale = (raw_tw, raw_th) != (raw_w, raw_h);
-        let opaque = frame
-            .GetPixelFormat()
-            .is_ok_and(|format| crate::image::is_opaque_wic_format(&format));
+        let pixel_format = frame.GetPixelFormat().ok();
+        let opaque = pixel_format
+            .as_ref()
+            .is_some_and(crate::image::is_opaque_wic_format);
+        let color_contexts = rgb_color_contexts(wic, &frame, pixel_format.as_ref());
 
         // Scale in the raw frame's axes before the flip-rotator so 90°/270°
         // rotations transpose only the scaled pixels. Opaque formats scale
@@ -452,8 +460,14 @@ fn encode_wic(
             frame.cast().ok()?
         };
         if let Some(transform) = crate::image::exif_transform(orientation) {
+            // Materialize the source sequentially into memory before rotating:
+            // some decoders (such as CMYK JPEG and 16-bit LZW TIFF) re-decode
+            // entire scanline strips for every transposed column otherwise.
+            let cached = wic
+                .CreateBitmapFromSource(&source, WICBitmapCacheOnLoad)
+                .ok()?;
             let rotator = wic.CreateBitmapFlipRotator().ok()?;
-            rotator.Initialize(&source, transform).ok()?;
+            rotator.Initialize(&cached, transform).ok()?;
             source = rotator.cast().ok()?;
         }
         let (mut out_w, mut out_h) = (0, 0);
@@ -461,7 +475,146 @@ fn encode_wic(
         if out_w == 0 || out_h == 0 {
             return None;
         }
-        encode_wic_source(wic, &source, out_w, out_h, opaque, png, quality)
+        encode_wic_source(
+            wic,
+            &source,
+            out_w,
+            out_h,
+            opaque,
+            png,
+            quality,
+            &color_contexts,
+        )
+    }
+}
+
+/// Whether `format` is a CMYK WIC pixel format whose color contexts must not be
+/// copied onto RGB output.
+fn is_cmyk_wic_format(format: &GUID) -> bool {
+    [
+        GUID_WICPixelFormat32bppCMYK,
+        GUID_WICPixelFormat40bppCMYKAlpha,
+        GUID_WICPixelFormat64bppCMYK,
+        GUID_WICPixelFormat80bppCMYKAlpha,
+    ]
+    .contains(format)
+}
+
+/// Whether `bytes` begins with an ICC profile header identifying an RGB color
+/// space (`b"RGB "` at offset 16 and signature `b"acsp"` at offset 36).
+fn is_rgb_icc_profile(bytes: &[u8]) -> bool {
+    bytes.len() >= 40 && &bytes[16..20] == b"RGB " && &bytes[36..40] == b"acsp"
+}
+
+/// Reads all color contexts attached to `frame`.
+///
+/// # Safety
+/// COM must be initialized on the calling thread and `wic`/`frame` must be live
+/// COM objects.
+unsafe fn frame_color_contexts(
+    wic: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+) -> Vec<Option<IWICColorContext>> {
+    unsafe {
+        let mut count = 0u32;
+        // Pass null when querying the count: `&mut []` produces a non-null
+        // dangling pointer that WIC rejects with E_INVALIDARG.
+        let hr = (Interface::vtable(frame).GetColorContexts)(
+            frame.as_raw(),
+            0,
+            std::ptr::null_mut(),
+            &mut count,
+        );
+        if hr.is_err() || count == 0 {
+            return Vec::new();
+        }
+        let mut contexts = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let Ok(ctx) = wic.CreateColorContext() else {
+                return Vec::new();
+            };
+            contexts.push(Some(ctx));
+        }
+        let mut actual = 0u32;
+        if frame.GetColorContexts(&mut contexts, &mut actual).is_err() {
+            return Vec::new();
+        }
+        contexts.truncate(actual as usize);
+        contexts
+    }
+}
+
+/// Returns the raw ICC profile bytes of `ctx` when it holds an ICC profile.
+///
+/// # Safety
+/// COM must be initialized on the calling thread and `ctx` must be live.
+unsafe fn color_context_profile_bytes(ctx: &IWICColorContext) -> Option<Vec<u8>> {
+    unsafe {
+        if ctx.GetType().ok()? != WICColorContextProfile {
+            return None;
+        }
+        let mut len = 0u32;
+        // Pass null when querying the byte length for the same reason as
+        // `frame_color_contexts`.
+        let hr = (Interface::vtable(ctx).GetProfileBytes)(
+            ctx.as_raw(),
+            0,
+            std::ptr::null_mut(),
+            &mut len,
+        );
+        if hr.is_err() || len == 0 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len as usize).ok()?;
+        bytes.resize(len as usize, 0);
+        let mut read = 0u32;
+        ctx.GetProfileBytes(&mut bytes, &mut read).ok()?;
+        bytes.truncate(read as usize);
+        Some(bytes)
+    }
+}
+
+/// Returns the RGB ICC color contexts from `frame`, skipping CMYK sources and
+/// non-RGB profiles so they are never attached to RGB output.
+///
+/// # Safety
+/// COM must be initialized on the calling thread and `wic`/`frame` must be live
+/// COM objects.
+unsafe fn rgb_color_contexts(
+    wic: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+    pixel_format: Option<&GUID>,
+) -> Vec<Option<IWICColorContext>> {
+    if pixel_format.is_some_and(is_cmyk_wic_format) {
+        return Vec::new();
+    }
+    unsafe {
+        frame_color_contexts(wic, frame)
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .and_then(|ctx| color_context_profile_bytes(ctx))
+                    .is_some_and(|bytes| is_rgb_icc_profile(&bytes))
+            })
+            .collect()
+    }
+}
+
+/// Builds a WIC color context from raw ICC bytes when they describe an RGB
+/// color space.
+///
+/// # Safety
+/// COM must be initialized on the calling thread and `wic` must be live.
+unsafe fn color_context_from_icc(wic: &IWICImagingFactory, icc: &[u8]) -> Option<IWICColorContext> {
+    if !is_rgb_icc_profile(icc) {
+        return None;
+    }
+    unsafe {
+        let ctx = wic.CreateColorContext().ok()?;
+        ctx.InitializeFromMemory(icc).ok()?;
+        Some(ctx)
     }
 }
 
@@ -480,6 +633,7 @@ fn encode_image_crate(
         .ok()?;
     let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().ok();
+    let icc = decoder.icc_profile().ok().flatten();
     let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
     if let Some(orientation) = orientation {
         decoded.apply_orientation(orientation);
@@ -525,13 +679,29 @@ fn encode_image_crate(
         if out_w == 0 || out_h == 0 {
             return None;
         }
-        encode_wic_source(wic, &source, out_w, out_h, false, png, quality)
+        let color_contexts: Vec<Option<IWICColorContext>> = icc
+            .as_deref()
+            .and_then(|bytes| color_context_from_icc(wic, bytes))
+            .into_iter()
+            .map(Some)
+            .collect();
+        encode_wic_source(
+            wic,
+            &source,
+            out_w,
+            out_h,
+            false,
+            png,
+            quality,
+            &color_contexts,
+        )
     }
 }
 
-/// Encodes `source` (`width` × `height`) as a metadata-free PNG (straight
-/// `32bppBGRA`) or JPEG (`24bppBGR` with `ImageQuality`, compositing alpha over
-/// white when `!opaque`).
+/// Encodes `source` (`width` × `height`) as a PNG (straight `32bppBGRA`) or
+/// JPEG (`24bppBGR` with `ImageQuality`, compositing alpha over white when
+/// `!opaque`), preserving any RGB ICC `color_contexts`.
+#[allow(clippy::too_many_arguments)]
 fn encode_wic_source(
     wic: &IWICImagingFactory,
     source: &IWICBitmapSource,
@@ -540,6 +710,7 @@ fn encode_wic_source(
     opaque: bool,
     png: bool,
     quality: Percentage,
+    color_contexts: &[Option<IWICColorContext>],
 ) -> Option<(Vec<u8>, Size<DevicePixels>)> {
     let out_size = Size::new(
         DevicePixels(i32::try_from(width).ok()?),
@@ -576,6 +747,11 @@ fn encode_wic_source(
             frame.SetPixelFormat(&mut fmt).ok()?;
             if fmt != GUID_WICPixelFormat32bppBGRA {
                 return None;
+            }
+            if !color_contexts.is_empty()
+                && let Err(e) = frame.SetColorContexts(color_contexts)
+            {
+                log::warn!("cannot preserve picked image color context: {e}");
             }
             frame.WritePixels(height, stride, &pixels).ok()?;
             frame.Commit().ok()?;
@@ -639,6 +815,11 @@ fn encode_wic_source(
             frame.SetPixelFormat(&mut fmt).ok()?;
             if fmt != GUID_WICPixelFormat24bppBGR {
                 return None;
+            }
+            if !color_contexts.is_empty()
+                && let Err(e) = frame.SetColorContexts(color_contexts)
+            {
+                log::warn!("cannot preserve picked image color context: {e}");
             }
             frame.WritePixels(height, stride, &bgr).ok()?;
             frame.Commit().ok()?;
@@ -1369,5 +1550,400 @@ mod tests {
         expected.sort_unstable();
         actual.sort_unstable();
         assert_eq!(actual, expected);
+    }
+
+    fn minimal_icc_profile(color_space: &[u8; 4]) -> Vec<u8> {
+        let mut tags: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+        let make_desc = |label: &[u8]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"desc");
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&((label.len() + 1) as u32).to_be_bytes());
+            buf.extend_from_slice(label);
+            buf.push(0);
+            // Unicode localizable count (0) and ScriptCode header (2 + 1 + 67 zero bytes).
+            buf.extend_from_slice(&[0u8; 4 + 4 + 2 + 1 + 67]);
+            buf
+        };
+        let make_text = |s: &[u8]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"text");
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(s);
+            buf.push(0);
+            buf
+        };
+        let make_xyz = |x: i32, y: i32, z: i32| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"XYZ ");
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&x.to_be_bytes());
+            buf.extend_from_slice(&y.to_be_bytes());
+            buf.extend_from_slice(&z.to_be_bytes());
+            buf
+        };
+        let make_curv_gamma = |gamma_u8fixed8: u16| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"curv");
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.extend_from_slice(&1u32.to_be_bytes());
+            buf.extend_from_slice(&gamma_u8fixed8.to_be_bytes());
+            buf
+        };
+
+        let make_lut8 = |in_ch: u8, out_ch: u8| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"mft1");
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.push(in_ch);
+            buf.push(out_ch);
+            buf.push(2); // 2x2... grid
+            buf.push(0);
+            // 3x3 identity matrix in s15Fixed16.
+            for row in 0..3 {
+                for col in 0..3 {
+                    let v = if row == col { 0x0001_0000i32 } else { 0 };
+                    buf.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            for _ in 0..in_ch {
+                buf.extend(0u8..=255);
+            }
+            let clut_points = 2usize.pow(u32::from(in_ch));
+            buf.resize(buf.len() + clut_points * usize::from(out_ch), 128);
+            for _ in 0..out_ch {
+                buf.extend(0u8..=255);
+            }
+            buf
+        };
+
+        let is_rgb = color_space == b"RGB ";
+        tags.push((
+            *b"desc",
+            make_desc(if is_rgb { b"Test RGB" } else { b"Test CMYK" }),
+        ));
+        tags.push((*b"cprt", make_text(b"none")));
+        tags.push((*b"wtpt", make_xyz(0x0000_F6D6, 0x0001_0000, 0x0000_D32D)));
+        if is_rgb {
+            tags.push((*b"rXYZ", make_xyz(0x0000_6FA2, 0x0000_38F5, 0x0000_0390)));
+            tags.push((*b"gXYZ", make_xyz(0x0000_6299, 0x0000_B785, 0x0000_18DA)));
+            tags.push((*b"bXYZ", make_xyz(0x0000_24A0, 0x0000_0F84, 0x0000_B6CF)));
+            let trc = make_curv_gamma(0x0233); // gamma 2.2
+            tags.push((*b"rTRC", trc.clone()));
+            tags.push((*b"gTRC", trc.clone()));
+            tags.push((*b"bTRC", trc));
+        } else {
+            let a2b = make_lut8(4, 3);
+            let b2a = make_lut8(3, 4);
+            tags.push((*b"A2B0", a2b.clone()));
+            tags.push((*b"B2A0", b2a.clone()));
+            tags.push((*b"A2B1", a2b.clone()));
+            tags.push((*b"B2A1", b2a.clone()));
+            tags.push((*b"A2B2", a2b));
+            tags.push((*b"B2A2", b2a));
+            tags.push((*b"gamt", make_lut8(3, 1)));
+        }
+
+        let mut header = vec![0u8; 128];
+        header[8..12].copy_from_slice(&[0x02, 0x10, 0x00, 0x00]); // v2.1.0
+        header[12..16].copy_from_slice(if is_rgb { b"mntr" } else { b"prtr" });
+        header[16..20].copy_from_slice(color_space);
+        header[20..24].copy_from_slice(b"XYZ ");
+        for (i, field) in [2020u16, 1, 1, 0, 0, 0].into_iter().enumerate() {
+            header[24 + i * 2..26 + i * 2].copy_from_slice(&field.to_be_bytes());
+        }
+        header[36..40].copy_from_slice(b"acsp");
+        header[40..44].copy_from_slice(b"MSFT");
+        header[68..72].copy_from_slice(&0x0000_F6D6u32.to_be_bytes());
+        header[72..76].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        header[76..80].copy_from_slice(&0x0000_D32Du32.to_be_bytes());
+
+        let mut table = Vec::new();
+        table.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+        let mut data = Vec::new();
+        let data_base = 128 + 4 + tags.len() * 12;
+        for (sig, payload) in &tags {
+            let offset = (data_base + data.len()) as u32;
+            let size = payload.len() as u32;
+            table.extend_from_slice(sig);
+            table.extend_from_slice(&offset.to_be_bytes());
+            table.extend_from_slice(&size.to_be_bytes());
+            data.extend_from_slice(payload);
+            while !data.len().is_multiple_of(4) {
+                data.push(0);
+            }
+        }
+
+        let mut profile = Vec::with_capacity(data_base + data.len());
+        profile.extend_from_slice(&header);
+        profile.extend_from_slice(&table);
+        profile.extend_from_slice(&data);
+        let total = profile.len() as u32;
+        profile[0..4].copy_from_slice(&total.to_be_bytes());
+        profile
+    }
+
+    fn encode_wic_bytes_with_icc(
+        container: &GUID,
+        format: &GUID,
+        width: u32,
+        height: u32,
+        bpp: u32,
+        pixels: &[u8],
+        icc: &[u8],
+    ) -> Vec<u8> {
+        with_wic(|wic| {
+            let wic = wic.expect("WIC factory");
+            // SAFETY: COM initialized by `with_wic`; `pixels` holds `height`
+            // rows of `width * bpp` bytes and `icc` outlives initialization.
+            unsafe {
+                let stream = SHCreateMemStream(None).expect("mem stream");
+                let encoder = wic
+                    .CreateEncoder(container, std::ptr::null())
+                    .expect("encoder");
+                encoder
+                    .Initialize(&stream, WICBitmapEncoderNoCache)
+                    .expect("encoder init");
+                let mut frame = None;
+                encoder
+                    .CreateNewFrame(&mut frame, std::ptr::null_mut())
+                    .expect("new frame");
+                let frame = frame.expect("frame");
+                frame
+                    .Initialize(None::<&IPropertyBag2>)
+                    .expect("frame init");
+                frame.SetSize(width, height).expect("frame size");
+                let mut fmt = *format;
+                frame.SetPixelFormat(&mut fmt).expect("pixel format");
+                assert_eq!(fmt, *format);
+                let ctx = wic.CreateColorContext().expect("color context");
+                ctx.InitializeFromMemory(icc).expect("init icc");
+                frame.SetColorContexts(&[Some(ctx)]).expect("set icc");
+                frame
+                    .WritePixels(height, width * bpp, pixels)
+                    .expect("write pixels");
+                frame.Commit().expect("frame commit");
+                encoder.Commit().expect("encoder commit");
+                let mut size = 0u64;
+                stream
+                    .Seek(0, STREAM_SEEK_END, Some(&raw mut size))
+                    .expect("seek end");
+                stream.Seek(0, STREAM_SEEK_SET, None).expect("seek start");
+                let mut out = vec![0u8; size as usize];
+                let mut read = 0u32;
+                stream
+                    .Read(out.as_mut_ptr().cast(), size as u32, Some(&raw mut read))
+                    .ok()
+                    .expect("read stream");
+                out.truncate(read as usize);
+                out
+            }
+        })
+    }
+
+    fn read_icc_profiles(bytes: &[u8]) -> Vec<Vec<u8>> {
+        with_wic(|wic| {
+            let wic = wic.expect("WIC factory");
+            // SAFETY: COM initialized by `with_wic`; `bytes` outlives COM objects.
+            unsafe {
+                let stream = wic.CreateStream().expect("stream");
+                stream.InitializeFromMemory(bytes).expect("init stream");
+                let decoder = wic
+                    .CreateDecoderFromStream(
+                        &stream,
+                        std::ptr::null(),
+                        WICDecodeMetadataCacheOnDemand,
+                    )
+                    .expect("decoder");
+                let frame = decoder.GetFrame(0).expect("frame");
+                frame_color_contexts(wic, &frame)
+                    .into_iter()
+                    .filter_map(|entry| color_context_profile_bytes(&entry?))
+                    .collect()
+            }
+        })
+    }
+
+    fn uncompressed_tiff_orientation_6(
+        width: u32,
+        height: u32,
+        samples_per_pixel: u16,
+        bits_per_sample: u16,
+        photometric: u16,
+        pixels: &[u8],
+    ) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        let entry = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        let entry_count = 10u16;
+        let bps_offset = 8 + 2 + u32::from(entry_count) * 12 + 4;
+        let bps_bytes = u32::from(samples_per_pixel) * 2;
+        let strip_offset = bps_offset + bps_bytes;
+        tiff.extend_from_slice(&entry_count.to_le_bytes());
+        entry(&mut tiff, 256, 4, 1, width);
+        entry(&mut tiff, 257, 4, 1, height);
+        entry(
+            &mut tiff,
+            258,
+            3,
+            u32::from(samples_per_pixel),
+            if samples_per_pixel <= 2 {
+                u32::from(bits_per_sample)
+            } else {
+                bps_offset
+            },
+        );
+        entry(&mut tiff, 259, 3, 1, 1); // Uncompressed
+        entry(&mut tiff, 262, 3, 1, u32::from(photometric));
+        entry(&mut tiff, 273, 4, 1, strip_offset);
+        entry(&mut tiff, 274, 3, 1, 6); // Orientation = 6 (90° CW)
+        entry(&mut tiff, 277, 3, 1, u32::from(samples_per_pixel));
+        entry(&mut tiff, 278, 4, 1, height);
+        entry(&mut tiff, 279, 4, 1, pixels.len() as u32);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..samples_per_pixel {
+            tiff.extend_from_slice(&bits_per_sample.to_le_bytes());
+        }
+        tiff.extend_from_slice(pixels);
+        tiff
+    }
+
+    #[test]
+    fn preserves_rgb_icc_profile_on_jpeg_and_png_reencode() {
+        let rgb_icc = minimal_icc_profile(b"RGB ");
+        assert!(is_rgb_icc_profile(&rgb_icc));
+
+        let jpeg = encode_wic_bytes_with_icc(
+            &GUID_ContainerFormatJpeg,
+            &GUID_WICPixelFormat24bppBGR,
+            32,
+            24,
+            3,
+            &textured_bgr(32, 24),
+            &rgb_icc,
+        );
+        let png = encode_wic_bytes_with_icc(
+            &GUID_ContainerFormatPng,
+            &GUID_WICPixelFormat32bppBGRA,
+            32,
+            24,
+            4,
+            &vec![200; 32 * 24 * 4],
+            &rgb_icc,
+        );
+        assert_eq!(read_icc_profiles(&jpeg), vec![rgb_icc.clone()]);
+        assert_eq!(read_icc_profiles(&png), vec![rgb_icc.clone()]);
+
+        with_wic(|wic| {
+            let mut qual_req = PickRequest::default();
+            qual_req.quality = Some(Percentage(0.8));
+            let reenc = prepare_with_wic(wic, jpeg.clone(), "p3.jpg", &qual_req).expect("jpeg");
+            assert_eq!(reenc.mime, "image/jpeg");
+            assert_eq!(read_icc_profiles(&reenc.data), vec![rgb_icc.clone()]);
+
+            let mut scale_req = PickRequest::default();
+            scale_req.max_dimension = Some(DevicePixels(16));
+            let scaled_jpg =
+                prepare_with_wic(wic, jpeg, "p3.jpg", &scale_req).expect("scaled jpeg");
+            assert_eq!(scaled_jpg.size, px(16, 12));
+            assert_eq!(read_icc_profiles(&scaled_jpg.data), vec![rgb_icc.clone()]);
+
+            let scaled_png = prepare_with_wic(wic, png, "p3.png", &scale_req).expect("scaled png");
+            assert_eq!(scaled_png.mime, "image/png");
+            assert_eq!(scaled_png.size, px(16, 12));
+            assert_eq!(read_icc_profiles(&scaled_png.data), vec![rgb_icc]);
+        });
+    }
+
+    #[test]
+    fn drops_cmyk_icc_profile_when_converting_to_rgb_jpeg() {
+        let cmyk_icc = minimal_icc_profile(b"CMYK");
+        assert!(!is_rgb_icc_profile(&cmyk_icc));
+        assert!(is_cmyk_wic_format(&GUID_WICPixelFormat32bppCMYK));
+
+        let cmyk_pixels = vec![0u8; 16 * 12 * 4];
+        let cmyk_tiff = encode_wic_bytes_with_icc(
+            &GUID_ContainerFormatTiff,
+            &GUID_WICPixelFormat32bppCMYK,
+            16,
+            12,
+            4,
+            &cmyk_pixels,
+            &cmyk_icc,
+        );
+        assert_eq!(read_icc_profiles(&cmyk_tiff), vec![cmyk_icc]);
+
+        with_wic(|wic| {
+            let wic_ref = wic.expect("WIC factory");
+            // SAFETY: COM initialized by `with_wic`; `cmyk_tiff` outlives COM objects.
+            unsafe {
+                let stream = wic_ref.CreateStream().expect("stream");
+                stream
+                    .InitializeFromMemory(&cmyk_tiff)
+                    .expect("init stream");
+                let decoder = wic_ref
+                    .CreateDecoderFromStream(
+                        &stream,
+                        std::ptr::null(),
+                        WICDecodeMetadataCacheOnDemand,
+                    )
+                    .expect("decoder");
+                let frame = decoder.GetFrame(0).expect("frame");
+                assert!(
+                    rgb_color_contexts(wic_ref, &frame, Some(&GUID_WICPixelFormat32bppCMYK))
+                        .is_empty()
+                );
+            }
+            let converted = prepare_with_wic(wic, cmyk_tiff, "print.tif", &PickRequest::default())
+                .expect("cmyk tiff -> jpeg");
+            assert_eq!(converted.mime, "image/jpeg");
+            assert_eq!(converted.size, px(16, 12));
+            assert!(converted.data.starts_with(&[0xFF, 0xD8]));
+            assert!(
+                read_icc_profiles(&converted.data).is_empty(),
+                "CMYK profile must not be attached to RGB JPEG output"
+            );
+        });
+    }
+
+    #[test]
+    fn rotates_cached_cmyk_and_16bit_tiff_with_exif_orientation() {
+        // 8x16 16-bit RGB uncompressed TIFF, EXIF orientation 6 -> 16x8.
+        let mut rgb16 = Vec::with_capacity(8 * 16 * 6);
+        for _ in 0..(8 * 16) {
+            rgb16.extend_from_slice(&0xFFFFu16.to_le_bytes()); // R
+            rgb16.extend_from_slice(&0x4000u16.to_le_bytes()); // G
+            rgb16.extend_from_slice(&0x2000u16.to_le_bytes()); // B
+        }
+        let tiff16 = uncompressed_tiff_orientation_6(8, 16, 3, 16, 2, &rgb16);
+
+        // 8x16 8-bit CMYK uncompressed TIFF, EXIF orientation 6 -> 16x8.
+        let cmyk = [255u8, 0, 0, 0].repeat(8 * 16);
+        let tiff_cmyk = uncompressed_tiff_orientation_6(8, 16, 4, 8, 5, &cmyk);
+
+        with_wic(|wic| {
+            let out16 = prepare_with_wic(wic, tiff16, "wide16.tif", &PickRequest::default())
+                .expect("16-bit rotated tiff");
+            assert_eq!(out16.mime, "image/jpeg");
+            assert_eq!(out16.size, px(16, 8));
+            assert!(out16.data.starts_with(&[0xFF, 0xD8]));
+            let (dw, dh, ori, _) = decode_bgra_and_orientation(&out16.data);
+            assert_eq!((dw, dh, ori), (16, 8, 1));
+
+            let out_cmyk = prepare_with_wic(wic, tiff_cmyk, "cmyk.tif", &PickRequest::default())
+                .expect("cmyk rotated tiff");
+            assert_eq!(out_cmyk.mime, "image/jpeg");
+            assert_eq!(out_cmyk.size, px(16, 8));
+            assert!(out_cmyk.data.starts_with(&[0xFF, 0xD8]));
+            let (dw, dh, ori, _) = decode_bgra_and_orientation(&out_cmyk.data);
+            assert_eq!((dw, dh, ori), (16, 8, 1));
+        });
     }
 }
