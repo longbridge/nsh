@@ -147,11 +147,26 @@ fn leaf_layer(view: &NSView) -> Option<Retained<objc2_quartz_core::CALayer>> {
 }
 
 /// `children` (AppKit's accessibility children of `view`) with `view`'s
-/// leaves (#2066), which are in no view hierarchy for AppKit to list.
+/// leaves (#2066), which are in no view hierarchy for AppKit to list. A
+/// plain one (a row with a rule) is no element: as AppKit does for a view,
+/// the elements inside it are listed in its place.
 pub(crate) fn with_leaves(
     view: &NshView,
     children: Option<Retained<NSArray>>,
 ) -> Option<Retained<NSArray>> {
+    fn list(leaf: &NshView, out: &mut Vec<Retained<AnyObject>>) {
+        if leaf.try_state().is_some_and(|s| is_plain(&s)) {
+            // Its own leaves, read through the same way.
+            out.extend(
+                leaf.ns()
+                    .accessibilityChildren()
+                    .iter()
+                    .flat_map(|c| c.iter()),
+            );
+        } else {
+            out.push(AsRef::<AnyObject>::as_ref(leaf.ns()).retain());
+        }
+    }
     if let Some(all) = view.mixed_children() {
         // In their order: the AppKit children that are views of its
         // children go where those are.
@@ -161,7 +176,7 @@ pub(crate) fn with_leaves(
         for child in &all {
             let ns: &NSView = child.ns();
             if child.is_leaf_layer() {
-                out.push(AsRef::<AnyObject>::as_ref(child.ns()).retain());
+                list(child, &mut out);
                 continue;
             }
             for (i, k) in kids.iter().enumerate() {
@@ -192,11 +207,9 @@ pub(crate) fn with_leaves(
         return children;
     }
     let mut out: Vec<Retained<AnyObject>> = children.iter().flat_map(|c| c.iter()).collect();
-    out.extend(
-        leaves
-            .iter()
-            .map(|l| AsRef::<AnyObject>::as_ref(l.ns()).retain()),
-    );
+    for leaf in &leaves {
+        list(leaf, &mut out);
+    }
     Some(NSArray::from_retained_slice(&out))
 }
 
@@ -307,10 +320,8 @@ pub(crate) fn controls(children: Option<Retained<NSArray>>) -> Retained<NSArray>
                 continue;
             }
             let content = child.downcast_ref::<NSView>().filter(|view| {
-                NshView::from_ns(view).is_some_and(|v| {
-                    v.try_state()
-                        .is_some_and(|s| is_content(&s) || (v.is_leaf_layer() && is_plain(&s)))
-                })
+                NshView::from_ns(view)
+                    .is_some_and(|v| v.try_state().is_some_and(|s| is_content(&s)))
             });
             match content {
                 Some(view) => gather(view.accessibilityChildren(), out),
@@ -346,14 +357,13 @@ pub(crate) fn in_reading_order(
     if list.count() < 2 {
         return children;
     }
-    let container = view.container();
     let mut keyed = Vec::with_capacity(list.count());
     for child in list.iter() {
         let native = child
             .downcast_ref::<NSView>()
             .map(Message::retain)
             .or_else(|| text_spans::owner(&child));
-        let Some(origin) = native.as_deref().and_then(|v| child_origin(&container, v)) else {
+        let Some(origin) = native.as_deref().and_then(|v| child_origin(view, v)) else {
             return children;
         };
         keyed.push((origin, child));
@@ -363,16 +373,25 @@ pub(crate) fn in_reading_order(
     Some(NSArray::from_retained_slice(&ordered))
 }
 
-/// The frame origin of the child view of `container` that `view` is or is
-/// in.
-fn child_origin(container: &NSView, view: &NSView) -> Option<Point<Points>> {
+/// The frame origin of the child of `parent` that `view` is or is in.
+fn child_origin(parent: &NshView, view: &NSView) -> Option<Point<Points>> {
+    let container = parent.container();
     let mut at = view.retain();
     loop {
-        let parent = superview(&at)?;
-        if std::ptr::eq(&*parent, container) {
+        // A leaf (#2066) is in no view hierarchy.
+        if let Some(leaf) = NshView::from_ns(&at).filter(NshView::is_leaf_layer) {
+            let above = leaf.parent_view()?;
+            if std::ptr::eq(above.ns(), parent.ns()) {
+                break;
+            }
+            at = above.ns().retain();
+            continue;
+        }
+        let above = superview(&at)?;
+        if std::ptr::eq(&*above, &*container) {
             break;
         }
-        at = parent;
+        at = above;
     }
     let child = NshView::from_ns(&at)?;
     child.try_state().map(|s| s.frame.origin)
@@ -428,9 +447,8 @@ fn is_content(s: &ViewState) -> bool {
         .is_some_and(|spec| !spec.hidden && spec.role.is_content())
 }
 
-/// True when the view of `s` is no element. AppKit lists the elements
-/// inside such a view in its place, but a leaf (#2066) is listed itself
-/// ([`with_leaves`]).
+/// True when the view of `s` is no element: the elements inside it are
+/// listed in its place, by AppKit or for a leaf by [`with_leaves`].
 fn is_plain(s: &ViewState) -> bool {
     s.access()
         .and_then(|a| a.spec.as_ref())

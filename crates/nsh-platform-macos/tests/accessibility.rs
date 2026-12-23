@@ -28,6 +28,9 @@ mod overlap;
 #[path = "accessibility/rich_editor.rs"]
 mod rich_editor;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/ruled_rows.rs"]
+mod ruled_rows;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/sink_text.rs"]
 mod sink_text;
 #[cfg(target_os = "macos")]
@@ -42,6 +45,7 @@ fn main() {
     actions::run();
     leaf_frames::run();
     overlap::run();
+    ruled_rows::run();
     sink_text::run();
     rich_editor::run();
     editor::run();
