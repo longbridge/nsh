@@ -29,6 +29,9 @@ const INSERT: u8 = 2;
 const SELECT: u8 = 3;
 const BLUR: u8 = 4;
 const CLEAR: u8 = 5;
+const SELECT_ALL: u8 = 6;
+const RESET: u8 = 7;
+const FORMAT: u8 = 8;
 
 static NEXT_ACTION: AtomicU8 = AtomicU8::new(NO_ACTION);
 static REPORTED_VALUE: Mutex<String> = Mutex::new(String::new());
@@ -73,6 +76,9 @@ fn Line() -> impl IntoElement {
             SELECT => field.set_selection(3, 5),
             BLUR => field.blur(),
             CLEAR => value.set(String::new()),
+            SELECT_ALL => field.set_selection(0, 8),
+            RESET => value.set("ab cd ef".into()),
+            FORMAT => value.set("ab,cd.efg".into()),
             _ => {}
         }
     });
@@ -190,6 +196,36 @@ fn into_an_unfocused_line() {
     });
     act(INSERT);
     reported("X Y");
+    // A value the app sets makes the range it had a caret at its end.
+    for (select, range, expected) in [
+        (SELECT, NSRange::new(3, 2), "ab,cdX Y.efg"),
+        (SELECT_ALL, NSRange::new(0, 8), "ab,cd.efgX Y"),
+    ] {
+        act(RESET);
+        until("the value being reset", || {
+            field.stringValue().to_string() == "ab cd ef"
+        });
+        act(FOCUS);
+        until("the input taking the focus", || {
+            field.currentEditor().is_some()
+        });
+        act(select);
+        until("the selection", || {
+            field
+                .currentEditor()
+                .is_some_and(|editor| editor.selectedRange() == range)
+        });
+        act(BLUR);
+        until("the input losing the focus", || {
+            field.currentEditor().is_none()
+        });
+        act(FORMAT);
+        until("the value being formatted", || {
+            field.stringValue().to_string() == "ab,cd.efg"
+        });
+        act(INSERT);
+        reported(expected);
+    }
     surface.stop();
     window.close();
 }

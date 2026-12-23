@@ -116,7 +116,8 @@ focus sets it from `onFocus`, which applies once the engine answers.
 
 A single-line field has an editor, and with it a selection and an undo history, only while it is edited.
 `InputState::left_selection` keeps the selection its editing ended with, so `insertText` on an unfocused field goes
-over it (`insert_unedited`), and the caret after the text is where the next focus starts
+over it (`insert_unedited`), and the caret after the text is where the next focus starts. A value the app sets makes it
+a caret at its end, as in an edited field: the range is another text by then
 (`tests/native/inserted_text.rs`, `NSH_INSERTED_TEXT_CHECK_ONLY=1`).
 
 The ordinary-window checks in `tests/native/tap_feedback.rs`

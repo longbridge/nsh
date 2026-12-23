@@ -4047,22 +4047,25 @@ impl InputState {
         drop(config);
         let color = self.text_color();
         editor.apply_spacing(spacing, &color, locale);
-        if let Some(caret) = caret {
-            let len = utf16_len(text) as u32;
-            let caret = if caret >= old_len {
+        let len = utf16_len(text) as u32;
+        let moved = |caret: u32| {
+            if caret >= old_len {
                 len
             } else {
                 caret.min(len)
-            };
-            editor.select(caret, caret);
+            }
+        };
+        if let Some(caret) = caret {
+            editor.select(moved(caret), moved(caret));
         } else {
-            // The selections kept for a field that is not edited: a caret
-            // at the end stays there, as above.
-            let len = utf16_len(text) as u32;
-            for kept in [&self.left_selection, &self.pending_selection] {
-                if kept.get() == Some((old_len, old_len)) {
-                    kept.set(Some((len, len)));
-                }
+            // The selections kept for a field that is not edited. The one it
+            // had becomes a caret, as above: its range is another text now.
+            // The app's own stays, except a caret at the end.
+            if let Some((_, end)) = self.left_selection.get() {
+                self.left_selection.set(Some((moved(end), moved(end))));
+            }
+            if self.pending_selection.get() == Some((old_len, old_len)) {
+                self.pending_selection.set(Some((len, len)));
             }
         }
         self.applying.set(false);
