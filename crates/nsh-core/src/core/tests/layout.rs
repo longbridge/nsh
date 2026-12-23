@@ -1926,3 +1926,105 @@ fn end_keeps_the_end_while_what_shows_there_is_measured() {
     let batch = c.commit().unwrap();
     assert_eq!(scrolled_from(&batch, 0.0), 0.0, "no scroll once released");
 }
+
+/// `aspectRatio` follows the size an item is flexed to, not the one its
+/// style asks for; the sizes are Chrome's.
+#[test]
+fn aspect_ratio_follows_the_flexed_size() {
+    use StyleValue::{Number as N, Str as S};
+    type Props<'a> = &'a [(&'a str, StyleValue<'a>)];
+    // The item (with a child 3 by 3) in a flex container 200 wide, or 200
+    // tall in a column.
+    let item = |container: Props<'_>, item: Props<'_>| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        let small: Props<'_> = &[("width", N(3.0)), ("height", N(3.0))];
+        for (id, parent, style) in [(2, ROOT_ID, container), (3, 2, item), (4, 3, small)] {
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(style_op(id, style));
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let size = frame_of(&c.commit().unwrap(), 3).unwrap().size;
+        (size.width.0, size.height.0)
+    };
+    let row: Props<'_> = &[
+        ("flexDirection", S("row")),
+        ("width", N(200.0)),
+        ("alignItems", S("flex-start")),
+    ];
+    let stretch: Props<'_> = &[("flexDirection", S("row")), ("width", N(200.0))];
+    let column: Props<'_> = &[("height", N(200.0)), ("alignItems", S("flex-start"))];
+    let ratio = ("aspectRatio", N(5.0));
+    assert_eq!(item(row, &[("flex", N(1.0)), ratio]), (200.0, 40.0), "flex");
+    assert_eq!(
+        item(stretch, &[("flex", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "stretched"
+    );
+    assert_eq!(
+        item(column, &[("flex", N(1.0)), ratio]),
+        (1000.0, 200.0),
+        "column"
+    );
+    assert_eq!(
+        item(row, &[("width", N(100.0)), ("flexGrow", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "grown"
+    );
+    assert_eq!(
+        item(row, &[("width", N(400.0)), ("flexShrink", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "shrunk"
+    );
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), ("maxWidth", N(100.0)), ratio]),
+        (100.0, 20.0),
+        "under a maximum"
+    );
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), ("height", N(10.0)), ratio]),
+        (200.0, 10.0),
+        "a height of its own"
+    );
+    assert_eq!(
+        item(
+            row,
+            &[
+                ("flex", N(1.0)),
+                ("boxSizing", S("content-box")),
+                ("padding", N(10.0)),
+                ratio
+            ]
+        ),
+        (200.0, 56.0),
+        "content-box"
+    );
+    // Stretched in a column, it is as wide as its content.
+    let tall: Props<'_> = &[("height", N(200.0)), ("alignSelf", S("flex-start"))];
+    assert_eq!(
+        item(tall, &[("flex", N(1.0)), ratio]),
+        (3.0, 200.0),
+        "stretched in a column"
+    );
+    assert_eq!(
+        item(row, &[("width", S("50%")), ("flexGrow", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "a percentage, grown"
+    );
+    let flat = ("aspectRatio", N(100.0));
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), flat]),
+        (200.0, 2.0),
+        "tall content"
+    );
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), ("minHeight", S("auto")), flat]),
+        (200.0, 3.0),
+        "tall content, an automatic minimum"
+    );
+}

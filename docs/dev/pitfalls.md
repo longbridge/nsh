@@ -45,6 +45,12 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Taffy 0.15 custom measure callbacks must delegate to `taffy::compute_leaf_layout`** and only compute the content size. Returning the
   content size directly skips resolving the leaf's own style (width / height / padding / min / max), so leaves such as
   `<Image style={{width: 48}}>` end up with a zero size.
+- **Taffy sizes a flex item with an `aspectRatio` across by its content, or by the size its style asks for**, not by the size it
+  is flexed to: `flex: 1` in a row was as tall as its content (an empty box had no height), and a `width` that grew kept
+  the height of the width before. `View::ratio_cross_size` (`core/layout_tree.rs`) answers with the ratio of the flexed
+  size, and `FlexItemStyle` hides the ratio from Taffy where it would take the size from the style. An item stretched in a
+  column is as wide as its content, as in Chrome. An `aspectRatio` with a maximum across an item that is flexed, or with a
+  maximum along one whose size across is set, still follows Taffy.
 - **Taffy 0.15's rounding pass is off; the core rounds layouts itself** (`rounded`, `Core::layout_origin`, the frame walk). Taffy rounds
   absolutely positioned nodes through their containing block's list of "hoisted" children, which it leaves stale: a childless node keeps
   the absolute child it last laid out, a hidden subtree's are never filled, a containing block served from the cache keeps its old ones.

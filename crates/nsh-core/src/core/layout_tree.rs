@@ -62,12 +62,15 @@ use std::{
 
 use rustc_hash::FxHasher;
 use taffy::{
-    AvailableSpace, BlockContext, CacheTree, DetailedGridInfo, DetailedLayoutInfo, Display,
-    FlexDirection, FlexWrap, Layout, LayoutBlockContainer, LayoutContainingBlock,
-    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
-    NodeId, RequestedAxis, RunMode, Size, SizingMode, Style, TraversePartialTree, TraverseTree,
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_oof_layout, compute_root_layout,
+    AlignItems, AlignSelf, AvailableSpace, BlockContext, BoxGenerationMode, BoxSizing, CacheTree,
+    CompactLength, Contain, ContainingBlockClaims, CoreStyle, DetailedGridInfo, DetailedLayoutInfo,
+    Dimension, Direction, Display, FlexDirection, FlexWrap, FlexboxItemStyle, Layout,
+    LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer,
+    LayoutInput, LayoutOutput, LayoutPartialTree, LengthPercentage, LengthPercentageAuto, NodeId,
+    Overflow, Point, Position, Rect, RequestedAxis, ResolveOrZero, RunMode, Size, SizingMode,
+    Style, TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
+    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_oof_layout,
+    compute_root_layout,
 };
 
 use super::{
@@ -1992,6 +1995,80 @@ where
         input
     }
 
+    /// The cross size a flex container asks of `node`, its item, when the
+    /// item's `aspectRatio` gives it: from the main size flexing gave the
+    /// item (`flex: 1` in a row is as tall as it grew wide), as CSS does.
+    /// Taffy asks for the size of the content there, so a box without any
+    /// had no height. Whether content may still make it larger: only where
+    /// its minimum is written `auto`.
+    ///
+    /// Asked again each time and not cached: it depends on the direction of
+    /// the container, which the inputs do not tell.
+    fn ratio_cross_size(&self, node: NodeId, inputs: &LayoutInput) -> Option<(Size<f32>, bool)> {
+        let style = &self.node(node).style;
+        let ratio = style.aspect_ratio.filter(|r| *r > 0.0)?;
+        if inputs.run_mode != RunMode::ComputeSize
+            || inputs.sizing_mode != SizingMode::ContentSize
+            || style.display == Display::None
+            || self.tree.grid().is_some()
+        {
+            return None;
+        }
+        let row = match (inputs.known_dimensions, inputs.axis) {
+            (
+                Size {
+                    width: Some(_),
+                    height: None,
+                },
+                RequestedAxis::Vertical,
+            ) => true,
+            (
+                Size {
+                    width: None,
+                    height: Some(_),
+                },
+                RequestedAxis::Horizontal,
+            ) => false,
+            _ => return None,
+        };
+        let parent = &self.node(self.tree.layout_parent(node)?).style;
+        if parent.display != Display::Flex
+            || is_row(parent.flex_direction) != row
+            || !flexing_sets_ratio(style, parent)
+        {
+            return None;
+        }
+        // The ratio is of the box `width` and `height` size.
+        let edges = match style.box_sizing {
+            BoxSizing::BorderBox => Size::ZERO,
+            BoxSizing::ContentBox => (style
+                .padding
+                .resolve_or_zero(inputs.parent_size.width, |_, _| 0.0)
+                + style
+                    .border
+                    .resolve_or_zero(inputs.parent_size.width, |_, _| 0.0))
+            .sum_axes(),
+        };
+        let known = inputs.known_dimensions;
+        let (size, cross, min) = if let Some(width) = known.width {
+            let height = (width - edges.width).max(0.0) / ratio + edges.height;
+            (
+                Size { width, height },
+                style.size.height,
+                style.min_size.height,
+            )
+        } else {
+            let height = known.height?;
+            let width = (height - edges.height).max(0.0) * ratio + edges.width;
+            (
+                Size { width, height },
+                style.size.width,
+                style.min_size.width,
+            )
+        };
+        cross.is_auto().then_some((size, min.is_auto()))
+    }
+
     /// What both `compute_child_layout` and `compute_block_child_layout`
     /// run (`TaffyView::compute_child_layout`).
     fn compute_child_layout(
@@ -2004,6 +2081,10 @@ where
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             self.tree.nodes[key(node)].last = None;
             return compute_hidden_layout(self, node);
+        }
+        let ratio = self.ratio_cross_size(node, &inputs);
+        if let Some((size, false)) = ratio {
+            return LayoutOutput::from_outer_size(size);
         }
         let keyed = self.keyed(node, inputs);
         self.tree.lookups += 1;
@@ -2035,6 +2116,13 @@ where
         });
         if inputs.run_mode == RunMode::PerformLayout {
             self.tree.nodes[key(node)].last = Some((inputs, output.clone()));
+        }
+        if let Some((size, true)) = ratio {
+            let size = Size {
+                width: size.width.max(output.size.width),
+                height: size.height.max(output.size.height),
+            };
+            return LayoutOutput::from_outer_size(size);
         }
         output
     }
@@ -2308,6 +2396,143 @@ where
     }
 }
 
+fn is_row(direction: FlexDirection) -> bool {
+    matches!(direction, FlexDirection::Row | FlexDirection::RowReverse)
+}
+
+/// Whether `item`'s `aspectRatio` may take its cross size from the main
+/// size it is flexed to in `container`. Not in a column where it stretches:
+/// CSS makes the line as wide as the item's content there. Nor in a column
+/// where nothing but its content says how tall it is: the ratio then takes
+/// the height from the width.
+fn flexing_sets_ratio(item: &Style, container: &Style) -> bool {
+    let align = item.align_self.unwrap_or(container.align_items);
+    let stretched = matches!(align, AlignItems::STRETCH | AlignItems::NORMAL)
+        && !item.margin.left.is_auto()
+        && !item.margin.right.is_auto();
+    let sized = !item.flex_basis.is_auto() || !item.size.height.is_auto();
+    is_row(container.flex_direction) || (!stretched && sized)
+}
+
+/// Whether the cross size of a flex item is its main size by its
+/// `aspectRatio` and nothing else: it is to follow the size the item is
+/// flexed to ([`View::ratio_cross_size`]), where Taffy would take it from
+/// the `width` (in a row) its style asks for. With a minimum or maximum
+/// across, which the ratio carries over to the main size, or a percentage
+/// that may have nothing to be of, it is left to Taffy.
+fn ratio_follows_flexing(style: &Style, container: &Style) -> bool {
+    let row = is_row(container.flex_direction);
+    let (main, cross, min, max, of) = if row {
+        (
+            style.size.width,
+            style.size.height,
+            style.min_size.height,
+            style.max_size.height,
+            container.size.width,
+        )
+    } else {
+        (
+            style.size.height,
+            style.size.width,
+            style.min_size.width,
+            style.max_size.width,
+            container.size.height,
+        )
+    };
+    let length = |v: Dimension| v.into_raw().tag() == CompactLength::LENGTH_TAG;
+    let percent = main.into_raw().tag() == CompactLength::PERCENT_TAG;
+    let unset = |v: LengthPercentageAuto| v.is_auto() || v == LengthPercentageAuto::length(0.0);
+    (length(main) || (percent && length(of)))
+        && flexing_sets_ratio(style, container)
+        && cross.is_auto()
+        && unset(min)
+        && max.is_auto()
+}
+
+/// A flex item's style as Taffy's flexbox reads it: without the
+/// `aspectRatio` that [`ratio_follows_flexing`] applies later.
+struct FlexItemStyle<'a> {
+    style: &'a Style,
+    aspect_ratio: Option<f32>,
+}
+
+impl CoreStyle for FlexItemStyle<'_> {
+    type CustomIdent = <Style as CoreStyle>::CustomIdent;
+
+    fn box_generation_mode(&self) -> BoxGenerationMode {
+        self.style.box_generation_mode()
+    }
+    fn is_block(&self) -> bool {
+        self.style.is_block()
+    }
+    fn is_compressible_replaced(&self) -> bool {
+        self.style.is_compressible_replaced()
+    }
+    fn is_replaced(&self) -> bool {
+        self.style.is_replaced()
+    }
+    fn box_sizing(&self) -> BoxSizing {
+        self.style.box_sizing()
+    }
+    fn direction(&self) -> Direction {
+        self.style.direction()
+    }
+    fn overflow(&self) -> Point<Overflow> {
+        self.style.overflow()
+    }
+    fn scrollbar_width(&self) -> f32 {
+        self.style.scrollbar_width()
+    }
+    fn position(&self) -> Position {
+        self.style.position()
+    }
+    fn inset(&self) -> Rect<LengthPercentageAuto> {
+        self.style.inset()
+    }
+    fn is_containing_block(&self) -> ContainingBlockClaims {
+        self.style.is_containing_block()
+    }
+    fn size(&self) -> Size<Dimension> {
+        self.style.size()
+    }
+    fn min_size(&self) -> Size<LengthPercentageAuto> {
+        self.style.min_size()
+    }
+    fn max_size(&self) -> Size<LengthPercentageAuto> {
+        self.style.max_size()
+    }
+    fn aspect_ratio(&self) -> Option<f32> {
+        self.aspect_ratio
+    }
+    fn margin(&self) -> Rect<LengthPercentageAuto> {
+        self.style.margin()
+    }
+    fn padding(&self) -> Rect<LengthPercentage> {
+        self.style.padding()
+    }
+    fn border(&self) -> Rect<LengthPercentage> {
+        self.style.border()
+    }
+    fn contain(&self) -> Contain {
+        self.style.contain()
+    }
+}
+
+impl FlexboxItemStyle for FlexItemStyle<'_> {
+    fn flex_basis(&self) -> Dimension {
+        self.style.flex_basis()
+    }
+    fn flex_grow(&self) -> f32 {
+        self.style.flex_grow()
+    }
+    fn flex_shrink(&self) -> f32 {
+        self.style.flex_shrink()
+    }
+    fn align_self(&self) -> Option<AlignSelf> {
+        self.style.align_self()
+    }
+}
+
 impl<C, M> LayoutFlexboxContainer for View<'_, C, M>
 where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
@@ -2317,7 +2542,7 @@ where
     where
         Self: 'a;
     type FlexboxItemStyle<'a>
-        = &'a Style
+        = FlexItemStyle<'a>
     where
         Self: 'a;
 
@@ -2326,7 +2551,16 @@ where
     }
 
     fn get_flexbox_child_style(&self, child: NodeId) -> Self::FlexboxItemStyle<'_> {
-        &self.node(child).style
+        let style = &self.node(child).style;
+        FlexItemStyle {
+            style,
+            aspect_ratio: style.aspect_ratio.filter(|_| {
+                self.tree.grid().is_some()
+                    || self.tree.layout_parent(child).is_none_or(|parent| {
+                        !ratio_follows_flexing(style, &self.node(parent).style)
+                    })
+            }),
+        }
     }
 }
 
