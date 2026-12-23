@@ -154,6 +154,9 @@ jobs:
       - name: Test Tab wrapping inside a modal in a browser
         run: node --test crates/nsh-platform-web/web/modal-tab-browser.test.mjs
 
+      - name: Test focus, scrolling and transitions in hidden screens in a browser
+        run: node --test crates/nsh-platform-web/web/sleep-browser.test.mjs
+
       - name: Test mouse coordinates through transforms in a browser
         run: node --test crates/nsh-platform-web/web/mouse-browser.test.mjs
 

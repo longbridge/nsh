@@ -287,6 +287,8 @@ text(move || total.get())
 
 Tailwind 类 `line-clamp-*`、`text-ellipsis` 和 `text-clip` 设置同样的键，`truncate`（`.truncate()`）是单行并以省略号截断；作为样式键，它们也能用在状态样式和变体中。
 
+在桌面平台和桌面浏览器中，指针停在被截断的文字上时，会用提示显示它的全文；放得下的文字不显示。应用不需要添加或判断任何东西，AppKit 的 expansion tooltip 也是这样做的。提示使用主题的 popover 外观。文字本身或外层元素设置了 [`tooltip`](../elements/tooltip.md) 时显示应用自己的提示，链接则显示它的目标地址；设置了 `textOverflow: "clip"` 的文字不显示提示。
+
 宽度由内容决定的文本（绝对定位，或在列中靠一侧对齐而不是拉伸铺满）不会比它最长的单词更窄，与网页一致：空间不够时单词保持完整，文本取最长单词的宽度。给定了宽度的文本（设置了宽度、最大宽度，或拉伸铺满所在的列）保持这个宽度，比它更长的单词在字符之间断开。
 
 `whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行；加上 `overflow-hidden text-ellipsis` 时，这一行末尾显示省略号，与 `truncate` 相同。`text-pretty`（`.text_pretty()`）换行时不让末行只剩一两个字：末行短于宽度四分之一时，在不增加行数的前提下从上面几行挪字过来。同时设了 `line-clamp-*` 时，文本在行数上限内放得下就照样处理，超过上限被截断的保持原样。`whitespace-normal`（`.whitespace_normal()`）按常规换行。设在视图上时，它们会像 CSS 的 `white-space` 一样作用到其中的文本：
@@ -363,7 +365,7 @@ text(move || body.get()).on(EventKind::TextLayout, move |e: &EventPayload| {
 })
 ```
 
-每一行包含 `text`、`x`、`y`、`width`、`height`、`ascender`、`descender`、`capHeight` 和 `xHeight`（Rust 中为 `cap_height` 和 `x_height`）。可以用它在文字被截断时才显示“阅读更多”按钮，或让其他内容与基线对齐。
+每一行包含 `text`、`x`、`y`、`width`、`height`、`ascender`、`descender`、`capHeight` 和 `xHeight`（Rust 中为 `cap_height` 和 `x_height`）。可以用它让其他内容与基线对齐，或了解文字占了几行。`text` 是这一行对应的原文，包括被省略号代替的字符；被截断的文字会[自己显示全文](#截断)。
 
 ## 无障碍
 

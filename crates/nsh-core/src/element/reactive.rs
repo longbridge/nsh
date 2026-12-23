@@ -57,6 +57,9 @@ pub(crate) struct RustData {
     runaway: bool,
     /// Events components that run once emitted, for the core.
     emits: Vec<super::once::Emitted>,
+    /// The hosts of JS's components whose views went, for the core
+    /// ([`Runtime::take_ended`]).
+    ended: Vec<crate::NodeId>,
     /// Hosts with at least one event handler registered (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
@@ -121,6 +124,12 @@ pub(crate) fn register_api<A: super::Api>(host: crate::NodeId, api: A) {
     cleanup(move || {
         with_data(|d| d.apis.remove(&host));
     });
+}
+
+/// Tells the core once the current owner, the view of the component JS made
+/// on `host`, goes ([`Runtime::take_ended`]).
+pub(super) fn report_end(host: crate::NodeId) {
+    cleanup(move || with_data(|d| d.ended.push(host)));
 }
 
 /// The API of type `A` the component on `host` registered.
@@ -352,6 +361,13 @@ impl Runtime {
             .into_iter()
             .map(|(id, message)| (Owner::of(graph, id), message))
             .collect()
+    }
+
+    /// The hosts of the components JS made whose views went since the last
+    /// call: with what they were placed in, or released.
+    pub(crate) fn take_ended(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        std::mem::take(&mut graph().data.ended)
     }
 
     /// The events components emitted since the last call.

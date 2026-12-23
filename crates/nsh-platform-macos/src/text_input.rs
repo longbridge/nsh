@@ -859,6 +859,21 @@ impl Ctx {
         let mut pending = None;
         if focused {
             let editor = input.style_editor();
+            let secure = matches!(&*input.editor.borrow(), Editor::Line { secure: true, .. });
+            if secure
+                && crate::view::left_pressing(view.ns().mtm())
+                && let Some(editor) = &editor
+                && editor.string().length() > 0
+                && editor.window().is_some_and(|w| w.isVisible())
+            {
+                // `NSSecureTextView` keeps plaintext glyphs until `drawRect:`
+                // enables bullet substitution and invalidates glyphs. Running
+                // that draw before `mouseDown:` aligns the click's down and up
+                // hit-tests on bullets; `setWantsLayer(true)` ensures the
+                // window's initial secure focus enters `drawRect:`.
+                editor.setWantsLayer(true);
+                editor.display();
+            }
             pending = input.pending_selection.take();
             if let Some((start, end)) = pending {
                 input.editor.borrow().select(start, end);
@@ -4130,6 +4145,20 @@ impl InputState {
         let storage = unsafe { view.textStorage() };
         apply_kern(&view, storage.as_deref(), input_kern(&config.style));
         apply_text_locale(&view, storage.as_deref(), config.locale);
+        // Restyling the storage drops its layout. Without laying it out here,
+        // the focusing click on a centered or right-aligned line lands at its
+        // start and selects from there on release. A multiline input's
+        // TextKit 2 view must not be asked for its `layoutManager`.
+        if let Editor::Line { .. } = &*self.editor.borrow() {
+            // SAFETY: the field editor's layout objects, on the main thread.
+            unsafe {
+                if let (Some(layout), Some(container)) =
+                    (view.layoutManager(), view.textContainer())
+                {
+                    layout.ensureLayoutForTextContainer(&container);
+                }
+            }
+        }
         Some(view)
     }
 

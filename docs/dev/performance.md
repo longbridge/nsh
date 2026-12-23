@@ -2463,6 +2463,27 @@ Headless Chromium over CDP, a published package (`nsh package --target web`), 20
   99 → 76 `Layout`s, 3 → 2 large ones, `UpdateLayoutTree` 26 / 41 ms → 19 / 19 ms, longest task 307 / 362 ms →
   213 / 243 ms; its `Layout` total rose, 21 / 34 ms → 41 / 46 ms. Switching back measures nothing new (one layout
   before and after).
+- Screens stacked under the shown one at `opacity-0 pointer-events-none` (each fades in where it is, as tabs and
+  pages of a desktop app often do), 2026-12-23: a desktop app's whole-window prototype of 13 screens, 22 900
+  elements of which 21 600 sit on the hidden screens with 12 CSS spinners, headless Chromium 151 at 1600×1000 with
+  software rendering, the median of 20 pointer moves, each to the second frame after it. The browser repainted and
+  re-layerized the hidden screens for each frame a spinner drew (`Layerize` was most of a frame), so the page used
+  the main thread all the time. A view at opacity 0 that takes no pointer events and has no animated opacity now
+  falls asleep once its opacity transition has finished (`updateAsleep`: `.nsh-asleep`, `content-visibility: auto`
+  under an empty clip): ~50 ms instead of ~110 ms (p95 ~52 ms instead of ~128 ms), the idle main thread ~0.31 s busy
+  a second instead of 1.0 s, and a click that switches screens ~250 ms instead of ~280-315 ms. Taking in the content's
+  styles before the batch that shows it, instead of after, made a switch ~70 ms slower: the browser styled the screen
+  twice.
+- What has `content-visibility: auto` matters, as Chromium checks each such element against the viewport every frame.
+  Main-thread time a frame in plain pages of the same shape, headless Chromium 151, 2 s each:
+
+  | Hidden screens | Neither | On each child and row | On the sleeping view |
+  | --- | ---: | ---: | ---: |
+  | 13 screens of 870 direct children | 6.1 ms | 13.1 ms | 1.3 ms |
+  | The same in one wrapper each | 6.9 ms | 1.4 ms | 1.3 ms |
+  | 6 screens, each a scroll view of 500 rows | 2.8 ms | 2.1 ms | 1.0 ms |
+
+  `content-visibility: hidden` on the sleeping view took 1.0-1.4 ms in these, but nothing in it can take the focus.
 
 ## Linux startup memory budget
 

@@ -176,8 +176,8 @@ struct NodeData {
     /// Has a `panActivation`: becomes the responder when the platform
     /// activates its pan, and is not asked before.
     pan_gated: bool,
-    /// It was given a `selectionMenu`, whose functions go with it.
-    selection_menu: bool,
+    /// It was given a `contextMenu`, whose functions go with it.
+    context_menu: bool,
     /// The keys its platform props (`ios={{…}}`, …) last set, each with
     /// whether a base prop has set the same name since: an unchanged
     /// platform key is skipped only while nothing else wrote over it.
@@ -935,7 +935,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         popped: UNDEFINED,
         touch: Vec::new(),
         pan_gated: false,
-        selection_menu: false,
+        context_menu: false,
         platform_keys: Vec::new(),
         retained: Vec::new(),
         parent_ptr: ptr::null_mut(),
@@ -995,7 +995,7 @@ unsafe extern "C" fn screen_gone(
     UNDEFINED
 }
 
-unsafe extern "C" fn selection_menu_gone(
+unsafe extern "C" fn context_menu_gone(
     cx: *mut JsContext,
     _this: JsValue,
     _argc: c_int,
@@ -1006,7 +1006,7 @@ unsafe extern "C" fn selection_menu_gone(
     let mut id = 0f64;
     // SAFETY: set_prop supplied the view id as the sole data value.
     unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
-    crate::desktop::clear_header(cx, id as NodeId, crate::desktop::Handlers::SelectionMenu);
+    crate::desktop::clear_header(cx, id as NodeId, crate::desktop::Handlers::ContextMenu);
     UNDEFINED
 }
 
@@ -1445,8 +1445,8 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
             d.shared.releases.borrow_mut().push(data.id);
         }
         // Header bar handlers live as long as the page, a
-        // selection menu's as long as its view.
-        if data.tag == Some(Tag::Screen) || data.selection_menu {
+        // context menu's as long as its view.
+        if data.tag == Some(Tag::Screen) || data.context_menu {
             crate::desktop::clear_header_rt(rt, data.id);
         }
         if data.tag == Some(Tag::Modal) {
@@ -1480,7 +1480,7 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
             cur = (*cur).next_sibling;
         }
     }
-    if data.tag == Some(Tag::Screen) || data.selection_menu {
+    if data.tag == Some(Tag::Screen) || data.context_menu {
         crate::desktop::mark_header_rt(rt, data.id, mark);
     }
     for &(_, v) in &data.handlers {
@@ -2223,7 +2223,7 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "tooltip"
             | "dragPreview"
             | "canDrop"
-            | "selectionMenu"
+            | "contextMenu"
             | "headerLeftItems"
             | "headerRightItems"
             | "panActivation"
@@ -2493,23 +2493,23 @@ fn set_prop(
         }
         _ => {}
     }
-    if name == "selectionMenu" {
+    if name == "contextMenu" {
         // A bound prop's effect can run again without replacing the menu.
         // Register once with the owner that made the view instead.
         // SAFETY: live node data.
-        let had_menu = unsafe { std::mem::replace(&mut (*p).selection_menu, true) };
+        let had_menu = unsafe { std::mem::replace(&mut (*p).context_menu, true) };
         if !had_menu {
             let owner = owner_of_node(cx, id);
             if owner != reactive::NONE_OWNER {
                 let mut id = qjs::JS_NewFloat64(id as f64);
                 // SAFETY: only the numeric id, never the view, goes into the cleanup.
                 let cleanup = unsafe {
-                    qjs::JS_NewCFunctionData(cx, Some(selection_menu_gone), 0, 0, 1, &mut id)
+                    qjs::JS_NewCFunctionData(cx, Some(context_menu_gone), 0, 0, 1, &mut id)
                 };
                 reactive::with_owner(cx, owner, || reactive::add_cleanup(cx, cleanup));
             }
         }
-        return crate::desktop::set_selection_menu(cx, id, value);
+        return crate::desktop::set_context_menu(cx, id, value);
     }
     if name == "headerLeftItems" || name == "headerRightItems" {
         return crate::desktop::set_header_items(cx, id, name == "headerLeftItems", value);
@@ -9630,7 +9630,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_menu_capturing_a_parent_collects_after_unmount() {
+    fn context_menu_capturing_a_parent_collects_after_unmount() {
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
@@ -9641,7 +9641,7 @@ mod tests {
                 const ref = { current: element("view") };
                 const child = element("view");
                 append(ref.current, child);
-                prop(child, "selectionMenu", [{ label: "Copy", onSelect: () => ref.current }]);
+                prop(child, "contextMenu", [{ label: "Copy", onSelect: () => ref.current }]);
                 globalThis.dispose = mount(() => ref.current);
             })();
             "#,
@@ -9657,7 +9657,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_menu_follows_the_view_owner_not_the_updating_effect() {
+    fn context_menu_follows_the_view_owner_not_the_updating_effect() {
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
@@ -9668,14 +9668,14 @@ mod tests {
                 const view = globalThis.kept = element("view");
                 const bind = () => {
                     const onSelect = () => view;
-                    prop(view, "selectionMenu", [{ label: "Copy", onSelect }]);
+                    prop(view, "contextMenu", [{ label: "Copy", onSelect }]);
                     return new WeakRef(onSelect);
                 };
                 effect(() => {
                     if (tick()) return;
                     for (const clear of [undefined, []]) {
                         const old = bind();
-                        prop(view, "selectionMenu", clear);
+                        prop(view, "contextMenu", clear);
                         if (old.deref()) throw Error("kept cleared menu");
                     }
                     const old = bind();

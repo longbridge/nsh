@@ -255,6 +255,7 @@ final class CanvasPainter {
     private float curX, curY, startX, startY;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float[] pts = new float[6];
+    private final double[] arcToOut = new double[4];
     /**
      * The elements of `path`, `operand` and `rect` as they are built, for the shadow masks' keys (when the drawing
      * sets a shadow; null until one does).
@@ -945,6 +946,60 @@ final class CanvasPainter {
         }
     }
 
+    /**
+     * Canvas `arcTo` geometry in user space, kept in a static nested class with no Android types so plain-JDK
+     * tests can exercise it directly.
+     */
+    static final class ArcTo {
+        /**
+         * Solves the arc tangent to `(x0, y0) -> (x1, y1)` and `(x1, y1) -> (x2, y2)` with radius `r`.
+         * Writes `{cx, cy, start, sweep}` into `out` and returns true; returns false when the corner
+         * degenerates to a straight line to `(x1, y1)`.
+         */
+        static boolean solve(
+                double x0, double y0, double x1, double y1, double x2, double y2, double r,
+                double[] out) {
+            double ux = x0 - x1, uy = y0 - y1;
+            double vx = x2 - x1, vy = y2 - y1;
+            double lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy);
+            if (!(r > 0) || !Double.isFinite(r)
+                    || !(lu >= 1e-9) || !Double.isFinite(lu)
+                    || !(lv >= 1e-9) || !Double.isFinite(lv)) {
+                return false;
+            }
+            ux /= lu; uy /= lu;
+            vx /= lv; vy /= lv;
+            double cross = ux * vy - uy * vx;
+            if (!(Math.abs(cross) >= 1e-9)) return false;
+            double half = Math.atan2(Math.abs(cross), ux * vx + uy * vy) / 2.0;
+            // From p1 to the tangent points, and to the center along the angle bisector.
+            double tangent = r / Math.tan(half);
+            double bx = ux + vx, by = uy + vy;
+            double lb = Math.hypot(bx, by);
+            if (!(lb >= 1e-9)) return false;
+            double toCenter = r / Math.sin(half);
+            double cx = x1 + bx / lb * toCenter;
+            double cy = y1 + by / lb * toCenter;
+            double tx0 = x1 + ux * tangent, ty0 = y1 + uy * tangent;
+            double tx2 = x1 + vx * tangent, ty2 = y1 + vy * tangent;
+            double a0 = Math.atan2(ty0 - cy, tx0 - cx);
+            double a2 = Math.atan2(ty2 - cy, tx2 - cx);
+            // The short way round: the arc between the tangent points is under a half turn.
+            double sweep = a2 - a0;
+            if (sweep > Math.PI) sweep -= 2 * Math.PI;
+            else if (sweep < -Math.PI) sweep += 2 * Math.PI;
+            if (!Double.isFinite(cx) || !Double.isFinite(cy)
+                    || !Double.isFinite(a0) || !Double.isFinite(sweep)) {
+                return false;
+            }
+            out[0] = cx;
+            out[1] = cy;
+            out[2] = a0;
+            out[3] = sweep;
+            return true;
+        }
+    }
+
     /** Canvas `arcTo`: the arc tangent to the lines to (x1, y1) and from it to (x2, y2). */
     private void arcTo(Path p, float x1, float y1, float x2, float y2, float r) {
         if (!hasPoint) {
@@ -952,35 +1007,20 @@ final class CanvasPainter {
             return;
         }
         // The current point, back in user space.
-        Matrix inverse = new Matrix();
-        if (!s.ctm.invert(inverse)) return;
-        float[] last = {curX, curY};
-        inverse.mapPoints(last);
-        float x0 = last[0], y0 = last[1];
-        double dx0 = x0 - x1, dy0 = y0 - y1, dx2 = x2 - x1, dy2 = y2 - y1;
-        double l0 = Math.hypot(dx0, dy0), l2 = Math.hypot(dx2, dy2);
-        double cross = dx0 * dy2 - dy0 * dx2;
-        if (r == 0 || l0 == 0 || l2 == 0 || Math.abs(cross) < 1e-9) {
+        float x0 = curX, y0 = curY;
+        if (!s.identity()) {
+            if (!s.ctm.invert(inverse)) return;
+            pts[0] = curX;
+            pts[1] = curY;
+            inverse.mapPoints(pts, 0, pts, 0, 1);
+            x0 = pts[0];
+            y0 = pts[1];
+        }
+        if (!ArcTo.solve(x0, y0, x1, y1, x2, y2, r, arcToOut)) {
             lineTo(p, x1, y1);
             return;
         }
-        double angle = Math.acos(Math.max(-1, Math.min(1, (dx0 * dx2 + dy0 * dy2) / (l0 * l2))));
-        double tangent = r / Math.tan(angle / 2);
-        double tx0 = x1 + dx0 / l0 * tangent, ty0 = y1 + dy0 / l0 * tangent;
-        double tx2 = x1 + dx2 / l2 * tangent, ty2 = y1 + dy2 / l2 * tangent;
-        // The center: from the first tangent point, perpendicular towards the inside.
-        double nx = -dy0 / l0, ny = dx0 / l0;
-        if (cross > 0) {
-            nx = -nx;
-            ny = -ny;
-        }
-        double ccx = tx0 + nx * r, ccy = ty0 + ny * r;
-        double a0 = Math.atan2(ty0 - ccy, tx0 - ccx), a2 = Math.atan2(ty2 - ccy, tx2 - ccx);
-        double sweep = a2 - a0;
-        while (sweep > Math.PI) sweep -= 2 * Math.PI;
-        while (sweep < -Math.PI) sweep += 2 * Math.PI;
-        lineTo(p, (float) tx0, (float) ty0);
-        arc(p, (float) ccx, (float) ccy, r, r, 0, (float) a0, (float) sweep);
+        arc(p, (float) arcToOut[0], (float) arcToOut[1], r, r, 0, (float) arcToOut[2], (float) arcToOut[3]);
     }
 
     // --- Painting -------------------------------------------------------------

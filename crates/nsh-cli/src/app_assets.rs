@@ -118,13 +118,17 @@ fn walk(
 }
 
 /// Copies the assets into `to`, a desktop package's `nsh/assets`, with their
-/// permissions. A relative link to a file or directory that ships too stays
-/// a link: a framework's `Versions/Current` and a library's versioned names
-/// are links, and `codesign` refuses a framework without them.
+/// permissions. For non-Windows targets, a relative link to a file or
+/// directory that ships too stays a link: a framework's `Versions/Current`
+/// and a library's versioned names are links, and `codesign` refuses a
+/// framework without them. Windows packages hold no links, even when built
+/// on Unix.
 pub(crate) fn copy<'a>(
     assets: impl IntoIterator<Item = &'a Asset>,
     to: &Path,
+    os: Option<Os>,
 ) -> anyhow::Result<()> {
+    let links = os != Some(Os::Windows);
     let assets: Vec<&Asset> = assets.into_iter().collect();
     let paths: HashSet<&str> = assets.iter().map(|a| a.path.as_str()).collect();
     // The path itself, a directory with files, or one behind a link that
@@ -145,7 +149,7 @@ pub(crate) fn copy<'a>(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let copied = match link_target(asset) {
+        let copied = match links.then(|| link_target(asset)).flatten() {
             Some((target, name)) if ships(&name) => symlink(&target, &dest),
             _ if asset.source.is_dir() => {
                 bail!(
@@ -401,7 +405,7 @@ mod tests {
 
         let assets = added(serde_json::json!({ "assets": ["lib"] }), &dir, Os::MacOs).unwrap();
         let out = dir.join("out");
-        copy(&assets, &out).unwrap();
+        copy(&assets, &out, Some(Os::MacOs)).unwrap();
         let kit = out.join("lib/Kit.framework");
         let link = |path: &str| fs::read_link(kit.join(path)).unwrap();
         assert_eq!(link("Versions/Current"), Path::new("A"));
@@ -417,14 +421,27 @@ mod tests {
         assert_eq!(fs::read(note).unwrap(), b"y");
 
         // A package that holds no links gets the files they name.
+        let windows = added(serde_json::json!({ "assets": ["lib"] }), &dir, Os::Windows).unwrap();
         assert_eq!(
-            paths(&added(serde_json::json!({ "assets": ["lib"] }), &dir, Os::Windows).unwrap()),
+            paths(&windows),
             [
                 "lib/Kit.framework/Kit",
                 "lib/Kit.framework/Versions/A/Kit",
                 "lib/Kit.framework/Versions/Current/Kit",
                 "lib/note.txt",
             ]
+        );
+        let win_out = dir.join("win-out");
+        copy(&windows, &win_out, Some(Os::Windows)).unwrap();
+        for path in paths(&windows) {
+            assert!(
+                fs::symlink_metadata(win_out.join(path)).unwrap().is_file(),
+                "Windows packages must copy symlinked asset files, not create symlinks: {path}"
+            );
+        }
+        assert_eq!(
+            fs::read(win_out.join("lib/Kit.framework/Kit")).unwrap(),
+            b"x"
         );
         symlink("..", dir.join("lib/up")).unwrap();
         let error = added(serde_json::json!({ "assets": ["lib"] }), &dir, Os::Windows).unwrap_err();
