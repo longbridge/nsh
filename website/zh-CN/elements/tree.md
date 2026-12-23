@@ -123,6 +123,7 @@ fn files() -> impl IntoElement {
 | `selected` | `.selected(..)` | `string \| null` | 无 | 选中项目的 id（受控），`null` 表示没有。 |
 | `defaultSelected` | `.default_selected(..)` | `string` | 无 | 未设置 `selected` 时，一开始选中的项目。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 只读的树：不响应点按和按键，不是键盘焦点的一站，每一行都应用 `disabled:`；显示 `expanded` 和 `selected` 所说的状态。 |
+| `expandOnPress` | `.expand_on_press(..)` | `boolean` | `true` | 点按文件夹所在的行时，选中它的同时展开或收起它。设为 `false` 时点按只选中。 |
 | `reveal` | `.reveal(..)` | `boolean` | `false` | 展开和收起时，项目之后的行以弹簧动画移到新位置，由原生执行。开启“减弱动态效果”时关闭。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对树的称呼（“文件”）。 |
 | `renderItem` | `.render_item(..)` | `(entry: TreeEntry) => JSX.Element` | 无 | 可见行的内容；没有它时行显示项目的标签。 |
@@ -160,6 +161,26 @@ fn files() -> impl IntoElement {
   items={files}
   onItemPress={({ id, clicks }) => clicks < 2 && isFile(id) && openFile(id)}
   onAction={({ id }) => openFile(id)}
+/>
+```
+
+如果树里的文件夹本身也是一个页面，设置 `expandOnPress={false}`：点按一行只选中它，由 `renderItem` 里自己响应点按的箭头修改 `expanded`。下面的按键仍会展开和收起，屏幕阅读器激活这一行时也是如此：
+
+```tsx
+<Tree
+  items={categories}
+  expandOnPress={false}
+  expanded={expanded()}
+  onExpandedChange={(e) => expanded.set(e.expanded)}
+  onSelectedChange={({ selected }) => openCategory(selected)}
+  renderItem={(entry) => (
+    <View class="flex-row items-center">
+      <View onPress={() => toggle(entry.id)} class="size-6">
+        {entry.folder ? <Chevron /> : null}
+      </View>
+      <Text>{entry.label}</Text>
+    </View>
+  )}
 />
 ```
 
@@ -226,6 +247,6 @@ files?.revealItem("src/ui/tree.rs");
 
 ## 平台说明
 
-- iOS、Android 和 Mac Catalyst：轻点选中一行，并展开或收起文件夹；连续轻点两次对项目执行操作（`onAction`）。
+- iOS、Android 和 Mac Catalyst：轻点选中一行，并展开或收起文件夹（`expandOnPress` 为 `false` 时除外）；连续轻点两次对项目执行操作（`onAction`）。
 - 桌面（macOS、Windows、Linux、GPUI）和 Web：点击效果相同，并让树获得键盘焦点，可用上面的按键在其中移动；双击对项目执行操作。
 - 每个平台都绘制应用设置的样式：树、行以及行的内容。

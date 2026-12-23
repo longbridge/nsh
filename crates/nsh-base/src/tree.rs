@@ -451,6 +451,13 @@ pub struct TreeProps {
     /// each is dimmed; it shows what `expanded` and `selected` say.
     #[prop(default)]
     pub disabled: Prop<bool>,
+    /// A press of a folder's row expands or collapses it as it selects it
+    /// (default `true`). With `false` a press only selects: the app changes
+    /// `expanded` where it wants (a chevron of `renderItem` that takes the
+    /// press itself). The keys, and a screen reader's activation of the row,
+    /// which has no chevron to go to, expand and collapse either way.
+    #[prop(default = true)]
+    pub expand_on_press: Prop<bool>,
     /// Expanding and collapsing move the rows after the item to their new
     /// places with a spring, critically damped (`Collapsible`'s `reveal`),
     /// run natively; the rows that come show at once and the rows that go
@@ -1001,7 +1008,9 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
             return;
         };
         select_node(node, false);
-        set_open(node, !is_open(node));
+        if clicks == 0 || props.expand_on_press.get_untracked() {
+            set_open(node, !is_open(node));
+        }
         // The keys go on from the row pressed.
         if desktop && !focused.get_untracked() && !props.disabled.get_untracked() {
             root.focus();

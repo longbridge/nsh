@@ -66,6 +66,8 @@ struct HarnessProps {
     collapsed: bool,
     /// `onItemPress` is logged as `press=<id>:<clicks>`.
     log_presses: bool,
+    /// The tree's `expandOnPress`.
+    expand_on_press: bool,
 }
 
 fn props() -> HarnessProps {
@@ -77,6 +79,7 @@ fn props() -> HarnessProps {
         custom: false,
         collapsed: false,
         log_presses: false,
+        expand_on_press: true,
     }
 }
 
@@ -132,6 +135,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .item_class("focus:opacity-50")
         .accessibility_label("Files")
         .disabled(disabled)
+        .expand_on_press(props.expand_on_press)
         .on_expanded_change(move |ids: &Vec<SharedString>| {
             push(format!("expanded={}", ids.join(",")));
             if follow {
@@ -391,6 +395,25 @@ fn a_press_selects_a_row_and_expands_or_collapses_a_folder() {
     see(&mut app, "selected:src/lib.rs");
     assert!(app.screen().selected("role:treeitem[lib.rs]").unwrap());
     assert!(!app.screen().selected("role:treeitem[docs]").unwrap());
+}
+
+#[test]
+fn without_expand_on_press_a_press_only_selects_a_folder() {
+    let mut app = start(HarnessProps {
+        expand_on_press: false,
+        log_presses: true,
+        ..props()
+    });
+    app.press("text:docs").unwrap();
+    see(&mut app, "selected:docs");
+    assert_eq!(log(&app), "selected=docs press=docs:1");
+    // The keys still expand it.
+    key(&mut app, "right");
+    see(&mut app, "expanded:src,docs");
+    single_press_pause(&mut app);
+    app.press("text:docs").unwrap();
+    app.wait_for("text:guide.md").unwrap();
+    see(&mut app, "expanded:src,docs");
 }
 
 #[test]

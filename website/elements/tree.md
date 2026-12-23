@@ -136,6 +136,7 @@ chevron turns with a transition.
 | `selected` | `.selected(..)` | `string \| null` | none | The selected item's id (controlled), `null` for none. |
 | `defaultSelected` | `.default_selected(..)` | `string` | none | The selected item at first, while `selected` is not set. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | A read-only tree: no presses or keys, no stop of the keyboard focus, `disabled:` on every row; it shows what `expanded` and `selected` say. |
+| `expandOnPress` | `.expand_on_press(..)` | `boolean` | `true` | A press of a folder's row expands or collapses it as it selects it. With `false` a press only selects. |
 | `reveal` | `.reveal(..)` | `boolean` | `false` | Expanding and collapsing move the rows after the item to their new places with a spring, run natively. Off with reduced motion. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call the tree ("Files"). |
 | `renderItem` | `.render_item(..)` | `(entry: TreeEntry) => JSX.Element` | none | A row's content, for the rows in view; without it a row shows the item's label. |
@@ -176,6 +177,28 @@ opening a file that is already open should do nothing:
   items={files}
   onItemPress={({ id, clicks }) => clicks < 2 && isFile(id) && openFile(id)}
   onAction={({ id }) => openFile(id)}
+/>
+```
+
+In a tree whose folders are pages of their own, set `expandOnPress={false}`: a press of a row only selects it, and a
+chevron in `renderItem` that takes the press itself changes `expanded`. The keys below still expand and collapse, and
+so does a screen reader's activation of the row:
+
+```tsx
+<Tree
+  items={categories}
+  expandOnPress={false}
+  expanded={expanded()}
+  onExpandedChange={(e) => expanded.set(e.expanded)}
+  onSelectedChange={({ selected }) => openCategory(selected)}
+  renderItem={(entry) => (
+    <View class="flex-row items-center">
+      <View onPress={() => toggle(entry.id)} class="size-6">
+        {entry.folder ? <Chevron /> : null}
+      </View>
+      <Text>{entry.label}</Text>
+    </View>
+  )}
 />
 ```
 
@@ -251,8 +274,8 @@ expands a folder and enters it, Right collapses it and selects the parent. Up, D
 
 ## Platform notes
 
-- iOS, Android and Mac Catalyst: a tap selects a row and expands or collapses a folder; a double tap acts on the item
-  (`onAction`).
+- iOS, Android and Mac Catalyst: a tap selects a row and expands or collapses a folder (unless `expandOnPress` is
+  `false`); a double tap acts on the item (`onAction`).
 - Desktops (macOS, Windows, Linux, GPUI) and the web: a click does the same and gives the tree the keyboard focus, and
   the keys above move in it; a double click acts on the item.
 - Every platform draws what the app styles: the tree, its rows and their content.

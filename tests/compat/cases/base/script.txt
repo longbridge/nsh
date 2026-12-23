@@ -6250,6 +6250,19 @@ expect Expanded: src,lazy
 expect Presses: src/lib.rs:1,src/lib.rs:1,lazy:1
 covers [events] Tree.onItemPress
 
+# base-tree-expand-on-press
+# A tap of a folder's row only selects it; the app's chevron expands it and
+# leaves the selection.
+tap id:case-base-tree-expand-on-press
+expect Picked: none
+tap id:chevron-src
+expect Open: src
+expect Picked: none
+tap text:src
+expect Picked: src
+expect Open: src
+covers [props] Tree.expandOnPress
+
 # base-host-accessibility
 # A component's host takes a view's accessibility props, as a view does.
 tap id:case-base-host-accessibility
