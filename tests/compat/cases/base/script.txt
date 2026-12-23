@@ -5729,6 +5729,7 @@ tap id:case-base-rich-editor-kit
 tap text:RunKit
 expect Kit: true true true
 expect Configure: false true unknown
+expect Block image: false true
 expect Extension: bold mark 100 true
 expect Extend: 200 underline true
 expect Define: HEY extension xHI

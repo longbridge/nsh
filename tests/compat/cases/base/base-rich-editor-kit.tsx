@@ -80,6 +80,15 @@ function App() {
       }
       return `${editor.can(command("toggleHeading", { level: 3 }))} ${editor.can(command("toggleHeading", { level: 2 }))} ${bold}`;
     });
+    step("Block image", () => {
+      const html = '<p>a</p><img src="a.png"><p>b</p>';
+      const read = (extensions: RichExtension[]) => {
+        const editor = createRichEditor({ extensions });
+        editor.setContent(html, "html");
+        return editor.getHTML() === html;
+      };
+      return `${read([StarterKit.configure()])} ${read([StarterKit.configure({ image: { inline: false } })])}`;
+    });
     step("Extension", () => {
       const bold: RichExtension = Bold.configure({});
       return `${bold.name} ${bold.type} ${bold.priority} ${bold instanceof RichExtension}`;

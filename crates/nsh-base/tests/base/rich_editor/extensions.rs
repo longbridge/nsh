@@ -12,6 +12,7 @@ use std::sync::{
 use nsh_base::rich_editor::{
     commands::{CommandFactory, command, tiptap},
     extensions::{Extension, ExtensionManager, kit, starter},
+    formats::{DocFormat, DomParser, MarkdownFormat, ParseOptions, doc_to_html},
     model::{MarkSpec, ParseRule},
     state::{EditorState, EditorStateConfig, KeyEvent, TextSelection},
 };
@@ -228,4 +229,95 @@ fn extend_replaces_parts() {
 #[test]
 fn duplicate_extensions_are_refused() {
     assert!(ExtensionManager::with_core(vec![kit::starter_kit(), kit::bold()]).is_err());
+}
+
+/// The starter kit with `RichImage`'s `inline` set to `false`.
+fn block_images() -> ExtensionManager {
+    ExtensionManager::with_core(vec![
+        kit::starter_kit().configure(json!({ "image": { "inline": false } })),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn images_are_inline_unless_configured_as_blocks() {
+    let html = r#"<p>a</p><img src="a.png"><p>b</p>"#;
+    let read = |manager: &ExtensionManager| {
+        let doc = DomParser::from_schema(manager.schema()).parse(html, &ParseOptions::default());
+        doc.check().unwrap();
+        doc_to_html(&doc)
+    };
+    let starter = ExtensionManager::with_core(vec![kit::starter_kit()]).unwrap();
+    assert_eq!(
+        read(&starter),
+        r#"<p>a</p><p><img src="a.png"></p><p>b</p>"#
+    );
+    assert_eq!(read(&block_images()), html);
+}
+
+#[test]
+fn a_block_image_is_inserted_between_the_blocks() {
+    let manager = block_images();
+    let state = state(&manager, "ab", 2, 2);
+    let set_image = manager
+        .commands()
+        .make("setImage", &json!({ "src": "a.png" }), manager.schema())
+        .unwrap();
+    let mut out = None;
+    assert!(set_image(&state, Some(&mut |tr| out = Some(tr))));
+    let state = state.apply(out.unwrap()).unwrap();
+    state.doc().check().unwrap();
+    assert_eq!(
+        doc_to_html(state.doc()),
+        r#"<p>a</p><img src="a.png"><p>b</p>"#
+    );
+}
+
+#[test]
+fn markdown_reads_and_writes_block_images() {
+    let manager = block_images();
+    let format = MarkdownFormat::default();
+    let read = |text: &str| {
+        let doc = format.parse(manager.schema(), text).unwrap();
+        doc.check().unwrap();
+        doc
+    };
+    let doc = read("one ![x](a.png) two\n\n![y](b.png \"t\")");
+    assert_eq!(
+        doc_to_html(&doc),
+        concat!(
+            r#"<p>one</p><img src="a.png" alt="x"><p>two</p>"#,
+            r#"<img src="b.png" alt="y" title="t">"#
+        )
+    );
+    let written = format.serialize(&doc).unwrap();
+    assert_eq!(
+        written.trim_end(),
+        "one\n\n![x](a.png)\n\ntwo\n\n![y](b.png \"t\")"
+    );
+    assert_eq!(read(&written), doc);
+    // In a heading, a list item (which starts with a paragraph), a quote
+    // and a link, whose mark a block does not take.
+    for text in [
+        "# Title ![x](a.png)",
+        "- ![x](a.png)",
+        "> ![x](a.png)",
+        "[![x](a.png)](https://a.com)",
+    ] {
+        assert!(doc_to_html(&read(text)).contains(r#"<img src="a.png" alt="x">"#));
+    }
+}
+
+#[test]
+fn markdown_reads_a_block_image_in_a_table_cell() {
+    let manager = ExtensionManager::with_core(vec![
+        kit::starter_kit().configure(json!({ "image": { "inline": false } })),
+        kit::table_kit(),
+    ])
+    .unwrap();
+    let doc = MarkdownFormat::default()
+        .parse(manager.schema(), "| h |\n| --- |\n| ![x](a.png) |")
+        .unwrap();
+    doc.check().unwrap();
+    assert!(doc_to_html(&doc).contains(r#"<img src="a.png" alt="x">"#));
 }

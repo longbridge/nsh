@@ -518,6 +518,52 @@ impl Reader<'_> {
         self.node(&self.names.paragraph, Attrs::new(), inline)
     }
 
+    /// Adds the textblock `make` makes of `content` to `out`. Markdown's
+    /// images are inline, but a schema's may be blocks (`image`'s option
+    /// `inline: false`), which no textblock holds: those split it, and the
+    /// white space beside them goes, as at a paragraph's ends.
+    fn textblocks(
+        &self,
+        content: Vec<Node>,
+        make: impl Fn(Vec<Node>) -> Result<Node, FormatError>,
+        out: &mut Vec<Node>,
+    ) -> Result<(), FormatError> {
+        if content.iter().all(Node::is_inline) {
+            out.push(make(content)?);
+            return Ok(());
+        }
+        for run in content.chunk_by(|a, b| a.is_inline() && b.is_inline()) {
+            if !run[0].is_inline() {
+                out.extend_from_slice(run);
+                continue;
+            }
+            let run = self.trimmed(run.to_vec());
+            if !run.is_empty() {
+                out.push(make(run)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// `run` without the white space at its ends.
+    fn trimmed(&self, mut run: Vec<Node>) -> Vec<Node> {
+        while let Some(first) = run.first()
+            && let Some(text) = first.text()
+            && text.starts_with(char::is_whitespace)
+        {
+            let kept = self.text(text.trim_start(), first.marks().to_vec());
+            run.splice(..1, kept);
+        }
+        while let Some(last) = run.last()
+            && let Some(text) = last.text()
+            && text.ends_with(char::is_whitespace)
+        {
+            let kept = self.text(text.trim_end(), last.marks().to_vec());
+            run.splice(run.len() - 1.., kept);
+        }
+        run
+    }
+
     fn blocks(&self, nodes: &[mdast::Node]) -> Result<Vec<Node>, FormatError> {
         if self.depth.get() >= MAX_DEPTH {
             let text = plain_text(nodes);
@@ -536,16 +582,20 @@ impl Reader<'_> {
         match node {
             mdast::Node::Paragraph(p) => {
                 let inline = self.inlines(&p.children, &[]);
-                out.push(self.paragraph(inline)?);
+                self.textblocks(inline, |inline| self.paragraph(inline), out)?;
             }
             mdast::Node::Heading(h) => {
                 let inline = self.inlines(&h.children, &[]);
                 if self.has_node(&n.heading) {
                     let mut attrs = Attrs::new();
                     attrs.insert(n.heading_level.clone(), Value::from(h.depth));
-                    out.push(self.node(&n.heading, attrs, inline)?);
+                    self.textblocks(
+                        inline,
+                        |inline| self.node(&n.heading, attrs.clone(), inline),
+                        out,
+                    )?;
                 } else {
-                    out.push(self.paragraph(inline)?);
+                    self.textblocks(inline, |inline| self.paragraph(inline), out)?;
                 }
             }
             mdast::Node::Blockquote(q) => {
@@ -664,7 +714,7 @@ impl Reader<'_> {
                 _ => {
                     let inline = self.inlines(std::slice::from_ref(other), &[]);
                     if !inline.is_empty() {
-                        out.push(self.paragraph(inline)?);
+                        self.textblocks(inline, |inline| self.paragraph(inline), out)?;
                     }
                 }
             },
@@ -708,9 +758,14 @@ impl Reader<'_> {
                 {
                     attrs.insert(TEXT_ALIGN.into(), Value::from(align));
                 }
-                let paragraph = self.node(&self.names.paragraph, attrs, inline)?;
+                let mut blocks = Vec::new();
+                self.textblocks(
+                    inline,
+                    |inline| self.node(&self.names.paragraph, attrs.clone(), inline),
+                    &mut blocks,
+                )?;
                 cells.push(
-                    ty.create(None, Fragment::from(vec![paragraph]), Vec::new())
+                    ty.create(None, Fragment::from(blocks), Vec::new())
                         .map_err(make)?,
                 );
             }
@@ -835,11 +890,17 @@ impl Reader<'_> {
         attrs.insert("src".into(), Value::from(url));
         attrs.insert("alt".into(), Value::from(alt));
         attrs.insert("title".into(), title.map_or(Value::Null, Value::from));
+        // A block takes no marks (a linked image's link).
+        let inline = self
+            .schema
+            .node_type(&self.names.image)
+            .is_some_and(|ty| ty.is_inline());
+        let node_marks = if inline { marks.to_vec() } else { Vec::new() };
         match self.schema.node(
             &self.names.image,
             Some(attrs),
             Fragment::empty(),
-            marks.to_vec(),
+            node_marks,
         ) {
             Ok(node) => out.push(node),
             Err(_) => out.extend(self.text(alt, marks.to_vec())),
@@ -856,6 +917,21 @@ fn is_html_table(html: &str) -> bool {
     html.trim_start()
         .get(..6)
         .is_some_and(|start| start.eq_ignore_ascii_case("<table"))
+}
+
+/// An image node as Markdown: `![alt](src "title")`.
+fn image_text(node: &Node) -> String {
+    let attr = |key: &str| {
+        node.attrs()
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    format!(
+        "![{}]({})",
+        escape(attr("alt"), false, true),
+        destination(attr("src"), attr("title"))
+    )
 }
 
 fn is_block(node: &mdast::Node) -> bool {
@@ -963,6 +1039,8 @@ impl Writer<'_> {
             self.table(node)
         } else if node.is_textblock() {
             self.inline(node.content(), None)
+        } else if name == n.image {
+            image_text(node)
         } else if node.is_leaf() {
             String::new()
         } else {
@@ -1173,19 +1251,7 @@ impl Writer<'_> {
                     "\\\n".to_string()
                 }
             } else if child.ty().name() == n.image {
-                let attr = |k: &str| {
-                    child
-                        .attrs()
-                        .get(k)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                };
-                format!(
-                    "![{}]({})",
-                    escape(&attr("alt"), false, true),
-                    destination(&attr("src"), &attr("title"))
-                )
+                image_text(child)
             } else {
                 String::new()
             };
