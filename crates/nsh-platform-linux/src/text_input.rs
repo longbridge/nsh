@@ -2935,6 +2935,17 @@ mod tests {
         }
     }
 
+    /// Whether Chinese is drawn in a fallback font here. CI's runners have no
+    /// font for it, so no line there mixes two fonts.
+    fn has_chinese_font() -> bool {
+        let layout = gtk::TextView::new().create_pango_layout(Some("\u{4e2d}"));
+        let found = layout.unknown_glyphs_count() == 0;
+        if !found {
+            eprintln!("skipped: no font for Chinese is installed");
+        }
+        found
+    }
+
     /// An area without a `lineHeight` lays its lines out as high as a text of
     /// the same style, which its box is measured as: with the font's line gap,
     /// and in fallback fonts too.
@@ -2957,6 +2968,7 @@ mod tests {
             let cjk_with_emoji = format!("{cjk}\u{1f600}{cjk}");
             let ten = ["Line"; 10].join("\n");
             let mut areas = Vec::new();
+            let chinese = has_chinese_font();
             // At 20 px a line of Liberation Sans is 22.3 px high, 23 with its gap.
             for family in ["Liberation Sans", "Liberation Mono"] {
                 for font_size in [16.0, 20.0] {
@@ -2987,6 +2999,9 @@ mod tests {
                         (&cjk_with_latin, 0),
                         (&cjk_with_emoji, 0),
                     ] {
+                        if !chinese && text.contains(['\u{4e2d}', '\u{4f60}']) {
+                            continue;
+                        }
                         let view = gtk::TextView::new();
                         view.set_wrap_mode(gtk::WrapMode::WordChar);
                         view.set_size_request(220, -1);
@@ -3166,6 +3181,9 @@ mod tests {
     #[test]
     fn a_composition_keeps_the_other_lines() {
         crate::gtk_test::run(|| {
+            if !has_chinese_font() {
+                return;
+            }
             let style = ResolvedTextStyle {
                 font_size: Points(16.0),
                 font_family: Some(nsh_core::FontFamily::new("Liberation Sans")),
@@ -3512,6 +3530,9 @@ mod tests {
     #[test]
     fn a_width_change_does_the_screen_first() {
         crate::gtk_test::run(|| {
+            if !has_chinese_font() {
+                return;
+            }
             let area = Area::new(300, 220.0, 200.0);
             let bar = area.scroller.vadjustment();
             let old = area.boxes();
@@ -3557,6 +3578,9 @@ mod tests {
     #[test]
     fn scrolling_does_the_paragraphs_it_shows() {
         crate::gtk_test::run(|| {
+            if !has_chinese_font() {
+                return;
+            }
             let area = Area::new(600, 220.0, 200.0);
             let bar = area.scroller.vadjustment();
             let mut width = 400;
@@ -3592,6 +3616,9 @@ mod tests {
     #[test]
     fn paragraphs_above_the_screen_move_nothing() {
         crate::gtk_test::run(|| {
+            if !has_chinese_font() {
+                return;
+            }
             let area = Area::new(300, 220.0, 200.0);
             let bar = area.scroller.vadjustment();
             for part in [0.5, 1.0] {
@@ -3636,6 +3663,9 @@ mod tests {
     #[test]
     fn edits_and_styles_while_paragraphs_wait() {
         crate::gtk_test::run(|| {
+            if !has_chinese_font() {
+                return;
+            }
             let area = Area::new(300, 220.0, 200.0);
             let buffer = area.view.buffer();
             let line = |line| buffer.iter_at_line(line).expect("a line");
@@ -3711,6 +3741,9 @@ mod tests {
     #[test]
     fn waiting_paragraphs_end_with_their_input() {
         crate::gtk_test::run(|| {
+            if !has_chinese_font() {
+                return;
+            }
             let source = |area: &Area| {
                 let id = area.input.rewrap.borrow().as_ref().map(|id| id.as_raw())?;
                 // SAFETY: only looks the source up.
