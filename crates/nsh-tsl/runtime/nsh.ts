@@ -13,10 +13,19 @@ import {
   track,
   write,
 } from "nsh-reactive";
-import { insert, rootNode } from "nsh:rt";
-import { colorScheme as colorSchemeName, platformJson, setEnvironmentListener } from "native:nsh";
+import { bindProp, element, insert, prop, rootNode, spread } from "nsh:rt";
+import {
+  colorScheme as colorSchemeName,
+  hostAvailable,
+  hostCall,
+  hostParams,
+  hostPost,
+  platformJson,
+  setEnvironmentListener,
+  setHostListener,
+} from "native:nsh";
 // The declarations' types (the module imports this one's values back).
-import type { PlatformInfo } from "nsh:decl.d.ts";
+import type { NativeComponentProps, NativeComponentSpec, PlatformInfo } from "nsh:decl.d.ts";
 import type {
   ImageProps,
   JSX,
@@ -188,3 +197,157 @@ export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" => {
   environment();
   return colorSchemeName() === "dark" ? "dark" : "light";
 };
+
+// ----- the embedding app (`host`) -----
+
+/** An `Error` with a `code` (`ERR_NSH_HOST_ERROR`, ...). */
+function codeError(message: string, code: string): Error {
+  const e = new Error(message);
+  const any: any = e;
+  any.code = code;
+  return e;
+}
+
+/** A name the embedding app's handlers go by: 1 to 128 characters. */
+function checkName(name: string): void {
+  if (name.length === 0 || name.length > 128) throw new TypeError(`invalid host name "${name}"`);
+}
+
+/** Events kept until a listener of their name is added. */
+const INBOX_LIMIT = 256;
+
+/** `host`: the channel with the app embedding nsh (calls, posts, events
+ * and launch parameters). Calls wait for their answers without a timeout
+ * and `capabilities.host` is not checked yet (docs/nsh-integration.md in
+ * the ts-lite repository). */
+class HostChannel {
+  readonly params: any = JSON.parse(hostParams());
+  private listeners: Map<string, ((data: any) => void)[]> = new Map();
+  private inbox: { name: string; data: any }[] = [];
+  private calls: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }> = new Map();
+  private nextId = 1;
+
+  constructor() {
+    setHostListener((kind: string, key: string, data: string): void => this.receive(kind, key, data));
+  }
+
+  available(): boolean {
+    return hostAvailable();
+  }
+
+  on<T = unknown>(name: string, listener: (data: T) => void): () => void {
+    const f = (data: any): void => listener(data);
+    let list = this.listeners.get(name);
+    if (list === undefined) {
+      list = [];
+      this.listeners.set(name, list);
+    }
+    list.push(f);
+    // What came before the first listener, once the code adding it ran.
+    if (this.inbox.some((m) => m.name === name)) {
+      Promise.resolve().then((): void => {
+        const kept = this.inbox.filter((m) => m.name === name);
+        this.inbox = this.inbox.filter((m) => m.name !== name);
+        for (const m of kept) this.emit(m.name, m.data);
+      });
+    }
+    const stop = (): void => {
+      const now = this.listeners.get(name);
+      if (now === undefined) return;
+      const i = now.indexOf(f);
+      if (i >= 0) now.splice(i, 1);
+    };
+    onCleanup(stop);
+    return stop;
+  }
+
+  call<T = unknown>(name: string, data?: unknown, options?: { timeout?: number }): Promise<T> {
+    return new Promise<T>((resolve: (v: T) => void, reject: (e: Error) => void): void => {
+      if (name.length === 0 || name.length > 128) {
+        reject(new TypeError(`invalid host name "${name}"`));
+        return;
+      }
+      if (!hostAvailable()) {
+        reject(codeError(`no host answers "${name}" on this platform`, "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"));
+        return;
+      }
+      const id = this.nextId++;
+      this.calls.set(id, { resolve: (v: any): void => resolve(v), reject });
+      const why = hostCall(id, name, JSON.stringify(data === undefined ? null : data));
+      if (why !== "") {
+        this.calls.delete(id);
+        reject(codeError(why, "ERR_NSH_HOST_ERROR"));
+      }
+    });
+  }
+
+  post(name: string, data?: unknown): void {
+    checkName(name);
+    hostPost(name, JSON.stringify(data === undefined ? null : data));
+  }
+
+  private emit(name: string, data: any): void {
+    const list = this.listeners.get(name);
+    if (list === undefined) return;
+    for (const f of list.slice()) f(data);
+  }
+
+  private receive(kind: string, key: string, json: string): void {
+    if (kind === "event") {
+      const data: any = JSON.parse(json);
+      const list = this.listeners.get(key);
+      if (list === undefined || list.length === 0) {
+        this.inbox.push({ name: key, data });
+        if (this.inbox.length > INBOX_LIMIT) this.inbox.shift();
+        return;
+      }
+      this.emit(key, data);
+      return;
+    }
+    const id = Number(key);
+    const call = this.calls.get(id);
+    if (call === undefined) return;
+    this.calls.delete(id);
+    if (kind === "reply") call.resolve(JSON.parse(json));
+    else call.reject(codeError(json, "ERR_NSH_HOST_ERROR"));
+  }
+}
+
+export const host: HostChannel = new HostChannel();
+
+// ----- native components of the embedding app -----
+
+/** `on` + the event's name capitalized (`tap`: `onTap`). */
+function handlerName(event: string): string {
+  return event.length === 0 ? "on" : "on" + event[0].toUpperCase() + event.slice(1);
+}
+
+/** The component of native component `name` the embedding app registers:
+ * its own props go as `$name`, its events to `on<Event>` handlers, the rest
+ * as on a view. */
+export function nativeComponent<P extends object = {}, E extends object = {}>(
+  name: string,
+  spec: NativeComponentSpec<P, E>,
+): (props: NativeComponentProps<P, E>) => JSX.Element {
+  const own: string[] = [];
+  for (const k of spec.props) own.push(k);
+  const events: string[] = [];
+  if (spec.events !== undefined) for (const k of spec.events) events.push(k);
+  const skip: Record<string, number> = { children: 1 };
+  for (const k of own) skip[k] = 1;
+  for (const e of events) skip[handlerName(e)] = 1;
+  return (props: NativeComponentProps<P, E>): JSX.Element => {
+    const p: any = props;
+    const node = element("native");
+    prop(node, "component", name);
+    spread(node, p, skip);
+    for (const key of own) bindProp(node, "$" + key, (): any => p[key]);
+    if (events.length > 0) {
+      prop(node, "onNativeEvent", (e: { name: string; data: any }): void => {
+        const handler: any = p[handlerName(e.name)];
+        if (typeof handler === "function") handler(e.data);
+      });
+    }
+    return node;
+  };
+}

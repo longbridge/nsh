@@ -50,7 +50,11 @@ pub(crate) struct SystemConfig {
 }
 
 #[cfg(not(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32"))))]
-pub(crate) struct SystemConfig;
+pub(crate) struct SystemConfig {
+    /// The embedding app's channel (`host`), for ts-lite's runtime.
+    #[cfg(feature = "tsl")]
+    pub(crate) host: std::rc::Rc<dyn nsh_core::host_channel::HostBridge>,
+}
 
 #[cfg(feature = "js-core")]
 pub(crate) use imp::Script;

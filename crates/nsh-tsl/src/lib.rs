@@ -56,7 +56,17 @@ struct Shared {
     env_listener: Option<Root<TsFunc<(), ()>>>,
     /// `nsh/desktop`'s part.
     desktop: desktop::Desktop,
+    /// The embedding app's channel (`host`), when it has one.
+    host: Option<Rc<dyn nsh_core::host_channel::HostBridge>>,
+    /// Told of the embedding app's events and answers: `(kind, key,
+    /// JSON)`, see [`App::host_event`].
+    host_listener: Option<Root<HostListener>>,
 }
+
+/// The function the runtime gives the embedding app's events (`"event"`,
+/// the event's name) and answers (`"reply"` / `"error"`, the call's id) to,
+/// with their data as JSON (an error's message).
+type HostListener = TsFunc<(String, String, String), ()>;
 
 impl Shared {
     fn warn(&mut self, message: String) {
@@ -128,9 +138,22 @@ impl App {
         ui_sets: &[nsh_core::element::Registry],
         env: &Environment,
     ) -> Result<App, Error> {
+        Self::start_with_host(path, source, ui_sets, env, None)
+    }
+
+    /// [`App::start_with`] in an embedding app talking through `host`
+    /// (`host.call`, `host.post`, `host.params`; see [`App::host_event`]).
+    pub fn start_with_host(
+        path: &str,
+        source: &str,
+        ui_sets: &[nsh_core::element::Registry],
+        env: &Environment,
+        host: Option<Rc<dyn nsh_core::host_channel::HostBridge>>,
+    ) -> Result<App, Error> {
         let shared = Rc::new(RefCell::new(Shared {
             specs: ui_sets::Specs::new(ui_sets),
             env: *env,
+            host,
             ..Shared::default()
         }));
         let mut vm = Vm::new();
@@ -241,6 +264,36 @@ impl App {
         };
         let result = listener.call(&mut self.vm, ());
         self.shared.borrow_mut().env_listener = Some(listener);
+        if let Err(e) = result {
+            log::error!(target: "js", "uncaught: {e}");
+        }
+        if let Err(e) = self.vm.run_microtasks() {
+            log::error!(target: "js", "uncaught: {e}");
+        }
+    }
+
+    /// The embedding app's event `name` with `data` (`host.on`'s listeners
+    /// get it).
+    pub fn host_event(&mut self, name: &str, data: nsh_core::JsonValue) {
+        self.host_message("event", name.to_owned(), data.to_string());
+    }
+
+    /// The embedding app's answer to call `id` (`host.call`'s promise
+    /// settles).
+    pub fn host_reply(&mut self, id: u64, result: Result<nsh_core::JsonValue, String>) {
+        match result {
+            Ok(v) => self.host_message("reply", id.to_string(), v.to_string()),
+            Err(e) => self.host_message("error", id.to_string(), e),
+        }
+    }
+
+    fn host_message(&mut self, kind: &str, key: String, data: String) {
+        let Some(listener) = self.shared.borrow_mut().host_listener.take() else {
+            log::warn!(target: "js", "host {kind} `{key}` before the runtime listens");
+            return;
+        };
+        let result = listener.call(&mut self.vm, (kind.to_owned(), key, data));
+        self.shared.borrow_mut().host_listener = Some(listener);
         if let Err(e) = result {
             log::error!(target: "js", "uncaught: {e}");
         }
@@ -388,6 +441,48 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         "setEnvironmentListener",
         move |cx: &mut ts_lite::HostCx, f: TsFunc<(), ()>| {
             s.borrow_mut().env_listener = Some(Root::new(cx, &f));
+        },
+    );
+    let s = shared.clone();
+    let module = module.func("hostAvailable", move || {
+        s.borrow().host.as_ref().is_some_and(|h| h.available())
+    });
+    let s = shared.clone();
+    let module = module.func("hostParams", move || {
+        s.borrow()
+            .host
+            .as_ref()
+            .map_or_else(|| "{}".to_owned(), |h| h.params().to_string())
+    });
+    // `""` when the call went to the embedding app (its answer comes back
+    // through the listener), else why it did not.
+    let s = shared.clone();
+    let module = module.func(
+        "hostCall",
+        move |id: f64, name: String, data: String| -> String {
+            let Some(host) = s.borrow().host.clone() else {
+                return "unavailable".to_owned();
+            };
+            let data = serde_json::from_str(&data).unwrap_or(nsh_core::JsonValue::Null);
+            match host.call(id as u64, &name, data) {
+                Ok(()) => String::new(),
+                Err(e) => e,
+            }
+        },
+    );
+    let s = shared.clone();
+    let module = module.func("hostPost", move |name: String, data: String| {
+        let Some(host) = s.borrow().host.clone() else {
+            return;
+        };
+        let data = serde_json::from_str(&data).unwrap_or(nsh_core::JsonValue::Null);
+        host.post(&name, data);
+    });
+    let s = shared.clone();
+    let module = module.func(
+        "setHostListener",
+        move |cx: &mut ts_lite::HostCx, f: HostListener| {
+            s.borrow_mut().host_listener = Some(Root::new(cx, &f));
         },
     );
     let s = shared.clone();

@@ -3666,7 +3666,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         updates::started();
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let system_tx = tx.clone();
-        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        #[cfg(any(
+            feature = "js-core",
+            feature = "tsl",
+            all(feature = "browser", target_arch = "wasm32")
+        ))]
         let host_bridge = config.host.bridge(tx.clone());
         let host_tx = tx.clone();
         #[cfg(not(target_arch = "wasm32"))]
@@ -4096,7 +4100,10 @@ impl<M: TextEngine + 'static> Driver<M> {
                     feature = "js-core",
                     all(feature = "browser", target_arch = "wasm32")
                 )))]
-                let system = script::SystemConfig;
+                let system = script::SystemConfig {
+                    #[cfg(feature = "tsl")]
+                    host: Rc::new(host_bridge),
+                };
                 let (script, eval_us) = Script::start(
                     bundle,
                     config.limits,

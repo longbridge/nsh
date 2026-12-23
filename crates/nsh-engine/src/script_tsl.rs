@@ -36,7 +36,7 @@ impl Script {
         _: Rc<M>,
         _: Arc<AtomicBool>,
         sink: Rc<dyn MountSink>,
-        _: crate::script::SystemConfig,
+        system: crate::script::SystemConfig,
     ) -> Option<(Script, u128)> {
         let BundleCode::TsLite { path, source } = &bundle.code else {
             let message = "this build of nsh runs TypeScript apps on ts-lite only (feature `tsl`)";
@@ -45,7 +45,7 @@ impl Script {
             return None;
         };
         let start = std::time::Instant::now();
-        match nsh_tsl::App::start_with(path, source, ui_sets, env) {
+        match nsh_tsl::App::start_with_host(path, source, ui_sets, env, Some(system.host)) {
             Ok(app) => Some((
                 Script {
                     app: RefCell::new(app),
@@ -91,9 +91,13 @@ impl Script {
 
     pub(crate) fn set_lazy_rows(&self, _: bool) {}
 
-    pub(crate) fn host_event(&self, _: &str, _: nsh_core::JsonValue) {}
+    pub(crate) fn host_event(&self, name: &str, data: nsh_core::JsonValue) {
+        self.app.borrow_mut().host_event(name, data);
+    }
 
-    pub(crate) fn host_reply(&self, _: u64, _: Result<nsh_core::JsonValue, String>) {}
+    pub(crate) fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
+        self.app.borrow_mut().host_reply(id, result);
+    }
 
     pub(crate) fn animations_finished(&self, _: &[nsh_core::animation::Finished]) {}
 
