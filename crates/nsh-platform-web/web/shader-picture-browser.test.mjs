@@ -642,3 +642,38 @@ test('a picture shows a scroll, a zoom, a pull and a pan where they are, beside 
     assert.deepEqual(apart, Array(12).fill(0), name);
   }
 });
+
+test('a picture shows a view the engine scrolls at once in its frame where it is', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    Object.assign(player, { depth: 0, drive() {}, ownEnd() {} });
+    const out = {};
+    for (const kind of ['effect', 'backdrop']) for (const [name, move] of [
+      ['scrollBy', (el, by) => player.op_sb(['sb', 1, 0, by])],
+      ['scrollTo', (el, by) => player.scrollCommand(el, 0, el.scrollTop + by, false)],
+    ]) {
+      const host = add(root, [0, 0, 100, 100]);
+      const el = add(kind === 'effect' ? host : root, [0, 0, 100, 100], 'overflow:auto');
+      el._applied = 0;
+      if (kind === 'backdrop') root.append(host);
+      for (let i = 0; i < 100; i++) add(el, [0, i * 10, 100, 10], 'background:rgb(' + i + ',0,0)');
+      const view = kind === 'effect' ? mount(host, 1, 0) : mount(host, 0, 1);
+      await frames(4);
+      player.view = () => el;
+      const apart = [];
+      for (let i = 0; i < 4; i++) {
+        player.wasm = { nsh_frame() { move(el, 30); } };
+        player.requestFrame();
+        await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+        apart.push(Number(pixel(view._shaderCanvas, 50, 5).split(',')[0]) - el.scrollTop / 10);
+        await frames(3);
+      }
+      out[kind + ', ' + name] = [el.scrollTop, ...apart];
+      player.dropShader(view);
+      host.remove();
+      el.remove();
+    }
+    return out;
+  `);
+  const still = [120, 0, 0, 0, 0];
+  assert.deepEqual(got, { 'effect, scrollBy': still, 'effect, scrollTo': still, 'backdrop, scrollBy': still, 'backdrop, scrollTo': still });
+});

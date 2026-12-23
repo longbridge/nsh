@@ -3295,8 +3295,10 @@ class Player {
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
-    // Shaders that wait for the same callback still draw in it.
+    // Shaders that wait for the same callback still draw in it. The motions
+    // that do are of this app's views, whose ids the next one uses again.
     this.frame = false;
+    this.frameSteps?.clear();
     clearTimeout(this.keeper?.timer);
     this.keeper = null;
     this.layoutEnds = this.layoutRuns = null;
@@ -3411,8 +3413,13 @@ class Player {
     if (failed) throw failed.err;
   }
 
-  /** Marks the pictures that show `el`, scrolled in this frame: its scroll event comes in the next one (`watchInputs`). */
+  /**
+   * Marks the pictures that show `el`, just scrolled in a frame: its scroll
+   * event, which marks them (`watchInputs`), comes in the next one. Outside
+   * a frame the event comes before the shaders draw.
+   */
   scrolledInFrame(el) {
+    if (!this.inFrame) return;
     for (const view of this.shaderViews) {
       if (view._contentMark && this.shaderHost(view).contains(el)) view._contentMark();
     }
@@ -7693,6 +7700,7 @@ class Player {
     el.scrollLeft = x + dx;
     el.scrollTop = y + dy;
     el._aim = [x + dx, y + dy];
+    this.scrolledInFrame(el);
   }
 
   /** Where the core's last `ScrollBy` put `el`, while the browser's offset
@@ -14977,6 +14985,7 @@ class Player {
       this.stopGlide(el, x, y);
       const [left, top] = [el.scrollLeft, el.scrollTop];
       el.scrollTo({ left: x, top: y, behavior: "instant" });
+      this.scrolledInFrame(el);
       // Held where it was by the ends of its content, it moved nothing, and
       // no scroll event follows: the core takes the view to be at (`x`, `y`)
       // until it is told, and shows the rows of a list there (none, past

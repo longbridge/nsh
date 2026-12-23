@@ -5692,6 +5692,22 @@ test("a motion that throws leaves the others, the engine and the shaders their f
   });
 });
 
+test("an app's motions stop with it", async () => {
+  await withShaderFrames(async ({ player, run }) => {
+    let steps = 0;
+    const el = {};
+    const step = () => {
+      steps++;
+      player.askStep(el, step);
+    };
+    player.askStep(el, step);
+    await run(16);
+    player.stop();
+    await run(32);
+    assert.equal(steps, 1, "none of its steps reaches the next app");
+  });
+});
+
 test("a shader changed outside a frame waits for the next one", async () => {
   await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
     const view = mount();
