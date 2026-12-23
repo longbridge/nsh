@@ -1142,6 +1142,9 @@ impl<M: TextEngine> Core<M> {
         if key == self.root {
             return Ok(());
         }
+        if self.nodes[key as usize].kind == Kind::Modal {
+            self.forget_js_window(id);
+        }
         // What the core made for its `tooltip` goes first, out of it.
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
