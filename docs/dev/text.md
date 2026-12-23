@@ -232,7 +232,9 @@
   every line (`ViewProps::selection_document`, `nsh_core::selection::document`) and each mounted text the one it shows
   (`ViewProps::document_line`). `SelectionModel` then keeps the selection in that document, and its own ends are where
   the selection meets the mounted texts, which is all a backend draws and hit-tests: Select All, a copy and an end that
-  scrolled away cover the rest. A backend only hands both props over (`SelectionTexts::document`, `document_line`).
+  scrolled away cover the rest. A backend hands both props over (`SelectionTexts::document`, `document_line`)
+  and tells the model of a new document (`texts_changed`) even when no mounted text changed: a change far from the rows
+  in view can take a selection's end away.
 - **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
   view's selection is in (`{ key, offset }`). Backends report each end as its text's node and the offset in it
   (`SelectionModel::ends`, `selection::end_fields`) and keep the rows of the ends rendered (`KeptRows`). The engine

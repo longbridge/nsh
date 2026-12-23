@@ -250,9 +250,11 @@ impl AreaTexts {
         }
     }
 
-    /// Whether `other` lists the same texts with the same contents.
+    /// Whether `other` lists the same texts with the same contents, of the
+    /// same document.
     fn same_texts(&self, other: &Self) -> bool {
-        self.entries.len() == other.entries.len()
+        self.document == other.document
+            && self.entries.len() == other.entries.len()
             && self.entries.iter().zip(&other.entries).all(|(a, b)| {
                 Retained::as_ptr(&a.view) == Retained::as_ptr(&b.view)
                     && std::sync::Arc::ptr_eq(&a.text, &b.text)
