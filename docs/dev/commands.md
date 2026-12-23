@@ -74,6 +74,7 @@ cargo xtask ios-embed --runtime <crate>                                         
 cargo xtask web                                                                 # nsh.wasm + player + website demos into website/public/play
 cargo xtask compat                                                              # tests/compat's apps, and the API every recorded release froze (nsh-compat)
 cargo xtask compat record <version>                                             # record this checkout as a release in nsh-compat (at release time)
+cargo xtask visual [--target linux] [--case <id>] [--no-capture]                 # what a platform draws compared with the web's, into target/visual (tests/visual/README.md)
 cargo clippy -p nsh-platform-web --target wasm32-unknown-unknown --features compiler   # the web backend (empty off WebAssembly)
 cargo clippy -p nsh-extra --target wasm32-unknown-unknown --features nsh-extra/location,nsh-extra/share,nsh-extra/speech   # nsh-extra's web code (empty off WebAssembly)
 cargo clippy -p nsh-platform-linux -p nsh-linux-host -p nsh-linux-app --all-targets      # the Linux backend (on Linux; empty elsewhere)

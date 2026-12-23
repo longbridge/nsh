@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>NSH visual parity</title>
+<style>
+:root{color-scheme:light dark;--line:light-dark(#d9dbe0,#34373d);--soft:light-dark(#62656d,#a2a6af);--bg:light-dark(#fff,#17181b);--side:light-dark(#f5f6f8,#1e2024)}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);display:grid;grid-template-columns:300px 1fr;height:100vh}
+nav{border-right:1px solid var(--line);background:var(--side);overflow:auto;padding:12px}
+nav h1{font-size:16px;margin:4px 6px}nav p{margin:0 6px 10px;color:var(--soft)}
+input,select{font:inherit;width:100%;padding:6px 8px;margin-bottom:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:inherit}
+nav button{all:unset;box-sizing:border-box;width:100%;display:flex;gap:8px;padding:5px 6px;border-radius:6px;cursor:pointer}
+nav button:hover,nav button[aria-current=true]{background:var(--line)}nav button:focus-visible{outline:2px solid #3b7cff}
+nav span:nth-child(2){flex:1;overflow-wrap:anywhere}nav span:last-child{font-variant-numeric:tabular-nums;color:var(--soft)}
+.dot{width:8px;height:8px;border-radius:50%;margin-top:6px;flex:none;background:#d64545}.pass{background:#2f9e5b}.missing{background:#999}
+main{overflow:auto;padding:16px 20px;min-width:0}h2{margin:0 0 2px;font-size:18px}.meta{color:var(--soft);margin:0 0 14px}
+.pics{display:flex;gap:16px;flex-wrap:wrap}figure{margin:0;max-width:100%}figcaption{max-width:390px;color:var(--soft);margin-bottom:4px}
+.pic{position:relative;border:1px solid var(--line);line-height:0}img{max-width:100%}
+.pic i{position:absolute;border:1.5px solid #e0002b;background:#e0002b22;pointer-events:none}
+.stack img+img{position:absolute;inset:0;clip-path:inset(0 0 0 var(--cut,50%))}
+table{border-collapse:collapse;margin:16px 0;width:100%}td,th{text-align:left;padding:5px 10px 5px 0;border-bottom:1px solid var(--line);vertical-align:top}
+td:first-child{font-family:ui-monospace,monospace;font-size:12px;overflow-wrap:anywhere}tbody tr:hover{background:var(--side)}.follows{color:var(--soft)}.follows td:last-child::after{content:" (follows)"}td.cases{white-space:normal}
+@media(max-width:760px){body{display:block;height:auto}nav{max-height:45vh;border-right:0;border-bottom:1px solid var(--line)}td:last-child{white-space:normal}}
+</style>
+<nav><h1>NSH visual parity</h1><p id="sum"></p>
+<input id="find" type="search" placeholder="Find a case" aria-label="Find a case">
+<select id="sort" aria-label="Order"><option value="score">Least alike first</option><option value="views">Most causes first</option><option value="name">By name</option></select>
+<button id="faults"><span>Faults across cases</span></button><div id="list"></div></nav><main id="main"></main>
+<script type="application/json" id="data">__RESULTS__</script>
+<script>
+const data=JSON.parse(document.getElementById("data").textContent),$=id=>document.getElementById(id);
+const pct=v=>v==null?"–":(v*100).toFixed(1)+"%",key=r=>`${r.id}.${r.scheme}.${r.target}`;
+const el=(tag,props={},...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e};
+$("sum").textContent=`${data.pass} pass · ${data.different} different · ${data.missing} missing · ${pct(data.similarity)} alike on average`;
+const orders={score:(a,b)=>(a.similarity??-1)-(b.similarity??-1),views:(a,b)=>causes(b)-causes(a),name:(a,b)=>key(a).localeCompare(key(b))};
+let shown=null;
+const causes=r=>(r.views??[]).filter(v=>v.cause).length;
+function list(){const q=$("find").value.toLowerCase();
+ $("list").replaceChildren(...data.results.filter(r=>key(r).toLowerCase().includes(q)).sort(orders[$("sort").value]).map(r=>{
+  const b=el("button",{onclick:()=>{location.hash=key(r)}},el("span",{className:"dot "+r.status,title:r.status}),el("span",{textContent:`${r.id} · ${r.scheme}${data.results.some(o=>o.target!==r.target)?" · "+r.target:""}`}),el("span",{textContent:pct(r.similarity)}));
+  b.setAttribute("aria-current",key(r)===shown);return b}))}
+function pic(title,src,mark){const box=el("div",{className:"pic"},el("img",{src,alt:title}));if(mark)box.append(mark);return el("figure",{},el("figcaption",{textContent:title}),box)}
+function overview(){shown=null;list();$("main").replaceChildren(el("h2",{textContent:"Faults across cases"}),el("p",{className:"meta",textContent:"The same difference from the web, by how many cases have it; only views where a difference starts."}),
+ el("table",{},el("thead",{},el("tr",{},el("th",{textContent:"Fault"}),el("th",{textContent:"Cases"}))),el("tbody",{},...data.faults.map(f=>el("tr",{},el("td",{textContent:`${f.target}: ${f.fault}`}),el("td",{className:"cases"},String(f.cases.length)," ",...f.cases.slice(0,12).map(id=>el("a",{href:`#${id}.light.${f.target}`,textContent:id+" "}))))))))}
+$("faults").onclick=()=>{location.hash=""};
+function show(){if(location.hash.length<2)return overview();const r=data.results.find(r=>key(r)===decodeURIComponent(location.hash.slice(1)));if(!r)return overview();shown=key(r);list();
+ const name=`${r.id}.${r.scheme}.png`,main=$("main");
+ main.replaceChildren(el("h2",{textContent:r.id}),el("p",{className:"meta",textContent:`${r.scheme} · web and ${r.target} · ${r.status} · ${pct(r.similarity)} of drawn pixels alike · ${causes(r)} views off, ${(r.views?.length??0)-causes(r)} moved with them`}));
+ if(r.status==="missing"){main.append(el("p",{textContent:`No picture from ${r.absent.join(" and ")}: see shard-*.log of the run.`}));return}
+ const marks=[el("i",{hidden:true}),el("i",{hidden:true})];
+ const web=pic("web (reference)",`web/${name}`,marks[0]),native=pic(r.target,`${r.target}/${name}`,marks[1]);
+ const both=el("div",{className:"pic stack"},el("img",{src:`web/${name}`,alt:"web"}),el("img",{src:`${r.target}/${name}`,alt:r.target}));
+ const cut=el("input",{type:"range",min:0,max:100,value:50,oninput:()=>both.style.setProperty("--cut",cut.value+"%")});cut.setAttribute("aria-label",`Slide between web and ${r.target}`);
+ main.append(el("div",{className:"pics"},web,native,pic("difference (yellow: smoothing, not counted)",`diff-${r.target}/${name}`),el("figure",{},el("figcaption",{textContent:`web ◂ slide ▸ ${r.target}`}),cut,both)));
+ if(!r.views.length)return;
+ const mark=(i,f,img)=>{i.hidden=!f;if(f){const s=img.clientWidth/img.naturalWidth;["left","top","width","height"].forEach((k,n)=>i.style[k]=f[n]*s+"px")}};
+ main.append(el("table",{},el("thead",{},el("tr",{},el("th",{textContent:"View (point at a row to see it)"}),el("th",{textContent:`web → ${r.target}, points, in its parent`}))),el("tbody",{},...[...r.views].sort((a,b)=>b.cause-a.cause).map(v=>{
+  const row=el("tr",{className:v.cause?"":"follows"},el("td",{textContent:v.path}),el("td",{textContent:v.what}));
+  row.onmouseenter=()=>{mark(marks[0],v.web,web.querySelector("img"));mark(marks[1],v.native,native.querySelector("img"))};row.onmouseleave=()=>marks.forEach(m=>m.hidden=true);return row}))));}
+$("find").oninput=list;$("sort").onchange=list;addEventListener("hashchange",show);show();
+</script></html>

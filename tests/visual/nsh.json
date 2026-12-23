@@ -1,0 +1,5 @@
+{
+  "name": "Visual parity",
+  "id": "com.example.visual",
+  "theme": "../../examples/nsh-gallery-ui/theme.json"
+}

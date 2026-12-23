@@ -19,6 +19,8 @@
 //!   the `nsh-compat` repository, and runs the apps of `tests/compat/`;
 //!   `compat record <version>` records a release there
 //!   (docs/dev/compatibility.md).
+//! - `visual`: compares what a platform draws with what the web draws
+//!   (`tests/visual/README.md`).
 
 mod android;
 mod cargo;
@@ -29,6 +31,7 @@ mod ios;
 mod run;
 mod runtime;
 mod term;
+mod visual;
 mod web;
 
 use clap::{Parser, Subcommand};
@@ -104,6 +107,9 @@ enum Task {
         #[command(subcommand)]
         record: Option<CompatTask>,
     },
+    /// Compare what a platform draws with what the web draws
+    /// (`tests/visual/`), into a report in `target/visual/`.
+    Visual(visual::Args),
 }
 
 #[derive(Subcommand)]
@@ -179,5 +185,6 @@ fn task(task: Task) -> anyhow::Result<()> {
             Some(CompatTask::Record { version }) => Some(version),
             None => None,
         }),
+        Task::Visual(args) => visual::visual(&args),
     }
 }
