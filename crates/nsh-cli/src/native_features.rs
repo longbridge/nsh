@@ -474,7 +474,7 @@ mod tests {
             specifier: "app/ui".into(),
             ..Default::default()
         };
-        let gates = crate::web::native_gates_of(Some(&badge), &[set]);
+        let gates = crate::web::linked_gates_of(Some(&badge), &[set]);
         let shader = |rust| {
             choose_by(&gates, Some(&badge), &[], rust)
                 .into_iter()
