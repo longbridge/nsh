@@ -485,8 +485,7 @@ absent Left item
 tap text:Open thirds
 expect Third default
 prop id:third-none animation none
-# "slide" is the platform's push transition, as "default".
-prop id:third-slide animation default
+prop id:third-slide animation slide
 prop id:third-default animation default
 prop id:third-none popOnBack false
 covers [nsh/base] NavPage

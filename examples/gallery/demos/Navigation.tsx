@@ -450,6 +450,14 @@ function Unsaved() {
   );
 }
 
+function Slid() {
+  return (
+    <NavPage title="Slide" {...header} animation="slide" header={<PageHeader title="Slide" />}>
+      <Page intro="This screen slid in, on desktop too, and slides out." />
+    </NavPage>
+  );
+}
+
 function Faded() {
   return (
     <NavPage title="Fade" {...header} animation="fade" header={<PageHeader title="Fade" />}>
@@ -782,6 +790,7 @@ export function Navigation() {
               <LinkRow icon="text" title="Long custom title" note="headerTitle, clamped" onPress={push(LongTitle)} />
               <LinkRow icon="sliders" title="Native bar buttons" note="ios.headerRightItems" onPress={push(NativeBarButtons)} />
               <LinkRow icon="mobile" title="No header" note="headerVisible={false}" onPress={push(Headerless)} />
+              <LinkRow icon="nav" title="Slide in" note='animation="slide"' onPress={push(Slid)} />
               <LinkRow icon="spark" title="Fade in" note='animation="fade"' onPress={push(Faded)} />
               <LinkRow icon="animation" title="No animation" note='animation="none"' onPress={push(Instant)} />
               <LinkRow icon="back" title="No swipe back" note="popOnSwipe={false}" onPress={push(Locked)} />

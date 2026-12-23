@@ -2502,11 +2502,14 @@ pub enum TransitionFallback {
 /// How a screen enters and leaves (`animation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
 pub enum ScreenAnimation {
-    /// The platform's push / pop transition (`"slide"` too: a
-    /// dialog's default, which shares the prop).
+    /// The system's push / pop transition on mobile, no animation on
+    /// desktop ([`crate::element::is_desktop`]).
     #[default]
-    #[prop(alias = "slide")]
     Default,
+    /// The page slides in from the side, on desktop too; iOS and Android
+    /// run the system's push / pop transition. A dialog, which shares the
+    /// prop, slides up (its default).
+    Slide,
     /// Cross-fade.
     Fade,
     /// A shared-element (hero) transition: each view of the page with a
@@ -4566,6 +4569,15 @@ pub enum Prop {
     /// them ([`crate::selection`]). Set by components
     /// (`Element::continues_text`), never by JS.
     ContinuesText(bool),
+    /// Every line a selectable view that mounts only those in view shows
+    /// ([`crate::selection::SelectionDocument`]). Set by components
+    /// (`Element::__selection_document`), never by JS.
+    #[doc(hidden)]
+    SelectionDocument(Option<crate::selection::SelectionDocument>),
+    /// The line of its area's document a text shows. Set by components
+    /// (`Element::__document_line`), never by JS.
+    #[doc(hidden)]
+    DocumentLine(Option<u32>),
     /// The view's children take its own position among its siblings
     /// (`first:`, `last:`, `odd:`, `even:`, `only:`), not theirs among
     /// its children: a node that only wraps its content. Set by

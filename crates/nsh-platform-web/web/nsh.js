@@ -131,8 +131,8 @@ function withinView(el, e) {
 const CARET_STYLE = [
   "direction", "boxSizing", "width", "height", "borderTopWidth", "borderRightWidth", "borderBottomWidth",
   "borderLeftWidth", "borderStyle", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "fontStyle",
-  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings", "textAlign",
-  "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
+  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings",
+  "fontVariationSettings", "textAlign", "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
 ];
 /** `accessibilityRole`s whose ARIA role has another name; others are the same. */
 const ARIA_ROLES = {
@@ -1465,6 +1465,14 @@ function ensureMeasureBox() {
   return true;
 }
 
+/** Sets a run's OpenType features and variable font axes (`FontSettings::css`), after `font`, which resets them. */
+function setFontSettings(style, settings) {
+  if (settings === "normal") return;
+  const [features, variations = "normal"] = settings.split(";");
+  style.fontFeatureSettings = features;
+  style.fontVariationSettings = variations;
+}
+
 /**
  * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
  * (`normal`, `tabular-nums`, ...), measured on a hidden span with a run's
@@ -1479,7 +1487,7 @@ function measureDrawnText(font, numeric, text, features = "normal") {
     measureSpan.style.letterSpacing = "normal";
     measureSpan.style.font = font;
     measureSpan.style.fontVariantNumeric = numeric;
-    if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
+    setFontSettings(measureSpan.style, features);
     measureSpanFont = font;
     measureSpanNumeric = numeric;
     measureSpanFeatures = features;
@@ -1510,7 +1518,7 @@ function measureDrawnBatch(styles, texts, styleIndices, out) {
       + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
     group.style.font = font;
     group.style.fontVariantNumeric = numeric;
-    if (features !== "normal") group.style.fontFeatureSettings = features;
+    setFontSettings(group.style, features);
     groups[s] = group;
     frags[s] = document.createDocumentFragment();
   }
@@ -8931,9 +8939,12 @@ class Player {
   }
 
   /** How screen `screen` comes and goes: `{ duration, fade }`, or null
-   * for at once (the Linux backend's motion). */
+   * for at once. By default it slides on phones and tablets and changes at
+   * once in the desktop idiom, as on the desktops
+   * (`nsh_core::navigation::screen_motion`). */
   screenMotion(screen) {
-    const animation = screen?._screen?.animation ?? "default";
+    let animation = screen?._screen?.animation ?? "default";
+    if (animation === "default") animation = this.idiom === "desktop" ? "none" : "slide";
     if (animation === "none") return null;
     if (animation === "fade" || this.reduceMotion()) return { duration: FADE_MS, fade: true };
     return { duration: SLIDE_MS, fade: false };
@@ -8977,8 +8988,9 @@ class Player {
     }
     const motion = moved ? null : this.screenMotion(pushing ? top : old);
     if (!motion) {
-      // At once: the screen that leaves shows no more.
-      if (!pushing && old) old.style.visibility = "hidden";
+      // At once: the screen that leaves or is covered shows no more.
+      if (pushing) this.hideCovered(stack);
+      else if (old) old.style.visibility = "hidden";
       ended();
       return;
     }
@@ -9969,15 +9981,17 @@ class Player {
     this.event(ROOT_ID, "onUrlScheme", payload);
   }
 
+  /** Hides the screens of `stack` under its top one. */
+  hideCovered(stack) {
+    clearTimeout(stack._hideTimer);
+    for (const screen of this.screensOf(stack).slice(0, -1)) screen.classList.add("nsh-hidden");
+  }
+
   stackChanged(stack, added) {
     const screens = this.screensOf(stack);
     clearTimeout(stack._hideTimer);
-    // The screen under the top one shows while the top one slides.
-    stack._hideTimer = setTimeout(() => {
-      screens.forEach((screen, i) => {
-        if (i < screens.length - 1 && screen.parentNode === stack) screen.classList.add("nsh-hidden");
-      });
-    }, 400);
+    // The screen under the top one shows while the top one moves.
+    stack._hideTimer = setTimeout(() => this.hideCovered(stack), 400);
     screens.forEach((screen, i) => {
       const top = i === screens.length - 1;
       screen.classList.toggle("nsh-hidden", !(top || i === screens.length - 2));

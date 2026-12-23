@@ -579,6 +579,7 @@ and `Input`'s React Native names follow the rules as well.
 | `selectionColor` (Input, Text) | style key `selectionColor` (the highlight), class `selection:text-*` | CSS `::selection` | |
 | `cursorColor` (Input) | style key `caretColor`, class `caret-*` | CSS `caret-color` | |
 | Switch `trackColor` (on) (a native component's system switch) | style key `accentColor`, class `accent-*` | CSS `accent-color` | A color of a part is a style key. Set on the control (not inherited); a native component gets it as its `accentColor` prop |
+| (new) | style key `fontVariationSettings`, Rust `.font_variation_settings(..)`, class `[font-variation-settings:'GRAD'_150]` | CSS `font-variation-settings`; VS Code `editor.fontVariations` (the CSS text), Compose `FontVariation.Settings`, AppKit `NSFontDescriptor` variation attributes | The pair of `fontFeatureSettings`, with its grammar. Rust takes the CSS text too, as `.clip_path(..)` does, and so does `.font_feature_settings(..)` (its typed value still compiles). No `fontStretch` or `fontOpticalSizing`: they name two axes, not `GRAD` |
 | (new) | style key `fontSmoothing` (`"auto" \| "antialiased"`), classes `antialiased` / `subpixel-antialiased`, Rust `.font_smoothing(FontSmoothing)` | CSS `-webkit-font-smoothing`, which Tailwind's classes write | Without the vendor prefix. Only `auto` and `antialiased`: `subpixel-antialiased` draws as `auto` (Tailwind's class writes `auto`), and `none` would do nothing outside macOS; CSS Fonts 4's `font-smooth` (`never` / `always`) is in no browser. Inherited |
 | `editable` | `readonly` (`editable={false}` = `readonly`) | *guides* "readonly"; `gpui-component` `Input::readonly` | `disabled` (no focus, `disabled:` classes) stays separate |
 | `onChangeText(text)` | `onChange({ value })` (was `onChange(text)` until 2026-10-27) | `InputEvent::Change`; `on_change` observes (*guides*) | |
@@ -1112,6 +1113,12 @@ and `Input`'s React Native names follow the rules as well.
 | `gpui-component` `AvatarGroup`'s `flex_row_reverse` and negative margin | the app's `class` on the group and the avatars | `avatar/avatar_group.rs` | The overlap and stacking order are look; the group sets no direction |
 
 ## Page transitions
+
+`"default"` and `"slide"` are two values of `animation`. `"default"` leaves the motion to the platform: the system's
+push and pop on mobile, none on desktop, by NSH's one rule for desktop (`Idiom::desktop_on`), not by the window's size.
+`"slide"` (`ScreenAnimation::Slide`) asks for the slide everywhere; on iOS and Android that is the system's. WinUI's
+`Frame` is the reference: its default page transition does not slide sideways, and `SlideNavigationTransitionInfo` asks
+for it.
 
 `"shared"` is one more value of a page's `animation`, rather than a prop of its own: how a page comes and goes has one
 name. It takes no key, as the views say which they are with `sharedElement`. `onTransitionStart` is UIKit's

@@ -443,10 +443,16 @@ impl Mounter {
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
                 let was_draw_extra = view.uses_draw_extra();
+                let new_document =
+                    view.state().props.selection_document != props.selection_document;
                 view.set_can_target(!matches!(props.pointer_events, PointerEvents::None));
                 view.state_mut().props = props.clone();
                 crate::input::props_changed(surface, view);
                 crate::selectable_view::props_changed(surface, view);
+                if new_document {
+                    // No text in the area may have changed.
+                    crate::selectable_view::touched(surface, view);
+                }
                 crate::access::props_changed(surface, view);
                 crate::key_focus::changed(view);
                 view.sync_overflow();

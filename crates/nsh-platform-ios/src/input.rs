@@ -2285,12 +2285,16 @@ impl Input {
             Some(old) if old.multiline && old.style == config.style => self.lines,
             _ => AreaLines::new(&config.style, &font),
         };
+        let has_settings = |s: &nsh_core::ResolvedTextStyle| {
+            s.font_feature_settings != Default::default()
+                || s.font_variation_settings != Default::default()
+        };
         let feature_font = self.pending_font
-            || config.style.font_feature_settings != Default::default()
+            || has_settings(&config.style)
             || self
                 .config
                 .as_ref()
-                .is_some_and(|old| old.style.font_feature_settings != Default::default());
+                .is_some_and(|old| has_settings(&old.style));
         self.pending_font = feature_font
             && (self.composition.is_some() || marked_text(self.editor_view()).is_some());
         let color = ui_color(config.style.color);

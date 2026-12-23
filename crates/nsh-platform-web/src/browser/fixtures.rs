@@ -30,6 +30,10 @@ impl CallbackBox {
             .and_then(|callback| callback.call(()).ok())
             .unwrap_or(-1)
     }
+    /// `text` read from the page and given back.
+    pub(crate) fn echo(text: String) -> String {
+        text
+    }
     pub(crate) fn clear_kept() {
         let callbacks = KEPT.with(|kept| kept.take());
         drop(callbacks);

@@ -97,13 +97,13 @@ async function edge(png: Uint8Array, pause: () => Promise<void>): Promise<number
   return lastBlack < 0 ? null : firstRed - lastBlack - 1;
 }
 
-/** The image's edge once a zoom-in settles: sharp within about 5 s. */
-async function settledEdge(app: App): Promise<number> {
+/** The image's edge once a zoom-in settles: under `sharp` pixels within about 5 s. */
+async function settledEdge(app: App, sharp = 4): Promise<number> {
   let width: number | null = null;
   for (let i = 0; i < 20; i++) {
     width = await edge(await app.screenshot(), () => app.wait(0));
     console.log(`try ${i}: ${width ?? "no zoomed image yet"}`);
-    if (width !== null && width < 4) break;
+    if (width !== null && width < sharp) break;
     await app.wait(250);
   }
   return width ?? Infinity;
@@ -123,4 +123,22 @@ test("a zoomTo without animation decodes it again too", async () => {
   await app.press("text:Jump in");
   await app.waitFor("text:zoom:12.0");
   expect(await settledEdge(app)).toBeLessThan(4);
+}, 120_000);
+
+test("an image from a file is decoded again too", async () => {
+  const app = await open("./Sharp.tsx");
+  await app.waitFor("text:loaded:2000x400");
+  await app.press("text:From a file");
+  await app.waitFor("text:loaded:file:2000x400");
+  await app.press("text:Ease in");
+  await app.waitFor("text:zoom:12.0");
+  expect(await settledEdge(app)).toBeLessThan(4);
+}, 120_000);
+
+test("an image stretched to a view of another shape is sharp", async () => {
+  const app = await open("./Stretched.tsx");
+  await app.waitFor("text:loaded:80x1600");
+  // Each of its 80 columns is 6 pixels wide on a 3× screen, and the edge
+  // is smoothed over one of them. Decoded too small, a column takes 20.
+  expect(await settledEdge(app, 7)).toBeLessThan(7);
 }, 120_000);

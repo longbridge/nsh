@@ -159,7 +159,8 @@ answered natively from props mounted beforehand, never by asking JS (blocking th
 and reorders fast input). Events tell JS afterwards. Existing answers: input `maxLength` (`shouldChangeCharactersIn`,
 `InputFilter`), `submitBehavior` (`textFieldShouldReturn`, `textView:shouldChangeTextInRange:`, Android's `OnEditorActionListener` and input connection, AppKit's `doCommandBySelector:`), `popOnSwipe` / `popOnBack` (`gestureRecognizerShouldBegin`,
 `navigationBar:shouldPopItem:`, Android `wantsBack()`: the `OnBackInvokedCallback` registration, or, where the window dispatches the back key instead (below 13, `enableOnBackInvokedCallback` off), taking the key in `NshView`'s unhandled key listener, before the activity's `onBackPressed`), `closeOnEscape` / `closeOnBackdropPress` / `closeOnSwipe`
-(`presentationControllerShouldDismiss`, the dialog's back), `pan` / `pinch` / `hitSlop` / the `pointerEvents` style /
+(`presentationControllerShouldDismiss`, the dialog's back; on Android also a keyboard's Escape that nothing in the
+dialog's window took, `ModalHost`'s `onKeyDown`), `pan` / `pinch` / `hitSlop` / the `pointerEvents` style /
 `keyboardShouldPersistTaps` / `panActivation` (recognizers), capabilities (`decidePolicyForNavigationAction`, `shouldOverrideUrlLoading`),
 `AlertDialog`'s `closeOnEscape` / `closeOnBackdropPress`. A new capability with such a callback gets a prop (a menu's items, a rule, a flag); what a prop cannot
 express is let through and corrected in the event afterwards (a controlled `value` in `onChange`). `BackHandler` is
@@ -380,6 +381,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   scrolled page where it is, near what Android's own default focus picks (`ViewRootImpl`'s `restoreDefaultFocus`:
   the first focusable in tree order, in a scroll view the first one below its scrolled top that is on screen); from
   there Android's directional navigation moves the focus. Enter and the D-pad centre keep Android's default.
+  Android's scroll views scroll with the keyboard only while the focus is inside them, so a key that neither the app
+  nor Android took scrolls the page last (`KeyDispatch.scroll`, `ScrollKeys`), by the desktops' steps: an arrow (40
+  points) and Space (0.875 of a page) while nothing has the focus, Page Up / Down, Home and End also from a focused
+  control. An input and a hosted native view keep them. It moves the innermost scroll view in the middle of the
+  window (no mouse says which) that can go that way, in a dialog without one there the one that shows the most.
   A shown overlay's content is in the Tab order where the app put the overlay, not where its native view is (at the
   end of its root view), as WAI-ARIA's non-modal popups have it: a popover's content right after its trigger, so
   Shift+Tab from it goes back to the trigger and Tab past its last stop goes on to what follows the popover. A list

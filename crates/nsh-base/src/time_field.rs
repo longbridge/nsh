@@ -767,8 +767,13 @@ pub(crate) fn field(
             if config.disabled.get_untracked() {
                 return;
             }
+            // The caret stays at the end: nothing is edited in the middle. A
+            // collapsed caret past the end belongs to an edit not reported yet
+            // (AppKit and UIKit report the selection before the text): taking
+            // it back would place the next key before this one.
             let end = utf16_len(&text_now.get_untracked());
-            if (selection.start, selection.end) != (end, end) {
+            let ahead = selection.start == selection.end && selection.start > end;
+            if !ahead && (selection.start, selection.end) != (end, end) {
                 field_ref.set_selection(end, end);
             }
         })

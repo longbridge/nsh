@@ -591,6 +591,15 @@ pub struct ViewProps {
     /// and a double or triple click selects across them
     /// ([`crate::selection::SelectionTexts::continues`]).
     pub continues_text: bool,
+    /// Every line of the code a selectable view shows, when it mounts only
+    /// those in view (`Element::__selection_document`): what a selection
+    /// and its copy cover. Hidden: only components set it.
+    #[doc(hidden)]
+    pub selection_document: Option<crate::selection::SelectionDocument>,
+    /// The line of its area's `selection_document` the text shows
+    /// ([`crate::selection::DocumentLine::id`]).
+    #[doc(hidden)]
+    pub document_line: Option<u32>,
     /// `ios={{ scrollEdgeElement }}`: the scroll view the view floats
     /// over and the edge of it the view sits at. Resolved by the core from
     /// the element the app names; `None` when it names none or that element
