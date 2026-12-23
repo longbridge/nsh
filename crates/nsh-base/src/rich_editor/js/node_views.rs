@@ -193,9 +193,9 @@ impl JsNodeView {
             session: cx.session.clone(),
         });
         {
-            let (kept, get_pos, moves) = (shared.clone(), cx.get_pos(), cx.moves);
+            let (kept, get_pos, follow) = (shared.clone(), cx.get_pos(), cx.follow.clone());
             effect(move || {
-                moves.get();
+                follow();
                 kept.pos.set(get_pos());
             });
             let kept = shared.clone();

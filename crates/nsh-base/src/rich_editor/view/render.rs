@@ -2493,13 +2493,33 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                 unreachable!("a view decoration is keyed as a piece")
             };
             let key = SharedString::from(format!("d{id}.{piece}"));
-            let offset = computed(move || match row.get().piece {
-                SpanPiece::Piece(Piece::View { offset, .. }) => offset,
-                _ => 0,
-            });
-            let (get_pos, moves) = inline_pos(rv, id, offset);
-            let cx =
-                DecorationViewCx::new(rv.session.clone(), get_pos, (rv.cx.__host(), key), moves);
+            // Read when asked: a line may hold hundreds, and an edit before
+            // them moves them all.
+            let live = Rc::new(Cell::new(true));
+            let get_pos: Rc<dyn Fn() -> Option<usize>> = {
+                let (live, rv) = (live.clone(), rv.clone());
+                Rc::new(move || {
+                    let offset = live.get().then(|| {
+                        row.with_untracked(|row| match row.piece {
+                            SpanPiece::Piece(Piece::View { offset, .. }) => Some(offset),
+                            _ => None,
+                        })
+                    })??;
+                    Some(rv.block_pos(id)? + 1 + offset)
+                })
+            };
+            cleanup(move || live.set(false));
+            // The document (its block moving) and its offset in the block,
+            // which settles after the document's revision.
+            let follow = {
+                let doc_rev = rv.doc_rev;
+                Rc::new(move || {
+                    doc_rev.get();
+                    row.with(|_| ());
+                })
+            };
+            let at = (rv.cx.__host(), key);
+            let cx = DecorationViewCx::new(rv.session.clone(), get_pos, at, follow);
             // A box of its own, one unit of the text whatever it renders.
             view_box()
                 .app_class(class.map(SharedString::from))
@@ -2525,36 +2545,6 @@ fn link_destination(marks: &[Mark]) -> Option<(SharedString, Option<SharedString
             .map(|s| SharedString::from(s.to_owned()))
     };
     Some((attr("href")?, attr("title")))
-}
-
-/// Where what is drawn at `offset` of textblock `block_id` is in the
-/// document (`None` once it is not drawn), and what that follows: the
-/// document (its block moving) and its offset in the block, which settles
-/// after the document's revision when an edit before it in the same block
-/// moves it.
-#[allow(clippy::type_complexity)]
-fn inline_pos(
-    rv: &Rv,
-    block_id: u64,
-    offset: Memo<usize>,
-) -> (Rc<dyn Fn() -> Option<usize>>, ReadSignal<u64>) {
-    let live = Rc::new(Cell::new(true));
-    let get_pos: Rc<dyn Fn() -> Option<usize>> = {
-        let (live, rv) = (live.clone(), rv.clone());
-        Rc::new(move || {
-            live.get()
-                .then(|| Some(rv.block_pos(block_id)? + 1 + offset.get_untracked()))?
-        })
-    };
-    let moved = signal(0u64);
-    let rv = rv.clone();
-    effect(move || {
-        rv.doc_rev.get();
-        offset.get();
-        untracked(|| moved.update(|m| *m += 1));
-    });
-    cleanup(move || live.set(false));
-    (get_pos, moved.read_only())
 }
 
 /// An inline leaf: its one-character text (a line break), its node view,
@@ -2586,7 +2576,15 @@ fn leaf(
     };
     if let Some(view) = rv.node_view(node.ty().name()) {
         let (block_id, offset) = at;
-        let (get_pos, moved) = inline_pos(rv, block_id, offset);
+        let live = Rc::new(Cell::new(true));
+        let get_pos: Rc<dyn Fn() -> Option<usize>> = {
+            let live = live.clone();
+            let pos_rv = rv.clone();
+            Rc::new(move || {
+                live.get()
+                    .then(|| Some(pos_rv.block_pos(block_id)? + 1 + offset.get_untracked()))?
+            })
+        };
         let selected = signal(false);
         {
             let rv = rv.clone();
@@ -2602,6 +2600,19 @@ fn leaf(
                 untracked(|| selected.set(is_sel));
             });
         }
+        // What its position follows: the document (its block moving) and
+        // its offset in the block, which settles after the document's
+        // revision when an edit before it in the same block moves it.
+        let moved = signal(0u64);
+        {
+            let rv = rv.clone();
+            effect(move || {
+                rv.doc_rev.get();
+                offset.get();
+                untracked(|| moved.update(|m| *m += 1));
+            });
+        }
+        cleanup(move || live.set(false));
         let cx = NodeViewCx::new(
             rv.session.clone(),
             get_pos,
@@ -2610,7 +2621,7 @@ fn leaf(
             signal(Vec::new()).read_only(),
             None,
         )
-        .rendered_at(rv.cx.__host(), key, moved);
+        .rendered_at(rv.cx.__host(), key, moved.read_only());
         let el = view.create(&cx, &node);
         cleanup(move || view.destroy());
         return styled(view_box()).child(el).into_element();

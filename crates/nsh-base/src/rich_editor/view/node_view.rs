@@ -140,8 +140,8 @@ pub struct DecorationViewCx {
     get_pos: Rc<dyn Fn() -> Option<usize>>,
     /// As [`NodeViewCx::at`].
     pub(crate) at: (nsh_core::NodeId, SharedString),
-    /// As [`NodeViewCx::moves`].
-    pub(crate) moves: ReadSignal<u64>,
+    /// Reads what its position follows, for an effect that keeps it.
+    pub(crate) follow: Rc<dyn Fn()>,
 }
 
 impl DecorationViewCx {
@@ -149,13 +149,13 @@ impl DecorationViewCx {
         session: EditorSession,
         get_pos: Rc<dyn Fn() -> Option<usize>>,
         at: (nsh_core::NodeId, SharedString),
-        moves: ReadSignal<u64>,
+        follow: Rc<dyn Fn()>,
     ) -> Self {
         Self {
             session,
             get_pos,
             at,
-            moves,
+            follow,
         }
     }
 
