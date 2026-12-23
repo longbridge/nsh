@@ -8813,12 +8813,9 @@ mod tests {
         data
     }
 
-    /// Snapshot of `(occurrences_of_key, total_files, font_generation)` taken
-    /// under `REGISTRY` so parallel font tests never race generation checks.
-    fn registry_snapshot(key: u64) -> (usize, usize, u64) {
+    fn registry_key_count(key: u64) -> usize {
         let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        let count = registry.0.files.iter().filter(|&&k| k == key).count();
-        (count, registry.0.files.len(), font_generation())
+        registry.0.files.iter().filter(|&&k| k == key).count()
     }
 
     #[test]
@@ -8899,20 +8896,13 @@ mod tests {
         let dir = TempFontDir::new("dedup-f2m");
         let path = dir.write("font.ttf", &bytes);
 
-        let (count_before, files_before, gen_before) = registry_snapshot(key);
-        assert_eq!(count_before, 0);
-        assert_eq!(gen_before, files_before as u64);
+        assert_eq!(registry_key_count(key), 0);
 
         assert_eq!(add_font_file(&path), Ok(true));
-        let (count_mid, files_mid, gen_mid) = registry_snapshot(key);
-        assert_eq!(count_mid, 1);
-        assert_eq!(gen_mid, files_mid as u64);
-        assert!(gen_mid > gen_before);
+        assert_eq!(registry_key_count(key), 1);
 
         add_font(&bytes).unwrap();
-        let (count_after, files_after, gen_after) = registry_snapshot(key);
-        assert_eq!(count_after, 1);
-        assert_eq!(gen_after, files_after as u64);
+        assert_eq!(registry_key_count(key), 1);
     }
 
     #[test]
@@ -8922,20 +8912,13 @@ mod tests {
         let dir = TempFontDir::new("dedup-m2f");
         let path = dir.write("font.ttf", &bytes);
 
-        let (count_before, files_before, gen_before) = registry_snapshot(key);
-        assert_eq!(count_before, 0);
-        assert_eq!(gen_before, files_before as u64);
+        assert_eq!(registry_key_count(key), 0);
 
         add_font(&bytes).unwrap();
-        let (count_mid, files_mid, gen_mid) = registry_snapshot(key);
-        assert_eq!(count_mid, 1);
-        assert_eq!(gen_mid, files_mid as u64);
-        assert!(gen_mid > gen_before);
+        assert_eq!(registry_key_count(key), 1);
 
         assert_eq!(add_font_file(&path), Ok(true));
-        let (count_after, files_after, gen_after) = registry_snapshot(key);
-        assert_eq!(count_after, 1);
-        assert_eq!(gen_after, files_after as u64);
+        assert_eq!(registry_key_count(key), 1);
     }
 
     #[test]

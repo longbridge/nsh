@@ -32,9 +32,10 @@
 //! [`Installation::can_install`]: the app sends the user to the download.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -45,6 +46,7 @@ use crate::Error;
 pub(crate) const STAGING: &str = ".nsh-updater-";
 const OLD: &str = ".nsh-updater-old-";
 const EVACUATED: &str = ".nsh-updater-evacuated-";
+const LEFTOVERS: &str = ".nsh-updater-leftovers";
 /// An update unpacked and checked, waiting to replace the app
 /// (`<STAGED><pid>.<seq>-<app's directory name>`, [`Installation::stage`]).
 const STAGED: &str = ".nsh-updater-staged-";
@@ -214,27 +216,17 @@ impl Installation {
                 }
             }
         }
-        #[cfg(windows)]
-        remove_old_entries(&self.root);
-        #[cfg(not(windows))]
-        {
-            let mut dir = self.root.clone();
-            let mut components = self.executable.components();
-            components.next_back();
-            loop {
-                if let Ok(entries) = fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        if is_old_backup(&entry.file_name()) {
-                            let _ = remove(&entry.path());
-                        }
-                    }
-                }
-                match components.next() {
-                    Some(component) => dir.push(component),
-                    None => break,
-                }
+        let mut dir = self.root.clone();
+        let mut components = self.executable.components();
+        components.next_back();
+        loop {
+            clean_leftover_dir(&dir, false);
+            match components.next() {
+                Some(component) => dir.push(component),
+                None => break,
             }
         }
+        clean_recorded_leftover_dirs(&self.root);
     }
 
     /// Replaces the app with the archive at `archive` (`.tar.gz` or `.zip`,
@@ -598,10 +590,17 @@ fn swap_entries(root: &Path, new: &Path, executable: &Path) -> Result<(), Error>
         }
         return Err(e);
     }
+    let mut leftover_dirs = BTreeSet::new();
     for (_, to) in renames.iter().rev() {
         if to.file_name().is_some_and(is_old_backup) {
             // What is in use goes on the next run.
-            let _ = remove(to);
+            if remove(to).is_err()
+                && let Some(rel) = to
+                    .parent()
+                    .and_then(|parent| relative_subdir_key(root, parent))
+            {
+                leftover_dirs.insert(rel);
+            }
         }
     }
     for dir in &remove_dirs {
@@ -611,7 +610,13 @@ fn swap_entries(root: &Path, new: &Path, executable: &Path) -> Result<(), Error>
             // it on the next launch once its `.nsh-updater-old-*` entries are
             // gone.
             let _ = fs::write(dir.join(format!("{EVACUATED}{pid}")), b"");
+            if let Some(rel) = relative_subdir_key(root, dir) {
+                leftover_dirs.insert(rel);
+            }
         }
+    }
+    if !leftover_dirs.is_empty() {
+        record_leftover_dirs(root, &leftover_dirs);
     }
     Ok(())
 }
@@ -646,6 +651,7 @@ fn swap_into(
         let name = entry.file_name();
         if is_old_backup(&name)
             || is_evacuated_marker(&name)
+            || (top && name == LEFTOVERS)
             || descend.as_ref().is_some_and(|(old, _)| old == &name)
         {
             continue;
@@ -800,31 +806,182 @@ fn is_evacuated_marker(name: &std::ffi::OsStr) -> bool {
     !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Removes `.nsh-updater-old-*` backups and marked evacuated directories left
-/// inside `dir` or any real subdirectory under it without following symlinks.
-#[cfg(any(windows, test))]
-fn remove_old_entries(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
+/// Returns `dir` relative to `root` as a `/`-separated key when `dir` is a
+/// strict subdirectory of `root` made of non-empty UTF-8 normal components.
+fn relative_subdir_key(root: &Path, dir: &Path) -> Option<String> {
+    let rel = dir.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        let Component::Normal(segment) = component else {
+            return None;
+        };
+        let segment = segment.to_str()?;
+        if segment.is_empty() || segment.contains(['/', '\n', '\r']) {
+            return None;
+        }
+        parts.push(segment);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn is_valid_leftover_key(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains(['\n', '\r']) {
+        return false;
+    }
+    rel.split('/').all(|segment| {
+        if segment.is_empty() {
+            return false;
+        }
+        let mut components = Path::new(segment).components();
+        matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        )
+    })
+}
+
+/// Resolves a recorded relative directory key under `root`, rejecting any
+/// non-normal component or symlink along the path.
+fn resolve_real_subdir(root: &Path, rel: &str) -> Option<PathBuf> {
+    if !is_valid_leftover_key(rel) {
+        return None;
+    }
+    let mut path = root.to_path_buf();
+    for segment in rel.split('/') {
+        path.push(segment);
+        if !is_real_dir(&path) {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+fn format_leftover_dirs(dirs: &BTreeSet<&str>) -> String {
+    let mut out = String::new();
+    for dir in dirs {
+        out.push_str(dir);
+        out.push('\n');
+    }
+    out
+}
+
+/// Merges `dirs` with any valid entries already in `root/.nsh-updater-leftovers`
+/// and writes them sorted, one per line.
+fn record_leftover_dirs(root: &Path, dirs: &BTreeSet<String>) {
+    let index_path = root.join(LEFTOVERS);
+    let existing = fs::read_to_string(&index_path).ok();
+    let mut merged: BTreeSet<&str> = dirs.iter().map(String::as_str).collect();
+    if let Some(existing) = &existing {
+        for line in existing.lines() {
+            if is_valid_leftover_key(line) {
+                merged.insert(line);
+            }
+        }
+    }
+    if !merged.is_empty() {
+        let _ = fs::write(&index_path, format_leftover_dirs(&merged));
+    }
+}
+
+/// Cleans only the nested directories recorded in `root/.nsh-updater-leftovers`,
+/// returning immediately without walking `root` when the index is absent.
+fn clean_recorded_leftover_dirs(root: &Path) {
+    let index_path = root.join(LEFTOVERS);
+    let Ok(content) = fs::read_to_string(&index_path) else {
         return;
     };
-    let mut evacuated = false;
-    for entry in entries.flatten() {
+    let mut recorded: Vec<&str> = content.lines().filter(|line| !line.is_empty()).collect();
+    // Deepest first so nested evacuated child directories are removed before
+    // their parents.
+    recorded.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+    recorded.dedup();
+    let mut remaining: BTreeSet<&str> = BTreeSet::new();
+    for rel in recorded {
+        let Some(dir) = resolve_real_subdir(root, rel) else {
+            continue;
+        };
+        let has_pending_child = remaining.iter().any(|pending| {
+            pending
+                .strip_prefix(rel)
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if has_pending_child {
+            clean_leftover_dir(&dir, false);
+            remaining.insert(rel);
+        } else if !clean_leftover_dir(&dir, true) {
+            remaining.insert(rel);
+        }
+    }
+    if remaining.is_empty() {
+        let _ = fs::remove_file(&index_path);
+    } else {
+        let updated = format_leftover_dirs(&remaining);
+        if updated != content {
+            let _ = fs::write(&index_path, updated);
+        }
+    }
+}
+
+/// Removes `.nsh-updater-old-*` entries directly inside `dir`. When
+/// `prune_if_evacuated` is `true`, also removes `dir` if it carries an
+/// `.nsh-updater-evacuated-*` marker and has no other entries remaining.
+/// Returns `true` when nothing in `dir` still needs a later retry.
+fn clean_leftover_dir(dir: &Path, prune_if_evacuated: bool) -> bool {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let mut all_backups_removed = true;
+    let mut evacuated_markers = Vec::new();
+    let mut has_other_entries = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            all_backups_removed = false;
+            continue;
+        };
         let path = entry.path();
         let name = entry.file_name();
         if is_old_backup(&name) {
-            let _ = remove(&path);
+            if remove(&path).is_err() {
+                all_backups_removed = false;
+            }
         } else if is_evacuated_marker(&name) {
-            let _ = fs::remove_file(&path);
-            evacuated = true;
-        } else if entry
-            .file_type()
-            .is_ok_and(|t| t.is_dir() && !t.is_symlink())
-        {
-            remove_old_entries(&path);
+            evacuated_markers.push(path);
+        } else {
+            has_other_entries = true;
         }
     }
-    if evacuated {
-        let _ = fs::remove_dir(dir);
+    if !prune_if_evacuated || evacuated_markers.is_empty() {
+        return all_backups_removed;
+    }
+    if has_other_entries {
+        for marker in &evacuated_markers {
+            if fs::remove_file(marker).is_err() {
+                all_backups_removed = false;
+            }
+        }
+        return all_backups_removed;
+    }
+    if !all_backups_removed {
+        return false;
+    }
+    for marker in &evacuated_markers {
+        if fs::remove_file(marker).is_err() {
+            return false;
+        }
+    }
+    if fs::remove_dir(dir).is_ok() {
+        true
+    } else {
+        if let Some(marker) = evacuated_markers.first() {
+            let _ = fs::write(marker, b"");
+        }
+        false
     }
 }
 
@@ -1585,14 +1742,13 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(windows)]
     fn old_entries_under(dir: &Path) -> Vec<PathBuf> {
         let mut found = Vec::new();
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name();
-                if is_old_backup(&name) || is_evacuated_marker(&name) {
+                if is_old_backup(&name) || is_evacuated_marker(&name) || name == LEFTOVERS {
                     found.push(path);
                 } else if entry
                     .file_type()
@@ -1603,6 +1759,98 @@ mod tests {
             }
         }
         found
+    }
+
+    #[cfg(windows)]
+    struct MappedImage {
+        _file: fs::File,
+        mapping: *mut std::ffi::c_void,
+        view: *const std::ffi::c_void,
+    }
+
+    #[cfg(windows)]
+    impl MappedImage {
+        /// Maps a PE image with `FILE_SHARE_READ | FILE_SHARE_DELETE` and
+        /// `PAGE_READONLY | SEC_IMAGE_NO_EXECUTE`: Windows blocks renaming
+        /// ancestor directories and blocks deleting the mapped file while
+        /// allowing the file itself to be renamed, across all Windows versions.
+        fn open(path: &Path) -> Self {
+            use std::{ffi::c_void, os::windows::io::AsRawHandle as _, ptr};
+            const PAGE_READONLY: u32 = 0x02;
+            const SEC_IMAGE_NO_EXECUTE: u32 = 0x1100_0000;
+            const FILE_MAP_READ: u32 = 0x04;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreateFileMappingW(
+                    file: *mut c_void,
+                    attributes: *const c_void,
+                    protect: u32,
+                    max_size_high: u32,
+                    max_size_low: u32,
+                    name: *const u16,
+                ) -> *mut c_void;
+                fn MapViewOfFile(
+                    mapping: *mut c_void,
+                    access: u32,
+                    offset_high: u32,
+                    offset_low: u32,
+                    bytes: usize,
+                ) -> *mut c_void;
+                fn CloseHandle(handle: *mut c_void) -> i32;
+            }
+            let file = open_shared_read_delete(path);
+            // SAFETY: `file` is a valid open handle; the returned mapping
+            // handle is checked for null before use and closed on error or drop.
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    file.as_raw_handle(),
+                    ptr::null(),
+                    PAGE_READONLY | SEC_IMAGE_NO_EXECUTE,
+                    0,
+                    0,
+                    ptr::null(),
+                )
+            };
+            assert!(
+                !mapping.is_null(),
+                "CreateFileMappingW failed: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: `mapping` is a valid section handle; a null view closes
+            // `mapping` before panicking, and a non-null view is unmapped on drop.
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+            if view.is_null() {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: `mapping` is valid and will not be used again.
+                unsafe {
+                    CloseHandle(mapping);
+                }
+                panic!("MapViewOfFile failed: {err}");
+            }
+            Self {
+                _file: file,
+                mapping,
+                view,
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for MappedImage {
+        fn drop(&mut self) {
+            use std::ffi::c_void;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn UnmapViewOfFile(base: *const c_void) -> i32;
+                fn CloseHandle(handle: *mut c_void) -> i32;
+            }
+            // SAFETY: `view` and `mapping` were created in `MappedImage::open`
+            // and are released once here before `_file` drops.
+            unsafe {
+                UnmapViewOfFile(self.view);
+                CloseHandle(self.mapping);
+            }
+        }
     }
 
     /// DirectWrite and GDI hold file-backed fonts open with
@@ -1734,7 +1982,6 @@ mod tests {
         assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
     }
 
-    #[cfg(windows)]
     #[test]
     fn remove_leftovers_cleans_nested_old_entries() {
         let dir = TempDir::new();
@@ -1747,6 +1994,10 @@ mod tests {
         fs::create_dir_all(&stale_dir).unwrap();
         fs::write(stale_dir.join("nested.ttf"), b"old").unwrap();
         fs::write(&keep_file, b"keep").unwrap();
+        record_leftover_dirs(
+            &root,
+            &BTreeSet::from([relative_subdir_key(&root, &assets).unwrap()]),
+        );
 
         Installation::of(&exe, "com.example.app", CONFIG)
             .unwrap()
@@ -1755,6 +2006,7 @@ mod tests {
         assert!(!stale_file.exists());
         assert!(!stale_dir.exists());
         assert_eq!(fs::read(&keep_file).unwrap(), b"keep");
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -1778,6 +2030,10 @@ mod tests {
         ] {
             fs::write(file, b"data").unwrap();
         }
+        record_leftover_dirs(
+            &root,
+            &BTreeSet::from([relative_subdir_key(&root, &assets).unwrap()]),
+        );
 
         Installation::of(&exe, "com.example.app", CONFIG)
             .unwrap()
@@ -1788,11 +2044,8 @@ mod tests {
         assert!(!root_backup.exists());
         assert!(nested_ordinary.exists());
         assert!(nested_notpid.exists());
-        if cfg!(windows) {
-            assert!(!nested_backup.exists());
-        } else {
-            assert!(nested_backup.exists());
-        }
+        assert!(!nested_backup.exists());
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -1806,16 +2059,186 @@ mod tests {
         fs::create_dir_all(&keep_empty).unwrap();
         fs::write(dropped.join(format!("{OLD}999-font.ttf")), b"old").unwrap();
         fs::write(dropped.join(format!("{EVACUATED}999")), b"").unwrap();
+        record_leftover_dirs(
+            &root,
+            &BTreeSet::from([
+                relative_subdir_key(&root, &dropped).unwrap(),
+                relative_subdir_key(&root, &keep_empty).unwrap(),
+            ]),
+        );
 
-        if cfg!(windows) {
-            Installation::of(&exe, "com.example.app", CONFIG)
-                .unwrap()
-                .remove_leftovers();
-        } else {
-            remove_old_entries(&root);
-        }
+        Installation::of(&exe, "com.example.app", CONFIG)
+            .unwrap()
+            .remove_leftovers();
 
         assert!(!dropped.exists());
         assert!(keep_empty.is_dir());
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn remove_leftovers_only_visits_recorded_subdirectories() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let assets = resources(&root).join("assets");
+        let recorded = assets.join("recorded");
+        let unrecorded = assets.join("unrecorded");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&recorded).unwrap();
+        fs::create_dir_all(&unrecorded).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let recorded_backup = recorded.join(format!("{OLD}999-recorded.ttf"));
+        let unrecorded_backup = unrecorded.join(format!("{OLD}999-untouched.ttf"));
+        let outside_backup = outside.join(format!("{OLD}999-outside.ttf"));
+        fs::write(&recorded_backup, b"old").unwrap();
+        fs::write(&unrecorded_backup, b"old").unwrap();
+        fs::write(&outside_backup, b"old").unwrap();
+
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+
+        // Without an index, nested subdirectories are not walked.
+        installation.remove_leftovers();
+        assert!(recorded_backup.exists());
+        assert!(unrecorded_backup.exists());
+
+        let mut base_without_index = Vec::new();
+        let hash_without_index = crate::delta::base(&root, &mut base_without_index).unwrap();
+
+        // With an index, only valid recorded directories under `root` are cleaned;
+        // traversal entries and unrecorded directories are left untouched.
+        let recorded_key = relative_subdir_key(&root, &recorded).unwrap();
+        fs::write(
+            root.join(LEFTOVERS),
+            format!("../outside\n{recorded_key}\nmissing/dir\n"),
+        )
+        .unwrap();
+
+        let mut base_with_index = Vec::new();
+        let hash_with_index = crate::delta::base(&root, &mut base_with_index).unwrap();
+        assert_eq!(hash_with_index, hash_without_index);
+        assert_eq!(base_with_index, base_without_index);
+
+        installation.remove_leftovers();
+
+        assert!(!recorded_backup.exists());
+        assert!(unrecorded_backup.exists());
+        assert!(outside_backup.exists());
+        assert!(!root.join(LEFTOVERS).exists());
+    }
+
+    #[test]
+    fn remove_leftovers_prunes_nested_evacuated_dirs_and_keeps_repopulated_dir() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let assets = resources(&root).join("assets");
+        let parent = assets.join("a");
+        let child = parent.join("b");
+        let repopulated = assets.join("repopulated");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&repopulated).unwrap();
+
+        fs::write(parent.join(format!("{EVACUATED}999")), b"").unwrap();
+        fs::write(child.join(format!("{OLD}999-leaf.ttf")), b"old").unwrap();
+        fs::write(child.join(format!("{EVACUATED}999")), b"").unwrap();
+
+        let stale_marker = repopulated.join(format!("{EVACUATED}999"));
+        let stale_backup = repopulated.join(format!("{OLD}999-old.ttf"));
+        let fresh_file = repopulated.join("fresh.ttf");
+        fs::write(&stale_marker, b"").unwrap();
+        fs::write(&stale_backup, b"old").unwrap();
+        fs::write(&fresh_file, b"fresh").unwrap();
+
+        // Write parent before child to verify deepest-first ordering.
+        let parent_key = relative_subdir_key(&root, &parent).unwrap();
+        let child_key = relative_subdir_key(&root, &child).unwrap();
+        let repopulated_key = relative_subdir_key(&root, &repopulated).unwrap();
+        fs::write(
+            root.join(LEFTOVERS),
+            format!("{parent_key}\n{child_key}\n{repopulated_key}\n"),
+        )
+        .unwrap();
+
+        Installation::of(&exe, "com.example.app", CONFIG)
+            .unwrap()
+            .remove_leftovers();
+
+        assert!(!child.exists());
+        assert!(!parent.exists());
+        assert!(repopulated.is_dir());
+        assert!(!stale_marker.exists());
+        assert!(!stale_backup.exists());
+        assert_eq!(fs::read(&fresh_file).unwrap(), b"fresh");
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn swap_entries_preserves_existing_leftovers_index() {
+        let dir = TempDir::new();
+        let root = dir.path().join("root");
+        let new = dir.path().join("new");
+        fs::create_dir_all(root.join("nsh/assets")).unwrap();
+        fs::create_dir_all(new.join("nsh/assets")).unwrap();
+        fs::write(root.join("App.exe"), "old").unwrap();
+        fs::write(new.join("App.exe"), "new").unwrap();
+        fs::write(root.join(LEFTOVERS), "nsh/assets\n").unwrap();
+
+        swap_entries(&root, &new, Path::new("App.exe")).unwrap();
+
+        assert_eq!(fs::read_to_string(root.join("App.exe")).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(root.join(LEFTOVERS)).unwrap(),
+            "nsh/assets\n"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_records_and_cleans_mapped_nested_leftover() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let assets = resources(&root).join("assets");
+        let mapped_file = assets.join("font.ttf");
+        fs::copy(std::env::current_exe().unwrap(), &mapped_file).unwrap();
+
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        fs::write(resources(&new).join("assets/font.ttf"), b"font-v2").unwrap();
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+
+        let mapped = MappedImage::open(&mapped_file);
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        installation.install(&archive).unwrap();
+
+        let old_backup = assets.join(format!("{OLD}{}-font.ttf", std::process::id()));
+        assert_eq!(version(&root), "2.0.0");
+        assert_eq!(fs::read(&mapped_file).unwrap(), b"font-v2");
+        assert!(old_backup.exists());
+        assert_eq!(
+            fs::read_to_string(root.join(LEFTOVERS)).unwrap(),
+            "nsh/assets\n"
+        );
+
+        let mut with_leftovers = Vec::new();
+        let hash_with_leftovers = crate::delta::base(&root, &mut with_leftovers).unwrap();
+        let mut clean = Vec::new();
+        let hash_clean = crate::delta::base(&new, &mut clean).unwrap();
+        assert_eq!(hash_with_leftovers, hash_clean);
+        assert_eq!(with_leftovers, clean);
+
+        // Still mapped: `remove_leftovers` must retain the recorded directory.
+        installation.remove_leftovers();
+        assert!(old_backup.exists());
+        assert_eq!(
+            fs::read_to_string(root.join(LEFTOVERS)).unwrap(),
+            "nsh/assets\n"
+        );
+
+        // Once unmapped and closed, `remove_leftovers` removes the backup and index.
+        drop(mapped);
+        installation.remove_leftovers();
+        assert!(!old_backup.exists());
+        assert!(!root.join(LEFTOVERS).exists());
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
     }
 }
