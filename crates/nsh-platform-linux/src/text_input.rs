@@ -1454,6 +1454,11 @@ fn place(view: &NshView, input: &InputState) {
             } else {
                 content
             };
+            // The width the view gives the scroller.
+            let width = content.size.width.0.ceil() as i32;
+            let composition = input.composition.borrow();
+            let preedit = composition.as_deref().unwrap_or_default();
+            input.lines.borrow_mut().wrap(text, width, preedit);
             view.set_native(scroller, content);
         }
     }
@@ -1477,21 +1482,40 @@ fn place(view: &NshView, input: &InputState) {
 /// Without a `lineHeight` every line takes the main font's height with its
 /// line gap, as [`crate::text`] measures the input's box: a text view, like
 /// Pango, leaves the gap out. The line height factor then stretches the runs
-/// too, as pixels are whole and the gap is not ([`natural_line`],
-/// [`natural_box`]).
+/// too, as pixels are whole and the gap is not ([`natural_line`]). Here each
+/// run has a factor of its own, for the wrapped line it is on
+/// ([`natural_factors`]): one for the whole paragraph would squeeze the lines
+/// that hold only the main font.
+///
+/// GTK gives an input method's composition no line height: one in a taller
+/// fallback font makes its own line taller until it is committed, with
+/// either kind of line.
 #[derive(Default)]
 struct LineBoxes {
-    /// The text view, its font and the configured height (0: none) the
-    /// boxes were measured for.
-    measured: Option<(gtk::TextView, gtk::pango::FontDescription, i32)>,
+    /// What the boxes were measured for.
+    measured: Option<Measured>,
+    /// The width the lines wrap at (0: not laid out yet).
+    width: i32,
     /// The height of a line without a `lineHeight`.
     natural: f32,
     /// The main font's ascent and height.
     main: (f32, f32),
-    /// The tags of the paragraphs that do not have the main font's box.
+    /// The tags of the text that does not have the main font's box.
     tags: Vec<(ParagraphBox, gtk::TextTag)>,
     /// The character range edited, until the buffer says it has changed.
     edited: Option<(i32, i32)>,
+}
+
+/// What [`LineBoxes`] were measured for.
+#[derive(Clone, PartialEq)]
+struct Measured {
+    view: gtk::TextView,
+    font: gtk::pango::FontDescription,
+    /// The configured height (0: none).
+    height: i32,
+    /// What else changes where the lines wrap.
+    letter_spacing: f32,
+    features: String,
 }
 
 impl LineBoxes {
@@ -1499,7 +1523,13 @@ impl LineBoxes {
     fn configure(&mut self, view: &gtk::TextView, style: &ResolvedTextStyle) {
         let font = crate::text::main_font_description(style);
         let height = style.line_height.0.round() as i32;
-        let measured = (view.clone(), font, height);
+        let measured = Measured {
+            view: view.clone(),
+            font,
+            height,
+            letter_spacing: style.letter_spacing.0,
+            features: font_features(style),
+        };
         if self.measured.as_ref() == Some(&measured) {
             return;
         }
@@ -1507,14 +1537,14 @@ impl LineBoxes {
         for (_, tag) in self.tags.drain(..) {
             table.remove(&tag);
         }
-        self.main = font_line(view, &measured.1, "Ag");
-        let metrics = view.pango_context().metrics(Some(&measured.1), None);
+        self.main = font_line(view, &measured.font, "Ag");
+        let metrics = view.pango_context().metrics(Some(&measured.font), None);
         let gap = metrics.height() - metrics.ascent() - metrics.descent();
         self.natural = natural_line(self.main.1, gap.max(0) as f32 / gtk::pango::SCALE as f32);
         let main = self.plain_box(height);
         view.set_pixels_above_lines(main.above);
         view.set_pixels_below_lines(main.below);
-        view.set_pixels_inside_wrap(main.above + main.below);
+        view.set_pixels_inside_wrap(main.inside);
         self.measured = Some(measured);
         self.apply(view, 0, view.buffer().line_count() - 1, "");
     }
@@ -1549,14 +1579,45 @@ impl LineBoxes {
         self.edited = Some((start, end));
     }
 
+    /// Notes the width the lines wrap at. What a run beside others needs
+    /// depends on the lines, so paragraphs with such runs are done again.
+    fn wrap(&mut self, view: &gtk::TextView, width: i32, preedit: &str) {
+        if std::mem::replace(&mut self.width, width) == width {
+            return;
+        }
+        if self.measured.as_ref().is_none_or(|m| m.height > 0) {
+            return;
+        }
+        let buffer = view.buffer();
+        let mut at = buffer.start_iter();
+        // A tag that starts or ends inside a paragraph.
+        while at.forward_to_tag_toggle(None::<&gtk::TextTag>) {
+            if !at.starts_line() {
+                self.apply(view, at.line(), at.line(), preedit);
+                // Tagging leaves the text, and so the line, as it was.
+                let line = at.line();
+                let Some(next) = buffer.iter_at_line(line + 1) else {
+                    break;
+                };
+                at = next;
+                at.backward_char();
+            }
+        }
+        if !preedit.is_empty() {
+            let caret = buffer.iter_at_mark(&buffer.get_insert()).line();
+            self.apply(view, caret, caret, preedit);
+        }
+    }
+
     /// Gives the paragraphs `first` to `last` their boxes. `preedit` is the
-    /// input method's composition, shown in the caret's paragraph.
+    /// input method's composition, shown at the caret.
     fn apply(&mut self, view: &gtk::TextView, first: i32, last: i32, preedit: &str) {
-        let Some((_, font, height)) = self.measured.clone() else {
+        let Some(measured) = self.measured.clone() else {
             return;
         };
+        let height = measured.height;
         let buffer = view.buffer();
-        let caret = buffer.iter_at_mark(&buffer.get_insert()).line();
+        let caret = buffer.iter_at_mark(&buffer.get_insert());
         let plain = self.plain_box(height);
         for line in first..=last {
             let Some(start) = buffer.iter_at_line(line) else {
@@ -1567,39 +1628,124 @@ impl LineBoxes {
                 end.forward_to_line_end();
             }
             let mut text = buffer.text(&start, &end, true).to_string();
-            if line == caret {
-                text.push_str(preedit);
+            let mut composed = 0..0;
+            if line == caret.line() && !preedit.is_empty() {
+                let at = buffer.text(&start, &caret, true).len();
+                text.insert_str(at, preedit);
+                composed = at..at + preedit.len();
             }
-            let paragraph = if height > 0 {
+            // The boxes, and the character of the paragraph each starts at.
+            let boxes = if height > 0 {
                 let metrics = if text.is_ascii() {
                     self.main
                 } else {
-                    font_line(view, &font, &text)
+                    font_line(view, &measured.font, &text)
                 };
-                paragraph_box(height, self.main, metrics)
+                vec![(0, paragraph_box(height, self.main, metrics))]
             } else if text.is_ascii() {
-                natural_box(self.natural, self.main, &[self.main])
+                vec![(0, natural_main_box(self.natural, self.main))]
             } else {
-                natural_box(self.natural, self.main, &font_runs(view, &font, &text))
+                self.natural_boxes(view, &measured, &text, composed)
             };
             let mut next = start;
             next.forward_line();
-            // Setting what is set would lay the paragraph out again.
-            let tag = (paragraph != plain).then(|| self.tag(&buffer, paragraph));
-            for (_, other) in &self.tags {
-                if Some(other) != tag.as_ref() {
-                    buffer.remove_tag(other, &start, &next);
+            let tags: Vec<_> = boxes
+                .iter()
+                .map(|(_, b)| (*b != plain).then(|| self.tag(&buffer, *b)))
+                .collect();
+            for (i, tag) in tags.iter().enumerate() {
+                let mut from = start;
+                from.forward_chars(boxes[i].0);
+                let mut to = next;
+                if let Some((end, _)) = boxes.get(i + 1) {
+                    to = start;
+                    to.forward_chars(*end);
                 }
-            }
-            if let Some(tag) = tag {
-                let mut tagged = start;
-                let whole = start.has_tag(&tag)
-                    && (!tagged.forward_to_tag_toggle(Some(&tag)) || tagged >= next);
-                if !whole {
-                    buffer.apply_tag(&tag, &start, &next);
+                // Setting what is set would lay the paragraph out again.
+                for (_, other) in &self.tags {
+                    if Some(other) != tag.as_ref() {
+                        buffer.remove_tag(other, &from, &to);
+                    }
+                }
+                if let Some(tag) = tag {
+                    let mut tagged = from;
+                    let whole = from.has_tag(tag)
+                        && (!tagged.forward_to_tag_toggle(Some(tag)) || tagged >= to);
+                    if !whole {
+                        buffer.apply_tag(tag, &from, &to);
+                    }
                 }
             }
         }
+    }
+
+    /// The boxes of a paragraph of `text` without a `lineHeight`, each with
+    /// the character it starts at. The bytes `composed` of the text are an
+    /// input method's, not the buffer's.
+    fn natural_boxes(
+        &self,
+        view: &gtk::TextView,
+        measured: &Measured,
+        text: &str,
+        composed: std::ops::Range<usize>,
+    ) -> Vec<(i32, ParagraphBox)> {
+        let lines = font_runs(view, measured, self.width, text);
+        // GTK does not shrink the composition, so pixels would come on top of
+        // its own line's height.
+        let (above, mut below) = if composed.is_empty() {
+            natural_pixels(self.natural, self.main, lines.iter().flatten())
+        } else {
+            (0, 0)
+        };
+        let inside = above + below;
+        // Without pixels a line of fallback fonts alone has its baseline too
+        // low. The last one can still have pixels below: the box would cut off
+        // what hangs under it.
+        let last = lines.iter().rposition(|line| !line.is_empty());
+        if let Some(last) = last.filter(|_| inside == 0 && composed.is_empty()) {
+            below = natural_pixels(self.natural, self.main, &lines[last]).1;
+        }
+        let mut factors: Vec<(usize, f32)> = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let pixels = if Some(i) == last {
+                above + below
+            } else {
+                inside
+            };
+            let height = self.natural - pixels as f32;
+            let shrinks = natural_factors(height, self.main, line);
+            factors.extend(line.iter().zip(shrinks).map(|(run, f)| (run.start, f)));
+        }
+        // A line's runs come in the order they are drawn.
+        factors.sort_unstable_by_key(|(start, _)| *start);
+        let mut boxes: Vec<(i32, ParagraphBox)> = Vec::new();
+        let (mut chars, mut byte) = (0, 0);
+        for (start, shrink) in factors {
+            // Where the run starts in the buffer's text.
+            let to = start.max(byte);
+            let skip = composed.start.clamp(byte, to)..composed.end.clamp(byte, to);
+            chars += text[byte..skip.start].chars().count() + text[skip.end..to].chars().count();
+            byte = to;
+            let b = ParagraphBox {
+                above,
+                below,
+                inside,
+                shrink,
+            };
+            // A run of the composition alone has no text to tag.
+            if boxes.last().is_some_and(|(at, _)| *at == chars as i32) {
+                boxes.pop();
+            }
+            if boxes.last().is_none_or(|(_, last)| *last != b) {
+                boxes.push((chars as i32, b));
+            }
+        }
+        // A paragraph takes the pixels of its first character, in a run or not.
+        match boxes.first_mut() {
+            Some((at, _)) => *at = 0,
+            None => boxes.push((0, natural_main_box(self.natural, self.main))),
+        }
+        boxes
     }
 
     /// The tag of `paragraph`.
@@ -1610,7 +1756,7 @@ impl LineBoxes {
         let tag = gtk::TextTag::builder()
             .pixels_above_lines(paragraph.above)
             .pixels_below_lines(paragraph.below)
-            .pixels_inside_wrap(paragraph.above + paragraph.below)
+            .pixels_inside_wrap(paragraph.inside)
             .build();
         if paragraph.shrink != 1.0 {
             tag.set_property("line-height", paragraph.shrink);
@@ -1630,42 +1776,77 @@ fn font_line(view: &gtk::TextView, font: &gtk::pango::FontDescription, text: &st
     (pixels(layout.baseline()), pixels(layout.size().1))
 }
 
-/// The ascent and height of each font in a line of `text` in `font`, with its
-/// fallback fonts.
+/// A run of a line in one font.
+#[derive(Clone, Copy, Debug)]
+struct FontRun {
+    /// Its first byte in the paragraph.
+    start: usize,
+    ascent: f32,
+    height: f32,
+}
+
+impl FontRun {
+    /// How far its center, which a line height factor leaves in place, is
+    /// above the baseline.
+    fn center(&self) -> f32 {
+        self.ascent - self.height / 2.0
+    }
+}
+
+/// The runs of each line of `text`, with its fallback fonts, as a text view
+/// `width` pixels wide wraps it (0: not wrapped).
 fn font_runs(
     view: &gtk::TextView,
-    font: &gtk::pango::FontDescription,
+    measured: &Measured,
+    width: i32,
     text: &str,
-) -> Vec<(f32, f32)> {
+) -> Vec<Vec<FontRun>> {
     let layout = view.create_pango_layout(Some(text));
-    layout.set_font_description(Some(font));
+    layout.set_font_description(Some(&measured.font));
+    if width > 0 {
+        // The view keeps a pixel for its caret.
+        layout.set_width((width - 1).max(1).saturating_mul(gtk::pango::SCALE));
+        layout.set_wrap(gtk::pango::WrapMode::WordChar);
+    }
+    let attrs = gtk::pango::AttrList::new();
+    if measured.letter_spacing != 0.0 {
+        let spacing = (measured.letter_spacing * gtk::pango::SCALE as f32) as i32;
+        attrs.insert(gtk::pango::AttrInt::new_letter_spacing(spacing));
+    }
+    if !measured.features.is_empty() {
+        attrs.insert(gtk::pango::AttrFontFeatures::new(&measured.features));
+    }
+    layout.set_attributes(Some(&attrs));
     let pixels = |units: i32| units as f32 / gtk::pango::SCALE as f32;
-    let mut runs = Vec::new();
+    let mut lines = vec![Vec::new()];
     let mut iter = layout.iter();
     loop {
-        if iter.run_readonly().is_some() {
+        if let Some(run) = iter.run_readonly() {
             let (_, logical) = iter.run_extents();
-            let run = (
-                pixels(iter.baseline() - logical.y()),
-                pixels(logical.height()),
-            );
-            if !runs.contains(&run) {
-                runs.push(run);
-            }
+            lines.last_mut().expect("a line").push(FontRun {
+                start: run.item().offset() as usize,
+                ascent: pixels(iter.baseline() - logical.y()),
+                height: pixels(logical.height()),
+            });
+        } else {
+            // Each line ends with no run.
+            lines.push(Vec::new());
         }
         if !iter.next_run() {
             break;
         }
     }
-    runs
+    lines
 }
 
 /// What puts a paragraph's lines on the main font's baseline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ParagraphBox {
-    /// Pixels above and below its lines.
+    /// Pixels above and below it.
     above: i32,
     below: i32,
+    /// Pixels between its wrapped lines.
+    inside: i32,
     /// The factor of its runs' heights.
     shrink: f32,
 }
@@ -1684,68 +1865,76 @@ fn natural_line(height: f32, gap: f32) -> f32 {
     line.min(whole + 0.49).max(height)
 }
 
-/// The box of a paragraph without a `lineHeight` whose lines have `runs`
-/// (ascent, height) among lines `height` high of the `main` font: they take
-/// that height and, to half a pixel, that font's baseline.
-///
-/// The factor scales each run around its center. It leaves whole pixels of the
-/// height to put above and below, as few as let the runs shrink onto the
-/// baseline, so wrapped lines add up to the exact height.
-fn natural_box(height: f32, main: (f32, f32), runs: &[(f32, f32)]) -> ParagraphBox {
-    // Text in the main font alone, or nothing drawn.
-    if runs.iter().all(|run| *run == main) {
-        return ParagraphBox {
-            above: 0,
-            below: 0,
-            shrink: height / main.1.max(1.0),
-        };
+/// The box of text in the `main` font (ascent, height) alone, in lines
+/// `height` high without a `lineHeight`.
+fn natural_main_box(height: f32, main: (f32, f32)) -> ParagraphBox {
+    ParagraphBox {
+        above: 0,
+        below: 0,
+        inside: 0,
+        shrink: height / main.1.max(1.0),
     }
-    let baseline = main.0 + (height - main.1) / 2.0;
-    // The line's ascent and height with its runs scaled. It reaches from its
-    // baseline at least: a small factor lifts a run in a tall font off it.
-    let scaled = |factor: f32| {
-        let (ascent, descent) = runs.iter().fold((0f32, 0f32), |(a, d), run| {
-            let cut = (1.0 - factor) * run.1 / 2.0;
-            (a.max(run.0 - cut), d.max(run.1 - run.0 - cut))
-        });
-        (ascent, ascent + descent)
+}
+
+/// The run that sets the box of lines with `runs`, the others shrinking into
+/// it: one in the `main` font (ascent, height), else the one that puts the
+/// baseline the nearest to that font's.
+fn leading_run<'a>(
+    main: (f32, f32),
+    runs: impl IntoIterator<Item = &'a FontRun>,
+) -> Option<&'a FontRun> {
+    let center = main.0 - main.1 / 2.0;
+    let off = |run: &FontRun| (run.center() - center).abs();
+    runs.into_iter().min_by(|a, b| off(a).total_cmp(&off(b)))
+}
+
+/// The pixels above and below the lines of a paragraph with `runs`, part of
+/// their `height`, that put a line of fallback fonts alone on the `main`
+/// font's baseline, to a quarter of a pixel. A paragraph with text in the main font
+/// has none: a line of that font has no room for them.
+fn natural_pixels<'a>(
+    height: f32,
+    main: (f32, f32),
+    runs: impl IntoIterator<Item = &'a FontRun>,
+) -> (i32, i32) {
+    // The main font's height tells it: Pango may move its baseline a little on
+    // a line that starts in another font.
+    let Some(lead) = leading_run(main, runs).filter(|run| run.height != main.1) else {
+        return (0, 0);
     };
-    let mut best = (
-        f32::MAX,
-        ParagraphBox {
-            above: 0,
-            below: 0,
-            shrink: 1.0,
-        },
-    );
-    for pixels in 0..height as i32 {
-        let target = height - pixels as f32;
-        // The height grows with the factor.
-        let (mut low, mut shrink) = (0.0, 4.0);
-        for _ in 0..24 {
-            let middle = (low + shrink) / 2.0;
-            if scaled(middle).1 < target {
-                low = middle;
-            } else {
-                shrink = middle;
+    // Each pixel on one side moves the center of the rest by half of one.
+    let off = 2.0 * (lead.center() - (main.0 - main.1 / 2.0));
+    // The rest reaches from the baseline at least: pixels stay on their side.
+    let baseline = main.0 + (height - main.1) / 2.0;
+    let most = if off > 0.0 {
+        height - baseline
+    } else {
+        baseline
+    };
+    let pixels = off.abs().min(most).round() as i32;
+    if off > 0.0 { (0, pixels) } else { (pixels, 0) }
+}
+
+/// The line height factor of each of a line's `runs` for the line to be
+/// `height` high. The factor scales a run around its center.
+fn natural_factors(height: f32, main: (f32, f32), runs: &[FontRun]) -> Vec<f32> {
+    let Some(lead) = leading_run(main, runs) else {
+        return Vec::new();
+    };
+    let center = lead.center();
+    // A line reaches to its baseline, also from a run scaled off it.
+    let scaled = height.min(2.0 * (height - center.abs())).max(1.0);
+    let (above, below) = (scaled / 2.0 + center, scaled / 2.0 - center);
+    runs.iter()
+        .map(|run| {
+            if (run.ascent, run.height) == (lead.ascent, lead.height) {
+                return scaled / run.height.max(1.0);
             }
-        }
-        let space = baseline - scaled(shrink).0;
-        let above = (space.round() as i32).clamp(0, pixels);
-        let off = (space - above as f32).abs();
-        if off < best.0 {
-            let paragraph = ParagraphBox {
-                above,
-                below: pixels - above,
-                shrink,
-            };
-            best = (off, paragraph);
-        }
-        if off <= 0.5 {
-            break;
-        }
-    }
-    best.1
+            // As much as fits on either side of its center; 0 is no factor.
+            let half = (above - run.center()).min(below + run.center());
+            (2.0 * half / run.height.max(1.0)).clamp(0.01, 1.0)
+        })
+        .collect()
 }
 
 /// The box of a paragraph whose line has `metrics` (ascent, height) among
@@ -1759,9 +1948,11 @@ fn paragraph_box(height: i32, main: (f32, f32), metrics: (f32, f32)) -> Paragrap
     let excess = (metrics.0 - baseline).max(0.0);
     let shrunk = (metrics.1 - 2.0 * excess).max(1.0);
     let above = (baseline - metrics.0).max(0.0).round() as i32;
+    let below = (height - above - shrunk.round() as i32).max(0);
     ParagraphBox {
         above,
-        below: (height - above - shrunk.round() as i32).max(0),
+        below,
+        inside: above + below,
         shrink: shrunk / metrics.1.max(1.0),
     }
 }
@@ -1860,17 +2051,9 @@ fn css(config: &InputConfig) -> String {
         if s.italic { "italic" } else { "normal" },
         s.letter_spacing.0,
     );
-    let mut features = s.font_feature_settings.effective(s.font_variant).peekable();
-    if features.peek().is_some() {
-        font.push_str(" font-feature-settings: ");
-        for (i, (tag, value)) in features.enumerate() {
-            if i != 0 {
-                font.push_str(", ");
-            }
-            let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
-            let _ = write!(font, "\"{tag}\" {value}");
-        }
-        font.push(';');
+    let features = font_features(s);
+    if !features.is_empty() {
+        let _ = write!(font, " font-feature-settings: {features};");
     }
     if s.font_variation_settings != Default::default() {
         let _ = write!(
@@ -1915,6 +2098,21 @@ fn css(config: &InputConfig) -> String {
          background-color: {selection}; color: {color}; }}"
     );
     css
+}
+
+/// The OpenType features of `style` as CSS and Pango write them, empty for
+/// none.
+fn font_features(style: &ResolvedTextStyle) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (tag, value) in style.font_feature_settings.effective(style.font_variant) {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
+        let _ = write!(out, "\"{tag}\" {value}");
+    }
+    out
 }
 
 /// The rule that makes the placeholder's lines `height` pixels high.
@@ -2353,6 +2551,7 @@ mod tests {
         let plain = |above, below| ParagraphBox {
             above,
             below,
+            inside: above + below,
             shrink: 1.0,
         };
         let main = (14.0, 18.0);
@@ -2496,31 +2695,48 @@ mod tests {
         assert_eq!(natural_line(19.0, 0.75), 19.49);
         assert_eq!(natural_line(15.75, 0.0), 15.75);
         let main = (14.5, 18.0);
-        let plain = ParagraphBox {
-            above: 0,
-            below: 0,
-            shrink: 1.0,
+        assert_eq!(natural_main_box(18.0, main).shrink, 1.0);
+        assert_eq!(natural_main_box(18.5, main).shrink, 18.5 / 18.0);
+        let run = |(ascent, height)| FontRun {
+            start: 0,
+            ascent,
+            height,
         };
-        assert_eq!(natural_box(18.0, main, &[main]), plain);
-        assert_eq!(natural_box(18.0, main, &[]), plain);
-        assert_eq!(natural_box(18.5, main, &[main]).shrink, 18.5 / 18.0);
-        // Taller fallback fonts, alone and beside the main font.
-        let cjk = (18.5, 23.0);
+        // How far a line reaches above and below its baseline.
+        let reach = |runs: &[FontRun], factors: &[f32]| {
+            let sides = runs.iter().zip(factors).map(|(run, f)| {
+                let half = run.height * f / 2.0;
+                (half + run.center(), half - run.center())
+            });
+            sides.fold((0f32, 0f32), |(a, d), (up, down)| (a.max(up), d.max(down)))
+        };
+        let (latin, cjk, emoji) = (run(main), run((18.5, 23.0)), run((15.0, 19.0)));
+        // Beside the main font the others shrink into its box, which is as
+        // on a line of its own.
+        assert_eq!(natural_pixels(18.5, main, &[cjk, latin]), (0, 0));
+        assert_eq!(natural_factors(18.5, main, &[latin]), [18.5 / 18.0]);
+        // Also with its baseline moved by a line that starts in another font.
+        let moved = run((main.0 + 0.42, main.1));
+        assert_eq!(natural_pixels(18.5, main, &[cjk, moved]), (0, 0));
+        for runs in [[latin, cjk, emoji], [emoji, cjk, latin]] {
+            let factors = natural_factors(18.5, main, &runs);
+            let (above, below) = reach(&runs, &factors);
+            assert!((above - 14.75).abs() < 0.01, "{factors:?}: {above}");
+            assert!((below - 3.75).abs() < 0.01, "{factors:?}: {below}");
+        }
+        // Alone they fill the height, and pixels put them on its baseline.
         for (main, runs) in [
             (main, &[cjk][..]),
-            (main, &[main, cjk]),
-            // One whose scaled runs end above the baseline.
+            (main, &[cjk, emoji]),
+            // One whose scaled run ends above the baseline.
             ((13.25, 18.0), &[cjk]),
         ] {
-            let tall = natural_box(18.5, main, runs);
-            let (ascent, descent) = runs.iter().fold((0f32, 0f32), |(a, d), run| {
-                let cut = (1.0 - tall.shrink) * run.1 / 2.0;
-                (a.max(run.0 - cut), d.max(run.1 - run.0 - cut))
-            });
-            let above = tall.above as f32;
-            assert!((above + ascent - main.0 - 0.25).abs() <= 0.5, "{tall:?}");
-            let height = above + ascent + descent + tall.below as f32;
-            assert!((height - 18.5).abs() < 0.01, "{tall:?}: {height}");
+            let (over, under) = natural_pixels(18.5, main, runs);
+            let height = 18.5 - (over + under) as f32;
+            let factors = natural_factors(height, main, runs);
+            let (above, below) = reach(runs, &factors);
+            assert!((above + below - height).abs() < 0.01, "{runs:?}");
+            assert!((over as f32 + above - main.0 - 0.25).abs() <= 0.5);
         }
     }
 
@@ -2537,6 +2753,13 @@ mod tests {
             window.set_child(Some(&column));
             window.present();
             let wrapped = "wrapped text ".repeat(12);
+            // The fallback font on one of the wrapped lines, or on some.
+            let with_cjk = format!("{wrapped}\u{4e2d}");
+            let cjk_inside = format!("{wrapped}\u{4e2d} {wrapped}");
+            let with_emoji = format!("{wrapped}\u{1f600}");
+            let cjk = "\u{4e2d}\u{6587}".repeat(30);
+            let cjk_with_latin = format!("{cjk} wrapped {cjk}");
+            let cjk_with_emoji = format!("{cjk}\u{1f600}{cjk}");
             let ten = ["Line"; 10].join("\n");
             let mut areas = Vec::new();
             // At 20 px a line of Liberation Sans is 22.3 px high, 23 with its gap.
@@ -2562,6 +2785,12 @@ mod tests {
                         ("a\u{4f60}\nb", 2),
                         ("\u{1f600}\na\u{1f600}", 2),
                         (&wrapped, 0),
+                        (&with_cjk, 0),
+                        (&cjk_inside, 0),
+                        (&with_emoji, 0),
+                        (&cjk, 0),
+                        (&cjk_with_latin, 0),
+                        (&cjk_with_emoji, 0),
                     ] {
                         let view = gtk::TextView::new();
                         view.set_wrap_mode(gtk::WrapMode::WordChar);
@@ -2574,12 +2803,16 @@ mod tests {
                         let buffer = view.buffer();
                         buffer.set_text(text);
                         boxes.apply(&view, 0, buffer.line_count() - 1, "");
+                        // Laid out narrower first: other runs share a line then.
+                        boxes.wrap(&view, 120, "");
+                        boxes.wrap(&view, 220, "");
                         let mut measured = nsh_core::AttributedText::default();
                         measured.push(text, style);
                         if text.is_empty() || text.ends_with('\n') {
                             measured.push("\u{200b}", style);
                         }
-                        let width = Some(Points(220.0));
+                        // A text view keeps a pixel of its width for the caret.
+                        let width = Some(Points(219.0));
                         let height = engine.measure(&engine.prepare(&measured), width).height.0;
                         areas.push((family, font_size, text.to_owned(), lines, view, height));
                     }
@@ -2599,11 +2832,11 @@ mod tests {
                     .all(|(.., view, _)| view.width() == 220 && end(view).is_some())
             }));
             // A click at the caret of a character finds that character (past
-            // a line's end GTK finds none).
+            // a line's end, where a space may hang, GTK finds none).
             for (family, size, text, _, view, _) in &areas {
                 let mut at = view.buffer().start_iter();
                 while !at.is_end() {
-                    if !at.ends_line() {
+                    if !at.ends_line() && at.char() != ' ' {
                         let caret = view.cursor_locations(Some(&at)).0;
                         let middle = caret.y() + caret.height() / 2;
                         let found = view.iter_at_location(caret.x(), middle);
@@ -2612,6 +2845,49 @@ mod tests {
                     }
                     at.forward_cursor_position();
                 }
+            }
+            // Where each wrapped line of a view starts, and its caret there.
+            let carets = |view: &gtk::TextView| {
+                let mut at = view.buffer().start_iter();
+                let mut out = vec![view.cursor_locations(Some(&at)).0.y()];
+                while view.forward_display_line(&mut at) {
+                    out.push(view.cursor_locations(Some(&at)).0.y());
+                }
+                out
+            };
+            // The last line's caret hangs as far under its paragraph, whether
+            // or not the lines above it hold the main font too: to a pixel.
+            for (family, size, text, _, view, _) in &areas {
+                if text != &cjk_with_latin {
+                    continue;
+                }
+                let hang = |view: &gtk::TextView| {
+                    let mut at = view.buffer().end_iter();
+                    let (y, height) = view.line_yrange(&at);
+                    at.backward_char();
+                    let caret = view.cursor_locations(Some(&at)).0;
+                    caret.y() + caret.height() - y - height
+                };
+                let alone = areas
+                    .iter()
+                    .find(|(f, s, t, ..)| (f, s, t) == (family, size, &cjk))
+                    .map(|(.., view, _)| hang(view))
+                    .expect("an area");
+                let off = hang(view) - alone;
+                assert!(off.abs() <= 1, "{family} at {size}: {off}");
+            }
+            // The character at the end moves none of the lines above its own.
+            for (family, size, text, _, view, _) in &areas {
+                if ![&with_cjk, &with_emoji].contains(&text) {
+                    continue;
+                }
+                let latin = areas
+                    .iter()
+                    .find(|(f, s, t, ..)| (f, s, t) == (family, size, &wrapped))
+                    .map(|(.., view, _)| carets(view))
+                    .expect("an area");
+                let above = latin.len() - 1;
+                assert_eq!(carets(view)[..above], latin[..above], "{family} at {size}");
             }
             let heights: Vec<_> = areas
                 .iter()
@@ -2628,6 +2904,150 @@ mod tests {
                     (got as f32 - height).abs() <= slack,
                     "{name}: {got}, and {height} as a text"
                 );
+            }
+        });
+    }
+
+    /// An input method that composes what the test tells it to.
+    mod composer {
+        use std::cell::RefCell;
+
+        use gtk4::{gio, glib, prelude::*, subclass::prelude::*};
+
+        thread_local! {
+            static PREEDIT: RefCell<String> = const { RefCell::new(String::new()) };
+        }
+
+        #[derive(Default)]
+        pub(super) struct Imp;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Imp {
+            const NAME: &'static str = "NshTestComposerIm";
+            type Type = Im;
+            type ParentType = gtk4::IMContext;
+        }
+
+        impl ObjectImpl for Imp {}
+
+        impl IMContextImpl for Imp {
+            fn preedit_string(&self) -> (glib::GString, gtk4::pango::AttrList, i32) {
+                let text = PREEDIT.with_borrow(|text| glib::GString::from(text.as_str()));
+                (text, gtk4::pango::AttrList::new(), 0)
+            }
+        }
+
+        glib::wrapper! {
+            pub(super) struct Im(ObjectSubclass<Imp>) @extends gtk4::IMContext;
+        }
+
+        /// Makes it the input method of `view`.
+        pub(super) fn attach(view: &gtk4::TextView) -> gtk4::IMContext {
+            gio::IOExtensionPoint::implement(
+                "gtk-im-module",
+                Im::static_type(),
+                "nsh-test-composer",
+                0,
+            )
+            .expect("GTK's extension point");
+            let im = super::im_context(view.upcast_ref()).expect("an input method");
+            im.downcast_ref::<gtk4::IMMulticontext>()
+                .expect("GTK's own context")
+                .set_context_id(Some("nsh-test-composer"));
+            im
+        }
+
+        /// Composes `text`, as an input method does.
+        pub(super) fn compose(im: &gtk4::IMContext, text: &str) {
+            PREEDIT.set(text.to_owned());
+            im.emit_by_name::<()>("preedit-changed", &[]);
+        }
+    }
+
+    /// A composition without a `lineHeight` leaves the wrapped lines it is not
+    /// on as they are, and in the main font its own too. GTK shrinks no
+    /// composition: a taller font makes that line taller, by no more than
+    /// the font is.
+    #[test]
+    fn a_composition_keeps_the_other_lines() {
+        crate::gtk_test::run(|| {
+            let style = ResolvedTextStyle {
+                font_size: Points(16.0),
+                font_family: Some(nsh_core::FontFamily::new("Liberation Sans")),
+                ..Default::default()
+            };
+            let wrapped = "wrapped text ".repeat(12);
+            let cjk = "\u{4e2d}\u{6587}".repeat(30);
+            let view = gtk::TextView::new();
+            view.set_wrap_mode(gtk::WrapMode::WordChar);
+            view.set_size_request(220, -1);
+            view.set_halign(gtk::Align::Start);
+            view.set_valign(gtk::Align::Start);
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(&css(&InputConfig {
+                style,
+                ..Default::default()
+            }));
+            add_provider(&view, &provider);
+            let boxes = Rc::new(RefCell::new(LineBoxes::default()));
+            boxes.borrow_mut().configure(&view, &style);
+            boxes.borrow_mut().wrap(&view, 220, "");
+            // As `preedit_changed` does, before the view shows the text.
+            let b = boxes.clone();
+            view.connect_preedit_changed(move |view, text| {
+                let buffer = view.buffer();
+                let line = buffer.iter_at_mark(&buffer.get_insert()).line();
+                b.borrow_mut().apply(view, line, line, text);
+            });
+            let window = gtk::Window::new();
+            window.set_child(Some(&view));
+            window.present();
+            crate::gtk_test::wait_until(|| view.width() == 220);
+            let im = composer::attach(&view);
+            let buffer = view.buffer();
+            let font = crate::text::main_font_description(&style);
+            let taller = font_line(&view, &font, "\u{4e2d}").1 - boxes.borrow().natural;
+            let height = || {
+                // The view lays the paragraph out again on its next frames.
+                let settled = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                crate::gtk_test::wait_until(|| std::time::Instant::now() >= settled);
+                view.line_yrange(&buffer.end_iter()).1
+            };
+            let first_lines = || {
+                let mut at = buffer.start_iter();
+                (0..4)
+                    .map(|_| {
+                        let y = view.cursor_locations(Some(&at)).0.y();
+                        view.forward_display_line(&mut at);
+                        y
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut seen = Vec::new();
+            for (text, preedit) in [
+                (&wrapped, "ni"),
+                (&wrapped, "\u{4f60}"),
+                (&cjk, "ni"),
+                (&cjk, "\u{4f60}"),
+            ] {
+                buffer.set_text(text);
+                buffer.place_cursor(&buffer.end_iter());
+                boxes.borrow_mut().apply(&view, 0, 0, "");
+                let (before, above) = (height(), first_lines());
+                composer::compose(&im, preedit);
+                let (during, above_during) = (height(), first_lines());
+                composer::compose(&im, "");
+                seen.push((text, preedit, before, during, height()));
+                if *text == wrapped {
+                    assert_eq!(above, above_during, "{preedit}");
+                }
+            }
+            window.destroy();
+            for (text, preedit, before, during, after) in seen {
+                let name = format!("{preedit} in {text}: {before}, {during}, {after}");
+                assert_eq!(before, after, "{name}");
+                let grown = if preedit.is_ascii() { 0.0 } else { taller };
+                assert!(((during - before) as f32 - grown).abs() <= 1.0, "{name}");
             }
         });
     }

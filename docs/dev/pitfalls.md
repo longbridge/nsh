@@ -1017,9 +1017,12 @@ Things that were found the hard way. Read the section of the area you change bef
 - **A text view ignores CSS `line-height`**: only labels apply it. An `Input`'s lines get their height from the view's
   `pixels-above-lines`, `pixels-below-lines` and `pixels-inside-wrap` (`text_input.rs`'s `LineBoxes`), which also keep
   the caret at the font's height. These are added to a line's own height, which leaves out the font's line gap and is
-  taller in a fallback font (CJK): a tag's `line-height`, a factor of each run's height, makes up the difference. A tag
-  needs a character, so the empty line at the end of the text only has the view's pixels, and a paragraph's height is
-  rounded to whole pixels. In a label a fallback font moves the line's baseline down instead, so
+  taller in a fallback font (CJK): a tag's `line-height`, a factor of each run's height, makes up the difference. The
+  factor belongs to a run beside others on its wrapped line, not to the paragraph: one for all squeezes the lines
+  without the fallback font. The view wraps a pixel narrower than it is (it keeps one for the caret). GTK gives an
+  input method's composition no line height (`add_preedit_attrs`), so one in a taller fallback font makes its own
+  line taller until it is committed. A tag needs a character, so the empty line at the end of the text only has the
+  view's pixels, and a paragraph's height is rounded to whole pixels. In a label a fallback font moves the line's baseline down instead, so
   a multiline placeholder is placed by its baseline (`placeholder_lift`).
 - **A text view draws its caret with its own node's `caret-color`**, not its `text` child's: a rule that hides the caret
   has to name `textview` as well (`nsh-composing`).
