@@ -5660,6 +5660,20 @@ test("the player's own motions step before the engine and the shaders, whichever
   });
 });
 
+test("a motion's offsets are read only where a shader may show them", async () => {
+  await withShaderFrames(async ({ player, mount, run }) => {
+    let reads = 0;
+    const el = { get scrollLeft() { return reads++, 0; }, get scrollTop() { return reads++, 0; } };
+    player.askStep(el, () => {});
+    await run(16);
+    assert.equal(reads, 0, "reading them may lay the page out");
+    mount();
+    player.askStep(el, () => {});
+    await run(32);
+    assert.equal(reads, 4);
+  });
+});
+
 test("a motion that throws leaves the others, the engine and the shaders their frame", async () => {
   await withShaderFrames(async ({ player, mount, drawn, run }) => {
     const view = mount();

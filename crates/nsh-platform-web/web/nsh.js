@@ -3393,16 +3393,20 @@ class Player {
 
   /** Runs the steps that wait for this frame; one asked for by them waits for the next. All run: the first error is thrown after them. */
   runSteps(now) {
+    if (!this.frameSteps?.size) return;
     let failed = null;
-    for (const [id, [el, step]] of [...(this.frameSteps ?? [])]) {
+    // Only with shaders to mark: read after a step that changed the layout
+    // (a pull), the offsets lay the page out once more in the frame.
+    const shaders = this.shaderViews.size > 0;
+    for (const [id, [el, step]] of [...this.frameSteps]) {
       if (!this.frameSteps.delete(id)) continue;
-      const { scrollLeft, scrollTop } = el;
+      const { scrollLeft, scrollTop } = shaders ? el : {};
       try {
         step(now);
       } catch (err) {
         failed ??= { err };
       }
-      if (el.scrollLeft !== scrollLeft || el.scrollTop !== scrollTop) this.scrolledInFrame(el);
+      if (shaders && (el.scrollLeft !== scrollLeft || el.scrollTop !== scrollTop)) this.scrolledInFrame(el);
     }
     if (failed) throw failed.err;
   }
