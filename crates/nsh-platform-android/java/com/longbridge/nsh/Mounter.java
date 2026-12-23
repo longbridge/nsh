@@ -3403,9 +3403,10 @@ final class Mounter {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
-        // A covering image decodes for its view's shape (`CoverDecode.side`), a centered one at its own size
+        // An image that fills its view decodes for the view's shape (`CoverDecode.side`), a centered one at its own size
         // (`Images.NATURAL`), the other modes for the view's longer side.
-        boolean sameDecode = (mode == 0) == (image.resizeMode == 0) && (mode == 3) == (image.resizeMode == 3);
+        boolean sameDecode = CoverDecode.fills(mode) == CoverDecode.fills(image.resizeMode)
+                && (mode == 3) == (image.resizeMode == 3);
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
         boolean same = sameDecode
@@ -3472,9 +3473,9 @@ final class Mounter {
     private void loadImage(ImageBox image, int maxPx) {
         // `center` shows the image at its own size: decoded for the view's, it would shrink with the view.
         if (image.resizeMode == 3) maxPx = Images.NATURAL;
-        // A covering image fills its box, so it decodes for the box's shape, not just its longer side.
+        // An image that fills its box decodes for the box's shape, not just its longer side.
         Box.Frame f = Box.frame(image);
-        boolean cover = image.resizeMode == 0 && maxPx > 0;
+        boolean cover = CoverDecode.fills(image.resizeMode) && maxPx > 0;
         int coverWidth = cover ? f.right - f.left : 0, coverHeight = cover ? f.bottom - f.top : 0;
         if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
@@ -3522,7 +3523,7 @@ final class Mounter {
         // `center` shows the decoded pixels as they are, so its size would change.
         if (image.resizeMode == 3) return;
         int width = image.laidWidth, height = image.laidHeight;
-        boolean cover = image.resizeMode == 0;
+        boolean cover = CoverDecode.fills(image.resizeMode);
         int side = sideFor(image, shown, width, height);
         // A zoom shows it larger still. That reads its bytes again, not worth a download: only an image of the app or
         // the device. Up to the pixels a bitmap may hold.
@@ -3564,7 +3565,7 @@ final class Mounter {
     /** The side {@code shown} is decoded at to fill {@code image} laid out {@code width} × {@code height}. */
     private static int sideFor(ImageBox image, Images.Image shown, int width, int height) {
         int maxPx = Math.max(width, height);
-        if (shown.vector || image.resizeMode != 0) return maxPx;
+        if (shown.vector || !CoverDecode.fills(image.resizeMode)) return maxPx;
         return CoverDecode.side(maxPx, width, height, shown.width, shown.height);
     }
 

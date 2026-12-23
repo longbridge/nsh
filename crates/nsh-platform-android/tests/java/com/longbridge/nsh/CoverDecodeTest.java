@@ -35,6 +35,9 @@ public final class CoverDecodeTest {
         // Filling a 10 × 4000 view asks for 5000 × 4000 (80 MiB), past the byte limit.
         check("a covering decode stays within the byte limit", CoverDecode.sample(10_000, 8_000, 4_000, 10, 4_000) == 4);
 
+        check("a stretched image fills its view as a covering one, a contained one does not",
+                CoverDecode.fills(0) && !CoverDecode.fills(1) && CoverDecode.fills(2) && !CoverDecode.fills(4));
+
         int[] exact = CoverDecode.size(780, 5064, 468, 468, 300);
         check("the tall image is scaled to exactly fill the view's width",
                 exact[0] == 468 && exact[1] == 3039);
