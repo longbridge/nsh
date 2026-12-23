@@ -1030,6 +1030,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Bitmap fonts (color emoji) describe their strike's size**: a run's font description from
   `describe_with_absolute_size` names the bitmap size, not the size asked for; set the absolute size again before the
   main thread loads the font by description.
+- **Pango hangs one space where CSS hangs them all**: it leaves only the last space a line breaks after out of the line's
+  width, and none at the end of a paragraph. `text.rs` gives it runs of several spaces as shapes (`SpaceRun`) and puts
+  their own widths back once the lines are broken.
+- **`gsk::TextNode` drops empty glyphs with their advance** (`PANGO_GLYPH_EMPTY`: shapes, tabs), so what follows moves up:
+  `text::build` adds it to the glyph before.
 - **GDK decodes only PNG, JPEG and TIFF by itself**; GIF and WebP need gdk-pixbuf loaders many systems lack, so the
   `image` crate decodes them (their first frame).
 - **GTK 4.22 damages a translation with a whole `dx` and a fractional `dy` wrongly**: `gsk_transform_node_diff` tests

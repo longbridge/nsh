@@ -494,13 +494,328 @@ pub(crate) struct Prepared {
     /// The lines [`Self::reflow`] broke at the width the text was last
     /// configured for, when they stand for the layout's.
     reflowed: RefCell<Option<Reflowed>>,
+    /// The runs of spaces Pango was given as shapes, in text order.
+    spaces: Vec<SpaceRun>,
     /// Where the layout goes when this text is dropped, for the next text
     /// prepared in the same direction to reuse.
     pool: Rc<LayoutPool>,
 }
 
+/// Several spaces in a row. Pango hangs (does not count) only the last
+/// space a line breaks after, and none at the end of a paragraph, where
+/// CSS's `pre-wrap` hangs them all, so [`shape_spaces`] gives it shapes in
+/// their place:
+///
+/// - between words, the last space as wide as the whole run and the others
+///   without a width, so the one Pango hangs is all of them;
+/// - at the end of a paragraph, all of them without a width.
+///
+/// [`line_spaces`] gives each space of a laid out line its own width back.
+struct SpaceRun {
+    /// Byte offset of the first space (each is one byte).
+    start: u32,
+    /// The advance of each space (Pango units).
+    widths: Vec<i32>,
+    /// It ends its paragraph.
+    ends_paragraph: bool,
+}
+
+impl SpaceRun {
+    /// The byte offset after the last space.
+    fn end(&self) -> u32 {
+        self.start + self.widths.len() as u32
+    }
+
+    fn width(&self) -> i32 {
+        self.widths.iter().sum()
+    }
+}
+
+/// Finds the runs of several spaces in `s` and adds the shapes that stand
+/// for them ([`SpaceRun`]) to `attrs`. Their widths are those `layout`
+/// (without a width, `attrs` set) lays them out with: a pass only texts
+/// with such a run take.
+fn shape_spaces(layout: &pango::Layout, attrs: &pango::AttrList, s: &str) -> Vec<SpaceRun> {
+    let mut spaces = Vec::new();
+    let mut from = 0;
+    while let Some(at) = s[from..].find("  ") {
+        let start = from + at;
+        let rest = s[start..].trim_start_matches(' ');
+        from = s.len() - rest.len();
+        spaces.push(SpaceRun {
+            start: start as u32,
+            widths: vec![0; from - start],
+            ends_paragraph: rest.is_empty() || separator_len(rest) > 0,
+        });
+    }
+    if spaces.is_empty() {
+        return spaces;
+    }
+    // The pieces of the runs in one font: the index in `spaces`, the byte
+    // range, and the top and height of the font's box.
+    let mut pieces = Vec::new();
+    let mut iter = layout.iter();
+    loop {
+        if let Some(run) = iter.run_readonly() {
+            let item = run.item();
+            let start = item.offset() as u32;
+            let end = start + item.length() as u32;
+            let mut k = spaces.partition_point(|r| r.end() <= start);
+            if spaces.get(k).is_some_and(|r| r.start < end) {
+                let rtl = item.analysis().level() % 2 == 1;
+                let text = &s[start as usize..end as usize];
+                let mut glyphs = run.glyph_string();
+                let widths = glyphs.logical_widths(text, rtl);
+                let (_, logical) = glyphs.extents(&item.analysis().font());
+                for ((byte, _), &width) in text.char_indices().zip(&widths) {
+                    let byte = start + byte as u32;
+                    while spaces.get(k).is_some_and(|r| r.end() <= byte) {
+                        k += 1;
+                    }
+                    let Some(r) = spaces.get_mut(k) else { break };
+                    if byte >= r.start {
+                        r.widths[(byte - r.start) as usize] = width;
+                    }
+                }
+                let first = spaces.partition_point(|r| r.end() <= start);
+                for (i, r) in spaces.iter().enumerate().skip(first) {
+                    if r.start >= end {
+                        break;
+                    }
+                    pieces.push((
+                        i,
+                        (r.start.max(start), r.end().min(end)),
+                        (logical.y(), logical.height()),
+                    ));
+                }
+            }
+        }
+        if !iter.next_run() {
+            break;
+        }
+    }
+    let insert = |mut attr: pango::Attribute, start: u32, end: u32| {
+        attr.set_start_index(start);
+        attr.set_end_index(end);
+        attrs.insert(attr);
+    };
+    for (i, (start, end), (y, height)) in pieces {
+        let run = &spaces[i];
+        let shape = |width: i32, start: u32, end: u32| {
+            if end > start {
+                let ink = pango::Rectangle::new(0, 0, 0, 0);
+                let logical = pango::Rectangle::new(0, y, width, height);
+                insert(pango::AttrShape::new(&ink, &logical).into(), start, end);
+            }
+        };
+        // The widths hold the letter spacing already.
+        insert(pango::AttrInt::new_letter_spacing(0).into(), start, end);
+        if run.ends_paragraph || end < run.end() {
+            shape(0, start, end);
+        } else {
+            shape(0, start, end - 1);
+            shape(run.width(), end - 1, end);
+        }
+    }
+    spaces
+}
+
+fn is_ellipsis(run: &pango::GlyphItem) -> bool {
+    run.item().analysis().flags() & ANALYSIS_FLAG_IS_ELLIPSIS != 0
+}
+
+/// The spaces of a laid out line that stand in [`SpaceRun`]s.
+#[derive(Default)]
+struct LineSpaces {
+    /// The byte offset of each and its advance, in text order.
+    widths: Vec<(u32, i32)>,
+    /// How far right of where Pango starts the line it starts with them.
+    shift: i32,
+    /// How much wider than Pango's line it is with them.
+    extra: i32,
+    /// As `extra`, of what the line measures: without the spaces a wrapped
+    /// line breaks after, which hang.
+    measured: i32,
+}
+
+impl LineSpaces {
+    /// The advance of the glyph of the cluster at `byte`, `width` in
+    /// Pango's line.
+    fn width(&self, byte: i32, width: i32) -> i32 {
+        self.widths
+            .binary_search_by_key(&(byte.max(0) as u32), |&(b, _)| b)
+            .map_or(width, |i| self.widths[i].1)
+    }
+
+    /// Widens the spaces of `line` before the byte offset `end` by `room`
+    /// in all, each by its share of their width as Pango justifies; returns
+    /// how much that is (nothing without spaces).
+    fn justify(&mut self, line: &pango::LayoutLine, text: &str, end: u32, room: i32) -> i32 {
+        let mut spaces = Vec::new();
+        for run in line.runs() {
+            let offset = run.item().offset();
+            let glyphs = run.glyph_string();
+            for (g, &cluster) in glyphs.glyph_info().iter().zip(glyphs.log_clusters()) {
+                let byte = offset + cluster;
+                if (byte as u32) < end && text.as_bytes().get(byte as usize) == Some(&b' ') {
+                    spaces.push((byte as u32, self.width(byte, g.geometry().width())));
+                }
+            }
+        }
+        let total: i64 = spaces.iter().map(|s| i64::from(s.1)).sum();
+        if total <= 0 {
+            return 0;
+        }
+        spaces.sort_unstable_by_key(|s| s.0);
+        let (mut so_far, mut added) = (0i64, 0i64);
+        for (_, width) in &mut spaces {
+            so_far += i64::from(*width);
+            let more = so_far * i64::from(room) / total - added;
+            added += more;
+            *width += more as i32;
+        }
+        spaces.extend(self.widths.iter().copied().filter(|s| s.0 >= end));
+        self.widths = spaces;
+        room
+    }
+}
+
+/// The widths of the spaces of `line` (`logical`: its logical rectangle in
+/// `layout`, `slack` as [`Prepared::slack`]), which Pango laid out as the
+/// shapes of `spaces`. Spaces that hang at its end go on past its text, out
+/// of the box if they have to: those a wrapped line breaks after do not
+/// count in its alignment (and the very last has no width, as a single one
+/// has none), those at the end of a paragraph count as far as they fit.
+fn line_spaces(
+    layout: &pango::Layout,
+    spaces: &[SpaceRun],
+    line: &pango::LayoutLine,
+    logical: &pango::Rectangle,
+    slack: i32,
+) -> LineSpaces {
+    let mut out = LineSpaces::default();
+    if spaces.is_empty() {
+        return out;
+    }
+    let start = line.start_index().max(0) as u32;
+    let end = start + line.length().max(0) as u32;
+    let first = spaces.partition_point(|r| r.start < start);
+    let spaces = &spaces[first..];
+    let spaces = &spaces[..spaces.partition_point(|r| r.end() <= end)];
+    if spaces.is_empty() {
+        return out;
+    }
+    // Per run, how many of its spaces the line shows and their width.
+    let mut shown = vec![(0usize, 0i32); spaces.len()];
+    // The clusters at the line's left and right edge.
+    let mut edges: Option<(u32, u32)> = None;
+    let mut ellipsized = false;
+    for run in line.runs() {
+        if is_ellipsis(&run) {
+            ellipsized = true;
+            continue;
+        }
+        let offset = run.item().offset();
+        let glyphs = run.glyph_string();
+        for (g, &cluster) in glyphs.glyph_info().iter().zip(glyphs.log_clusters()) {
+            let byte = (offset + cluster) as u32;
+            edges = Some((edges.map_or(byte, |e| e.0), byte));
+            let k = spaces.partition_point(|r| r.end() <= byte);
+            if spaces.get(k).is_some_and(|r| r.start <= byte) {
+                shown[k].0 += 1;
+                shown[k].1 += g.geometry().width();
+            }
+        }
+    }
+    let rtl = line.resolved_direction() == pango::Direction::Rtl;
+    // The width of the spaces that hang, and how much of it counts.
+    let (mut hanging, mut fits) = (0, 0);
+    // The line wraps at them, and how many they are.
+    let (mut broken, mut hanging_len) = (false, 0);
+    for (r, (count, width)) in spaces.iter().zip(shown) {
+        let n = r.widths.len();
+        if count < n {
+            // Cut by the ellipsis.
+            continue;
+        }
+        if !r.ends_paragraph {
+            // Pango takes a line's extents from the shapes, whatever width
+            // breaking or justifying the line left their glyphs.
+            out.measured += width - r.width();
+        }
+        let bytes = r.start..r.end();
+        if width > 0 {
+            // Between words: justifying the line may have widened it.
+            let more = i64::from(width - r.width());
+            let share = |i: usize| (more * i as i64 / n as i64) as i32;
+            out.widths.extend(
+                bytes
+                    .zip(&r.widths)
+                    .enumerate()
+                    .map(|(i, (byte, &w))| (byte, w + share(i + 1) - share(i))),
+            );
+            continue;
+        }
+        // Hanging, at the edge the line ends at (in text against the
+        // paragraph's direction they are inside the line, where a width
+        // would move the text).
+        let at_edge =
+            edges.is_some_and(|(left, right)| bytes.contains(if rtl { &left } else { &right }));
+        if r.end() != end || ellipsized || !at_edge {
+            continue;
+        }
+        out.widths.extend(bytes.zip(r.widths.iter().copied()));
+        hanging = r.width();
+        hanging_len = n as u32;
+        if r.ends_paragraph {
+            fits = hanging;
+        } else if let Some(last) = out.widths.last_mut() {
+            hanging -= last.1;
+            last.1 = 0;
+            broken = true;
+        }
+    }
+    let room = |measured: i32| {
+        let indent = if line.is_paragraph_start() && layout.alignment() != pango::Alignment::Center
+        {
+            layout.indent()
+        } else {
+            0
+        };
+        (layout.width() - slack - indent - logical.width() - measured).max(0)
+    };
+    if broken && layout.is_justify() {
+        // Pango justified the line as if the spaces that hang took room.
+        out.measured += out.justify(line, &layout.text(), end - hanging_len, room(out.measured));
+    }
+    // Pango aligned the line by its extents, without the spaces at the end
+    // of a paragraph: how far it moves for the width it has and for those
+    // that fit.
+    let narrower = -out.measured;
+    out.measured += fits;
+    out.extra = hanging - narrower;
+    let fits = fits.min(room(-narrower));
+    // Pango swaps the sides of a paragraph against the base direction.
+    let base_rtl = layout.context().base_dir() == pango::Direction::Rtl;
+    let swapped = layout.is_auto_dir() && rtl != base_rtl;
+    let free = narrower - fits;
+    out.shift = match layout.alignment() {
+        // Pango places every line at the left edge of a box without a width.
+        _ if layout.width() <= 0 => 0,
+        pango::Alignment::Center => free / 2,
+        pango::Alignment::Right if !swapped => free,
+        pango::Alignment::Left if swapped => free,
+        _ => 0,
+    };
+    if rtl {
+        out.shift += fits - hanging;
+    }
+    out
+}
+
 /// No run of whitespace: Pango hangs (does not count) only one space a
-/// line breaks after, so longer runs break as it measures them.
+/// line breaks after; longer runs are laid out by its own line breaking,
+/// spaces as [`SpaceRun`]s.
 fn single_spaces(text: &str) -> bool {
     !text
         .chars()
@@ -1302,8 +1617,8 @@ impl PangoTextEngine {
             return None;
         }
         let text = layout.text();
-        // Runs of whitespace (and whitespace at the end) break as Pango
-        // measures them, not as one hanging space: left to Pango.
+        // Runs of whitespace are left to Pango, which lays out spaces as
+        // shapes ([`SpaceRun`]) and places tabs.
         if text.is_empty() || text.contains(['\t', '\u{AD}']) || !single_spaces(&text) {
             return None;
         }
@@ -1819,6 +2134,18 @@ impl TextEngine for PangoTextEngine {
             attrs.insert(pango::AttrLanguage::new(&lang));
         }
         layout.set_attributes(Some(&attrs));
+        // `nowrap` text breaks after no space.
+        let spaces = if text.no_wrap {
+            Vec::new()
+        } else {
+            shape_spaces(&layout, &attrs, s)
+        };
+        if !spaces.is_empty() {
+            // The layout holds this very list: unset it to have it read
+            // again.
+            layout.set_attributes(None);
+            layout.set_attributes(Some(&attrs));
+        }
         let base = ((!s.is_ascii() && (!natural.is_empty() || strut_box.is_some()))
             || (strut_box.is_some() && fixed.len() > 1))
             .then(|| attrs.copy())
@@ -1865,6 +2192,7 @@ impl TextEngine for PangoTextEngine {
             same_breaks: Cell::new(None),
             reflow: std::cell::OnceCell::new(),
             reflowed: RefCell::new(None),
+            spaces,
             paragraphs: (text.max_lines > 0
                 && text.ellipsize != EllipsizeMode::Clip
                 && s.contains(['\n', '\r', '\u{2029}']))
@@ -1906,7 +2234,20 @@ impl TextEngine for PangoTextEngine {
                 break;
             }
             let (_, logical) = iter.line_extents();
-            width = width.max(logical.width());
+            let mut line_width = logical.width();
+            if !prepared.spaces.is_empty()
+                && let Some(line) = iter.line_readonly()
+            {
+                line_width += line_spaces(
+                    &prepared.layout,
+                    &prepared.spaces,
+                    &line,
+                    &logical,
+                    prepared.slack,
+                )
+                .measured;
+            }
+            width = width.max(line_width);
             bottom = iter.line_yrange().1;
         }
         let mut width = from_pango(width).ceil();
@@ -2055,14 +2396,15 @@ impl TextEngine for PangoTextEngine {
             let (top, bottom) = iter.line_yrange();
             let baseline = from_pango(iter.baseline());
             let first = out.runs.len();
-            let mut x = from_pango(logical.x()) + dx;
+            let spaces = line_spaces(layout, &prepared.spaces, &line, &logical, prepared.slack);
+            let left = from_pango(logical.x() + spaces.shift) + dx;
+            let mut x = left;
             // Cap and x height of the line's largest font.
             let mut em = 0.0f32;
             let mut cap_x = None;
             for run in line.runs() {
                 let item = run.item();
                 let glyphs = run.glyph_string();
-                let width = from_pango(glyphs.width());
                 let offset = item.offset();
                 let infos = glyphs.glyph_info();
                 if infos.len() == 1
@@ -2073,7 +2415,7 @@ impl TextEngine for PangoTextEngine {
                         .position(|&(b, _)| b as i32 == offset)
                 {
                     out.attachments[i] = Some((x, baseline - prepared.attachments[i].1));
-                    x += width;
+                    x += from_pango(glyphs.width());
                     continue;
                 }
                 let size = prepared
@@ -2103,7 +2445,11 @@ impl TextEngine for PangoTextEngine {
                         let attr = unsafe { (*g.as_ptr()).attr.is_cluster_start } & VIS_ATTRS;
                         Glyph {
                             id: g.glyph(),
-                            width: geometry.width(),
+                            width: if ellipsis {
+                                geometry.width()
+                            } else {
+                                spaces.width(offset + cluster, geometry.width())
+                            },
                             x_offset: geometry.x_offset(),
                             y_offset: geometry.y_offset(),
                             attr,
@@ -2111,6 +2457,7 @@ impl TextEngine for PangoTextEngine {
                         }
                     })
                     .collect::<Vec<_>>();
+                let width = from_pango(glyphs.iter().map(|g| g.width).sum());
                 match out.runs[first..].last_mut() {
                     // Pango splits CJK text into a run per character.
                     Some(last)
@@ -2149,9 +2496,9 @@ impl TextEngine for PangoTextEngine {
                     text: String::new(),
                     start: at(start),
                     end: at(start + line.length()),
-                    x: Points(from_pango(logical.x()) + dx + freed * prepared.flush),
+                    x: Points(left + freed * prepared.flush),
                     y: Points(top),
-                    width: Points(from_pango(logical.width()) - freed),
+                    width: Points(from_pango(logical.width() + spaces.extra) - freed),
                     height: Points(bottom - top),
                     ascender: Points(baseline - from_pango(logical.y())),
                     descender: Points(from_pango(logical.y() + logical.height()) - baseline),
@@ -2919,8 +3266,11 @@ fn build(
                 i = j;
                 continue;
             }
+            // GSK drops empty glyphs (the shapes spaces are laid out as),
+            // their advance too: it goes to the glyph before them.
+            let drawn = glyphs.iter().filter(|g| g.id != GLYPH_EMPTY).count();
             let mut string = pango::GlyphString::new();
-            string.set_size(glyphs.len() as i32);
+            string.set_size(drawn as i32);
             let mut width = 0;
             // Glyphs start on whole device pixels (rounding the pen, so the
             // run keeps its laid out width): GSK rasterizes a glyph once
@@ -2928,28 +3278,44 @@ fn build(
             // the first frame's glyph work several times what it needs.
             let origin = (x / px).round() * px;
             let mut pen = x - origin;
-            let mut snapped = 0.0f32;
-            for (info, g) in string.glyph_info_mut().iter_mut().zip(glyphs) {
+            // Where the glyph being placed starts, and the first one drawn.
+            let (mut start, mut first) = (0.0f32, 0.0f32);
+            let mut infos = string.glyph_info_mut().iter_mut();
+            let mut glyphs_left = glyphs.iter().peekable();
+            while let Some(g) = glyphs_left.next() {
+                width += g.width;
+                pen += from_pango(g.width);
+                if g.id == GLYPH_EMPTY {
+                    // Before the first glyph: that one starts after it.
+                    start = (pen / px).round() * px;
+                    first = start;
+                    continue;
+                }
+                while let Some(empty) = glyphs_left.next_if(|g| g.id == GLYPH_EMPTY) {
+                    width += empty.width;
+                    pen += from_pango(empty.width);
+                }
+                let Some(info) = infos.next() else { break };
                 info.set_glyph(g.id);
                 let geometry = info.geometry_mut();
-                pen += from_pango(g.width);
                 let next = (pen / px).round() * px;
-                geometry.set_width(pango::units_from_double(f64::from(next - snapped)));
-                snapped = next;
+                geometry.set_width(pango::units_from_double(f64::from(next - start)));
+                start = next;
                 geometry.set_x_offset(g.x_offset);
                 geometry.set_y_offset(g.y_offset);
                 // SAFETY: `as_ptr` points at the `PangoGlyphInfo` this
                 // exclusively borrowed `GlyphInfo` wraps.
                 unsafe { (*info.as_ptr()).attr.is_cluster_start = g.attr };
-                width += g.width;
             }
             let width = from_pango(width);
-            if let Some(node) = gsk::TextNode::new(
-                &font,
-                &string,
-                &crate::decor::rgba(style.color),
-                &graphene::Point::new(origin, baseline),
-            ) {
+            if drawn > 0
+                && let Some(node) = gsk::TextNode::new(
+                    &font,
+                    &string,
+                    &crate::decor::rgba(style.color),
+                    &graphene::Point::new(origin + first, baseline),
+                )
+            {
                 snapshot.append_node(node);
             }
             if !style.decoration.is_none() {
@@ -5712,6 +6078,283 @@ mod tests {
         assert_eq!(rects[2].origin.y, l.lines[1].info.y);
         l.range_rects(4..4, &mut rects);
         assert_eq!(rects.len(), 3);
+    }
+
+    /// The lines of `t` in a box `width` wide: the text each holds, and the
+    /// left and right edge of what it shows but spaces at its end.
+    fn wrapped(
+        engine: &PangoTextEngine,
+        t: &AttributedText,
+        width: f32,
+    ) -> (TextLayout, Vec<(String, f32, f32)>) {
+        let prepared = engine.prepare(t);
+        engine.measure(&prepared, Some(Points(width)));
+        let size = Size::new(Points(width), Points(100.0));
+        let layout = engine.layout(&prepared, size);
+        let l = layout.downcast::<LinuxLayout>().unwrap();
+        let units: Vec<u16> = t.text.encode_utf16().collect();
+        let mut lines = Vec::new();
+        for line in &l.lines {
+            let text =
+                String::from_utf16_lossy(&units[line.info.start as usize..line.info.end as usize]);
+            let content = line.info.start + text.trim_end().encode_utf16().count() as u32;
+            let mut clusters = Vec::new();
+            l.line_clusters(line, &mut clusters);
+            let shown = clusters.iter().filter(|c| c.start < content);
+            let left = shown.clone().map(|c| c.x0).fold(f32::INFINITY, f32::min);
+            let right = shown.map(|c| c.x1).fold(f32::NEG_INFINITY, f32::max);
+            lines.push((text, left, right));
+        }
+        (layout, lines)
+    }
+
+    /// Spaces at the end of a line hang, however many, as CSS's `pre-wrap`
+    /// hangs them: they take no line of their own and move no word to the
+    /// next, whichever way the text is aligned.
+    #[test]
+    fn spaces_at_the_end_of_a_line_hang() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        let bold = ResolvedTextStyle {
+            font_weight: 700,
+            font_size: Points(20.0),
+            ..style
+        };
+        let natural = |s: &str| {
+            let t = text(&[(s, style)]);
+            engine.measure(&engine.prepare(&t), None).width.0
+        };
+        let (many, few) = (" ".repeat(60), " ".repeat(4));
+        // Room for the two words and one space, not for four.
+        let box_width = natural("aaaa bbbb ") + 1.0;
+        for align in [
+            TextAlign::Left,
+            TextAlign::Center,
+            TextAlign::Right,
+            TextAlign::Justify,
+        ] {
+            for spaces in ["  ", &few, &many] {
+                for (source, lines) in [
+                    (format!("aaaa bbbb{spaces}cccc"), vec!["aaaa bbbb", "cccc"]),
+                    (format!("aaaa bbbb{spaces}"), vec!["aaaa bbbb"]),
+                    (
+                        format!("aaaa bbbb{spaces}\ncccc"),
+                        vec!["aaaa bbbb", "cccc"],
+                    ),
+                ] {
+                    let at = format!("{source:?} {align:?}");
+                    let mut t = text(&[(&source, style)]);
+                    t.align = align;
+                    let (layout, got) = wrapped(&engine, &t, box_width);
+                    let shown: Vec<&str> = got.iter().map(|l| l.0.trim_end()).collect();
+                    assert_eq!(shown, lines, "{at}");
+                    for (_, left, right) in &got {
+                        assert!(
+                            *left >= -0.01 && *right <= box_width + 0.01,
+                            "{at}: {got:?}"
+                        );
+                    }
+                    // Each line's glyphs end where the line does.
+                    let l = layout.downcast::<LinuxLayout>().unwrap();
+                    for line in &l.lines {
+                        let end = l.runs[line.runs.clone()].last().unwrap().end;
+                        let right = (line.info.x + line.info.width).0;
+                        assert!((end - right).abs() < 0.01, "{at}: {end} {right}");
+                    }
+                }
+            }
+        }
+        // A justified line fills the box, its spaces all as wide.
+        let mut t = text(&[("aa bb    cc    dddd", style)]);
+        t.align = TextAlign::Justify;
+        let width = natural("aa bb    cc  ");
+        let (layout, lines) = wrapped(&engine, &t, width);
+        assert!((lines[0].2 - width).abs() < 0.05, "{lines:?} in {width}");
+        let l = layout.downcast::<LinuxLayout>().unwrap();
+        let mut clusters = Vec::new();
+        l.line_clusters(&l.lines[0], &mut clusters);
+        let widths = [2, 5, 6, 7, 8].map(|i| clusters[i].x1 - clusters[i].x0);
+        for w in widths {
+            assert!((w - widths[0]).abs() < 0.05, "{widths:?}");
+        }
+        // Spaces before the first word, a run of them in two styles, a word
+        // too long for a line, and one after text in a fallback font.
+        let (_, lines) = wrapped(
+            &engine,
+            &text(&[(&format!("{many}aaaa"), style)]),
+            box_width,
+        );
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let mixed = text(&[("aaaa bb  ", style), (&format!("{many}cccc"), bold)]);
+        assert_eq!(wrapped(&engine, &mixed, box_width).1.len(), 2);
+        let (_, long) = wrapped(
+            &engine,
+            &text(&[(&format!("aaaaaaaaaaaa{many}bb"), style)]),
+            natural("aaaaaaaa") + 1.0,
+        );
+        assert_eq!(long.len(), 3, "{long:?}");
+        let cjk = format!("aa 中文{many}字");
+        let (_, cjk) = wrapped(&engine, &text(&[(&cjk, style)]), natural("aa 中文") + 1.0);
+        assert_eq!(cjk.len(), 2, "{cjk:?}");
+        // Right to left they hang on the left of the text.
+        for align in [TextAlign::Auto, TextAlign::Left, TextAlign::Center] {
+            for source in ["שלום עולם    שלום", "שלום עולם    "] {
+                let mut t = text(&[(source, style)]);
+                t.align = align;
+                let width = natural("שלום עולם") + 1.0;
+                let (_, lines) = wrapped(&engine, &t, width);
+                assert_eq!(lines[0].0.trim_end(), "שלום עולם", "{lines:?}");
+                let (left, right) = (lines[0].1, lines[0].2);
+                assert!(
+                    left >= -0.01 && right <= width + 0.01,
+                    "{align:?}: {lines:?}"
+                );
+            }
+        }
+    }
+
+    /// Spaces inside a line, and at the end of a paragraph with room for
+    /// them, keep their width, each a stop for the caret; the text around
+    /// them is where it is in a line that does not wrap.
+    #[test]
+    fn spaces_inside_a_line_keep_their_width() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        for spacing in [0.0, 3.0] {
+            let t = text(&[(
+                "aaaa    bbbb   ",
+                ResolvedTextStyle {
+                    letter_spacing: Points(spacing),
+                    ..style
+                },
+            )]);
+            let mut nowrap = t.clone();
+            nowrap.no_wrap = true;
+            let edges = |t: &AttributedText| {
+                let prepared = engine.prepare(t);
+                let size = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, size);
+                let l = layout.downcast::<LinuxLayout>().unwrap();
+                assert_eq!(l.lines.len(), 1);
+                let mut clusters = Vec::new();
+                l.line_clusters(&l.lines[0], &mut clusters);
+                let mut edges: Vec<f32> = clusters.iter().map(|c| c.x0).collect();
+                edges.push(clusters.last().unwrap().x1);
+                (size, edges)
+            };
+            let ((size, shaped), (plain_size, plain)) = (edges(&t), edges(&nowrap));
+            assert_eq!(size, plain_size, "spacing {spacing}");
+            assert_eq!(shaped.len(), plain.len());
+            for (a, b) in shaped.iter().zip(&plain) {
+                assert!((a - b).abs() < 0.05, "{spacing}: {shaped:?} {plain:?}");
+            }
+        }
+        // A right-aligned paragraph's spaces count as far as they fit.
+        let mut t = text(&[("aaaa  ", style)]);
+        t.align = TextAlign::Right;
+        let measure = |s: &str| {
+            let mut t = text(&[(s, style)]);
+            t.no_wrap = true;
+            let p = engine.prepare(&t);
+            let (_, logical) = p.layout.extents();
+            from_pango(logical.width())
+        };
+        let (word, spaces) = (measure("aaaa"), measure("aaaa  ") - measure("aaaa"));
+        for room in [0.0, spaces / 2.0, spaces + 10.0] {
+            let (_, lines) = wrapped(&engine, &t, word + room);
+            let want = (room - spaces).max(0.0);
+            assert!((lines[0].1 - want).abs() < 0.05, "{room}: {lines:?} {want}");
+        }
+    }
+
+    /// The caret steps over spaces that hang at the end of a line, stays on
+    /// that line past them, and a highlight covers them.
+    #[test]
+    fn hanging_spaces_hold_the_caret() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let t = text(&[("aaaa bbbb    cccc", ResolvedTextStyle::default())]);
+        let word = engine.measure(
+            &engine.prepare(&text(&[("aaaa bbbb", t.spans[0].style)])),
+            None,
+        );
+        let (layout, lines) = wrapped(&engine, &t, word.width.0 + 1.0);
+        assert_eq!(lines.len(), 2);
+        let l = layout.downcast::<LinuxLayout>().unwrap();
+        let x = |offset| {
+            let caret = l
+                .caret_rect(TextPosition::new(offset, Affinity::Upstream))
+                .unwrap();
+            assert_eq!(caret.origin.y, l.lines[0].info.y, "at {offset}");
+            caret.origin.x.0
+        };
+        for offset in 9..12 {
+            assert!(x(offset) < x(offset + 1), "at {offset}");
+            let middle = (x(offset) + x(offset + 1)) / 2.0;
+            assert_eq!(l.hit_test(middle - 0.1, 2.0).offset, offset);
+        }
+        assert_eq!(
+            l.hit_test(500.0, 2.0),
+            TextPosition::new(13, Affinity::Upstream)
+        );
+        let mut rects = Vec::new();
+        l.range_rects(5..15, &mut rects);
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        let right = (rects[0].origin.x + rects[0].size.width).0;
+        assert!((right - x(13)).abs() < 0.01, "{rects:?}");
+        assert_eq!(rects[1].origin.x.0, 0.0);
+    }
+
+    /// The words around spaces are drawn where they are laid out, before
+    /// and after the spaces of a line.
+    #[test]
+    fn words_are_drawn_past_the_spaces_before_them() {
+        fn word_starts(node: &gsk::RenderNode, out: &mut Vec<f32>) {
+            if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+                (0..c.n_children()).for_each(|i| word_starts(&c.child(i), out));
+            } else if let Some(t) = node.downcast_ref::<gsk::TextNode>() {
+                let mut x = t.offset().x();
+                for g in t.glyphs() {
+                    out.push(x);
+                    x += from_pango(g.geometry().width());
+                }
+            }
+        }
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            let style = ResolvedTextStyle::default();
+            for (source, width) in [
+                ("    aa    bb    cc", 400.0),
+                ("aa    bb    cc", 60.0),
+                ("שלום    עולם    שלום", 80.0),
+            ] {
+                let t = text(&[(source, style)]);
+                let (layout, _) = wrapped(&engine, &t, width);
+                let l = layout.downcast::<LinuxLayout>().unwrap();
+                let content = Bounds::new(
+                    nsh_core::geometry::point(Points(0.0), Points(0.0)),
+                    Size::new(Points(width), Points(100.0)),
+                );
+                let units: Vec<u16> = source.encode_utf16().collect();
+                let mut want = Vec::new();
+                for run in &l.runs {
+                    let mut x = run.x;
+                    for g in &run.glyphs {
+                        if g.id != GLYPH_EMPTY && units[g.index as usize] != u16::from(b' ') {
+                            want.push(x);
+                        }
+                        x += from_pango(g.width);
+                    }
+                }
+                let mut got = Vec::new();
+                word_starts(&build(&t, l, content).unwrap(), &mut got);
+                for x in want {
+                    assert!(
+                        got.iter().any(|g| (g - x).abs() <= 0.51),
+                        "{source:?}: no glyph drawn at {x}: {got:?}"
+                    );
+                }
+            }
+        });
     }
 }
 
