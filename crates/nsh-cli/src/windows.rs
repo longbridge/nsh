@@ -230,10 +230,8 @@ pub(crate) fn package(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    crate::app_assets::copy(
-        built.assets_for(options.target.asset_target()),
-        &resources.join("assets"),
-    )?;
+    let target = options.target.asset_target();
+    crate::app_assets::copy(built.assets_for(target), &resources.join("assets"), target)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let info = crate::package::desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
