@@ -1336,7 +1336,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   (what a paste's `html` carries, `onPaste`) and, in Chromium, the web custom format `web <type>`, which an image read
   takes before the PNG, so a GIF read back keeps its frames. A write that fails is a console warning; `writeImage` has resolved already.
 - **Images**: `<img>` with `object-fit` (`center` is `scale-down`; SVG files too: the browser draws them, so the
-  runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
+  runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps; `none` and `scale-down` of an
+  `@3x` file by CSS `zoom: 1/3` on the `<img>`, its lengths tripled (`imageClass`), as `object-fit` counts a file's
+  pixels as points; not by `srcset`'s `3x`, which makes `naturalWidth`, so `onLoad`, points, and which Chrome ignores
+  for `scale-down`; Firefox before 126 has no `zoom` and draws the pixels), `placeholder` as a second
   image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, and the `<img>` hidden until its
   source loads (and when empty or failed; a new source hides the previous one until it loads, as on macOS)
   (`Image.getSize` / `prefetch`: under Networking). `onProgress` is not reported.
