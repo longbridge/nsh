@@ -374,8 +374,8 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
 
 /// Whether the keyboard focus of `window` went from `view`, in it, to a
 /// widget elsewhere in the window, which ends a selection in `view`. A GTK
-/// menu (an edit menu, the menu bar's) has the focus only until it closes,
-/// and leaves the window without a focus widget as it opens.
+/// menu (an edit menu, the menu bar's) and an alert have the focus only
+/// until they close, and may leave the window without a focus widget.
 ///
 /// To be asked as the window's `focus-widget` is notified: while a focus
 /// controller hears of the change, GTK has no focus widget set, wherever
@@ -395,7 +395,24 @@ pub(crate) fn settled_outside(window: &gtk::Window, view: &NshView) -> bool {
             focus != *view.upcast_ref::<gtk::Widget>()
                 && !focus.is_ancestor(view)
                 && !in_menu(&focus)
+                && !crate::system::in_dialog(&focus)
         })
+}
+
+/// Takes a closed `menu` off the view it was on. GTK moves the focus out of
+/// it only as the next frame is drawn, and from a menu that is gone by then
+/// to whatever widget comes first: the view takes it here if it can (a text
+/// with a selection, an input), or no widget has it.
+pub(crate) fn unparent_menu(menu: &gtk::PopoverMenu) {
+    if let Some(root) = menu.root()
+        && root.focus().is_some_and(|focus| focus.is_ancestor(menu))
+        && !menu
+            .parent()
+            .is_some_and(|view| view.is_focusable() && view.grab_focus())
+    {
+        root.set_focus(None::<&gtk::Widget>);
+    }
+    menu.unparent();
 }
 
 /// The focused stop of `surface` in `window`.
@@ -1524,6 +1541,13 @@ mod tests {
         window
     }
 
+    /// Long enough for GTK to draw a few frames, and move a focus it means
+    /// to.
+    fn frames() {
+        let start = std::time::Instant::now();
+        wait_until(|| start.elapsed() > std::time::Duration::from_millis(300));
+    }
+
     fn area_text(text: &str) -> MountItem {
         use nsh_core::{AttributedText, TextLayout};
         MountItem::Text {
@@ -1588,26 +1612,24 @@ mod tests {
                 let window = selected_area(&surface);
                 let area = view(&surface, 5);
                 let selected = || crate::selectable_view::has_selection(&surface, &area);
-                let item = gtk::Button::with_label("Copy");
-                let menu = gtk::Popover::new();
-                menu.set_child(Some(&item));
+                let model = gtk::gio::Menu::new();
+                model.append(Some("Copy"), Some("clipboard.copy"));
+                let menu = gtk::PopoverMenu::from_model(Some(&model));
                 menu.set_parent(if on_area { &area } else { &surface.root });
-                menu.connect_closed(|menu| {
-                    let menu = menu.clone();
-                    glib::idle_add_local_once(move || menu.unparent());
-                });
                 menu.popup();
-                let opened =
-                    wait_until(|| item.is_mapped() && (item.is_focus() || item.grab_focus()));
+                let in_menu =
+                    || GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&menu));
+                let opened = wait_until(in_menu);
                 let open = selected();
                 batch(&surface, &[area_text("Selectable text")]);
-                let changed = (item.is_focus(), selected());
+                let changed = (in_menu(), selected());
+                // Gone before a frame is drawn, which is when GTK moves the
+                // focus out of it.
                 menu.popdown();
-                let back = wait_until(|| {
-                    menu.parent().is_none()
-                        && GtkWindowExt::focus(&window)
-                            == on_area.then(|| area.clone().upcast::<gtk::Widget>())
-                });
+                unparent_menu(&menu);
+                frames();
+                let back = GtkWindowExt::focus(&window)
+                    == on_area.then(|| area.clone().upcast::<gtk::Widget>());
                 batch(&surface, &[area_text("Selectable texts")]);
                 let closed = (area.is_focus(), selected());
                 window.destroy();
@@ -1618,6 +1640,54 @@ mod tests {
                     (true, (true, true)),
                     "on the area: {on_area}"
                 );
+            });
+        }
+    }
+
+    /// An alert over a selection has the focus until it closes: the area
+    /// keeps the selection, and has the focus again. One whose selection
+    /// ended meanwhile leaves the focus nowhere, not on the pane's field.
+    #[test]
+    fn an_alert_over_a_selection_gives_the_focus_back() {
+        use nsh_core::{AlertDialogRequest, DialogButton, DialogButtonStyle};
+        for cleared in [false, true] {
+            run(move || {
+                let surface = surface();
+                let window = selected_area(&surface);
+                let area = view(&surface, 5);
+                let selected = || crate::selectable_view::has_selection(&surface, &area);
+                let command = |command| MountItem::Command {
+                    id: ROOT_ID,
+                    command,
+                };
+                batch(
+                    &surface,
+                    &[command(Command::Dialog(Box::new(AlertDialogRequest {
+                        id: 1,
+                        title: None,
+                        message: None,
+                        buttons: vec![DialogButton {
+                            text: "OK".into(),
+                            style: DialogButtonStyle::Default,
+                        }],
+                        cancelable: false,
+                        sheet: false,
+                        input: None,
+                    })))],
+                );
+                let focus = || GtkWindowExt::focus(&window);
+                assert!(wait_until(|| focus().is_some_and(|f| f.is::<gtk::Button>())));
+                let open = selected();
+                if cleared {
+                    crate::selectable_view::clear_in(&surface, &area);
+                }
+                batch(&surface, &[command(Command::CloseDialog(1))]);
+                frames();
+                let closed = (focus(), selected());
+                window.destroy();
+                let back = (!cleared).then(|| area.clone().upcast::<gtk::Widget>());
+                assert!(open);
+                assert_eq!(closed, (back, !cleared), "cleared: {cleared}");
             });
         }
     }
@@ -3042,7 +3112,7 @@ mod tests {
                         );
                     }
                     // Settle, then check no press was offered twice.
-                    wait_until(|| false);
+                    frames();
                     assert_eq!(im.backspaces(), 2, "once per press");
                 })
                 .expect("real XTest is required");

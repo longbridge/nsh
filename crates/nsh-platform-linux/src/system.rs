@@ -1409,14 +1409,29 @@ impl DialogAnswer {
                     None => previous.grab_focus(),
                 };
             }
-            _ => {
-                if let Some(root) = self.backdrop.root() {
-                    root.set_focus(gtk::Widget::NONE);
-                }
-            }
+            _ => {}
+        }
+        // Nothing had it, or what had it takes it no more (a text area whose
+        // selection ended meanwhile).
+        if let Some(root) = self.backdrop.root()
+            && root
+                .focus()
+                .is_some_and(|focus| focus.is_ancestor(&self.backdrop))
+        {
+            root.set_focus(gtk::Widget::NONE);
         }
         remove_overlay(&self.backdrop);
     }
+}
+
+/// Whether `widget` is in an alert or action sheet, which gives the focus
+/// back as it closes.
+pub(crate) fn in_dialog(widget: &gtk::Widget) -> bool {
+    DIALOGS.with(|dialogs| {
+        dialogs
+            .try_borrow()
+            .is_ok_and(|dialogs| dialogs.iter().any(|d| widget.is_ancestor(&d.backdrop)))
+    })
 }
 
 /// Takes back the dialog [`show_dialog`] showed as `id`

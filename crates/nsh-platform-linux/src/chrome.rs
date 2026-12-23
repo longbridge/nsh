@@ -1082,7 +1082,7 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
         let menu = menu.clone();
         let weak = weak.clone();
         glib::idle_add_local_once(move || {
-            menu.unparent();
+            crate::key_focus::unparent_menu(&menu);
             if let Some(surface) = weak.upgrade() {
                 #[cfg(feature = "dev")]
                 surface.chrome.open_popup.borrow_mut().take();

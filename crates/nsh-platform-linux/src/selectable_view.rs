@@ -964,8 +964,8 @@ fn show(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts, take_focus
     if let Some(a) = surface.selection.areas.borrow_mut().get_mut(&id) {
         a.highlighted = highlighted;
     }
-    // No borrows held: focus changes run the focus controllers, which may
-    // clear other selections.
+    // No borrows held: a focus change may clear other selections
+    // ([`focus_moved`]).
     if empty {
         area.set_focusable(false);
     } else if !area.has_focus()
