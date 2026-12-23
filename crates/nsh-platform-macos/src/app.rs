@@ -1051,7 +1051,7 @@ define_class!(
                 visible,
                 running
                     .as_ref()
-                    .is_some_and(|(_, surface)| !surface.main_window.deferred_chrome.get()),
+                    .is_some_and(|(_, surface)| surface.main_window.shown.get()),
             ) {
                 // The engine thread is gone. Restarting the process is what
                 // opens a window; posting `reopen` into that thread does not.
@@ -1261,7 +1261,7 @@ pub(crate) enum DockReopen {
 
 /// `engine_alive`: the engine thread is still reading input.
 /// `runner_alive`: the standalone runner is still installed.
-/// `host_shown`: the host window has shown (or was set up to show).
+/// `host_shown`: the host window has shown before.
 /// A missing runner is decided first, so a dead engine is not told to restart
 /// a runner that is already gone.
 pub(crate) fn dock_reopen(
