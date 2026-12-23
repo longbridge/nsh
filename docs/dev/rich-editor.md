@@ -159,7 +159,7 @@ A view decoration (`Decoration::view(pos, side, render)`, ProseMirror's `Decorat
 line without a node: one unit of the drawn text, none of the document. `spec.key` is its identity, as in ProseMirror:
 decorations with the same key and side are equal and draw as one, so the row keeps its element whatever function comes with the
 next set, wherever in its block it is then (`SpanKeys::sync`); without a key the function itself (`Arc::ptr_eq`) and the `class` are compared, so a mapped or cloned set
-keeps it and one made anew does not. `DecorationViewCx::pos` follows it as an inline node view's does (`inline_pos`). In JS the
+keeps it and one made anew does not. `DecorationViewCx::pos` reads the row's offset when asked. In JS the
 component goes through the same table and `Renderer` as a node view's function, with props that never change
 (`RichDecorationViewProps`).
 
