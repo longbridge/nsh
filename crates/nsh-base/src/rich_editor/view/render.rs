@@ -1065,7 +1065,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             Some(node_view_block(rv.clone(), item, view, slot_in, active).into_element())
         }
         Kind::Text => Some(text_block(rv.clone(), item, id).into_element()),
-        Kind::Image => Some(dynamic(move || image_of(&item.get().node)).into_element()),
+        Kind::Image => Some(dynamic(move || image_of(&item.get().node).0).into_element()),
         Kind::Atom => None,
         // A terminal's quote has a bar of `│` down its left side, as a
         // Markdown source's `>`: the app's one-sided border has no Cell.
@@ -1171,8 +1171,9 @@ fn render_kind(node: &Node) -> Option<&str> {
 /// An image node's `Image`: its `src` (a URL, a file path or `file:` URL,
 /// a `data:` URI, as `Image` takes them), `alt` (what screen readers say)
 /// and its `width` and `height` in points. A side it leaves out follows
-/// the image's natural size once known ([`image_box`]).
-fn image_of(node: &Node) -> AnyElement {
+/// the image's natural size once known ([`image_box`]). With it, the aspect
+/// ratio it shows at.
+fn image_of(node: &Node) -> (View, impl Fn() -> f32 + Copy + 'static) {
     let attrs = node.attrs();
     let src = attrs
         .get("src")
@@ -1203,9 +1204,38 @@ fn image_of(node: &Node) -> AnyElement {
         el = el.label(alt.to_owned());
     }
     let size = move || image_box(width, height, natural.get());
-    el.w(move || px(size().0))
-        .h(move || px(size().1))
-        .into_element()
+    let aspect = move || match size() {
+        (w, h) if w > 0.0 && h > 0.0 => w / h,
+        _ => 1.0,
+    };
+    // The app's classes are on the node's box, which may be smaller than the
+    // image. A box between them takes the image's size, within the node's
+    // width, and shrinks to its height. The image is placed over that box
+    // once it is laid out: a share of its height in the flow means nothing
+    // while the height comes from the content.
+    let fitted = view()
+        .relative()
+        .w(move || px(size().0))
+        .max_w_full()
+        .min_h(px(0.0))
+        .flex_shrink_1()
+        .self_start()
+        .child(
+            view()
+                .w_full()
+                .aspect_ratio(aspect)
+                .min_h(px(0.0))
+                .flex_shrink_1(),
+        )
+        .child(
+            el.absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w_full()
+                .aspect_ratio(aspect)
+                .max_h_full(),
+        );
+    (fitted, aspect)
 }
 
 /// The size an image node shows at, in points: the `width` and `height`
@@ -2531,7 +2561,13 @@ fn leaf(
         return styled(view_box()).child(el).into_element();
     }
     if render_kind(&node) == Some("image") {
-        return styled(view_box()).child(image_of(&node)).into_element();
+        // In a line the node's box is as wide as the image, not as the text:
+        // both boxes keep the image's aspect ratio, so capped on one side
+        // they narrow on the other.
+        let (image, aspect) = image_of(&node);
+        return styled(view_box().aspect_ratio(aspect))
+            .child(image.aspect_ratio(aspect))
+            .into_element();
     }
     if let Some(drawn) = drawn {
         let (class_node, style_node) = (node.clone(), node);
