@@ -31,7 +31,15 @@ pub(crate) fn refused(method: &str, url: &str) -> Refused {
     // `nsh_core::access`'s advice for the core's refusals.
     let advice = nsh_core::access::parse_url(url).map_or_else(
         || "it names no host a grant could add: write it as an http(s) URL with a host, a backslash as `%5C` and no control characters".to_owned(),
-        |u| format!("add `{}` to capabilities.network in nsh.json", u.host),
+        |u| match u.scheme.as_str() {
+            "http" | "https" | "ws" | "wss" => {
+                format!("add `{}` to capabilities.network in nsh.json", u.host)
+            }
+            // No host grant covers it.
+            scheme => format!(
+                "capabilities.network grants http(s) and ws(s) URLs only, not `{scheme}:` ones"
+            ),
+        },
     );
     Refused {
         message: format!("fetch {method} {url} is not granted: {advice}"),
@@ -141,6 +149,15 @@ fn is_credential(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_advises_a_host_only_where_a_grant_would_help() {
+        let refusal = |url| refused("GET", url).message;
+        assert!(refusal("https://a.example/x").contains("add `a.example` to capabilities.network"));
+        let message = refusal("ftp://a.example/x");
+        assert!(!message.contains("add `"), "{message}");
+        assert!(message.contains("not `ftp:` ones"), "{message}");
+    }
 
     #[test]
     fn resolves_redirect_locations() {

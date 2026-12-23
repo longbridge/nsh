@@ -718,7 +718,7 @@ final class InputBox extends FrameLayout implements Node {
         };
         if (java.util.Arrays.equals(now, caret)) return;
         System.arraycopy(now, 0, caret, 0, 4);
-        mounter.eventMap(id, Native.CARET_MOVE, new String[] {"caretX", "caretY", "caretWidth", "caretHeight"},
+        mounter.eventMap(id, Native.CARET_MOVE, new String[] {"boundsX", "boundsY", "boundsWidth", "boundsHeight"},
                 new Object[] {(double) now[0], (double) now[1], (double) now[2], (double) now[3]});
     }
 
