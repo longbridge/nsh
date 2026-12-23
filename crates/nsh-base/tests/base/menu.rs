@@ -479,6 +479,94 @@ fn FileMenu() -> impl IntoElement {
         .child(text(move || format!("chose:{}", chose.get())))
 }
 
+/// A menu of 60 items, 30 points each, under a 40-point `header`, with a
+/// 16-point grabber as a sheet.
+#[component]
+fn TitledMenu() -> impl IntoElement {
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        menu()
+            .trigger(
+                view()
+                    .test_id("sort")
+                    .w(px(80.0))
+                    .h(px(30.0))
+                    .child(text("Sort")),
+            )
+            .grabber(true)
+            .grabber_content(view().test_id("grip").h(px(16.0)))
+            .header(view().test_id("header").h(px(40.0)).child(text("Sort by")))
+            .children((0..60).map(|i| {
+                menu_item()
+                    .test_id(&format!("item-{i}"))
+                    .h(px(30.0))
+                    .child(text(format!("Item {i}")))
+            })),
+    )
+}
+
+/// The header is the popup's or sheet's first child, above the items and
+/// outside their scroll view: it keeps its height and its place while a
+/// menu taller than its room scrolls under it, and comes with each opening.
+#[test]
+fn the_header_stays_above_a_long_menus_items() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<TitledMenu>())
+        };
+        config.environment.os = os;
+        config.environment.idiom = idiom;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        let bounds = |app: &Headless, test_id: &str| {
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some(test_id))
+                .unwrap_or_else(|| panic!("{os:?}: a view {test_id}"))
+                .bounds
+        };
+        assert!(!app.shows("Sort by"), "{os:?}");
+        app.press("id:sort").unwrap();
+        app.wait_for("Sort by").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        let header = bounds(&app, "header");
+        let first = bounds(&app, "item-0");
+        assert_eq!(header.size.height, px(40.0), "{os:?}: it keeps its height");
+        // A sheet's grabber comes first; a popup has none.
+        if idiom == Idiom::Phone {
+            assert_eq!(bounds(&app, "grip").bottom(), header.origin.y, "{os:?}");
+        }
+        assert_eq!(
+            header.bottom(),
+            first.origin.y,
+            "{os:?}: the items start under it"
+        );
+        assert!(
+            header.origin.y >= px(0.0),
+            "{os:?}: it is in the window: {header:?}"
+        );
+
+        // The last item scrolls into view under it; the header has not moved.
+        app.press_key("end").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        let last = bounds(&app, "item-59");
+        assert_eq!(bounds(&app, "header"), header, "{os:?}: it stays in place");
+        assert!(last.origin.y >= header.bottom(), "{os:?}: {last:?}");
+        assert!(
+            last.bottom() <= px(844.0),
+            "{os:?}: the last item is in view: {last:?}"
+        );
+
+        // Gone with the menu, there again at the next opening.
+        app.press_key("escape").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        assert!(!app.shows("Sort by"), "{os:?}");
+        app.press("id:sort").unwrap();
+        app.wait_for("Sort by").unwrap();
+    }
+}
+
 /// A search field over the File menu: the field edits while the pointer
 /// opens the menu, whose trigger takes no focus from it (`focusable(false)`,
 /// as a toolbar's button on macOS). The text says the item chosen last.

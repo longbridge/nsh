@@ -121,6 +121,7 @@ import BaseTokenLineHeights from "./base-token-line-heights";
 import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
 import BaseMenuPresentation from "./base-menu-presentation";
+import BaseMenuHeader from "./base-menu-header";
 import BaseDropdownPresentation from "./base-dropdown-presentation";
 
 const cases: Record<string, () => JSX.Element> = {
@@ -241,6 +242,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-transition-shader": BaseTransitionShader,
   "base-field-described-by": BaseFieldDescribedBy,
   "base-menu-presentation": BaseMenuPresentation,
+  "base-menu-header": BaseMenuHeader,
   "base-dropdown-presentation": BaseDropdownPresentation,
 };
 const shown = signal("");

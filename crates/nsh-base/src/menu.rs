@@ -28,6 +28,10 @@
 //! opens as the app has it, and takes the keyboard focus back to where it
 //! was in the one it replaces.
 //!
+//! The app's `header` is the menu's popup's or sheet's first child after
+//! the grabber, above the items and outside their scroll view: a sheet
+//! covers its trigger, so the header says what the items are about.
+//!
 //! Each level's items are in a scroll view inside its popup, which is held
 //! to the room its overlay is told on its side (`onPosition`'s
 //! `available`), so the core chooses the side at the popup's natural size
@@ -1714,6 +1718,8 @@ struct Surface {
     grabber_style: Prop<Style>,
     grabber_content: Prop<Option<Slot>>,
     grabber_accessibility_label: Prop<Option<SharedString>>,
+    /// The app's content above the items of the popup or sheet (`header`).
+    header: Prop<Option<Slot>>,
     /// As a popup: a press outside closes it (`closeOnPressOutside`).
     close_on_press_outside: Prop<bool>,
     /// The popup's, the submenus' popups' and the sheet's platform props.
@@ -2209,6 +2215,7 @@ fn surface(
                         move || parts.grabber.get(),
                         move || parts.grabber_view(),
                     ))
+                    .child(parts.header.place(|header| header))
                     .child(items_scroll(&items, 0, children));
                 return vec![backdrop.into_element(), panel.into_element()];
             };
@@ -2279,6 +2286,7 @@ fn surface(
                     }
                 })
                 .on_cancel(cancel.clone())
+                .child(parts.header.place(|header| header))
                 .child(items_scroll(&items, 0, children));
             backdrop
                 .into_iter()
@@ -2391,6 +2399,12 @@ pub struct MenuProps {
     pub grabber_content: Prop<Option<Slot>>,
     /// As a sheet: what screen readers call the grabber.
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
+    /// What the popup or sheet shows above the items: a title. It stays in
+    /// place while the items scroll and while a submenu's items take their
+    /// place in a sheet; a submenu's popup has none. Its element is the
+    /// app's, styled by its own classes. The keys stay with the items, so
+    /// it holds no controls.
+    pub header: Prop<Option<Slot>>,
     /// What opens it when pressed.
     pub trigger: Prop<Option<Slot>>,
     /// The items (`MenuItem`, `MenuSeparator`, `Submenu`, anything else),
@@ -2533,6 +2547,7 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
         grabber_style: props.grabber_style,
         grabber_content: props.grabber_content,
         grabber_accessibility_label: props.grabber_accessibility_label,
+        header: props.header,
         close_on_press_outside: props.close_on_press_outside,
         platform: PopupPlatform {
             macos: props.popup_macos,
@@ -2741,6 +2756,9 @@ pub struct ContextMenuProps {
     pub grabber_content: Prop<Option<Slot>>,
     /// As a sheet: what screen readers call the grabber.
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
+    /// What the popup or sheet shows above the items, as `Menu`'s `header`.
+    /// Not used by the system's menu (`items`), which has `title`.
+    pub header: Prop<Option<Slot>>,
     /// What it is about: the secondary button on it (desktops), a finger
     /// held on it (touch screens), Shift+F10 or the Menu key while it has
     /// the focus (the web, Linux, Windows, Android) or a screen reader's "show menu" action (macOS,
@@ -2910,6 +2928,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         grabber_style: props.grabber_style,
         grabber_content: props.grabber_content,
         grabber_accessibility_label: props.grabber_accessibility_label,
+        header: props.header,
         close_on_press_outside: props.close_on_press_outside,
         platform: PopupPlatform {
             macos: props.popup_macos,

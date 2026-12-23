@@ -181,6 +181,19 @@ closes once its item scrolls out of view.
 The sheet stays below the status bar the same way. Draw the surface (background, border, shadow) with
 `popupClass`, around the items, so it stays in place while they scroll.
 
+`header` is the app's element above the items: a title that says what they are about, on the sheet above all, which
+covers the trigger. It stays in place while the items scroll, and while a submenu's items take their place in a
+sheet; a submenu's popup has none. Keep it to content that is read: the keys stay with the items.
+
+```tsx
+<Menu
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">Sort by</Text>}
+  trigger={trigger}
+>
+  {items}
+</Menu>
+```
+
 ## Menu bars
 
 Menus whose triggers are items of one `Toolbar` form a menu bar: with one of its menus open, the pointer over another
@@ -692,12 +705,13 @@ iOS only.
 | `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | As a sheet: the grabber's classes and inline style. |
 | `grabberContent` | `.grabber_content(..)` | `JSX.Element` | none | As a sheet: decoration inside the grabber, separate from its touch and accessibility frame. |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | none | As a sheet: what screen readers call the grabber. |
+| `header` | `.header(..)` | `JSX.Element` | none | What the popup or sheet shows above the items, outside their scroll view: a title. |
 | `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens it when pressed. While the menu is open its `aria-expanded:` classes and `expandedStyle` apply. |
 | `children` | `.child(..)` | `JSX.Element` | none | The items, made each time it opens. |
 
 ### ContextMenu
 
-`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `popupMacos` / `popupWindows`, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `trigger` and
+`open`, `presentation` (ignored for system menus with `items`), `popupClass` / `popupStyle`, the starting and ending looks, `popupMacos` / `popupWindows`, `backdropClass` / `backdropStyle`, `grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`, `header` (not used by a system menu with `items`, which has `title`), `trigger` and
 `children` as for `Menu`, and:
 
 | Prop | Rust | Type | Default | Description |

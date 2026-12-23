@@ -1228,7 +1228,9 @@ item and its indicator are sent (`crates/nsh-base/tests/base/menu.rs`).
 the room its overlay is told on its side, as the dropdown's list is, so the core picks the side at the popup's
 natural size and the items scroll past the room (`gpui-component`'s `PopupMenu` scrolls the same way past its
 `max_h`; NSH needs no `scrollable` switch, `api-naming.md`). The app draws the surface on the popup's own box
-(`popupClass` / `popupStyle`), around the scroll view, so its edges and shadow stay put. The keys measure where the
+(`popupClass` / `popupStyle`), around the scroll view, so its edges and shadow stay put. The app's `header` is the
+first level's popup's (or the sheet's, after its grabber) child before that scroll view, so it stays put too, and
+under a sheet's submenu, whose items replace the ones in the same scroll view. The keys measure where the
 items are: the item they move to is scrolled into view, and Page Up / Page Down go a viewport at a time
 (`crates/nsh-base/tests/base/menu.rs`).
 

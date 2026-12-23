@@ -146,6 +146,17 @@ const popup = () =>
 
 弹出层不会高过它打开那一侧的可用空间，子菜单的弹出层也不会高过它自己的可用空间：短窗口里的长菜单会在能完整放下的一侧打开（都放不下时在空间更大的一侧），条目在弹出层里滚动，不会越界回弹或显示滚动条。按键会把移到的条目滚进视野；子菜单的条目被滚出视野后，子菜单随之关闭。sheet 同样停在状态栏下方。用 `popupClass` 在条目外面画出面板（背景、边框、阴影），这样条目滚动时面板保持不动。
 
+`header` 是应用自己的元素，放在条目上方：一个标题，说明这些条目是关于什么的；sheet 会盖住触发元素，所以在 sheet 上尤其有用。条目滚动时它保持不动，sheet 里子菜单的条目换上来时也一样；子菜单的弹出层没有它。只放用来读的内容：按键始终在条目上。
+
+```tsx
+<Menu
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">排序方式</Text>}
+  trigger={trigger}
+>
+  {items}
+</Menu>
+```
+
 <a id="context-menus"></a>
 
 ## 菜单栏
@@ -564,12 +575,13 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以 sheet 呈现时：抓手的样式类与内联样式。 |
 | `grabberContent` | `.grabber_content(..)` | `JSX.Element` | 无 | 以 sheet 呈现时：抓手内部的装饰元素，与触控和无障碍区域分离。 |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | 无 | 以 sheet 呈现时：读屏软件播报的抓手名称。 |
+| `header` | `.header(..)` | `JSX.Element` | 无 | 弹出层或 sheet 在条目上方显示的内容，在条目的滚动区之外：一个标题。 |
 | `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 按下时打开它的元素。菜单打开时，它的 `aria-expanded:` 类和 `expandedStyle` 生效。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 条目，每次打开时创建。 |
 
 ### ContextMenu
 
-`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`popupMacos` / `popupWindows`、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
+`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`popupMacos` / `popupWindows`、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`header`（传入 `items` 显示系统菜单时不用，系统菜单有 `title`）、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
