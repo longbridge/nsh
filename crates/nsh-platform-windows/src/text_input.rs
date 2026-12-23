@@ -3505,6 +3505,7 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
                 adjust_inserted_after_delete(input, removed_at, removed);
             }
         } else if notes.changed
+            && !notes.from_undo_redo
             && !input.is_composing()
             && started.is_none()
             && let Some((removed_at, removed)) = clip_external_insert(input, max as usize)
@@ -3647,11 +3648,11 @@ fn adjust_inserted_after_delete(input: &InputState, removed_at: u32, removed: u3
 fn clip_span_to_room(
     input: &InputState,
     units: &[u16],
-    span_start: usize,
-    span_end: usize,
+    (span_start, span_end): (usize, usize),
     kept: usize,
     max: usize,
     move_caret: bool,
+    undo_target: Option<(&[u16], usize, usize)>,
 ) -> Option<(u32, u32)> {
     if span_start >= span_end {
         return None;
@@ -3666,7 +3667,16 @@ fn clip_span_to_room(
     if keep_end >= span_end {
         return None;
     }
-    input.with_editor(|e| e.delete_range(keep_end as u32, span_end as u32, move_caret));
+    let replaced = if move_caret && let Some((old, orig_start, orig_end)) = undo_target {
+        input
+            .with_editor(|e| e.replace_via_undo(old, orig_start as u32, orig_end as u32, fit))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !replaced {
+        input.with_editor(|e| e.delete_range(keep_end as u32, span_end as u32, move_caret));
+    }
     Some((keep_end as u32, (span_end - keep_end) as u32))
 }
 
@@ -3702,14 +3712,29 @@ fn clip_ended_composition(
     let kept = char_count(&units[..span_start])
         + char_count(&units[span_end..next_start])
         + char_count(&units[next_end..]);
+    let old: Vec<u16>;
+    let undo_target = if next_comp.is_none() {
+        old = input.reported_text.borrow().encode_utf16().collect();
+        let after = units.len() - span_end;
+        old.len()
+            .checked_sub(after)
+            .filter(|&oe| {
+                span_start <= oe
+                    && old.get(..span_start) == Some(&units[..span_start])
+                    && old.get(oe..) == Some(&units[span_end..])
+            })
+            .map(|oe| (old.as_slice(), span_start, oe))
+    } else {
+        None
+    };
     clip_span_to_room(
         input,
         &units,
-        span_start,
-        span_end,
+        (span_start, span_end),
         kept,
         max,
         next_comp.is_none(),
+        undo_target,
     )
 }
 
@@ -3762,7 +3787,25 @@ fn clip_external_insert(input: &InputState, max: usize) -> Option<(u32, u32)> {
         return None;
     }
     let kept = char_count(&units[..prefix]) + char_count(&units[span_end..]);
-    clip_span_to_room(input, &units, prefix, span_end, kept, max, true)
+    let after = units.len() - span_end;
+    let undo_target = old
+        .len()
+        .checked_sub(after)
+        .filter(|&oe| {
+            prefix <= oe
+                && old.get(..prefix) == Some(&units[..prefix])
+                && old.get(oe..) == Some(&units[span_end..])
+        })
+        .map(|oe| (old.as_slice(), prefix, oe));
+    clip_span_to_room(
+        input,
+        &units,
+        (prefix, span_end),
+        kept,
+        max,
+        true,
+        undo_target,
+    )
 }
 
 /// Runs `edit`, whose own text fits `maxLength`, and undoes the word RichEdit
@@ -10345,8 +10388,35 @@ mod tests {
         destroyed(&surface);
     }
 
+    /// Runs `test` in its own process when `env` is unset, returning `true` if
+    /// the caller should return early. `msftedit.dll` can drop undo records when
+    /// editors on several `cargo test` threads run concurrently.
+    fn run_in_own_process(env: &str, test: &str) -> bool {
+        if std::env::var_os(env).is_some() {
+            return false;
+        }
+        let alone = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test])
+            .env(env, "1")
+            .output()
+            .expect("the test's own process");
+        let report = String::from_utf8_lossy(&alone.stdout);
+        assert!(
+            alone.status.success() && report.contains(" 1 passed;"),
+            "alone: {}\n{report}",
+            alone.status
+        );
+        true
+    }
+
     #[test]
     fn max_length_keeps_composition_whole_and_clips_commit() {
+        if run_in_own_process(
+            "NSH_MAX_LENGTH_IME_UNDO_ALONE",
+            "text_input::tests::max_length_keeps_composition_whole_and_clips_commit",
+        ) {
+            return;
+        }
         for multiline in [false, true] {
             let surface = Surface::new(Default::default());
             surface.record_events();
@@ -10465,7 +10535,18 @@ mod tests {
             );
             input.send(EM_UNDO, 0, 0);
             process(&surface, &view, &input);
-            assert_eq!(input.text(), "你好妈", "undo must not restore clipped text");
+            assert_eq!(
+                input.text(),
+                "你好",
+                "undo must restore pre-commit text without resurrecting clipped text (multiline={multiline})"
+            );
+            input.send(EM_REDO, 0, 0);
+            process(&surface, &view, &input);
+            assert_eq!(
+                input.text(),
+                "你好妈",
+                "redo must restore the clipped commit (multiline={multiline})"
+            );
 
             // 3. Composing when room == 0 still accepts preedit and clips commit
             //    away without emitting ChangeText.
@@ -10508,7 +10589,7 @@ mod tests {
             assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
 
             // 5. Accepted preedit past maxLength (end without replacing) clips.
-            value(&view, "", 3);
+            value(&view, "", 5);
             input.with_editor(Editor::take_notes);
             surface.take_events();
             input.with_editor(Editor::start_composition);
@@ -10529,7 +10610,7 @@ mod tests {
                         EventKind::ChangeText,
                         EventPayload::Text {
                             text: "nih".into(),
-                            count: 4,
+                            count: 6,
                         },
                     ),
                     (
@@ -10542,7 +10623,7 @@ mod tests {
             );
 
             // 6. Unseen composition (start + insert + end before process()) clips.
-            value(&view, "你好吗", 4);
+            value(&view, "你好吗", 6);
             input.with_editor(Editor::take_notes);
             surface.take_events();
             input.with_editor(Editor::start_composition);
@@ -10559,7 +10640,7 @@ mod tests {
             );
 
             // 7. Over-length programmatic value stays intact on commit and backspace.
-            value(&view, "12345", 4);
+            value(&view, "12345", 6);
             input.with_editor(Editor::take_notes);
             surface.take_events();
             input.with_editor(Editor::start_composition);
@@ -10771,5 +10852,280 @@ mod tests {
         assert_eq!(input.text(), "😁a");
 
         destroyed(&surface);
+    }
+
+    #[test]
+    fn undo_and_redo_preserve_over_length_programmatic_value() {
+        if run_in_own_process(
+            "NSH_OVER_LENGTH_UNDO_ALONE",
+            "text_input::tests::undo_and_redo_preserve_over_length_programmatic_value",
+        ) {
+            return;
+        }
+        use nsh_core::desktop::MenuRole;
+
+        use crate::chrome::LocalItem;
+
+        let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        for multiline in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let id = 13;
+            let view = NshView::new(id, nsh_core::ViewKind::Input);
+            create(&surface, &view);
+            view.insert_before(&surface.root, None);
+            let input = input_of(&view).expect("input");
+            config(
+                &surface,
+                &view,
+                &InputConfig {
+                    max_length: Some(3),
+                    multiline,
+                    ..Default::default()
+                },
+            );
+            set_focus(&surface, Some(&view));
+            value(&view, "12345", 0);
+            input.with_editor(Editor::take_notes);
+            surface.take_events();
+
+            // Row 1: Backspace ("12345" -> "1234"), Ctrl+Z -> "12345", Ctrl+Y -> "1234",
+            // then context menu Undo -> "12345".
+            input.send(EM_SETSEL, 5, 5);
+            assert!(key(&surface, &key_event(VK_BACK.0, Modifiers::default())));
+            assert_eq!(input.text(), "1234", "multiline={multiline}");
+            surface.take_events();
+
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "12345", "multiline={multiline}");
+            assert!(
+                surface.take_events().iter().any(|e| matches!(
+                    e,
+                    (
+                        eid,
+                        EventKind::ChangeText,
+                        EventPayload::Text { text, .. }
+                    ) if *eid == id && text == "12345"
+                )),
+                "Ctrl+Z must emit ChangeText with 12345 (multiline={multiline})"
+            );
+
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "1234", "multiline={multiline}");
+
+            let (undo_enabled, undo_action) = context_menu_items(&surface, &view, &input)
+                .into_iter()
+                .find_map(|item| match item {
+                    LocalItem::Item {
+                        role: Some(MenuRole::Undo),
+                        enabled,
+                        action,
+                        ..
+                    } => Some((enabled, action)),
+                    _ => None,
+                })
+                .expect("Undo menu item");
+            assert!(undo_enabled, "multiline={multiline}");
+            undo_action(&surface);
+            assert_eq!(input.text(), "12345", "multiline={multiline}");
+
+            // Row 2: Select all, type "x" ("12345" -> "x"), Ctrl+Z -> "12345",
+            // Ctrl+Y -> "x", Ctrl+Z -> "12345".
+            assert!(key(&surface, &key_event(0x41, ctrl)));
+            char_input(&surface, "x");
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "12345", "multiline={multiline}");
+
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "12345", "multiline={multiline}");
+
+            destroyed(&surface);
+        }
+    }
+
+    /// A process of its own: when editors on several threads run concurrently in
+    /// `cargo test`, `msftedit.dll` can drop `EM_REPLACESEL` undo records.
+    #[test]
+    fn clipped_commit_preserves_earlier_undo_history() {
+        if run_in_own_process(
+            "NSH_CLIPPED_COMMIT_UNDO_ALONE",
+            "text_input::tests::clipped_commit_preserves_earlier_undo_history",
+        ) {
+            return;
+        }
+        let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        for multiline in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let view = NshView::new(14, nsh_core::ViewKind::Input);
+            create(&surface, &view);
+            view.insert_before(&surface.root, None);
+            let input = input_of(&view).expect("input");
+            let raw_type = |text: &str| {
+                for unit in text.encode_utf16() {
+                    input.send(WM_CHAR, unit as usize, 1);
+                }
+            };
+            let raw_insert = |text: &str| {
+                let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+            };
+            config(
+                &surface,
+                &view,
+                &InputConfig {
+                    max_length: Some(3),
+                    multiline,
+                    ..Default::default()
+                },
+            );
+            set_focus(&surface, Some(&view));
+            value(&view, "abc", 0);
+            input.with_editor(Editor::take_notes);
+
+            // Earlier edit: "abc" -> "x".
+            assert!(key(&surface, &key_event(0x41, ctrl)));
+            char_input(&surface, "x");
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+
+            // Clipped IME commit: "x" + "你好世界" -> "x你好".
+            input.with_editor(Editor::start_composition);
+            raw_type("nihao");
+            process(&surface, &view, &input);
+            input.send(EM_SETSEL, 1, 6);
+            raw_insert("你好世界");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "x你好", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+
+            // Undo steps walk back to "x" and then "abc"; Redo walks forward.
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "abc", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x你好", "multiline={multiline}");
+
+            // Selection-replacing clipped commit at maxLength preserves earlier undo.
+            value(&view, "abc", input.count.get());
+            input.with_editor(Editor::take_notes);
+            assert!(key(&surface, &key_event(0x41, ctrl)));
+            char_input(&surface, "xyz");
+            assert_eq!(input.text(), "xyz", "multiline={multiline}");
+            input.send(EM_SETSEL, 2, 3);
+            input.with_editor(Editor::take_notes);
+            input.with_editor(Editor::start_composition);
+            raw_type("nihao");
+            process(&surface, &view, &input);
+            input.send(EM_SETSEL, 2, 7);
+            raw_insert("你好世界");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "xy你", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "xyz", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "abc", "multiline={multiline}");
+
+            // Zero-room no-op clipped commit falls back to delete_range so RichEdit
+            // never retains discarded redo entries or resurrects clipped text.
+            value(&view, "abc", input.count.get());
+            input.with_editor(Editor::take_notes);
+            input.send(EM_SETSEL, 3, 3);
+            assert!(key(&surface, &key_event(VK_BACK.0, Modifiers::default())));
+            assert_eq!(input.text(), "ab", "multiline={multiline}");
+            char_input(&surface, "z");
+            assert_eq!(input.text(), "abz", "multiline={multiline}");
+
+            input.with_editor(Editor::start_composition);
+            raw_type("nihao");
+            process(&surface, &view, &input);
+            input.send(EM_SETSEL, 3, 8);
+            raw_insert("世界");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "abz", "multiline={multiline}");
+            assert_eq!(input.send(EM_CANREDO, 0, 0).0.0, 0, "multiline={multiline}");
+
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(
+                input.text(),
+                "abz",
+                "Ctrl+Y after zero-room clipped commit must not resurrect clipped text (multiline={multiline})"
+            );
+            input.send(EM_REDO, 0, 0);
+            process(&surface, &view, &input);
+            assert_eq!(
+                input.text(),
+                "abz",
+                "direct EM_REDO after zero-room clipped commit must not resurrect clipped text (multiline={multiline})"
+            );
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(
+                input.text(),
+                "abz",
+                "Ctrl+Z after zero-room fallback stays at abz (multiline={multiline})"
+            );
+
+            // Direct external insert after typing preserves earlier undo ("x你好" -> "x" -> "abc").
+            value(&view, "abc", input.count.get());
+            input.with_editor(Editor::take_notes);
+            assert!(key(&surface, &key_event(0x41, ctrl)));
+            char_input(&surface, "x");
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            raw_insert("你好世界");
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "x你好", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "abc", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x你好", "multiline={multiline}");
+
+            destroyed(&surface);
+        }
     }
 }

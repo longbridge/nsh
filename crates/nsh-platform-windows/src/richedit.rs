@@ -49,9 +49,9 @@ use windows::{
         UI::{
             Controls::RichEdit::{
                 CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS,
-                EM_SETSCROLLPOS, ITextServices2, PARAFORMAT, PARAFORMAT2, TXTBACK_TRANSPARENT,
-                TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT,
-                TXTVIEW_ACTIVE,
+                EM_REDO, EM_SETSCROLLPOS, EM_STOPGROUPTYPING, ITextServices2, PARAFORMAT,
+                PARAFORMAT2, TXTBACK_TRANSPARENT, TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE,
+                TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT, TXTVIEW_ACTIVE,
             },
             Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext},
             WindowsAndMessaging::{
@@ -192,6 +192,8 @@ const EN_SELCHANGE: u32 = 0x0702;
 const EN_STARTCOMPOSITION: u32 = 0x0713;
 /// `EN_ENDCOMPOSITION` (RichEdit 8).
 const EN_ENDCOMPOSITION: u32 = 0x0714;
+/// `EM_EMPTYUNDOBUFFER`.
+const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 
 /// What `msftedit.dll` gives: the factory and the interfaces' IIDs.
 struct Lib {
@@ -483,6 +485,9 @@ pub(crate) struct Notes {
     /// (`WM_CHAR`, `WM_UNICHAR`, `WM_IME_CHAR`, `WM_PASTE`, `EM_REPLACESEL`)
     /// since the last `take_notes()`, computed in O(1) from pre/post `EM_EXGETSEL`.
     pub(crate) inserted: Option<(u32, u32)>,
+    /// The text change came from `EM_UNDO` or `EM_REDO`, which must restore
+    /// earlier text (including an over-length programmatic value) verbatim.
+    pub(crate) from_undo_redo: bool,
 }
 
 impl Notes {
@@ -494,6 +499,7 @@ impl Notes {
             && !self.composition_end
             && !self.composition_ended_unseen
             && self.composition_ended_span.is_none()
+            && !self.from_undo_redo
     }
 }
 
@@ -1129,10 +1135,18 @@ impl Editor {
     /// it (else the window's default handling applies).
     pub(crate) fn send(&self, msg: u32, wparam: usize, lparam: isize) -> (LRESULT, bool) {
         const EM_REPLACESEL: u32 = 0x00C2;
+        const EM_UNDO: u32 = 0x00C7;
         #[cfg(test)]
         tests::note_key_down(msg, wparam, lparam);
+        let host = self.host();
         if msg == WM_IME_STARTCOMPOSITION {
-            self.host().ime_composing.set(true);
+            let _ = send_raw(
+                self.services.as_raw(),
+                EM_STOPGROUPTYPING,
+                WPARAM(0),
+                LPARAM(0),
+            );
+            host.ime_composing.set(true);
         }
         let track_insert = matches!(
             msg,
@@ -1147,19 +1161,27 @@ impl Editor {
                 None => (LRESULT(0), false),
             };
         if msg == WM_IME_ENDCOMPOSITION {
-            self.host().ime_composing.set(false);
+            host.ime_composing.set(false);
         }
         if let Some((start, _)) = before
             && !self.is_composing()
         {
             let (_, end) = self.raw_selection();
             if end > start {
-                let mut notes = self.host().notes.get();
+                let mut notes = host.notes.get();
+                notes.from_undo_redo = false;
                 notes.inserted = Some(match notes.inserted {
                     Some((s, e)) => (s.min(start), e.max(end)),
                     None => (start, end),
                 });
-                self.host().notes.set(notes);
+                host.notes.set(notes);
+            }
+        }
+        if matches!(msg, EM_UNDO | EM_REDO) && result.0 != 0 {
+            let mut notes = host.notes.get();
+            if notes.changed {
+                notes.from_undo_redo = true;
+                host.notes.set(notes);
             }
         }
         (result, handled)
@@ -1180,6 +1202,12 @@ impl Editor {
     /// agent's `compose`).
     #[cfg(any(test, feature = "dev"))]
     pub(crate) fn start_composition(&self) {
+        let _ = send_raw(
+            self.services.as_raw(),
+            EM_STOPGROUPTYPING,
+            WPARAM(0),
+            LPARAM(0),
+        );
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
         unsafe {
             let _ = tx_notify(
@@ -1369,6 +1397,94 @@ impl Editor {
         self.try_selection(len).unwrap_or((0, 0))
     }
 
+    /// Undoes back to `expected_before` (UTF-16 with `\n` line breaks) and
+    /// replays only the fitted replacement `fit` across `orig_start..orig_end`,
+    /// preserving earlier undo entries while preventing Undo from resurrecting
+    /// the clipped edit. Zero-room no-op clips return `false` immediately so
+    /// `delete_range` clears the undo buffer rather than leaving discarded
+    /// preedit/commit entries on RichEdit's redo stack (which destabilizes
+    /// subsequent `EM_REPLACESEL` undo recording in `msftedit.dll`).
+    ///
+    /// Returns `false` after replaying `EM_REDO` when `expected_before` cannot
+    /// be reached within the undo bound. If `EM_REDO` fails to restore the
+    /// exact pre-undo text, rewrites the clipped text directly, clears the undo
+    /// buffer, and returns `true` so `delete_range` never runs on shifted text.
+    pub(crate) fn replace_via_undo(
+        &self,
+        expected_before: &[u16],
+        orig_start: u32,
+        orig_end: u32,
+        fit: &str,
+    ) -> bool {
+        const EM_CANUNDO: u32 = 0x00C6;
+        const EM_UNDO: u32 = 0x00C7;
+        const EM_REPLACESEL: u32 = 0x00C2;
+        const MAX_UNDO_STEPS: usize = 64;
+        if orig_start == orig_end && fit.is_empty() {
+            return false;
+        }
+        let saved_notes = self.host().notes.get();
+        let _drawing = self.drawing();
+        let matches = |units: &[u16]| {
+            units.len() == expected_before.len()
+                && units.iter().zip(expected_before).all(|(&a, &b)| {
+                    (if a == u16::from(b'\r') {
+                        u16::from(b'\n')
+                    } else {
+                        a
+                    }) == b
+                })
+        };
+        let orig_units = self.text_units();
+        let mut undone = 0usize;
+        let mut matched = false;
+        while undone < MAX_UNDO_STEPS && self.send(EM_CANUNDO, 0, 0).0.0 != 0 {
+            let (res, _) = self.send(EM_UNDO, 0, 0);
+            if res.0 == 0 {
+                break;
+            }
+            undone += 1;
+            if matches(&self.text_units()) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            for _ in 0..undone {
+                let _ = self.send(EM_REDO, 0, 0);
+            }
+            if self.text_units() != orig_units {
+                let s = (orig_start as usize).min(expected_before.len());
+                let e = (orig_end as usize).clamp(s, expected_before.len());
+                let mut clipped = Vec::with_capacity(expected_before.len() - (e - s) + fit.len());
+                clipped.extend_from_slice(&expected_before[..s]);
+                clipped.extend(fit.encode_utf16());
+                clipped.extend_from_slice(&expected_before[e..]);
+                let clipped_text = String::from_utf16_lossy(&clipped).replace('\n', "\r");
+                let _ = self.try_set_text(&clipped_text);
+                let _ = self.send(EM_EMPTYUNDOBUFFER, 0, 0);
+                let caret = orig_start.saturating_add(fit.encode_utf16().count() as u32);
+                let _ = self.try_set_selection(caret, caret);
+                self.invalidate_empty();
+                self.host().notes.set(saved_notes);
+                return true;
+            }
+            self.host().notes.set(saved_notes);
+            return false;
+        }
+        let _ = self.send(EM_STOPGROUPTYPING, 0, 0);
+        let _ = self.try_set_selection(orig_start, orig_end);
+        let wide: Vec<u16> = fit
+            .replace('\n', "\r")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let _ = self.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        self.invalidate_empty();
+        self.host().notes.set(saved_notes);
+        true
+    }
+
     /// Deletes the UTF-16 range `start..end` without pushing an undo entry
     /// (clearing the undo buffer so undo cannot resurrect clipped text or
     /// apply stale offsets), preserving formatting on surrounding runs and
@@ -1385,7 +1501,6 @@ impl Editor {
             core::Interface,
         };
         const EM_REPLACESEL: u32 = 0x00C2;
-        const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
         if start >= end {
             return;
         }
