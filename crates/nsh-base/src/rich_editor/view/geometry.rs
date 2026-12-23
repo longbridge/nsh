@@ -313,6 +313,30 @@ impl Geometry {
 
         // Two roundings of one length are at most a pixel apart.
         let differs = |by: f32| (by * pixel_ratio).abs() > 1.5;
+
+        // The space between the blocks changed (a style, not an edit of one
+        // block): the blocks not mounted have the new one too. By rounding,
+        // pitches change to both sides and nothing in all.
+        let shifts: Vec<f32> = mounted
+            .iter()
+            .zip(&rooms)
+            .filter_map(|(item, room)| {
+                let (height, pitch) = (*room)?;
+                let known = known_rooms.get(&item.id).filter(|known| !known.guessed)?;
+                (!differs(height - known.height)).then_some(pitch? - known.pitch)
+            })
+            .collect();
+        let shift = shifts.iter().sum::<f32>() / shifts.len().max(1) as f32;
+        let along = shifts.iter().filter(|by| **by * shift > 0.0).count();
+        if shifts.len() >= step / 2
+            && along * 4 > shifts.len() * 3
+            && (shift * pixel_ratio).abs() > 0.25
+        {
+            for room in known_rooms.values_mut() {
+                room.pitch += shift;
+            }
+        }
+
         for (items, rooms) in mounted.chunks(step).zip(rooms.chunks(step)) {
             let mut drift = 0.0f32;
             let changed = items.iter().zip(rooms).any(|(item, room)| {
