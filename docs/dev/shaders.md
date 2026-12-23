@@ -305,9 +305,13 @@ is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawIma
 first among the view's children and inherits its `border-radius`. The shared canvas fits the largest view that draws
 (`sharedCanvas`): setting a canvas's size reallocates its drawing buffer, and a canvas resized to each view in turn
 (a screen effect drawn among small shaders: twice a frame) costs more than the frames. It shrinks to the views that
-drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` runs on `requestAnimationFrame` for
-views that are connected, in sight (an `IntersectionObserver`) and dirty or running, one callback at a time
-(`shaderFrameQueued`); animated values arrive as `op_a`'s `canvas:N` props and are written by `shaderSlot`.
+drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` draws the
+views that are connected, in sight (an `IntersectionObserver`) and dirty or running, once per animation frame. It
+shares one `requestAnimationFrame` callback with the engine (`runFrame`): the player's own motions step first (an
+animated scroll, a zoom, a pull, a pan's momentum: `askStep`, never a callback of their own), then the engine's
+animations, then the shaders draw, so a shader and a view that move together show the same moment. A change that comes
+outside that frame waits for the next one. Animated values arrive as `op_a`'s `canvas:N` props and are written by
+`shaderSlot`.
 
 When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
 `sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
