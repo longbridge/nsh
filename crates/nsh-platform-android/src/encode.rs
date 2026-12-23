@@ -1683,7 +1683,8 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.gesture_enabled);
     e.bool(c.prevent_back);
     e.int(match c.animation {
-        ScreenAnimation::Default => 0,
+        // The system's page transition.
+        ScreenAnimation::Default | ScreenAnimation::Slide => 0,
         // A page fades around its shared elements.
         ScreenAnimation::Fade | ScreenAnimation::Shared => 1,
         ScreenAnimation::None => 2,

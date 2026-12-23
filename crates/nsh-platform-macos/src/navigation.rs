@@ -4,9 +4,10 @@
 //! one below it while a transition runs): the others are hidden
 //! (`NSView.hidden`), so they are neither drawn nor picked. Changes of the
 //! app's screens are reconciled at the end of each batch, once every item
-//! is applied: a new top screen slides in from the right over the previous
-//! one (which moves left a bit); a top screen the app removes slides out as
-//! the image it last showed (rendered from its layers when it is detached,
+//! is applied: a new top screen shows at once, or with its `animation`: a
+//! `"slide"` comes in from the right over the previous one (which moves
+//! left a bit), and a top screen the app removes slides out as the image it
+//! last showed (rendered from its layers when it is detached,
 //! before the same batch tears its content down). The rendering leaves
 //! out what other processes draw, web pages and videos: their live views
 //! go with the image ([`crate::native::lend`]), so they do not go blank

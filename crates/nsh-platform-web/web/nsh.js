@@ -8931,9 +8931,12 @@ class Player {
   }
 
   /** How screen `screen` comes and goes: `{ duration, fade }`, or null
-   * for at once (the Linux backend's motion). */
+   * for at once. By default it slides on phones and tablets and changes at
+   * once in the desktop idiom, as on the desktops
+   * (`nsh_core::navigation::screen_motion`). */
   screenMotion(screen) {
-    const animation = screen?._screen?.animation ?? "default";
+    let animation = screen?._screen?.animation ?? "default";
+    if (animation === "default") animation = this.idiom === "desktop" ? "none" : "slide";
     if (animation === "none") return null;
     if (animation === "fade" || this.reduceMotion()) return { duration: FADE_MS, fade: true };
     return { duration: SLIDE_MS, fade: false };

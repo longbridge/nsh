@@ -2099,6 +2099,42 @@ fn a_page_zooms_from_the_shared_element_on_the_page_below() {
 }
 
 #[test]
+fn a_dialog_slides_by_default_and_when_it_asks_to() {
+    for (animation, shown) in [
+        (ScreenAnimation::Default, crate::ModalAnimation::Slide),
+        (ScreenAnimation::Slide, crate::ModalAnimation::Slide),
+        (ScreenAnimation::None, crate::ModalAnimation::None),
+    ] {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Modal,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Screen(ScreenProp::Animation(animation)),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert!(
+            batch.items.iter().any(|i| {
+                matches!(i, MountItem::ModalConfig { id: 2, config } if config.animation == shown)
+            }),
+            "{animation:?}"
+        );
+    }
+}
+
+#[test]
 fn releasing_a_page_sends_only_a_changed_pop_animation_before_delete() {
     for animation in [ScreenAnimation::Default, ScreenAnimation::Fade] {
         let mut c = core();

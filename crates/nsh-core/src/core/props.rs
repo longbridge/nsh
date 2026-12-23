@@ -2237,7 +2237,7 @@ impl<M: TextEngine> Core<M> {
             Prop::Screen(ScreenProp::Animation(a)) if node.kind == Kind::Modal => {
                 if let Some(root) = node.root.as_mut() {
                     root.modal.animation = match a {
-                        ScreenAnimation::Default => ModalAnimation::Slide,
+                        ScreenAnimation::Default | ScreenAnimation::Slide => ModalAnimation::Slide,
                         ScreenAnimation::Fade | ScreenAnimation::Shared => ModalAnimation::Fade,
                         ScreenAnimation::None => ModalAnimation::None,
                     };
