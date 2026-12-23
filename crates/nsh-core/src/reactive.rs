@@ -1615,9 +1615,12 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
 }
 
 /// Solid's `cleanNode`: unlinks the node's sources, disposes what it owns
-/// and runs its cleanups.
+/// and runs its cleanups. Those still read the values it owns: signals (a
+/// host's that are owned, [`Graph::owned_signal`]) go after them, and a
+/// memo, disposed before them, keeps its last value until then, as one a
+/// handle names does.
 fn clean_node<H: Host>(h: H, id: u32) {
-    let (slot, companions) = {
+    let (slot, companions, cleans) = {
         let graph = g(h);
         let Some(n) = graph.slot(id).filter(|n| !n.is_free()) else {
             return;
@@ -1632,7 +1635,7 @@ fn clean_node<H: Host>(h: H, id: u32) {
             n.state = DirtyState::Clean;
             return;
         }
-        (slot, companions)
+        (slot, companions, !n.cleanups.is_empty())
     };
     // The roots that go with it first, the last added first: what they
     // run as they go (their cleanups) still finds what this one made.
@@ -1646,6 +1649,7 @@ fn clean_node<H: Host>(h: H, id: u32) {
     // What runs here may let the node go (a cleanup disposing its owner),
     // and its slot may hold another node by the next step: that node's
     // children and cleanups are not this one's.
+    let mut values = Vec::new();
     while let Some(c) = {
         let graph = g(h);
         if !graph.has_slot(slot) {
@@ -1654,14 +1658,28 @@ fn clean_node<H: Host>(h: H, id: u32) {
             let mut next = None;
             while let Some(child) = graph.nodes[id as usize].owned.pop() {
                 if graph.is_live_slot(child) {
-                    next = Some(child.id);
+                    next = Some(child);
                     break;
                 }
             }
             next
         }
     } {
-        dispose(h, c);
+        if cleans {
+            let n = &mut g(h).nodes[c.id as usize];
+            match n.kind {
+                Kind::Signal => {
+                    values.push(c);
+                    continue;
+                }
+                Kind::Memo if !n.handle => {
+                    n.handle = true;
+                    values.push(c);
+                }
+                _ => {}
+            }
+        }
+        dispose(h, c.id);
     }
     while let Some(f) = {
         let graph = g(h);
@@ -1671,6 +1689,16 @@ fn clean_node<H: Host>(h: H, id: u32) {
             .flatten()
     } {
         h.run_cleanup(f);
+    }
+    for value in values {
+        let graph = g(h);
+        if graph.is_live_slot(value) {
+            dispose(h, value.id);
+        } else if graph.has_slot(value)
+            && let Some(held) = graph.drop_handle(value.id)
+        {
+            held.free(h);
+        }
     }
     let graph = g(h);
     if graph.has_slot(slot) {

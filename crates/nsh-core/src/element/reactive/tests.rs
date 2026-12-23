@@ -1212,3 +1212,72 @@ mod write_warnings {
         );
     }
 }
+
+/// A cleanup reads what its owner made: before the owner runs again, when
+/// it is disposed, and when an owner around it is.
+#[test]
+fn a_cleanup_reads_and_writes_what_its_owner_made() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let again = signal(0);
+    // Outlives the owner and reads its signal: a cleanup's write reaches it.
+    let shown: Rc<Cell<Option<Signal<i32>>>> = Rc::default();
+    let (outer, handles) = create_root(|| {
+        let (seen, shown) = (log.clone(), shown.clone());
+        let handles = Rc::new(RefCell::new(Vec::new()));
+        let made = handles.clone();
+        effect(move || {
+            let run = again.get();
+            let count = signal(run);
+            let twice = computed(move || count.get() * 2);
+            let kept = stored(vec![run]);
+            // What the owner made goes before its own cleanups, the last
+            // made first.
+            for child in ["first", "last"] {
+                let seen = seen.clone();
+                effect(move || {
+                    let (seen, read) = (seen.clone(), count.get());
+                    cleanup(move || seen.borrow_mut().push(format!("{child} {read}")));
+                });
+            }
+            made.borrow_mut().push((count, twice, kept));
+            shown.set(Some(count));
+            let seen = seen.clone();
+            cleanup(move || {
+                let read = (count.get(), twice.get(), kept.with(|k| k.clone()));
+                seen.borrow_mut().push(format!("own {read:?}"));
+                count.set(-1);
+                kept.with(|k| k.push(7));
+                let read = (count.get_untracked(), kept.with(|k| k.len()));
+                seen.borrow_mut().push(format!("written {read:?}"));
+            });
+        });
+        handles
+    });
+    let taken = || std::mem::take(&mut *log.borrow_mut());
+    again.set(5);
+    assert_eq!(
+        taken(),
+        ["last 0", "first 0", "own (0, 0, [0])", "written (-1, 2)"]
+    );
+    let watched = Rc::new(RefCell::new(Vec::new()));
+    let (watcher, ()) = create_root(|| {
+        let (count, watched) = (shown.get().unwrap(), watched.clone());
+        effect(move || watched.borrow_mut().push(count.get()));
+    });
+    outer.dispose();
+    assert_eq!(
+        taken(),
+        ["last 5", "first 5", "own (5, 10, [5])", "written (-1, 2)"]
+    );
+    assert_eq!(*watched.borrow(), [5, -1]);
+    // Once the cleanups ran they are gone, their slots with them.
+    for (count, twice, kept) in handles.borrow().iter() {
+        assert_eq!((count.try_get(), twice.try_get()), (None, None));
+        assert_eq!(kept.try_with(|_| ()), None);
+    }
+    watcher.dispose();
+    let (used, _) = graph().slots();
+    assert_eq!(used, 1, "only `again` is left");
+}

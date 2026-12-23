@@ -1208,7 +1208,9 @@ fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<
 }
 
 /// Runs `f` before the current owner runs again or is disposed (TS:
-/// `cleanup(fn)`). With no owner it never runs; under an owner disposed
+/// `cleanup(fn)`). It still reads and writes the signals and [`Stored`]
+/// values the owner made, which go after it, and reads its memos' last
+/// values. With no owner it never runs; under an owner disposed
 /// while it ran ([`Owner::scope`]) it runs at once.
 pub fn cleanup(f: impl FnOnce() + 'static) {
     cleanup_boxed(Box::new(f));
@@ -1553,7 +1555,8 @@ impl Owner {
         }
     }
 
-    /// Disposes it: what was made under it, its cleanups first.
+    /// Disposes it: what was made under it, the last made first, then its
+    /// cleanups run, which still read and write its values ([`cleanup`]).
     pub fn dispose(&self) {
         if let Some(h) = self.0
             && h.live()

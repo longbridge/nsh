@@ -109,7 +109,9 @@ untracked(|| count.get());
 - Equality: `signal(v)` requires `T: PartialEq` and skips writes of an equal value, as TSX's default `===` does.
   `signal_with(v, Equals::Never)` notifies on every write and needs no `PartialEq`. `computed` requires `PartialEq`.
 - Owners are Solid's: a component's body, an effect, a branch of `when`, a row of `each` and a list cell each own what
-  they create, and dispose it (signals, effects, timers, tasks, subscriptions) when they go.
+  they create, and dispose it (signals, effects, timers, tasks, subscriptions) when they go. What it made is disposed
+  first, the last made first, then its cleanups run, then its values (signals, `stored`, the last values of its memos)
+  are freed: a cleanup still reads and writes them (`clean_node`).
 
 ### Components
 
