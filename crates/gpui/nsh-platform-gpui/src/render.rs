@@ -44,7 +44,7 @@ use gpui::{
     HitboxBehavior, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point, Window, point,
     px, size,
 };
-use nsh_core::{Color, Points};
+use nsh_core::{ClipPath, Color, CornerRadii, Points};
 
 use crate::{beyond::Drawn, decor::shape, geom::Mat4, surface::Surface, view::NshView};
 
@@ -675,8 +675,12 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, local
     }
     let matrix = crate::decor::color_matrix(&state);
     // `clipPath`: everything below is drawn inside it, the view's border
-    // and children included.
-    let clip_path = state.style.clip_path().map(|c| c.resolve(state.frame.size));
+    // and children included. GPUI clips to rounded rectangles only, so a
+    // polygon draws inside the rectangle around it.
+    let clip_path = state.style.clip_path().map(|c| match c {
+        ClipPath::Inset(inset) => inset.resolve(state.frame.size),
+        c => (c.bounds(state.frame.size), CornerRadii::default()),
+    });
     drop(state);
     cx.set_transform(world);
     cx.push_opacity(opacity);

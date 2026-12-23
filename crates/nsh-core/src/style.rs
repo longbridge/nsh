@@ -13,7 +13,7 @@ use taffy::{
 use crate::{
     css,
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, ClipInset, Cursor, Effects, Filter, GlassEffect,
+        BackdropMaterial, BlendMode, BoxShadow, ClipPath, Cursor, Effects, Filter, GlassEffect,
         Gradient, KeyframeAnimation, Keyframes, MacOsBackdrop, Outline, Transition,
         TransitionProps,
     },
@@ -1608,7 +1608,7 @@ impl ViewStyle {
 
     /// `clipPath`: the shape everything the view draws is clipped to.
     #[inline]
-    pub fn clip_path(&self) -> Option<&ClipInset> {
+    pub fn clip_path(&self) -> Option<&ClipPath> {
         self.effects.as_deref().and_then(|e| e.clip_path.as_ref())
     }
 
@@ -2523,7 +2523,7 @@ style_keys! {
     Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
-    ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
+    ClipPath = "clipPath": View "string" "CSS's `clip-path`: everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four values, as `margin`) and rounds the corners (`round`, one to four radii in points). `\"polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)\"` joins points, each a horizontal and a vertical value, after an optional `nonzero,` or `evenodd,` fill rule. A value is a length, a percentage of the width or height, or a `calc()` of the two. `\"none\"` clips nothing. It transitions (`transitionProperty: \"clip-path\"`, or `all`) between two `inset()`s, or between two polygons with the same fill rule and number of points; any other change applies at once, as in CSS.",
     GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later, and as a matching glass material on Android 13 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26, macOS 27 and Android 13 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
     GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26, macOS 26 and Android 13 and later): the color the glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
@@ -2777,7 +2777,7 @@ pub enum PropertyValue {
     /// `backgroundImage`, `maskImage`.
     Gradients(Rc<[Gradient]>),
     /// `clipPath` (`None`: `none`).
-    ClipPath(Option<ClipInset>),
+    ClipPath(Option<ClipPath>),
     /// `filter`, `backdropFilter`, each with whether a `drop-shadow()`
     /// names its color.
     Filters(Rc<[(Filter, bool)]>),
@@ -2911,7 +2911,13 @@ impl std::hash::Hash for PropertyValue {
             V::TextAlign(a, b) => (a.as_ref().map(discriminant), b).hash(state),
             V::Shadows(l) => l.len().hash(state),
             V::Gradients(l) => l.len().hash(state),
-            V::ClipPath(c) => c.map(|c| (c.offsets, c.fractions, c.radii)).hash(state),
+            V::ClipPath(c) => match c {
+                None => {}
+                Some(ClipPath::Inset(c)) => (c.offsets, c.fractions, c.radii).hash(state),
+                Some(ClipPath::Polygon { fill_rule, points }) => {
+                    (discriminant(fill_rule), points).hash(state)
+                }
+            },
             V::Filters(l) => l.len().hash(state),
             V::GlassEffect(g) => (discriminant(&g.effect), g.interactive).hash(state),
             V::BlendMode(m) => discriminant(m).hash(state),
@@ -4315,7 +4321,7 @@ impl StyleKey {
             }),
             K::ClipPath => PropertyValue::ClipPath(match keyword(value)? {
                 None | Some("none") => None,
-                Some(s) => Some(css::clip_inset(s).ok_or(StyleError::InvalidValue)?),
+                Some(s) => Some(css::clip_path(s).ok_or(StyleError::InvalidValue)?),
             }),
             K::Filter => PropertyValue::Filters(match keyword(value)? {
                 None => Rc::from([]),
@@ -5146,7 +5152,7 @@ impl Style {
                 self.edit_effects(|e| e.mask_images = list);
             }
             (K::ClipPath, V::ClipPath(clip)) => {
-                let clip = *clip;
+                let clip = clip.clone();
                 self.edit_effects(|e| e.clip_path = clip);
             }
             (K::Filter, V::Filters(list)) => {
@@ -6995,11 +7001,22 @@ mod tests {
         let mut s = Style::default();
         s.set("backgroundClip", StyleValue::Str("text")).unwrap();
         assert!(s.view.effects.as_ref().unwrap().background_clip_text);
-        s.set("backgroundClip", StyleValue::Str("border-box")).unwrap();
-        assert!(s.view.effects.as_ref().is_none_or(|e| !e.background_clip_text));
+        s.set("backgroundClip", StyleValue::Str("border-box"))
+            .unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
         s.set("backgroundClip", StyleValue::Str("text")).unwrap();
         s.set("backgroundClip", StyleValue::Null).unwrap();
-        assert!(s.view.effects.as_ref().is_none_or(|e| !e.background_clip_text));
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
         assert!(s.set("backgroundClip", StyleValue::Str("padding")).is_err());
     }
 
@@ -7046,9 +7063,13 @@ mod tests {
         let clip = |v: &str| {
             let mut s = Style::default();
             s.set("clipPath", StyleValue::Str(v))
-                .map(|()| s.view.clip_path().copied())
+                .map(|()| match s.view.clip_path() {
+                    Some(ClipPath::Inset(inset)) => Some(*inset),
+                    None => None,
+                    other => panic!("not an inset: {other:?}"),
+                })
         };
-        let insets = |c: ClipInset| (c.offsets, c.fractions.map(|f| f.0), c.radii);
+        let insets = |c: crate::ClipInset| (c.offsets, c.fractions.map(|f| f.0), c.radii);
         // One to four edges as `margin` takes them, lengths and percentages.
         assert_eq!(
             insets(clip("inset(10px)").unwrap().unwrap()),
@@ -7117,8 +7138,94 @@ mod tests {
             "inset(1px",
             "inset(red)",
             "circle(10px)",
-            "polygon(0 0, 10px 0, 0 10px)",
+            "inset(calc(1px + ))",
+            "inset(calc(100% -8px))",
+            "inset(1px round calc(1px + 1px))",
             "url(#clip)",
+        ] {
+            assert_eq!(clip(bad), Err(StyleError::InvalidValue), "{bad}");
+        }
+    }
+
+    #[test]
+    fn clip_path_parses_css_polygons_and_calc() {
+        use crate::{canvas::FillRule, geometry::px};
+        let clip = |v: &str| {
+            let mut s = Style::default();
+            s.set("clipPath", StyleValue::Str(v))
+                .map(|()| s.view.clip_path().cloned().unwrap())
+        };
+        // Each point as (x points, x fraction, y points, y fraction).
+        let polygon = |v: &str| match clip(v).unwrap_or_else(|e| panic!("{v}: {e:?}")) {
+            ClipPath::Polygon { fill_rule, points } => {
+                let points: Vec<_> = points
+                    .iter()
+                    .map(|(f, o)| (o.x.0, f.x.0, o.y.0, f.y.0))
+                    .collect();
+                (fill_rule, points)
+            }
+            other => panic!("not a polygon: {other:?}"),
+        };
+        assert_eq!(
+            polygon("polygon(0 0, calc(100% - 16px) 0, 100% 1rem, 50% 8px)"),
+            (
+                FillRule::NonZero,
+                vec![
+                    (0.0, 0.0, 0.0, 0.0),
+                    (-16.0, 1.0, 0.0, 0.0),
+                    (0.0, 1.0, 16.0, 0.0),
+                    (0.0, 0.5, 8.0, 0.0),
+                ]
+            )
+        );
+        assert_eq!(polygon("polygon(nonzero, 1px 2px)").0, FillRule::NonZero);
+        assert_eq!(
+            polygon("polygon( evenodd , 1px 2px )"),
+            (FillRule::EvenOdd, vec![(1.0, 0.0, 2.0, 0.0)])
+        );
+        // `calc()` as CSS computes it.
+        for (calc, points, fraction) in [
+            ("calc(100% - 16px)", -16.0, 1.0),
+            ("calc( 16px + 50% )", 16.0, 0.5),
+            ("calc((100% - 2rem) / 2)", -16.0, 0.5),
+            ("calc(2 * 8px + 100%/4)", 16.0, 0.25),
+            ("calc(8px * (1 + 2))", 24.0, 0.0),
+            ("calc(100% - calc(4px + 4px) - -2px)", -6.0, 1.0),
+            ("calc(8px)", 8.0, 0.0),
+        ] {
+            let (_, p) = polygon(&format!("polygon({calc} 0)"));
+            assert_eq!(p, [(points, fraction, 0.0, 0.0)], "{calc}");
+        }
+        // `inset()` takes the same lengths.
+        let Ok(ClipPath::Inset(inset)) = clip("inset(calc(50% - 8px) 0 round 4px)") else {
+            panic!("no inset");
+        };
+        assert_eq!(inset.offsets.top, px(-8.0));
+        assert_eq!(inset.fractions.top.0, 0.5);
+        assert_eq!(inset.radii.top_left, px(4.0));
+        let deep = format!("polygon(calc({}1px{}) 0)", "(".repeat(99), ")".repeat(99));
+        for bad in [
+            "polygon()",
+            "polygon(evenodd)",
+            "polygon(evenodd 0 0, 1px 1px)",
+            "polygon(oddeven, 0 0)",
+            "polygon(0 0, 1px)",
+            "polygon(0 0 0)",
+            "polygon(0 0,)",
+            "polygon(0 0",
+            "polygon(0 0) extra",
+            "polygon(calc(100%-16px) 0)",
+            "polygon(calc(100% -16px) 0)",
+            "polygon(calc(100% - 16) 0)",
+            "polygon(calc(8px * 2px) 0)",
+            "polygon(calc(2 / 8px) 0)",
+            "polygon(calc(8px / 0) 0)",
+            "polygon(calc(8px +) 0)",
+            "polygon(calc(2) 0)",
+            "polygon(calc() 0)",
+            "polygon(calc(8px)) 0)",
+            "polygon(calc(8vw) 0)",
+            deep.as_str(),
         ] {
             assert_eq!(clip(bad), Err(StyleError::InvalidValue), "{bad}");
         }

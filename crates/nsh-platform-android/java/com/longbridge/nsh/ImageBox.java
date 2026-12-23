@@ -86,7 +86,8 @@ final class ImageBox extends View implements Node {
         invalidate();
     }
     String uri;
-    /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
+    /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size, {@link
+     * Images#NATURAL} for {@code center}). */
     int requestedPx;
     /** The cover box the pending load decodes for (both 0: none), as {@link Images#request} takes it. */
     int coverWidth, coverHeight;
@@ -157,6 +158,12 @@ final class ImageBox extends View implements Node {
     int placeholderCoverWidth, placeholderCoverHeight;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
+    /** The size the layout gave it, which a layout animation is still growing it to ({@link Mounter#sharpenImage}). */
+    int laidWidth, laidHeight;
+    /** The pending source load decodes the shown image again, larger ({@link Mounter#sharpenImage}). */
+    boolean sharpening;
+    /** The side the image was last decoded again at (0: it was not): decoded again only for a larger one. */
+    int sharpenedSide;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean imageSettled;
     /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
@@ -271,6 +278,11 @@ final class ImageBox extends View implements Node {
         fadeStart = SystemClock.uptimeMillis();
         if (hidden) expireHiddenFade();
         invalidate();
+    }
+
+    /** What is shown (an image or its placeholder), or null. */
+    Images.Image shown() {
+        return current;
     }
 
     /**

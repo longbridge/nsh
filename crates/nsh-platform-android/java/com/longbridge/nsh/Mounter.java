@@ -1030,7 +1030,7 @@ final class Mounter {
 
                     @Override
                     public void progress(long loaded, long total) {
-                        if (wants(id, Native.PROGRESS)) {
+                        if (!self[0].sharpening && wants(id, Native.PROGRESS)) {
                             eventMap(id, Native.PROGRESS, new String[] {"loaded", "total"},
                                     new Object[] {(double) loaded, (double) total});
                         }
@@ -1644,7 +1644,13 @@ final class Mounter {
             Box.place(v);
         }
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
-        if (v instanceof ImageBox) loadImage((ImageBox) v);
+        if (v instanceof ImageBox) {
+            ImageBox image = (ImageBox) v;
+            image.laidWidth = to[2] - to[0];
+            image.laidHeight = to[3] - to[1];
+            loadImage(image);
+            sharpenImage(image);
+        }
     }
 
     private Decor decor(View v) {
@@ -1685,14 +1691,21 @@ final class Mounter {
         boolean originYFraction = b.getInt() == 1;
         float originY = b.getFloat();
         boolean backfaceHidden = b.getInt() != 0;
-        // `clipPath`: whether there is one, then its offsets, fractions and
-        // radii (`encode.rs` `view_style`).
-        boolean hasClip = b.getInt() != 0;
-        float[] clip = new float[12];
-        for (int i = 0; i < 12; i++) clip[i] = b.getFloat();
-        for (int i = 0; i < 4; i++) {
-            clip[i] *= density;
-            clip[8 + i] *= density;
+        // `clipPath`: its kind, then its numbers (`encode.rs` `clip_path`),
+        // the lengths among them to pixels.
+        int clipKind = b.getInt();
+        float[] clip = null;
+        if (clipKind == Decor.CLIP_INSET) {
+            clip = new float[12];
+            for (int i = 0; i < 12; i++) clip[i] = b.getFloat();
+            for (int i = 0; i < 4; i++) {
+                clip[i] *= density;
+                clip[8 + i] *= density;
+            }
+        } else if (clipKind != 0) {
+            clip = new float[b.getInt() * 4];
+            for (int i = 0; i < clip.length; i++) clip[i] = b.getFloat();
+            for (int i = 0; i < clip.length / 2; i++) clip[i] *= density;
         }
         Effects fx = Effects.read(b, density);
         d.opacity = opacity;
@@ -1720,7 +1733,8 @@ final class Mounter {
             decor.originY = originYFraction ? originY : originY * density;
             decor.originYFraction = originYFraction;
             decor.backfaceHidden = backfaceHidden;
-            decor.clipPath = hasClip ? clip : null;
+            decor.clipPath = clip;
+            decor.clipKind = clipKind;
             if (!stacks.isEmpty() && decor.hidden != fx.hidden) bottomBarDirty = true;
             decor.hidden = fx.hidden;
             decor.boxShadows = fx.shadows;
@@ -1756,7 +1770,14 @@ final class Mounter {
         }
         if (v instanceof ImageBox) ((ImageBox) v).setTint(hasTint ? tint : 0);
         applyDynamic(v, d);
-        if (from != null) transition(v, id, decor, from, d, fx);
+        if (from != null) {
+            transition(v, id, decor, from, d, fx);
+        } else {
+            // One still running would write its shape's numbers under the
+            // kind of clip path just set.
+            ValueAnimator running = transitions.get(id);
+            if (running != null) running.cancel();
+        }
         if (keyframesChanged) keyframes(v, id, fx);
         Decor.owner(v).invalidate();
     }
@@ -1775,11 +1796,13 @@ final class Mounter {
         final float[] borderWidths = new float[4];
         /** The clip path on screen (mid-transition included), or null. */
         final float[] clipPath;
+        final int clipKind;
         final float opacity, tx, ty, sx, sy, rotate, skew;
 
         Snapshot(View v, Decor decor, Dynamic d) {
             fill = decor != null ? decor.fill : 0;
             clipPath = decor != null && decor.clipPath != null ? decor.clipPath.clone() : null;
+            clipKind = decor != null ? decor.clipKind : 0;
             if (decor != null) {
                 System.arraycopy(decor.borderColors, 0, borderColors, 0, 4);
                 System.arraycopy(decor.radii, 0, radii, 0, 4);
@@ -1827,10 +1850,12 @@ final class Mounter {
         final float[] widths = decor != null ? decor.borderWidths.clone() : new float[4];
         final int props = fx.transitionProps;
         boolean colors = (props & 1) != 0, opacity = (props & 2) != 0, transform = (props & 4) != 0, shape = (props & 16) != 0;
-        // The clip path moves edge by edge (`TransitionProps::CLIP_PATH`);
-        // to or from none it changes at once, as in CSS.
+        // The clip path moves edge by edge, or point by point
+        // (`TransitionProps::CLIP_PATH`); to or from none or another kind of
+        // shape it changes at once, as in CSS (`ClipPath::interpolates`).
         final float[] clipTo = decor != null ? decor.clipPath : null;
         final boolean clip = (props & 32) != 0 && clipTo != null && from.clipPath != null
+                && decor.clipKind == from.clipKind && clipTo.length == from.clipPath.length
                 && !java.util.Arrays.equals(clipTo, from.clipPath);
         final float[] clipNow = clip ? from.clipPath.clone() : null;
         ValueAnimator a = ValueAnimator.ofFloat(0, 1);
@@ -1856,8 +1881,10 @@ final class Mounter {
                     rippleMaskDirty(id);
                 }
                 if (clip) {
-                    for (int i = 0; i < 12; i++) clipNow[i] = from.clipPath[i] + (clipTo[i] - from.clipPath[i]) * t;
-                    for (int i = 8; i < 12; i++) clipNow[i] = Math.max(0, clipNow[i]);
+                    for (int i = 0; i < clipNow.length; i++) clipNow[i] = from.clipPath[i] + (clipTo[i] - from.clipPath[i]) * t;
+                    if (from.clipKind == Decor.CLIP_INSET) {
+                        for (int i = 8; i < 12; i++) clipNow[i] = Math.max(0, clipNow[i]);
+                    }
                     decor.clipPath = clipNow;
                 }
             }
@@ -3322,8 +3349,9 @@ final class Mounter {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
-        // A covering image decodes for its view's shape (`CoverDecode.side`), the other modes do not.
-        boolean sameDecode = (mode == 0) == (image.resizeMode == 0);
+        // A covering image decodes for its view's shape (`CoverDecode.side`), a centered one at its own size
+        // (`Images.NATURAL`), the other modes for the view's longer side.
+        boolean sameDecode = (mode == 0) == (image.resizeMode == 0) && (mode == 3) == (image.resizeMode == 3);
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
         boolean same = sameDecode
@@ -3388,6 +3416,8 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image, int maxPx) {
+        // `center` shows the image at its own size: decoded for the view's, it would shrink with the view.
+        if (image.resizeMode == 3) maxPx = Images.NATURAL;
         // A covering image fills its box, so it decodes for the box's shape, not just its longer side.
         Box.Frame f = Box.frame(image);
         boolean cover = image.resizeMode == 0 && maxPx > 0;
@@ -3427,6 +3457,43 @@ final class Mounter {
         }
     }
 
+    /**
+     * Decodes the image shown again once its view is laid out larger than it was decoded for (a thumbnail that
+     * opens, a Markdown image whose box grows once its size is known), as iOS does. The one shown stays until
+     * then, and the app hears of nothing: its image loaded already. A view that shrinks keeps the larger one.
+     */
+    private void sharpenImage(ImageBox image) {
+        Images.Image shown = image.shown();
+        if (shown == null || !image.imageShown || image.requestedPx != 0 || image.pixelSource) return;
+        // `center` shows the decoded pixels as they are, so its size would change.
+        if (image.resizeMode == 3) return;
+        int maxPx = Math.max(image.laidWidth, image.laidHeight);
+        boolean cover = image.resizeMode == 0;
+        int coverWidth = cover ? image.laidWidth : 0, coverHeight = cover ? image.laidHeight : 0;
+        int side = shown.vector ? maxPx : CoverDecode.side(maxPx, coverWidth, coverHeight, shown.width, shown.height);
+        if (side <= image.sharpenedSide || !shown.coarserThan(side)) return;
+        image.sharpenedSide = side;
+        image.sharpening = true;
+        image.requestedPx = maxPx;
+        image.coverWidth = coverWidth;
+        image.coverHeight = coverHeight;
+        Images.Image cached =
+                images.request(image.uri, maxPx, coverWidth, coverHeight, image.blurPx, false, image.callback);
+        if (cached == null) return;
+        image.requestedPx = 0;
+        image.sharpening = false;
+        sharpened(image, cached);
+    }
+
+    /**
+     * The shown image decoded again. One still smaller than asked for is all the decoder's budgets allow (a long
+     * SVG): it is not asked for again, and the very one shown is left alone, with its fade.
+     */
+    private static void sharpened(ImageBox image, Images.Image result) {
+        if (result != image.shown()) image.setImage(result, 0);
+        if (result.coarserThan(image.sharpenedSide)) image.sharpenedSide = Integer.MAX_VALUE;
+    }
+
     private void cancelImage(ImageBox image) {
         if (image.uri != null && image.requestedPx != 0) {
             images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx,
@@ -3437,17 +3504,23 @@ final class Mounter {
                     image.placeholderCoverHeight, 0, image.pixelPlaceholder, image.placeholderCallback);
         }
         image.requestedPx = 0;
+        image.sharpening = false;
+        image.sharpenedSide = 0;
         image.placeholderPx = 0;
         image.imageSettled = false;
         image.placeholderSettled = false;
     }
 
     private void imageDone(ImageBox image, Images.Image result, String error) {
+        boolean sharpened = image.sharpening;
         image.requestedPx = 0;
+        image.sharpening = false;
         image.imageSettled = true;
         int id = image.id;
         if (views.get(id) != image) return;
-        if (result != null) {
+        if (sharpened) {
+            if (result != null) sharpened(image, result);
+        } else if (result != null) {
             // React Native fades in images on Android (300 ms by default); the next frame of a pixel buffer stream,
             // which keeps the one shown until it arrives (`image`), replaces it without one.
             int fadeMs = image.imageShown ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs;
@@ -3460,6 +3533,8 @@ final class Mounter {
             if (wants(id, Native.ERROR)) event(id, Native.ERROR, error, 0, 0, 0);
             if (wants(id, Native.LOAD_END)) event(id, Native.LOAD_END);
         }
+        // It may have been laid out larger while it loaded.
+        sharpenImage(image);
     }
 
     private void placeholderDone(ImageBox image, Images.Image result) {

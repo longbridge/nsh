@@ -34,9 +34,10 @@
 //! tie). A point is clamped into the chosen text's frame before
 //! [`SelectionTexts::offset_at`].
 //!
-//! Words are runs of letters, digits, `_` and combining marks, runs of
-//! spaces, or single other characters: punctuation, an emoji, each CJK
-//! ideograph or kana (scripts written without spaces between words). A long
+//! Words are runs of letters, digits, `_` and combining marks, with the
+//! apostrophes inside them (`don't`), runs of spaces, or single other
+//! characters: punctuation, an emoji, each CJK ideograph or kana (scripts
+//! written without spaces between words). A long
 //! press on a touch screen selects a token, as the phones' own text views keep
 //! a link or an address whole: the punctuation of a hostname, URL, path or id
 //! between two words joins them into one (`demo-app.pages.dev`,
@@ -1867,12 +1868,23 @@ fn char_beside(
 /// one before it, over the spaces, punctuation and line breaks between: a
 /// run of letters, digits and `_`, or one ideograph or kana.
 fn word_step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPosition {
-    let is_word = |c: char| CharKind::of(c) == CharKind::Word;
+    let is_letter = |c: char| CharKind::of(c) == CharKind::Word;
+    // `c`, passed from `at` to `next`, is part of a word.
+    let is_word = |at: Walk, c: char, next: Walk| {
+        is_letter(c)
+            || is_apostrophe(c)
+                && at
+                    .beside(texts, !forward)
+                    .is_some_and(|(c, _)| is_letter(c))
+                && next
+                    .beside(texts, forward)
+                    .is_some_and(|(c, _)| is_letter(c))
+    };
     // The walk carries its byte index along, so each step costs the
     // character it passes, not a scan of the text from its start.
     let mut at = Walk::new(texts, pos);
     while let Some((c, next)) = at.beside(texts, forward) {
-        if is_word(c) || is_spaceless_script(c) {
+        if is_word(at, c, next) || is_spaceless_script(c) {
             break;
         }
         at = next;
@@ -1883,7 +1895,7 @@ fn word_step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> T
         return next.pos;
     }
     while let Some((c, next)) = at.beside(texts, forward) {
-        if !is_word(c) {
+        if !is_word(at, c, next) {
             break;
         }
         at = next;
@@ -2115,6 +2127,23 @@ impl CharKind {
     }
 }
 
+/// An apostrophe, typed or typographic: part of the word between two of its
+/// characters (`don't`, `l’eau`), a quotation mark elsewhere.
+fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '\u{2019}')
+}
+
+/// The kind of character `i` of `chars`: [`CharKind::of`] it, but an
+/// apostrophe inside a word is of the word.
+fn kind_at(chars: &[(u32, char)], i: usize) -> CharKind {
+    let letter = |c: Option<&(u32, char)>| c.is_some_and(|c| CharKind::of(c.1) == CharKind::Word);
+    if is_apostrophe(chars[i].1) && i > 0 && letter(chars.get(i - 1)) && letter(chars.get(i + 1)) {
+        CharKind::Word
+    } else {
+        CharKind::of(chars[i].1)
+    }
+}
+
 /// Characters of scripts written without spaces between words (CJK
 /// ideographs, kana): each one is a word, unless the platform's segmenter
 /// finds a longer one (`crate::words`).
@@ -2176,13 +2205,13 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
             return start..start + utf16_len(&text[word]);
         }
     }
-    let kind = CharKind::of(chars[index].1);
+    let kind = kind_at(&chars, index);
     let (mut first, mut last) = (index, index);
     if kind != CharKind::Single {
-        while first > 0 && CharKind::of(chars[first - 1].1) == kind {
+        while first > 0 && kind_at(&chars, first - 1) == kind {
             first -= 1;
         }
-        while last + 1 < chars.len() && CharKind::of(chars[last + 1].1) == kind {
+        while last + 1 < chars.len() && kind_at(&chars, last + 1) == kind {
             last += 1;
         }
     }
@@ -2234,7 +2263,7 @@ fn token_at(chars: &[(u32, char)], index: usize) -> Option<(usize, usize)> {
 
 /// `token_at`'s token, with the query's punctuation joining (`query`) or not.
 fn grow_token(chars: &[(u32, char)], index: usize, query: bool) -> Option<(usize, usize)> {
-    let word = |i: usize| CharKind::of(chars[i].1) == CharKind::Word;
+    let word = |i: usize| kind_at(chars, i) == CharKind::Word;
     let joiner = |i: usize| is_joiner(chars[i].1, query);
     let n = chars.len();
     // A word of the token to grow from.
@@ -2381,6 +2410,39 @@ mod tests {
         assert_eq!(handle_color(Color(0x2563_ebff)), Color(0x2563_ebff));
         // `selection:bg-transparent` (a code field drawing its own) hides them.
         assert_eq!(handle_color(Color(0x2563_eb00)), Color(0x2563_eb00));
+    }
+
+    /// An apostrophe between two letters is in the word, for a double click,
+    /// a long press and a step by words; one at a word's edge quotes it.
+    #[test]
+    fn an_apostrophe_inside_a_word_is_part_of_it() {
+        for text in ["I don't know", "I don\u{2019}t know"] {
+            for tokens in [false, true] {
+                for at in 2..7 {
+                    assert_eq!(word_range(text, at, tokens), 2..7, "{text} at {at}");
+                }
+            }
+            let texts = Fake(vec![(
+                text.to_owned(),
+                bounds(point(px(0.0), px(0.0)), size(px(100.0), px(20.0))),
+            )]);
+            let step = |at, forward| word_step(&texts, TextPosition::new(0, at), forward).offset;
+            for at in 1..7 {
+                assert_eq!(step(at, true), 7, "{text} from {at}");
+            }
+            for at in 3..8 {
+                assert_eq!(step(at, false), 2, "{text} back from {at}");
+            }
+        }
+        for tokens in [false, true] {
+            assert_eq!(word_range("'quoted' word", 1, tokens), 1..7);
+            assert_eq!(word_range("'quoted' word", 0, tokens), 0..1);
+            assert_eq!(word_range("'quoted' word", 7, tokens), 7..8);
+            assert_eq!(word_range("the dogs' bowl", 5, tokens), 4..8);
+            assert_eq!(word_range("''", 1, tokens), 1..2);
+        }
+        assert_eq!(word_range("rock'n'roll", 5, false), 0..11);
+        assert_eq!(word_range("mother-in-law's", 0, true), 0..15);
     }
 
     /// [`word_step`] as it was, finding each character from its text's
@@ -3147,7 +3209,7 @@ mod tests {
         assert_eq!(word_at("so -- then", "--", 0), "-");
         // Prose and CJK as before.
         assert_eq!(word_at("the quick brown fox", "quick", 2), "quick");
-        assert_eq!(word_at("it's here", "it", 0), "it");
+        assert_eq!(word_at("it's here", "it", 0), "it's");
         assert_eq!(word_at("中文demo-app.pages.dev。", "中", 0), "中");
         assert_eq!(
             word_at("中文demo-app.pages.dev。", "app", 0),
