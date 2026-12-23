@@ -1372,7 +1372,7 @@ fn default_port(scheme: &str) -> u16 {
 /// `URL.createObjectURL` writes it), when `url` is one. A blob's origin is
 /// its creator's: a browser only makes a blob URL in the origin of the
 /// document that made it, so checking the embedded origin checks the page.
-fn blob_origin(url: &str) -> Option<&str> {
+pub(crate) fn blob_origin(url: &str) -> Option<&str> {
     url.get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("blob:"))
         .then(|| &url[5..])

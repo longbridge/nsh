@@ -366,6 +366,10 @@ function rowTop(items: Block[], i: number): number {
 }
 
 /** A line of text in a preview: a bar of the text's color. */
+/** The rounded ends of a run of inline code, drawn beside its text. */
+const CodeStart = () => <View class="w-1 h-[16.5px] translate-y-[3.5px] bg-muted rounded-l" />;
+const CodeEnd = () => <View class="w-1 h-[16.5px] translate-y-[3.5px] bg-muted rounded-r" />;
+
 function Bar(props: { width: number; height?: number; strong?: boolean }) {
   return <View style={{ width: props.width, height: props.height ?? 6, borderRadius: 3, backgroundColor: alpha(colors.text, props.strong ? 0.55 : 0.18) }} />;
 }
@@ -741,8 +745,8 @@ export function BlockEditorDemo() {
     editor.setDecorations(
       "codePads",
       markRuns(editor.doc as DocNode, "code").flatMap((run) => [
-        { from: run.from, kind: "widget" as const, side: -1, spec: { class: "w-1 h-[16.5px] translate-y-[3.5px] bg-muted rounded-l" } },
-        { from: run.to, kind: "widget" as const, side: 1, spec: { class: "w-1 h-[16.5px] translate-y-[3.5px] bg-muted rounded-r" } },
+        { from: run.from, kind: "view" as const, side: -1, view: CodeStart, spec: { key: "start" } },
+        { from: run.to, kind: "view" as const, side: 1, view: CodeEnd, spec: { key: "end" } },
       ]),
     );
   padCode();

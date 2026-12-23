@@ -232,6 +232,8 @@ The page's own subresources (its scripts, images, XHRs) are the web content's bu
 `about:blank` and inline HTML (`html`) need only web views to be granted at all: `"webview": { "hosts": [] }`
 allows them without allowing any remote page. A `baseUrl` gives inline HTML that URL's origin in the native
 web views, so the base URL needs the grant a page there would: its host in `hosts`.
+Pages of a URL scheme the app serves itself need no host either: a web view may show those of the scheme your app
+[opened in it](./web-view-and-video.md#pages-the-app-ships).
 
 A page may show and download a `blob:` URL it made (`URL.createObjectURL`, a `<a download>` link): a blob URL
 embeds the origin of the document that made it, so it is allowed when that origin is a host in `hosts`, and a

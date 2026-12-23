@@ -123,7 +123,10 @@
   the image and the `objectPosition` style (`ObjectPosition`, CSS's `object-position`, parsed by
   `css::object_position`; `object-top`, ... set it) places it, both computed by one function, `ResizeMode::fit`
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
-  `scale-down`, on every platform). iOS and Android decode a `Center` image at its own size, not its view's. The
+  `scale-down`, on every platform). Natural size here is in points: the source's declared `ImageSource::size`,
+  an SVG's intrinsic points, or a bitmap's source pixels over its file-name density (`@2x` is half), not the
+  decoded raster's pixels over the screen scale (iOS `DecodedImage::natural_points`, macOS `image::natural`).
+  iOS and Android decode a `Center` image at its own size, not its view's. The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
   sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
   `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's
@@ -132,6 +135,9 @@
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).
+- **Natural size on Android** (`ImageFit.naturalPoints`), for `none` and `scale-down`: in points, the size the source declares
+  (`ImageSource::size`), an SVG's own, or the source's pixels before it was decoded smaller over the density in its file name; never
+  over the screen's. The image and its placeholder each carry their own (`Mounter`'s `IMAGE`).
 - **Disk cache** (`nsh_core::image::DiskCache`, `image/cache.rs`): the encoded bytes of every `http(s)://` image (views,
   canvases, `getSize` / `prefetch`) are kept on disk on every native backend, so an app reopened shows what it showed
   without a download, and offline. One implementation in the core; each loader keeps its own networking and routes a

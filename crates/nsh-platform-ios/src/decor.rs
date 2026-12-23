@@ -83,6 +83,9 @@ pub(crate) struct Decor {
     rendering: ImageRendering,
     /// The image, kept to switch between plain and tinted display.
     contents: Option<(Retained<CGImage>, CGFloat)>,
+    /// Its natural size in points (the source's, not the decoded raster's
+    /// pixels over the screen scale), for `none` and `scale-down`.
+    natural: (f32, f32),
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
@@ -177,11 +180,12 @@ impl Decor {
         self.sized
     }
 
-    /// Shows `image` (fading in over `fade` seconds); an animated image
-    /// plays its frames, forever.
-    pub(crate) fn set_image(&mut self, image: Option<&UIImage>, fade: f64) {
+    /// Shows `image` with its natural size in points (fading in over `fade`
+    /// seconds); an animated image plays its frames, forever.
+    pub(crate) fn set_image(&mut self, image: Option<(&UIImage, (f32, f32))>, fade: f64) {
+        self.natural = image.map_or((0.0, 0.0), |(_, natural)| natural);
         // SAFETY: plain getters on a valid image.
-        self.contents = image.and_then(|i| unsafe { i.CGImage().map(|cg| (cg, i.scale())) });
+        self.contents = image.and_then(|(i, _)| unsafe { i.CGImage().map(|cg| (cg, i.scale())) });
         let Some(layer) = self.picture.clone() else {
             return;
         };
@@ -200,7 +204,7 @@ impl Decor {
         }
         quiet(|| self.fit_contents());
         // SAFETY: plain getters on a valid image.
-        let frames = image.and_then(|i| unsafe { i.images().map(|f| (f, i.duration())) });
+        let frames = image.and_then(|(i, _)| unsafe { i.images().map(|f| (f, i.duration())) });
         if let Some((frames, duration)) = frames.filter(|(f, _)| f.count() > 1)
             && self.tint.is_none()
         {
@@ -256,6 +260,12 @@ impl Decor {
         self.mode
     }
 
+    /// The frame the picture layer sits at, for tests.
+    #[cfg(test)]
+    pub(crate) fn picture_frame(&self) -> CGRect {
+        self.picture.as_ref().map_or(CGRect::ZERO, |p| p.frame())
+    }
+
     /// How an image view fits its image (`objectFit`), where it places
     /// it (`objectPosition`) and how it scales its pixels (`imageRendering`).
     pub(crate) fn set_fit(
@@ -280,14 +290,7 @@ impl Decor {
             return;
         };
         let bounds = layer.bounds().size;
-        let natural = self.contents.as_ref().map_or((0.0, 0.0), |(cg, scale)| {
-            let scale = scale.max(0.01);
-            (
-                (CGImage::width(Some(cg)) as CGFloat / scale) as f32,
-                (CGImage::height(Some(cg)) as CGFloat / scale) as f32,
-            )
-        });
-        let natural = size(px(natural.0), px(natural.1));
+        let natural = size(px(self.natural.0), px(self.natural.1));
         let bounds = size(px(bounds.width as f32), px(bounds.height as f32));
         let fitted = self.mode.fit(natural, bounds, self.position);
         let frame = CGRect::new(

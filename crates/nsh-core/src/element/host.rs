@@ -1908,7 +1908,9 @@ impl WebView {
     /// ([`WebResourceRequest::respond`](crate::web_resource::WebResourceRequest::respond)),
     /// now or later and from any thread, and the web engine loads them as
     /// it loads any subresource, with no `data:` URL or script in between
-    /// (iOS and macOS, Linux, Windows). The platform calls `handler` on its main
+    /// (iOS and macOS, Linux, Windows). A page of the scheme that the app
+    /// itself shows (`web_view("app-assets://app/")`, or as a base URL)
+    /// needs no `webview.hosts` entry. The platform calls `handler` on its main
     /// thread, so it returns at once and leaves slow work to a thread of
     /// its own. Several schemes are several calls; one called again
     /// replaces its handler. `scheme` is a letter followed by letters,

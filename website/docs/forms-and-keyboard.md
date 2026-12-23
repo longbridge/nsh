@@ -584,6 +584,10 @@ ref's `insertText` (Rust `insert_text`) puts the text it allows in place of the 
 `maxLength` and the line rules apply, `onChange` reports it, and on Linux, Windows and the web it is one step of the input's
 undo history, so Ctrl+Z takes it out again. A new `value` replaces the text instead.
 
+On macOS, an input that lost the focus takes the text too, over the selection it had, and stays unfocused. A menu or a
+button can therefore insert into the field the user was editing. A single-line input keeps an undo history only while
+it has the focus, so an insertion made without it cannot be undone there.
+
 `insertText` inserts text on iOS, macOS, Linux, Windows, Android, the web and in headless tests (`nsh test`); on
 GPUI it does nothing yet and logs a warning, so use it on supported targets. Use it with
 `pasteBehavior="report"`: with `"insert"`, the default, the input has inserted the paste already and `insertText`

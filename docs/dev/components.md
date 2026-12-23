@@ -899,11 +899,14 @@ forgotten.
 A view JS made (`<Chip>` in TSX) is made when its host is first in the root's tree, so it is under the view that
 placed it: it adopts the owner of the nearest component above it (where that one places its JS children, else its
 own owner), and `use_context` and failures reach that far (`owner_above`, `adopt`). Until then it waits
-(`components.waiting`). Its view also goes with the view of that component above, whatever order JS releases
-their nodes in, so it never runs on once the context it read is gone. When JS keeps the component and places it
-again (`{frame(height(), content)}`, a new `TitleBar` around the same content), its view is made again there on the
-same node: it has its props and reads the context of its new place, and state of its own starts over. A component a Rust view passes as a nested component's content, its children (`tabs().child(tab())`) or a slot's
-fill (`submenu().trigger(label())`), directly or inside plain views of that content
+(`components.waiting`). Its view also goes with the view of the nearest component above that provides it something
+(`Above::keeper`), whatever order JS releases their nodes in, so it never runs on once the context it read is gone. When
+JS keeps the component and places it again, its view is made again there on the same node: it has its props and reads
+the context of its new place, and state of its own starts over. A component that provides nothing (a `TitleBar`) does
+not end what JS placed in it: with `{frame(height(), content)}`, a new `TitleBar` around the same content, the views in
+the content go on with their state (an open popup), unless they see another context in the new place
+(`note_displaced_views`); then they are made again too. A component a Rust view passes as a nested component's
+content, its children (`tabs().child(tab())`) or a slot's fill (`submenu().trigger(label())`), directly or inside plain views of that content
 (`tabs().child(view().child(tab()))`), joins that host as JS children and JS slot content do (`Instance::joined`)
 and waits the same way, so it reads the context of the view that places it, not only its maker's. Only the context
 moves: its lifetime stays the run that made it, and its view goes with that run. A Rust component element also
@@ -1038,7 +1041,8 @@ what changed.
   so the list's own are left out). Each cell is then the placing component's row wrapper (`Inner::Row`) around a
   node showing the row (`Inner::VirtualRow`), so each part's handlers run with its own component.
 - Lazy children (`#[prop(lazy)] children: Children`, a sheet's: fresh content on each opening): the JS face makes the app's children only while the
-  view places them, under a `cond` on a signal; the core tells it in its events (`JsEvent::Children`, `true` /
+  view places them, under a `cond` on a signal that reads the children's getter tracked (`cond_prop`; one memo on the web), so an open
+  component's lone child expression (`{items().map(..)}`) is read again as what it reads changes; the core tells it in its events (`JsEvent::Children`, `true` /
   `false`) when the view starts or stops placing them (`ComponentSpec::lazy_children`), so they are made again on each
   opening and released after. Until they are made, `Children::is_empty()` is true. The content a Rust view passes
   such a component (`drawer().child(..)`) is lazy the same way: the core keeps it in a region of a signal it

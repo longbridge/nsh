@@ -119,6 +119,13 @@ export function createReactive(invoke, live, values) {
     }
   };
   const memoize = value => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
+  // A memo of `props.children`, made under the owner that set a context for
+  // them (`children_memo` in nsh-js). Tracked: a lone child's getter holds
+  // the app's expression as written (`{items().map(..)}`), with no effect of
+  // its own. That owner does not run again, which would set the context
+  // again on top of itself. A function among the children gets a memo here,
+  // so that it runs under the context too, however late it is called.
+  const readChildren = props => computed(() => memoize(props.children));
   const context = defaultValue => {
     const key = {}, fallback = { value: defaultValue };
     const read = () => call(112, key, fallback.value);
@@ -128,9 +135,7 @@ export function createReactive(invoke, live, values) {
       return root(dispose => {
         if (parent) runWithOwner(parent, () => cleanup(dispose));
         call(113, key, props.value);
-        // Functions among the children (a `.map()` beside an element)
-        // run later; memoize them here so they keep this provider.
-        return untracked(() => memoize(props.children));
+        return readChildren(props);
       });
     };
     return read;
@@ -144,7 +149,7 @@ export function createReactive(invoke, live, values) {
       if (state) return untracked(() => typeof props.fallback === "function" ? props.fallback(state[0], () => failed.set(undefined)) : props.fallback);
       return computed(() => {
         call(113, boundaryKey, failed);
-        return untracked(() => memoize(props.children));
+        return readChildren(props);
       });
     });
   };
@@ -171,7 +176,7 @@ export function createReactive(invoke, live, values) {
     const count = signal(0);
     const view = computed(() => {
       call(113, loadingKey, count);
-      return untracked(() => memoize(props.children));
+      return readChildren(props);
     });
     // Built now, hidden, so their resources start loading.
     untracked(view);

@@ -2,7 +2,7 @@
 // it: each new height makes a new `TitleBar` (or `View`, `RadioGroup`)
 // around the same content (#7518).
 import { mount, signal, Text, View } from "nsh";
-import { Button, Radio, RadioGroup, TitleBar } from "nsh/base";
+import { Button, Popover, Radio, RadioGroup, TitleBar } from "nsh/base";
 
 function Frame(props: { kind: "bar" | "view" }) {
   const height = signal(44);
@@ -55,10 +55,25 @@ function Group() {
   );
 }
 
+/** A popover that holds its own open state, in a bar its content resizes. */
+function Details() {
+  const height = signal(44);
+  const content = (
+    <Popover trigger={<View testID="details" style={{ width: 60, height: 28 }}><Text>Details</Text></View>}>
+      <View testID="taller" onPress={() => height.set(height() + 8)}>
+        <Text>{`Panel at ${height()}`}</Text>
+      </View>
+    </Popover>
+  );
+  const bar = (style: { height: number }) => <TitleBar style={style}>{content}</TitleBar>;
+  return <View>{bar({ height: height() })}</View>;
+}
+
 mount(() => (
   <View>
     <Frame kind="bar" />
     <Frame kind="view" />
     <Group />
+    <Details />
   </View>
 ));

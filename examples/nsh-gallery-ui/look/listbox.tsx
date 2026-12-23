@@ -126,8 +126,8 @@ export interface PickerLookOptions {
 /**
  * A select's or date picker's trigger (spread it on the trigger's view): a
  * row as high as a text field, on the field's well (`kind: "field"`) or the
- * raised finish (`outline`), its edge stronger under the pointer and while
- * the list is open, the danger tone while invalid (each after the finish,
+ * raised finish (`outline`), its edge stronger while the list is open
+ * (the pointer leaves it as it is), the danger tone while invalid (each after the finish,
  * which has an edge of its own), the fields' focus edge while it has the
  * keys, sunk to 70% while pressed, 50% while disabled.
  */
@@ -161,12 +161,8 @@ export function pickerLook(o?: PickerLookOptions) {
         ...read(o?.style),
       };
     },
-    get hoverStyle(): ViewStyle | undefined {
-      return read(o?.disabled) || invalid() ? undefined : { borderColor: colors.faint };
-    },
     activeStyle: { opacity: 0.7 } as ViewStyle,
-    // The border with the outline, which not every platform draws over it; `focus-visible` is above `hover` in the
-    // states' order. Only for the keyboard: a click's focus, and the focus a closing list gives back, draw nothing.
+    // The border with the outline, which not every platform draws over it. Only for the keyboard: a click's focus, and the focus a closing list gives back, draw nothing.
     get focusVisibleStyle(): ViewStyle {
       const tone = invalid() ? colors.danger : colors.accent;
       return terminal ? { borderColor: tone } : { borderColor: tone, outlineColor: tone };
@@ -403,7 +399,7 @@ export function comboboxLook(open: Live<boolean>, o?: ComboboxLookOptions) {
     },
     // The edge's states are classes, the fields' (`edgeClass`): the focus edge over the hover's.
     get class(): string {
-      return edgeClass({ rest: read(open) ? "border-faint" : "border-input", hover: "border-faint" });
+      return edgeClass({ rest: read(open) ? "border-faint" : "border-input" });
     },
     get inputClass(): string {
       return `${pointer ? "text-sm" : "text-base"} text-foreground ${read(o?.filled) ? "placeholder:text-foreground" : "placeholder:text-muted-foreground"}`;

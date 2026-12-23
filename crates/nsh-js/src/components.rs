@@ -1434,8 +1434,10 @@ fn render_component(
     if spec.takes_children() && has(cx, props, "children") {
         let reader = Owned(cx, dom::prop_reader(cx, props, "children"));
         let children = match &lazy {
+            // Read tracked, as the memo below reads them: a lone child's
+            // expression (`{items().map(..)}`) has no effect of its own.
             Some(shown) => {
-                let c = Owned(cx, dom::cond_value(cx, shown.1, reader.1));
+                let c = Owned(cx, dom::cond_prop(cx, shown.1, reader.1));
                 // SAFETY: a live value.
                 if unsafe { qjs::JS_IsException(c.1) } {
                     return Err(c.take());
