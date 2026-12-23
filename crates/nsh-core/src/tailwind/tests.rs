@@ -3932,3 +3932,45 @@ fn non_positive_aspect_ratios_are_rejected() {
     );
     assert_eq!(style.layout.aspect_ratio, Some(16.0 / 9.0));
 }
+
+#[test]
+fn arbitrary_aspect_accepts_decimal_ratios_and_rejects_invalid_ones() {
+    let theme = Theme::default();
+    for (class, expected) in [
+        ("aspect-[2.39/1]", 2.39_f32),
+        ("aspect-[1.85/1]", 1.85_f32),
+        ("aspect-[2.39_/_1]", 2.39_f32),
+        ("aspect-[16/9.5]", 16.0_f32 / 9.5_f32),
+        ("aspect-[4.5/3]", 1.5_f32),
+        ("aspect-[.5/.25]", 2.0_f32),
+        ("aspect-[4/3]", 4.0_f32 / 3.0_f32),
+    ] {
+        let got = styled_in(&theme, class)
+            .layout
+            .aspect_ratio
+            .unwrap_or_else(|| panic!("{class} should set aspect_ratio"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{class}: expected {expected}, got {got}"
+        );
+    }
+
+    for invalid in [
+        "aspect-[0/1]",
+        "aspect-[1/0]",
+        "aspect-[-2.39/1]",
+        "aspect-[2.39/-1]",
+        "aspect-[0.0/1]",
+        "aspect-[1/0.0]",
+        "aspect-[1e38/1e-38]",
+        "aspect-[1e-38/1e38]",
+        "aspect-[2.39/1/2]",
+        "aspect-[2_3/1]",
+    ] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            &[Box::from(invalid)],
+            "{invalid} should be rejected as unknown"
+        );
+    }
+}

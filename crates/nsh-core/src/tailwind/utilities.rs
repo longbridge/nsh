@@ -983,6 +983,17 @@ fn fraction(v: &str) -> Option<f32> {
     (b > 0.0).then(|| a / b)
 }
 
+/// A CSS `<ratio>` (`2.39/1`, `4 / 3`, `16/9.5`): two positive finite numbers
+/// separated by `/`.
+fn arbitrary_ratio(v: &str) -> Option<f32> {
+    let (a, b) = v.split_once('/')?;
+    let a = css::number(a.trim())?;
+    let b = css::number(b.trim())?;
+    (a > 0.0 && b > 0.0)
+        .then(|| a / b)
+        .filter(|r| r.is_finite() && *r > 0.0)
+}
+
 /// A ring's width or offset in brackets, with or without its hint
 /// (`[3px]`, `[length:3px]`).
 fn ring_length(theme: &Theme, value: &str) -> Option<f32> {
@@ -2422,7 +2433,7 @@ static PREFIXES: &[(&str, Handler)] = &[
         let r = match t.aspect.get(v) {
             Some(r) => *r,
             None => match arbitrary(v) {
-                Some(a) => fraction(&a.replace(' ', "")).or_else(|| arbitrary_num(&a))?,
+                Some(a) => arbitrary_ratio(&a).or_else(|| arbitrary_num(&a))?,
                 None => fraction(v)?,
             },
         };
