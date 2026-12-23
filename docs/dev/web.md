@@ -798,6 +798,11 @@ A run whose line is taller or shorter than its font (a line height the text sets
 gets a `line-height` of its line and moves up by the half-leading the DOM adds (`Player.placeRun`, measured per font
 and height on the metrics probe, `lineBaseline`, as the browser snaps it), so its baseline stays where layout put it
 and a selection highlights the whole line, as on a browser's own text, not the font's height.
+CSS `text-align` has nothing to act on there, so `textAlign: "justify"` is laid out in Rust: a line that wrapped and does
+not end in an ellipsis spreads the width it leaves evenly over its spaces (`spread_per_space`), and its runs take that as
+CSS `word-spacing` (`Run::word_spacing`), which the caret's measurements and the canvas picture of a page set too. The
+last line of a paragraph, a line without spaces (Chinese and Japanese) and a line with a tab, whose stops `word-spacing`
+would move, stay at the start. An input field's text is never spread.
 
 ## Styles as classes
 

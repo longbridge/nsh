@@ -1573,11 +1573,12 @@ function measureBatch(cx, styles, texts, styleIndices, out) {
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
  * range queries keep shaping and bidi ordering exactly as the DOM draws them.
  * Only the first hit test of a layout pays for these measurements. */
-function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal", rtl = false) {
+function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal", rtl = false, wordSpacing = 0) {
   measureDrawnText(font, numeric || "normal", text, features);
   measureSpan.style.direction = rtl ? "rtl" : "ltr";
   measureSpan.style.unicodeBidi = rtl ? "bidi-override" : "normal";
   measureSpan.style.letterSpacing = `${spacing}px`;
+  measureSpan.style.wordSpacing = `${wordSpacing}px`;
   const origin = measureSpan.getBoundingClientRect().left;
   const node = measureSpan.firstChild;
   const range = document.createRange();
@@ -1589,6 +1590,7 @@ function textClusterBoxes(font, numeric, spacing, text, ranges, features = "norm
   });
   measureSpan.style.direction = "ltr";
   measureSpan.style.unicodeBidi = "normal";
+  measureSpan.style.wordSpacing = "normal";
   measureSpanFont = "";
   return boxes;
 }
@@ -1953,10 +1955,10 @@ class Player {
             }
           }
         },
-        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, tp, tl, rp, op, count, rtl) => {
+        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, wordSpacing, tp, tl, rp, op, count, rtl) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
-          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el), rtl);
+          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el), rtl, wordSpacing);
           // DOM layout cannot grow wasm memory, so this view stays valid.
           const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
@@ -2790,9 +2792,10 @@ class Player {
    * line's layout): a run in a line taller or shorter than its font
    * (`height`, a line height the text sets) gets a line box that tall
    * around the same baseline, so a selection highlights the whole line as
-   * on a browser's own text, not the font's height.
+   * on a browser's own text, not the font's height. `spread` is what a
+   * justified line adds to each of its spaces.
    */
-  placeRun(span, name, left, top, height) {
+  placeRun(span, name, left, top, height, spread) {
     let lead = 0;
     const font = height ? runFont(name) : null;
     const baseline = font ? this.lineBaseline(font, height) : null;
@@ -2803,6 +2806,8 @@ class Player {
     if (span.style.left !== x) span.style.left = x;
     if (span.style.top !== y) span.style.top = y;
     if (span.style.lineHeight !== line) span.style.lineHeight = line;
+    const spacing = spread ? `${spread}px` : "";
+    if (span.style.wordSpacing !== spacing) span.style.wordSpacing = spacing;
     // Where its glyphs' top is in its box (a snapshot draws them there).
     if (lead) span._lead = lead;
     else delete span._lead;
@@ -4507,13 +4512,13 @@ class Player {
       el.insertBefore(span, before ?? null);
       spans.push(span);
     }
-    runs.forEach(([x, y, text, style, start, , after, height, rtl], i) => {
+    runs.forEach(([x, y, text, style, start, , after, height, rtl, spread], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
       const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       if (span.className !== className) span.className = className;
       span._styleClass = name || null;
-      this.placeRun(span, name, cx + x, cy + y, height);
+      this.placeRun(span, name, cx + x, cy + y, height, spread);
       if (span.firstChild.data !== text) span.firstChild.data = text;
       span._start = start;
       span._run = i;
@@ -4569,12 +4574,12 @@ class Player {
     // of its `focus:` state, new characters): its new element takes it.
     const active = document.activeElement;
     const focused = active?._link && el.contains(active) ? active._link.node : null;
-    runs.forEach(([x, y, text, style, start, parts, after, height, rtl], i) => {
+    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
       span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       span._styleClass = name || null;
-      this.placeRun(span, name, cx + x, cy + y, height);
+      this.placeRun(span, name, cx + x, cy + y, height, spread);
       fillRun(span, text, parts, spans);
       // Where its characters are in the text (UTF-16, as JS strings).
       span._start = start;
@@ -6545,6 +6550,8 @@ class Player {
         cx.fillStyle = cs.color;
         cx.textBaseline = "alphabetic";
         const text = child.textContent;
+        // The spaces of a justified line, as wide as on the page.
+        cx.wordSpacing = child.style.wordSpacing || "0px";
         const m = cx.measureText(text);
         // Its glyphs sit `_lead` below its top in a line box of its line's height.
         cx.fillText(text, x, y + (child._lead ?? 0) + (m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent));
