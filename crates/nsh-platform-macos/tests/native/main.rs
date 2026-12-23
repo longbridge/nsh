@@ -186,6 +186,8 @@ mod shader_content;
 mod shake_input;
 #[cfg(target_os = "macos")]
 mod shrunk_scroll;
+#[cfg(target_os = "macos")]
+mod stale_text_overflow;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod sticky_lookup;
 #[cfg(target_os = "macos")]
@@ -534,6 +536,8 @@ fn main() {
                 tooltip_panel_reuse::run();
             } else if std::env::var_os("NSH_WINDOW_BACKDROP_CHECK_ONLY").is_some() {
                 window_backdrop::run();
+            } else if std::env::var_os("NSH_STALE_TEXT_OVERFLOW_CHECK_ONLY").is_some() {
+                stale_text_overflow::run();
             } else if std::env::var_os("NSH_WINDOW_CAPTURE_CHECK_ONLY").is_some() {
                 window_capture::run();
             } else {
@@ -563,6 +567,7 @@ fn main() {
                 canvas_tiles::run();
                 mask_corners::run();
                 text_clip::run();
+                stale_text_overflow::run();
                 menu_labels::run();
                 menu_lifetime::run();
                 popup_menu_dispatch::run();
