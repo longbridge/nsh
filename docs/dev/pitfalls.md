@@ -1051,6 +1051,9 @@ Things that were found the hard way. Read the section of the area you change bef
   draws the glyphs hinted with the baseline on the pixel grid, a pixel or so beyond. A view with text (or a text field)
   adds a clear node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
   that (`ViewState::draw_overhang`).
+- **Glyphs reach past their text's frame**: with a `lineHeight` shorter than the font, in a taller fallback font, or in a
+  frame that rounding made a pixel shorter than the text. A browser draws them, so `text::vertical_overflow` widens the
+  view's clip and damage by as much; lines past the frame of a box too short for its text are still cut.
 - **WebKitGTK hands back keys a page did not use, except arrows**: `PageClientImpl::doneWithKeyEvent` puts unused key
   presses back into GTK (so the window's bubble-phase controllers see Escape), but always keeps arrow keys, so Alt+Left
   never reaches the window from a focused page. `native/web.rs` takes the history keys in a capture-phase controller on
