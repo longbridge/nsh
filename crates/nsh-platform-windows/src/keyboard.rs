@@ -590,6 +590,25 @@ pub(crate) fn focus_pointer(surface: &std::rc::Rc<Surface>, view: &NshView) {
     }
 }
 
+/// Whether `window`'s keyboard focus announcement is deferred until `WM_SETFOCUS`.
+pub(crate) fn is_activation_deferred(surface: &Surface, window: NodeId) -> bool {
+    surface
+        .keyboard
+        .pending_activation
+        .borrow()
+        .contains(&window)
+}
+
+#[cfg(test)]
+pub(crate) fn set_activation_deferred_for_test(surface: &Surface, window: NodeId, deferred: bool) {
+    let mut pending = surface.keyboard.pending_activation.borrow_mut();
+    if deferred {
+        pending.insert(window);
+    } else {
+        pending.remove(&window);
+    }
+}
+
 /// Completes deferred UIA announcement and hosted child focus for `window`
 /// once it is active and no dialog covers it.
 pub(crate) fn complete_activation(surface: &std::rc::Rc<Surface>, window: NodeId) {

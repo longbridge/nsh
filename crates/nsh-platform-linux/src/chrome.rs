@@ -1108,7 +1108,7 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
             }
         });
     });
-    menu.popup();
+    crate::key_focus::popup_menu(&menu);
 }
 
 /// An item was chosen: the platform carries out its role, the app hears

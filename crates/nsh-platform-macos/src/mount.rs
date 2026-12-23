@@ -52,6 +52,9 @@ pub(crate) struct Mounter {
     /// The views the batch being applied deletes
     /// ([`Mounter::begin_batch`]).
     deleting: FxHashSet<NodeId>,
+    /// The views the batch being applied removed and has not put back: one
+    /// JS still refers to is deleted later.
+    removed: FxHashSet<NodeId>,
     /// A batch is being applied: [`Mounter::draw_when_shown`] keeps its
     /// views in `drawn` for [`Mounter::end_batch`].
     batching: Cell<bool>,
@@ -148,6 +151,7 @@ impl Mounter {
             sights: RefCell::default(),
             planned_sights: RefCell::default(),
             deleting: FxHashSet::default(),
+            removed: FxHashSet::default(),
             batching: Cell::new(false),
             drawn: RefCell::default(),
             released: Rc::default(),
@@ -393,6 +397,20 @@ impl Mounter {
         self.views.get(&view.state().id) == Some(view)
     }
 
+    /// Whether the batch being applied removed or deleted `view` or a view
+    /// around it, though its removal may still animate.
+    fn taken_out(&self, view: &NshView) -> bool {
+        let mut at = Some(view.clone());
+        while let Some(view) = at {
+            let id = view.id();
+            if self.deleting.contains(&id) || self.removed.contains(&id) {
+                return true;
+            }
+            at = view.parent_view();
+        }
+        false
+    }
+
     /// A batch is about to be applied: notes what it deletes, so a
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
@@ -436,7 +454,14 @@ impl Mounter {
                             !crate::decor::boxable_style(style)
                         },
                     ),
-                    MountItem::Events { id, events } => (id, *events != Default::default()),
+                    MountItem::Events { id, events } => (
+                        id,
+                        if texts.contains(id) {
+                            !crate::view::leaf_events(*events)
+                        } else {
+                            *events != Default::default()
+                        },
+                    ),
                     MountItem::TrackStates { id, states } => (id, *states != 0),
                     MountItem::Shader { id, layer } => (id, layer.is_some()),
                     MountItem::GpuView { id, source } => (id, source.is_some()),
@@ -514,7 +539,6 @@ impl Mounter {
         self.show_moved(rasters);
         self.draw_shown();
         crate::view::compact_gone_leaves();
-        self.deleting.clear();
         self.layout_animation = None;
         self.frame_content = None;
         self.stale_values.clear();
@@ -522,7 +546,16 @@ impl Mounter {
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
         crate::input::content_moved(surface, None);
-        crate::selectable_view::end_batch(surface, self.selection_dirty.replace(false));
+        // The views the batch took out live on, until `release_later` frees
+        // them or JS lets go of them: a selection in one ends here, or it
+        // could still be copied.
+        if self.selection_dirty.replace(false) {
+            let gone = |view: &NshView| self.taken_out(view);
+            crate::text::end_batch(surface, gone);
+            crate::selectable_view::end_batch(surface, gone);
+        }
+        self.deleting.clear();
+        self.removed.clear();
         release_later(surface, &self.released);
     }
 
@@ -611,6 +644,9 @@ impl Mounter {
                 before,
             } => {
                 let parent_id = *parent;
+                if !self.removed.is_empty() {
+                    self.removed.remove(child);
+                }
                 let (Some(parent), Some(child)) = (self.get(parent_id), self.get(*child)) else {
                     return;
                 };
@@ -656,6 +692,7 @@ impl Mounter {
                 }
             }
             MountItem::Remove { id } => {
+                self.removed.insert(*id);
                 if let Some(view) = self.get(*id) {
                     if let Some(focused) = crate::input::removed(surface, view) {
                         self.unfocused.borrow_mut().push((focused, false));

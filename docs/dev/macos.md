@@ -44,6 +44,8 @@ NSH_NAVIGATION_UNMOUNT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test nati
 NSH_HOVER_CURSOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Click-through tooltip PopupPanels and deactivation hover clearing checks (tests/native/tooltip_hover.rs):
 NSH_TOOLTIP_HOVER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A cut text shows all of itself while the pointer rests on it, and is a leaf until then (tests/native/cut_text.rs):
+NSH_CUT_TEXT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Tooltips along a toolbar show in one panel; prints how long each takes (tests/native/tooltip_panel_reuse.rs):
 NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
@@ -162,8 +164,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   mixing with a non-leaf sibling materializes them together in z-order). A box draws a solid background, one corner
   radius, and one solid side or two facing ones around square corners (`decor::BoxBorder`: a plain layer per side), so a row
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
-  that a view or text a leaf's layer cannot show goes in as a view at once. A deleted text that never was more than
-  a leaf is reset and kept for the next text created (`NshView::recycle`, up to 1024 a surface): freeing an `NSView`
+  that a view or text a leaf's layer cannot show goes in as a view at once. A text that only hears the mouse coming and
+  going (`leaf_events`), as every text that can be cut does, stays a leaf until its hint is made. A deleted text that
+  never was more than a leaf is reset and kept for the next text created (`NshView::recycle`, up to 1024 a surface): freeing an `NSView`
   costs more than all else its release does. Native, web and video holders keep mask
   translation on so Auto Layout can size their hosted views from the holder's frame (#7199).
   The core lays everything out: a view sits at
@@ -199,6 +202,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   (`release_later`) and the display link can rest (`tests/native/deleted_scroll.rs`, `NSH_DELETED_SCROLL_CHECK_ONLY=1`).
   Its hover and gesture tracking ends with it too (`input::deleted`: the tables are keyed by node id, which the core never
   updates after a delete; `tests/native/deleted_tracking.rs`, `NSH_DELETED_TRACKING_CHECK_ONLY=1` with `--features dev`).
+  What is selected in a view a batch deletes or removes goes as that batch ends (`Mounter::taken_out`, `text::end_batch`,
+  `selectable_view::end_batch`): the view lives on until it is freed, frames later, or until JS lets go of it, and Cmd+C
+  and the Services would copy from it meanwhile. A row animating out of a selectable view is no longer one of its texts.
 - **Web views and videos are views among the others**, so window composition needs no surfaces of its own (unlike
   Windows' child windows): a `WKWebView` is a layer-backed subview of its node's view, and the layer WebKit's process
   draws into is composited by Core Animation with the rest. What is above it in the view tree draws over it (later
