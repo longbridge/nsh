@@ -382,6 +382,7 @@ pub struct TransitionShader(NavShaderSpec);
 impl TransitionShader {
     /// Runs `shader`, with no uniforms, for 350 ms.
     pub fn new(shader: Shader) -> Self {
+        link_compiler();
         Self(NavShaderSpec {
             source: shader.source().into(),
             uniforms: ShaderUniforms::default(),
@@ -428,6 +429,18 @@ pub const USE_MARKER: &str = "note_use";
 #[inline(never)]
 pub(crate) fn note_use() {
     std::hint::black_box(note_use as fn());
+}
+
+/// Gives this WebAssembly module its compiler ([`set_compile`]) before the
+/// core compiles a source for Rust code: a transition's own, or the default
+/// cross-fade. The page loads a Rust app's shader gate only once it is sent
+/// a layer, and these have none until their source compiles, so the
+/// compiler cannot come with the gate. A no-op elsewhere.
+pub(crate) fn link_compiler() {
+    // `black_box`: as in the gate, or LTO calls the compiler directly
+    // wherever a source compiles and links naga into every web runtime.
+    #[cfg(all(target_arch = "wasm32", feature = "shader"))]
+    set_compile(std::hint::black_box(Shader::compile as Compile));
 }
 
 /// The transitions' default program: a cross-fade from `sample_from` to

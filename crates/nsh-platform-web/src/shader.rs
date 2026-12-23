@@ -218,3 +218,63 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
     }
     encoded.to_string()
 }
+
+#[cfg(all(test, feature = "shader"))]
+mod tests {
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, Op, Prop, ROOT_ID, Size, Tag,
+        shader::{Shader, ShaderError, TransitionShader},
+    };
+
+    /// This thread as before the shader gate ran: no compiler, however many
+    /// tests ran it before.
+    fn without_the_gate() {
+        nsh_core::shader::set_compile(|_| Err(ShaderError::default()));
+    }
+
+    /// A Rust app's page asks for the shader gate only once it has a layer
+    /// ([`super::note`]), so its layers cannot wait for the gate's compiler.
+    #[test]
+    fn a_dialog_s_transition_shader_has_a_layer_before_the_gate_ran() {
+        without_the_gate();
+        let source = "fn shade(uv: vec2f) -> vec4f { return sample_from(uv); }";
+        let wipe = TransitionShader::new(Shader::compile(source).unwrap());
+        let mut core = Core::new(ApproxTextEngine, Size::default());
+        for op in [
+            Op::Create {
+                id: 2,
+                tag: Tag::Modal,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::TransitionShader(Some(wipe.into())),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ] {
+            core.apply(op).unwrap();
+        }
+        let batch = core.commit().expect("a batch");
+        assert!(
+            batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::NavShader {
+                    id: 2,
+                    shader: Some(_)
+                }
+            )),
+            "{:?}",
+            batch.items
+        );
+    }
+
+    #[test]
+    fn the_default_cross_fade_compiles_before_the_gate_ran() {
+        without_the_gate();
+        let _ = nsh_core::element::shader_transition();
+        assert!(nsh_core::shader::crossfade().is_some());
+    }
+}
