@@ -328,3 +328,90 @@ fn kept_content_waits_out_of_the_tree() {
     assert!(c.components.ended.is_empty());
     assert!(c.components.waiting.is_empty());
 }
+
+/// Wraps each of its children.
+#[component]
+fn Wrapper(props: PlacerProps) -> impl IntoElement {
+    view().children_each(props.children, |child, _| view().child(child))
+}
+
+/// Passes its children on to a [`Wrapper`] inside its view.
+#[component]
+fn PassingWrapper(props: PlacerProps) -> impl IntoElement {
+    view().child(wrapper().child(props.children))
+}
+
+/// [`Wrapper`] as the root of its view.
+#[component]
+fn RootedWrapper(props: PlacerProps) -> impl IntoElement {
+    wrapper().child(props.children)
+}
+
+/// Children 8 and 10 of a kept `W` (6) that waits out of the tree: 8 goes
+/// to another view in a commit of its own, and is left there as the old
+/// view of `W` is released, when `W` is placed again or when JS lets it go.
+fn a_child_that_left_stays_where_it_went<W: Component<Props = PlacerProps>>() {
+    for placed_again in [true, false] {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Provider>().register::<W>();
+        c.set_components(registry);
+        let mut ops = provider_ops::<Provider>(2, 1);
+        ops.extend(host::<W>(6));
+        for id in [8, 10, 12] {
+            ops.push(Op::Create { id, tag: Tag::View });
+        }
+        ops.extend([
+            insert(6, 8),
+            insert(6, 10),
+            insert(2, 6),
+            insert(ROOT_ID, 2),
+            insert(ROOT_ID, 12),
+        ]);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        apply(&mut c, vec![remove(ROOT_ID, 2), Op::Release { id: 2 }]);
+        c.commit();
+        apply(&mut c, vec![remove(6, 8), insert(12, 8)]);
+        c.commit();
+        let in_12 = |c: &Core<FakeEngine>| c.nodes[c.key(8).unwrap() as usize].parent;
+        assert_eq!(in_12(&c), c.key(12).unwrap());
+
+        let next = if placed_again {
+            insert(ROOT_ID, 6)
+        } else {
+            Op::Release { id: 6 }
+        };
+        apply(&mut c, vec![next]);
+        c.commit();
+        assert_eq!(
+            in_12(&c),
+            c.key(12).unwrap(),
+            "placed again: {placed_again}"
+        );
+        if placed_again {
+            assert!(c.id_in_tree(10));
+            // Back in it, it is placed as any other.
+            apply(&mut c, vec![remove(12, 8), insert(6, 8)]);
+            c.commit();
+            assert!(c.id_in_tree(8));
+            assert_ne!(in_12(&c), c.key(12).unwrap());
+        }
+        assert!(c.components.left_each.is_empty());
+    }
+}
+
+#[test]
+fn a_child_that_left_a_kept_component_stays_where_it_went() {
+    a_child_that_left_stays_where_it_went::<Wrapper>();
+}
+
+#[test]
+fn a_child_that_left_a_component_in_a_kept_ones_view_stays_where_it_went() {
+    a_child_that_left_stays_where_it_went::<PassingWrapper>();
+}
+
+#[test]
+fn a_child_that_left_a_kept_components_root_stays_where_it_went() {
+    a_child_that_left_stays_where_it_went::<RootedWrapper>();
+}

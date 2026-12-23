@@ -578,6 +578,9 @@ pub(super) struct Instance {
     ended: bool,
     /// In [`Components::waiting`].
     waits: bool,
+    /// A JS child left while the view wrapped its children one by one: a
+    /// view that went keeps its element ([`Core::spare_left_children`]).
+    child_left: bool,
     /// The nodes of its view with bindings: what was applied last. Boxed:
     /// a record is large, and a map's free slots are as large as its
     /// entries.
@@ -835,6 +838,7 @@ impl Instance {
             remake: false,
             ended: false,
             waits: false,
+            child_left: false,
             bound: FxHashMap::default(),
             regions: FxHashSet::default(),
             js_kids: None,
@@ -3036,6 +3040,7 @@ impl<M: TextEngine> Core<M> {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let removed = inst.forget_js_child(child);
                 let place = inst.children_at;
+                inst.child_left |= removed && place == Placement::Each;
                 let empty = inst.js_children.is_empty();
                 if removed {
                     if place == Placement::Each {
@@ -3937,6 +3942,31 @@ impl<M: TextEngine> Core<M> {
         found.filter(|&above| !self.waits_for_tree(above))
     }
 
+    /// Before the view of `inst` is released: the JS children that left the
+    /// host stay where JS has put them since. A live view lets go of their
+    /// elements in the commit they leave in
+    /// ([`Components::left_each`]); one that went still has them, commits
+    /// later.
+    fn spare_left_children(&mut self, host: NodeId, inst: &mut Instance) {
+        if !std::mem::take(&mut inst.child_left) {
+            return;
+        }
+        let mut stack: Vec<&Expanded> = inst.root.iter().collect();
+        while let Some(e) = stack.pop() {
+            match e.part {
+                Part::JsChild if !inst.js_children.contains(&e.id) => {
+                    self.components.left_each.insert(e.id, host);
+                }
+                Part::Region(region) => {
+                    if let Some(state) = self.components.regions.get(&region) {
+                        stack.extend(&state.children);
+                    }
+                }
+                _ => stack.extend(&e.children),
+            }
+        }
+    }
+
     /// Takes away what the view of `inst` made, which went: its nodes, and
     /// its places for the JS children and slots (they stay the host's).
     /// `inst.root` becomes what the host's node still shows of it, which
@@ -3952,6 +3982,7 @@ impl<M: TextEngine> Core<M> {
             self.drop_slot_target(node);
             self.detach_id(node);
         }
+        self.spare_left_children(host, inst);
         self.release_regions(std::mem::take(&mut inst.regions));
         inst.children_at = Placement::None;
         inst.children_owner = None;
@@ -4011,7 +4042,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether node `id` is in the root's tree.
-    fn id_in_tree(&self, id: NodeId) -> bool {
+    pub(super) fn id_in_tree(&self, id: NodeId) -> bool {
         self.key(id).is_ok_and(|k| self.in_tree(k))
     }
 
@@ -7889,6 +7920,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.apply_actions();
         }
+        self.spare_left_children(host, &mut inst);
         self.release_regions(std::mem::take(&mut inst.regions));
         self.components.runtime.forget_host(host);
         if let Some(owner) = inst.cell_owner.take() {
