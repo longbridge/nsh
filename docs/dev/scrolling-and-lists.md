@@ -19,7 +19,8 @@
   what was asked before it first, so a relative scroll then an absolute one ends at the absolute one, and an animated
   `ScrollTo` after a relative one starts from the moved offset.
 - **Content extent** (`scroll_extent` in `core/text_measure.rs`): a scroll view's content size is its content's own extent along
-  its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
+  its axis, below the viewport too, with the view's borders at both ends: the platforms scroll it in the view's whole
+  frame. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).

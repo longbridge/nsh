@@ -395,33 +395,51 @@ fn get(cx: *mut JsContext, obj: JsValue, key: &CStr) -> JsValue {
 }
 
 /// A new node object (`value`: a `AnimatedValue`) reading `inputs` (taken).
-fn new_node(cx: *mut JsContext, value: bool, inputs: Vec<JsValue>) -> (JsValue, u32) {
+fn new_node(
+    cx: *mut JsContext,
+    value: bool,
+    inputs: Vec<JsValue>,
+    derived: Option<u64>,
+) -> Result<(JsValue, u32), JsValue> {
     let c = classes(cx);
     let a = animations(cx);
     let id = a.next_node.get();
-    a.next_node.set(id + 2);
     let proto = a.protos.get()[if value { 1 } else { 0 }];
-    let data = Box::into_raw(Box::new(NodeData {
-        id,
-        inputs,
-        derived: None,
-        settable: value,
-        rust_node: None,
-    }));
-    // SAFETY: an object of the node class owning its data; `__av` is what
-    // the prop decoder reads.
+    // SAFETY: the node owns its inputs only after its opaque data is
+    // attached. Until then its finalizer has nothing to release.
     unsafe {
         let obj = qjs::JS_NewObjectProtoClass(cx, proto, c.node);
         if qjs::JS_IsException(obj) {
-            // Out of memory: no object owns the inputs, so they go now.
-            for v in Box::from_raw(data).inputs {
+            for v in inputs {
                 qjs::JS_FreeValue(cx, v);
             }
-            return (obj, id);
+            return Err(obj);
         }
+        // Define own `__av` before advancing `next_node` or attaching opaque data.
+        if qjs::JS_DefinePropertyValueStr(
+            cx,
+            obj,
+            c"__av".as_ptr(),
+            int(id),
+            (qjs::JS_PROP_C_W_E | qjs::JS_PROP_THROW) as c_int,
+        ) < 0
+        {
+            qjs::JS_FreeValue(cx, obj);
+            for v in inputs {
+                qjs::JS_FreeValue(cx, v);
+            }
+            return Err(qjs::JS_EXCEPTION);
+        }
+        a.next_node.set(id + 2);
+        let data = Box::into_raw(Box::new(NodeData {
+            id,
+            inputs,
+            derived,
+            settable: value,
+            rust_node: None,
+        }));
         qjs::JS_SetOpaque(obj, data as *mut c_void);
-        qjs::JS_SetPropertyStr(cx, obj, c"__av".as_ptr(), int(id));
-        (obj, id)
+        Ok((obj, id))
     }
 }
 
@@ -503,10 +521,10 @@ fn derived(cx: *mut JsContext, inputs: Vec<JsValue>, sub: i32, args: Vec<JsValue
         }
         return dup(cx, obj);
     }
-    let (node, id) = new_node(cx, false, inputs);
-    let c = classes(cx);
-    // SAFETY: the node object's own data.
-    unsafe { (*(qjs::JS_GetOpaque(node, c.node) as *mut NodeData)).derived = Some(hash) };
+    let (node, id) = match new_node(cx, false, inputs, Some(hash)) {
+        Ok(pair) => pair,
+        Err(e) => return e,
+    };
     a.derived
         .borrow_mut()
         .entry(hash)
@@ -712,7 +730,10 @@ unsafe extern "C" fn animated_value(
     let mut v = 0f64;
     // SAFETY: converting a live value.
     unsafe { qjs::JS_ToFloat64(cx, &mut v, arg(argc, argv, 0)) };
-    let (node, id) = new_node(cx, true, Vec::new());
+    let (node, id) = match new_node(cx, true, Vec::new(), None) {
+        Ok(pair) => pair,
+        Err(e) => return e,
+    };
     match send(
         cx,
         AnimationOp::CreateValue {
@@ -731,7 +752,7 @@ unsafe extern "C" fn animated_value(
 /// A new `AnimatedValue` at `value` (owned), for the runtime's own motion
 /// (a dialog's popup sliding in).
 pub(crate) fn new_value(cx: *mut JsContext, value: f64) -> Result<JsValue, JsValue> {
-    let (node, id) = new_node(cx, true, Vec::new());
+    let (node, id) = new_node(cx, true, Vec::new(), None)?;
     match send(
         cx,
         AnimationOp::CreateValue {
@@ -773,7 +794,7 @@ unsafe extern "C" fn animated_node(
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    new_node(cx, false, Vec::new()).0
+    new_node(cx, false, Vec::new(), None).map_or_else(|e| e, |(node, _)| node)
 }
 
 unsafe extern "C" fn value_set(
@@ -2784,6 +2805,73 @@ mod tests {
     use nsh_core::Op;
 
     use crate::Host;
+
+    #[test]
+    fn failed_node_allocations_publish_nothing() {
+        use nsh_core::animation::AnimationOp;
+        use rquickjs::qjs;
+
+        let host = Host::new().unwrap();
+        host.with_raw(|cx| {
+            let a = super::animations(cx);
+            let input =
+                super::new_value(cx, 0.0).unwrap_or_else(|_| panic!("input allocation failed"));
+            let id = a.next_node.get();
+            animation_ops(&host);
+
+            // SAFETY: `cx` and its runtime are live; a 1-byte limit forces
+            // QuickJS allocations in `new_node` to fail cleanly.
+            unsafe {
+                let rt = qjs::JS_GetRuntime(cx);
+                let check_failed = |val| {
+                    let ok = qjs::JS_IsException(val) && qjs::JS_HasException(cx);
+                    super::free(cx, qjs::JS_GetException(cx));
+                    ok
+                };
+                qjs::JS_SetMemoryLimit(rt, 1);
+
+                let derived_ok =
+                    match super::new_node(cx, false, vec![super::dup(cx, input)], Some(1)) {
+                        Ok((obj, _)) => {
+                            super::free(cx, obj);
+                            false
+                        }
+                        Err(e) => check_failed(e),
+                    };
+                let value_ok = check_failed(super::animated_value(
+                    cx,
+                    super::UNDEFINED,
+                    1,
+                    &mut super::int(0),
+                ));
+                let internal_ok = match super::new_value(cx, 0.0) {
+                    Ok(obj) => {
+                        super::free(cx, obj);
+                        false
+                    }
+                    Err(e) => check_failed(e),
+                };
+                let node_ok = check_failed(super::animated_node(
+                    cx,
+                    super::UNDEFINED,
+                    0,
+                    std::ptr::null_mut(),
+                ));
+
+                qjs::JS_SetMemoryLimit(rt, 0);
+                super::free(cx, input);
+                assert!(derived_ok && value_ok && internal_ok && node_ok);
+            }
+
+            assert_eq!(a.next_node.get(), id);
+            assert!(
+                !animation_ops(&host)
+                    .iter()
+                    .any(|op| matches!(op, AnimationOp::CreateValue { .. }))
+            );
+        });
+        drop(host);
+    }
 
     #[test]
     fn layout_callback_waits_for_the_last_configured_phase() {

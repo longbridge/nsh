@@ -680,11 +680,18 @@ the console only (`web/nsh.test.mjs`). The page needs a reload to run again.
 
 A commit becomes one batch (`src/encode.rs`) that `nsh.js` applies item by item, one `op_<name>` method per kind of
 mount item, looked up on the player by a name made once per kind (`OP_METHODS`), not per item. Views are absolutely
-positioned at the core's frames; borders are an overlay element so they never move the content the core placed. A view
-of no size (`display: none` lays it out at none) is `nsh-empty`: it draws no border, outline or shadow of its own, as
-on the native backends, which draw inside a view's bounds (a CSS border-box is never smaller than its borders); its
-children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
-batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
+positioned at the core's frames; borders are an overlay element so they never move the content the core placed. The
+inset shadows of a view with a border are in its border's class, drawn by a box of their own under all the view holds
+(`placeInset`), as CSS draws them inside the border; a scroll view, whose content would scroll the box away, draws them
+on its element, partly under the border. A shadow that transitions comes and goes in that box, which stays while the
+border does. A view of no size (`display: none` lays it out at none) is `nsh-empty`: it
+draws no border, outline or shadow of its own, as on the native backends, which draw inside a view's bounds (a CSS
+border-box is never smaller than its borders); its children still show. Native animation items stay in Rust
+(`src/animation.rs`); bound properties are applied after each batch and each `requestAnimationFrame` tick (or a frame a
+deadline runs without one: "Animation" below).
+
+A scroll view's border overlay is `position: sticky`, as large as the viewport, so it stays on the view's edges as the
+content scrolls under it, sticky cells included.
 
 Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web").
 When only constants change, `["sh", id, word, bits, ...]` patches their 32-bit words in place. Effects and
@@ -786,7 +793,8 @@ on nothing of the browser and are tested on the host (`tests/text`); the layout,
 positions have host tests with stubbed measurements in `tests/text_engine`, and `web/text-browser.test.mjs` checks
 measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
-native backends cut it (`tests/text_engine`).
+native backends cut it (`tests/text_engine`). An empty text is one line of its own style (font and line height), so it
+is as tall as the line that fills in.
 
 Each run is a span placed at its position. The characters a line broke at (the space a soft break ate, a hard
 break's newline: a run's `after`) stand between the spans as text nodes (`Player.lineBreaks`), so a text's
@@ -798,6 +806,11 @@ A run whose line is taller or shorter than its font (a line height the text sets
 gets a `line-height` of its line and moves up by the half-leading the DOM adds (`Player.placeRun`, measured per font
 and height on the metrics probe, `lineBaseline`, as the browser snaps it), so its baseline stays where layout put it
 and a selection highlights the whole line, as on a browser's own text, not the font's height.
+CSS `text-align` has nothing to act on there, so `textAlign: "justify"` is laid out in Rust: a line that wrapped and does
+not end in an ellipsis spreads the width it leaves evenly over its spaces (`spread_per_space`), and its runs take that as
+CSS `word-spacing` (`Run::word_spacing`), which the caret's measurements and the canvas picture of a page set too. The
+last line of a paragraph, a line without spaces (Chinese and Japanese) and a line with a tab, whose stops `word-spacing`
+would move, stay at the start. An input field's text is never spread.
 
 ## Styles as classes
 
@@ -812,7 +825,15 @@ shared by the document's players (the doubled class wins over the runtime's rule
 `.nsh-v:focus`, as inline styles did). What the mounter styles itself is fixed classes in its stylesheet (scroll axes,
 snapping, fits, hidden states, the press cursor `nsh-pointer`, `nsh-inert` for `pointerEvents`), or classes it names
 the same way from the CSS it makes (`cssClass`: a blur, an image's tint and mask, the latter over the
-view's own background with a tripled class). A second hash of each text in Rust tells two texts with the same name
+view's own background with a tripled class). A view whose style's opacity is 0, with no animated opacity and no pointer events, is also
+marked `nsh-asleep` once its opacity transition has finished (the browser's own end of it, which a clock that holds the
+page's animations holds too; `updateAsleep`, `sleepAfterFade`). The class clips the view away and gives it
+`content-visibility: auto`, so Chromium skips its content's style, layout and paint. Firefox and WebKit do not count
+the clip and draw as before. `auto`, not `hidden`: nothing inside `hidden` can take or keep the focus. Only the view
+has it, as Chromium checks each such element against the viewport every frame, and a scroll view does not sleep, as
+Chromium would report its offset as 0. The browser takes in styles
+changed meanwhile only as the view wakes, so `endOldTransitions` ends the transitions they start, except those of
+the batch that wakes it. A second hash of each text in Rust tells two texts with the same name
 apart: the later one then gets a view's own rule.
 
 `borderCurve: "continuous"` is a tripled class of `border-radius` and `corner-shape` that `nsh.js` makes from the
@@ -940,6 +961,10 @@ browsers' touches into what phones report:
   nothing: the pointer pressed as it went up. Return and Space on a focused control make no click: `keyDown` prevents
   the browser's own activation. A disabled or inert view, a field and a link clicked with a modifier key take no press
   from a click, as from a pointer.
+- **Right to left**, `op_dir` sets `dir` on the root, which its content inherits, but `.nsh-scroll` and `.nsh-track`
+  stay `direction: ltr`: the core gives frames and offsets from the left in either direction, while a browser scrolls a
+  right-to-left box from its right end to negative offsets, and what lies past its right edge is out of reach. What is
+  in them has the root's direction again.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
@@ -1299,6 +1324,9 @@ The glides of the wheel and the keys are nsh's too (`scrollSmoothly`, on animati
 the glide's offset: a `ScrollBy` moves the glide with the content, and `scrollTo` / `scrollToEnd` stop it where it
 is (`cancelGlide`) before they scroll, as the native backends interrupt theirs. The scroll a command that does not
 animate stops ends with the browser's `scrollend`, or at once when the command leaves the view where it is.
+A command past an end of the content that moves nothing (a list's `contentOffset` past the end of rows that all fit)
+gets no scroll event either: `scrollCommand` reports the offset itself in the next frame, as the desktop backends report
+every command's, or the core would show a list's rows where it asked to scroll.
 The stationary check uses exact clamped offsets: fractional movement can reach another physical pixel. If a
 fractional target instead rounds back to the current offset, a 200 ms quiet-period fallback ends the scroll;
 scroll events postpone it, and the browser's `scrollend` cancels it.

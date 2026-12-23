@@ -318,7 +318,7 @@ impl Runtime {
 }
 
 /// Opens the device: a high-performance adapter with all of its features
-/// and limits, as on the native platforms.
+/// and limits.
 async fn open() -> Result<Gpu, String> {
     if !wgpu::util::is_browser_webgpu_supported().await {
         return Err("this browser has no WebGPU (navigator.gpu)".into());
