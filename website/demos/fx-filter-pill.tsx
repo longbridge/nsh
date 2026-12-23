@@ -9,11 +9,13 @@
 
 import {
   announce,
+  Canvas,
   computed,
   createAnimatedValue,
   LayoutAnimation,
   type LayoutAnimationAnimation,
   mount,
+  Path2D,
   reduceMotion,
   Scroll,
   type ScrollRef,
@@ -24,7 +26,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Toggle } from "nsh/base";
-import { Icon } from "./palette";
 
 const INK = "#13242f";
 const MUTED = "#4d6270";
@@ -48,6 +49,22 @@ export interface FilterGroup {
   filters: Filter[];
 }
 
+/** A cross, in a box of 20 points. */
+function Cross(props: { size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.8;
+        cx.lineCap = cx.lineJoin = "round";
+        cx.stroke(new Path2D("M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5"));
+      }}
+    />
+  );
+}
+
 export function FilterChip(props: { filter: Filter; chosen: boolean; leaves: number; onToggle: () => void }) {
   const none = () => !props.chosen && props.leaves === 0;
   return (
@@ -60,19 +77,47 @@ export function FilterChip(props: { filter: Filter; chosen: boolean; leaves: num
       style={{ height: 40, cursor: none() ? "default" : "pointer" }}
     >
       {/* The place it leaves, which keeps its width. */}
-      <View style={{ height: 40, flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 13, borderRadius: 12, borderWidth: 1, borderStyle: "dashed", borderColor: props.chosen ? "#8aa3b2" : "transparent" }}>
+      <View
+        style={{
+          height: 40,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          paddingHorizontal: 13,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderStyle: "dashed",
+          borderColor: props.chosen ? "#8aa3b2" : "transparent",
+        }}
+      >
         <Text style={{ fontSize: 15, lineHeight: 21, color: MUTED }}>{props.filter.label}</Text>
-        <Text style={{ minWidth: 17, fontSize: 13, lineHeight: 21, fontVariant: ["tabular-nums"], color: "transparent" }}>{String(props.leaves)}</Text>
+        <Text style={{ minWidth: 17, fontSize: 13, lineHeight: 21, fontVariant: ["tabular-nums"], color: "transparent" }}>
+          {String(props.leaves)}
+        </Text>
       </View>
       <If when={!props.chosen}>
         <View
           sharedElement={`filter-${props.filter.id}`}
           sharedTransition={GLIDE}
           class={none() ? "bg-[#dfe8ed]" : "bg-white group-hover:bg-[#f4f9fb]"}
-          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 14, borderRadius: 12, pointerEvents: "none" }}
+          style={{
+            position: "absolute",
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 7,
+            paddingHorizontal: 14,
+            borderRadius: 12,
+            pointerEvents: "none",
+          }}
         >
           <Text style={{ fontSize: 15, lineHeight: 21, color: none() ? "#5c707d" : INK }}>{props.filter.label}</Text>
-          <Text style={{ minWidth: 17, fontSize: 13, lineHeight: 21, fontVariant: ["tabular-nums"], color: none() ? "#5c707d" : MUTED }}>{String(props.leaves)}</Text>
+          <Text style={{ minWidth: 17, fontSize: 13, lineHeight: 21, fontVariant: ["tabular-nums"], color: none() ? "#5c707d" : MUTED }}>
+            {String(props.leaves)}
+          </Text>
         </View>
       </If>
     </Toggle>
@@ -86,21 +131,40 @@ function Count(props: { value: number }) {
       {(value: () => number) => {
         const y = createAnimatedValue(reduceMotion() ? 0 : 7);
         if (!reduceMotion()) y.timing(0, { duration: 180, easing: "easeOut" });
-        return <Text style={{ fontSize: 24, lineHeight: 30, fontWeight: "700", fontVariant: ["tabular-nums"], color: SUN, translate: [0, y] }}>{String(value())}</Text>;
+        return (
+          <Text style={{ fontSize: 24, lineHeight: 30, fontWeight: "700", fontVariant: ["tabular-nums"], color: SUN, translate: [0, y] }}>
+            {String(value())}
+          </Text>
+        );
       }}
     </Each>
   );
 }
 
 /** The count and what it is made of, in one piece. */
-export function ResultBar(props: { count: number; noun: [one: string, many: string]; chosen: Filter[]; onShow: () => void; onRemove: (id: string) => void }) {
+export function ResultBar(props: {
+  count: number;
+  noun: [one: string, many: string];
+  chosen: Filter[];
+  onShow: () => void;
+  onRemove: (id: string) => void;
+}) {
   let show: { focus(): void } | undefined;
   const noun = () => props.noun[props.count === 1 ? 0 : 1];
   return (
     <View
       role="toolbar"
       accessibilityLabel="Results"
-      style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4, padding: 5, borderRadius: 19, backgroundColor: BAR, boxShadow: "0 1px 2px rgba(8,38,56,0.2), 0 10px 26px rgba(8,38,56,0.2)" }}
+      style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        gap: 4,
+        padding: 5,
+        borderRadius: 19,
+        backgroundColor: BAR,
+        boxShadow: "0 1px 2px rgba(8,38,56,0.2), 0 10px 26px rgba(8,38,56,0.2)",
+      }}
     >
       <Button
         ref={(button) => (show = button)}
@@ -128,10 +192,20 @@ export function ResultBar(props: { count: number; noun: [one: string, many: stri
               sharedElement={`filter-${filter().id}`}
               sharedTransition={GLIDE}
               class="group-hover:bg-[#23597c]"
-              style={{ height: 40, flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 13, paddingRight: 9, borderRadius: 14, backgroundColor: PART, pointerEvents: "none" }}
+              style={{
+                height: 40,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingLeft: 13,
+                paddingRight: 9,
+                borderRadius: 14,
+                backgroundColor: PART,
+                pointerEvents: "none",
+              }}
             >
               <Text style={{ fontSize: 15, lineHeight: 21, color: "#ffffff" }}>{filter().label}</Text>
-              <Icon name="close" size={14} weight={1.8} tint="#d5e6f0" />
+              <Cross size={14} tint="#d5e6f0" />
             </View>
           </Button>
         )}
@@ -143,9 +217,32 @@ export function ResultBar(props: { count: number; noun: [one: string, many: stri
 // The page: walks for the weekend.
 
 const GROUPS: FilterGroup[] = [
-  { title: "Length", single: true, filters: [{ id: "short", label: "Under 6 km" }, { id: "middle", label: "6 to 12 km" }, { id: "long", label: "Over 12 km" }] },
-  { title: "Effort", single: true, filters: [{ id: "easy", label: "Mostly flat" }, { id: "steep", label: "Some climbing" }] },
-  { title: "On the way", filters: [{ id: "cafe", label: "Café" }, { id: "water", label: "By the water" }, { id: "dogs", label: "Dogs welcome" }, { id: "train", label: "Starts at a station" }] },
+  {
+    title: "Length",
+    single: true,
+    filters: [
+      { id: "short", label: "Under 6 km" },
+      { id: "middle", label: "6 to 12 km" },
+      { id: "long", label: "Over 12 km" },
+    ],
+  },
+  {
+    title: "Effort",
+    single: true,
+    filters: [
+      { id: "easy", label: "Mostly flat" },
+      { id: "steep", label: "Some climbing" },
+    ],
+  },
+  {
+    title: "On the way",
+    filters: [
+      { id: "cafe", label: "Café" },
+      { id: "water", label: "By the water" },
+      { id: "dogs", label: "Dogs welcome" },
+      { id: "train", label: "Starts at a station" },
+    ],
+  },
 ];
 const FILTERS = GROUPS.flatMap((group) => group.filters);
 
@@ -211,9 +308,15 @@ function App() {
 
   return (
     <View style={{ flex: 1, backgroundColor: PAGE }}>
-      <Scroll ref={(it) => (scroller = it)} style={{ flex: 1 }} contentStyle={{ alignItems: "center", paddingHorizontal: 20, paddingTop: 36, paddingBottom: 150 }}>
+      <Scroll
+        ref={(it) => (scroller = it)}
+        style={{ flex: 1 }}
+        contentStyle={{ alignItems: "center", paddingHorizontal: 20, paddingTop: 36, paddingBottom: 150 }}
+      >
         <View style={{ width: "100%", maxWidth: 720 }}>
-          <Text role="header" style={{ fontSize: 28, lineHeight: 36, fontWeight: "700", letterSpacing: -0.5, color: INK }}>Weekend walks</Text>
+          <Text role="header" style={{ fontSize: 28, lineHeight: 36, fontWeight: "700", letterSpacing: -0.5, color: INK }}>
+            Weekend walks
+          </Text>
           <Each of={GROUPS}>
             {(group: () => FilterGroup) => (
               <View style={{ marginTop: 16, flexDirection: wide() ? "row" : "column", gap: wide() ? 0 : 6 }}>
@@ -236,14 +339,31 @@ function App() {
           <View onLayout={(e) => (listTop = e.bounds.origin.y)} style={{ marginTop: 28 }}>
             <Each of={walks()} key={(walk: Walk) => walk.name}>
               {(walk: () => Walk) => (
-                <View style={{ paddingVertical: 13, borderTopWidth: 1, borderTopColor: "#cbd8df", flexDirection: "row", alignItems: "center", gap: 12 }}>
+                <View
+                  style={{
+                    paddingVertical: 13,
+                    borderTopWidth: 1,
+                    borderTopColor: "#cbd8df",
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 12,
+                  }}
+                >
                   <View style={{ flex: 1 }}>
                     <Text style={{ fontSize: 16, lineHeight: 23, fontWeight: "600", color: INK }}>{walk().name}</Text>
-                    <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>{walk().has.map((id) => FILTERS.find((f) => f.id === id)!.label).join(", ")}</Text>
+                    <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>
+                      {walk()
+                        .has.map((id) => FILTERS.find((f) => f.id === id)!.label)
+                        .join(", ")}
+                    </Text>
                   </View>
                   <View style={{ alignItems: "flex-end" }}>
-                    <Text style={{ fontSize: 16, lineHeight: 23, fontVariant: ["tabular-nums"], color: INK }}>{`${walk().km.toFixed(1)} km`}</Text>
-                    <Text style={{ fontSize: 14, lineHeight: 20, fontVariant: ["tabular-nums"], color: MUTED }}>{`${walk().climb} m up`}</Text>
+                    <Text
+                      style={{ fontSize: 16, lineHeight: 23, fontVariant: ["tabular-nums"], color: INK }}
+                    >{`${walk().km.toFixed(1)} km`}</Text>
+                    <Text
+                      style={{ fontSize: 14, lineHeight: 20, fontVariant: ["tabular-nums"], color: MUTED }}
+                    >{`${walk().climb} m up`}</Text>
                   </View>
                 </View>
               )}
@@ -251,7 +371,17 @@ function App() {
           </View>
         </View>
       </Scroll>
-      <View style={{ position: "absolute", left: 0, right: 0, bottom: 18, paddingHorizontal: 12, alignItems: "center", pointerEvents: "box-none" }}>
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 18,
+          paddingHorizontal: 12,
+          alignItems: "center",
+          pointerEvents: "box-none",
+        }}
+      >
         <ResultBar
           count={walks().length}
           noun={["walk", "walks"]}

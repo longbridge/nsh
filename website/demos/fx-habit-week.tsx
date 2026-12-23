@@ -60,7 +60,8 @@ interface Change {
 function createWeek(habits: Habit[], today: number) {
   const filled = signal<Record<string, boolean[]>>(Object.fromEntries(habits.map((h) => [h.id, [...h.days].map((d) => d === "x")])));
   const last = signal<Change | undefined>(undefined);
-  const set = (habit: Habit, day: number, to: boolean) => filled.set({ ...filled(), [habit.id]: filled()[habit.id].map((f, i) => (i === day ? to : f)) });
+  const set = (habit: Habit, day: number, to: boolean) =>
+    filled.set({ ...filled(), [habit.id]: filled()[habit.id].map((f, i) => (i === day ? to : f)) });
   const count = (habit: Habit) => filled()[habit.id].filter(Boolean).length;
   return {
     habits,
@@ -99,7 +100,11 @@ const HOLD = 480;
 const SETTLE = { stiffness: 300, damping: 34 };
 
 const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: INK, outlineOffset: 2 };
-const QUICK: ViewStyle = { transitionProperty: "colors, opacity, transform", transitionDuration: 200, transitionTimingFunction: "ease-out" };
+const QUICK: ViewStyle = {
+  transitionProperty: "colors, opacity, transform",
+  transitionDuration: 200,
+  transitionTimingFunction: "ease-out",
+};
 const NOTE: TextStyle = { fontSize: 13.5, lineHeight: 19, color: GRAY, fontVariant: ["tabular-nums"] };
 const LETTER: TextStyle = { fontSize: 15, lineHeight: 20, fontWeight: "600", textAlign: "center" };
 
@@ -145,7 +150,11 @@ function Day(props: { week: Week; habit: Habit; day: number }) {
   const letter = DAYS[day][0];
   return (
     // The keyboard does not wait: Enter or Space fills or empties the day at once.
-    <View style={{ flex: 1, scale: held() ? 0.96 : 1, ...QUICK }} captureKeys={["enter", "space"]} onKeyDown={(e) => !ahead && !e.repeat && (e.key === "Enter" || e.key === " ") && week.turn(habit, day)}>
+    <View
+      style={{ flex: 1, scale: held() ? 0.96 : 1, ...QUICK }}
+      captureKeys={["enter", "space"]}
+      onKeyDown={(e) => !ahead && !e.repeat && (e.key === "Enter" || e.key === " ") && week.turn(habit, day)}
+    >
       <Button
         accessibilityLabel={`${habit.name}, ${DAYS[day]}${day === week.today ? ", today" : ""}`}
         accessibilityHint={ahead ? undefined : "Hold to fill or empty the day"}
@@ -154,20 +163,51 @@ function Day(props: { week: Week; habit: Habit; day: number }) {
         onPressDown={down}
         onPressUp={up}
         onPress={press}
-        style={{ height: CELL.height, borderRadius: CELL.round, overflow: "hidden", backgroundColor: habit.glass, userSelect: "none", ...QUICK }}
+        style={{
+          height: CELL.height,
+          borderRadius: CELL.round,
+          overflow: "hidden",
+          backgroundColor: habit.glass,
+          userSelect: "none",
+          ...QUICK,
+        }}
         focusVisibleStyle={FOCUS}
       >
         <Text style={{ ...LETTER, position: "absolute", left: 0, right: 0, top: 22, color: GRAY }}>{letter}</Text>
         {/* The ink carries the white letter; it moves against the ink, so it stays where the grey one is. */}
         <View style={{ position: "absolute", left: 0, right: 0, top: 0, height: CELL.height, translate: [0, sunk], pointerEvents: "none" }}>
-          <View style={{ position: "absolute", left: "-15%", width: "130%", top: -8, height: CELL.height + 24, borderTopLeftRadius: 60, borderTopRightRadius: 60, backgroundColor: habit.ink }} />
+          <View
+            style={{
+              position: "absolute",
+              left: "-15%",
+              width: "130%",
+              top: -8,
+              height: CELL.height + 24,
+              borderTopLeftRadius: 60,
+              borderTopRightRadius: 60,
+              backgroundColor: habit.ink,
+            }}
+          />
           <View style={{ position: "absolute", left: 0, right: 0, top: 0, height: CELL.height, overflow: "hidden" }}>
-            <Text accessibilityElementsHidden style={{ ...LETTER, position: "absolute", left: 0, right: 0, top: 22, color: "#ffffff", translate: [0, sunk.mul(-1)] }}>
+            <Text
+              accessibilityElementsHidden
+              style={{ ...LETTER, position: "absolute", left: 0, right: 0, top: 22, color: "#ffffff", translate: [0, sunk.mul(-1)] }}
+            >
               {letter}
             </Text>
           </View>
         </View>
-        <View style={{ position: "absolute", left: 0, right: 0, bottom: 10, alignItems: "center", pointerEvents: "none", opacity: day === week.today ? 1 : 0 }}>
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 10,
+            alignItems: "center",
+            pointerEvents: "none",
+            opacity: day === week.today ? 1 : 0,
+          }}
+        >
           <View style={{ width: 5, height: 5, borderRadius: 2.5, backgroundColor: filled() ? "#ffffff" : habit.ink, ...QUICK }} />
         </View>
       </Button>
@@ -181,7 +221,9 @@ function Band(props: { week: Week; habit: Habit }) {
   const whole = () => week.whole(habit);
   const from = () => (week.last()?.habit === habit ? week.last()!.day : 3);
   return (
-    <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, flexDirection: "row", gap: CELL.gap, pointerEvents: "none" }}>
+    <View
+      style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, flexDirection: "row", gap: CELL.gap, pointerEvents: "none" }}
+    >
       {DAYS.map((_, i) => (
         <View style={{ flex: 1 }}>
           <If when={i < DAYS.length - 1}>
@@ -209,12 +251,23 @@ function Band(props: { week: Week; habit: Habit }) {
 
 function HabitRow(props: { week: Week; habit: Habit }) {
   const { week, habit } = props;
-  const note = () => (week.whole(habit) ? "The whole week" : week.count(habit) === 0 ? "Any day is a good day" : week.count(habit) === 1 ? "1 day" : `${week.count(habit)} days`);
+  const note = () =>
+    week.whole(habit)
+      ? "The whole week"
+      : week.count(habit) === 0
+        ? "Any day is a good day"
+        : week.count(habit) === 1
+          ? "1 day"
+          : `${week.count(habit)} days`;
   return (
     <View style={{ gap: 10 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 12 }}>
-        <Text style={{ flex: 1, fontSize: 16.5, lineHeight: 22, fontWeight: "600", letterSpacing: -0.2, color: INK, numberOfLines: 1 }}>{habit.name}</Text>
-        <Text style={{ ...NOTE, color: week.whole(habit) ? habit.ink : GRAY, fontWeight: week.whole(habit) ? "600" : "400" }}>{note()}</Text>
+        <Text style={{ flex: 1, fontSize: 16.5, lineHeight: 22, fontWeight: "600", letterSpacing: -0.2, color: INK, numberOfLines: 1 }}>
+          {habit.name}
+        </Text>
+        <Text style={{ ...NOTE, color: week.whole(habit) ? habit.ink : GRAY, fontWeight: week.whole(habit) ? "600" : "400" }}>
+          {note()}
+        </Text>
       </View>
       <View style={{ flexDirection: "row", gap: CELL.gap }}>
         {DAYS.map((_, day) => (
@@ -233,13 +286,24 @@ function HabitWeek(props: { habits: Habit[]; today: number }) {
   const week = createWeek(props.habits, props.today);
   return (
     <View style={{ flex: 1, backgroundColor: PAGE }}>
-      <Scroll style={{ flex: 1 }} scrollbar={false} contentStyle={{ alignItems: "center", paddingHorizontal: 20, paddingTop: safeArea().top + 28, paddingBottom: safeArea().bottom + 100 }}>
+      <Scroll
+        style={{ flex: 1 }}
+        scrollbar={false}
+        contentStyle={{
+          alignItems: "center",
+          paddingHorizontal: 20,
+          paddingTop: safeArea().top + 28,
+          paddingBottom: safeArea().bottom + 100,
+        }}
+      >
         <View style={{ width: "100%", maxWidth: COLUMN - 40 }}>
           <Text style={{ ...NOTE, fontSize: 14 }}>2 to 8 November</Text>
           <Text role="header" style={{ marginTop: 2, fontSize: 30, lineHeight: 38, fontWeight: "600", letterSpacing: -0.9, color: INK }}>
             This week
           </Text>
-          <Text style={{ ...NOTE, fontSize: 15, lineHeight: 21, marginTop: 4 }}>{week.total()} small things so far. Hold a day to fill it.</Text>
+          <Text style={{ ...NOTE, fontSize: 15, lineHeight: 21, marginTop: 4 }}>
+            {week.total()} small things so far. Hold a day to fill it.
+          </Text>
           <View style={{ marginTop: 30, gap: 34 }}>
             {week.habits.map((habit) => (
               <HabitRow week={week} habit={habit} />
@@ -247,12 +311,22 @@ function HabitWeek(props: { habits: Habit[]; today: number }) {
           </View>
         </View>
       </Scroll>
-      <View style={{ position: "absolute", left: 0, right: 0, bottom: safeArea().bottom + 24, alignItems: "center", pointerEvents: "box-none" }}>
+      <View
+        style={{ position: "absolute", left: 0, right: 0, bottom: safeArea().bottom + 24, alignItems: "center", pointerEvents: "box-none" }}
+      >
         <Button
           disabled={!week.last()}
           accessibilityLabel={week.last() ? `Undo ${DAYS[week.last()!.day]}, ${week.last()!.habit.name}` : "Undo"}
           onPress={week.undo}
-          style={{ height: 46, paddingHorizontal: 22, borderRadius: 23, justifyContent: "center", backgroundColor: "#ffffff", boxShadow: "0 0 0 1px rgba(50,45,30,0.06), 0 4px 14px rgba(50,45,30,0.12)", ...QUICK }}
+          style={{
+            height: 46,
+            paddingHorizontal: 22,
+            borderRadius: 23,
+            justifyContent: "center",
+            backgroundColor: "#ffffff",
+            boxShadow: "0 0 0 1px rgba(50,45,30,0.06), 0 4px 14px rgba(50,45,30,0.12)",
+            ...QUICK,
+          }}
           activeStyle={{ scale: 0.97 }}
           disabledStyle={{ opacity: 0, translate: [0, 8] }}
           focusVisibleStyle={FOCUS}

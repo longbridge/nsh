@@ -77,7 +77,11 @@ function createChecklist(tasks: Task[]) {
     sunk: () => sunk().map((id) => tasks.find((t) => t.id === id)!),
     toggle(id: string) {
       const now = new Date();
-      done.set(isDone(id) ? done().filter((d) => d.id !== id) : [{ id, time: `${now.getHours()}:${String(now.getMinutes()).padStart(2, "0")}` }, ...done()]);
+      done.set(
+        isDone(id)
+          ? done().filter((d) => d.id !== id)
+          : [{ id, time: `${now.getHours()}:${String(now.getMinutes()).padStart(2, "0")}` }, ...done()],
+      );
       if (done().length === tasks.length) announce("Everything is done");
       settleSoon();
     },
@@ -110,7 +114,11 @@ const SINK: LayoutAnimationConfig = {
 };
 
 const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: TEAL, outlineOffset: -3 };
-const QUICK: ViewStyle = { transitionProperty: "colors, opacity, transform", transitionDuration: 160, transitionTimingFunction: "ease-out" };
+const QUICK: ViewStyle = {
+  transitionProperty: "colors, opacity, transform",
+  transitionDuration: 160,
+  transitionTimingFunction: "ease-out",
+};
 const TITLE: TextStyle = { fontSize: 16, lineHeight: 22, fontWeight: "500", letterSpacing: -0.1, color: INK, numberOfLines: 1 };
 const NOTE: TextStyle = { fontSize: 13.5, lineHeight: 19, color: GRAY, numberOfLines: 1, fontVariant: ["tabular-nums"] };
 
@@ -124,7 +132,17 @@ function TaskRow(props: { task: Task; list: Checklist; top: number; first: boole
   const done = () => list.isDone(task.id);
   return (
     // A sinking row passes behind the ones that are left.
-    <View style={{ position: "absolute", left: 0, right: 0, top: props.top, height: ROW, zIndex: props.sunk ? 0 : 1, backgroundColor: "#ffffff" }}>
+    <View
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        top: props.top,
+        height: ROW,
+        zIndex: props.sunk ? 0 : 1,
+        backgroundColor: "#ffffff",
+      }}
+    >
       <Checkbox
         checked={done()}
         onChange={() => list.toggle(task.id)}
@@ -132,15 +150,44 @@ function TaskRow(props: { task: Task; list: Checklist; top: number; first: boole
         activeStyle={{ backgroundColor: "#f3f7f6" }}
         focusVisibleStyle={FOCUS}
       >
-        <View style={{ width: 26, height: 26, borderRadius: 13, borderWidth: 1.5, alignItems: "center", justifyContent: "center", borderColor: done() ? TEAL : "#a5b1ae", backgroundColor: done() ? TEAL : "#ffffff", ...QUICK }}>
-          <Image src={CHECK} fadeDuration={0} style={{ width: 18, height: 18, opacity: done() ? 1 : 0, scale: done() ? 1 : 0.7, ...QUICK }} />
+        <View
+          style={{
+            width: 26,
+            height: 26,
+            borderRadius: 13,
+            borderWidth: 1.5,
+            alignItems: "center",
+            justifyContent: "center",
+            borderColor: done() ? TEAL : "#a5b1ae",
+            backgroundColor: done() ? TEAL : "#ffffff",
+            ...QUICK,
+          }}
+        >
+          <Image
+            src={CHECK}
+            fadeDuration={0}
+            style={{ width: 18, height: 18, opacity: done() ? 1 : 0, scale: done() ? 1 : 0.7, ...QUICK }}
+          />
         </View>
         <View style={{ flex: 1 }}>
-          <Text style={{ ...TITLE, color: done() ? GRAY : INK, textDecorationLine: done() ? "line-through" : "none", ...QUICK }}>{task.name}</Text>
+          <Text style={{ ...TITLE, color: done() ? GRAY : INK, textDecorationLine: done() ? "line-through" : "none", ...QUICK }}>
+            {task.name}
+          </Text>
           <Text style={NOTE}>{done() ? `Done at ${list.timeOf(task.id)}` : task.note}</Text>
         </View>
       </Checkbox>
-      <View style={{ position: "absolute", left: 56, right: 18, top: 0, height: 1, backgroundColor: LINE, opacity: props.first ? 0 : 1, pointerEvents: "none" }} />
+      <View
+        style={{
+          position: "absolute",
+          left: 56,
+          right: 18,
+          top: 0,
+          height: 1,
+          backgroundColor: LINE,
+          opacity: props.first ? 0 : 1,
+          pointerEvents: "none",
+        }}
+      />
     </View>
   );
 }
@@ -153,14 +200,42 @@ function TaskList(props: { list: Checklist }) {
   const split = () => open().length * ROW;
   const topOf = (id: string) => (sunk().includes(id) ? split() + HEAD + sunk().indexOf(id) * ROW : open().indexOf(id) * ROW);
   return (
-    <View role="list" accessibilityLabel="Tasks" style={{ height: list.tasks.length * ROW + (sunk().length ? HEAD : 0), borderRadius: 22, overflow: "hidden", backgroundColor: "#ffffff" }}>
-      <View style={{ position: "absolute", left: 18, right: 18, top: split(), height: HEAD, justifyContent: "flex-end", paddingBottom: 6, zIndex: 0, opacity: sunk().length ? 1 : 0, ...QUICK }}>
+    <View
+      role="list"
+      accessibilityLabel="Tasks"
+      style={{
+        height: list.tasks.length * ROW + (sunk().length ? HEAD : 0),
+        borderRadius: 22,
+        overflow: "hidden",
+        backgroundColor: "#ffffff",
+      }}
+    >
+      <View
+        style={{
+          position: "absolute",
+          left: 18,
+          right: 18,
+          top: split(),
+          height: HEAD,
+          justifyContent: "flex-end",
+          paddingBottom: 6,
+          zIndex: 0,
+          opacity: sunk().length ? 1 : 0,
+          ...QUICK,
+        }}
+      >
         <Text accessibilityElementsHidden={!sunk().length} style={{ ...NOTE, fontWeight: "500" }}>
           Done · {sunk().length}
         </Text>
       </View>
       {list.tasks.map((task) => (
-        <TaskRow task={task} list={list} top={topOf(task.id)} first={open()[0] === task.id || sunk()[0] === task.id} sunk={sunk().includes(task.id)} />
+        <TaskRow
+          task={task}
+          list={list}
+          top={topOf(task.id)}
+          first={open()[0] === task.id || sunk()[0] === task.id}
+          sunk={sunk().includes(task.id)}
+        />
       ))}
     </View>
   );
@@ -169,9 +244,24 @@ function TaskList(props: { list: Checklist }) {
 function Progress(props: { list: Checklist }) {
   const count = () => props.list.tasks.length - props.list.left();
   return (
-    <View role="progressbar" accessible accessibilityLabel="Tasks done" accessibilityValue={{ min: 0, max: props.list.tasks.length, now: count() }} style={{ flexDirection: "row", gap: 4 }}>
+    <View
+      role="progressbar"
+      accessible
+      accessibilityLabel="Tasks done"
+      accessibilityValue={{ min: 0, max: props.list.tasks.length, now: count() }}
+      style={{ flexDirection: "row", gap: 4 }}
+    >
       {props.list.tasks.map((_, i) => (
-        <View style={{ flex: 1, height: 6, borderRadius: 3, backgroundColor: i < count() ? TEAL : "#d5dedb", ...QUICK, transitionDuration: 240 }} />
+        <View
+          style={{
+            flex: 1,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: i < count() ? TEAL : "#d5dedb",
+            ...QUICK,
+            transitionDuration: 240,
+          }}
+        />
       ))}
     </View>
   );
@@ -182,7 +272,16 @@ function Opening(props: { tasks: Task[] }) {
   const ready = () => list.left() === 0;
   return (
     <View style={{ flex: 1, backgroundColor: PAGE }}>
-      <Scroll style={{ flex: 1 }} scrollbar={false} contentStyle={{ alignItems: "center", paddingHorizontal: 16, paddingTop: safeArea().top + 28, paddingBottom: safeArea().bottom + 28 }}>
+      <Scroll
+        style={{ flex: 1 }}
+        scrollbar={false}
+        contentStyle={{
+          alignItems: "center",
+          paddingHorizontal: 16,
+          paddingTop: safeArea().top + 28,
+          paddingBottom: safeArea().bottom + 28,
+        }}
+      >
         <View style={{ width: "100%", maxWidth: COLUMN }}>
           <View style={{ paddingHorizontal: 6 }}>
             <Text style={{ ...NOTE, fontSize: 14 }}>Tuesday · Doors open at 8:00</Text>
@@ -190,7 +289,23 @@ function Opening(props: { tasks: Task[] }) {
               <Text role="header" style={{ flex: 1, fontSize: 30, lineHeight: 38, fontWeight: "600", letterSpacing: -0.9, color: INK }}>
                 {ready() ? "Ready to open" : "Before we open"}
               </Text>
-              <Button accessibilityElementsHidden={!ready()} disabled={!ready()} onPress={list.reset} hitSlop={6} style={{ height: 34, paddingHorizontal: 14, borderRadius: 17, justifyContent: "center", backgroundColor: "#dfeae7", ...QUICK }} activeStyle={{ scale: 0.96 }} disabledStyle={{ opacity: 0 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: 2 }}>
+              <Button
+                accessibilityElementsHidden={!ready()}
+                disabled={!ready()}
+                onPress={list.reset}
+                hitSlop={6}
+                style={{
+                  height: 34,
+                  paddingHorizontal: 14,
+                  borderRadius: 17,
+                  justifyContent: "center",
+                  backgroundColor: "#dfeae7",
+                  ...QUICK,
+                }}
+                activeStyle={{ scale: 0.96 }}
+                disabledStyle={{ opacity: 0 }}
+                focusVisibleStyle={{ ...FOCUS, outlineOffset: 2 }}
+              >
                 <Text style={{ fontSize: 14, fontWeight: "500", color: TEAL }}>Start over</Text>
               </Button>
             </View>

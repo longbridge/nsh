@@ -337,7 +337,10 @@ function createCropper(room: () => Room) {
 
   // The crop as it is drawn, and what the hands add to it.
   const fields = ["x", "y", "w", "h", "px", "py", "size", "angle"] as const;
-  const now = Object.fromEntries(fields.map((f) => [f, createAnimatedValue(crop()[f])])) as Record<(typeof fields)[number], ReturnType<typeof createAnimatedValue>>;
+  const now = Object.fromEntries(fields.map((f) => [f, createAnimatedValue(crop()[f])])) as Record<
+    (typeof fields)[number],
+    ReturnType<typeof createAnimatedValue>
+  >;
   const dial = createAnimatedValue(0);
   const dialled = createAnimatedValue(0);
   const cornerX = createAnimatedValue(0);
@@ -434,7 +437,11 @@ function createCropper(room: () => Room) {
     const did = moved;
     moved = { x: 0, y: 0, pinch: 1, vx: 0, vy: 0 };
     const from = await base;
-    finish(from, filled(compose(from, { x: did.x, y: did.y, pinch: did.pinch, focus }, room(), ratio())), did.pinch === 1 ? [did.vx, did.vy] : [0, 0]);
+    finish(
+      from,
+      filled(compose(from, { x: did.x, y: did.y, pinch: did.pinch, focus }, room(), ratio())),
+      did.pinch === 1 ? [did.vx, did.vy] : [0, 0],
+    );
   };
   const zoom = async (by: number, x = 0, y = 0) => {
     remember("zoom");
@@ -552,7 +559,8 @@ type Cropper = ReturnType<typeof createCropper>;
 
 /** The picture with its frame, over the whole width between the header and the tools. `middle` is the stage's, on the page. */
 function CropStage(props: { cropper: Cropper; middle: number[]; label: string }) {
-  const { room, ratio, crop, pixels, now, angle, cornerX, cornerY, pullX, pullY, shiftX, shiftY, pinch, focusX, focusY, hand, fine } = props.cropper;
+  const { room, ratio, crop, pixels, now, angle, cornerX, cornerY, pullX, pullY, shiftX, shiftY, pinch, focusX, focusY, hand, fine } =
+    props.cropper;
   const { down, lift, drag, cornerEnd, zoom, nudge, fingers } = props.cropper;
   const local = (x: number, y: number): [number, number] => [x - props.middle[0], y - props.middle[1]];
   return (
@@ -588,7 +596,8 @@ function CropStage(props: { cropper: Cropper; middle: number[]; label: string })
           if (!fingers.busy()) down("picture");
           const touches = e.nativeEvent.touches;
           // Two fingers hold the point between them.
-          if (touches.length === 2) fingers.two(...local((touches[0].pageX + touches[1].pageX) / 2, (touches[0].pageY + touches[1].pageY) / 2));
+          if (touches.length === 2)
+            fingers.two(...local((touches[0].pageX + touches[1].pageX) / 2, (touches[0].pageY + touches[1].pageY) / 2));
         }}
         onTouchEnd={lift}
         onPanStart={fingers.panStart}
@@ -625,7 +634,12 @@ function CropStage(props: { cropper: Cropper; middle: number[]; label: string })
           onPanEnd={(e) => cornerEnd(corner, e)}
           onTouchEnd={lift}
           onKeyDown={(e) => {
-            const by: Record<string, [number, number]> = { ArrowLeft: [-16, 0], ArrowRight: [16, 0], ArrowUp: [0, -16], ArrowDown: [0, 16] };
+            const by: Record<string, [number, number]> = {
+              ArrowLeft: [-16, 0],
+              ArrowRight: [16, 0],
+              ArrowUp: [0, -16],
+              ArrowDown: [0, 16],
+            };
             if (by[e.key]) nudge(...by[e.key], corner);
           }}
           class="focus-visible:outline-2 focus-visible:outline-white"
@@ -676,14 +690,28 @@ function StraightenDial(props: { cropper: Cropper; width: number }) {
       <View style={{ position: "absolute", left: 0, right: 0, bottom: 12, height: 24 }}>
         <Shader source={DIAL} uniforms={{ angle }} style={{ flex: 1 }} />
       </View>
-      <View style={{ position: "absolute", left: "50%", marginLeft: -1, bottom: 8, width: 2, height: 32, borderRadius: 1, backgroundColor: "#ffcc6b" }} />
+      <View
+        style={{
+          position: "absolute",
+          left: "50%",
+          marginLeft: -1,
+          bottom: 8,
+          width: 2,
+          height: 32,
+          borderRadius: 1,
+          backgroundColor: "#ffcc6b",
+        }}
+      />
     </View>
   );
 }
 
 function App() {
   setColorScheme("dark");
-  const room = computed(() => ({ w: Math.min(windowSize().width / 2 - 24, 400), h: Math.max((windowSize().height - HEADER - TOOLS) / 2 - 14, 80) }));
+  const room = computed(() => ({
+    w: Math.min(windowSize().width / 2 - 24, 400),
+    h: Math.max((windowSize().height - HEADER - TOOLS) / 2 - 14, 80),
+  }));
   const middle = computed(() => [windowSize().width / 2, HEADER + (windowSize().height - HEADER - TOOLS) / 2]);
 
   const cropper = createCropper(room);
@@ -695,11 +723,21 @@ function App() {
       <CropStage cropper={cropper} middle={middle()} label="Picture: a lighthouse at dusk" />
 
       <View style={{ height: HEADER, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, justifyContent: "space-between" }}>
-        <Button disabled={!changed()} onPress={undo} class={quiet} style={{ height: 44, minWidth: 72, paddingHorizontal: 14, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
+        <Button
+          disabled={!changed()}
+          onPress={undo}
+          class={quiet}
+          style={{ height: 44, minWidth: 72, paddingHorizontal: 14, borderRadius: 12, alignItems: "center", justifyContent: "center" }}
+        >
           <Text style={{ fontSize: 16, fontWeight: "500", color: changed() ? "#f2f2f3" : "#6d7076" }}>Undo</Text>
         </Button>
         <Text style={{ fontSize: 14, color: "#a9acb3", fontVariant: ["tabular-nums"] }}>{pixels()}</Text>
-        <Button disabled={!changed()} onPress={reset} class={quiet} style={{ height: 44, minWidth: 72, paddingHorizontal: 14, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
+        <Button
+          disabled={!changed()}
+          onPress={reset}
+          class={quiet}
+          style={{ height: 44, minWidth: 72, paddingHorizontal: 14, borderRadius: 12, alignItems: "center", justifyContent: "center" }}
+        >
           <Text style={{ fontSize: 16, fontWeight: "500", color: changed() ? "#f2f2f3" : "#6d7076" }}>Reset</Text>
         </Button>
       </View>
@@ -715,7 +753,14 @@ function App() {
               onPress={() => choose(r.ratio)}
               accessibilityState={{ pressed: ratio() === r.ratio }}
               class="focus-visible:outline-2 focus-visible:outline-white active:scale-97"
-              style={{ width: 62, height: 44, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: ratio() === r.ratio ? "#f2f2f3" : "#212327" }}
+              style={{
+                width: 62,
+                height: 44,
+                borderRadius: 12,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: ratio() === r.ratio ? "#f2f2f3" : "#212327",
+              }}
             >
               <Text style={{ fontSize: 15, fontWeight: "500", color: ratio() === r.ratio ? "#17181b" : "#d8dade" }}>{r.name}</Text>
             </Button>

@@ -6,6 +6,7 @@
 // it passes a quarter.
 import {
   announce,
+  cleanup,
   Clipboard,
   computed,
   createAnimatedValue,
@@ -100,7 +101,10 @@ const status = (start: number) => {
   const worst = parts.reduce((a, b) => (WORST.indexOf(b.mood) > WORST.indexOf(a.mood) ? b : a));
   if (worst.mood === "good") return { text: "Everyone is at work", mood: worst.mood };
   const names = parts.filter((p) => p.word === worst.word).map((p) => p.name);
-  return { text: `${worst.word} in ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0]}`, mood: worst.mood };
+  return {
+    text: `${worst.word} in ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0]}`,
+    mood: worst.mood,
+  };
 };
 
 /** A day from night through morning to evening, `ahead` hours further on. */
@@ -173,9 +177,11 @@ function App() {
     dx.set(0);
     go(start());
   };
-  const best = () => GOOD.map((g) => (start() > g.to ? g.to : Math.max(start(), g.from))).sort((a, b) => Math.abs(a - start()) - Math.abs(b - start()))[0];
+  const best = () =>
+    GOOD.map((g) => (start() > g.to ? g.to : Math.max(start(), g.from))).sort((a, b) => Math.abs(a - start()) - Math.abs(b - start()))[0];
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(timer));
   const copy = async () => {
     const lines = CITIES.map((city) => {
       const other = day(start(), city.ahead) !== DAYS[1] ? `, ${day(start(), city.ahead)}` : "";
@@ -189,13 +195,16 @@ function App() {
   };
 
   return (
-    <Scroll style={{ flex: 1, backgroundColor: "#f7f6f3" }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingVertical: 16 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: "#f7f6f3" }}
+      contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingVertical: 16 }}
+    >
       <View style={{ width: width() }}>
         <Text style={{ fontSize: 15, color: QUIET }}>{`${MEETING}, ${DAYS[1]}`}</Text>
-        <Text style={{ fontSize: 34, lineHeight: 44, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"] }}>{span(start(), 0)}</Text>
-        <Text style={{ fontSize: 17, lineHeight: 24, fontWeight: "500", color: WORD[status(start()).mood] }}>
-          {status(start()).text}
+        <Text style={{ fontSize: 34, lineHeight: 44, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"] }}>
+          {span(start(), 0)}
         </Text>
+        <Text style={{ fontSize: 17, lineHeight: 24, fontWeight: "500", color: WORD[status(start()).mood] }}>{status(start()).text}</Text>
 
         <View style={{ height: 24 }} />
         <View
@@ -207,7 +216,16 @@ function App() {
           accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
           onAccessibilityAction={(e) => go(start() + (e.actionName === "increment" ? 0.25 : -0.25))}
           onKeyDown={(e) => {
-            const by: Record<string, number> = { ArrowRight: 0.25, ArrowUp: 0.25, ArrowLeft: -0.25, ArrowDown: -0.25, PageUp: 1, PageDown: -1, Home: -24, End: 24 };
+            const by: Record<string, number> = {
+              ArrowRight: 0.25,
+              ArrowUp: 0.25,
+              ArrowLeft: -0.25,
+              ArrowDown: -0.25,
+              PageUp: 1,
+              PageDown: -1,
+              Home: -24,
+              End: 24,
+            };
             if (by[e.key]) go(start() + by[e.key]);
           }}
           pan={{ x: dx }}
@@ -233,14 +251,28 @@ function App() {
                   <Text style={{ fontSize: 14, fontWeight: "600", color: INK, marginRight: 8 }}>
                     {day(start(), city.ahead) === DAYS[1] ? "" : day(start(), city.ahead).slice(0, 3)}
                   </Text>
-                  <Text style={{ fontSize: 16, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"] }}>{clock(start() + city.ahead)}</Text>
-                  <Text style={{ width: 72, textAlign: "right", fontSize: 15, fontWeight: "500", color: WORD[now().mood] }}>{now().word}</Text>
+                  <Text style={{ fontSize: 16, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"] }}>
+                    {clock(start() + city.ahead)}
+                  </Text>
+                  <Text style={{ width: 72, textAlign: "right", fontSize: 15, fontWeight: "500", color: WORD[now().mood] }}>
+                    {now().word}
+                  </Text>
                 </View>
                 <View style={{ height: 32 }}>
                   <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, borderRadius: 8, overflow: "hidden" }}>
                     <Shader source={BAND} uniforms={{ ahead: city.ahead }} style={{ flex: 1 }} />
                     <If when={midnight > 0}>
-                      <Text style={{ position: "absolute", left: midnight * hour() + 6, top: 8, fontSize: 12, lineHeight: 16, fontWeight: "500", color: "#ffffff" }}>
+                      <Text
+                        style={{
+                          position: "absolute",
+                          left: midnight * hour() + 6,
+                          top: 8,
+                          fontSize: 12,
+                          lineHeight: 16,
+                          fontWeight: "500",
+                          color: "#ffffff",
+                        }}
+                      >
                         {day(midnight, city.ahead).slice(0, 3)}
                       </Text>
                     </If>
@@ -269,7 +301,17 @@ function App() {
 
           <View style={{ height: 34, marginTop: -4 }}>
             {GOOD.map((good) => (
-              <View style={{ position: "absolute", left: good.from * hour(), width: (good.to - good.from + 1) * hour(), top: 0, height: 3, borderRadius: 1.5, backgroundColor: TILE.good }} />
+              <View
+                style={{
+                  position: "absolute",
+                  left: good.from * hour(),
+                  width: (good.to - good.from + 1) * hour(),
+                  top: 0,
+                  height: 3,
+                  borderRadius: 1.5,
+                  backgroundColor: TILE.good,
+                }}
+              />
             ))}
             {[0, 6, 12, 18, 24].map((mark) => (
               <Text
@@ -297,14 +339,30 @@ function App() {
               announce(`${span(start(), 0)}, ${status(start()).text}`);
             }}
             class="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 active:scale-97 hover:bg-black/8"
-            style={{ flex: 1, maxWidth: 190, height: 48, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: "#e9e7e1" }}
+            style={{
+              flex: 1,
+              maxWidth: 190,
+              height: 48,
+              borderRadius: 12,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: "#e9e7e1",
+            }}
           >
             <Text style={{ fontSize: 15, fontWeight: "600", color: INK }}>Nearest good time</Text>
           </Button>
           <Button
             onPress={copy}
             class="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 active:scale-97"
-            style={{ flex: 1, maxWidth: 190, height: 48, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: INK }}
+            style={{
+              flex: 1,
+              maxWidth: 190,
+              height: 48,
+              borderRadius: 12,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: INK,
+            }}
           >
             <Text style={{ fontSize: 15, fontWeight: "600", color: "#ffffff" }}>{copied() || "Copy times"}</Text>
           </Button>

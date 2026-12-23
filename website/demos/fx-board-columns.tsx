@@ -5,7 +5,26 @@
 // What to take: `createBoard`, which holds the cards, what is held and undo, and `Card`.
 // `App` only says where the places are. `BUNCH` draws the flowers.
 
-import { announce, type AnimatedValue, cleanup, computed, createAnimatedValue, effect, keymap, mount, reduceMotion, Scroll, Shader, setColorScheme, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
+import {
+  announce,
+  type AnimatedValue,
+  cleanup,
+  computed,
+  createAnimatedValue,
+  effect,
+  keymap,
+  mount,
+  reduceMotion,
+  Scroll,
+  Shader,
+  setColorScheme,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 const INK = "#1f2b24";
@@ -25,14 +44,62 @@ interface Order {
 }
 
 const ORDERS: Order[] = [
-  { id: "a", flowers: "Peonies", who: "Ines Moreau", time: "9:30", look: { kind: 0, deep: "#d2577a", light: "#ffd3da", small: "#f3e9c9", paper: "#cfae86" } },
-  { id: "b", flowers: "Tulips", who: "Jonas Weber", time: "10:00", look: { kind: 1, deep: "#e0692f", light: "#ffc27a", small: "#f7e7b4", paper: "#f0ebe0" } },
-  { id: "c", flowers: "Daisies and cornflowers", who: "Mei Tanaka", time: "10:15", look: { kind: 2, deep: "#f3f1ea", light: "#ffffff", small: "#4c6fc4", paper: "#cfae86" } },
-  { id: "d", flowers: "Dahlias", who: "Rosa Okafor", time: "11:00", look: { kind: 0, deep: "#8d2743", light: "#d9647a", small: "#e9b45c", paper: "#e4d8c6" } },
-  { id: "e", flowers: "Cream roses", who: "Theo Lindqvist", time: "11:30", look: { kind: 0, deep: "#d9b98a", light: "#fff6e2", small: "#b9c9a4", paper: "#b98f68" } },
-  { id: "f", flowers: "Purple tulips", who: "Lucia Ferrante", time: "13:00", look: { kind: 1, deep: "#6b3f94", light: "#b893d6", small: "#eadcf2", paper: "#efe8f2" } },
-  { id: "g", flowers: "Yellow daisies", who: "Karim Haddad", time: "14:30", look: { kind: 2, deep: "#f0b62f", light: "#ffe08a", small: "#fdf6df", paper: "#cfae86" } },
-  { id: "h", flowers: "Wedding table, six small bunches", who: "Alexandra Papadopoulou", time: "15:00", look: { kind: 0, deep: "#c99ab8", light: "#f8e6f0", small: "#9fb7d8", paper: "#f0ebe0" } },
+  {
+    id: "a",
+    flowers: "Peonies",
+    who: "Ines Moreau",
+    time: "9:30",
+    look: { kind: 0, deep: "#d2577a", light: "#ffd3da", small: "#f3e9c9", paper: "#cfae86" },
+  },
+  {
+    id: "b",
+    flowers: "Tulips",
+    who: "Jonas Weber",
+    time: "10:00",
+    look: { kind: 1, deep: "#e0692f", light: "#ffc27a", small: "#f7e7b4", paper: "#f0ebe0" },
+  },
+  {
+    id: "c",
+    flowers: "Daisies and cornflowers",
+    who: "Mei Tanaka",
+    time: "10:15",
+    look: { kind: 2, deep: "#f3f1ea", light: "#ffffff", small: "#4c6fc4", paper: "#cfae86" },
+  },
+  {
+    id: "d",
+    flowers: "Dahlias",
+    who: "Rosa Okafor",
+    time: "11:00",
+    look: { kind: 0, deep: "#8d2743", light: "#d9647a", small: "#e9b45c", paper: "#e4d8c6" },
+  },
+  {
+    id: "e",
+    flowers: "Cream roses",
+    who: "Theo Lindqvist",
+    time: "11:30",
+    look: { kind: 0, deep: "#d9b98a", light: "#fff6e2", small: "#b9c9a4", paper: "#b98f68" },
+  },
+  {
+    id: "f",
+    flowers: "Purple tulips",
+    who: "Lucia Ferrante",
+    time: "13:00",
+    look: { kind: 1, deep: "#6b3f94", light: "#b893d6", small: "#eadcf2", paper: "#efe8f2" },
+  },
+  {
+    id: "g",
+    flowers: "Yellow daisies",
+    who: "Karim Haddad",
+    time: "14:30",
+    look: { kind: 2, deep: "#f0b62f", light: "#ffe08a", small: "#fdf6df", paper: "#cfae86" },
+  },
+  {
+    id: "h",
+    flowers: "Wedding table, six small bunches",
+    who: "Alexandra Papadopoulou",
+    time: "15:00",
+    look: { kind: 0, deep: "#c99ab8", light: "#f8e6f0", small: "#9fb7d8", paper: "#f0ebe0" },
+  },
 ];
 
 interface Column {
@@ -198,7 +265,12 @@ function createBoard(orders: Order[], columns: Column[], start: Board, { size, p
   for (const { id } of orders) {
     const { column, index } = placeOf(start, id);
     const at = slot(column, index);
-    motions.set(id, { x: createAnimatedValue(at.x), y: createAnimatedValue(at.y), late: createAnimatedValue(at.x), raised: createAnimatedValue(0) });
+    motions.set(id, {
+      x: createAnimatedValue(at.x),
+      y: createAnimatedValue(at.y),
+      late: createAnimatedValue(at.x),
+      raised: createAnimatedValue(0),
+    });
   }
 
   const name = (id: string) => orders.find((o) => o.id === id)!.flowers;
@@ -318,10 +390,15 @@ function Card(props: { order: Order; state: BoardState; upright: boolean }) {
     const up = mine() ? 1 : 0;
     untracked(() => (reduceMotion() ? motion.raised.set(up) : motion.raised.timing(up, { duration: up ? 120 : 180, easing: "easeOut" })));
   });
-  const lean = motion.x.sub(motion.late).mul(motion.raised).interpolate({ inputRange: [-70, 70], outputRange: reduceMotion() ? ["0deg", "0deg"] : ["-7deg", "7deg"] });
+  const lean = motion.x
+    .sub(motion.late)
+    .mul(motion.raised)
+    .interpolate({ inputRange: [-70, 70], outputRange: reduceMotion() ? ["0deg", "0deg"] : ["-7deg", "7deg"] });
 
   // Only once this pull is over: the card must not take up what is left of it.
-  const free = () => loose() === id && setTimeout(() => loose.set(""), 60);
+  let freeing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(freeing));
+  const free = () => loose() === id && (freeing = setTimeout(() => loose.set(""), 60));
 
   return (
     <View
@@ -375,15 +452,70 @@ function Card(props: { order: Order; state: BoardState; upright: boolean }) {
         scale: motion.raised.interpolate({ inputRange: [0, 1], outputRange: [1, 1.03] }),
       }}
     >
-      <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, borderRadius: 14, boxShadow: "0 1px 2px rgba(24,44,32,0.14)" }} />
-      <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, borderRadius: 14, boxShadow: "0 4px 8px rgba(24,44,32,0.14), 0 18px 34px rgba(24,44,32,0.24)", opacity: motion.raised }} />
-      <View style={{ flex: 1, flexDirection: props.upright ? "column" : "row", borderRadius: 14, overflow: "hidden", backgroundColor: "#ffffff" }}>
-        <Shader source={BUNCH} uniforms={{ ...props.order.look, seed: ORDERS.indexOf(props.order) * 0.9 }} style={props.upright ? { height: 84 } : { width: 92 }} />
-        <View style={props.upright ? { flex: 1, paddingHorizontal: 9, paddingTop: 7 } : { flex: 1, paddingLeft: 14, paddingRight: 12, justifyContent: "center" }}>
-          <Text style={{ numberOfLines: props.upright ? 1 : 2, fontSize: props.upright ? 14 : 16, lineHeight: props.upright ? 19 : 21, fontWeight: "600", color: INK }}>{props.order.flowers}</Text>
+      <View
+        style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, borderRadius: 14, boxShadow: "0 1px 2px rgba(24,44,32,0.14)" }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          borderRadius: 14,
+          boxShadow: "0 4px 8px rgba(24,44,32,0.14), 0 18px 34px rgba(24,44,32,0.24)",
+          opacity: motion.raised,
+        }}
+      />
+      <View
+        style={{
+          flex: 1,
+          flexDirection: props.upright ? "column" : "row",
+          borderRadius: 14,
+          overflow: "hidden",
+          backgroundColor: "#ffffff",
+        }}
+      >
+        <Shader
+          source={BUNCH}
+          uniforms={{ ...props.order.look, seed: ORDERS.indexOf(props.order) * 0.9 }}
+          style={props.upright ? { height: 84 } : { width: 92 }}
+        />
+        <View
+          style={
+            props.upright
+              ? { flex: 1, paddingHorizontal: 9, paddingTop: 7 }
+              : { flex: 1, paddingLeft: 14, paddingRight: 12, justifyContent: "center" }
+          }
+        >
+          <Text
+            style={{
+              numberOfLines: props.upright ? 1 : 2,
+              fontSize: props.upright ? 14 : 16,
+              lineHeight: props.upright ? 19 : 21,
+              fontWeight: "600",
+              color: INK,
+            }}
+          >
+            {props.order.flowers}
+          </Text>
           <View style={{ flexDirection: props.upright ? "column" : "row", gap: props.upright ? 0 : 10, marginTop: props.upright ? 0 : 3 }}>
-            <Text style={{ flex: props.upright ? undefined : 1, numberOfLines: 1, fontSize: props.upright ? 12 : 14, lineHeight: props.upright ? 17 : 20, color: MUTED }}>{props.order.who}</Text>
-            <Text style={{ fontSize: props.upright ? 12 : 14, lineHeight: props.upright ? 17 : 20, fontVariant: ["tabular-nums"], color: INK }}>{props.order.time}</Text>
+            <Text
+              style={{
+                flex: props.upright ? undefined : 1,
+                numberOfLines: 1,
+                fontSize: props.upright ? 12 : 14,
+                lineHeight: props.upright ? 17 : 20,
+                color: MUTED,
+              }}
+            >
+              {props.order.who}
+            </Text>
+            <Text
+              style={{ fontSize: props.upright ? 12 : 14, lineHeight: props.upright ? 17 : 20, fontVariant: ["tabular-nums"], color: INK }}
+            >
+              {props.order.time}
+            </Text>
           </View>
         </View>
       </View>
@@ -404,7 +536,11 @@ function App() {
   const state = createBoard(ORDERS, COLUMNS, START, { size: card, pitch: () => wide() + between(), slot });
   const { board, held, past, note, over, undo } = state;
   const longest = () => Math.max(...board().map((ids) => ids.length));
-  const tall = () => Math.max(HEAD + Math.max(longest(), small() ? 4 : 5) * (card().height + GAP) + (over(1) ? 30 : 4), small() ? windowSize().height - 190 : 0);
+  const tall = () =>
+    Math.max(
+      HEAD + Math.max(longest(), small() ? 4 : 5) * (card().height + GAP) + (over(1) ? 30 : 4),
+      small() ? windowSize().height - 190 : 0,
+    );
 
   const ready = computed(() => board()[2].length);
   const shade = () => {
@@ -419,8 +555,15 @@ function App() {
       <Scroll style={{ flex: 1 }} contentStyle={{ alignItems: "center", paddingTop: small() ? 20 : 40, paddingBottom: 88 }}>
         <View style={{ width: room() }}>
           <View style={{ paddingHorizontal: small() ? 6 : 4, marginBottom: small() ? 14 : 22 }}>
-            <Text role="header" style={{ fontSize: small() ? 24 : 28, lineHeight: small() ? 31 : 36, fontWeight: "700", letterSpacing: -0.5, color: INK }}>Orders for Saturday</Text>
-            <Text style={{ fontSize: 15, lineHeight: 22, color: MUTED }}>{ready() === ORDERS.length ? "All ready" : `${ready()} of ${ORDERS.length} ready`}</Text>
+            <Text
+              role="header"
+              style={{ fontSize: small() ? 24 : 28, lineHeight: small() ? 31 : 36, fontWeight: "700", letterSpacing: -0.5, color: INK }}
+            >
+              Orders for Saturday
+            </Text>
+            <Text style={{ fontSize: 15, lineHeight: 22, color: MUTED }}>
+              {ready() === ORDERS.length ? "All ready" : `${ready()} of ${ORDERS.length} ready`}
+            </Text>
           </View>
           <View style={{ height: tall() }}>
             <Each of={COLUMNS.map((column, i) => ({ ...column, i }))}>
@@ -440,17 +583,60 @@ function App() {
                       transitionDuration: reduceMotion() ? 0 : 160,
                     }}
                   >
-                    <View style={{ height: HEAD, paddingHorizontal: small() ? 10 : 16, flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      <Text role="header" style={{ flex: 1, numberOfLines: 1, fontSize: small() ? 13 : 16, lineHeight: 22, fontWeight: "600", color: over(column().i) ? "#7d360b" : INK }}>{small() ? column().short : column().title}</Text>
-                      <Text style={{ fontSize: small() ? 13 : 15, lineHeight: 22, fontWeight: over(column().i) ? "700" : "400", fontVariant: ["tabular-nums"], color: over(column().i) ? OVER : MUTED }}>
+                    <View
+                      style={{ height: HEAD, paddingHorizontal: small() ? 10 : 16, flexDirection: "row", alignItems: "center", gap: 6 }}
+                    >
+                      <Text
+                        role="header"
+                        style={{
+                          flex: 1,
+                          numberOfLines: 1,
+                          fontSize: small() ? 13 : 16,
+                          lineHeight: 22,
+                          fontWeight: "600",
+                          color: over(column().i) ? "#7d360b" : INK,
+                        }}
+                      >
+                        {small() ? column().short : column().title}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: small() ? 13 : 15,
+                          lineHeight: 22,
+                          fontWeight: over(column().i) ? "700" : "400",
+                          fontVariant: ["tabular-nums"],
+                          color: over(column().i) ? OVER : MUTED,
+                        }}
+                      >
                         {column().limit ? `${count()}${small() ? "/" : " of "}${column().limit}` : String(count())}
                       </Text>
                     </View>
                     <If when={count() === 0}>
-                      <Text style={{ paddingTop: 34, paddingHorizontal: 8, textAlign: "center", fontSize: small() ? 13 : 15, lineHeight: 21, color: MUTED }}>{column().empty}</Text>
+                      <Text
+                        style={{
+                          paddingTop: 34,
+                          paddingHorizontal: 8,
+                          textAlign: "center",
+                          fontSize: small() ? 13 : 15,
+                          lineHeight: 21,
+                          color: MUTED,
+                        }}
+                      >
+                        {column().empty}
+                      </Text>
                     </If>
                     <If when={over(column().i)}>
-                      <Text style={{ position: "absolute", left: small() ? 10 : 16, right: 8, top: HEAD + count() * (card().height + GAP) + 2, fontSize: small() ? 12 : 14, lineHeight: small() ? 17 : 20, color: "#7d360b" }}>
+                      <Text
+                        style={{
+                          position: "absolute",
+                          left: small() ? 10 : 16,
+                          right: 8,
+                          top: HEAD + count() * (card().height + GAP) + 2,
+                          fontSize: small() ? 12 : 14,
+                          lineHeight: small() ? 17 : 20,
+                          color: "#7d360b",
+                        }}
+                      >
                         {`${count() - column().limit} more than the bench holds`}
                       </Text>
                     </If>
@@ -459,9 +645,21 @@ function App() {
               }}
             </Each>
             <If when={shade() !== null}>
-              <View style={{ position: "absolute", left: 0, top: 0, ...card(), borderRadius: 14, backgroundColor: "rgba(31,60,42,0.10)", translate: [shade()?.x ?? 0, shade()?.y ?? 0] }} />
+              <View
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  top: 0,
+                  ...card(),
+                  borderRadius: 14,
+                  backgroundColor: "rgba(31,60,42,0.10)",
+                  translate: [shade()?.x ?? 0, shade()?.y ?? 0],
+                }}
+              />
             </If>
-            <Each of={ORDERS} key={(order: Order) => order.id}>{(order: () => Order) => <Card order={order()} state={state} upright={small()} />}</Each>
+            <Each of={ORDERS} key={(order: Order) => order.id}>
+              {(order: () => Order) => <Card order={order()} state={state} upright={small()} />}
+            </Each>
           </View>
         </View>
       </Scroll>
@@ -485,7 +683,12 @@ function App() {
         >
           <Text style={{ flexShrink: 1, numberOfLines: 1, fontSize: 15, lineHeight: 21, color: "#f2f7f3" }}>{note() || " "}</Text>
           <If when={past().length > 0 && note() !== "Undone"}>
-            <Button onPress={undo} disabled={!note()} class="h-9 items-center justify-center rounded-full bg-white/12 px-4 hover:bg-white/20 active:bg-white/30 focus-visible:outline-2 focus-visible:outline-[#cfe8d6]" style={{ cursor: "pointer" }}>
+            <Button
+              onPress={undo}
+              disabled={!note()}
+              class="h-9 items-center justify-center rounded-full bg-white/12 px-4 hover:bg-white/20 active:bg-white/30 focus-visible:outline-2 focus-visible:outline-[#cfe8d6]"
+              style={{ cursor: "pointer" }}
+            >
               <Text style={{ fontSize: 15, lineHeight: 21, fontWeight: "600", color: "#ffffff" }}>Undo</Text>
             </Button>
           </If>

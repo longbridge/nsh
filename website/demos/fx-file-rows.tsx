@@ -11,6 +11,7 @@ import {
   announce,
   computed,
   createAnimatedValue,
+  Image,
   LayoutAnimation,
   mount,
   reduceMotion,
@@ -22,7 +23,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Checkbox } from "nsh/base";
-import { CheckMark } from "./palette";
 
 const INK = "#1c1b22";
 const MUTED = "#65626d";
@@ -52,6 +52,11 @@ const count = (n: number) => `${n} ${n === 1 ? "receipt" : "receipts"}`;
 const sum = (receipts: Receipt[]) => receipts.reduce((all, r) => all + r.cents, 0);
 
 const SLIP = { width: 176, height: 54 };
+
+const CHECK = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M4.5 10.5 8.5 14 15.5 6" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+)}`;
+const CheckMark = () => <Image src={CHECK} style={{ pointerEvents: "none", width: 16, height: 16, tintColor: "#ffffff" }} />;
 
 /** A few paper slips on top of each other: what is being moved, however many. */
 function Slips(props: { receipts: Receipt[] }) {
@@ -113,7 +118,7 @@ function Row(props: RowProps) {
         class={`flex-row items-center px-4 ${props.picked ? "bg-[#efedfa]" : "hover:bg-[#f7f6f9]"} active:bg-[#e8e5f6] ${FOCUS}`}
         style={{ height: 60, gap: 14, borderBottomWidth: 1, borderColor: RULE, cursor: "pointer" }}
         indicatorClass="size-5 items-center justify-center rounded-md border-[1.5px] border-[#8b8794] checked:border-[#4338a8] checked:bg-[#4338a8]"
-        indicator={<If when={props.picked}><CheckMark size={16} tint="#ffffff" weight={2.4} /></If>}
+        indicator={<If when={props.picked}><CheckMark /></If>}
       >
         <View style={{ flex: 1 }}>
           <Text style={{ numberOfLines: 1, fontSize: 15, lineHeight: 21, fontWeight: "500", color: INK }}>{props.receipt.from}</Text>
@@ -171,7 +176,11 @@ function Tray(props: TrayProps) {
     >
       <Button
         onPress={props.onPress}
-        accessibilityLabel={props.picked.length ? `Move ${count(props.picked.length)} to ${props.category.name}` : `${props.category.name}, ${count(props.filed.length)}, ${money(sum(props.filed))}`}
+        accessibilityLabel={
+          props.picked.length
+            ? `Move ${count(props.picked.length)} to ${props.category.name}`
+            : `${props.category.name}, ${count(props.filed.length)}, ${money(sum(props.filed))}`
+        }
         class={`active:scale-98 transition duration-100 ${FOCUS}`}
         style={{
           height: props.compact ? 74 : 92,
@@ -187,15 +196,41 @@ function Tray(props: TrayProps) {
           <View style={{ width: 10, height: 10, borderRadius: 3, backgroundColor: props.category.tint }} />
           <Text style={{ flex: 1, fontSize: 15, lineHeight: 21, fontWeight: "600", color: INK }}>{props.category.name}</Text>
           <If when={props.digit !== undefined}>
-            <Text style={{ width: 20, fontSize: 12, lineHeight: 20, textAlign: "center", borderRadius: 5, backgroundColor: "#f0eef3", color: MUTED }}>{String(props.digit)}</Text>
+            <Text
+              style={{
+                width: 20,
+                fontSize: 12,
+                lineHeight: 20,
+                textAlign: "center",
+                borderRadius: 5,
+                backgroundColor: "#f0eef3",
+                color: MUTED,
+              }}
+            >
+              {String(props.digit)}
+            </Text>
           </If>
         </View>
-        <Text style={{ marginTop: props.compact ? 0 : 3, fontSize: props.compact ? 17 : 21, lineHeight: props.compact ? 23 : 28, fontWeight: "600", letterSpacing: -0.3, fontVariant: ["tabular-nums"], color: news().length ? props.category.tint : INK }}>
+        <Text
+          style={{
+            marginTop: props.compact ? 0 : 3,
+            fontSize: props.compact ? 17 : 21,
+            lineHeight: props.compact ? 23 : 28,
+            fontWeight: "600",
+            letterSpacing: -0.3,
+            fontVariant: ["tabular-nums"],
+            color: news().length ? props.category.tint : INK,
+          }}
+        >
           {money(total())}
         </Text>
         <If when={!props.compact}>
           <Text style={{ fontSize: 13, lineHeight: 18, color: MUTED }}>
-            {news().length ? `${money(sum(news()))} more` : props.picked.length ? `Move ${count(props.picked.length)} here` : count(props.filed.length)}
+            {news().length
+              ? `${money(sum(news()))} more`
+              : props.picked.length
+                ? `Move ${count(props.picked.length)} here`
+                : count(props.filed.length)}
           </Text>
         </If>
       </Button>
@@ -225,7 +260,11 @@ function Tray(props: TrayProps) {
 
 function TextButton(props: { label: string; onPress: () => void }) {
   return (
-    <Button onPress={props.onPress} class={`h-9 justify-center rounded-lg px-3 hover:bg-[#efedfa] active:bg-[#e2dff4] ${FOCUS}`} style={{ cursor: "pointer" }}>
+    <Button
+      onPress={props.onPress}
+      class={`h-9 justify-center rounded-lg px-3 hover:bg-[#efedfa] active:bg-[#e2dff4] ${FOCUS}`}
+      style={{ cursor: "pointer" }}
+    >
       <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "600", color: ACCENT }}>{props.label}</Text>
     </Button>
   );
@@ -355,7 +394,11 @@ function App() {
                     picked={category.id === view() ? [] : chosen()}
                     moving={moving}
                     onFile={(moved) => file(moved, category.id)}
-                    onPress={() => (chosen().length && view() !== category.id ? file(chosen(), category.id) : show(view() === category.id ? null : category.id))}
+                    onPress={() =>
+                      chosen().length && view() !== category.id
+                        ? file(chosen(), category.id)
+                        : show(view() === category.id ? null : category.id)
+                    }
                   />
                 </View>
               );
@@ -368,9 +411,31 @@ function App() {
 
   return (
     <View onKeyDown={onKey} style={{ flex: 1, alignItems: "center", backgroundColor: "#f6f5f8" }}>
-      <View style={{ flex: 1, width: Math.min(windowSize().width, 960), padding: wide() ? 32 : 0, paddingBottom: wide() ? 32 : 12, flexDirection: wide() ? "row" : "column", gap: wide() ? 24 : 12 }}>
-        <View style={{ flex: 1, backgroundColor: "#ffffff", borderRadius: wide() ? 16 : 0, overflow: "hidden", boxShadow: "0 0 0 1px #e1dfe6" }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 14, paddingHorizontal: 16, paddingTop: 16, paddingBottom: 14, borderBottomWidth: 1, borderColor: RULE }}>
+      <View
+        style={{
+          flex: 1,
+          width: Math.min(windowSize().width, 960),
+          padding: wide() ? 32 : 0,
+          paddingBottom: wide() ? 32 : 12,
+          flexDirection: wide() ? "row" : "column",
+          gap: wide() ? 24 : 12,
+        }}
+      >
+        <View
+          style={{ flex: 1, backgroundColor: "#ffffff", borderRadius: wide() ? 16 : 0, overflow: "hidden", boxShadow: "0 0 0 1px #e1dfe6" }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 14,
+              paddingHorizontal: 16,
+              paddingTop: 16,
+              paddingBottom: 14,
+              borderBottomWidth: 1,
+              borderColor: RULE,
+            }}
+          >
             <Checkbox
               checked={listed().length > 0 && chosen().length === listed().length}
               indeterminate={chosen().length > 0 && chosen().length < listed().length}
@@ -382,15 +447,23 @@ function App() {
               indicatorClass="size-5 items-center justify-center rounded-md border-[1.5px] border-[#8b8794] checked:border-[#4338a8] checked:bg-[#4338a8] indeterminate:border-[#4338a8] indeterminate:bg-[#4338a8]"
               indicator={
                 <>
-                  <If when={chosen().length > 0 && chosen().length === listed().length}><CheckMark size={16} tint="#ffffff" weight={2.4} /></If>
-                  <If when={chosen().length > 0 && chosen().length < listed().length}><View style={{ width: 9, height: 2, borderRadius: 1, backgroundColor: "#ffffff" }} /></If>
+                  <If when={chosen().length > 0 && chosen().length === listed().length}>
+                    <CheckMark />
+                  </If>
+                  <If when={chosen().length > 0 && chosen().length < listed().length}>
+                    <View style={{ width: 9, height: 2, borderRadius: 1, backgroundColor: "#ffffff" }} />
+                  </If>
                 </>
               }
             />
             <View style={{ flex: 1 }}>
-              <Text role="header" style={{ fontSize: 20, lineHeight: 27, fontWeight: "700", letterSpacing: -0.3, color: INK }}>{nameOf(view())}</Text>
+              <Text role="header" style={{ fontSize: 20, lineHeight: 27, fontWeight: "700", letterSpacing: -0.3, color: INK }}>
+                {nameOf(view())}
+              </Text>
               <Text style={{ fontSize: 14, lineHeight: 20, fontVariant: ["tabular-nums"], color: MUTED }}>
-                {chosen().length ? `${chosen().length} of ${listed().length} selected, ${money(sum(chosen()))}` : `${count(listed().length)}, ${money(sum(listed()))}`}
+                {chosen().length
+                  ? `${chosen().length} of ${listed().length} selected, ${money(sum(chosen()))}`
+                  : `${count(listed().length)}, ${money(sum(listed()))}`}
               </Text>
             </View>
             <If when={view() !== null}>
@@ -415,16 +488,31 @@ function App() {
             </Each>
             <If when={listed().length === 0}>
               <View style={{ alignItems: "center", paddingTop: 72, paddingHorizontal: 24, gap: 4 }}>
-                <Text style={{ fontSize: 17, lineHeight: 24, fontWeight: "600", color: INK }}>{view() ? "Nothing here yet" : "Everything is sorted"}</Text>
+                <Text style={{ fontSize: 17, lineHeight: 24, fontWeight: "600", color: INK }}>
+                  {view() ? "Nothing here yet" : "Everything is sorted"}
+                </Text>
                 <Text style={{ fontSize: 15, lineHeight: 22, textAlign: "center", color: MUTED }}>
                   {view() ? "Receipts you file here will be listed." : `${count(receipts().length)}, ${money(sum(receipts()))} in all`}
                 </Text>
               </View>
             </If>
           </Scroll>
-          <View style={{ height: 48, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingLeft: 16, paddingRight: 8, borderTopWidth: 1, borderColor: RULE }}>
+          <View
+            style={{
+              height: 48,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingLeft: 16,
+              paddingRight: 8,
+              borderTopWidth: 1,
+              borderColor: RULE,
+            }}
+          >
             <Text style={{ flex: 1, numberOfLines: 1, fontSize: 14, lineHeight: 20, color: MUTED }}>
-              {chosen().length ? `Press a category to move ${chosen().length === 1 ? "it" : "them"}` : (last()?.text ?? (wide() ? "Drag to a category, or press its number" : "Hold and drag to a category"))}
+              {chosen().length
+                ? `Press a category to move ${chosen().length === 1 ? "it" : "them"}`
+                : (last()?.text ?? (wide() ? "Drag to a category, or press its number" : "Hold and drag to a category"))}
             </Text>
             <If when={last() !== null}><TextButton label="Undo" onPress={() => undo()} /></If>
           </View>

@@ -613,7 +613,7 @@ export const EFFECTS: Effect[] = [
     credit: {
       kind: 'inspired',
       title: 'Coupon that turns into dust',
-      creator: 'Mehran (x.com/AetherMaker)',
+      creator: 'Mehran (@AetherMaker)',
       url: 'https://kitesmotion.com/a/coupon-that-turns-into-dust-078451',
     },
     platforms: ['Web'],

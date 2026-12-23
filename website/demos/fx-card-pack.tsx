@@ -20,9 +20,31 @@
 //   `WALL`, `PACK` and `STRIP`. `drawPack` is its print.
 // - the whole of it: `PackOpening`, which is given the players and the packs.
 
-import { Animated, Canvas, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type AnimatedNode, type AnimatedValue, type CanvasRenderingContext2D, type PanEvent, type ViewRef, type ViewStyle } from "nsh";
+import {
+  Animated,
+  type AnimatedNode,
+  type AnimatedValue,
+  Canvas,
+  type CanvasRenderingContext2D,
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  mount,
+  type PanEvent,
+  platform,
+  reduceMotion,
+  setColorScheme,
+  Shader,
+  ShaderEffect,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+  type ViewStyle,
+} from "nsh";
 import { Button } from "nsh/base";
-import { button, buttonText } from "./palette";
 
 // ---- Shaders ---------------------------------------------------------------
 
@@ -1595,33 +1617,108 @@ interface Player {
 
 const PLAYERS: Player[] = [
   {
-    first: "Teo", last: "Marlund", club: "Castermoor", short: "CM", place: "Forward", number: "14", subject: "shirt", ink: "#bd1529", warm: "#cf8a52",
-    born: "3 Mar 2004", tall: "1.84 m", foot: "Right",
-    seasons: [["2022-23", "Castermoor B", 21, 9, 2], ["2023-24", "Castermoor", 17, 3, 1], ["2024-25", "Castermoor", 31, 12, 5], ["2025-26", "Castermoor", 34, 16, 8]],
+    first: "Teo",
+    last: "Marlund",
+    club: "Castermoor",
+    short: "CM",
+    place: "Forward",
+    number: "14",
+    subject: "shirt",
+    ink: "#bd1529",
+    warm: "#cf8a52",
+    born: "3 Mar 2004",
+    tall: "1.84 m",
+    foot: "Right",
+    seasons: [
+      ["2022-23", "Castermoor B", 21, 9, 2],
+      ["2023-24", "Castermoor", 17, 3, 1],
+      ["2024-25", "Castermoor", 31, 12, 5],
+      ["2025-26", "Castermoor", 34, 16, 8],
+    ],
     bio: "Joined the club at eleven, and still takes the ferry to training. Scored on his first start with his weaker foot, and has not left the side since.",
   },
   {
-    first: "Bram", last: "Oskarl", club: "Norrvik", short: "NV", place: "Midfield", number: "31", subject: "ball", ink: "#0b6b4f", warm: "#c98b4a",
-    born: "11 Jan 2000", tall: "1.76 m", foot: "Right",
-    seasons: [["2022-23", "Norrvik", 30, 2, 8], ["2023-24", "Norrvik", 34, 5, 7], ["2024-25", "Norrvik", 28, 3, 10], ["2025-26", "Norrvik", 35, 6, 12]],
+    first: "Bram",
+    last: "Oskarl",
+    club: "Norrvik",
+    short: "NV",
+    place: "Midfield",
+    number: "31",
+    subject: "ball",
+    ink: "#0b6b4f",
+    warm: "#c98b4a",
+    born: "11 Jan 2000",
+    tall: "1.76 m",
+    foot: "Right",
+    seasons: [
+      ["2022-23", "Norrvik", 30, 2, 8],
+      ["2023-24", "Norrvik", 34, 5, 7],
+      ["2024-25", "Norrvik", 28, 3, 10],
+      ["2025-26", "Norrvik", 35, 6, 12],
+    ],
     bio: "Reads the game a pass ahead. No one in the league won the ball back more often last season, and few gave it away less.",
   },
   {
-    first: "Luca", last: "Ferrane", club: "Varrick Vale", short: "VV", place: "Defence", number: "45", subject: "flag", ink: "#0d5a66", warm: "#f2b01c",
-    born: "8 Jun 1998", tall: "1.79 m", foot: "Left",
-    seasons: [["2022-23", "Varrick Vale", 36, 1, 6], ["2023-24", "Varrick Vale", 33, 2, 9], ["2024-25", "Varrick Vale", 37, 0, 11], ["2025-26", "Varrick Vale", 36, 3, 14]],
+    first: "Luca",
+    last: "Ferrane",
+    club: "Varrick Vale",
+    short: "VV",
+    place: "Defence",
+    number: "45",
+    subject: "flag",
+    ink: "#0d5a66",
+    warm: "#f2b01c",
+    born: "8 Jun 1998",
+    tall: "1.79 m",
+    foot: "Left",
+    seasons: [
+      ["2022-23", "Varrick Vale", 36, 1, 6],
+      ["2023-24", "Varrick Vale", 33, 2, 9],
+      ["2024-25", "Varrick Vale", 37, 0, 11],
+      ["2025-26", "Varrick Vale", 36, 3, 14],
+    ],
     bio: "Takes every corner from the left, and has scored from two of them. Four seasons, four games missed.",
   },
   {
-    first: "Ruben", last: "Askari", club: "Port Ellery", short: "PE", place: "Midfield", number: "52", subject: "stadium", ink: "#123f9c", warm: "#9fc3ff",
-    born: "19 Aug 2001", tall: "1.78 m", foot: "Left",
-    seasons: [["2022-23", "Norrvik", 28, 4, 9], ["2023-24", "Norrvik", 33, 7, 11], ["2024-25", "Port Ellery", 30, 6, 14], ["2025-26", "Port Ellery", 36, 11, 13]],
+    first: "Ruben",
+    last: "Askari",
+    club: "Port Ellery",
+    short: "PE",
+    place: "Midfield",
+    number: "52",
+    subject: "stadium",
+    ink: "#123f9c",
+    warm: "#9fc3ff",
+    born: "19 Aug 2001",
+    tall: "1.78 m",
+    foot: "Left",
+    seasons: [
+      ["2022-23", "Norrvik", 28, 4, 9],
+      ["2023-24", "Norrvik", 33, 7, 11],
+      ["2024-25", "Port Ellery", 30, 6, 14],
+      ["2025-26", "Port Ellery", 36, 11, 13],
+    ],
     bio: "Played every minute of the autumn run that took the harbor club from ninth to second, most of it in the rain.",
   },
   {
-    first: "Jonas", last: "Dufray", club: "Norrvik", short: "NV", place: "Forward", number: "87", subject: "patch", ink: "#0b6b4f", warm: "#e8a071",
-    born: "27 Nov 2006", tall: "1.81 m", foot: "Both",
-    seasons: [["2022-23", "Norrvik U17", 22, 17, 3], ["2023-24", "Norrvik U19", 24, 19, 6], ["2024-25", "Norrvik B", 18, 11, 4], ["2025-26", "Norrvik", 29, 14, 7]],
+    first: "Jonas",
+    last: "Dufray",
+    club: "Norrvik",
+    short: "NV",
+    place: "Forward",
+    number: "87",
+    subject: "patch",
+    ink: "#0b6b4f",
+    warm: "#e8a071",
+    born: "27 Nov 2006",
+    tall: "1.81 m",
+    foot: "Both",
+    seasons: [
+      ["2022-23", "Norrvik U17", 22, 17, 3],
+      ["2023-24", "Norrvik U19", 24, 19, 6],
+      ["2024-25", "Norrvik B", 18, 11, 4],
+      ["2025-26", "Norrvik", 29, 14, 7],
+    ],
     bio: "Learned to volley against the wall of a bakery. Scored on his first start; the volley against Castermoor, struck from the corner flag in the rain, was voted goal of the year. The cloth on the front was worn in that match.",
   },
 ];
@@ -1643,7 +1740,13 @@ interface Type {
 const FAMILY = '"Helvetica Neue", Helvetica, Arial, sans-serif';
 
 /** Sets a line of type with its baseline's start, middle or end at (x, y). */
-function type(cx: Pen, text: string, x: number, y: number, { size, weight = 700, color = "#ffffff", narrow = 1, space = 0, align = "left", slant = 0 }: Type) {
+function type(
+  cx: Pen,
+  text: string,
+  x: number,
+  y: number,
+  { size, weight = 700, color = "#ffffff", narrow = 1, space = 0, align = "left", slant = 0 }: Type,
+) {
   // Set large and drawn small: widths of tiny type come back rounded.
   const scale = size / 100;
   cx.font = `${weight} 100px ${FAMILY}`;
@@ -1762,36 +1865,68 @@ function drawExtras(cx: Pen, player: Player, serial: string, w: number) {
   cx.lineCap = "round";
   cx.lineJoin = "round";
   const strokes: [number, (cx: Pen) => void][] = [
-    [0.0125, (p) => { p.moveTo(0.030, 0.050); p.bezierCurveTo(0.075, 0.020, 0.120, 0.012, 0.150, 0.020); }],
-    [0.0140, (p) => { p.moveTo(0.108, 0.012); p.bezierCurveTo(0.085, 0.080, 0.070, 0.140, 0.040, 0.196); p.bezierCurveTo(0.030, 0.214, 0.008, 0.206, 0.018, 0.186); }],
-    [0.0135, (p) => { p.moveTo(0.205, 0.022); p.bezierCurveTo(0.192, 0.080, 0.176, 0.140, 0.158, 0.186); }],
-    [0.0125, (p) => {
-      p.moveTo(0.150, 0.046);
-      p.bezierCurveTo(0.250, -0.030, 0.372, 0.020, 0.336, 0.110);
-      p.bezierCurveTo(0.312, 0.170, 0.226, 0.206, 0.150, 0.190);
-      p.bezierCurveTo(0.240, 0.206, 0.330, 0.180, 0.350, 0.130);
-      p.bezierCurveTo(0.346, 0.160, 0.350, 0.176, 0.366, 0.172);
-      p.bezierCurveTo(0.386, 0.166, 0.394, 0.144, 0.402, 0.126);
-      p.bezierCurveTo(0.396, 0.156, 0.400, 0.172, 0.416, 0.168);
-      p.bezierCurveTo(0.446, 0.158, 0.492, 0.060, 0.490, 0.010);
-      p.bezierCurveTo(0.488, -0.026, 0.462, -0.006, 0.452, 0.050);
-      p.bezierCurveTo(0.440, 0.120, 0.424, 0.200, 0.404, 0.262);
-    }],
-    [0.0110, (p) => {
-      p.moveTo(0.424, 0.112);
-      p.bezierCurveTo(0.460, 0.104, 0.490, 0.098, 0.506, 0.104);
-      p.bezierCurveTo(0.500, 0.130, 0.494, 0.150, 0.494, 0.162);
-      p.bezierCurveTo(0.506, 0.126, 0.530, 0.092, 0.584, 0.112);
-      p.bezierCurveTo(0.552, 0.096, 0.522, 0.118, 0.524, 0.144);
-      p.bezierCurveTo(0.528, 0.172, 0.572, 0.156, 0.586, 0.112);
-      p.bezierCurveTo(0.578, 0.146, 0.586, 0.160, 0.600, 0.150);
-      p.bezierCurveTo(0.616, 0.138, 0.624, 0.122, 0.630, 0.108);
-      p.bezierCurveTo(0.624, 0.146, 0.640, 0.150, 0.660, 0.112);
-      p.bezierCurveTo(0.648, 0.170, 0.622, 0.250, 0.584, 0.262);
-      p.bezierCurveTo(0.548, 0.268, 0.580, 0.196, 0.690, 0.150);
-      p.bezierCurveTo(0.730, 0.134, 0.770, 0.122, 0.800, 0.118);
-    }],
-    [0.0090, (p) => { p.moveTo(0.250, 0.246); p.bezierCurveTo(0.420, 0.214, 0.600, 0.196, 0.760, 0.200); p.bezierCurveTo(0.640, 0.206, 0.560, 0.216, 0.500, 0.232); }],
+    [
+      0.0125,
+      (p) => {
+        p.moveTo(0.03, 0.05);
+        p.bezierCurveTo(0.075, 0.02, 0.12, 0.012, 0.15, 0.02);
+      },
+    ],
+    [
+      0.014,
+      (p) => {
+        p.moveTo(0.108, 0.012);
+        p.bezierCurveTo(0.085, 0.08, 0.07, 0.14, 0.04, 0.196);
+        p.bezierCurveTo(0.03, 0.214, 0.008, 0.206, 0.018, 0.186);
+      },
+    ],
+    [
+      0.0135,
+      (p) => {
+        p.moveTo(0.205, 0.022);
+        p.bezierCurveTo(0.192, 0.08, 0.176, 0.14, 0.158, 0.186);
+      },
+    ],
+    [
+      0.0125,
+      (p) => {
+        p.moveTo(0.15, 0.046);
+        p.bezierCurveTo(0.25, -0.03, 0.372, 0.02, 0.336, 0.11);
+        p.bezierCurveTo(0.312, 0.17, 0.226, 0.206, 0.15, 0.19);
+        p.bezierCurveTo(0.24, 0.206, 0.33, 0.18, 0.35, 0.13);
+        p.bezierCurveTo(0.346, 0.16, 0.35, 0.176, 0.366, 0.172);
+        p.bezierCurveTo(0.386, 0.166, 0.394, 0.144, 0.402, 0.126);
+        p.bezierCurveTo(0.396, 0.156, 0.4, 0.172, 0.416, 0.168);
+        p.bezierCurveTo(0.446, 0.158, 0.492, 0.06, 0.49, 0.01);
+        p.bezierCurveTo(0.488, -0.026, 0.462, -0.006, 0.452, 0.05);
+        p.bezierCurveTo(0.44, 0.12, 0.424, 0.2, 0.404, 0.262);
+      },
+    ],
+    [
+      0.011,
+      (p) => {
+        p.moveTo(0.424, 0.112);
+        p.bezierCurveTo(0.46, 0.104, 0.49, 0.098, 0.506, 0.104);
+        p.bezierCurveTo(0.5, 0.13, 0.494, 0.15, 0.494, 0.162);
+        p.bezierCurveTo(0.506, 0.126, 0.53, 0.092, 0.584, 0.112);
+        p.bezierCurveTo(0.552, 0.096, 0.522, 0.118, 0.524, 0.144);
+        p.bezierCurveTo(0.528, 0.172, 0.572, 0.156, 0.586, 0.112);
+        p.bezierCurveTo(0.578, 0.146, 0.586, 0.16, 0.6, 0.15);
+        p.bezierCurveTo(0.616, 0.138, 0.624, 0.122, 0.63, 0.108);
+        p.bezierCurveTo(0.624, 0.146, 0.64, 0.15, 0.66, 0.112);
+        p.bezierCurveTo(0.648, 0.17, 0.622, 0.25, 0.584, 0.262);
+        p.bezierCurveTo(0.548, 0.268, 0.58, 0.196, 0.69, 0.15);
+        p.bezierCurveTo(0.73, 0.134, 0.77, 0.122, 0.8, 0.118);
+      },
+    ],
+    [
+      0.009,
+      (p) => {
+        p.moveTo(0.25, 0.246);
+        p.bezierCurveTo(0.42, 0.214, 0.6, 0.196, 0.76, 0.2);
+        p.bezierCurveTo(0.64, 0.206, 0.56, 0.216, 0.5, 0.232);
+      },
+    ],
   ];
   for (const [width, draw] of strokes) {
     cx.beginPath();
@@ -1840,8 +1975,10 @@ function drawBack(cx: Pen, player: Player, w: number) {
   const columns = [0.066, 0.250, 0.672, 0.792, 0.934];
   const top = 0.462;
   cx.fillStyle = ink;
-  cx.fillRect(0.05, top - 0.034, 0.90, 0.048);
-  ["Season", "Club", "Games", "Goals", "Assists"].forEach((label, i) => type(cx, label, columns[i], top + 0.002, { size: 0.037, weight: 700, narrow: 0.88, align: i > 1 ? "right" : "left", color: "#f3efe4" }));
+  cx.fillRect(0.05, top - 0.034, 0.9, 0.048);
+  ["Season", "Club", "Games", "Goals", "Assists"].forEach((label, i) =>
+    type(cx, label, columns[i], top + 0.002, { size: 0.037, weight: 700, narrow: 0.88, align: i > 1 ? "right" : "left", color: "#f3efe4" }),
+  );
   const row = 0.056;
   const total = [0, 0, 0];
   player.seasons.forEach((season, r) => {
@@ -1859,9 +1996,11 @@ function drawBack(cx: Pen, player: Player, w: number) {
   });
   const foot = top + row * (player.seasons.length + 1) + 0.006;
   cx.fillStyle = dark;
-  cx.fillRect(0.05, foot - 0.037, 0.90, 0.003);
-  type(cx, "Career", columns[0], foot, { size: 0.040, weight: 800, narrow: 0.94, color: dark });
-  total.forEach((sum, i) => type(cx, `${sum}`, columns[i + 2], foot, { size: 0.040, weight: 800, narrow: 0.94, align: "right", color: dark }));
+  cx.fillRect(0.05, foot - 0.037, 0.9, 0.003);
+  type(cx, "Career", columns[0], foot, { size: 0.04, weight: 800, narrow: 0.94, color: dark });
+  total.forEach((sum, i) =>
+    type(cx, `${sum}`, columns[i + 2], foot, { size: 0.04, weight: 800, narrow: 0.94, align: "right", color: dark }),
+  );
   // The bio.
   cx.font = `400 40px ${FAMILY}`;
   const bio = lines(cx, player.bio, 860, 1);
@@ -1870,9 +2009,10 @@ function drawBack(cx: Pen, player: Player, w: number) {
   cx.fillStyle = ink;
   cx.fillRect(0.05, 1.212, 0.90, 0.004);
   wordmark(cx, 0.072, 1.272, 0.052, ink);
-  type(cx, "2026-27 First Series", 0.066, 1.330, { size: 0.038, weight: 500, color: "#45433f" });
-  if (kindOf(player)) type(cx, kindOf(player) === 2 ? "Signed patch" : "Refractor", 0.934, 1.270, { size: 0.040, weight: 700, align: "right", color: dark });
-  type(cx, `TL26-${player.number}`, 0.934, 1.330, { size: 0.038, weight: 500, align: "right", color: "#45433f" });
+  type(cx, "2026-27 First Series", 0.066, 1.33, { size: 0.038, weight: 500, color: "#45433f" });
+  if (kindOf(player))
+    type(cx, kindOf(player) === 2 ? "Signed patch" : "Refractor", 0.934, 1.27, { size: 0.04, weight: 700, align: "right", color: dark });
+  type(cx, `TL26-${player.number}`, 0.934, 1.33, { size: 0.038, weight: 500, align: "right", color: "#45433f" });
   cx.restore();
 }
 
@@ -1894,7 +2034,6 @@ function drawPack(cx: Pen, w: number) {
 
 // ---- Things on the mat -----------------------------------------------------
 
-const BUTTON = { height: 36, paddingHorizontal: 16 } as const;
 const LAYER = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 } as const;
 const LAMP: [number, number] = [-0.40, -0.80];
 const COUNT = 5;
@@ -1921,7 +2060,12 @@ interface Spot {
 /** The photo beside the print. It never changes, so it is drawn once. */
 function Photo(props: { player: Player; wide: number }) {
   const source = () => ({ shirt: SHIRT, ball: GRASS, flag: FLAG, stadium: STADIUM, patch: STADIUM })[props.player.subject];
-  return <Shader source={source()} style={{ position: "absolute", left: props.wide * 1.05, top: 0, width: props.wide, height: props.wide * 1.4 }} />;
+  return (
+    <Shader
+      source={source()}
+      style={{ position: "absolute", left: props.wide * 1.05, top: 0, width: props.wide, height: props.wide * 1.4 }}
+    />
+  );
 }
 
 interface CardLook {
@@ -1939,7 +2083,16 @@ interface CardLook {
   size: Num;
 }
 
-function Card(props: { player: Player; serial: string; back: boolean; box: Size; wide: number; stage: Size; seed: number; look: CardLook }) {
+function Card(props: {
+  player: Player;
+  serial: string;
+  back: boolean;
+  box: Size;
+  wide: number;
+  stage: Size;
+  seed: number;
+  look: CardLook;
+}) {
   return (
     <ShaderEffect
       source={CARD}
@@ -2015,7 +2168,11 @@ type CardMotion = ReturnType<typeof createCard>;
 // How far a pulled corner has come for each bend, in card widths; the shader's
 // ROLL_FROM and ROLL_LONG. Read backwards, it keeps the corner under the finger.
 const BENDS = [0, 0.12, 0.28, 0.5, 0.75, 1, 1.25];
-const PULLS = BENDS.map((turn) => (turn ? 1.01 - (1.05 / turn) * Math.sin(turn * (1.01 / 1.05)) + (1.05 / turn) * (1 - Math.cos(turn * (1.01 / 1.05))) * Math.tan(0.34) * 0.835 : 0));
+const PULLS = BENDS.map((turn) =>
+  turn
+    ? 1.01 - (1.05 / turn) * Math.sin(turn * (1.01 / 1.05)) + (1.05 / turn) * (1 - Math.cos(turn * (1.01 / 1.05))) * Math.tan(0.34) * 0.835
+    : 0,
+);
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const clamp = (v: number, low: number, high: number) => Math.max(low, Math.min(high, v));
@@ -2046,13 +2203,21 @@ function createPack(wide: () => number) {
   // Torn film stays torn: the furthest the finger has been. What is left of the
   // way there is held between this and 0.
   const memory = createAnimatedValue(-1_000_000);
+  let forgetting: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(forgetting));
   const furthest = finger.sub(finger.diffClamp(memory, 0));
   const guide = createAnimatedValue(0);
   const cue = createAnimatedValue(0);
   const lifted = guide.interpolate({ inputRange: [0, 0.10, 0.24, 0.60, 0.80, 1], outputRange: [0, 0.03, 0.085, 0.115, 0, 0] }).mul(cue);
   const tear = () => furthest.interpolate({ inputRange: [0, wide() * 1.1], outputRange: [0, 1] }).add(lifted);
   const flap = createAnimatedValue(1);
-  const strip = { x: createAnimatedValue(0), y: createAnimatedValue(0), turn: createAnimatedValue(0), up: createAnimatedValue(0), flat: createAnimatedValue(0) };
+  const strip = {
+    x: createAnimatedValue(0),
+    y: createAnimatedValue(0),
+    turn: createAnimatedValue(0),
+    up: createAnimatedValue(0),
+    flat: createAnimatedValue(0),
+  };
 
   /** A finger lifts the corner and starts across, once; then the pack waits. */
   const showGuide = async (delay = 0) => {
@@ -2075,7 +2240,8 @@ function createPack(wide: () => number) {
       torn = 0;
       // Forget how far the last one was torn.
       memory.set(0);
-      setTimeout(() => memory.set(-1_000_000), 80);
+      clearTimeout(forgetting);
+      forgetting = setTimeout(() => memory.set(-1_000_000), 80);
     },
     /** The finger comes down `x` points from the pack's left edge. */
     grab: (x: number) => (grabbed = x),
@@ -2096,7 +2262,10 @@ function createPack(wide: () => number) {
     /** Tears what is left. */
     finish() {
       const left = clamp(1 - torn / wide(), 0, 1);
-      return drag.timing(wide() * 1.16 - startNow, { duration: 90 + 620 * left, easing: left > 0.5 ? Easing.inOut(Easing.quad) : Easing.out(Easing.quad) });
+      return drag.timing(wide() * 1.16 - startNow, {
+        duration: 90 + 620 * left,
+        easing: left > 0.5 ? Easing.inOut(Easing.quad) : Easing.out(Easing.quad),
+      });
     },
   };
 }
@@ -2110,7 +2279,14 @@ const POINTER = { focusable: false, accessibilityElementsHidden: true, important
 const RING: ViewStyle = { outlineStyle: "solid", outlineWidth: 2, outlineColor: "#f4f1ea", outlineOffset: 8 };
 
 /** A box in the middle of the stage. */
-const inMiddle = (stage: Size, box: Size) => ({ position: "absolute", left: stage.width / 2 - box.width / 2, top: stage.height / 2 - box.height / 2, width: box.width, height: box.height }) as const;
+const inMiddle = (stage: Size, box: Size) =>
+  ({
+    position: "absolute",
+    left: stage.width / 2 - box.width / 2,
+    top: stage.height / 2 - box.height / 2,
+    width: box.width,
+    height: box.height,
+  }) as const;
 
 /** Where the pack lies: a little after the finger that pushes it. */
 const placeOf = (foil: Foil) => ({
@@ -2129,9 +2305,27 @@ function Pack(props: { foil: Foil; wide: number; stage: Size; home: Spot; camera
   return (
     <>
       <View style={{ pointerEvents: "none", zIndex: 1, ...inMiddle(props.stage, wallBox()), transform: props.camera(x, y) }}>
-        <Shader source={WALL} uniforms={{ stage: [props.stage.width, props.stage.height], lamp: LAMP, place: [x, y], spin: turn, wide: props.wide, tear: foil.tear() }} style={{ flex: 1 }} />
+        <Shader
+          source={WALL}
+          uniforms={{
+            stage: [props.stage.width, props.stage.height],
+            lamp: LAMP,
+            place: [x, y],
+            spin: turn,
+            wide: props.wide,
+            tear: foil.tear(),
+          }}
+          style={{ flex: 1 }}
+        />
       </View>
-      <View style={{ pointerEvents: "none", zIndex: props.frontOver ? 20 : 2, ...inMiddle(props.stage, frontBox()), transform: props.camera(x, y) }}>
+      <View
+        style={{
+          pointerEvents: "none",
+          zIndex: props.frontOver ? 20 : 2,
+          ...inMiddle(props.stage, frontBox()),
+          transform: props.camera(x, y),
+        }}
+      >
         <ShaderEffect
           source={PACK}
           uniforms={{
@@ -2151,8 +2345,14 @@ function Pack(props: { foil: Foil; wide: number; stage: Size; home: Spot; camera
           style={frontBox()}
         >
           <Canvas draw={(cx) => drawPack(cx, props.wide)} style={{ position: "absolute", left: 0, top: 0, ...frontBox() }} />
-          <Shader source={LEATHER} style={{ position: "absolute", left: props.wide * 1.05, top: 0, width: props.wide, height: props.wide * 1.4 }} />
-          <Shader source={RELIEF} style={{ position: "absolute", left: props.wide * 2.1, top: 0, width: props.wide, height: props.wide * 1.45 }} />
+          <Shader
+            source={LEATHER}
+            style={{ position: "absolute", left: props.wide * 1.05, top: 0, width: props.wide, height: props.wide * 1.4 }}
+          />
+          <Shader
+            source={RELIEF}
+            style={{ position: "absolute", left: props.wide * 2.1, top: 0, width: props.wide, height: props.wide * 1.45 }}
+          />
         </ShaderEffect>
       </View>
       <View style={{ pointerEvents: "none", zIndex: props.stripOver ? 30 : 3, ...LAYER, transform: props.camera(origin, origin) }}>
@@ -2183,7 +2383,14 @@ function TearHandle(props: { foil: Foil; wide: number; stage: Size; onOpen: () =
   const { foil } = props;
   const { x, y } = placeOf(foil);
   return (
-    <View style={{ pointerEvents: "box-none", zIndex: 40, ...inMiddle(props.stage, { width: props.wide, height: props.wide * 1.45 }), transform: [{ translateX: x }, { translateY: y }, { rotate: foil.at.spin }] }}>
+    <View
+      style={{
+        pointerEvents: "box-none",
+        zIndex: 40,
+        ...inMiddle(props.stage, { width: props.wide, height: props.wide * 1.45 }),
+        transform: [{ translateX: x }, { translateY: y }, { rotate: foil.at.spin }],
+      }}
+    >
       <View
         {...POINTER}
         pan={foil.nudge}
@@ -2225,8 +2432,12 @@ function TearHandle(props: { foil: Foil; wide: number; stage: Size; onOpen: () =
           backgroundColor: "#ffffff3a",
           opacity: foil.guide.interpolate({ inputRange: [0, 0.08, 0.78, 0.92], outputRange: [0, 1, 1, 0] }).mul(foil.cue),
           transform: [
-            { translateX: foil.guide.interpolate({ inputRange: [0, 0.10, 0.24, 0.60, 0.80, 1], outputRange: [0, 0.03, 0.09, 0.125, 0.46, 0.5] }).mul(props.wide * 1.1) },
-            { scale: foil.guide.interpolate({ inputRange: [0, 0.10], outputRange: [1.35, 1] }) },
+            {
+              translateX: foil.guide
+                .interpolate({ inputRange: [0, 0.1, 0.24, 0.6, 0.8, 1], outputRange: [0, 0.03, 0.09, 0.125, 0.46, 0.5] })
+                .mul(props.wide * 1.1),
+            },
+            { scale: foil.guide.interpolate({ inputRange: [0, 0.1], outputRange: [1.35, 1] }) },
           ],
         }}
       />
@@ -2271,7 +2482,14 @@ function StackTop(props: {
         card.pull.x.spring(0, { ...HAND, velocity: e.velocity.x });
         card.pull.y.spring(0, { ...HAND, velocity: e.velocity.y });
       }}
-      style={{ position: "absolute", bottom: -12, ...(at > 0 ? { right: -12 } : { left: -12 }), width: side(), height: side(), cursor: "grab" }}
+      style={{
+        position: "absolute",
+        bottom: -12,
+        ...(at > 0 ? { right: -12 } : { left: -12 }),
+        width: side(),
+        height: side(),
+        cursor: "grab",
+      }}
     />
   );
   return (
@@ -2307,6 +2525,53 @@ function StackTop(props: {
   );
 }
 
+/** A quiet button on the mat. */
+function MatButton(props: { label: string; disabled?: boolean; onPress: () => void }) {
+  return (
+    <Button
+      disabled={props.disabled}
+      onPress={props.onPress}
+      hitSlop={platform.desktop ? 0 : 2}
+      style={{
+        height: 36,
+        paddingHorizontal: 16,
+        borderRadius: 7,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: "#454952",
+        backgroundColor: "#2c2f36",
+        backgroundImage: "linear-gradient(180deg, #32353c 0%, #2c2f36 100%)",
+        boxShadow: "0 1px 0 rgba(0,0,0,0.35)",
+        alignItems: "center",
+        justifyContent: "center",
+        transitionProperty: "background-color, border-color, box-shadow, opacity, transform",
+        transitionDuration: 150,
+        transitionTimingFunction: "ease-out",
+      }}
+      hoverStyle={
+        props.disabled
+          ? undefined
+          : { borderColor: "#4f535d", backgroundColor: "#32353c", backgroundImage: "linear-gradient(180deg, #383b43 0%, #32353c 100%)" }
+      }
+      activeStyle={
+        props.disabled
+          ? undefined
+          : {
+              borderColor: "#3f434b",
+              backgroundColor: "#292c32",
+              backgroundImage: "linear-gradient(180deg, #292c32 0%, #292c32 100%)",
+              boxShadow: "none",
+              scale: reduceMotion() ? 1 : 0.97,
+            }
+      }
+      disabledStyle={{ opacity: 0.5 }}
+      focusVisibleStyle={{ ...RING, outlineOffset: 2 }}
+    >
+      <Text style={{ fontSize: 14, fontWeight: "500", color: "#eeeff1" }}>{props.label}</Text>
+    </Button>
+  );
+}
+
 /** Over a card in the hand: a drag turns it, the pointer tips it a little. */
 function InHand(props: {
   card: CardMotion;
@@ -2317,7 +2582,8 @@ function InHand(props: {
   onPress: () => void;
 }) {
   const { card } = props;
-  const tip = (value: AnimatedValue, at: number, most: number) => value.timing(clamp(at - 0.5, -0.5, 0.5) * most, { duration: 90, easing: Easing.linear });
+  const tip = (value: AnimatedValue, at: number, most: number) =>
+    value.timing(clamp(at - 0.5, -0.5, 0.5) * most, { duration: 90, easing: Easing.linear });
   return (
     <View
       {...POINTER}
@@ -2384,6 +2650,7 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
   };
   /** Changes with each pack, so what still runs for the last one stops. */
   let run = 0;
+  cleanup(() => ++run);
 
   // ---- Sizes and places, from the middle of the stage ----
 
@@ -2409,7 +2676,11 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
     const loose = [{ x: 6, y: -10, spin: 7 }, { x: -14, y: 14, spin: -5 }, { x: 12, y: 2, spin: 3 }, { x: -4, y: -6, spin: -9 }][n];
     const side = way.x < 0 ? -1 : 1;
     if (narrow()) return { x: clamp(way.x, -1, 1) * w() * 0.17 + loose.x, y: h() * 0.285 + loose.y, spin: loose.spin + side * 4 };
-    return { x: side * cardWide() * 1.10 + loose.x, y: clamp(way.y, -0.8, 0.8) * h() * 0.14 + loose.y * 1.5, spin: loose.spin * side + side * 2 };
+    return {
+      x: side * cardWide() * 1.1 + loose.x,
+      y: clamp(way.y, -0.8, 0.8) * h() * 0.14 + loose.y * 1.5,
+      spin: loose.spin * side + side * 2,
+    };
   };
 
   // ---- The camera ----
@@ -2432,7 +2703,10 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
   const haul = { x: createAnimatedValue(0), y: createAnimatedValue(0) };
   const inPack = (): Spot => {
     const down = -0.023 * packWide();
-    return { x: sealedAt().x - Math.sin(rad(PACK_SPIN)) * down - stackAt().x, y: sealedAt().y + Math.cos(rad(PACK_SPIN)) * down - stackAt().y };
+    return {
+      x: sealedAt().x - Math.sin(rad(PACK_SPIN)) * down - stackAt().x,
+      y: sealedAt().y + Math.cos(rad(PACK_SPIN)) * down - stackAt().y,
+    };
   };
 
   /** Puts everything where it belongs before the pack is opened. */
@@ -2445,7 +2719,23 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
       card.spin.set(off.spin);
       card.lift.set(level[i]);
       card.rests.set(i === HIT ? 0 : level[i] - 0.5);
-      for (const value of [card.drag.x, card.drag.y, card.grip, card.pull.x, card.pull.y, card.nip, card.turn.x, card.turn.y, card.hover.x, card.hover.y, card.tip.x, card.tip.y, card.flip, card.cased]) value.set(0);
+      for (const value of [
+        card.drag.x,
+        card.drag.y,
+        card.grip,
+        card.pull.x,
+        card.pull.y,
+        card.nip,
+        card.turn.x,
+        card.turn.y,
+        card.hover.x,
+        card.hover.y,
+        card.tip.x,
+        card.tip.y,
+        card.flip,
+        card.cased,
+      ])
+        value.set(0);
     }
     foil.at.x.set(sealedAt().x);
     foil.at.y.set(sealedAt().y);
@@ -2511,7 +2801,10 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
     // The strip comes away in the hand, and is let fall.
     const land = stripRest();
     const fall = 620;
-    foil.strip.up.keyframes([{ offset: 0, value: 0, easing: "easeOut" }, { offset: 0.34, value: 0.15, easing: "easeIn" }, { offset: 0.78, value: 0 }, 0], { duration: fall });
+    foil.strip.up.keyframes(
+      [{ offset: 0, value: 0, easing: "easeOut" }, { offset: 0.34, value: 0.15, easing: "easeIn" }, { offset: 0.78, value: 0 }, 0],
+      { duration: fall },
+    );
     foil.strip.x.timing(land.x, { duration: fall, easing: Easing.out(Easing.quad) });
     foil.strip.y.timing(land.y, { duration: fall, easing: Easing.inOut(Easing.quad) });
     foil.strip.turn.timing(land.turn, { duration: fall + 60, easing: Easing.out(Easing.quad) });
@@ -2634,8 +2927,14 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
     if (mine !== run) return;
     card.spin.timing(0, { duration: 900, easing: SLOW });
     card.lift.timing(cardWide() * 0.09, { duration: 900, easing: SLOW });
-    card.tip.x.keyframes([0, { offset: 0.34, value: 0.20, easing: "easeInOut" }, { offset: 0.70, value: -0.13, easing: "easeInOut" }, 0], { duration: 2600, easing: "easeInOut" });
-    card.tip.y.keyframes([0, { offset: 0.30, value: -0.17, easing: "easeInOut" }, { offset: 0.66, value: 0.21, easing: "easeInOut" }, 0], { duration: 2600, easing: "easeInOut" });
+    card.tip.x.keyframes([0, { offset: 0.34, value: 0.2, easing: "easeInOut" }, { offset: 0.7, value: -0.13, easing: "easeInOut" }, 0], {
+      duration: 2600,
+      easing: "easeInOut",
+    });
+    card.tip.y.keyframes([0, { offset: 0.3, value: -0.17, easing: "easeInOut" }, { offset: 0.66, value: 0.21, easing: "easeInOut" }, 0], {
+      duration: 2600,
+      easing: "easeInOut",
+    });
   };
 
   /** Half a turn takes this much of a drag. */
@@ -2692,7 +2991,10 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
       old.spin.timing(to.spin, { duration: time, easing: SLOW });
       old.lift.timing(lying * board, { duration: time, easing: SLOW });
       old.rests.timing(Math.max(0, lying * board - 0.5), { duration: time });
-      setTimeout(() => orders.update((all) => all.map((z, n) => (n === lying && picked() !== lying ? 4 + lying : z))), time);
+      const mine = run;
+      setTimeout(() => {
+        if (mine === run && picked() !== lying) orders.update((all) => all.map((z, n) => (n === lying ? 4 + lying : z)));
+      }, time);
       if (lying === i) return;
     }
     picked.set(i);
@@ -2783,7 +3085,8 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
 
   const label = () => {
     if (step() === "sealed") return "Tear the pack open";
-    if (step() === "cards") return `Take the card of ${playerOf(taken()).first} ${playerOf(taken()).last}, ${HIT - taken()} left before the last`;
+    if (step() === "cards")
+      return `Take the card of ${playerOf(taken()).first} ${playerOf(taken()).last}, ${HIT - taken()} left before the last`;
     if (picked() >= 0) return `Put the card of ${playerOf(picked()).first} ${playerOf(picked()).last} back`;
     if (step() === "last") return cased() ? "Open another pack" : "Put the last card in its case";
     return "Opening";
@@ -2792,11 +3095,20 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
   /** The button for the keyboard: it lies around what it acts on, so that its ring does. It takes the focus of a button that goes away. */
   let main: ViewRef | undefined;
   const around = () => {
-    if (step() === "sealed") return { ...centered({ width: packWide(), height: packTall() }), borderRadius: 6, transform: [...camera(origin.add(sealedAt().x), origin.add(sealedAt().y)), { rotate: `${PACK_SPIN}deg` }] };
+    if (step() === "sealed")
+      return {
+        ...centered({ width: packWide(), height: packTall() }),
+        borderRadius: 6,
+        transform: [...camera(origin.add(sealedAt().x), origin.add(sealedAt().y)), { rotate: `${PACK_SPIN}deg` }],
+      };
     // The last card is held up, nearer to the eye.
     const near = step() === "last" ? 1.04 : 1;
     const box = cased() ? { width: cardWide() * 1.24, height: cardWide() * 1.68 } : { width: cardWide() * near, height: cardTall() * near };
-    return { ...centered(box), borderRadius: 10, transform: camera(origin.add(stackAt().x), origin.add(stackAt().y + (step() === "last" ? cardWide() * 0.02 : 0))) };
+    return {
+      ...centered(box),
+      borderRadius: 10,
+      transform: camera(origin.add(stackAt().x), origin.add(stackAt().y + (step() === "last" ? cardWide() * 0.02 : 0))),
+    };
   };
 
   // Each hint is there until its step has been done once, by hand or by key,
@@ -2844,8 +3156,17 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
       spin: card.spin.add(card.drag.x.mul(card.grip)).mul(Math.PI / 180),
       lift: card.lift,
       rests: card.rests,
-      pitch: card.turn.y.interpolate({ inputRange: [-half, 0, half], outputRange: [-0.85, 0, 0.85] }).add(card.hover.y).add(card.tip.x),
-      yaw: (i === HIT ? card.turn.x.mul(Math.PI / half) : card.turn.x.interpolate({ inputRange: [-half, 0, half], outputRange: [-0.9, 0, 0.9] })).add(card.hover.x).add(card.tip.y).add(card.flip),
+      pitch: card.turn.y
+        .interpolate({ inputRange: [-half, 0, half], outputRange: [-0.85, 0, 0.85] })
+        .add(card.hover.y)
+        .add(card.tip.x),
+      yaw: (i === HIT
+        ? card.turn.x.mul(Math.PI / half)
+        : card.turn.x.interpolate({ inputRange: [-half, 0, half], outputRange: [-0.9, 0, 0.9] })
+      )
+        .add(card.hover.x)
+        .add(card.tip.y)
+        .add(card.flip),
       bend: pulled.interpolate({ inputRange: PULLS, outputRange: BENDS }).add(card.nip),
       corner: card.corner,
       cased: card.cased,
@@ -2876,9 +3197,29 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
         style={{ pointerEvents: "none", ...centered({ width: w() + 24, height: h() + spare() * 2 }), transform: camera(origin, origin) }}
       />
       <View style={{ pointerEvents: "box-none", ...LAYER, opacity: fade, transform: [{ translateY: slide }] }}>
-        <Pack foil={foil} wide={packWide()} stage={stage()} home={sealedAt()} camera={camera} frontOver={frontOver()} stripOver={stripOver()} />
+        <Pack
+          foil={foil}
+          wide={packWide()}
+          stage={stage()}
+          home={sealedAt()}
+          camera={camera}
+          frontOver={frontOver()}
+          stripOver={stripOver()}
+        />
 
-        <View style={{ pointerEvents: "none", position: "absolute", left: -40, right: -40, top: -40, bottom: -40, zIndex: 9, backgroundColor: "#0b0c10", opacity: dim }} />
+        <View
+          style={{
+            pointerEvents: "none",
+            position: "absolute",
+            left: -40,
+            right: -40,
+            top: -40,
+            bottom: -40,
+            zIndex: 9,
+            backgroundColor: "#0b0c10",
+            opacity: dim,
+          }}
+        />
         {/* The next step for the keyboard; the pointer has the things themselves. */}
         <View
           ref={(r) => (main = r)}
@@ -2900,7 +3241,13 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
                   accessibilityLabel={`Pick up the card of ${playerOf(i).first} ${playerOf(i).last}`}
                   onPress={() => (pick(i), main?.focus())}
                   focusVisibleStyle={RING}
-                  style={{ pointerEvents: "none", zIndex: 9, ...centered({ width: cardWide(), height: cardTall() }), borderRadius: 10, transform: [...camera(c.x, c.y), { rotate: c.spin }] }}
+                  style={{
+                    pointerEvents: "none",
+                    zIndex: 9,
+                    ...centered({ width: cardWide(), height: cardTall() }),
+                    borderRadius: 10,
+                    transform: [...camera(c.x, c.y), { rotate: c.spin }],
+                  }}
                 />
               </If>
             );
@@ -2923,7 +3270,16 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
                   ],
                 }}
               >
-                <Card player={playerOf(i)} serial={props.packs[pack()].serial} back={backs()[i]} box={boxOf(i)} wide={drawn(i)} stage={stage()} seed={i * 7 + 3} look={lookOf(i)} />
+                <Card
+                  player={playerOf(i)}
+                  serial={props.packs[pack()].serial}
+                  back={backs()[i]}
+                  box={boxOf(i)}
+                  wide={drawn(i)}
+                  stage={stage()}
+                  seed={i * 7 + 3}
+                  look={lookOf(i)}
+                />
                 <View
                   style={{
                     pointerEvents: "box-none",
@@ -2957,7 +3313,11 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
                       card={c}
                       wide={drawn(i)}
                       onTurn={() => still(i)}
-                      onTurned={i === HIT ? (e) => turnHit(Math.round(((e.value?.x ?? 0) + e.velocity.x * 0.16) / halfTurn()), e.velocity.x) : undefined}
+                      onTurned={
+                        i === HIT
+                          ? (e) => turnHit(Math.round(((e.value?.x ?? 0) + e.velocity.x * 0.16) / halfTurn()), e.velocity.x)
+                          : undefined
+                      }
                       onPress={() => (i === HIT ? toggleCase() : pick(i))}
                     />
                   )}
@@ -2973,21 +3333,28 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
         {step() === "sealed" && <TearHandle foil={foil} wide={packWide()} stage={stage()} onOpen={open} />}
       </View>
 
-      <Text style={{ pointerEvents: "none", position: "absolute", left: 20, right: 20, top: hintTop(), fontSize: 15, lineHeight: 20, color: "#d6d9e0", textAlign: "center", opacity: hintShown }}>{hint() && HINTS[hint() as keyof typeof HINTS]}</Text>
+      <Text
+        style={{
+          pointerEvents: "none",
+          position: "absolute",
+          left: 20,
+          right: 20,
+          top: hintTop(),
+          fontSize: 15,
+          lineHeight: 20,
+          color: "#d6d9e0",
+          textAlign: "center",
+          opacity: hintShown,
+        }}
+      >
+        {hint() && HINTS[hint() as keyof typeof HINTS]}
+      </Text>
       <View style={{ pointerEvents: "box-none", position: "absolute", right: 16, bottom: 14, flexDirection: "row", gap: 8 }}>
-        {step() === "last" && (
-          <Button onPress={turnOver} {...button("secondary", { style: BUTTON })}>
-            <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Turn over</Text>
-          </Button>
-        )}
+        {step() === "last" && <MatButton label="Turn over" onPress={turnOver} />}
         {step() === "last" ? (
-          <Button onPress={() => (another(), main?.focus())} {...button("secondary", { style: BUTTON })}>
-            <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Open another</Text>
-          </Button>
+          <MatButton label="Open another" onPress={() => (another(), main?.focus())} />
         ) : (
-          <Button disabled={step() === "busy"} onPress={() => (skip(), main?.focus())} {...button("secondary", { style: BUTTON, disabled: () => step() === "busy" })}>
-            <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Skip</Text>
-          </Button>
+          <MatButton label="Skip" disabled={step() === "busy"} onPress={() => (skip(), main?.focus())} />
         )}
       </View>
     </View>

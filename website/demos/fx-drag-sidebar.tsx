@@ -7,9 +7,23 @@
 // What to take: `rest`, which says where the edge comes to lie, with the widths above
 // it; `Row` and `Mark`; and the `ResizablePanelGroup` in `App`.
 
-import { cleanup, computed, keymap, LayoutAnimation, mount, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
+import {
+  Canvas,
+  cleanup,
+  computed,
+  keymap,
+  LayoutAnimation,
+  mount,
+  Path2D,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import { Button, Input, ResizablePanel, ResizablePanelGroup, Tooltip } from "nsh/base";
-import { Icon } from "./palette";
 
 const INK = "#231c2e";
 const MUTED = "#675e73";
@@ -28,6 +42,28 @@ const TIMES = 248;
 const HALFWAY = 150;
 /** What one press of an arrow key on the edge moves it by. */
 const KEY_STEP = 10;
+
+/** Line icons in a box of 20 points. */
+const ICONS = {
+  "arrow-up": "M10 16V4M5 9 10 4 15 9",
+  sidebar: "M6 4H14A3 3 0 0 1 17 7V13A3 3 0 0 1 14 16H6A3 3 0 0 1 3 13V7A3 3 0 0 1 6 4ZM8 4V16",
+};
+type IconName = keyof typeof ICONS;
+
+function Icon(props: { name: IconName; size: number; tint: string; weight?: number }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = props.weight ?? 1.6;
+        cx.lineCap = cx.lineJoin = "round";
+        cx.stroke(new Path2D(ICONS[props.name]));
+      }}
+    />
+  );
+}
 
 /** Where an edge let go at `to` comes to rest, having started from `from`. */
 function rest(from: number, to: number, last: number, most: number): number {
@@ -53,14 +89,89 @@ interface Thread {
 }
 
 const THREADS: Thread[] = [
-  { id: "a", name: "Ines Moreau", about: "Touring bike, rear wheel", time: "10:42", unread: true, messages: [{ text: "Hello! Is the rear wheel done? I would like to ride on Saturday." }, { text: "The new rim arrived this morning. We build the wheel today.", mine: true }, { text: "Lovely. Could you look at the brake pads while it is apart?" }] },
-  { id: "b", name: "Theo Lindqvist", about: "City bike, yearly service", time: "10:15", unread: false, messages: [{ text: "Good morning! I left my bike with you on Tuesday for its yearly service. Is there anything you found?" }, { text: "Good morning. The brakes and the lights are fine. We are still looking at the chain.", mine: true }, { text: "All right, do what it needs." }, { text: "Your bike is ready. The chain was worn, so we replaced it: $64 in all.", mine: true }, { text: "Great, I will pick it up after work." }] },
-  { id: "c", name: "Rosa Okafor", about: "Cargo bike, battery", time: "9:58", unread: true, messages: [{ text: "The battery shows two bars, then goes out on the hill by the mill." }, { text: "Can I bring it in today?" }] },
-  { id: "d", name: "Alexandra Papadopoulou-Whitfield", about: "Folding bike, hinge", time: "9:20", unread: false, messages: [{ text: "Here is a question about the hinge: how tight should it be?" }, { text: "It should close with one firm push. If it takes two hands, bring it by.", mine: true }] },
-  { id: "e", name: "Jonas Weber", about: "Road bike, gears", time: "Yesterday", unread: false, messages: [{ text: "It skips in the third gear again." }, { text: "Then the hanger is bent. It takes ten minutes, come any time.", mine: true }] },
-  { id: "f", name: "Mei Tanaka", about: "Child's bike, new tyres", time: "Yesterday", unread: false, messages: [{ text: "Do you have 16 inch tyres in red?" }, { text: "In red and in blue, $18 each.", mine: true }] },
-  { id: "g", name: "Karim Haddad", about: "Mountain bike, fork", time: "Monday", unread: false, messages: [{ text: "The fork is back from its service and holds pressure.", mine: true }, { text: "Thank you, that was quick." }] },
-  { id: "h", name: "Lucia Ferrante", about: "City bike, lock", time: "Monday", unread: false, messages: [{ text: "I lost the key of my lock. Can you cut it off?" }, { text: "Yes, if you bring the receipt of the bike.", mine: true }] },
+  {
+    id: "a",
+    name: "Ines Moreau",
+    about: "Touring bike, rear wheel",
+    time: "10:42",
+    unread: true,
+    messages: [
+      { text: "Hello! Is the rear wheel done? I would like to ride on Saturday." },
+      { text: "The new rim arrived this morning. We build the wheel today.", mine: true },
+      { text: "Lovely. Could you look at the brake pads while it is apart?" },
+    ],
+  },
+  {
+    id: "b",
+    name: "Theo Lindqvist",
+    about: "City bike, yearly service",
+    time: "10:15",
+    unread: false,
+    messages: [
+      { text: "Good morning! I left my bike with you on Tuesday for its yearly service. Is there anything you found?" },
+      { text: "Good morning. The brakes and the lights are fine. We are still looking at the chain.", mine: true },
+      { text: "All right, do what it needs." },
+      { text: "Your bike is ready. The chain was worn, so we replaced it: $64 in all.", mine: true },
+      { text: "Great, I will pick it up after work." },
+    ],
+  },
+  {
+    id: "c",
+    name: "Rosa Okafor",
+    about: "Cargo bike, battery",
+    time: "9:58",
+    unread: true,
+    messages: [{ text: "The battery shows two bars, then goes out on the hill by the mill." }, { text: "Can I bring it in today?" }],
+  },
+  {
+    id: "d",
+    name: "Alexandra Papadopoulou-Whitfield",
+    about: "Folding bike, hinge",
+    time: "9:20",
+    unread: false,
+    messages: [
+      { text: "Here is a question about the hinge: how tight should it be?" },
+      { text: "It should close with one firm push. If it takes two hands, bring it by.", mine: true },
+    ],
+  },
+  {
+    id: "e",
+    name: "Jonas Weber",
+    about: "Road bike, gears",
+    time: "Yesterday",
+    unread: false,
+    messages: [
+      { text: "It skips in the third gear again." },
+      { text: "Then the hanger is bent. It takes ten minutes, come any time.", mine: true },
+    ],
+  },
+  {
+    id: "f",
+    name: "Mei Tanaka",
+    about: "Child's bike, new tyres",
+    time: "Yesterday",
+    unread: false,
+    messages: [{ text: "Do you have 16 inch tyres in red?" }, { text: "In red and in blue, $18 each.", mine: true }],
+  },
+  {
+    id: "g",
+    name: "Karim Haddad",
+    about: "Mountain bike, fork",
+    time: "Monday",
+    unread: false,
+    messages: [{ text: "The fork is back from its service and holds pressure.", mine: true }, { text: "Thank you, that was quick." }],
+  },
+  {
+    id: "h",
+    name: "Lucia Ferrante",
+    about: "City bike, lock",
+    time: "Monday",
+    unread: false,
+    messages: [
+      { text: "I lost the key of my lock. Can you cut it off?" },
+      { text: "Yes, if you bring the receipt of the bike.", mine: true },
+    ],
+  },
 ];
 
 const initials = (name: string) => name.split(/[\s-]/).map((part) => part[0]).slice(0, 2).join("");
@@ -68,11 +179,32 @@ const initials = (name: string) => name.split(/[\s-]/).map((part) => part[0]).sl
 function Mark(props: { thread: Thread; chosen: boolean }) {
   return (
     <View style={{ width: 40, height: 40 }}>
-      <View style={{ width: 40, height: 40, borderRadius: 13, alignItems: "center", justifyContent: "center", backgroundColor: props.chosen ? "#ffffff" : "#ddd3ec" }}>
+      <View
+        style={{
+          width: 40,
+          height: 40,
+          borderRadius: 13,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: props.chosen ? "#ffffff" : "#ddd3ec",
+        }}
+      >
         <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "600", color: "#46296f" }}>{initials(props.thread.name)}</Text>
       </View>
       <If when={props.thread.unread}>
-        <View style={{ position: "absolute", top: -3, right: -3, width: 13, height: 13, borderRadius: 7, borderWidth: 2, borderColor: SIDE, backgroundColor: ACCENT }} />
+        <View
+          style={{
+            position: "absolute",
+            top: -3,
+            right: -3,
+            width: 13,
+            height: 13,
+            borderRadius: 7,
+            borderWidth: 2,
+            borderColor: SIDE,
+            backgroundColor: ACCENT,
+          }}
+        />
       </If>
     </View>
   );
@@ -97,12 +229,18 @@ function Row(props: { thread: Thread; chosen: boolean; names: boolean; times: bo
       <Mark thread={props.thread} chosen={props.chosen} />
       <View class={fade} style={{ flex: 1, minWidth: HALFWAY - RAIL - 18, marginLeft: 12, marginRight: 10, opacity: props.names ? 1 : 0 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text style={{ flex: 1, numberOfLines: 1, fontSize: 15, lineHeight: 21, fontWeight: props.thread.unread ? "600" : "400", color: INK }}>{props.thread.name}</Text>
+          <Text
+            style={{ flex: 1, numberOfLines: 1, fontSize: 15, lineHeight: 21, fontWeight: props.thread.unread ? "600" : "400", color: INK }}
+          >
+            {props.thread.name}
+          </Text>
           <If when={props.times}>
             <Text style={{ fontSize: 12, lineHeight: 18, color: MUTED }}>{props.thread.time}</Text>
           </If>
         </View>
-        <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 19, color: MUTED }}>{props.times ? `${last().mine ? "You: " : ""}${last().text}` : props.thread.about}</Text>
+        <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 19, color: MUTED }}>
+          {props.times ? `${last().mine ? "You: " : ""}${last().text}` : props.thread.about}
+        </Text>
       </View>
     </Button>
   );
@@ -112,7 +250,9 @@ function Conversation(props: { thread: Thread; draft: string; onDraft: (text: st
   return (
     <View style={{ flex: 1 }}>
       <View style={{ height: 64, paddingHorizontal: 20, justifyContent: "center", borderBottomWidth: 1, borderBottomColor: LINE }}>
-        <Text role="header" style={{ numberOfLines: 1, fontSize: 16, lineHeight: 22, fontWeight: "600", color: INK }}>{props.thread.name}</Text>
+        <Text role="header" style={{ numberOfLines: 1, fontSize: 16, lineHeight: 22, fontWeight: "600", color: INK }}>
+          {props.thread.name}
+        </Text>
         <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 18, color: MUTED }}>{props.thread.about}</Text>
       </View>
       <Scroll style={{ flex: 1 }} contentStyle={{ flexGrow: 1, justifyContent: "flex-end", padding: 20, gap: 8 }}>
@@ -133,7 +273,21 @@ function Conversation(props: { thread: Thread; draft: string; onDraft: (text: st
           )}
         </Each>
       </Scroll>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, margin: 16, marginTop: 0, paddingLeft: 16, paddingRight: 4, height: 48, borderRadius: 24, borderWidth: 1, borderColor: "#cdc4d8" }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          margin: 16,
+          marginTop: 0,
+          paddingLeft: 16,
+          paddingRight: 4,
+          height: 48,
+          borderRadius: 24,
+          borderWidth: 1,
+          borderColor: "#cdc4d8",
+        }}
+      >
         <Input
           value={props.draft}
           onChange={({ value }) => props.onDraft(value)}
@@ -176,18 +330,22 @@ function App() {
   const times = signal(!phone());
 
   const settle = (to: number, animated: boolean) => {
-    if (animated && !reduceMotion()) LayoutAnimation.configureNext({ duration: 200, update: { type: "bezier", bezier: [0.2, 0.7, 0.2, 1] } });
+    if (animated && !reduceMotion())
+      LayoutAnimation.configureNext({ duration: 200, update: { type: "bezier", bezier: [0.2, 0.7, 0.2, 1] } });
     width.set(to);
     if (to > RAIL) open.set(to);
   };
   const reopened = () => (phone() ? most() : Math.min(open(), most()));
   const toggle = (animated: boolean) => settle(width() === RAIL ? reopened() : RAIL, animated);
+  let soon: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(soon));
   const letGo = (size: number) => {
     let to = rest(width(), size, reopened(), most());
     if (phone() && to > RAIL) to = most();
     // First where the finger left it, so that going back to the same width is a change too.
     width.set(size);
-    setTimeout(() => settle(to, Math.abs(to - size) > 1), 0);
+    clearTimeout(soon);
+    soon = setTimeout(() => settle(to, Math.abs(to - size) > 1), 0);
   };
   cleanup(keymap.bind("mod+b", () => toggle(false)));
 
@@ -211,7 +369,14 @@ function App() {
         handleClass="bg-[#e2dce9] group-focus-visible:bg-[#6a3fb5] group-active:bg-[#6a3fb5] transition-colors duration-100"
         handleThumbClass="h-9 w-[5px] rounded-full bg-[#b9aec6] transition duration-100 group-hover:bg-[#6a3fb5] group-active:bg-[#6a3fb5] group-active:scale-y-125"
       >
-        <ResizablePanel size={width()} minSize={RAIL} maxSize={most()} fixed onResize={({ size }) => letGo(size)} style={{ backgroundColor: SIDE, overflow: "hidden" }}>
+        <ResizablePanel
+          size={width()}
+          minSize={RAIL}
+          maxSize={most()}
+          fixed
+          onResize={({ size }) => letGo(size)}
+          style={{ backgroundColor: SIDE, overflow: "hidden" }}
+        >
           <View
             style={{ flex: 1 }}
             onLayout={(e) => {
@@ -228,11 +393,27 @@ function App() {
               >
                 <Icon name="sidebar" size={20} tint={INK} weight={1.7} />
               </Button>
-              <Text role="header" class="transition-opacity duration-100" style={{ marginLeft: 12, width: 110, fontSize: 17, lineHeight: 24, fontWeight: "700", color: INK, opacity: names() ? 1 : 0 }}>Messages</Text>
+              <Text
+                role="header"
+                class="transition-opacity duration-100"
+                style={{
+                  marginLeft: 12,
+                  width: 110,
+                  fontSize: 17,
+                  lineHeight: 24,
+                  fontWeight: "700",
+                  color: INK,
+                  opacity: names() ? 1 : 0,
+                }}
+              >
+                Messages
+              </Text>
             </View>
             <Scroll style={{ flex: 1 }} scrollbar={false} contentStyle={{ paddingBottom: 12, gap: 2 }}>
               <Each of={threads()} key={(t: Thread) => t.id}>
-                {(t: () => Thread) => <Row thread={t()} chosen={t().id === chosen()} names={names()} times={times()} onPress={() => choose(t().id)} />}
+                {(t: () => Thread) => (
+                  <Row thread={t()} chosen={t().id === chosen()} names={names()} times={times()} onPress={() => choose(t().id)} />
+                )}
               </Each>
             </Scroll>
           </View>
@@ -240,7 +421,12 @@ function App() {
         <ResizablePanel minSize={RAIL} style={{ overflow: "hidden", backgroundColor: "#ffffff" }}>
           {/* Never squeezed: on a phone the list pushes it aside. */}
           <View style={{ flex: 1, minWidth: Math.min(windowSize().width - RAIL, 340) }}>
-            <Conversation thread={thread()} draft={drafts()[chosen()] ?? ""} onDraft={(text) => drafts.set({ ...drafts(), [chosen()]: text })} onSend={send} />
+            <Conversation
+              thread={thread()}
+              draft={drafts()[chosen()] ?? ""}
+              onDraft={(text) => drafts.set({ ...drafts(), [chosen()]: text })}
+              onSend={send}
+            />
           </View>
         </ResizablePanel>
       </ResizablePanelGroup>

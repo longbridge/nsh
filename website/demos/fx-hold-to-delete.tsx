@@ -119,7 +119,14 @@ function Row(props: { part: Part; from: number; to: number; held: Value; told: V
   return (
     <View style={{ height: 34, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
       <View>
-        <Text style={{ fontSize: 15, lineHeight: 20, color: INK, opacity: props.part.stays ? 1 : turn.interpolate({ inputRange: [0, 1], outputRange: [1, 0.68] }) }}>
+        <Text
+          style={{
+            fontSize: 15,
+            lineHeight: 20,
+            color: INK,
+            opacity: props.part.stays ? 1 : turn.interpolate({ inputRange: [0, 1], outputRange: [1, 0.68] }),
+          }}
+        >
           {props.part.name}
         </Text>
         <If when={!props.part.stays}>
@@ -148,7 +155,9 @@ function HoldToDelete(props: { name: string; held: Value; told: Value; onDelete:
   const state = signal<State>("rest");
   const hint = signal(false);
   const label = () =>
-    ({ rest: "Hold to delete", held: "Keep holding", full: "Let go to delete", off: "Let go to keep it", armed: "Press again to delete" })[state()];
+    ({ rest: "Hold to delete", held: "Keep holding", full: "Let go to delete", off: "Let go to keep it", armed: "Press again to delete" })[
+      state()
+    ];
 
   let button: ViewRef | undefined;
   let box = { left: 0, top: 0, right: 0, bottom: 0 };
@@ -276,10 +285,30 @@ function HoldToDelete(props: { name: string; held: Value; told: Value; onDelete:
           else if (state() !== "rest") back("rest");
         }}
         class="active:scale-98 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-        style={{ height: 50, borderRadius: 13, overflow: "hidden", alignItems: "center", justifyContent: "center", backgroundColor: "#f8e6e2", cursor: "pointer", userSelect: "none" }}
+        style={{
+          height: 50,
+          borderRadius: 13,
+          overflow: "hidden",
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: "#f8e6e2",
+          cursor: "pointer",
+          userSelect: "none",
+        }}
       >
         {face("#a02818")}
-        <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, overflow: "hidden", backgroundColor: RED, translate: [slide(), 0] }}>
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            overflow: "hidden",
+            backgroundColor: RED,
+            translate: [slide(), 0],
+          }}
+        >
           <View accessibilityElementsHidden style={{ flex: 1, alignItems: "center", justifyContent: "center", translate: [against(), 0] }}>
             {face("#ffffff")}
           </View>
@@ -306,7 +335,9 @@ function Card(props: { project: Project; open: boolean; focus: boolean; onOpen: 
   };
   const first = turn(0);
   return (
-    <View style={{ borderRadius: 18, backgroundColor: "#ffffff", boxShadow: "0 1px 2px rgba(50,40,30,0.08), 0 4px 14px rgba(50,40,30,0.05)" }}>
+    <View
+      style={{ borderRadius: 18, backgroundColor: "#ffffff", boxShadow: "0 1px 2px rgba(50,40,30,0.08), 0 4px 14px rgba(50,40,30,0.05)" }}
+    >
       <Button
         ref={(ref) => {
           if (props.focus) setTimeout(() => ref?.focus(), 0);
@@ -320,8 +351,28 @@ function Card(props: { project: Project; open: boolean; focus: boolean; onOpen: 
           <Text style={{ fontSize: 17, lineHeight: 23, fontWeight: "600", color: INK }}>{props.project.name}</Text>
           <Text style={{ fontSize: 14, lineHeight: 19, color: QUIET }}>{props.project.about}</Text>
         </View>
-        <View style={{ width: 20, height: 20, alignItems: "center", justifyContent: "center", rotate: props.open ? "180deg" : "0deg", transitionProperty: "rotate", transitionDuration: reduceMotion() ? 0 : 200 }}>
-          <View style={{ width: 9, height: 9, marginTop: -5, borderRightWidth: 1.75, borderBottomWidth: 1.75, borderColor: QUIET, rotate: "45deg" }} />
+        <View
+          style={{
+            width: 20,
+            height: 20,
+            alignItems: "center",
+            justifyContent: "center",
+            rotate: props.open ? "180deg" : "0deg",
+            transitionProperty: "rotate",
+            transitionDuration: reduceMotion() ? 0 : 200,
+          }}
+        >
+          <View
+            style={{
+              width: 9,
+              height: 9,
+              marginTop: -5,
+              borderRightWidth: 1.75,
+              borderBottomWidth: 1.75,
+              borderColor: QUIET,
+              rotate: "45deg",
+            }}
+          />
         </View>
       </Button>
       <If when={props.open}>
@@ -330,8 +381,16 @@ function Card(props: { project: Project; open: boolean; focus: boolean; onOpen: 
             {[0, 1, 2, 3].map((i) => (
               <View
                 style={{
-                  opacity: held.interpolate({ inputRange: [first.from + i * 0.03, first.to + i * 0.03], outputRange: [1, 0.28], extrapolate: "clamp" }),
-                  scale: held.interpolate({ inputRange: [first.from + i * 0.03, first.to + i * 0.03], outputRange: [1, reduceMotion() ? 1 : 0.94], extrapolate: "clamp" }),
+                  opacity: held.interpolate({
+                    inputRange: [first.from + i * 0.03, first.to + i * 0.03],
+                    outputRange: [1, 0.28],
+                    extrapolate: "clamp",
+                  }),
+                  scale: held.interpolate({
+                    inputRange: [first.from + i * 0.03, first.to + i * 0.03],
+                    outputRange: [1, reduceMotion() ? 1 : 0.94],
+                    extrapolate: "clamp",
+                  }),
                 }}
               >
                 <Plan color={color} kind={i} />
@@ -360,7 +419,11 @@ function Gone(props: { name: string; focus: boolean; onUndo: (byKey: boolean) =>
   if (!props.focus) wait();
   cleanup(stay);
   return (
-    <View onMouseEnter={stay} onMouseLeave={wait} style={{ height: 52, paddingLeft: 18, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+    <View
+      onMouseEnter={stay}
+      onMouseLeave={wait}
+      style={{ height: 52, paddingLeft: 18, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+    >
       <Text style={{ fontSize: 15, color: QUIET }}>{`${props.name} deleted`}</Text>
       <Button
         testID="undo"

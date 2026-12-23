@@ -8,7 +8,23 @@
 // What to take: `StepRow`, `ResponseChart` and `Controls` show any incident
 // with the same state. The one here is simulated: `createIncident` is the part
 // to replace.
-import { Canvas, type CanvasRenderingContext2D, cleanup, computed, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import {
+  Canvas,
+  type CanvasRenderingContext2D,
+  cleanup,
+  computed,
+  mount,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  signal,
+  Text,
+  type TextStyle,
+  View,
+  type ViewRef,
+  type ViewStyle,
+  windowSize,
+} from "nsh";
 import { Button, Collapsible } from "nsh/base";
 
 // ---------------------------------------------------------------------------
@@ -79,8 +95,16 @@ const OTHER_WAY: Step[] = [
     ],
   },
   {
-    title: "Bring copy D in", doing: "Bringing copy D in", done: "Copy D is in use", takes: 60, leads: 0.27,
-    log: [{ at: 0, text: "Copy D takes a tenth of all searches" }, { at: 0.5, text: "No errors, copy D takes a full third" }, { at: 0.95, text: "Copy B is out of use, its index is kept" }],
+    title: "Bring copy D in",
+    doing: "Bringing copy D in",
+    done: "Copy D is in use",
+    takes: 60,
+    leads: 0.27,
+    log: [
+      { at: 0, text: "Copy D takes a tenth of all searches" },
+      { at: 0.5, text: "No errors, copy D takes a full third" },
+      { at: 0.95, text: "Copy B is out of use, its index is kept" },
+    ],
   },
 ];
 
@@ -228,7 +252,15 @@ const NOTE: TextStyle = { fontSize: 13.5, lineHeight: 19, color: MUTED };
 const TIME: TextStyle = { ...NOTE, fontVariant: ["tabular-nums"] };
 const REVEAL = { stiffness: 420, damping: 41 }; // about 250 ms, without passing its end
 
-function Action(props: { label: string; kind?: "primary" | "plain"; glyph?: "pause" | "play"; fill?: boolean; testID?: string; ref?: (r: ViewRef) => void; onPress: () => void }) {
+function Action(props: {
+  label: string;
+  kind?: "primary" | "plain";
+  glyph?: "pause" | "play";
+  fill?: boolean;
+  testID?: string;
+  ref?: (r: ViewRef) => void;
+  onPress: () => void;
+}) {
   const ink = () => (props.kind === "primary" ? "#ffffff" : TEXT);
   return (
     <Button
@@ -237,7 +269,18 @@ function Action(props: { label: string; kind?: "primary" | "plain"; glyph?: "pau
       onPress={props.onPress}
       class="active:scale-[0.97] transition duration-150 ease-out"
       focusVisibleStyle={FOCUS}
-      style={{ height: 44, flexGrow: props.fill ? 1 : 0, flexBasis: props.fill ? 0 : "auto", borderRadius: 12, paddingHorizontal: 18, flexDirection: "row", gap: 8, alignItems: "center", justifyContent: "center", backgroundColor: props.kind === "primary" ? TEXT : "#eceeeb" }}
+      style={{
+        height: 44,
+        flexGrow: props.fill ? 1 : 0,
+        flexBasis: props.fill ? 0 : "auto",
+        borderRadius: 12,
+        paddingHorizontal: 18,
+        flexDirection: "row",
+        gap: 8,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.kind === "primary" ? TEXT : "#eceeeb",
+      }}
     >
       <If when={props.glyph}>
         <Canvas
@@ -323,7 +366,11 @@ function ResponseChart(props: { incident: Incident; step: number | null }) {
   };
   return (
     <View>
-      <Canvas accessibilityLabel={`Response time since ${clock(-BEFORE)}, now ${i.response().toFixed(1)} seconds`} style={{ height: CHART }} draw={draw} />
+      <Canvas
+        accessibilityLabel={`Response time since ${clock(-BEFORE)}, now ${i.response().toFixed(1)} seconds`}
+        style={{ height: CHART }}
+        draw={draw}
+      />
       <View style={{ flexDirection: "row", justifyContent: "space-between", marginTop: 6 }}>
         <Text style={TIME}>{clock(-BEFORE)}</Text>
         <Text style={NOTE}>Dashed line: normal, under 0.4 s</Text>
@@ -338,9 +385,24 @@ function Health(props: { incident: Incident; step: number | null }) {
   return (
     <View>
       <Text style={NOTE}>{i.mode() === "closed" ? `Incident 214, closed ${clock(i.closedAt())}` : "Incident 214, booking site"}</Text>
-      <Text role="header" accessibilityLiveRegion="polite" style={{ marginTop: 2, fontSize: 25, lineHeight: 32, fontWeight: "700", letterSpacing: -0.4, color: TEXT }}>{slow() ? "Search is slow" : "Search is back to normal"}</Text>
+      <Text
+        role="header"
+        accessibilityLiveRegion="polite"
+        style={{ marginTop: 2, fontSize: 25, lineHeight: 32, fontWeight: "700", letterSpacing: -0.4, color: TEXT }}
+      >
+        {slow() ? "Search is slow" : "Search is back to normal"}
+      </Text>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, marginTop: 10, marginBottom: 8 }}>
-        <Text style={{ fontSize: 34, lineHeight: 40, fontWeight: "600", letterSpacing: -0.8, fontVariant: ["tabular-nums"], color: slow() ? SLOW : WELL }}>{`${i.response().toFixed(1)} s`}</Text>
+        <Text
+          style={{
+            fontSize: 34,
+            lineHeight: 40,
+            fontWeight: "600",
+            letterSpacing: -0.8,
+            fontVariant: ["tabular-nums"],
+            color: slow() ? SLOW : WELL,
+          }}
+        >{`${i.response().toFixed(1)} s`}</Text>
         <Text style={NOTE}>per search</Text>
       </View>
       <ResponseChart incident={i} step={props.step} />
@@ -427,7 +489,14 @@ function StepRow(props: { incident: Incident; at: number; open: boolean; asks: b
     if (i.mode() === "paused") return "Paused by you";
     return props.open ? "" : (latest()?.text ?? ""); // open, it is the last line below
   };
-  const time = () => (stage() === "next" ? minutes(step().takes) : stage() === "now" ? (i.mode() === "asking" ? minutes(step().takes) : `${minutes(step().takes * (1 - i.part()))} left`) : clock(i.spans()[props.at].from));
+  const time = () =>
+    stage() === "next"
+      ? minutes(step().takes)
+      : stage() === "now"
+        ? i.mode() === "asking"
+          ? minutes(step().takes)
+          : `${minutes(step().takes * (1 - i.part()))} left`
+        : clock(i.spans()[props.at].from);
   const trouble = () => stage() === "now" && i.mode() === "working" && !!latest()?.trouble;
   const from = () => i.spans()[props.at]?.from ?? 0;
   let row: ViewRef | undefined;
@@ -465,18 +534,42 @@ function StepRow(props: { incident: Incident; at: number; open: boolean; asks: b
           onPress={props.onToggle}
           class="active:opacity-60"
           focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}
-          style={{ minHeight: 48, marginHorizontal: -10, paddingHorizontal: 10, paddingVertical: 12, borderRadius: 10, flexDirection: "row", gap: 12, alignItems: "flex-start" }}
+          style={{
+            minHeight: 48,
+            marginHorizontal: -10,
+            paddingHorizontal: 10,
+            paddingVertical: 12,
+            borderRadius: 10,
+            flexDirection: "row",
+            gap: 12,
+            alignItems: "flex-start",
+          }}
         >
           <Mark stage={stage()} mode={i.mode()} trouble={trouble()} />
           <View style={{ flex: 1 }}>
-            <Text style={{ fontSize: 15, lineHeight: 22, fontWeight: stage() === "now" ? "600" : "500", color: stage() === "next" ? MUTED : TEXT }}>{title()}</Text>
+            <Text
+              style={{
+                fontSize: 15,
+                lineHeight: 22,
+                fontWeight: stage() === "now" ? "600" : "500",
+                color: stage() === "next" ? MUTED : TEXT,
+              }}
+            >
+              {title()}
+            </Text>
             <If when={note()}>
               <Text accessibilityLiveRegion="polite" style={{ ...NOTE, color: trouble() ? SLOW : MUTED }}>{note()}</Text>
             </If>
           </View>
           <Text style={{ ...TIME, lineHeight: 22 }}>{time()}</Text>
           <Canvas
-            style={{ width: 12, height: 22, transform: [{ rotate: props.open ? "180deg" : "0deg" }], transitionProperty: "transform", transitionDuration: 180 }}
+            style={{
+              width: 12,
+              height: 22,
+              transform: [{ rotate: props.open ? "180deg" : "0deg" }],
+              transitionProperty: "transform",
+              transitionDuration: 180,
+            }}
             draw={(cx) => {
               cx.strokeStyle = "#7c8584";
               cx.lineWidth = 1.6;
@@ -572,7 +665,16 @@ function App() {
   return (
     <View style={{ height: windowSize().height, backgroundColor: PAPER }}>
       <Scroll style={{ flex: 1 }}>
-        <View style={{ width: column(), alignSelf: "center", paddingTop: above(), paddingBottom: 20, flexDirection: wide() ? "row" : "column", gap: wide() ? 64 : 14 }}>
+        <View
+          style={{
+            width: column(),
+            alignSelf: "center",
+            paddingTop: above(),
+            paddingBottom: 20,
+            flexDirection: wide() ? "row" : "column",
+            gap: wide() ? 64 : 14,
+          }}
+        >
           <View style={wide() ? { flex: 1 } : undefined}>
             <Health incident={incident} step={open()} />
             <If when={wide()}>
@@ -580,7 +682,18 @@ function App() {
             </If>
           </View>
           <View style={wide() ? { flex: 1 } : undefined}>
-            <Each of={PLAN}>{(_, at) => <StepRow incident={incident} at={at()} open={open() === at()} asks={wide()} onToggle={() => open.set(open() === at() ? null : at())} onAnswer={answered} />}</Each>
+            <Each of={PLAN}>
+              {(_, at) => (
+                <StepRow
+                  incident={incident}
+                  at={at()}
+                  open={open() === at()}
+                  asks={wide()}
+                  onToggle={() => open.set(open() === at() ? null : at())}
+                  onAnswer={answered}
+                />
+              )}
+            </Each>
           </View>
         </View>
       </Scroll>

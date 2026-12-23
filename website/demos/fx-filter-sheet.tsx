@@ -126,8 +126,10 @@ function createFilters() {
     guests,
     kitchens,
     priceSpan: (): [number, number] => (price.mode() === "any" ? [0, Infinity] : [price.mode() === "two" ? price.low() : 0, price.high()]),
-    timeSpan: (): [number, number] => (time.mode() === "any" ? [0, SLOTS] : time.mode() === "one" ? [time.at() - 1, time.at() + 1] : [time.from(), time.to()]),
-    priceText: () => (price.mode() === "any" ? "Any" : price.mode() === "one" ? `Up to $${price.high()}` : `$${price.low()} – $${price.high()}`),
+    timeSpan: (): [number, number] =>
+      time.mode() === "any" ? [0, SLOTS] : time.mode() === "one" ? [time.at() - 1, time.at() + 1] : [time.from(), time.to()],
+    priceText: () =>
+      price.mode() === "any" ? "Any" : price.mode() === "one" ? `Up to $${price.high()}` : `$${price.low()} – $${price.high()}`,
     timeText: () => {
       if (time.mode() === "any") return "Any time";
       if (time.mode() === "one") return `Around ${clock(time.at())} ${half(time.at())}`;
@@ -198,7 +200,11 @@ const BLUSH = "#f5e8ed";
 const COLUMN = 480;
 
 const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: PLUM, outlineOffset: 2 };
-const QUICK: ViewStyle = { transitionProperty: "colors, opacity, transform", transitionDuration: 180, transitionTimingFunction: "ease-out" };
+const QUICK: ViewStyle = {
+  transitionProperty: "colors, opacity, transform",
+  transitionDuration: 180,
+  transitionTimingFunction: "ease-out",
+};
 /** Settles in about 250 ms without passing its target. */
 const SETTLE = { stiffness: 420, damping: 41 };
 
@@ -235,7 +241,10 @@ function Icon(props: { name: keyof typeof ICONS; size: number; color: string }) 
 /** "Any", one value or two, in the words of the scale it belongs to. */
 function ModePicker(props: { label: string; names: Record<Mode, string>; value: Mode; onChange: (mode: Mode) => void }) {
   return (
-    <RadioGroup accessibilityLabel={props.label} style={{ flexDirection: "row", alignSelf: "center", padding: 3, borderRadius: 19, backgroundColor: "#f3ede4" }}>
+    <RadioGroup
+      accessibilityLabel={props.label}
+      style={{ flexDirection: "row", alignSelf: "center", padding: 3, borderRadius: 19, backgroundColor: "#f3ede4" }}
+    >
       {(["any", "one", "two"] as const).map((mode) => (
         <Radio
           checked={props.value === mode}
@@ -254,7 +263,9 @@ function ModePicker(props: { label: string; names: Record<Mode, string>; value: 
           }}
           focusVisibleStyle={FOCUS}
         >
-          <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: "500", color: props.value === mode ? INK : GRAY }}>{props.names[mode]}</Text>
+          <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: "500", color: props.value === mode ? INK : GRAY }}>
+            {props.names[mode]}
+          </Text>
         </Radio>
       ))}
     </RadioGroup>
@@ -305,7 +316,8 @@ function PriceRuler(props: { filters: Filters; search: Search }) {
     springTo(to, at.to, SETTLE);
   });
 
-  const limits = (): [number, number] => (mode() !== "two" ? [PRICE.min, PRICE.max] : end() === "low" ? [PRICE.min, high() - PRICE.step] : [low() + PRICE.step, PRICE.max]);
+  const limits = (): [number, number] =>
+    mode() !== "two" ? [PRICE.min, PRICE.max] : end() === "low" ? [PRICE.min, high() - PRICE.step] : [low() + PRICE.step, PRICE.max];
   const choose = (price: number) => {
     if (mode() === "any") mode.set("one");
     const [least, most] = limits();
@@ -358,7 +370,17 @@ function PriceRuler(props: { filters: Filters; search: Search }) {
     <View style={{ position: "absolute", left: 0, bottom: 0, height: 56 }}>
       <Each of={props.search.byPrice()}>
         {(n, i) => (
-          <View style={{ position: "absolute", left: i() * GAP - 3, bottom: 0, width: 6, height: n() === 0 ? 3 : 6 + (n() / most()) * 40, borderRadius: 3, backgroundColor: p.color }} />
+          <View
+            style={{
+              position: "absolute",
+              left: i() * GAP - 3,
+              bottom: 0,
+              width: 6,
+              height: n() === 0 ? 3 : 6 + (n() / most()) * 40,
+              borderRadius: 3,
+              backgroundColor: p.color,
+            }}
+          />
         )}
       </Each>
     </View>
@@ -380,13 +402,37 @@ function PriceRuler(props: { filters: Filters; search: Search }) {
           <Text style={{ ...FIGURE, color: INK }}>Any price</Text>
         </Figure>
         <Figure shown={mode() === "two"} x={mode() === "two" ? -72 : 0}>
-          <Button accessibilityLabel={`From $${low()}`} selected={end() === "low"} disabled={mode() !== "two"} onPress={() => end.set("low")} style={{ paddingHorizontal: 8, borderRadius: 12 }} focusVisibleStyle={FOCUS}>
+          <Button
+            accessibilityLabel={`From $${low()}`}
+            selected={end() === "low"}
+            disabled={mode() !== "two"}
+            onPress={() => end.set("low")}
+            style={{ paddingHorizontal: 8, borderRadius: 12 }}
+            focusVisibleStyle={FOCUS}
+          >
             <Text style={{ ...FIGURE, color: end() === "low" ? INK : "#776c63", ...QUICK }}>${low()}</Text>
           </Button>
         </Figure>
-        <View style={{ position: "absolute", width: 14, height: 2, borderRadius: 1, backgroundColor: PALE, opacity: mode() === "two" ? 1 : 0, ...QUICK }} />
+        <View
+          style={{
+            position: "absolute",
+            width: 14,
+            height: 2,
+            borderRadius: 1,
+            backgroundColor: PALE,
+            opacity: mode() === "two" ? 1 : 0,
+            ...QUICK,
+          }}
+        />
         <Figure shown={mode() !== "any"} x={mode() === "two" ? 72 : 0}>
-          <Button accessibilityLabel={`Up to $${high()}`} selected={end() === "high"} disabled={mode() !== "two"} onPress={() => end.set("high")} style={{ paddingHorizontal: 8, borderRadius: 12 }} focusVisibleStyle={FOCUS}>
+          <Button
+            accessibilityLabel={`Up to $${high()}`}
+            selected={end() === "high"}
+            disabled={mode() !== "two"}
+            onPress={() => end.set("high")}
+            style={{ paddingHorizontal: 8, borderRadius: 12 }}
+            focusVisibleStyle={FOCUS}
+          >
             <Text style={{ ...FIGURE, color: end() === "high" ? INK : "#776c63", ...QUICK }}>${high()}</Text>
           </Button>
         </Figure>
@@ -417,22 +463,71 @@ function PriceRuler(props: { filters: Filters; search: Search }) {
           </Window>
           <View style={{ position: "absolute", left: 0, top: 66, height: 20, translate: [slide, 0] }}>
             {[10, 30, 50, 70, 90, 110, 130, 150].map((p) => (
-              <Text style={{ position: "absolute", left: along(p) - 20, width: 40, textAlign: "center", fontSize: 12, lineHeight: 16, color: GRAY, fontVariant: ["tabular-nums"] }}>${p}</Text>
+              <Text
+                style={{
+                  position: "absolute",
+                  left: along(p) - 20,
+                  width: 40,
+                  textAlign: "center",
+                  fontSize: 12,
+                  lineHeight: 16,
+                  color: GRAY,
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                ${p}
+              </Text>
             ))}
           </View>
         </View>
         {/* The needle, in two pieces, so that the bar it points at stays in sight. */}
         <Needle top={0} height={12} shown={mode() !== "any"} />
         <Needle top={62} height={5} shown={mode() !== "any"} />
-        <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 36, pointerEvents: "none", backgroundImage: "linear-gradient(90deg, #ffffff, #ffffff00)" }} />
-        <View style={{ position: "absolute", right: 0, top: 0, bottom: 0, width: 36, pointerEvents: "none", backgroundImage: "linear-gradient(270deg, #ffffff, #ffffff00)" }} />
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 36,
+            pointerEvents: "none",
+            backgroundImage: "linear-gradient(90deg, #ffffff, #ffffff00)",
+          }}
+        />
+        <View
+          style={{
+            position: "absolute",
+            right: 0,
+            top: 0,
+            bottom: 0,
+            width: 36,
+            pointerEvents: "none",
+            backgroundImage: "linear-gradient(270deg, #ffffff, #ffffff00)",
+          }}
+        />
       </View>
     </View>
   );
 }
 
 function Needle(props: { top: number; height: number; shown: boolean }) {
-  return <View style={{ position: "absolute", left: "50%", marginLeft: -1, top: props.top, width: 2, height: props.height, borderRadius: 1, backgroundColor: INK, opacity: props.shown ? 1 : 0, pointerEvents: "none", ...QUICK }} />;
+  return (
+    <View
+      style={{
+        position: "absolute",
+        left: "50%",
+        marginLeft: -1,
+        top: props.top,
+        width: 2,
+        height: props.height,
+        borderRadius: 1,
+        backgroundColor: INK,
+        opacity: props.shown ? 1 : 0,
+        pointerEvents: "none",
+        ...QUICK,
+      }}
+    />
+  );
 }
 
 /** Shows its children, laid out along the ruler, only from one point of it to another. */
@@ -442,8 +537,28 @@ function Window(props: { needle: AnimatedNode; from: AnimatedNode; to: AnimatedN
   const wide = LENGTH + 40;
   // One window ends at `to`; the one inside it starts at `from`; the content stays put.
   return (
-    <View style={{ position: "absolute", left: -wide, top: 0, width: wide, height: 56, overflow: "hidden", translate: [props.to.sub(props.needle).add(over), 0] }}>
-      <View style={{ position: "absolute", left: wide - 2 * over, top: 0, width: wide, height: 56, overflow: "hidden", translate: [props.from.sub(props.to), 0] }}>
+    <View
+      style={{
+        position: "absolute",
+        left: -wide,
+        top: 0,
+        width: wide,
+        height: 56,
+        overflow: "hidden",
+        translate: [props.to.sub(props.needle).add(over), 0],
+      }}
+    >
+      <View
+        style={{
+          position: "absolute",
+          left: wide - 2 * over,
+          top: 0,
+          width: wide,
+          height: 56,
+          overflow: "hidden",
+          translate: [props.from.sub(props.to), 0],
+        }}
+      >
         <View style={{ position: "absolute", left: over, top: 0, height: 56, translate: [props.from.mul(-1), 0] }}>{props.children}</View>
       </View>
     </View>
@@ -454,7 +569,15 @@ function Figure(props: { shown: boolean; x: number; children: JSX.Element }) {
   return (
     <View
       accessibilityElementsHidden={!props.shown}
-      style={{ position: "absolute", opacity: props.shown ? 1 : 0, translate: [props.x, 0], pointerEvents: props.shown ? "auto" : "none", transitionProperty: "opacity, transform", transitionDuration: 220, transitionTimingFunction: "cubic-bezier(0.2, 0.8, 0.2, 1)" }}
+      style={{
+        position: "absolute",
+        opacity: props.shown ? 1 : 0,
+        translate: [props.x, 0],
+        pointerEvents: props.shown ? "auto" : "none",
+        transitionProperty: "opacity, transform",
+        transitionDuration: 220,
+        transitionTimingFunction: "cubic-bezier(0.2, 0.8, 0.2, 1)",
+      }}
     >
       {props.children}
     </View>
@@ -616,12 +739,53 @@ function TimeDial(props: { filters: Filters; search: Search }) {
           }}
         />
         {[12, 3, 6, 9].map((h, i) => (
-          <Text style={{ position: "absolute", left: DIAL / 2 + Math.sin((i * TURN) / 4) * 62 - 14, top: DIAL / 2 - Math.cos((i * TURN) / 4) * 62 - 8, width: 28, textAlign: "center", fontSize: 12, lineHeight: 16, color: GRAY, pointerEvents: "none", opacity: i % 2 === 1 && mode() === "two" ? 0 : 1, ...QUICK }}>{h}</Text>
+          <Text
+            style={{
+              position: "absolute",
+              left: DIAL / 2 + Math.sin((i * TURN) / 4) * 62 - 14,
+              top: DIAL / 2 - Math.cos((i * TURN) / 4) * 62 - 8,
+              width: 28,
+              textAlign: "center",
+              fontSize: 12,
+              lineHeight: 16,
+              color: GRAY,
+              pointerEvents: "none",
+              opacity: i % 2 === 1 && mode() === "two" ? 0 : 1,
+              ...QUICK,
+            }}
+          >
+            {h}
+          </Text>
         ))}
-        <Handle turn={second} shown={mode() !== "any"} label={mode() === "two" ? "Until" : "Around"} slot={ends()[1]} onStep={(by) => (mode() === "two" ? setTo(to() + by) : setAt(at() + by))} />
+        <Handle
+          turn={second}
+          shown={mode() !== "any"}
+          label={mode() === "two" ? "Until" : "Around"}
+          slot={ends()[1]}
+          onStep={(by) => (mode() === "two" ? setTo(to() + by) : setAt(at() + by))}
+        />
         <Handle turn={first} shown={mode() === "two"} label="From" slot={from()} onStep={(by) => setFrom(from() + by)} />
-        <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
-          <Text style={{ ...FIGURE, fontSize: mode() === "two" ? 21 : mode() === "any" ? 22 : 34, lineHeight: 38, letterSpacing: mode() === "one" ? -1 : -0.5, color: INK }}>
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            alignItems: "center",
+            justifyContent: "center",
+            pointerEvents: "none",
+          }}
+        >
+          <Text
+            style={{
+              ...FIGURE,
+              fontSize: mode() === "two" ? 21 : mode() === "any" ? 22 : 34,
+              lineHeight: 38,
+              letterSpacing: mode() === "one" ? -1 : -0.5,
+              color: INK,
+            }}
+          >
             {mode() === "any" ? "Any time" : mode() === "one" ? clock(at()) : `${clock(from())} – ${clock(to())}`}
           </Text>
           <If when={mode() !== "any"}>
@@ -637,7 +801,19 @@ function Handle(props: { turn: AnimatedNode; shown: boolean; label: string; slot
   return (
     <View
       accessibilityElementsHidden={!props.shown}
-      style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", pointerEvents: "none", opacity: props.shown ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160, rotate: props.turn.interpolate({ inputRange: [0, SLOTS], outputRange: ["0deg", "360deg"], extrapolate: "extend" }) }}
+      style={{
+        position: "absolute",
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        alignItems: "center",
+        pointerEvents: "none",
+        opacity: props.shown ? 1 : 0,
+        transitionProperty: "opacity",
+        transitionDuration: 160,
+        rotate: props.turn.interpolate({ inputRange: [0, SLOTS], outputRange: ["0deg", "360deg"], extrapolate: "extend" }),
+      }}
     >
       <View
         accessible
@@ -645,8 +821,20 @@ function Handle(props: { turn: AnimatedNode; shown: boolean; label: string; slot
         role="adjustable"
         accessibilityLabel={props.label}
         accessibilityValue={{ min: 0, max: SLOTS, now: props.slot, text: `${clock(props.slot)} ${half(props.slot)}` }}
-        {...adjustable((by) => props.onStep(by), (end) => props.onStep(end * SLOTS))}
-        style={{ marginTop: DIAL / 2 - RING - 16, width: 32, height: 32, borderRadius: 16, backgroundColor: "#ffffff", boxShadow: "0 1px 5px rgba(60,30,20,0.28)", alignItems: "center", justifyContent: "center" }}
+        {...adjustable(
+          (by) => props.onStep(by),
+          (end) => props.onStep(end * SLOTS),
+        )}
+        style={{
+          marginTop: DIAL / 2 - RING - 16,
+          width: 32,
+          height: 32,
+          borderRadius: 16,
+          backgroundColor: "#ffffff",
+          boxShadow: "0 1px 5px rgba(60,30,20,0.28)",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
         focusVisibleStyle={FOCUS}
       >
         <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: PLUM }} />
@@ -664,9 +852,24 @@ function FilterRow(props: { id: Section; open: boolean; label: string; value: st
   return (
     <AccordionItem value={props.id} style={{ borderBottomWidth: 1, borderColor: LINE }}>
       <AccordionHeader>
-        <AccordionTrigger style={{ height: 60, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 12 }} activeStyle={{ opacity: 0.6 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -4 }}>
+        <AccordionTrigger
+          style={{ height: 60, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 12 }}
+          activeStyle={{ opacity: 0.6 }}
+          focusVisibleStyle={{ ...FOCUS, outlineOffset: -4 }}
+        >
           <Text style={{ ...TITLE, flex: 1 }}>{props.label}</Text>
-          <Text style={{ ...NOTE, fontSize: 15, lineHeight: 20, color: props.active ? PLUM : GRAY, fontWeight: props.active ? "500" : "400", fontVariant: ["tabular-nums"] }}>{props.value}</Text>
+          <Text
+            style={{
+              ...NOTE,
+              fontSize: 15,
+              lineHeight: 20,
+              color: props.active ? PLUM : GRAY,
+              fontWeight: props.active ? "500" : "400",
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {props.value}
+          </Text>
           <View style={{ rotate: props.open ? "180deg" : "0deg", ...QUICK }}>
             <Icon name="down" size={20} color={GRAY} />
           </View>
@@ -681,13 +884,37 @@ function FilterRow(props: { id: Section; open: boolean; label: string; value: st
 
 function RoundButton(props: { icon: "minus" | "plus"; label: string; disabled: boolean; onPress: () => void }) {
   return (
-    <Button accessibilityLabel={props.label} disabled={props.disabled} hitSlop={5} onPress={() => props.onPress()} style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: "#f3ede4", ...QUICK }} activeStyle={{ scale: 0.95, backgroundColor: "#e9e0d3" }} disabledStyle={{ opacity: 0.4 }} focusVisibleStyle={FOCUS}>
+    <Button
+      accessibilityLabel={props.label}
+      disabled={props.disabled}
+      hitSlop={5}
+      onPress={() => props.onPress()}
+      style={{
+        width: 36,
+        height: 36,
+        borderRadius: 18,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: "#f3ede4",
+        ...QUICK,
+      }}
+      activeStyle={{ scale: 0.95, backgroundColor: "#e9e0d3" }}
+      disabledStyle={{ opacity: 0.4 }}
+      focusVisibleStyle={FOCUS}
+    >
       <Icon name={props.icon} size={20} color={INK} />
     </Button>
   );
 }
 
-function FilterSheet(props: { open: boolean; section: Section | undefined; filters: Filters; search: Search; onSection: (s: Section | undefined) => void; onClose: () => void }) {
+function FilterSheet(props: {
+  open: boolean;
+  section: Section | undefined;
+  filters: Filters;
+  search: Search;
+  onSection: (s: Section | undefined) => void;
+  onClose: () => void;
+}) {
   const f = props.filters;
   const found = () => props.search.found().length;
   return (
@@ -699,33 +926,74 @@ function FilterSheet(props: { open: boolean; section: Section | undefined; filte
       backdropStyle={{ backgroundColor: "rgba(45,30,20,0.34)" }}
       popupStyle={{ alignItems: "center", maxHeight: "94%" }}
     >
-      <View style={{ width: "100%", maxWidth: COLUMN, flexShrink: 1, borderTopLeftRadius: 28, borderTopRightRadius: 28, backgroundColor: "#ffffff" }}>
+      <View
+        style={{
+          width: "100%",
+          maxWidth: COLUMN,
+          flexShrink: 1,
+          borderTopLeftRadius: 28,
+          borderTopRightRadius: 28,
+          backgroundColor: "#ffffff",
+        }}
+      >
         <View style={{ width: 36, height: 4, borderRadius: 2, marginTop: 10, alignSelf: "center", backgroundColor: PALE }} />
         <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 20, paddingTop: 10, paddingBottom: 4 }}>
           <Text role="header" style={{ flex: 1, fontSize: 22, lineHeight: 30, fontWeight: "600", letterSpacing: -0.5, color: INK }}>
             Filters
           </Text>
-          <Button disabled={!f.changed()} onPress={() => (f.reset(), announce("Filters reset"))} hitSlop={8} style={{ paddingHorizontal: 10, height: 34, borderRadius: 17, marginRight: -10, justifyContent: "center", ...QUICK }} activeStyle={{ backgroundColor: "#f3ede4" }} disabledStyle={{ opacity: 0 }} focusVisibleStyle={FOCUS}>
+          <Button
+            disabled={!f.changed()}
+            onPress={() => (f.reset(), announce("Filters reset"))}
+            hitSlop={8}
+            style={{ paddingHorizontal: 10, height: 34, borderRadius: 17, marginRight: -10, justifyContent: "center", ...QUICK }}
+            activeStyle={{ backgroundColor: "#f3ede4" }}
+            disabledStyle={{ opacity: 0 }}
+            focusVisibleStyle={FOCUS}
+          >
             <Text style={{ fontSize: 15, fontWeight: "500", color: PLUM }}>Reset</Text>
           </Button>
         </View>
 
         <Scroll style={{ flexShrink: 1 }} scrollbar={false} contentStyle={{ paddingHorizontal: 20 }}>
           <Accordion value={props.section ? [props.section] : []} onChange={(e) => props.onSection(e.value.at(-1) as Section | undefined)}>
-            <FilterRow id="price" label="Price per person" value={f.priceText()} active={f.price.mode() !== "any"} open={props.section === "price"}>
+            <FilterRow
+              id="price"
+              label="Price per person"
+              value={f.priceText()}
+              active={f.price.mode() !== "any"}
+              open={props.section === "price"}
+            >
               <PriceRuler filters={f} search={props.search} />
             </FilterRow>
             <FilterRow id="time" label="Time" value={f.timeText()} active={f.time.mode() !== "any"} open={props.section === "time"}>
               <TimeDial filters={f} search={props.search} />
             </FilterRow>
-            <FilterRow id="kitchen" label="Kitchen" value={f.kitchenText()} active={f.kitchens().length > 0} open={props.section === "kitchen"}>
+            <FilterRow
+              id="kitchen"
+              label="Kitchen"
+              value={f.kitchenText()}
+              active={f.kitchens().length > 0}
+              open={props.section === "kitchen"}
+            >
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 {KITCHENS.map((k) => (
                   <Button
                     selected={f.kitchens().includes(k)}
                     onPress={() => f.kitchens.set(f.kitchens().includes(k) ? f.kitchens().filter((x) => x !== k) : [...f.kitchens(), k])}
                     hitSlop={{ top: 4, bottom: 4 }}
-                    style={{ height: 40, paddingLeft: 11, paddingRight: 15, borderRadius: 20, borderWidth: 1, flexDirection: "row", alignItems: "center", gap: 6, borderColor: f.kitchens().includes(k) ? PLUM : LINE, backgroundColor: f.kitchens().includes(k) ? BLUSH : "#ffffff", ...QUICK }}
+                    style={{
+                      height: 40,
+                      paddingLeft: 11,
+                      paddingRight: 15,
+                      borderRadius: 20,
+                      borderWidth: 1,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      borderColor: f.kitchens().includes(k) ? PLUM : LINE,
+                      backgroundColor: f.kitchens().includes(k) ? BLUSH : "#ffffff",
+                      ...QUICK,
+                    }}
                     activeStyle={{ scale: 0.97 }}
                     focusVisibleStyle={FOCUS}
                   >
@@ -739,12 +1007,19 @@ function FilterSheet(props: { open: boolean; section: Section | undefined; filte
           <View style={{ height: 64, flexDirection: "row", alignItems: "center" }}>
             <Text style={{ ...TITLE, flex: 1 }}>Guests</Text>
             <RoundButton icon="minus" label="One guest fewer" disabled={f.guests() === 1} onPress={() => f.guests.set(f.guests() - 1)} />
-            <Text accessibilityLabel={plural(f.guests(), "guest")} style={{ width: 44, textAlign: "center", fontSize: 17, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"] }}>{f.guests()}</Text>
+            <Text
+              accessibilityLabel={plural(f.guests(), "guest")}
+              style={{ width: 44, textAlign: "center", fontSize: 17, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"] }}
+            >
+              {f.guests()}
+            </Text>
             <RoundButton icon="plus" label="One guest more" disabled={f.guests() === 8} onPress={() => f.guests.set(f.guests() + 1)} />
           </View>
         </Scroll>
 
-        <View style={{ paddingHorizontal: 20, paddingTop: 12, paddingBottom: safeArea().bottom + 20, borderTopWidth: 1, borderColor: LINE }}>
+        <View
+          style={{ paddingHorizontal: 20, paddingTop: 12, paddingBottom: safeArea().bottom + 20, borderTopWidth: 1, borderColor: LINE }}
+        >
           <Button
             onPress={() => {
               const advice = props.search.advice();
@@ -752,11 +1027,28 @@ function FilterSheet(props: { open: boolean; section: Section | undefined; filte
               else if (advice) advice.apply();
               else f.reset();
             }}
-            style={{ height: 54, borderRadius: 27, alignItems: "center", justifyContent: "center", backgroundColor: found() > 0 ? PLUM : BLUSH, ...QUICK }}
+            style={{
+              height: 54,
+              borderRadius: 27,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: found() > 0 ? PLUM : BLUSH,
+              ...QUICK,
+            }}
             activeStyle={{ scale: 0.97 }}
             focusVisibleStyle={FOCUS}
           >
-            <Text accessibilityLiveRegion="polite" style={{ fontSize: 16.5, lineHeight: 22, fontWeight: "600", letterSpacing: -0.2, color: found() > 0 ? "#ffffff" : PLUM, fontVariant: ["tabular-nums"] }}>
+            <Text
+              accessibilityLiveRegion="polite"
+              style={{
+                fontSize: 16.5,
+                lineHeight: 22,
+                fontWeight: "600",
+                letterSpacing: -0.2,
+                color: found() > 0 ? "#ffffff" : PLUM,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
               {found() > 0 ? `Show ${plural(found(), "place")}` : nothing(props.search)}
             </Text>
           </Button>
@@ -782,14 +1074,27 @@ function FilterChip(props: { label: string; active: boolean; onPress: () => void
       accessibilityLabel={`Filter: ${props.label}`}
       onPress={() => props.onPress()}
       hitSlop={{ top: 5, bottom: 5 }}
-      style={{ height: 36, paddingHorizontal: 14, borderRadius: 18, borderWidth: 1, flexDirection: "row", alignItems: "center", gap: 6, borderColor: props.active ? "#e6cbd6" : "#e2d9cc", backgroundColor: props.active ? BLUSH : "#ffffff", ...QUICK }}
+      style={{
+        height: 36,
+        paddingHorizontal: 14,
+        borderRadius: 18,
+        borderWidth: 1,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        borderColor: props.active ? "#e6cbd6" : "#e2d9cc",
+        backgroundColor: props.active ? BLUSH : "#ffffff",
+        ...QUICK,
+      }}
       activeStyle={{ scale: 0.97 }}
       focusVisibleStyle={FOCUS}
     >
       <If when={props.icon}>
         <Icon name="filters" size={18} color={INK} />
       </If>
-      <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: "500", color: props.active ? PLUM : INK, fontVariant: ["tabular-nums"] }}>{props.label}</Text>
+      <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: "500", color: props.active ? PLUM : INK, fontVariant: ["tabular-nums"] }}>
+        {props.label}
+      </Text>
     </Button>
   );
 }
@@ -802,7 +1107,10 @@ function PlaceRow(props: { place: Place; span: [number, number] }) {
     return `${shown} ${half(free()[0])}${free().length > 3 ? `, ${free().length - 3} more` : ""}`;
   };
   return (
-    <View accessible style={{ flexDirection: "row", alignItems: "center", gap: 14, paddingVertical: 13, borderBottomWidth: 1, borderColor: LINE }}>
+    <View
+      accessible
+      style={{ flexDirection: "row", alignItems: "center", gap: 14, paddingVertical: 13, borderBottomWidth: 1, borderColor: LINE }}
+    >
       <View style={{ width: 50, height: 50, borderRadius: 15, alignItems: "center", justifyContent: "center", backgroundColor: tile.fill }}>
         <Icon name={props.place.kitchen} size={26} color={tile.ink} />
       </View>
@@ -832,7 +1140,11 @@ function Tables(props: { places: Place[] }) {
   };
   return (
     <View style={{ flex: 1, backgroundColor: PAGE }}>
-      <Scroll style={{ flex: 1 }} scrollbar={false} contentStyle={{ alignItems: "center", paddingTop: safeArea().top + 28, paddingBottom: safeArea().bottom + 28 }}>
+      <Scroll
+        style={{ flex: 1 }}
+        scrollbar={false}
+        contentStyle={{ alignItems: "center", paddingTop: safeArea().top + 28, paddingBottom: safeArea().bottom + 28 }}
+      >
         <View style={{ width: "100%", maxWidth: COLUMN }}>
           <View style={{ paddingHorizontal: 20 }}>
             <Text style={NOTE}>Friday, Nov 6 · Harbour Quarter</Text>
@@ -840,11 +1152,28 @@ function Tables(props: { places: Place[] }) {
               Tables tonight
             </Text>
           </View>
-          <Scroll horizontal scrollbar={false} style={{ marginTop: 14 }} contentStyle={{ flexDirection: "row", gap: 8, paddingHorizontal: 20, paddingVertical: 6 }}>
+          <Scroll
+            horizontal
+            scrollbar={false}
+            style={{ marginTop: 14 }}
+            contentStyle={{ flexDirection: "row", gap: 8, paddingHorizontal: 20, paddingVertical: 6 }}
+          >
             <FilterChip icon label="Filters" active={false} onPress={() => show()} />
-            <FilterChip label={filters.price.mode() === "any" ? "Price" : filters.priceText()} active={filters.price.mode() !== "any"} onPress={() => show("price")} />
-            <FilterChip label={filters.time.mode() === "any" ? "Time" : filters.timeText()} active={filters.time.mode() !== "any"} onPress={() => show("time")} />
-            <FilterChip label={filters.kitchens().length === 0 ? "Kitchen" : filters.kitchenText()} active={filters.kitchens().length > 0} onPress={() => show("kitchen")} />
+            <FilterChip
+              label={filters.price.mode() === "any" ? "Price" : filters.priceText()}
+              active={filters.price.mode() !== "any"}
+              onPress={() => show("price")}
+            />
+            <FilterChip
+              label={filters.time.mode() === "any" ? "Time" : filters.timeText()}
+              active={filters.time.mode() !== "any"}
+              onPress={() => show("time")}
+            />
+            <FilterChip
+              label={filters.kitchens().length === 0 ? "Kitchen" : filters.kitchenText()}
+              active={filters.kitchens().length > 0}
+              onPress={() => show("kitchen")}
+            />
           </Scroll>
           <View style={{ paddingHorizontal: 20, marginTop: 10 }}>
             <Text style={{ ...NOTE, marginBottom: 2 }}>
@@ -865,14 +1194,23 @@ function Tables(props: { places: Place[] }) {
                   activeStyle={{ scale: 0.97 }}
                   focusVisibleStyle={FOCUS}
                 >
-                  <Text style={{ fontSize: 15, fontWeight: "600", color: "#ffffff" }}>{search.advice() ? `${search.advice()!.name}: ${plural(search.advice()!.found, "place")}` : "Reset the filters"}</Text>
+                  <Text style={{ fontSize: 15, fontWeight: "600", color: "#ffffff" }}>
+                    {search.advice() ? `${search.advice()!.name}: ${plural(search.advice()!.found, "place")}` : "Reset the filters"}
+                  </Text>
                 </Button>
               </View>
             </If>
           </View>
         </View>
       </Scroll>
-      <FilterSheet open={open()} section={section()} filters={filters} search={search} onSection={section.set} onClose={() => open.set(false)} />
+      <FilterSheet
+        open={open()}
+        section={section()}
+        filters={filters}
+        search={search}
+        onSection={section.set}
+        onClose={() => open.set(false)}
+      />
     </View>
   );
 }

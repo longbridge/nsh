@@ -230,8 +230,19 @@ const SPRING = { stiffness: 260, damping: 30, mass: 1 };
 const SAMPLES = Array.from({ length: 21 }, (_, i) => i / 20);
 
 const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: SHELL, outlineOffset: 2 };
-const QUICK: ViewStyle = { transitionProperty: "colors, opacity, transform", transitionDuration: 180, transitionTimingFunction: "ease-out" };
-const LABEL: TextStyle = { fontSize: 16, lineHeight: 22, fontWeight: "600", letterSpacing: -0.2, fontVariant: ["tabular-nums"], numberOfLines: 1 };
+const QUICK: ViewStyle = {
+  transitionProperty: "colors, opacity, transform",
+  transitionDuration: 180,
+  transitionTimingFunction: "ease-out",
+};
+const LABEL: TextStyle = {
+  fontSize: 16,
+  lineHeight: 22,
+  fontWeight: "600",
+  letterSpacing: -0.2,
+  fontVariant: ["tabular-nums"],
+  numberOfLines: 1,
+};
 
 /** Where everything lies: the case above the things on a phone, beside them on a wide window. */
 function plan(width: number, height: number) {
@@ -241,18 +252,32 @@ function plan(width: number, height: number) {
   const top = inset.top + 18;
   const cell = { width: wide ? 112 : Math.min(104, (width - 24) / 4), height: wide ? 124 : 92 };
   const room = wide ? height - 120 : height - top - inset.bottom - HEAD - GAUGE - cell.height * 2 - FOOT;
-  const size = Math.max(0.45, Math.min(wide ? 1.55 : 1.08, room / (outside.height * (1 + LEAN)), (wide ? 540 : width - 32) / outside.width));
+  const size = Math.max(
+    0.45,
+    Math.min(wide ? 1.55 : 1.08, room / (outside.height * (1 + LEAN)), (wide ? 540 : width - 32) / outside.width),
+  );
   const body = { width: outside.width * size, height: outside.height * size };
   const lid = body.height * LEAN;
   const right = width / 2 + 60;
   const block = HEAD + GAUGE + cell.height * 2 + FOOT;
   const start = wide ? (height - block) / 2 : top;
   const side = wide ? cell.width * 4 : Math.min(width - 32, Math.max(body.width, cell.width * 4 - 8));
-  const body0 = wide ? { x: width / 2 - body.width - 10, y: (height - body.height - lid) / 2 + lid - 8 } : { x: (width - body.width) / 2, y: top + HEAD + lid };
+  const body0 = wide
+    ? { x: width / 2 - body.width - 10, y: (height - body.height - lid) / 2 + lid - 8 }
+    : { x: (width - body.width) / 2, y: top + HEAD + lid };
   const gauge = wide ? start + HEAD : body0.y + body.height;
   const left = wide ? right : (width - side) / 2;
   const tray = { x: wide ? right : (width - cell.width * 4) / 2, y: gauge + GAUGE };
-  return { size, body, base: body0, head: { x: left, y: start, width: side }, gauge: { x: left, y: gauge, width: side }, cell, tray, foot: tray.y + cell.height * 2 + 14 };
+  return {
+    size,
+    body,
+    base: body0,
+    head: { x: left, y: start, width: side },
+    gauge: { x: left, y: gauge, width: side },
+    cell,
+    tray,
+    foot: tray.y + cell.height * 2 + 14,
+  };
 }
 type Plan = ReturnType<typeof plan>;
 
@@ -271,7 +296,15 @@ function spot(p: Plan, item: Item, index: number, inside: boolean) {
 // ---------------------------------------------------------------------------------
 // One thing
 
-function Thing(props: { packing: Packing; item: Item; index: number; plan: Plan; onTop: boolean; onTouch: () => void; onHold: (id: string | undefined) => void }) {
+function Thing(props: {
+  packing: Packing;
+  item: Item;
+  index: number;
+  plan: Plan;
+  onTop: boolean;
+  onTouch: () => void;
+  onHold: (id: string | undefined) => void;
+}) {
   const { packing, item, index } = props;
   const { width, height } = item.place;
   /** Its middle, and its size next to the one it has in the case. */
@@ -425,13 +458,35 @@ function Lid(props: { packing: Packing; plan: Plan }) {
   const near = by((t) => 1 + 0.06 * Math.sin(open + t * (Math.PI - open)) - 0.06 * Math.sin(open) * (1 - t));
   const size = () => props.plan.size;
   const body = () => props.plan.body;
-  const place = (): ViewStyle => ({ position: "absolute", left: props.plan.base.x, width: body().width, height: body().height, pointerEvents: "none" });
+  const place = (): ViewStyle => ({
+    position: "absolute",
+    left: props.plan.base.x,
+    width: body().width,
+    height: body().height,
+    pointerEvents: "none",
+  });
   return (
     <>
-      <View style={{ ...place(), top: props.plan.base.y - body().height + 5 * size(), zIndex: 0, transformOrigin: "50% 100%", transform: [{ scaleX: near }, { scaleY: inner }] }}>
+      <View
+        style={{
+          ...place(),
+          top: props.plan.base.y - body().height + 5 * size(),
+          zIndex: 0,
+          transformOrigin: "50% 100%",
+          transform: [{ scaleX: near }, { scaleY: inner }],
+        }}
+      >
         <Half width={body().width} height={body().height} size={size()} pocket />
       </View>
-      <View style={{ ...place(), top: props.plan.base.y, zIndex: 5, transformOrigin: "50% 0%", transform: [{ scaleX: near }, { scaleY: outer }] }}>
+      <View
+        style={{
+          ...place(),
+          top: props.plan.base.y,
+          zIndex: 5,
+          transformOrigin: "50% 0%",
+          transform: [{ scaleX: near }, { scaleY: outer }],
+        }}
+      >
         <Canvas
           style={{ position: "absolute", width: body().width, height: body().height }}
           draw={(cx) => {
@@ -445,8 +500,19 @@ function Lid(props: { packing: Packing; plan: Plan }) {
           }}
         />
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
-          <View style={{ paddingHorizontal: 22 * size(), paddingVertical: 13 * size(), borderRadius: 14 * size(), backgroundColor: "#f6efe0", alignItems: "center" }}>
-            <Text accessibilityElementsHidden style={{ fontSize: 27 * size(), lineHeight: 32 * size(), fontWeight: "700", letterSpacing: -0.6 * size(), color: INK }}>
+          <View
+            style={{
+              paddingHorizontal: 22 * size(),
+              paddingVertical: 13 * size(),
+              borderRadius: 14 * size(),
+              backgroundColor: "#f6efe0",
+              alignItems: "center",
+            }}
+          >
+            <Text
+              accessibilityElementsHidden
+              style={{ fontSize: 27 * size(), lineHeight: 32 * size(), fontWeight: "700", letterSpacing: -0.6 * size(), color: INK }}
+            >
               {TRIP.name}
             </Text>
             <Text accessibilityElementsHidden style={{ fontSize: 14 * size(), lineHeight: 18 * size(), color: GRAY }}>
@@ -466,8 +532,32 @@ function Case(props: { packing: Packing; plan: Plan; held: string | undefined })
   const item = () => props.packing.items.find((i) => i.id === props.held);
   return (
     <>
-      <View style={{ position: "absolute", left: base().x + body().width * 0.38, top: base().y + body().height - 6 * size(), width: body().width * 0.24, height: 20 * size(), borderRadius: 10 * size(), borderWidth: 6 * size(), borderColor: "#7d5a2c", zIndex: 0 }} />
-      <View style={{ position: "absolute", left: base().x, top: base().y, width: body().width, height: body().height, borderRadius: 30 * size(), zIndex: 1, pointerEvents: "none", boxShadow: "0 14px 26px rgba(74, 56, 32, 0.20)" }}>
+      <View
+        style={{
+          position: "absolute",
+          left: base().x + body().width * 0.38,
+          top: base().y + body().height - 6 * size(),
+          width: body().width * 0.24,
+          height: 20 * size(),
+          borderRadius: 10 * size(),
+          borderWidth: 6 * size(),
+          borderColor: "#7d5a2c",
+          zIndex: 0,
+        }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          left: base().x,
+          top: base().y,
+          width: body().width,
+          height: body().height,
+          borderRadius: 30 * size(),
+          zIndex: 1,
+          pointerEvents: "none",
+          boxShadow: "0 14px 26px rgba(74, 56, 32, 0.20)",
+        }}
+      >
         <Half width={body().width} height={body().height} size={size()} />
         <Each of={props.packing.items} key={(i: Item) => i.id}>
           {(i) => (
@@ -510,7 +600,10 @@ function Pack(props: { items: Item[]; start: string[] }) {
   const box = (r: { x: number; y: number; width: number }): ViewStyle => ({ position: "absolute", left: r.x, top: r.y, width: r.width });
   return (
     <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ flexGrow: 1 }}>
-      <View onLayout={(e) => window.set(e.bounds.size)} style={{ flexGrow: 1, minHeight: window().width >= WIDE ? 560 : 640, backgroundColor: PAGE, overflow: "hidden" }}>
+      <View
+        onLayout={(e) => window.set(e.bounds.size)}
+        style={{ flexGrow: 1, minHeight: window().width >= WIDE ? 560 : 640, backgroundColor: PAGE, overflow: "hidden" }}
+      >
         <View style={box(p().head)}>
           <Text role="header" style={{ fontSize: 30, lineHeight: 36, fontWeight: "700", letterSpacing: -0.8, color: INK }}>
             {TRIP.name}, {TRIP.days}
@@ -524,7 +617,18 @@ function Pack(props: { items: Item[]; start: string[] }) {
                   // The hint goes: the keyboard's focus moves on to the thing itself.
                   setTimeout(() => toggles.get(needed.id)?.focus(), 0);
                 }}
-                hitSlop={4} style={{ height: 36, paddingHorizontal: 15, borderRadius: 18, justifyContent: "center", backgroundColor: "#f7dfa4", ...QUICK }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS}>
+                hitSlop={4}
+                style={{
+                  height: 36,
+                  paddingHorizontal: 15,
+                  borderRadius: 18,
+                  justifyContent: "center",
+                  backgroundColor: "#f7dfa4",
+                  ...QUICK,
+                }}
+                activeStyle={{ scale: 0.97 }}
+                focusVisibleStyle={FOCUS}
+              >
                 <Text style={{ ...LABEL, fontSize: 15, color: "#5b4210" }}>It will rain: pack the {needed.name.toLowerCase()}</Text>
               </Button>
             </If>
@@ -543,11 +647,23 @@ function Pack(props: { items: Item[]; start: string[] }) {
             <Text style={{ ...LABEL, color: INK }}>
               {packing.packed().length} of {props.items.length} packed
             </Text>
-            <Text style={{ ...LABEL, fontWeight: "500", color: GRAY }}>{packing.full() === 0 ? "Empty" : packing.full() === 100 ? "Full" : `${packing.full()}% full`}</Text>
+            <Text style={{ ...LABEL, fontWeight: "500", color: GRAY }}>
+              {packing.full() === 0 ? "Empty" : packing.full() === 100 ? "Full" : `${packing.full()}% full`}
+            </Text>
           </View>
         </View>
 
-        <View style={{ position: "absolute", left: p().tray.x, top: p().tray.y, width: p().cell.width * 4, flexDirection: "row", flexWrap: "wrap", zIndex: 1 }}>
+        <View
+          style={{
+            position: "absolute",
+            left: p().tray.x,
+            top: p().tray.y,
+            width: p().cell.width * 4,
+            flexDirection: "row",
+            flexWrap: "wrap",
+            zIndex: 1,
+          }}
+        >
           <Each of={props.items} key={(i: Item) => i.id}>
             {(item) => (
               <Toggle
@@ -556,32 +672,77 @@ function Pack(props: { items: Item[]; start: string[] }) {
                 disabled={packing.closed()}
                 onChange={() => send(item().id, !packing.has(item().id))}
                 accessibilityLabel={`${item().name}, ${packing.has(item().id) ? "packed" : "not packed"}`}
-                style={{ width: p().cell.width, height: p().cell.height, borderRadius: 16, justifyContent: "flex-end", alignItems: "center", paddingBottom: 6 }}
+                style={{
+                  width: p().cell.width,
+                  height: p().cell.height,
+                  borderRadius: 16,
+                  justifyContent: "flex-end",
+                  alignItems: "center",
+                  paddingBottom: 6,
+                }}
                 focusVisibleStyle={{ ...FOCUS, outlineOffset: -3 }}
               >
-                <View style={{ flex: 1, justifyContent: "center", opacity: packing.has(item().id) ? 1 : 0, ...QUICK, transitionDelay: packing.has(item().id) ? 120 : 0 }}>
+                <View
+                  style={{
+                    flex: 1,
+                    justifyContent: "center",
+                    opacity: packing.has(item().id) ? 1 : 0,
+                    ...QUICK,
+                    transitionDelay: packing.has(item().id) ? 120 : 0,
+                  }}
+                >
                   <Canvas style={{ width: 24, height: 24 }} draw={(cx) => line(cx, "M5.5 12.5L10 17L18.5 7.5", "#a89d89", 2.4)} />
                 </View>
-                <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: "500", color: packing.has(item().id) ? GRAY : INK, numberOfLines: 1, ...QUICK }}>{item().name}</Text>
+                <Text
+                  style={{
+                    fontSize: 13.5,
+                    lineHeight: 18,
+                    fontWeight: "500",
+                    color: packing.has(item().id) ? GRAY : INK,
+                    numberOfLines: 1,
+                    ...QUICK,
+                  }}
+                >
+                  {item().name}
+                </Text>
               </Toggle>
             )}
           </Each>
         </View>
 
         <Each of={props.items} key={(i: Item) => i.id}>
-          {(item, index) => <Thing packing={packing} item={item()} index={index()} plan={p()} onTop={top() === item().id} onTouch={() => top.set(item().id)} onHold={(id) => held.set(id)} />}
+          {(item, index) => (
+            <Thing
+              packing={packing}
+              item={item()}
+              index={index()}
+              plan={p()}
+              onTop={top() === item().id}
+              onTouch={() => top.set(item().id)}
+              onHold={(id) => held.set(id)}
+            />
+          )}
         </Each>
 
         <View style={{ ...box({ ...p().head, y: p().foot }), zIndex: 1 }}>
           <Button
             disabled={packing.packed().length === 0}
             onPress={() => packing.closed.set(!packing.closed())}
-            style={{ height: 54, borderRadius: 27, alignItems: "center", justifyContent: "center", backgroundColor: packing.closed() ? SAND : SHELL, ...QUICK }}
+            style={{
+              height: 54,
+              borderRadius: 27,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: packing.closed() ? SAND : SHELL,
+              ...QUICK,
+            }}
             activeStyle={{ scale: 0.98 }}
             disabledStyle={{ opacity: 0.4 }}
             focusVisibleStyle={FOCUS}
           >
-            <Text style={{ ...LABEL, fontSize: 17, color: packing.closed() ? INK : "#ffffff" }}>{packing.closed() ? "Open it again" : "Close the case"}</Text>
+            <Text style={{ ...LABEL, fontSize: 17, color: packing.closed() ? INK : "#ffffff" }}>
+              {packing.closed() ? "Open it again" : "Close the case"}
+            </Text>
           </Button>
         </View>
       </View>
