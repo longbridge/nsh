@@ -403,6 +403,87 @@ test('a press on a text field or around it reaches its input after the focus a t
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('quick taps of a finger count up in its presses, and a pen counts as a mouse', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-touch-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; } #app { width:300px; height:300px; }</style>
+    <div id="app"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const check = (ok, message) => { if (!ok) throw Error(message); };
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      try {
+        const p = new Player(document.querySelector('#app'), { history: false });
+        p.size = [300, 300];
+        p.wasm = new Proxy({}, { get: () => () => -1 });
+        p.call = (f) => f(p.wasm);
+        let heard = [];
+        p.event = (id, name, payload) => { if (name === 'onPress' || name === 'onLongPress') heard.push(name + ' ' + payload.clicks); };
+        p.installInput();
+        // Two pressable views, 100 high each, over 100 of nothing pressable.
+        for (const [id, y] of [[2, 0], [3, 100]]) {
+          p.op_c(['c', id, 'view']);
+          p.root.append(p.view(id));
+          p.op_f(['f', id, 0, y, 300, 100]);
+          p.op_e(['e', id, ['onPress', 'onLongPress']]);
+        }
+        const pointer = (type, pointerType, x, y, pointerId = 1) => (document.elementFromPoint(x, y) ?? window).dispatchEvent(
+          new PointerEvent(type, { bubbles: true, cancelable: true, pointerId, isPrimary: pointerId === 1, pointerType, button: 0,
+            buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y }));
+        const press = (pointerType, x, y) => { pointer('pointerdown', pointerType, x, y); pointer('pointerup', pointerType, x, y); };
+        const tap = (x, y) => press('touch', x, y);
+        // What the presses of steps report, each after a pause that ends the run before it.
+        const run = async (steps) => { await sleep(600); heard = []; await steps(); return heard.join(); };
+        const expect = async (what, steps, want) => { const got = await run(steps); check(got === want, what + ': ' + got); };
+
+        // A finger lands beside its last tap, never on it.
+        await expect('three taps', () => { tap(50, 50); tap(66, 60); tap(50, 50); }, 'onPress 1,onPress 2,onPress 3');
+        await expect('a pause', async () => { tap(50, 50); await sleep(600); tap(50, 50); }, 'onPress 1,onPress 1');
+        await expect('another place', () => { tap(50, 50); tap(80, 50); }, 'onPress 1,onPress 1');
+        await expect('another view', () => { tap(50, 95); tap(50, 105); }, 'onPress 1,onPress 1');
+        await expect('nothing pressable between', () => { tap(50, 50); tap(50, 250); tap(50, 50); }, 'onPress 1,onPress 1');
+        await expect('a drag between', () => {
+          tap(50, 50);
+          pointer('pointerdown', 'touch', 50, 50);
+          pointer('pointermove', 'touch', 50, 80);
+          pointer('pointerup', 'touch', 50, 80);
+          tap(50, 50);
+        }, 'onPress 1,onPress 1');
+        await expect('a cancelled press between', () => {
+          tap(50, 50);
+          pointer('pointerdown', 'touch', 50, 50);
+          pointer('pointercancel', 'touch', 50, 50);
+          tap(50, 50);
+        }, 'onPress 1,onPress 1');
+        await expect('a long press between', async () => {
+          pointer('pointerdown', 'touch', 50, 50);
+          await sleep(550);
+          pointer('pointerup', 'touch', 50, 50);
+          tap(50, 50);
+        }, 'onLongPress 1,onPress 1');
+        await expect('two fingers together', () => {
+          pointer('pointerdown', 'touch', 50, 50);
+          pointer('pointerdown', 'touch', 60, 50, 2);
+          pointer('pointerup', 'touch', 50, 50);
+          pointer('pointerup', 'touch', 60, 50, 2);
+        }, 'onPress 1,onPress 1');
+        // A pen is as precise as a mouse and counts as one.
+        for (const type of ['mouse', 'pen']) {
+          await expect(type, () => { press(type, 50, 50); press(type, 52, 50); press(type, 62, 50); }, 'onPress 1,onPress 2,onPress 1');
+        }
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=20000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('a tap on selectable text keeps the focus its press gave a field', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-touch-browser-'));
   try {

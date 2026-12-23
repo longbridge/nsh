@@ -4034,6 +4034,44 @@ mod tests {
         );
     }
 
+    /// The main window hidden and shown again is drawn before it is visible,
+    /// as the app's own windows are (#7442).
+    #[test]
+    fn a_hidden_main_window_is_drawn_before_it_shows_again() {
+        use nsh_core::desktop::{DesktopCommand, WindowRequest};
+
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH shown again", (320, 240), None, false).unwrap(),
+        );
+        let hwnd = window.0;
+        surface.main_unshown.set(false);
+        let request = |request| {
+            crate::chrome::command(&surface, &DesktopCommand::Request(request));
+        };
+        let drawn = || {
+            surface
+                .swap
+                .borrow()
+                .as_ref()
+                .filter(|chain| chain.shows_a_frame())
+                .map(|chain| chain.raw_ptr())
+        };
+        request(WindowRequest::Show);
+        pump();
+        assert!(drawn().is_some(), "shown at first");
+        for reveal in [WindowRequest::Show, WindowRequest::Focus] {
+            request(WindowRequest::Hide);
+            pump();
+            assert!(surface.swap.borrow().is_none(), "hidden, it keeps none");
+            let name = format!("{reveal:?}");
+            let seen = crate::app_window::tests::as_it_shows(hwnd, drawn, || request(reveal));
+            assert_eq!(seen.len(), 1, "{name}");
+            assert!(seen[0].is_some(), "{name}: it shows with no frame");
+            assert_eq!(drawn(), seen[0], "{name}: the frame drawn first stays");
+        }
+    }
+
     #[test]
     fn first_show_preserves_pre_painted_swap_chain() {
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};

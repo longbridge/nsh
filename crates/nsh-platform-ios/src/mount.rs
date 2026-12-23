@@ -1659,6 +1659,7 @@ impl Mounter {
                     return false;
                 }
                 if let Some(s) = self.slot(id) {
+                    crate::native_view::cancel_ime_in(s.native.view());
                     match self.layout_animation.and_then(|a| a.delete) {
                         Some(t) => {
                             disappear(s.native.view(), id, &t, self.shared.clone(), self.mtm);
@@ -1674,7 +1675,10 @@ impl Mounter {
                 // is done and no other view took the focus.
                 let restore = self.views.get(id as usize).and_then(|s| {
                     let view = s.native.view();
-                    if !view.isFirstResponder() {
+                    let was_focused =
+                        view.isFirstResponder() || crate::native_view::has_focused_ime_in(view);
+                    crate::native_view::cancel_ime_in(view);
+                    if !was_focused {
                         return None;
                     }
                     Some((self.root_view_of(view)?, view.window()?))
@@ -2578,7 +2582,11 @@ impl Mounter {
             }
             (Command::Blur, native) if id != nsh_core::ROOT_ID => {
                 if let Some(view) = native.focus_view() {
-                    view.resignFirstResponder();
+                    if let Some(nsh_view) = view.downcast_ref::<NshView>() {
+                        nsh_view.resign_focus();
+                    } else {
+                        view.resignFirstResponder();
+                    }
                 }
             }
             // On the root: whatever is focused, also in the modals this
@@ -4597,6 +4605,7 @@ impl Mounter {
         let Some(slot) = self.views.get_mut(id as usize) else {
             return;
         };
+        let had_text_input = slot.events.contains(EventKind::TextInput);
         slot.events = events;
         if let Native::Web(web) = &slot.native {
             web.set_events(events);
@@ -4734,6 +4743,9 @@ impl Mounter {
             nsh.set_events(events);
             nsh.set_pressable(events.contains(EventKind::Press), &control);
             nsh.update_focus_tap(&target);
+            if had_text_input != events.contains(EventKind::TextInput) {
+                nsh.sync_ime();
+            }
         }
         self.sync_refresh(id);
     }

@@ -2284,6 +2284,26 @@ pub trait Interactive: Element {
         )
     }
 
+    /// Text an input method committed into this view, or a key typed
+    /// directly into it, while it holds the focus and listens with
+    /// `on_text_input`. Nothing comes while it composes; the composition's
+    /// start, changes and end come as `on_composition_change`.
+    fn on_text_input<M>(self, listener: impl IntoListener<str, M>) -> Self {
+        self.on(
+            EventKind::TextInput,
+            events::typed(listener.into_listener(), events::text_input),
+        )
+    }
+
+    /// An input method's composition in an input or in a view that listens
+    /// with `on_text_input` started, changed or ended (including a cancel).
+    fn on_composition_change<M>(self, listener: impl IntoListener<events::Composition, M>) -> Self {
+        self.on(
+            EventKind::CompositionChange,
+            events::typed(listener.into_listener(), events::composition),
+        )
+    }
+
     /// Keys consumed on this view or a focused descendant before native
     /// defaults, using mounted rules rather than a listener's answer. The
     /// keys are canonical [`crate::keymap::Keystroke`]s, matched against
@@ -4105,6 +4125,20 @@ pub trait ComponentBuilder: Element {
     fn on_file_drop<M>(self, listener: impl IntoListener<events::FileDropEvent, M>) -> Self {
         let listener = events::typed(listener.into_listener(), events::file_drop);
         self.__listen(EventKind::FileDrop, listener)
+    }
+
+    /// Text an input method committed into its root, or a key typed directly
+    /// into it, while focused, as [`Interactive::on_text_input`].
+    fn on_text_input<M>(self, listener: impl IntoListener<str, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::text_input);
+        self.__listen(EventKind::TextInput, listener)
+    }
+
+    /// An input method's composition in its root started, changed or ended,
+    /// as [`Interactive::on_composition_change`].
+    fn on_composition_change<M>(self, listener: impl IntoListener<events::Composition, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::composition);
+        self.__listen(EventKind::CompositionChange, listener)
     }
 
     /// Puts `handle` on this component: its updates go to it.

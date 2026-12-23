@@ -1765,6 +1765,331 @@ fn backspace_on_empty(view: &UIView) {
     }
 }
 
+/// Explicit composition state for a focused custom view listening with
+/// `onTextInput` via its hidden [`CustomImeField`].
+#[derive(Default)]
+enum CustomImeState {
+    #[default]
+    Idle,
+    Composing(String),
+}
+
+pub(crate) struct CustomImeIvars {
+    state: RefCell<CustomImeState>,
+    detaching: Cell<bool>,
+}
+
+define_class!(
+    /// Invisible `UITextField` anchored at `(0, 0)` of a focused custom
+    /// [`crate::native_view::NshView`] that listens with `onTextInput`.
+    /// Unsubscribed views never create one, so UIKit never raises the
+    /// software keyboard or opens an input method session for them.
+    #[unsafe(super(UITextField, UIControl, UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = CustomImeIvars]
+    pub(crate) struct CustomImeField;
+
+    impl CustomImeField {
+        #[unsafe(method(caretRectForPosition:))]
+        fn caret_rect(&self, _position: Option<&objc2::runtime::AnyObject>) -> CGRect {
+            CGRect::new(CGPoint::ZERO, CGSize::new(0.0, 1.0))
+        }
+
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, _range: Option<&objc2::runtime::AnyObject>) -> CGRect {
+            CGRect::new(CGPoint::ZERO, CGSize::new(0.0, 1.0))
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:))]
+        fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
+            let owner = self
+                .owner()
+                .filter(|owner| owner.events().contains(EventKind::TextInput));
+            // Before `super`, which may call the other overrides: they see
+            // the new state.
+            let change = owner
+                .as_ref()
+                .and_then(|_| self.mark(text.map(|t| t.to_string()).unwrap_or_default()));
+            // SAFETY: UITextField implements UITextInput on the main thread.
+            let _: () = unsafe {
+                msg_send![super(self), setMarkedText: text, selectedRange: selected]
+            };
+            if let Some(owner) = owner
+                && let Some((composing, text)) = change
+            {
+                self.send_composition(&owner, composing, text);
+            }
+        }
+
+        /// The composition is finished with its text as it is: the text is
+        /// committed as if it were inserted. What cancels a composition
+        /// takes it first, so this commits nothing then.
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            let composed = self.take_composition();
+            // SAFETY: UITextField implements UITextInput on the main thread.
+            let _: () = unsafe { msg_send![super(self), unmarkText] };
+            self.setText(None);
+            if let Some(text) = composed {
+                self.commit(text, true);
+            }
+        }
+
+        #[unsafe(method(insertText:))]
+        fn insert_text(&self, text: &NSString) {
+            let was_composing = self.take_composition().is_some();
+            self.setText(None);
+            self.commit(text.to_string(), was_composing);
+        }
+
+        #[unsafe(method(deleteBackward))]
+        fn delete_backward(&self) {
+            if self.is_composing_state() {
+                // SAFETY: UITextField implements UIKeyInput on the main thread.
+                let _: () = unsafe { msg_send![super(self), deleteBackward] };
+                // It edits the marked text without `setMarkedText`.
+                if let Some((composing, text)) = self.mark(self.marked_text())
+                    && let Some(owner) = self.owner()
+                {
+                    self.send_composition(&owner, composing, text);
+                }
+            }
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let was = self.isFirstResponder();
+            // SAFETY: calling UIResponder's superclass implementation.
+            let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if accepted
+                && !was
+                && let Some(owner) = self.owner()
+            {
+                owner.ime_field_focused();
+            }
+            accepted
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            // Before `super`, whose `unmarkText` would commit the text.
+            self.cancel_composition();
+            let owner = self.owner();
+            if let Some(owner) = &owner {
+                owner.set_ime_leaving(true);
+            }
+            // SAFETY: calling UIResponder's superclass implementation.
+            let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if let Some(owner) = &owner {
+                owner.set_ime_leaving(false);
+            }
+            if resigned
+                && !self.ivars().detaching.get()
+                && let Some(owner) = owner
+            {
+                owner.focus_changed_from_ime(false);
+            }
+            resigned
+        }
+
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if self.is_composing_state() {
+                // SAFETY: IME owns every hardware key while composing.
+                let _: () =
+                    unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
+                return;
+            }
+            if let Some(owner) = self.owner()
+                && crate::keyboard::custom_ime_began(&owner, presses)
+            {
+                return;
+            }
+            // SAFETY: calling superclass implementation for typing keys.
+            let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if self.is_composing_state() {
+                // SAFETY: IME owns every hardware key while composing.
+                let _: () =
+                    unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] };
+                return;
+            }
+            if let Some(owner) = self.owner()
+                && crate::keyboard::reported_ended(&owner, presses)
+            {
+                return;
+            }
+            // SAFETY: calling superclass implementation.
+            let _: () = unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] };
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if let Some(owner) = self.owner()
+                && crate::keyboard::reported_cancelled(&owner, presses)
+            {
+                return;
+            }
+            // SAFETY: calling superclass implementation.
+            let _: () =
+                unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
+        }
+    }
+);
+
+impl CustomImeField {
+    pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(CustomImeIvars {
+            state: RefCell::new(CustomImeState::Idle),
+            detaching: Cell::new(false),
+        });
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0));
+        // SAFETY: UITextField designated initializer on the main thread.
+        let field: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // Transparent, so touches pass it. Not `userInteractionEnabled`: with
+        // it off, a text field cannot become the first responder.
+        field.setAlpha(0.0);
+        field.setIsAccessibilityElement(false, mtm);
+        field.setAccessibilityElementsHidden(true, mtm);
+        // SAFETY: UITextField adopts UITextInputTraits; each setter takes
+        // the NSInteger-backed enum passed here.
+        unsafe {
+            send(
+                &field,
+                sel!(setAutocorrectionType:),
+                UITextAutocorrectionType::No.0,
+            );
+            send(
+                &field,
+                sel!(setAutocapitalizationType:),
+                UITextAutocapitalizationType::None.0,
+            );
+            send(
+                &field,
+                sel!(setSpellCheckingType:),
+                UITextSpellCheckingType::No.0,
+            );
+        }
+        field
+    }
+
+    pub(crate) fn is_composing_state(&self) -> bool {
+        matches!(*self.ivars().state.borrow(), CustomImeState::Composing(_))
+    }
+
+    fn owner(&self) -> Option<Retained<crate::native_view::NshView>> {
+        self.superview()
+            .and_then(|v| v.downcast::<crate::native_view::NshView>().ok())
+    }
+
+    /// The composed text is now `text`: updates the state and returns what
+    /// `onCompositionChange` reports of it, if it changed.
+    fn mark(&self, text: String) -> Option<(bool, String)> {
+        let mut state = self.ivars().state.borrow_mut();
+        let previous = match &*state {
+            CustomImeState::Idle => "",
+            CustomImeState::Composing(text) => text,
+        };
+        if previous == text {
+            return None;
+        }
+        *state = if text.is_empty() {
+            CustomImeState::Idle
+        } else {
+            CustomImeState::Composing(text.clone())
+        };
+        Some((!text.is_empty(), text))
+    }
+
+    /// The text UIKit has marked in the field.
+    fn marked_text(&self) -> String {
+        // SAFETY: UITextInput's methods on the main thread, with a range of
+        // this field's own.
+        unsafe {
+            let range: Option<Retained<AnyObject>> = msg_send![self, markedTextRange];
+            range
+                .and_then(|range| -> Option<Retained<NSString>> {
+                    msg_send![self, textInRange: &*range]
+                })
+                .map(|text| text.to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    /// Ends the composition in the state and returns its text; what it means
+    /// to the app is the caller's to report.
+    fn take_composition(&self) -> Option<String> {
+        match self.ivars().state.take() {
+            CustomImeState::Idle => None,
+            CustomImeState::Composing(text) => Some(text),
+        }
+    }
+
+    /// Reports `text` as `onTextInput`, then the end of the composition it
+    /// came from, if any.
+    fn commit(&self, text: String, was_composing: bool) {
+        let Some(owner) = self.owner() else {
+            return;
+        };
+        if !text.is_empty()
+            && owner.events().contains(EventKind::TextInput)
+            && let Some(target) = owner.keyboard_target()
+        {
+            target.dispatch(
+                owner.id(),
+                EventKind::TextInput,
+                EventPayload::Map(vec![("text", nsh_core::PayloadValue::Str(text))]),
+            );
+        }
+        if was_composing {
+            self.send_composition(&owner, false, String::new());
+        }
+    }
+
+    fn send_composition(&self, owner: &crate::native_view::NshView, composing: bool, text: String) {
+        if owner.events().contains(EventKind::CompositionChange)
+            && let Some(target) = owner.keyboard_target()
+        {
+            target.dispatch(
+                owner.id(),
+                EventKind::CompositionChange,
+                EventPayload::Map(vec![
+                    ("composing", nsh_core::PayloadValue::Bool(composing)),
+                    ("text", nsh_core::PayloadValue::Str(text)),
+                ]),
+            );
+        }
+    }
+
+    /// Cancels an active composition exactly once and clears UIKit's marked
+    /// text session.
+    pub(crate) fn cancel_composition(&self) {
+        if self.take_composition().is_some() {
+            // SAFETY: UITextField implements UITextInput on the main thread.
+            let _: () = unsafe { msg_send![super(self), unmarkText] };
+            self.setText(None);
+            if let Some(owner) = self.owner() {
+                self.send_composition(&owner, false, String::new());
+            }
+        }
+    }
+
+    /// Detaches the proxy from its owner without firing a spurious blur on
+    /// `resignFirstResponder`.
+    pub(crate) fn detach(&self) {
+        self.cancel_composition();
+        self.ivars().detaching.set(true);
+        if self.isFirstResponder() {
+            let _ = self.resignFirstResponder();
+        }
+        self.removeFromSuperview();
+        self.ivars().detaching.set(false);
+    }
+}
+
 /// Whether an input method is composing in `view` (it adopts `UITextInput`
 /// and has non-empty marked text).
 pub(crate) fn is_composing(view: &UIView) -> bool {

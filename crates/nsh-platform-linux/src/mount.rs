@@ -194,6 +194,7 @@ impl Mounter {
                 if let Some(view) = self.get(*id) {
                     crate::selectable_view::touched(surface, view);
                     crate::input::removed(surface, view);
+                    crate::keyboard::ime_view_removed(surface, view);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
                         self.detach(surface, view);
@@ -208,6 +209,7 @@ impl Mounter {
                 if let Some(view) = self.views.remove(id) {
                     crate::selectable_view::touched(surface, &view);
                     crate::input::removed(surface, &view);
+                    crate::keyboard::ime_view_removed(surface, &view);
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
                     crate::gpu::deleted(surface, &view);
@@ -322,6 +324,7 @@ impl Mounter {
                     crate::file_drop::events_changed(surface, view);
                     crate::input::events_changed(surface, view);
                     crate::access::events_changed(surface, view);
+                    crate::keyboard::ime_events_changed(surface, view);
                     if was_draw_extra != view.uses_draw_extra() {
                         view.sync_overflow();
                         view.moved();
