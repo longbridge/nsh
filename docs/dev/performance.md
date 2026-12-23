@@ -365,10 +365,11 @@ macOS footprint, launch latency, idle CPU, and binary size (`nsh-platform-macos`
 
 - **Launch & window show (`app.rs`, `window.rs`, `system.rs`, `network.rs`)**: Window Model v2's unshown host
   `NSWindow` now starts borderless with `defer: true` (`ensure_main_chrome` upgrades it only if ever shown), skipping
-  AppKit's `NSThemeFrame` / Liquid Glass / WindowServer backing for an invisible window. Standalone apps without
-  `Info.plist` launch-link declarations (`declares_launch_links`) start the engine before `NSApplication::run()` so
-  engine boot, layout, CoreText and text prerendering overlap `finishLaunching`. `<Window>` opens on Batch 1 when
-  AppKit's actual content size already matches core layout (`Showing::Waiting(1)`), removing an extra round-trip.
+  AppKit's `NSThemeFrame` / Liquid Glass / WindowServer backing for an invisible window. Packaged standalone apps
+  start the engine before `NSApplication::run()` so engine boot, layout, CoreText and text prerendering overlap
+  `finishLaunching` (at first only those without `Info.plist` launch-link declarations; every one since #7342).
+  `<Window>` opens on Batch 1 when AppKit's actual content size already matches core layout (`Showing::Waiting(1)`),
+  removing an extra round-trip.
   Locale reads are cached across launch (`locale_cache`), `NSDateFormatter::dateFormatFromTemplate("j")` (~1 MB ICU
   `DateTimePatternGenerator`) is replaced with `NSUserDefaults` 12/24h overrides over `LocaleSettings::parse`, and
   `nw_path_monitor` setup defers to the next main-queue turn.
@@ -1915,6 +1916,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   line) still damage the window; there measuring the texts as their layouts are set costs ~16 µs each (timed:
   ~300 a second on Stocks, ~0.5% of a core), within the run-to-run spread. A 140-shot `shot_sweep` of the gallery
   differs only in live content.
+- Android, shaders' frames presented on a thread of their own (Pixel 10 Pro, Android 17, 60 Hz, packaged release, arm64;
+  2 and 8 `nsh.time` fills of 160 × 120 pt; per-thread CPU over 6 s with the buffers queued counted by `atrace`;
+  `Renderer::present_frames`, `docs/dev/shaders.md`). Both builds queue the same ~65 frames a second per view. The UI
+  thread takes 26.8–27.3 → 11.3–11.4% of a core with two and 47.9 → 11.9% with eight. The process's CPU time grows
+  (50.8–51.4 → 77.2–78.1%, 88.8 → 115.5%) as its clock falls: `simpleperf stat` over 5 s, two rounds each, reads
+  6.1–7.0 → 5.8–6.9 G cycles at 1.75 → 1.05–1.18 GHz with eight, and 2.6–2.9 → 2.8–3.1 G with two. Before, the window
+  drew only every other frame in most runs (8 of 11 samples); after, every one (11 of 11).
 - Android, batches posted while a frame is pending (vivo V2505A, Android 17, 60 Hz, packaged release, arm64; an endless
   `animate-spin` and a 16 ms JS timer that changes a text; a local probe timing each batch from `NshView.submit` to
   `Mounter.apply`, medians of 600 batches, four rounds each, alternated; `NshView.toUi`): the first 600 batches
@@ -1932,10 +1940,33 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   29 of 29 (10.1–11.9 ms in all) → 4–11 (1.9–5.4 ms); the rest run before the frame that shows them, while the UI
   thread gets to it. Frame times stay within the run-to-run spread on this GPU (~0.35 ms an upload); an upload costs
   more on slower GPUs and for larger bitmaps.
+- Android, decorations drawn without a background node (arm64 emulator, Android 16, packaged release; one page opened
+  and closed every 60 ms, every other opening with the change, medians of each opening against its neighbors, 49–82
+  a side; `FrameMetrics` of the first frame; `Decor.decorate`). `View.draw` records a background into a render node of
+  its own. Boxes, texts and images draw their decoration themselves: recording the frame takes 39% less on 200 empty
+  views (1.30 → 0.80 ms), 21% on 40 rows of texts, 17% on a `List`; syncing it to the RenderThread 46%, 36% and 35%
+  less. On 60 shadowed cards the recording stays within the spread (±7% between equal builds).
+- Android, contained images (arm64 emulator, Android 16, 1080 px wide, dev runtime, December 2026): six 2000 × 1333 JPEGs
+  with `objectFit: "contain"` in full-width views hold 17.8 MB of textures decoded at their view's exact size, 61.0 MB at
+  their power-of-two sample's (which halves only from twice the size needed). Process PSS 123 MB against 168 MB. The
+  scaling takes 3 to 12 ms (one 23 ms) after a decode of 10 to 48 ms, on the decode threads. A page of the same shape
+  on a Pixel 10 Pro (Android 17, 1080 px wide, packaged release, three starts each): PSS 256 → 148 MB.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
   The first frame still records the index again (it was `INVISIBLE`): 20–44 ms of UI-thread drawing.
+- Android, views made on an empty theme (arm64 emulator, Android 16, packaged release; one page opened and closed every
+  60 ms, every other opening with the change, medians of each opening against its neighbors, 60–82 a side;
+  `Mounter.unthemed`). The constructors of `View` and `ViewGroup` look all their attributes up in the context's theme
+  (`obtainStyledAttributes`, 12% of the UI thread while pages open). Boxes, texts and images are made with a context
+  whose theme is empty until they are made: `Mounter.apply` takes 26% less on 200 empty views (4.1 → 3.0 ms), 20% on 40 rows of texts, 14% on 60 cards
+  and 11% on a `List` (±7% between equal builds).
+- Android, opening and closing a page (Pixel 10 Pro, Android 17, packaged release compiled ahead of time; `main` from
+  before the two entries above (d60e72dbb) and after them (25b26163c), which holds other changes too; five rounds
+  taking turns, 6.5 s of each page a round, CPU time from `schedstat`). UI thread for one opening and closing: 200
+  empty views 13.6 → 10.1 ms (−26%), 60 shadowed cards 18.9 → 16.1 ms (−15%), 40 rows of texts 18.8 → 16.7 ms (−11%);
+  no run overlaps, and a second copy of the old build stays within 3%. RenderThread: −16% on the empty views, the
+  others within the spread. The `List` page is too noisy to tell (11% between the two old copies).
 - Android, push and back (Pixel 10 Pro, Android 17, 120 Hz, packaged release, the gallery's Text, Image, Scroll,
   List, Stocks and Canvas from the index and back with the back key, five rounds each, `gfxinfo framestats`): the
   screen a pop reveals keeping its display list (`StackBox.dispatchDraw`, `Decor.setVisible`) and the slides moving
@@ -2431,6 +2462,27 @@ Headless Chromium over CDP, a published package (`nsh package --target web`), 20
   99 → 76 `Layout`s, 3 → 2 large ones, `UpdateLayoutTree` 26 / 41 ms → 19 / 19 ms, longest task 307 / 362 ms →
   213 / 243 ms; its `Layout` total rose, 21 / 34 ms → 41 / 46 ms. Switching back measures nothing new (one layout
   before and after).
+- Screens stacked under the shown one at `opacity-0 pointer-events-none` (each fades in where it is, as tabs and
+  pages of a desktop app often do), 2026-12-23: a desktop app's whole-window prototype of 13 screens, 22 900
+  elements of which 21 600 sit on the hidden screens with 12 CSS spinners, headless Chromium 151 at 1600×1000 with
+  software rendering, the median of 20 pointer moves, each to the second frame after it. The browser repainted and
+  re-layerized the hidden screens for each frame a spinner drew (`Layerize` was most of a frame), so the page used
+  the main thread all the time. A view at opacity 0 that takes no pointer events and has no animated opacity now
+  falls asleep once its opacity transition has finished (`updateAsleep`: `.nsh-asleep`, `content-visibility: auto`
+  under an empty clip): ~50 ms instead of ~110 ms (p95 ~52 ms instead of ~128 ms), the idle main thread ~0.31 s busy
+  a second instead of 1.0 s, and a click that switches screens ~250 ms instead of ~280-315 ms. Taking in the content's
+  styles before the batch that shows it, instead of after, made a switch ~70 ms slower: the browser styled the screen
+  twice.
+- What has `content-visibility: auto` matters, as Chromium checks each such element against the viewport every frame.
+  Main-thread time a frame in plain pages of the same shape, headless Chromium 151, 2 s each:
+
+  | Hidden screens | Neither | On each child and row | On the sleeping view |
+  | --- | ---: | ---: | ---: |
+  | 13 screens of 870 direct children | 6.1 ms | 13.1 ms | 1.3 ms |
+  | The same in one wrapper each | 6.9 ms | 1.4 ms | 1.3 ms |
+  | 6 screens, each a scroll view of 500 rows | 2.8 ms | 2.1 ms | 1.0 ms |
+
+  `content-visibility: hidden` on the sleeping view took 1.0-1.4 ms in these, but nothing in it can take the focus.
 
 ## Linux startup memory budget
 
@@ -2564,7 +2616,8 @@ stopped, one turn applied them all, and the buffers along the commit path kept t
 
 The loop now takes queued messages for a frame at most (`COALESCE_LONGEST`, `nsh_core::time::FRAME`) before it turns.
 A quiet moment still collects only with nothing queued, but once the longest wait since the last collection is over
-(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames come one after another) the engine collects whatever the
+(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames, scrolls or drags come one after another:
+`Message::paces_frames`) the engine collects whatever the
 queue holds (`collection_overdue`). Messages that arrive together still share a turn; nothing changes unless taking
 them lasts longer than a frame, or the queue stays full past the longest wait.
 

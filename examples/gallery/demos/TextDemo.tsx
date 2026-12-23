@@ -1,6 +1,7 @@
 import { Image, type JSX, signal, Text, View } from "nsh";
 import { fontScale } from "nsh";
 import pacifico from "../fonts/Pacifico-Regular.ttf";
+import robotoFlex from "../fonts/RobotoFlex-Subset.ttf";
 import logo from "../logo@2x.png";
 import { alpha, Caption, Card, colors, DemoPage, finish, isDark, mono, photoUrl, type PhotoName, Press, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, tints } from "../ui";
 
@@ -77,7 +78,7 @@ function Inline() {
           <If when={!terminal}>
             <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.up }} />
           </If>
-          <Text style={{ color: colors.up, fontSize: 11, fontWeight: "700", letterSpacing: 0.5 }}>LIVE</Text>
+          <Text style={{ color: colors.up, fontSize: 11, fontWeight: "600" }}>Live</Text>
         </View>
         {" and a button inside the sentence "}
         <Press onPress={() => likes.set(likes() + 1)} style={{ verticalAlign: "middle" }} scale={0.9} accessibilityLabel="Like" hitSlop={10}>
@@ -196,6 +197,20 @@ function Fonts() {
         <Text style={{ fontFamily: pacifico, fontSize: 28, color: colors.text, fontFeatureSettings: '"liga" on' }}>office ffi</Text>
         <Text style={{ fontSize: 13, color: colors.muted }}>Ligatures disabled</Text>
         <Text class="font-features-['liga'_off]" style={{ fontFamily: pacifico, fontSize: 28, color: colors.text }}>office ffi</Text>
+      </Specimen>
+      <Specimen label="Variable font axes" code="fontVariationSettings">
+        <View style={{ gap: 4 }}>
+          {[
+            ["Regular", "normal"],
+            ["Grade 150: heavier, as wide", "'GRAD' 150"],
+            ["Width 75", "'wdth' 75"],
+          ].map(([name, axes]) => (
+            <View>
+              <Text style={{ fontSize: 13, color: colors.muted }}>{name}</Text>
+              <Text style={{ fontFamily: robotoFlex, fontSize: 28, color: colors.text, fontVariationSettings: axes }}>Selected item 123</Text>
+            </View>
+          ))}
+        </View>
       </Specimen>
       <Specimen label="Weight, style, spacing" code="fontWeight, fontStyle">
         <Text style={{ fontSize: 17, color: colors.text }}>

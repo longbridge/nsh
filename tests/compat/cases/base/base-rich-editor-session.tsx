@@ -136,6 +136,11 @@ function App() {
       const md = schema.serialize(schema.parseMarkdown("Issue ###\n---"));
       return schema.parseMarkdown(md).content?.[0].content?.[0].text ?? "";
     });
+    step("Heading whitespace", () => {
+      const md = schema.serialize(schema.parseMarkdown("## &#32;# Plan&#9;"));
+      const title = schema.parseMarkdown(md).content?.[0];
+      return `${title?.type} ${title?.attrs?.level} ${title?.content?.[0]?.text === " # Plan\t"}`;
+    });
     step("Multiline heading", () => {
       const md = schema.serialize(schema.parseMarkdown("First\nsecond\n---"));
       const blocks = schema.parseMarkdown(md).content;

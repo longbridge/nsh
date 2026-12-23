@@ -132,7 +132,8 @@ impl<M: TextEngine> Core<M> {
             modal_count: 0,
             modals_dirty: false,
             accessories: Default::default(),
-            header_heights: (Points(44.0), Points(96.0)),
+            header_heights: std::cell::Cell::new((Points(44.0), Points(96.0))),
+            header_heights_source: std::cell::RefCell::new(None),
             safe_area: EdgeInsets::default(),
             overlay_bounds: Vec::new(),
             snap_to_window_margin: crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN,
@@ -185,6 +186,7 @@ impl<M: TextEngine> Core<M> {
             focus_scratch: Vec::new(),
             focus_moved: false,
             blur_held: false,
+            blur_told: None,
             focus_within_changed: false,
             modality: None,
             focus_visible: false,
@@ -214,6 +216,7 @@ impl<M: TextEngine> Core<M> {
             shared_passes: None,
             inheriting: Vec::new(),
             queue: Vec::new(),
+            remeasure: Vec::new(),
             position_parents: Vec::new(),
             positional_parents: Default::default(),
             spacing_moved: Vec::new(),
@@ -236,12 +239,31 @@ impl<M: TextEngine> Core<M> {
     /// Sets the height of the platform's screen header bar, normal and with
     /// a large title (status bar excluded).
     pub fn set_header_heights(&mut self, normal: Points, large: Points) {
-        if self.header_heights != (normal, large) {
-            self.header_heights = (normal, large);
+        self.header_heights_source.get_mut().take();
+        if self.header_heights.replace((normal, large)) != (normal, large) {
             // Whether a screen's header slot is a root view of its own.
             self.nodes.invalidate_pages();
             self.needs_layout = true;
         }
+    }
+
+    /// Measures the header bar's heights with `source` once, when a layout
+    /// first places content below a native header, in place of the heights
+    /// set so far. For a platform where measuring is slow: an app whose
+    /// first screen shows no native header starts without waiting for it.
+    /// The heights set so far still say whether the platform has a header
+    /// ([`crate::NO_NATIVE_HEADER`]). Platform plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __set_header_heights_source(&mut self, source: crate::HeaderHeightsSource) {
+        *self.header_heights_source.get_mut() = Some(source);
+    }
+
+    /// The header bar's heights, measured now if they are not known yet.
+    pub(super) fn header_heights(&self) -> (Points, Points) {
+        if let Some(source) = self.header_heights_source.take() {
+            self.header_heights.set(source());
+        }
+        self.header_heights.get()
     }
 
     /// Sets the surface's safe-area insets.

@@ -96,6 +96,26 @@ fn arbitrary_font_feature_settings() {
     }
 }
 
+#[test]
+fn arbitrary_font_variation_settings() {
+    let settings = |classes| styled(classes).text.font_variation_settings;
+    assert_eq!(
+        settings("[font-variation-settings:'GRAD'_150,'wdth'_75]"),
+        crate::FontVariationSettings::parse("'GRAD' 150, 'wdth' 75")
+    );
+    assert_eq!(
+        settings("[font-variation-settings:'GRAD'_150] [font-variation-settings:normal]"),
+        Some(Default::default())
+    );
+    for invalid in [
+        "[font-variation-settings:GRAD]",
+        "[font-variation-settings:'GRAD']",
+        "-[font-variation-settings:'GRAD'_150]",
+    ] {
+        assert!(!parse(&themed(), invalid).unknown().is_empty(), "{invalid}");
+    }
+}
+
 fn styled(classes: &str) -> Style {
     let (env, states) = cx(0);
     styled_with(classes, env, (390.0, 844.0), states).0
@@ -729,6 +749,21 @@ fn shadows_and_rings() {
         Filter::DropShadow { color, .. } => assert_eq!(color, Color(0x2b7f_ff80)),
         f => panic!("{f:?}"),
     }
+}
+
+#[test]
+fn bg_clip_text() {
+    let s = styled("bg-clip-text text-transparent bg-linear-to-r from-blue-500 to-pink-500");
+    let e = s.view.effects.as_ref().unwrap();
+    assert!(e.background_clip_text);
+    assert_eq!(e.background_images.len(), 1);
+    let s = styled("bg-clip-text bg-clip-border");
+    assert!(
+        s.view
+            .effects
+            .as_ref()
+            .is_none_or(|e| !e.background_clip_text)
+    );
 }
 
 #[test]
@@ -3896,4 +3931,46 @@ fn non_positive_aspect_ratios_are_rejected() {
         |_| {},
     );
     assert_eq!(style.layout.aspect_ratio, Some(16.0 / 9.0));
+}
+
+#[test]
+fn arbitrary_aspect_accepts_decimal_ratios_and_rejects_invalid_ones() {
+    let theme = Theme::default();
+    for (class, expected) in [
+        ("aspect-[2.39/1]", 2.39_f32),
+        ("aspect-[1.85/1]", 1.85_f32),
+        ("aspect-[2.39_/_1]", 2.39_f32),
+        ("aspect-[16/9.5]", 16.0_f32 / 9.5_f32),
+        ("aspect-[4.5/3]", 1.5_f32),
+        ("aspect-[.5/.25]", 2.0_f32),
+        ("aspect-[4/3]", 4.0_f32 / 3.0_f32),
+    ] {
+        let got = styled_in(&theme, class)
+            .layout
+            .aspect_ratio
+            .unwrap_or_else(|| panic!("{class} should set aspect_ratio"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{class}: expected {expected}, got {got}"
+        );
+    }
+
+    for invalid in [
+        "aspect-[0/1]",
+        "aspect-[1/0]",
+        "aspect-[-2.39/1]",
+        "aspect-[2.39/-1]",
+        "aspect-[0.0/1]",
+        "aspect-[1/0.0]",
+        "aspect-[1e38/1e-38]",
+        "aspect-[1e-38/1e38]",
+        "aspect-[2.39/1/2]",
+        "aspect-[2_3/1]",
+    ] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            &[Box::from(invalid)],
+            "{invalid} should be rejected as unknown"
+        );
+    }
 }

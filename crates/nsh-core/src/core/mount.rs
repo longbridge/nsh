@@ -516,6 +516,7 @@ impl<M: TextEngine> Core<M> {
             // The children that moved since, each parent's once.
             self.flush_positions();
             self.flush_dirty_once();
+            self.remeasure_changed_texts();
             // Text blocks create the views of new attachments while
             // flushing, which queues them; texts inside attachments built
             // after their block resize them, which builds the block again.

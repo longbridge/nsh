@@ -145,7 +145,8 @@ const page = signal({ start: 0, rows: load(0) });
 
 For a list that grows at its end, set `hasMore`: `onLoadMore` fires once for each number of rows when the rows in view
 come within `loadMoreThreshold` (default `20`) of the last. While `loading` is true it waits, and the `loadingView`
-slot shows over the rows. The `empty` slot shows when there are no rows.
+slot shows over the rows, which still scroll, and take presses where it draws nothing. The `empty` slot shows when
+there are no rows.
 
 Past a few million points of content the scroll bars span a scaled range, so a million rows still scroll to every row.
 

@@ -55,11 +55,12 @@ use objc2_quartz_core::CAShapeLayer;
 mod raster;
 
 pub(crate) use raster::{
-    Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, prerender,
-    trim_idle as trim_raster_pool,
+    Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, compact as compact_rasters,
+    prerender, trim_idle as trim_raster_pool,
 };
 
-/// Identifies a font: size bits, weight, family, italic, OpenType features.
+/// Identifies a font: size bits, weight, family, italic, OpenType features,
+/// variable font axes.
 type FontKey = (
     u32,
     u16,
@@ -67,6 +68,7 @@ type FontKey = (
     bool,
     u8,
     nsh_core::FontFeatureSettings,
+    nsh_core::FontVariationSettings,
 );
 
 /// Caches fonts, two generations of 64 ([`Generations`]): an app animating
@@ -91,6 +93,7 @@ impl FontCache {
             style.italic,
             style.font_variant.0,
             style.font_feature_settings,
+            style.font_variation_settings,
         )
     }
 
@@ -1492,8 +1495,14 @@ fn prepare_options(
     let max_line_height = lh.max(tallest);
     let string = engine.attributed_string_with_tallest(text, alignments, indent, tallest);
     let attributed: &CFAttributedString = &string;
-    // SAFETY: a valid attributed string.
-    let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    // The framesetter typesets with this typesetter. One made from the
+    // string shapes it for itself and again for the typesetter it hands
+    // out ([`Prepared::typesetter`], which `numberOfLines` and truncation
+    // ask for): a label whose value changes shaped every value twice.
+    // SAFETY: a valid attributed string; a valid typesetter.
+    let framesetter = unsafe {
+        CTFramesetter::with_typesetter(&CTTypesetter::with_attributed_string(attributed))
+    };
     let strut_style = text.paragraph_strut_or_first();
     let (strut_up, may_undermeasure_last_line) = if lh > 0.0 {
         let strut_font = engine.fonts.get(&strut_style);
@@ -2580,6 +2589,7 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
         return false;
     };
     let plain = !(drawn.paints_selection_inline() && drawn.shows_selection())
+        && !state.clips_background_to_text()
         && state.anim().color.is_none()
         && state.live.as_ref().and_then(|l| l.text_color()).is_none();
     if !plain || !raster::show(layer, &raster) {
@@ -2647,7 +2657,48 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         .paints_selection_inline()
         .then(|| drawn.selected_range())
         .flatten();
+    if let Some((background, gradients)) = state.text_background() {
+        let size = CGSize::new(
+            state.frame.size.width.0 as CGFloat,
+            state.frame.size.height.0 as CGFloat,
+        );
+        paint_clipped_background(
+            cx,
+            &drawn.text,
+            text,
+            drawn.content,
+            background,
+            gradients,
+            size,
+        );
+    }
     paint(cx, &drawn.text, text, drawn.content, selected, color);
+}
+
+/// `backgroundClip: "text"`: paints the view's background (a box of
+/// `size`) inside the glyphs of `text`, laid out in `content`, under them.
+fn paint_clipped_background(
+    cx: &CGContext,
+    attributed: &AttributedText,
+    text: &CoreTextLayout,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    background: Color,
+    gradients: &[nsh_core::Gradient],
+    size: CGSize,
+) {
+    use nsh_platform_apple::background_clip;
+    let space = background_clip::text_to_view(CGRect::new(
+        CGPoint::new(content.origin.x.0 as CGFloat, content.origin.y.0 as CGFloat),
+        CGSize::new(
+            content.size.width.0 as CGFloat,
+            content.size.height.0 as CGFloat,
+        ),
+    ));
+    let glyphs = CGMutablePath::new();
+    for line in &text.lines {
+        background_clip::add_line_glyphs(&glyphs, attributed, &line.line, line.origin, space);
+    }
+    background_clip::paint(cx, &glyphs, background, gradients, size);
 }
 
 /// Removes `view`'s selection highlight layer without touching its text glyphs.
@@ -3575,7 +3626,7 @@ impl Selected {
     }
 
     fn set(&self, view: Option<&crate::view::NshView>) {
-        *self.view.borrow_mut() = view.map(|v| objc2::rc::Weak::from(&**v));
+        *self.view.borrow_mut() = view.map(crate::view::NshView::weak);
     }
 
     /// The selected view, if its text has a selection.
@@ -3640,6 +3691,18 @@ pub(crate) fn clear(surface: &crate::surface::Surface) {
     }
     surface.selection.set(None);
     surface.selection.area.clear(surface);
+}
+
+/// The batch is applied: the selection of a text it took out (`gone`) ends
+/// with it, not when the view is freed.
+pub(crate) fn end_batch(
+    surface: &crate::surface::Surface,
+    gone: impl Fn(&crate::view::NshView) -> bool,
+) {
+    if let Some(view) = surface.selection.get().filter(gone) {
+        select(&view, None);
+        surface.selection.set(None);
+    }
 }
 
 /// The primary button went down: on `view`'s selectable text at `(x, y)`
@@ -3763,6 +3826,10 @@ pub(crate) fn selection_key(
     event: &objc2_app_kit::NSEvent,
 ) -> bool {
     use objc2_app_kit::NSEventModifierFlags;
+    // A dialog over the selection, or another window, has keys of its own.
+    if !selection_in_scope(surface) {
+        return false;
+    }
     let command = event
         .modifierFlags()
         .contains(NSEventModifierFlags::Command);
@@ -3784,6 +3851,17 @@ pub(crate) fn selection_key(
         }
         _ => false,
     }
+}
+
+/// Whether what was last pressed to select is in the window the key is in,
+/// with no dialog over it ([`crate::navigation::focus_scope`]).
+fn selection_in_scope(surface: &crate::surface::Surface) -> bool {
+    surface
+        .selection
+        .area
+        .view()
+        .or_else(|| surface.selection.get())
+        .is_some_and(|view| view.is_within(&crate::navigation::focus_scope(surface)))
 }
 
 /// How a key extends a selection, as `NSTextView`'s standard key bindings
@@ -3901,17 +3979,46 @@ pub(crate) fn register_services(app: &objc2_app_kit::NSApplication) {
 /// selection (`validRequestorForSendType:returnType:`), and the app menu
 /// holds the Services menu ([`crate::chrome`]), so AppKit can add the
 /// selection's services (Search With Google, the Services submenu) as it
-/// shows the menu. The items of the selectable view `area`'s
-/// `selectionMenu` follow, after a separator. Translate is not offered:
-/// `NSTextView`'s comes from a private framework, and the public
-/// translation UI is SwiftUI's only (`translationPresentation`). Returns
-/// once the menu closed.
+/// shows the menu. When `area` sets `contextMenu`, the app's items replace
+/// that menu entirely (none for an empty list); otherwise the system menu
+/// is shown alone. Translate is not offered: `NSTextView`'s comes from a
+/// private framework, and the public translation UI is SwiftUI's only
+/// (`translationPresentation`). Returns once the menu closed.
 pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crate::view::NshView>) {
     use nsh_core::desktop::MenuRole;
     use objc2::{MainThreadMarker, MainThreadOnly, sel};
     use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation::NSString;
 
+    let context = area.and_then(|area| area.state().props().context_menu.clone());
+    if let Some(items) = context {
+        if items.is_empty() {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(event) = app.currentEvent() else {
+            return;
+        };
+        let root = crate::input::event_root(surface);
+        let mut loads = Vec::new();
+        let (menu, target) = crate::chrome::popup_menu(surface, "", &items, &mut loads);
+        // Role items have no target and would go to the first responder (a
+        // focused field), not the selection.
+        for item in menu.itemArray().iter() {
+            let action = item.action();
+            if action == Some(sel!(copy:)) || action == Some(sel!(selectAll:)) {
+                // SAFETY: the root view answers both actions and outlives the menu.
+                unsafe { item.setTarget(Some(root.ns())) };
+            }
+        }
+        NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
+        drop(loads);
+        crate::chrome::dispatch_popup_choice(surface, &target);
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -3996,26 +4103,8 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     };
     holder.setSubmenu(Some(&speech));
     menu.addItem(&holder);
-    // The app's items (`selectionMenu`), built as its menus are: chosen,
-    // each reports its id as the root's `Menu` event.
-    let items = area.map(|a| a.state().props().selection_menu.clone());
-    let mut loads = Vec::new();
-    let mut popup_target = None;
-    if let Some(items) = items.filter(|items| !items.is_empty()) {
-        let (app, target) = crate::chrome::popup_menu(surface, "", &items, &mut loads);
-        popup_target = Some(target);
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        for item in app.itemArray().iter() {
-            app.removeItem(&item);
-            menu.addItem(&item);
-        }
-    }
     // Returns once the menu closed.
     NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
-    drop(loads);
-    if let Some(target) = popup_target {
-        crate::chrome::dispatch_popup_choice(surface, &target);
-    }
 }
 
 /// The titles of the selection menu's items `MenuCommands` lacks, in the
@@ -4806,6 +4895,44 @@ mod tests {
         assert_eq!(width("'liga' on"), enabled);
         assert_eq!(width("'liga' 0"), disabled);
         assert_eq!(width("normal"), default);
+    }
+
+    /// Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+    #[test]
+    fn font_variations_change_measured_width_and_cache_key() {
+        let engine = CoreTextEngine::default();
+        engine
+            .register_font(include_bytes!(
+                "../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf"
+            ))
+            .unwrap();
+        let width = |axes, font_weight| {
+            let mut text = AttributedText::default();
+            text.push(
+                "HHHHHHHH",
+                ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+                    font_size: Points(40.0),
+                    font_weight,
+                    font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let normal = width("normal", 400);
+        // Both ends of the axis: the platform may pick one by the font size.
+        let small = width("'opsz' 14", 400);
+        let display = width("'opsz' 32", 400);
+        assert!((display - small).abs() > 1.0, "{display} {small}");
+        // The weight stays, and a `wght` axis wins over it, as in CSS.
+        let bold = width("normal", 900);
+        assert!((bold - normal).abs() > 1.0, "{bold} {normal}");
+        assert!((width("'opsz' 32", 900) - display).abs() > 1.0);
+        assert_eq!(width("'wght' 900", 400), bold);
+        // Out of range is the nearest end; an axis the font lacks is ignored.
+        assert_eq!(width("'opsz' 1000, 'GRAD' 150", 400), display);
+        assert_eq!(width("normal", 400), normal);
     }
 
     #[test]
@@ -5847,6 +5974,101 @@ mod tests {
         assert!(
             italic - upright > 2.0,
             "upright {upright:.2}, italic {italic:.2}"
+        );
+    }
+
+    /// `backgroundClip: "text"` paints where the glyphs draw and nowhere
+    /// else: leaning glyphs lean once, and a hidden run shows nothing.
+    #[test]
+    fn a_clipped_background_stays_inside_the_glyphs() {
+        use objc2_core_foundation::{CGFloat, CGSize};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        const RED: nsh_core::Color = nsh_core::Color(0xff0000ff);
+        let style = |italic: bool, hidden: bool| ResolvedTextStyle {
+            font_size: Points(32.0),
+            color: RED,
+            italic,
+            hidden,
+            ..ResolvedTextStyle::default()
+        };
+        let mut text = AttributedText::default();
+        text.push("Fjord 斜体 ", style(true, false));
+        text.push("HIDDEN", style(false, true));
+        text.push(" end", style(false, false));
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let layout = layout
+            .downcast::<super::CoreTextLayout>()
+            .expect("CoreText");
+        let content =
+            nsh_core::Bounds::new(nsh_core::geometry::point(Points(10.0), Points(4.0)), size);
+        let (w, h) = (
+            size.width.0.ceil() as usize + 20,
+            size.height.0.ceil() as usize + 8,
+        );
+        // Each pixel's alpha in what `draw` draws, in a y-down context.
+        let alpha = |draw: &dyn Fn(&CGContext)| -> Vec<u8> {
+            // SAFETY: a constant of CoreGraphics; CoreGraphics allocates
+            // the pixels (null data) and frees them with the context.
+            let cx = unsafe {
+                let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .expect("a bitmap context");
+            CGContext::translate_ctm(Some(&cx), 0.0, h as CGFloat);
+            CGContext::scale_ctm(Some(&cx), 1.0, -1.0);
+            draw(&cx);
+            let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+            // SAFETY: the context's `stride * h` bytes, which it keeps.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    stride * h,
+                )
+            };
+            (0..h)
+                .flat_map(|y| (0..w).map(move |x| pixels[y * stride + x * 4 + 3]))
+                .collect()
+        };
+        let glyphs = alpha(&|cx| super::paint(cx, &text, layout, content, None, None));
+        let clipped = alpha(&|cx| {
+            let size = CGSize::new(w as CGFloat, h as CGFloat);
+            super::paint_clipped_background(cx, &text, layout, content, RED, &[], size);
+        });
+        // Antialiasing and font smoothing differ by a pixel at the edges.
+        let near = |x: usize, y: usize| {
+            (y.saturating_sub(1)..(y + 2).min(h))
+                .any(|y| (x.saturating_sub(1)..(x + 2).min(w)).any(|x| glyphs[y * w + x] > 0))
+        };
+        let outside: Vec<(usize, usize)> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .filter(|&(x, y)| clipped[y * w + x] > 64 && !near(x, y))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{} pixels outside the glyphs, the first at {:?}",
+            outside.len(),
+            outside[0]
+        );
+        let solid = |alpha: &[u8]| alpha.iter().filter(|&&a| a > 200).count();
+        assert!(
+            solid(&clipped) * 2 > solid(&glyphs) && solid(&clipped) > 0,
+            "{} of {} pixels filled",
+            solid(&clipped),
+            solid(&glyphs)
         );
     }
 

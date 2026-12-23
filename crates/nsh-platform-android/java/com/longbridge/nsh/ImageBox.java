@@ -29,7 +29,10 @@ final class ImageBox extends View implements Node {
     // children, only inside it (`Decor.drawClipped`, `Decor.clipsOut`).
     @Override
     public void draw(android.graphics.Canvas canvas) {
-        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+        decor.drawClipped(canvas, this, () -> {
+            decor.drawUnder(canvas, this);
+            super.draw(canvas);
+        });
     }
 
     /** `pointerEvents` (`Box`'s codes): none and box-none let touches through to the views below (#6144). */
@@ -86,7 +89,8 @@ final class ImageBox extends View implements Node {
         invalidate();
     }
     String uri;
-    /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
+    /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size, {@link
+     * Images#NATURAL} for {@code center}). */
     int requestedPx;
     /** The cover box the pending load decodes for (both 0: none), as {@link Images#request} takes it. */
     int coverWidth, coverHeight;
@@ -107,7 +111,7 @@ final class ImageBox extends View implements Node {
         this.callback = callback;
         this.placeholderCallback = placeholderCallback;
         decor.bordersAbove = true;
-        setBackground(decor);
+        decor.decorate(this);
     }
 
     Mounter mounter;
@@ -157,6 +161,12 @@ final class ImageBox extends View implements Node {
     int placeholderCoverWidth, placeholderCoverHeight;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
+    /** The size the layout gave it, which a layout animation is still growing it to ({@link Mounter#sharpenImage}). */
+    int laidWidth, laidHeight;
+    /** The pending source load decodes the shown image again, larger ({@link Mounter#sharpenImage}). */
+    boolean sharpening;
+    /** The side the image was last decoded again at (0: it was not): decoded again only for a larger one. */
+    int sharpenedSide;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean imageSettled;
     /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
@@ -273,6 +283,11 @@ final class ImageBox extends View implements Node {
         invalidate();
     }
 
+    /** What is shown (an image or its placeholder), or null. */
+    Images.Image shown() {
+        return current;
+    }
+
     /**
      * Whether it plays an animated image: an `AnimatedImageDrawable` on a hardware canvas is advanced by the
      * RenderThread, invalidating nothing on the UI thread ({@link BackdropWatch}).
@@ -312,7 +327,7 @@ final class ImageBox extends View implements Node {
 
     @Override
     protected boolean verifyDrawable(Drawable who) {
-        return (current != null && who == current.content) || super.verifyDrawable(who);
+        return who == decor || (current != null && who == current.content) || super.verifyDrawable(who);
     }
 
     @Override

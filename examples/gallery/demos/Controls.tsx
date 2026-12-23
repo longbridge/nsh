@@ -709,7 +709,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               <Icon name={props.icon} size={16} tint={colors.muted} />
             </View>
             <View style={{ ...centered, opacity: t }}>
-              <Icon name={props.icon} size={16} tint={colors.onAccent} />
+              <Icon name={props.icon} size={16} tint={colors.onLight} />
             </View>
           </View>
           <Text style={{ fontSize: size.label, fontWeight: "600", color: colors.text }}>{props.name}</Text>
@@ -1047,10 +1047,10 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 <View style={{ position: "absolute", top: cornerTop(14 + Math.round(size.label * 0.65), smallChoice, 10), right: 12 }}>
                   <RadioRing on={speed() === d().name} scale={0.8} disabled={d().disabled} />
                 </View>
-                <Text style={{ marginRight: 20, fontSize: size.label, fontWeight: "600", color: colors.text }}>{d().name}</Text>
+                <Text style={{ marginEnd: 20, fontSize: size.label, fontWeight: "600", color: colors.text }}>{d().name}</Text>
                 <Text style={{ fontSize: size.detail, color: colors.muted }}>{d().detail}</Text>
                 {/* At the tile's foot, so the prices line up across tiles whatever the details' lines. */}
-                <Text style={{ marginTop: "auto", paddingTop: 8, fontSize: size.label, color: speed() === d().name ? colors.accent : colors.text, fontVariant: ["tabular-nums"] }}>{d().price}</Text>
+                <Text style={{ marginTop: "auto", paddingTop: 8, fontSize: size.label, color: speed() === d().name ? colors.text : colors.muted, fontVariant: ["tabular-nums"] }}>{d().price}</Text>
               </Radio>
             )}
           </Each>
@@ -1303,7 +1303,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     );
   }
 
-  /** What the lists of the cards below share: as wide as the trigger with a pointer (wider with `minWidth`), a sheet on a phone. */
+  /** What the lists of the cards below share: at least as wide as the trigger with a pointer (or as `minWidth`), a sheet on a phone. */
   const listProps = (minWidth?: number) => ({
     offset: 4,
     margin: 8,
@@ -1356,7 +1356,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     return (
       <Card title="In a list header" subtitle="A sort menu over the rows it orders">
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingBottom: size.padding, borderBottomWidth: 1, borderColor: colors.line }}>
-          <Text style={{ flex: 1, fontSize: 11, fontWeight: "600", letterSpacing: 0.6, color: colors.faint }}>{`DOWNLOADS · ${DOWNLOADS.length}`}</Text>
+          <Text style={{ flex: 1, fontSize: 12, fontWeight: "500", color: colors.faint }}>{`${DOWNLOADS.length} downloads`}</Text>
           <Select
             items={order}
             value={sort()}
@@ -1442,7 +1442,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     /** One fact of the delivery: a label over its value, after a hairline but the first. */
     function Fact(props: { label: string; value: string; first?: boolean }) {
       return (
-        <View style={{ flex: 1, gap: 2, paddingLeft: props.first ? 0 : size.gap, borderLeftWidth: props.first ? 0 : 1, borderColor: colors.line }}>
+        <View style={{ flex: 1, gap: 2, paddingStart: props.first ? 0 : size.gap, borderStartWidth: props.first ? 0 : 1, borderColor: colors.line }}>
           <Text style={{ fontSize: size.detail, color: colors.muted }}>{props.label}</Text>
           <Text style={{ fontSize: size.label, fontWeight: "500", color: colors.text, fontVariant: ["tabular-nums"] }}>{props.value}</Text>
         </View>
@@ -1670,8 +1670,8 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               <>
               {/* The faces overlap, each ringed in the field's color; a terminal's initials stand a Cell apart, then a gap. */}
               <If when={people().length}>
-                <View style={{ flexDirection: "row", marginRight: terminal ? TERMINAL_GAP : 6 }}>
-                  <Each of={people().slice(0, 3)}>{(v, i) => <View style={{ marginLeft: i() ? (terminal ? TERMINAL_COLUMN : -6) : 0 }}><Avatar name={person(v()).title} tone={person(v()).tone} size={pointer ? 20 : 24} ring on={colors.field} /></View>}</Each>
+                <View style={{ flexDirection: "row", marginEnd: terminal ? TERMINAL_GAP : 6 }}>
+                  <Each of={people().slice(0, 3)}>{(v, i) => <View style={{ marginStart: i() ? (terminal ? TERMINAL_COLUMN : -6) : 0 }}><Avatar name={person(v()).title} tone={person(v()).tone} size={pointer ? 20 : 24} ring on={colors.field} /></View>}</Each>
                 </View>
               </If>
               </>
@@ -1769,7 +1769,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               <Chip
                 label={label(v())?.title ?? v()}
                 lead={
-                  <View style={{ paddingLeft: 7 }}>
+                  <View style={{ paddingStart: 7 }}>
                     <Dot color={toneColor(label(v())?.tone ?? "neutral")} />
                   </View>
                 }
@@ -1808,7 +1808,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
           triggerButton={
             pointer && !terminal ? (
               <View testID="command-toggle">
-                <Kbd label={keymap.label("mod+k")} style={{ marginLeft: 6, marginRight: 2 }} />
+                <Kbd label={keymap.label("mod+k")} style={{ marginStart: 6, marginEnd: 2 }} />
               </View>
             ) : (
               <ComboToggle id="command-toggle" open={open()} />
@@ -1818,13 +1818,13 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             <>
               {/* A terminal shows no icons: the placeholder says what the field does. */}
               <If when={!terminal}>
-                <View style={{ marginRight: 8 }}><Icon name="search" size={size.check} tint={colors.faint} /></View>
+                <View style={{ marginEnd: 8 }}><Icon name="search" size={size.check} tint={colors.faint} /></View>
               </If>
             </>
           }
           suffix={
             <If when={pointer && terminal}>
-              <Text style={{ marginRight: TERMINAL_COLUMN, color: colors.muted }}>{keymap.label("mod+k")}</Text>
+              <Text style={{ marginEnd: TERMINAL_COLUMN, color: colors.muted }}>{keymap.label("mod+k")}</Text>
             </If>
           }
           empty={<ListboxEmpty label="No command matches" />}
@@ -2048,7 +2048,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     function End(props: { label: string; value: string | null }) {
       return (
         <View style={{ flex: 1, justifyContent: "center", gap: 1, paddingHorizontal: 12 }}>
-          <Text style={{ fontSize: 10, fontWeight: "600", letterSpacing: 0.6, color: colors.muted }}>{props.label.toUpperCase()}</Text>
+          <Text style={{ fontSize: 11, color: colors.muted }}>{props.label}</Text>
           <Text style={{ numberOfLines: 1, fontSize: size.label, color: props.value ? colors.text : colors.muted }}>{props.value ? dayTitle(props.value) : "Add a date"}</Text>
         </View>
       );
@@ -2083,11 +2083,11 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 height: pointer ? 46 : 56,
                 borderRadius: radius.control,
                 borderWidth: 1,
-                borderColor: open() ? colors.faint : colors.border,
-                backgroundColor: colors.raised,
+                borderColor: open() ? colors.faint : colors.fieldBorder,
+                backgroundColor: colors.field,
                 // Room for the date picker's ` ▾ ` over the field's end in the terminal.
-                paddingRight: terminal ? 3 * TERMINAL_COLUMN : 0,
-                ...finish.raised,
+                paddingEnd: terminal ? 3 * TERMINAL_COLUMN : 0,
+                ...finish.field,
                 transitionProperty: "border-color",
                 transitionDuration: reduceMotion() ? 0 : 120,
               }}
@@ -2097,7 +2097,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             >
               {/* A date picker's trigger leads with the calendar, as `DateTrigger` does. */}
               <If when={!terminal}>
-                <View style={{ justifyContent: "center", paddingLeft: 12, marginRight: -4 }}>
+                <View style={{ justifyContent: "center", paddingStart: 12, marginEnd: -4 }}>
                   <Icon name="calendar" size={pointer ? 16 : 18} tint={colors.muted} />
                 </View>
               </If>
@@ -2204,7 +2204,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     // A new day's times settle in.
     const t = settleOn(day);
     const free = () => (day() ? SLOTS.filter((_, i) => !slotTaken(day()!, i)).length : 0);
-    /** A time's chip: raised while free, in the accent while chosen (faded), struck through while taken. */
+    /** A time's chip: raised while free, tinted with a strong edge while chosen, struck through while taken. */
     const chip = (on: boolean) => ({
       // A terminal's chips are as wide as their text, two Cells apart.
       width: terminal ? undefined : pointer ? 62 : ("31.5%" as const),
@@ -2213,8 +2213,8 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
       justifyContent: "center" as const,
       borderRadius: radius.control,
       borderWidth: 1,
-      borderColor: on ? colors.accent : colors.border,
-      backgroundColor: on ? tints.accent : colors.raised,
+      borderColor: on ? colors.text : colors.border,
+      backgroundColor: on ? alpha(colors.text, 0.08) : colors.inset,
       boxShadow: on ? "none" : finish.raised.boxShadow,
       transitionProperty: "transform, border-color, background-color, box-shadow",
       transitionDuration: reduceMotion() ? 0 : 150,
@@ -2262,7 +2262,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                       fontSize: size.detail,
                       fontWeight: "500",
                       fontVariant: ["tabular-nums"],
-                      color: slot() === s() ? colors.accent : colors.text,
+                      color: slot() === s() ? colors.text : colors.muted,
                       textDecorationLine: day() && slotTaken(day()!, i()) ? "line-through" : "none",
                     }}
                   >
@@ -2457,6 +2457,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
         {/* As wide as their labels with a pointer; sharing the row on a touch screen. */}
         <View style={{ flexDirection: "row", gap: size.gap, marginTop: size.padding, alignSelf: pointer ? "flex-start" : "stretch" }}>
           <Button
+            variant="secondary"
             label={running() ? "Pause" : sent() >= 100 ? "Send again" : "Send"}
             size={size.switch}
             flex={pointer ? undefined : 1}
@@ -2541,6 +2542,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
         </View>
         <View style={{ flexDirection: "row", marginTop: size.padding, alignSelf: pointer ? "flex-start" : "stretch" }}>
           <Button
+            variant="secondary"
             label={running() ? "Uploading…" : all() ? "Upload again" : "Upload all"}
             size={size.switch}
             flex={pointer ? undefined : 1}
@@ -2573,14 +2575,14 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             justifyContent: "center",
             borderWidth: 1,
             ...choiceWell(),
-            borderColor: props.current ? colors.accent : colors.fieldBorder,
+            borderColor: props.current ? colors.text : colors.fieldBorder,
             transform: [{ scale: pop }],
           }}
         >
           <ChoiceLight on={done} radius={DOT / 2} />
           <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.accent, opacity: current }} />
           <View style={{ ...centered, opacity: done }}>
-            <Icon name="check" size={10} tint={colors.onAccent} weight={MARK_WEIGHT} />
+            <Icon name="check" size={10} tint={colors.onLight} weight={MARK_WEIGHT} />
           </View>
         </View>
       );
@@ -2795,7 +2797,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
   const bandWell = (db: number) => {
     const at = ((db + 12) / 24) * 100;
     const [lo, hi] = [Math.min(50, at), Math.max(50, at)];
-    const [well, lit] = [colors.track, colors.accentFill];
+    const [well, lit] = [colors.track, colors.light];
     return {
       ...sliderLook({ vertical: true }).indicatorStyle,
       backgroundImage: db === 0 ? "none" : `linear-gradient(0deg, ${well} ${lo}%, ${lit} ${lo}%, ${lit} ${hi}%, ${well} ${hi}%)`,

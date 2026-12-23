@@ -12,7 +12,6 @@ import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.style.AbsoluteSizeSpan;
-import android.text.style.ForegroundColorSpan;
 import android.text.style.LeadingMarginSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
@@ -105,6 +104,8 @@ final class TextLayouts {
             // Resolutions made before this font existed are stale.
             synchronized (RESOLVED) {
                 RESOLVED.clear();
+                VARIED.evictAll();
+                fontGeneration++;
             }
             return null;
         } catch (Exception e) {
@@ -114,6 +115,31 @@ final class TextLayouts {
 
     /** Resolved typefaces by family, weight and italic. */
     private static final HashMap<String, Typeface> RESOLVED = new HashMap<>();
+    /** Counts the fonts registered, under {@link #RESOLVED}'s lock. */
+    private static int fontGeneration;
+
+    /** As {@link #RESOLVED}, with variable font axes. Bounded: an app may set a new value on every update. */
+    private static final android.util.LruCache<String, Typeface> VARIED = new android.util.LruCache<>(64);
+
+    /**
+     * {@link #typeface(String, int, boolean)} with variable font axes set, in
+     * Android's syntax ({@code 'GRAD' 150, 'wdth' 75}); null for none.
+     */
+    static Typeface typeface(String family, int weight, boolean italic, String axes) {
+        if (axes == null) return typeface(family, weight, italic);
+        String key = family + '/' + weight + (italic ? "i" : "") + '/' + axes;
+        int generation;
+        synchronized (RESOLVED) {
+            Typeface cached = VARIED.get(key);
+            if (cached != null) return cached;
+            generation = fontGeneration;
+        }
+        Typeface resolved = resolve(family, weight, italic, axes);
+        synchronized (RESOLVED) {
+            if (generation == fontGeneration) VARIED.put(key, resolved);
+        }
+        return resolved;
+    }
 
     /** The typeface of a family (registered, system or default) at a weight. */
     static Typeface typeface(String family, int weight, boolean italic) {
@@ -122,7 +148,7 @@ final class TextLayouts {
             Typeface cached = RESOLVED.get(key);
             if (cached != null) return cached;
         }
-        Typeface resolved = resolve(family, weight, italic);
+        Typeface resolved = resolve(family, weight, italic, null);
         synchronized (RESOLVED) {
             RESOLVED.put(key, resolved);
         }
@@ -136,23 +162,33 @@ final class TextLayouts {
      * its fallbacks for the characters it lacks (Android 10+), before the
      * system's.
      */
-    private static Typeface resolve(String family, int weight, boolean italic) {
+    private static Typeface resolve(String family, int weight, boolean italic, String axes) {
         List<Family> names = families(family);
         for (int i = 0; i < names.size(); i++) {
             Face face = registered(names.get(i).name, weight, italic);
             if (face != null) {
-                Typeface chained = chained(face, names.subList(i + 1, names.size()), weight, italic);
+                Typeface chained = chained(face, names.subList(i + 1, names.size()), weight, italic, axes);
                 if (chained != null) return chained;
                 int nearest = face.nearest(weight);
-                Typeface typeface = face.variable() ? instance(face, nearest) : face.typeface;
+                Typeface typeface = face.variable() || (axes != null && face.file != null)
+                        ? instance(face, nearest, axes) : face.typeface;
                 // Exact faces are used as is; others are synthesized.
                 if (nearest == weight && face.italic == italic) return typeface;
                 return weighted(typeface, nearest, face.italic, weight, italic);
             }
             Typeface base = installed(names.get(i));
-            if (base != null) return weighted(base, 400, false, weight, italic);
+            if (base != null) return varied(weighted(base, 400, false, weight, italic), weight, axes);
         }
-        return weighted(Typeface.DEFAULT, 400, false, weight, italic);
+        return varied(weighted(Typeface.DEFAULT, 400, false, weight, italic), weight, axes);
+    }
+
+    /** A system typeface with variable font axes set, as `Paint` sets them; as it is when it has none of them. */
+    private static Typeface varied(Typeface typeface, int weight, String axes) {
+        if (axes == null) return typeface;
+        Paint paint = new Paint();
+        paint.setTypeface(typeface);
+        paint.setFontVariationSettings(settings(weight, axes));
+        return paint.getTypeface();
     }
 
     /**
@@ -301,7 +337,7 @@ final class TextLayouts {
      * (no such families and a sans-serif system fallback), or when a font
      * file does not load.
      */
-    private static Typeface chained(Face primary, List<Family> rest, int weight, boolean italic) {
+    private static Typeface chained(Face primary, List<Family> rest, int weight, boolean italic, String axes) {
         if (android.os.Build.VERSION.SDK_INT < 29 || primary.file == null) return null;
         List<Face> others = new ArrayList<>();
         String system = "sans-serif";
@@ -322,8 +358,8 @@ final class TextLayouts {
         // A trailing generic family still sets the system fallback.
         if (others.isEmpty() && system.equals("sans-serif")) return null;
         try {
-            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary, weight));
-            for (Face face : others) builder.addCustomFallback(fontFamily(face, weight));
+            Typeface.CustomFallbackBuilder builder = new Typeface.CustomFallbackBuilder(fontFamily(primary, weight, axes));
+            for (Face face : others) builder.addCustomFallback(fontFamily(face, weight, axes));
             builder.setSystemFallback(system);
             builder.setStyle(new android.graphics.fonts.FontStyle(clamp(weight),
                     italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
@@ -336,10 +372,11 @@ final class TextLayouts {
 
     /** A registered face at `weight` as a font family of one font (Android 10+). */
     @TargetApi(29)
-    private static android.graphics.fonts.FontFamily fontFamily(Face face, int weight) throws java.io.IOException {
+    private static android.graphics.fonts.FontFamily fontFamily(Face face, int weight, String axes)
+            throws java.io.IOException {
         int nearest = face.nearest(weight);
         android.graphics.fonts.Font.Builder builder = new android.graphics.fonts.Font.Builder(face.file);
-        if (face.variable()) builder.setFontVariationSettings(wght(nearest));
+        if (face.variable() || axes != null) builder.setFontVariationSettings(settings(nearest, axes));
         android.graphics.fonts.Font font = builder
                 .setWeight(clamp(nearest))
                 .setSlant(face.italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
@@ -349,17 +386,39 @@ final class TextLayouts {
     }
 
     /** A variable face at `weight`: Android alone leaves the `wght` axis at its default. */
-    private static Typeface instance(Face face, int weight) {
+    private static Typeface instance(Face face, int weight, String axes) {
         Typeface typeface = new Typeface.Builder(face.file)
-                .setFontVariationSettings(wght(weight))
+                .setFontVariationSettings(settings(weight, axes))
                 .setWeight(clamp(weight))
                 .setItalic(face.italic)
                 .build();
         return typeface != null ? typeface : face.typeface;
     }
 
-    private static String wght(int weight) {
-        return "'wght' " + weight;
+    /**
+     * Whether a paint keeps the axes set on it, apart from its typeface (Android 16+, in apps that target it),
+     * instead of making a typeface with them.
+     */
+    private static final class PaintAxes {
+        static final boolean HELD;
+
+        static {
+            Paint paint = new Paint();
+            paint.setFontVariationSettings("'wght' 900");
+            HELD = android.os.Build.VERSION.SDK_INT >= 36 && paint.getTypeface() == null
+                    && paint.getFontVariationSettings() != null;
+        }
+    }
+
+    /** The axes a paint itself has to be given for `axes` ({@link PaintAxes}); null when the typeface has them. */
+    static String paintAxes(int weight, String axes) {
+        return axes != null && PaintAxes.HELD ? settings(weight, axes) : null;
+    }
+
+    /** The axes of a font at `weight`: `axes` (may be null), whose own `wght` wins, as in CSS. */
+    private static String settings(int weight, String axes) {
+        if (axes != null && axes.contains("'wght'")) return axes;
+        return "'wght' " + weight + (axes == null ? "" : ", " + axes);
     }
 
     private static int clamp(int weight) {
@@ -368,9 +427,9 @@ final class TextLayouts {
 
     // Span ints: start, end, weight, flags, color, decoration color, family,
     // feature settings index, decoration style, background color, background
-    // node. Floats: size, line height, letter spacing, decoration thickness,
+    // node, variable font axes index. Floats: size, line height, letter spacing, decoration thickness,
     // underline offset, background radius.
-    private static final int SPAN_INTS = 11;
+    private static final int SPAN_INTS = 12;
     private static final int SPAN_FLOATS = 9;
     private static final int ITALIC = 1;
     private static final int UNDERLINE = 2;
@@ -731,6 +790,7 @@ final class TextLayouts {
             int weight = ints[o + 2], flags = ints[o + 3], color = ints[o + 4];
             String family = ints[o + 6] >= 0 ? strings[ints[o + 6]] : null;
             String features = ints[o + 7] >= 0 ? strings[ints[o + 7]] : null;
+            String axes = ints[o + 11] >= 0 ? strings[ints[o + 11]] : null;
             float size = floats[i * SPAN_FLOATS] * density;
             float lineHeight = floats[i * SPAN_FLOATS + 1] * density;
             float spacing = floats[i * SPAN_FLOATS + 2] * density;
@@ -738,17 +798,18 @@ final class TextLayouts {
             float offset = floats[i * SPAN_FLOATS + 4] * density;
             // `verticalAlign` on the spans it is in: its baseline raised by it (negative: lowered).
             int shift = Math.round(floats[i * SPAN_FLOATS + 8] * density);
-            Typeface typeface = typeface(family, weight, (flags & ITALIC) != 0);
+            Typeface typeface = typeface(family, weight, (flags & ITALIC) != 0, axes);
             if (i == 0) {
                 // Base metrics (empty lines, ellipsis) follow the first run.
                 paint.setTextSize(size);
                 paint.setTypeface(typeface);
                 paint.setFontFeatureSettings(features);
+                paint.setFontVariationSettings(paintAxes(weight, axes));
             }
             int f = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
             s.setSpan(new AbsoluteSizeSpan(Math.round(size)), start, end, f);
-            s.setSpan(new ForegroundColorSpan(color), start, end, f);
-            s.setSpan(new FontSpan(typeface, spacing, features), start, end, f);
+            s.setSpan(new RunColor(color), start, end, f);
+            s.setSpan(new FontSpan(typeface, spacing, features, paintAxes(weight, axes)), start, end, f);
             if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
             runStarts[runs] = start;
             runEnds[runs] = end;
@@ -792,7 +853,7 @@ final class TextLayouts {
             int shift = Math.round(floats[i * SPAN_FLOATS + 8] * density);
             if (start >= end || shift == 0) continue;
             measure.setTypeface(typeface(ints[o + 6] >= 0 ? strings[ints[o + 6]] : null, ints[o + 2],
-                    (ints[o + 3] & ITALIC) != 0));
+                    (ints[o + 3] & ITALIC) != 0, ints[o + 11] >= 0 ? strings[ints[o + 11]] : null));
             measure.setTextSize(Math.round(floats[i * SPAN_FLOATS] * density));
             Paint.FontMetricsInt font = measure.getFontMetricsInt();
             shifts.add(new Object[] {new Shift(shift, font.ascent, font.descent), start, end});
@@ -1305,6 +1366,40 @@ final class TextLayouts {
         }
     }
 
+    /** Every run draws opaque, without its shadow ({@link #drawCoverage}). Drawing is on the main thread only. */
+    private static boolean coverage;
+
+    /**
+     * Draws the glyphs of {@code layout} opaque whatever their color (a transparent one too), without shadows or
+     * hidden runs: the shape `backgroundClip: "text"` fills. Not a color filter on the layout's paint: TextLine draws
+     * with a recycled copy of it, and {@code Paint.set} does not copy which filter the native paint has, so
+     * only the first text would get it.
+     */
+    static void drawCoverage(Layout layout, android.graphics.Canvas canvas) {
+        coverage = true;
+        try {
+            layout.draw(canvas);
+        } finally {
+            coverage = false;
+        }
+    }
+
+    /** A run's color, but as {@link #drawCoverage} draws. */
+    private static final class RunColor extends android.text.style.CharacterStyle
+            implements android.text.style.UpdateAppearance {
+        private final int color;
+
+        RunColor(int color) {
+            this.color = color;
+        }
+
+        @Override
+        public void updateDrawState(TextPaint paint) {
+            paint.setColor(coverage ? 0xff000000 : color);
+            if (coverage) paint.clearShadowLayer();
+        }
+    }
+
     /** No attachment copies as anything ({@link #copied}). */
     static final int[] NO_COPIES = new int[0];
     static final String[] NO_COPY_TEXTS = new String[0];
@@ -1631,17 +1726,22 @@ final class TextLayouts {
         private final Typeface typeface;
         private final float spacingPx;
         private final String features;
+        /** {@link #paintAxes}. */
+        private final String axes;
 
-        FontSpan(Typeface typeface, float spacingPx, String features) {
+        FontSpan(Typeface typeface, float spacingPx, String features, String axes) {
             this.typeface = typeface;
             this.spacingPx = spacingPx;
             this.features = features;
+            this.axes = axes;
         }
 
         private void apply(TextPaint paint) {
             paint.setTypeface(typeface);
             paint.setLetterSpacing(letterSpacing(spacingPx, paint.getTextSize()));
             paint.setFontFeatureSettings(features);
+            // No work while it does not change: null on every paint before Android 16.
+            paint.setFontVariationSettings(axes);
         }
 
         @Override

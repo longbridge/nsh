@@ -3,6 +3,7 @@
 //! (`viewForZoomingInScrollView:`). Its bounds stay the unzoomed content
 //! size, so the core's frames of the children stay valid.
 
+use nsh_core::NodeId;
 use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, rc::Retained};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol};
@@ -207,9 +208,9 @@ pub(crate) fn image_zoom(view: &UIView) -> Option<CGFloat> {
 /// Redraws the drawn views inside `zoom` (texts, canvases) at the zoomed
 /// resolution once a zoom ends, so they stay sharp instead of scaling their
 /// bitmaps. Each view's backing store is capped at 4096 pixels a side.
-pub(crate) fn sharpen(zoom: &UIView, scale: CGFloat, mut visit: impl FnMut(&UIView)) {
+pub(crate) fn sharpen(zoom: &UIView, scale: CGFloat) {
     let screen = zoom.window().map_or(2.0, |w| w.screen().scale());
-    fn walk(view: &UIView, scale: CGFloat, screen: CGFloat, visit: &mut impl FnMut(&UIView)) {
+    fn walk(view: &UIView, scale: CGFloat, screen: CGFloat) {
         for child in view.subviews().iter() {
             let drawn = child.isKindOfClass(crate::text_view::TextView::class())
                 || child.isKindOfClass(crate::canvas::CanvasView::class());
@@ -222,9 +223,43 @@ pub(crate) fn sharpen(zoom: &UIView, scale: CGFloat, mut visit: impl FnMut(&UIVi
                     child.setNeedsDisplay();
                 }
             }
-            visit(&child);
-            walk(&child, scale, screen, visit);
+            walk(&child, scale, screen);
         }
     }
-    walk(zoom, scale, screen, &mut visit);
+    walk(zoom, scale, screen);
+}
+
+/// Whether the scroll view of `zoom` shows it enlarged.
+pub(crate) fn zoomed_in(zoom: &UIView) -> bool {
+    let scroll = zoom.superview();
+    scroll
+        .and_then(|v| v.downcast::<UIScrollView>().ok())
+        .is_some_and(|scroll| scroll.zoomScale() > 1.0)
+}
+
+/// The nodes of the views inside `zoom`, each with whether the viewport of
+/// its scroll view shows a part of it.
+pub(crate) fn nodes_in(zoom: &UIView) -> Vec<(NodeId, bool)> {
+    fn walk(view: &UIView, scroll: &UIView, found: &mut Vec<(NodeId, bool)>) {
+        for child in view.subviews().iter() {
+            if child.tag() > 0 {
+                let frame = child.convertRect_toView(child.bounds(), Some(scroll));
+                let seen = !child.isHidden() && intersects(frame, scroll.bounds());
+                found.push((child.tag() as NodeId, seen));
+            }
+            walk(&child, scroll, found);
+        }
+    }
+    let mut found = Vec::new();
+    if let Some(scroll) = zoom.superview() {
+        walk(zoom, &scroll, &mut found);
+    }
+    found
+}
+
+fn intersects(a: CGRect, b: CGRect) -> bool {
+    a.origin.x < b.origin.x + b.size.width
+        && b.origin.x < a.origin.x + a.size.width
+        && a.origin.y < b.origin.y + b.size.height
+        && b.origin.y < a.origin.y + a.size.height
 }

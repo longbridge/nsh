@@ -3153,8 +3153,16 @@
 							return typeof v === "string" ? v.length : NaN;
 						}
 						case 4: {
-							const v = this.get(a), { read, written } = encoder.encodeInto(v, bytes(b, c));
-							return read === v.length ? written : -1;
+							const v = this.get(a);
+							if (typeof v !== "string") return NaN;
+							const to = bytes(b, c), n = v.length;
+							if (n <= 32 && n <= c) {
+								let i = 0;
+								for (let code; i < n && (code = v.charCodeAt(i)) < 128; i++) to[i] = code;
+								if (i === n) return n;
+							}
+							const { read, written } = encoder.encodeInto(v, to);
+							return read === n ? written : -n;
 						}
 						case 5: return ArrayBuffer.isView(this.get(a)) && Object.prototype.toString.call(this.get(a)) === "[object Uint8Array]" ? this.get(a).byteLength : NaN;
 						case 6:
@@ -3189,10 +3197,14 @@
 						case 18: return this.put(number);
 						case 19: return this.put(text(b, c));
 						case 20: return this.put(bytes(b, c).slice());
-						case 21: return this.put([]);
-						case 22:
-							this.get(a)[b] = this.get(c);
-							return 0;
+						case 21: {
+							const ids = new Uint32Array(memory().buffer, b, c).slice();
+							try {
+								return this.put(Array.from(ids, (id) => this.get(id)));
+							} finally {
+								for (const id of ids) if (id !== 4294967295) this.release(id);
+							}
+						}
 						case 23: return this.put({});
 						case 24:
 							Object.defineProperty(this.get(a), this.get(b), {
@@ -3204,6 +3216,15 @@
 							return 0;
 						case 25: return this.put(new Date(number));
 						case 26: return this.put(Reflect.apply(this.get(a), this.get(b), this.get(c)));
+						case 56: {
+							const f = this.get(a);
+							return this.put(number === 0 ? f() : number === 1 ? f(this.get(b)) : f(this.get(b), this.get(c)));
+						}
+						case 57: return this.put([a, b]);
+						case 58: {
+							const n = this.get(a)?.[b];
+							return typeof n === "number" ? n : NaN;
+						}
 						case 27: {
 							const error = this.error;
 							this.error = null;
@@ -4005,7 +4026,7 @@
 				]);
 				return;
 			}
-			if (name === "selectionMenu") return;
+			if (name === "contextMenu") return;
 			if (PLATFORM_PROPS.has(name)) {
 				platformProps(node, name, value);
 				return;
@@ -4208,6 +4229,7 @@
 				base = value;
 			},
 			rootProp: (name, value) => prop(root, name, value),
+			rootCommand: (name) => call(314, [values.nodeIds.get(root), name]),
 			listen(node, name, value) {
 				let events = handlers.get(node);
 				if (!events) handlers.set(node, events = /* @__PURE__ */ new Map());
@@ -7027,6 +7049,36 @@
 	}
 
 //#endregion
+//#region ../nsh-platform-web/web/browser/back.js
+	function createBackHandler(module, reactive, dom, hot) {
+		let listeners = [];
+		const press = () => {
+			for (const { listener } of [...listeners].reverse()) if (listener()) return;
+			dom.rootCommand("back");
+		};
+		return {
+			...module,
+			on(event, listener) {
+				if (event !== "press" && event !== "progress") throw new TypeError("BackHandler.on: the event is \"press\" or \"progress\"");
+				if (typeof listener !== "function") throw new TypeError("BackHandler.on: a function");
+				if (event === "progress") return () => {};
+				const entry = { listener };
+				listeners.push(entry);
+				if (listeners.length === 1) dom.rootProp("onBackPress", press);
+				const remove = () => {
+					if (!listeners.includes(entry)) return;
+					listeners = listeners.filter((other) => other !== entry);
+					if (!listeners.length) dom.rootProp("onBackPress", void 0);
+					hot?.forgetUndo(remove);
+				};
+				if (reactive.getOwner()) reactive.cleanup(remove);
+				else hot?.undoOnRerun(remove);
+				return remove;
+			}
+		};
+	}
+
+//#endregion
 //#region ../nsh-platform-web/web/browser/address.js
 /** `nsh_core::url_scheme::MAX_URL_LEN`, in UTF-8 bytes. */
 	const MAX_ADDRESS_BYTES = 16384;
@@ -7062,6 +7114,7 @@
 		configureAPIs: () => configureAPIs,
 		configureAddress: () => configureAddress,
 		createAnimation: () => createAnimation,
+		createBackHandler: () => createBackHandler,
 		createCanvas: () => createCanvas,
 		createComponents: () => createComponents,
 		createDom: () => createDom,

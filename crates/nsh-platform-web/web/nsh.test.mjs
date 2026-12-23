@@ -6195,6 +6195,69 @@ test("a dialog comes in and reports it shown without animation frames", () => {
   });
 });
 
+test("a page slides by default on phones and tablets, and on desktop when it asks to", () => {
+  const { player } = fakePlayer();
+  let reduce = false;
+  player.reduceMotion = () => reduce;
+  const motion = (animation) => player.screenMotion({ _screen: { animation } });
+  const slide = { duration: 300, fade: false };
+  const fade = { duration: 200, fade: true };
+  for (const idiom of ["phone", "pad"]) {
+    player.idiom = idiom;
+    assert.deepEqual(motion("default"), slide, idiom);
+    assert.deepEqual(player.screenMotion(undefined), slide, idiom);
+  }
+  player.idiom = "desktop";
+  assert.equal(motion("default"), null);
+  assert.equal(player.screenMotion(undefined), null);
+  assert.deepEqual(motion("slide"), slide);
+  assert.deepEqual(motion("fade"), fade);
+  assert.equal(motion("none"), null);
+  reduce = true;
+  assert.equal(motion("default"), null);
+  assert.deepEqual(motion("slide"), fade);
+});
+
+test("a page pushed without a motion covers the one below at once", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  Object.assign(player, { reduceMotion: () => false, placeHeader() {}, syncHistorySoon() {} });
+  const saved = globalThis.document;
+  globalThis.document = { activeElement: null, body: {} };
+  try {
+    for (const [idiom, hiddenAtOnce] of [["desktop", true], ["phone", false]]) {
+      player.idiom = idiom;
+      const stack = { _kind: "stack", children: [] };
+      const screens = [1, 2, 3].map((id) => {
+        const classes = new Set();
+        return {
+          _id: id,
+          _kind: "screen",
+          _screen: { animation: "default" },
+          parentNode: stack,
+          style: {},
+          classList: {
+            add: (c) => classes.add(c),
+            toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+            contains: (c) => classes.has(c),
+          },
+          animate: () => ({}),
+        };
+      });
+      stack.children = screens;
+      const hidden = () => screens.map((s) => s.classList.contains("nsh-hidden"));
+      player.stackChanged(stack, screens[2]);
+      assert.deepEqual(hidden(), [true, false, false], idiom);
+      player.moveScreens(screens[1], screens[2], true);
+      assert.deepEqual(hidden(), [true, hiddenAtOnce, false], idiom);
+      t.mock.timers.tick(400);
+      assert.deepEqual(hidden(), [true, true, false], idiom);
+    }
+  } finally {
+    globalThis.document = saved;
+  }
+});
+
 test("a page's slide ends on time without animation frames, and once", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { player } = fakePlayer();
@@ -12310,6 +12373,109 @@ test("a view styled again in its batch with a transition starts it from the styl
     globalThis.getComputedStyle = saved;
     CLASSES.rules.delete("nsh-t-start");
     CLASSES.rules.delete("nsh-t-end");
+  }
+});
+
+test("a view at opacity 0 that takes no pointer events sleeps once its fade has finished", async () => {
+  const { player } = fakePlayer();
+  const names = new Set();
+  const inline = new Map();
+  // The opacity transition the browser runs: it finishes when the test says.
+  let fade = null;
+  const startFade = () => {
+    let finish, cancel;
+    const finished = new Promise((resolve, reject) => ((finish = resolve), (cancel = reject)));
+    // As the browser's: its rejection on a cancel is marked handled.
+    finished.catch(() => {});
+    fade = { transitionProperty: "opacity", playState: "running", finished, finish: () => ((fade = null), finish()), cancel: () => ((fade = null), cancel()) };
+    return fade;
+  };
+  const el = {
+    _id: 1,
+    _animation: {},
+    _events: new Set(),
+    _frame: [0, 0, 100, 100],
+    isConnected: true,
+    localName: "div",
+    dataset: {},
+    style: {
+      removeProperty: (name) => inline.delete(name),
+      getPropertyValue: (name) => inline.get(name) ?? "",
+      setProperty: (name, value) => (value ? inline.set(name, value) : inline.delete(name)),
+    },
+    classList: {
+      add: (n) => names.add(n),
+      remove: (n) => names.delete(n),
+      contains: (n) => names.has(n),
+      toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+    },
+    getAnimations: () => (fade ? [fade] : []),
+    hasAttribute: () => false,
+    removeAttribute() {},
+    setAttribute() {},
+    getAttribute: () => null,
+    matches: () => false,
+  };
+  player.views = new Map([[1, el]]);
+  const transition = { transitionProperty: "opacity", transitionDuration: "90ms", transitionDelay: "0s" };
+  CLASSES.rules.set("nsh-z-shown", { style: { opacity: "1", ...transition } });
+  CLASSES.rules.set("nsh-z-faded", { style: { opacity: "0", ...transition } });
+  CLASSES.rules.set("nsh-z-off", { style: { opacity: "0" } });
+  globalThis.document = { activeElement: null };
+  const asleep = () => names.has("nsh-asleep");
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  // One style a batch, as the engine sends a fade.
+  let batch = 0;
+  const style = (name) => {
+    player.batchCount = ++batch;
+    player.op_s([, 1, name, null, null, null]);
+  };
+  try {
+    // Shown, then out of the hit test: still drawn.
+    style("nsh-z-shown");
+    player.op_vp([, 1, { pointerEvents: "none" }]);
+    await settled();
+    assert.equal(asleep(), false);
+    // Faded out: drawn while the fade runs, however long it is held, then asleep.
+    style("nsh-z-faded");
+    startFade();
+    await settled();
+    assert.equal(asleep(), false, "asleep while its fade runs");
+    fade.finish();
+    await settled();
+    assert.equal(asleep(), true);
+    // Shown again: awake in the same batch, so the fade in is drawn.
+    style("nsh-z-shown");
+    assert.equal(asleep(), false);
+    // A target again before the fade out finished: it stays awake.
+    style("nsh-z-faded");
+    const out = startFade();
+    player.op_vp([, 1, {}]);
+    out.finish();
+    await settled();
+    assert.equal(asleep(), false, "a view that takes pointer events slept");
+    // A fade cancelled by another: asleep once the one after it finishes.
+    player.op_vp([, 1, { pointerEvents: "none" }]);
+    startFade().cancel();
+    const next = startFade();
+    await settled();
+    assert.equal(asleep(), false);
+    next.finish();
+    await settled();
+    assert.equal(asleep(), true);
+    // An animation writes its opacity: awake while it does.
+    player.op_a([, 1, "opacity", "0.5"]);
+    assert.equal(asleep(), false);
+    player.op_a([, 1, "opacity", ""]);
+    await settled();
+    assert.equal(asleep(), true, "no fade runs: asleep once the batch is applied");
+    // At opacity 0 without a transition: asleep at once.
+    style("nsh-z-shown");
+    style("nsh-z-off");
+    assert.equal(asleep(), true);
+  } finally {
+    for (const name of ["nsh-z-shown", "nsh-z-faded", "nsh-z-off"]) CLASSES.rules.delete(name);
+    delete globalThis.document;
   }
 });
 

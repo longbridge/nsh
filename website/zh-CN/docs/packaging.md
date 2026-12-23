@@ -751,7 +751,10 @@ nsh package --target linux --format rpm
 在目录和归档之外写出 `.nsh/out/<name>_<version>_<arch>.deb`（Debian、Ubuntu）或 `.nsh/out/<name>-<version>-1.<arch>.rpm`
 （Fedora、openSUSE），不需要安装其他工具。`<name>` 是小写的应用名；预发布版本（`1.2.0-beta.1`）写成 `1.2.0~beta.1`，两种包管理器都把它排在
 `1.2.0` 之前。包把应用装到 `/usr/lib/<id>`，从 `/usr/bin` 链接可执行文件，并把桌面条目、256×256 图标和 AppStream metainfo 装到
-`/usr/share` 下。包依赖 GTK 4 和 WebKitGTK 6.0（`libgtk-4-1`、`libwebkitgtk-6.0-4`；`gtk4`、`webkitgtk6.0`），包管理器会一并安装：
+`/usr/share` 下。包依赖 GTK 4（`libgtk-4-1`；`gtk4`）；应用可能创建 Web 视图，或它的 `nsh.json` 授予了
+[`webview`](./sandbox-and-capabilities.md#webview) 时，还依赖 WebKitGTK 6.0（`libwebkitgtk-6.0-4`；`webkitgtk6.0`）。包管理器会一并安装它们。
+如果 TSX 应用没有声明 capabilities，而第一个 Web 视图可能随 [OTA 更新](./ota-updates.md)到来，请在
+[`nsh.json` 的 `features`](./project-structure.md#nshjson) 中写上 `"webview"`：
 
 ```sh
 sudo apt install ./counter_1.0.0_amd64.deb
@@ -798,7 +801,7 @@ nsh package --target linux
 
 #### 分发
 
-把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4、Pango 和 WebKitGTK 6.0：
+把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4 和 Pango，显示 Web 视图还需要 WebKitGTK 6.0：
 
 | 发行版 | 安装 |
 |---|---|
@@ -1246,6 +1249,43 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 `--icon` 会替换它，用于本次打包的目标。
 
 没有图标时，系统显示默认图标。
+
+## 附带程序和其他文件
+
+桌面应用如果带有附带程序（例如语言服务器或本地服务），在 `nsh.json` 的 `assets` 中列出：即应用在导入的文件之外还要发布的
+文件和目录，路径相对于 `nsh.json`。只有某个平台的包需要的文件，写在 `macos`、`windows` 或 `linux` 中：
+
+```json
+{
+  "assets": ["worker/locales"],
+  "macos": { "assets": ["worker/macos"] },
+  "windows": { "assets": ["worker/windows"] },
+  "linux": { "assets": ["worker/linux"] }
+}
+```
+
+启动程序由应用的代码完成，用 `asset:/` URL 指定它：
+
+```tsx
+import process from "process";
+
+const program = process.platform === "windows" ? "worker.exe" : "worker";
+const worker = process.spawn(`asset:/worker/${process.platform}/${program}`);
+```
+
+应用可以直接运行自己发布的程序，不需要声明[能力](./sandbox-and-capabilities.md)。
+
+请在 `nsh package` 之前构建好这些文件。它会把它们和应用的其他资源一起复制，并保持目录结构，因此程序可以按相对位置找到
+自己的动态库和数据；压缩包、安装包和[更新](./app-updates.md)包里都有这些文件。路径指向应用目录之外或不存在时，打包会停止；空目录不会放进包里。
+[OTA 更新](./ota-updates.md)沿用已安装应用中的这些文件，修改它们需要新的应用构建。
+
+`asset:/` URL 指定文件时不必关心它在包里的位置，参数中也可以使用（[进程](../modules/standard-modules.md#进程)）。Rust crate 用
+[`registry.assets(assets!())`](./images-and-assets.md) 发布自己 `assets/` 目录中的文件，地址以 `asset:/@<package>/` 开头。
+
+在 macOS 上，这些文件位于 `Contents/Resources/nsh/assets/`。使用 `--sign` 时，`nsh package` 会在签名应用之前，先为其中的
+每个程序、动态库、framework 和附带应用签名（包括 crate 发布的），并按公证的要求启用 Hardened Runtime。每个文件保留它原有
+签名中的 entitlements，因此需要 entitlements 的程序（例如 JavaScript 运行时）请先带着它们签名。对于[未签名的包](#未签名的包)，
+请自行在签名应用之前为它们签名。
 
 ## 启动画面
 

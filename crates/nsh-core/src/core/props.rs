@@ -169,53 +169,55 @@ impl<M: TextEngine> Core<M> {
         signal.update(change);
     }
 
+    /// `icon` as the app may load it; one it may not is dropped.
+    fn check_menu_icon(&mut self, icon: &mut Option<crate::ImageSource>) {
+        let Some(source) = icon else { return };
+        match self.media_source(&source.uri) {
+            Some(Some(url)) => source.uri = url,
+            Some(None) => {}
+            None => {
+                let message =
+                    media_not_granted("the menu icon", &source.uri, self.base_url.as_deref());
+                *icon = None;
+                self.deny(message);
+            }
+        }
+    }
+
+    /// [`Self::check_menu_icon`] for every item of a menu and its submenus.
+    fn check_item_icons(&mut self, items: &mut [crate::desktop::MenuItem]) {
+        use crate::desktop::MenuItem;
+        for item in items {
+            match item {
+                MenuItem::Action(action) => self.check_menu_icon(&mut action.icon),
+                MenuItem::Submenu { items, icon, .. } => {
+                    self.check_menu_icon(icon);
+                    self.check_item_icons(items);
+                }
+                MenuItem::Separator => {}
+            }
+        }
+    }
+
     pub(super) fn check_menu_icons(&mut self, desktop: &mut crate::desktop::DesktopCommand) {
-        use crate::{
-            ImageSource,
-            desktop::{DesktopCommand, MenuItem},
-        };
+        use crate::desktop::{DesktopCommand, MenuItem};
         if self.access.is_unrestricted() {
             return;
         }
-        let mut check = |icon: &mut Option<ImageSource>| {
-            let Some(source) = icon else { return };
-            match self.media_source(&source.uri) {
-                Some(Some(url)) => source.uri = url,
-                Some(None) => {}
-                None => {
-                    let message =
-                        media_not_granted("the menu icon", &source.uri, self.base_url.as_deref());
-                    *icon = None;
-                    self.deny(message);
-                }
-            }
-        };
-        fn each(items: &mut [MenuItem], check: &mut impl FnMut(&mut Option<ImageSource>)) {
-            for item in items {
-                match item {
-                    MenuItem::Action(action) => check(&mut action.icon),
-                    MenuItem::Submenu { items, icon, .. } => {
-                        check(icon);
-                        each(items, check);
-                    }
-                    MenuItem::Separator => {}
-                }
-            }
-        }
-        let checked = |items: &Arc<[MenuItem]>, check: &mut dyn FnMut(&mut Option<ImageSource>)| {
+        let mut checked = |items: &Arc<[MenuItem]>| {
             let mut items = items.to_vec();
-            each(&mut items, &mut |icon| check(icon));
+            self.check_item_icons(&mut items);
             Arc::<[MenuItem]>::from(items)
         };
         match desktop {
             DesktopCommand::SetMenu(Some(items))
             | DesktopCommand::SetDockMenu(Some(items))
             | DesktopCommand::PopupMenu { items, .. } => {
-                *items = checked(items, &mut check);
+                *items = checked(items);
             }
             DesktopCommand::SetTray(Some(tray)) => {
-                check(&mut tray.icon);
-                tray.menu = checked(&tray.menu, &mut check);
+                tray.menu = checked(&tray.menu);
+                self.check_menu_icon(&mut tray.icon);
             }
             _ => {}
         }
@@ -285,6 +287,10 @@ impl<M: TextEngine> Core<M> {
                     Prop::Source(None)
                 }
             },
+            Prop::ContextMenu(Some(mut items)) => {
+                self.check_item_icons(&mut items);
+                Prop::ContextMenu(Some(items))
+            }
             Prop::Image(ImageProp::Placeholder(Some(mut source))) => {
                 match self.media_source(&source.uri) {
                     Some(granted) => {
@@ -1180,7 +1186,7 @@ impl<M: TextEngine> Core<M> {
         if transition && state.value != state.shown {
             let before = std::mem::replace(&mut state.shown, state.value.clone());
             let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
-            let now = std::time::Instant::now();
+            let now = crate::time::Instant::now();
             let running = state
                 .run
                 .take()
@@ -2154,12 +2160,25 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
-            Prop::SelectionMenu(items) => {
-                let items: std::sync::Arc<[crate::desktop::MenuItem]> =
-                    crate::desktop::MenuItem::selection_menu(&items).into();
+            Prop::ContextMenu(menu) => {
+                let menu = menu.map(|items| crate::desktop::MenuItem::context_menu(&items).into());
                 let props = node.props.get_or_insert_default();
-                if props.selection_menu != items {
-                    props.selection_menu = items;
+                if props.context_menu != menu {
+                    props.context_menu = menu;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
+            Prop::SelectionDocument(document) => {
+                let props = node.props.get_or_insert_default();
+                if props.selection_document != document {
+                    props.selection_document = document;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
+            Prop::DocumentLine(line) => {
+                let props = node.props.get_or_insert_default();
+                if props.document_line != line {
+                    props.document_line = line;
                     flags |= dirty::VIEW_PROPS;
                 }
             }
@@ -2237,7 +2256,7 @@ impl<M: TextEngine> Core<M> {
             Prop::Screen(ScreenProp::Animation(a)) if node.kind == Kind::Modal => {
                 if let Some(root) = node.root.as_mut() {
                     root.modal.animation = match a {
-                        ScreenAnimation::Default => ModalAnimation::Slide,
+                        ScreenAnimation::Default | ScreenAnimation::Slide => ModalAnimation::Slide,
                         ScreenAnimation::Fade | ScreenAnimation::Shared => ModalAnimation::Fade,
                         ScreenAnimation::None => ModalAnimation::None,
                     };

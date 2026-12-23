@@ -32,7 +32,9 @@ the look of the UI nsh draws.
    `README.md` and `AGENTS.md`; update the copy when they change.
 4. **Restraint carries the design.** Hierarchy comes from type scale, weight,
    hairlines and surface depth (card, inset, raised), not colour fills. The
-   only gradients are the surfaces' own top-to-bottom light.
+   only gradients are the surfaces' own top-to-bottom light. Citrus marks one
+   primary button, links, the slogan and what is on; figures, table columns
+   and code names stay in the text colours.
 
 ## Colour
 
@@ -55,13 +57,12 @@ The light variant keeps the design and its material: a white page
 and neutral grays, never tinted: cards and popovers `#ffffff` with a 1px
 border `#e2e2e6`, hairlines `#ececef`, input borders `#d8d8dd`; insets and
 muted fills `#f2f2f4`; raised fills and code `#f7f7f8`, the sidebar
-`#fafafa`. Only the home page uses the banners' pale green, echoing its
-art: the hero and the closing on `#f6f8f4`, the tinted bands on `#f2f5ef`
-(Home.astro), with the panels and code on them white under a green hairline.
+`#fafafa`. The home page's hero and closing sit on a cool `#f8f9fa`, its
+tinted bands on `#f7f7f8`.
 Text, muted and faint
-are the gallery's. The accent token (`--citrus`) becomes `#4f6e0c`
+are the gallery's. The accent token (`--citrus`) becomes `#4b7a1a`
 so it reads as text and lines; the bright citrus stays the fill of accent
-badges and buttons (`--finish-accent-bg`, a `#8cba22` border, a flat fill of the light logo's green `#b4e04a`, text
+badges and buttons (`--finish-accent-bg`, a `#9bcb30` border, a flat fill of the light logo's green `#b4e04a`, text
 `#1b2207`). Status colours for light: up `#138a5a`, danger `#d43a4a`,
 info `#3d63d1`, warn `#b26a00`.
 The values below are the dark theme's.
@@ -73,14 +74,19 @@ The values below are the dark theme's.
   hairline `#1f222a`; text `#eceef1`, muted `#9a9ea5`, faint `#6b6f76`.
 - **Finishes** (`--finish-*`, the gallery's `finish`): cards take the
   site's flat card fill (`--finish-card-bg`), an inner top highlight and a soft shadow;
-  insets (code, the demo stage, the search field, segmented tracks) are
-  recessed with an inner shadow; raised controls (secondary buttons, kbd,
-  segmented thumbs) have a top highlight. Navigation stays quiet: the
-  current nav and sidebar item is a soft tint (`--nav-active`), the sidebar's
-  with a 2px accent bar; scroll areas use thin overlay scrollbars.
-  Primary buttons are light (`#fbfbfc → #d4d6d9`, dark text).
-- **One accent, citrus `#c8f26d`** (text on it `#13160c`): the logo, links,
-  kickers, the current TOC entry, the nsh module's tag in the hero, the
+  insets (code, the demo stage, the search field, keys) are
+  recessed; raised controls (secondary buttons) have a top highlight. A
+  segmented control or tab strip is a track (`--segment-track`) with
+  a thumb lighter than it in both themes (`finish-thumb`). Navigation stays quiet: the
+  current nav and sidebar item is one soft tint (`--nav-active`), with no
+  border, shadow or accent bar; scroll areas use thin overlay scrollbars.
+  The primary button is the citrus fill with dark text, one to a surface;
+  selection never is: a checked box, a switch, a slider's run and a chosen
+  row are neutral, so green keeps to the brand, the main action, links and
+  data. On dark a raised button has an edge clearly lighter than its fill,
+  a fill a touch lighter at the top and a 1px drop without blur. Corners are small (`rounded-md`), never capsules.
+- **One accent, citrus `#b4d975`** (text on it `#13160c`): the logo, links,
+  the slogan, the current TOC entry, the nsh module's tag in the hero, the
   accent of the diagrams. Never a large fill.
 - Status colours: up / success `#45d49a`, danger `#ff6170`, info `#7ea8ff`,
   warn `#ffb547`, as small tinted badges or dots. Callouts take one
@@ -99,7 +105,7 @@ The values below are the dark theme's.
   the language (`pre::before`, from `data-language`) with the copy button,
   a hairline, the code on a faintly tinted surface. Syntax colours per
   theme are Allsum's code palette, the one TextView highlights with:
-  keywords violet, strings green, numbers amber, functions and types blue,
+  keywords violet (citrus-green on dark), strings green, numbers amber, functions and types blue,
   properties gold, built-ins teal, comments faint italic. Tables are clean cards (a faint header tint, 13px muted
   labels, row hairlines). Inline code is a light-touch chip.
 - **A touch of liquid glass**, on floating and layered surfaces only: the nav
@@ -159,11 +165,18 @@ for article prose (`.doc-content`) and 14px (`0.875rem`) for fenced code blocks
 without nested `em` shrinkage. The home page's headings are in Figtree
 (`@fontsource-variable/figtree`), the banners' face, the site's one webfont.
 
-- Display: `clamp(2.3rem, 4.6vw, 3.75rem)`, weight 680, tracking −0.045em.
-- Section heading: `clamp(1.9rem, 3.4vw, 2.8rem)`, weight 660.
-- Kickers: 0.68rem mono, uppercase, wide tracking, faint (citrus on the
-  home page's sections). Small mono labels
-  — not colour — mark structure (section kicker, sidebar group, "On this page").
+- The home page's name: `clamp(3.4rem, 8.1vw, 7.25rem)`, weight 500, tracking
+  −0.035em; the slogan is scaled to exactly the name's width.
+- A page's title (`.page-head h1`): `clamp(2.4rem, 4.6vw, 3.6rem)`, weight
+  600, tracking −0.03em.
+- Section heading: `clamp(2rem, 4vw, 3.25rem)`, weight 600.
+- Labels are sentence case in the text face: sidebar groups, "On this page",
+  footer columns, table heads. No uppercase, no wide tracking, no kicker over
+  a title, except a docs page's group, which says where the page is. Mono is
+  for code, commands and file names.
+- A figure's unit is a step smaller and muted (`120 FPS`). Columns of numbers
+  are tabular and end-aligned under their heads; an empty cell is `—`.
+- Links and facts side by side are spaced apart, not joined with `·`.
 - Negative and wide tracking are for Latin only: `html[lang^="zh"]` resets
   them.
 - Chinese headings set their punctuation at half width (`halt`); page titles,
@@ -182,7 +195,11 @@ without nested `em` shrinkage. The home page's headings are in Figtree
 - Page width 1280px, gutter 1.5rem (1rem under 640px). Nav, hero, bands and
   footer share the same left edge.
 - Home bands are full-bleed sections separated only by a hairline
-  (`border-top`), content in `.band__inner`.
+  (`border-top`), content in `.band__inner`. A band's title and lead stand in
+  two columns (`.head--wide`), stacked on narrow screens.
+- The footer groups its links in three columns (Learn, Project, Community)
+  beside the logo, the licences on a row under a hairline.
+- On a phone the home page's tables show every column without scrolling.
 - Docs: sidebar (232px) · article (prose capped at 46rem) · "On this page"
   (208px). The TOC hides under 1180px; under 960px the sidebar becomes a
   sticky bar naming the section and page, opening a drop-down list; under
@@ -193,9 +210,10 @@ without nested `em` shrinkage. The home page's headings are in Figtree
 ## The hero
 
 The home hero is the banners' composition drawn live: the name, the citrus
-slogan, the 8 platforms, on the banners' grounds: `#0e1016`, the whole site's
-`--background`, in dark; the pale green `#f6f8f4` in light, which only the
-home page's hero, tinted bands and closing use.
+slogan, the lead and actions, then the 8 platforms on a row under a hairline,
+with the line that names an arch. The ground is the site's `--background` in
+dark and `#f8f9fa` in light (`--hero-ground`); a soft wash of it behind the copy
+keeps the halftone clear of the text on wide screens.
 
 `HeroArches.astro` draws the mark with a fragment shader (WebGL, one pass):
 eight glass arches around a lit citrus tube holding a bead, over a halftone
@@ -230,9 +248,17 @@ in the room `--arch-room` keeps.
 
 ## Motion
 
-Entrances only: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,
+Entrances: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,
 inside `prefers-reduced-motion: no-preference`. The live dot pulses slowly
 (2.4s). Nothing conveys meaning through motion alone.
+
+Changing the theme with the switch draws the page in towards the switch for
+0.6s, then lets go: a ripple runs out and a band of light runs down the page,
+the new theme behind it (`src/lib/theme-sweep.ts`, one WebGL canvas over a
+picture of the page from `src/lib/page-picture.ts`). The light is the mark's
+citrus, out of a cool green and into its pale shine. Any press,
+key or scroll ends it at once. With reduced motion, without WebGL 2, and when
+the system's own theme changes, the theme just changes.
 
 ## Content
 

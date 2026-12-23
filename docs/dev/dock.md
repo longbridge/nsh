@@ -276,9 +276,11 @@ which keeps what the user shows. Where the room is compact one column shows, the
   its stack's first is that stack's native pop (`Dismiss`), and going back from a column's first page reports the
   column now on top (`compactColumnChange`), whose stack keeps its pages. The system's own `UISplitViewController`
   collapse is not used: it would move the stacks' controllers between navigation controllers behind the mounter's
-  back. `nsh/mobile`'s `TabBar` follows the pages the split shows as it follows a stack's in the split's place
-  (`split::bar_role`): looked for from the split's view, hidden while a page of any expanded column (or of the
-  compact stack, collapsed) has `hidesBottomBarWhenPushed`.
+  back. A split that collapses or expands while a batch is applied (its first display mode lays it out, which
+  collapses it in a compact window) moves its pages on the main queue's next turn (`SplitController::settle`): UIKit
+  does not say so again. `nsh/mobile`'s `TabBar` follows the pages the split shows as it follows a stack's in the
+  split's place (`split::bar_role`): looked for from the split's view, hidden while a page of any expanded column (or
+  of the compact stack, collapsed) has `hidesBottomBarWhenPushed`.
 - **Elsewhere**: the dock area's code (`dock::area_view`, an `AreaCx` made with events of the split's own, `resizable`
   on, and crate-private per-column `AreaBounds`), rendered in the split's own view so the slots it places in the panels
   are its own. The full layout is the sidebar in the left dock and the content and the detail splitting the center,

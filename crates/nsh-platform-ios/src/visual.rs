@@ -14,8 +14,9 @@
 use std::cell::Cell;
 
 use nsh_core::{
-    BackdropMaterial, BorderStyle, BoxShadow, ClipInset, Color, CornerRadii, Filter, GlassEffect,
+    BackdropMaterial, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, Filter, GlassEffect,
     Gradient, GradientKind, GradientSize, ViewStyle,
+    canvas::FillRule,
     geometry::{Points, px},
 };
 use objc2::{
@@ -27,8 +28,9 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
 use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSString, ns_string};
 use objc2_quartz_core::{
-    CAGradientLayer, CALayer, CAShapeLayer, kCAFillRuleEvenOdd, kCAGradientLayerAxial,
-    kCAGradientLayerConic, kCAGradientLayerRadial, kCALineCapButt, kCALineCapRound,
+    CAGradientLayer, CALayer, CAShapeLayer, CAShapeLayerFillRule, kCAFillRuleEvenOdd,
+    kCAFillRuleNonZero, kCAGradientLayerAxial, kCAGradientLayerConic, kCAGradientLayerRadial,
+    kCALineCapButt, kCALineCapRound,
 };
 use objc2_ui_kit::{
     UIBlurEffect, UIBlurEffectStyle, UIColor, UIView, UIViewAnimating, UIViewAnimationCurve,
@@ -50,9 +52,9 @@ const OUTLINE_Z: CGFloat = 2048.0;
 const VEIL_Z: CGFloat = 2049.0;
 
 /// `clip`'s outline in a box of `size`, as a path
-/// ([`ClipInset::outline`]: the same segments whatever the shape, so Core
-/// Animation interpolates between two).
-fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
+/// ([`ClipPath::outline`]: the same segments for two shapes that
+/// interpolate, so Core Animation does between them).
+fn clip_outline(clip: &ClipPath, size: CGSize) -> CFRetained<CGMutablePath> {
     use nsh_core::{Point, shape::Segment};
     let path = CGMutablePath::new();
     let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
@@ -81,6 +83,17 @@ fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
     path
 }
 
+/// `clip`'s fill rule as Core Animation's.
+fn clip_fill_rule(clip: &ClipPath) -> &'static CAShapeLayerFillRule {
+    // SAFETY: reading Core Animation's constants.
+    unsafe {
+        match clip.fill_rule() {
+            FillRule::NonZero => kCAFillRuleNonZero,
+            FillRule::EvenOdd => kCAFillRuleEvenOdd,
+        }
+    }
+}
+
 /// The effect layers of one view.
 #[derive(Default)]
 pub(crate) struct Visual {
@@ -93,8 +106,9 @@ pub(crate) struct Visual {
     backdrop: Option<Backdrop>,
     /// `maskImage`'s layer, held so it is not rebuilt every frame.
     mask_image: Option<Retained<CAGradientLayer>>,
-    /// `clipPath`'s shape layer.
+    /// `clipPath`'s shape layer, and the shape it shows.
     clip: Option<Retained<CAShapeLayer>>,
+    clip_shape: Option<ClipPath>,
 }
 
 /// What a backdrop draws: the blur's radius, which material draws it,
@@ -556,7 +570,9 @@ impl Visual {
         let inner: &[&BoxShadow] = if text { &[] } else { &inner };
         let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
         self.set_insets(&paint, inner, local, radii, border);
-        let gradients = if text {
+        // `backgroundClip: "text"`: the gradients paint inside the text's
+        // glyphs (`text_view.rs`), not over the box.
+        let gradients = if text || effects.is_some_and(|e| e.background_clip_text) {
             &[][..]
         } else {
             effects.map_or(&[][..], |e| &e.background_images[..])
@@ -847,8 +863,8 @@ impl Visual {
     /// children alike. The clip path's shape masks the layer, and the
     /// gradient masks that shape (a mask's own mask applies to it); either
     /// alone masks the layer. A clip path that changes while a transition
-    /// names it animates its path from the one on screen; to or from none it
-    /// changes at once, as in CSS.
+    /// names it animates its path from the one on screen; to or from none, or
+    /// another kind of shape, it changes at once, as in CSS.
     ///
     /// `mask-image`: a gradient whose alpha decides how much of the view is
     /// drawn. CSS composites several mask layers; this draws the topmost
@@ -858,7 +874,7 @@ impl Visual {
         view: &UIView,
         layer: &CALayer,
         masks: &[Gradient],
-        clip: Option<&ClipInset>,
+        clip: Option<&ClipPath>,
         local: CGRect,
         scroll: bool,
     ) {
@@ -895,14 +911,21 @@ impl Visual {
         };
         let shape = match clip {
             Some(clip) => {
-                let shown = self.clip.is_some();
+                // Core Animation cannot animate between paths of different
+                // segments.
+                let animates = self
+                    .clip_shape
+                    .as_ref()
+                    .is_some_and(|c| c.interpolates(clip));
                 let s = self
                     .clip
                     .get_or_insert_with(|| new_mask(CAShapeLayer::new(), scroll))
                     .clone();
                 crate::decor::quiet_frame(&s, if scroll { layer.bounds() } else { local });
                 let path = clip_outline(clip, local.size);
-                if shown && crate::interaction::transitions(nsh_core::TransitionProps::CLIP_PATH) {
+                s.setFillRule(clip_fill_rule(clip));
+                if animates && crate::interaction::transitions(nsh_core::TransitionProps::CLIP_PATH)
+                {
                     crate::interaction::animate_geometry(&s, ns_string!("path"), || {
                         s.setPath(Some(&path));
                     });
@@ -910,9 +933,13 @@ impl Visual {
                     s.removeAnimationForKey(ns_string!("path"));
                     s.setPath(Some(&path));
                 }
+                self.clip_shape = Some(clip.clone());
                 Some(s)
             }
-            None => self.clip.take().and(None),
+            None => {
+                self.clip_shape = None;
+                self.clip.take().and(None)
+            }
         };
         let top: Option<&CALayer> = match (&shape, &gradient) {
             (Some(shape), gradient) => {

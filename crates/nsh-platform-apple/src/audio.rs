@@ -739,6 +739,8 @@ struct Player {
     /// A play waits for the load.
     wants_play: Cell<bool>,
     playing: Cell<bool>,
+    /// The system paused it while it played ([`Self::follow`]).
+    held: Cell<bool>,
 }
 
 impl Player {
@@ -763,6 +765,7 @@ impl Player {
             buffering: Cell::new(false),
             wants_play: Cell::new(false),
             playing: Cell::new(false),
+            held: Cell::new(false),
         });
         if player.url.is_none() {
             player.fail(
@@ -864,8 +867,8 @@ impl Player {
         }
     }
 
-    /// Reports the load (once), a failure (once) and buffering changes;
-    /// starts a play that waited for the load.
+    /// Reports the load (once), a failure (once), buffering changes and the
+    /// system's pauses; starts a play that waited for the load.
     fn check(&self) {
         let Some(player) = self.player.borrow().clone() else {
             return;
@@ -898,6 +901,11 @@ impl Player {
                     self.start(&player);
                 }
             }
+            // Before the buffering: one that plays on may wait for data, which
+            // counts only while it plays.
+            if let Some(event) = self.follow(&player) {
+                self.report(event);
+            }
             // AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate.
             let control: isize = msg_send![&player, timeControlStatus];
             let waiting = control == 1;
@@ -907,10 +915,51 @@ impl Player {
         }
     }
 
+    /// What the system did to the player by itself since the last look: it
+    /// pauses it when the headphones are unplugged or a call comes in, and
+    /// may play it on after the call. The periodic observer runs at both.
+    fn follow(&self, player: &AnyObject) -> Option<AudioEvent> {
+        // SAFETY: AVPlayer getters.
+        let (control, rate, now): (isize, f32, CMTime) = unsafe {
+            (
+                msg_send![player, timeControlStatus],
+                msg_send![player, rate],
+                msg_send![player, currentTime],
+            )
+        };
+        // Paused, and asked for no rate: a loop that starts over is paused
+        // for a moment too, with its rate. At the end, `ended` reports.
+        if self.playing.get() && control == 0 && rate == 0.0 {
+            let ended = self
+                .duration()
+                .zip(now.duration())
+                .is_some_and(|(duration, now)| now >= duration);
+            if ended {
+                return None;
+            }
+            self.playing.set(false);
+            self.held.set(true);
+            return Some(AudioEvent::Paused);
+        }
+        if self.held.get() && rate != 0.0 {
+            self.held.set(false);
+            self.playing.set(true);
+            // The system's rate is the one from before its pause.
+            let asked = self.settings.get().rate;
+            if rate != asked {
+                // SAFETY: AVPlayer's documented API.
+                let _: () = unsafe { msg_send![player, setRate: asked] };
+            }
+            return Some(AudioEvent::Playing);
+        }
+        None
+    }
+
     fn start(&self, player: &AnyObject) {
         let rate = self.settings.get().rate;
         // SAFETY: AVPlayer's documented API.
         let _: () = unsafe { msg_send![player, playImmediatelyAtRate: rate] };
+        self.held.set(false);
         self.playing.set(true);
         self.report(AudioEvent::Playing);
     }
@@ -971,6 +1020,7 @@ impl Player {
             }
             AudioCommand::Pause { .. } => {
                 self.wants_play.set(false);
+                self.held.set(false);
                 if let Some(player) = &*self.player.borrow() {
                     // SAFETY: AVPlayer's documented API.
                     let _: () = unsafe { msg_send![player, pause] };
@@ -1028,6 +1078,7 @@ impl Player {
             // SAFETY: AVPlayer's documented API.
             let _: () = unsafe { msg_send![&player, pause] };
         }
+        self.held.set(false);
         self.playing.set(false);
     }
 }
@@ -1248,6 +1299,71 @@ mod tests {
         assert_eq!(state.voices[0].sound, Some(2));
         assert!(state.voices[1..].iter().all(|v| v.sound == Some(1)));
         assert!(state.idle_since.is_none());
+    }
+
+    /// The system pauses a player by itself (headphones unplugged, a call):
+    /// its state follows, and follows again when the system plays it on.
+    #[test]
+    fn a_pause_by_the_system_is_reported() {
+        struct NoSink;
+        impl nsh_engine::MountSink for NoSink {
+            fn submit(&self, _batch: nsh_core::MountBatch) {}
+        }
+
+        #[nsh_core::prelude::component]
+        fn Empty() -> impl nsh_core::prelude::IntoElement {
+            nsh_core::prelude::view()
+        }
+
+        assert!(av_foundation());
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(nsh_engine::App::Rust(nsh_engine::Root::of::<Empty>())),
+            || nsh_core::ApproxTextEngine,
+            NoSink,
+        )
+        .expect("engine starts");
+        let mut settings = PlayerSettings::default();
+        settings.volume = 0.0;
+        let player = Player::new(1, "file:///none.wav", settings, None, engine.control());
+        // Never on the main thread here, so without the observers and the
+        // load, which `Player::player` adds; and with nothing to load, whose
+        // failure would reset the rate. The calls below are the system's.
+        let cls = class(c"AVPlayer").expect("AVFoundation is loaded");
+        // SAFETY: AVPlayer's documented API.
+        let av: Retained<AnyObject> = unsafe {
+            let alloc: Allocated<AnyObject> = msg_send![cls, alloc];
+            msg_send![alloc, init]
+        };
+        let pause = || {
+            // SAFETY: as above.
+            let _: () = unsafe { msg_send![&av, pause] };
+        };
+        let play = || {
+            // SAFETY: as above.
+            let _: () = unsafe { msg_send![&av, playImmediatelyAtRate: 1.0f32] };
+        };
+        *player.player.borrow_mut() = Some(av.clone());
+
+        player.start(&av);
+        assert_eq!(player.follow(&av), None);
+        pause();
+        assert_eq!(player.follow(&av), Some(AudioEvent::Paused));
+        assert_eq!(player.follow(&av), None, "once");
+        // A rate set meanwhile does not start it, and counts from then on.
+        settings.rate = 2.0;
+        player.apply(&AudioCommand::Set { id: 1, settings });
+        assert_eq!(player.follow(&av), None);
+        play();
+        assert_eq!(player.follow(&av), Some(AudioEvent::Playing));
+        // SAFETY: as above.
+        let rate: f32 = unsafe { msg_send![&av, rate] };
+        assert_eq!(rate, 2.0);
+        assert_eq!(player.follow(&av), None, "once");
+
+        // The app's own pause is reported by `apply`, and stays.
+        player.apply(&AudioCommand::Pause { id: 1 });
+        assert_eq!(player.follow(&av), None);
+        assert!(!player.held.get());
     }
 
     #[cfg(target_os = "macos")]

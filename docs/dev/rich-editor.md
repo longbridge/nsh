@@ -42,6 +42,9 @@ paragraph or before a soft break, it encodes the last space or tab so Markdown k
 does not turn the soft break into a hard break. These rules also apply to copied inline content.
 Explicit hard breaks and code keep their usual Markdown forms.
 
+Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
+space or tab at each end as `&#32;` or `&#9;`. This keeps the whitespace in both ATX and setext headings.
+
 ## Documents defined by the schema
 
 The kernel knows no node or mark by name. A document's types, their content (`"paragraph+"`, `"inline*"`,
@@ -443,6 +446,12 @@ table's frame, a cell's frame, or the frame or inset of a box around it changes 
 document's tables in order, and `Tree::table_holders` those in each other box), and the selection's table
 (a memo of its block) wakes only the two tables a change of it concerns. The drop line is a region of its own too
 (`drop_line`).
+
+The controls are in a layer of their own over the content box, out of the document's flow. In a scroll view that culls
+its content, an `each` makes its rows past the 32nd later, and the core sizes their placeholders as the views in the
+flow beside them: beside the document's wrapper, every table past the 32nd added the document's whole height to the
+scroll range. The layer also holds an empty view placed absolutely, so the core asks for those rows at once
+(`Core::size_placeholders`), also when no table has controls yet (no resize handles, or the caret elsewhere).
 
 Each drawn table is memoized once per table node change (`Rv::track_table` -> `TableMemo` / `TableData` in
 `view/table.rs`, unified under the table block id for both plain tables and `editable_content_slot` node views).

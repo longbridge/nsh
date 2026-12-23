@@ -942,6 +942,233 @@ fn a_search_finds_its_matches_and_replace_all_replaces_them() {
 }
 
 #[derive(Clone, PartialEq, Props)]
+struct RegexSearchProps {
+    text: String,
+    query: String,
+}
+
+#[component]
+fn RegexSearchHarness(props: RegexSearchProps) -> impl IntoElement {
+    let selections = signal(String::from("0:0"));
+    let matches = signal(String::from("-"));
+    let search = signal(None::<EditorSearch>);
+    let ed = component_ref::<Editor>();
+    let api = move |f: &dyn Fn(&EditorApi)| {
+        if let Some(api) = ed.api::<EditorApi>() {
+            f(&api);
+        }
+    };
+    let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || api(&*f))
+    };
+    let query = props.query;
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                editor()
+                    .default_value(props.text)
+                    .search(move || search.get())
+                    .on_selection_change(move |all: &Vec<EditorSelection>| {
+                        selections.set(selections_text(all));
+                    })
+                    .on_search_change(move |r: &EditorSearchResult| {
+                        let current = r.current.map_or("-".to_string(), |c| c.to_string());
+                        matches.set(format!("{} {current}", r.count));
+                    })
+                    .component_ref(&ed)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Sel {}", selections.get())))
+        .child(text(move || format!("Matches {}", matches.get())))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("search")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            let mut s = EditorSearch::new(query.clone());
+                            s.regex = true;
+                            search.set(Some(s));
+                        }),
+                )
+                .child(button(
+                    "find-next",
+                    Box::new(|a| a.run(EditorCommand::FindNext)),
+                ))
+                .child(button(
+                    "find-prev",
+                    Box::new(|a| a.run(EditorCommand::FindPrevious)),
+                )),
+        )
+}
+
+fn start_regex_search(text: &str, query: &str) -> Headless {
+    let props = RegexSearchProps {
+        text: text.into(),
+        query: query.into(),
+    };
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<RegexSearchHarness>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Matches 0 -").unwrap();
+    app
+}
+
+#[test]
+fn find_next_and_previous_step_through_zero_length_regex_matches() {
+    let mut app = start_regex_search("one\ntwo\nthree", "^");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 0");
+    see(&mut app, "Sel 0:0");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 1", "Sel 1:0"),
+        ("Matches 3 2", "Sel 2:0"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 2:0"),
+        ("Matches 3 1", "Sel 1:0"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    let mut app = start_regex_search("one\ntwo\nthree", "$");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 -");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 0", "Sel 0:3"),
+        ("Matches 3 1", "Sel 1:3"),
+        ("Matches 3 2", "Sel 2:5"),
+        ("Matches 3 0", "Sel 0:3"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 2:5"),
+        ("Matches 3 1", "Sel 1:3"),
+        ("Matches 3 0", "Sel 0:3"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    let mut app = start_regex_search("一\n二三\n四五六", "^");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 0");
+    see(&mut app, "Sel 0:0");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 1", "Sel 1:0"),
+        ("Matches 3 2", "Sel 2:0"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 2:0"),
+        ("Matches 3 1", "Sel 1:0"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    let mut app = start_regex_search("一\n二三\n四五六", "$");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 -");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 0", "Sel 0:1"),
+        ("Matches 3 1", "Sel 1:2"),
+        ("Matches 3 2", "Sel 2:3"),
+        ("Matches 3 0", "Sel 0:1"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 2:3"),
+        ("Matches 3 1", "Sel 1:2"),
+        ("Matches 3 0", "Sel 0:1"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    // Consecutive multibyte zero-length matches on one Chinese line.
+    let mut app = start_regex_search("中文", "x*");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 0");
+    see(&mut app, "Sel 0:0");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 1", "Sel 0:1"),
+        ("Matches 3 2", "Sel 0:2"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 0:2"),
+        ("Matches 3 1", "Sel 0:1"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    // Mixed non-empty and zero-length matches.
+    let mut app = start_regex_search("aab", "a*");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    for (expected_matches, expected_sel) in [
+        ("Matches 2 0", "Sel 0:0-0:2"),
+        ("Matches 2 1", "Sel 0:3"),
+        ("Matches 2 0", "Sel 0:0-0:2"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in
+        [("Matches 2 1", "Sel 0:3"), ("Matches 2 0", "Sel 0:0-0:2")]
+    {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
 struct ReplaceProps {
     text: String,
     query: String,
@@ -3053,6 +3280,53 @@ fn a_new_text_restores_the_same_line_at_the_top_and_the_same_folds() {
             .any(|t| t.trim().starts_with("beta 60"))
     );
     assert!(app.screen().texts().iter().all(|t| t.trim() != "beta 61"));
+}
+
+#[component]
+fn RestoreValueAfterRefCall() -> impl IntoElement {
+    let value = signal(SharedString::from("original text"));
+    let presses = signal(0);
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            editor()
+                .component_ref(&ed)
+                .value(move || value.get())
+                .h(px(120.0)),
+        )
+        .child(
+            view()
+                .test_id("restore-value")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || {
+                    let api = ed.api::<EditorApi>().expect("mounted editor");
+                    value.set("temporary text".into());
+                    api.set_folds(Vec::new());
+                    value.set("original text".into());
+                    presses.update(|count| *count += 1);
+                }),
+        )
+        .child(text(move || format!("Presses: {}", presses.get())))
+}
+
+#[test]
+fn a_value_set_back_after_a_ref_call_in_the_same_turn_is_displayed() {
+    let mut app = start_sized::<RestoreValueAfterRefCall>((), 400.0, 400.0);
+    app.wait_for("id:restore-value").unwrap();
+    for count in 1..=2 {
+        app.press("id:restore-value").unwrap();
+        let marker = format!("Presses: {count}");
+        app.wait_until(&marker, Duration::from_secs(5), |s| {
+            s.texts().iter().any(|text| text.trim() == marker)
+        })
+        .unwrap();
+        let texts = app.screen().texts();
+        assert!(
+            texts.iter().any(|text| text.trim() == "original text"),
+            "expected original text after press {count}, got {texts:?}"
+        );
+    }
 }
 
 /// A reveal the app asks for after the editor is rendered is the last

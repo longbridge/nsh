@@ -168,9 +168,17 @@ pass between them.
 
 - **Rendering never waits for the GPU.** Frames are read back asynchronously; a slow GPU drops frames instead of
   stalling the main thread.
+- **Frames on a window (Android).** A view with a `TextureView` renders to its window (`show_on_window`) instead of
+  reading pixels back, and a driver spends milliseconds acquiring, submitting and presenting those frames. So
+  `ShaderView::render` only hands the pipeline, the bindings and the writes over (`FrameTarget::window_frame`), and
+  `Renderer::present_frames`, called once a tick has rendered its views, sends them to one thread
+  (`nsh-shader-present`), which draws all of them in one submission and presents each. A view has one frame on its way
+  at most: the next waits for a later tick, and so does configuring the window for a new size. A window that had no
+  texture is rendered again, `collect` (and the view's first frame) follows the present, and letting go of a window
+  waits for the frame being presented. GPU views present from their own render thread, as before.
 - **A frame's writes.** The built-ins (32 bytes) go inline with the frame and the uniforms as bytes it shares
   (`frames::Writes`), written into their buffers just before its commands, on whichever thread submits it (Apple's
-  submitting thread), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
+  submitting thread, Android's presenting one), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
   again in place once no frame on its way holds them and shares them while they stay the same, and an animated slot
   compares only the words it writes: an animated frame's writes allocate nothing as a rule.
 - **Memory.** The device asks for wgpu's `MemoryUsage` hints: on Direct3D 12 and Vulkan its allocator takes blocks of
@@ -439,7 +447,8 @@ everywhere:
 - **It replaces `animation`.** A page or dialog with a shader comes and goes through it whatever its `animation`
   says, `"none"` included. `animation` is what runs where the shader does not: without a GPU device, with a source
   that did not compile (the core sends `shader: None`), or where the platform cannot take the pictures or put the
-  frames over the change. Such a change takes the page's or the dialog's own motion, at once for `"none"`, never
+  frames over the change. Such a change takes the page's or the dialog's own motion, at once for `"none"` (and for a
+  page's `"default"` on desktop), never
   another motion for the shader's duration. So does a change none of whose frames came back by the time it was to
   end (a slow GPU, a program compiled at its first frame): it takes its own motion from there instead of cutting to
   its end.

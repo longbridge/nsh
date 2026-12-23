@@ -56,7 +56,7 @@ export function listboxPopupStarting(): ViewStyle | undefined {
  * row's content once per item and the highlight moves without drawing.
  */
 export const optionClass =
-  "group rounded-[7px] border border-transparent transition-colors duration-100 motion-reduce:transition-none focus:border-brand/30 focus:bg-brand-tint active:opacity-70 disabled:opacity-50";
+  "group rounded-[7px] border border-transparent transition-colors duration-100 motion-reduce:transition-none focus:bg-accent active:opacity-70 disabled:opacity-50";
 
 /**
  * What a select's or combobox's list takes besides its items (spread it):
@@ -89,9 +89,9 @@ export function Chevron(props: { open: boolean; hidden?: boolean }) {
   return (
     <View
       class="transition-transform duration-150 motion-reduce:transition-none"
-      style={{ display: props.hidden ? "none" : "flex", marginHorizontal: -controlSize.check / 4, transform: [{ rotate: props.open ? "-90deg" : "90deg" }] }}
+      style={{ display: props.hidden ? "none" : "flex", marginHorizontal: -controlSize.check / 4, transform: [{ rotate: props.open ? "180deg" : "0deg" }] }}
     >
-      <Icon name="chevron" size={controlSize.check} tint={colors.muted} />
+      <Icon name="chevron-down" size={controlSize.check} tint={colors.muted} />
     </View>
   );
 }
@@ -141,14 +141,14 @@ export function pickerLook(o?: PickerLookOptions) {
         alignItems: "center",
         gap: 8,
         height: controlSize.line,
-        // Room for the list's rows, which are as wide as the trigger.
+        // Room for the list's rows, which are at least as wide as the trigger.
         minWidth: pointer ? 180 : undefined,
         // With a pointer its title truncates before a row's label is squeezed.
         flexShrink: pointer ? 1 : undefined,
-        paddingLeft: 10,
+        paddingStart: 10,
         // Room for the clear button, which goes over the trigger's end in place of the chevron. In the terminal the
         // select's own marks go over the end, each in a slot of three Cells: ` ▾ `, or ` ×  ▾ `.
-        paddingRight: terminal ? (clearable ? 6 : 3) * TERMINAL_COLUMN : clearable ? clearInset + controlSize.clear + 8 : 10,
+        paddingEnd: terminal ? (clearable ? 6 : 3) * TERMINAL_COLUMN : clearable ? clearInset + controlSize.clear + 8 : 10,
         borderRadius: radius.control,
         borderWidth: 1,
         ...(o?.kind === "outline" ? { backgroundColor: colors.raised, ...finish.raised } : { backgroundColor: colors.field, ...finish.field }),
@@ -264,7 +264,7 @@ export function clearButtonLook(o?: ClearButtonOptions) {
     clearButtonStyle: terminal
       ? undefined
       : o?.over
-        ? { position: "absolute" as const, top: (controlSize.line - controlSize.clear) / 2, right: clearInset, width: controlSize.clear, height: controlSize.clear }
+        ? { position: "absolute" as const, top: (controlSize.line - controlSize.clear) / 2, end: clearInset, width: controlSize.clear, height: controlSize.clear }
         : { width: controlSize.clear, height: controlSize.clear },
     get clearButton() {
       return terminal ? <Text style={{ color: colors.muted }}>×</Text> : <Icon name="close" size={controlSize.clear - 6} tint={colors.muted} />;
@@ -312,7 +312,7 @@ export function OptionRow(props: { item: SelectEntry; note?: string; lead?: JSX.
       {/* A list whose rows are never chosen (a command list) keeps no room for the check: its notes end at the row's inset, as shadcn's `CommandShortcut`. */}
       <If when={props.check ?? true}>
         <View class="opacity-0 group-selected:opacity-100" style={{ width: 16, alignItems: "center" }}>
-          <Icon name="check" size={14} tint={colors.accent} />
+          <Icon name="check" size={14} tint={colors.text} />
         </View>
       </If>
     </View>
@@ -392,8 +392,8 @@ export function comboboxLook(open: Live<boolean>, o?: ComboboxLookOptions) {
         // Narrower in a narrow window, beside a row's label (`RowLabel` keeps its own least width).
         ...(pointer && !narrowWindow() ? { width: 260, flexShrink: 1, minWidth: 160 } : { alignSelf: "stretch" }),
         minHeight: controlSize.line,
-        paddingLeft: 10,
-        paddingRight: 4,
+        paddingStart: 10,
+        paddingEnd: 4,
         borderRadius: radius.control,
         borderWidth: 1,
         backgroundColor: colors.field,
@@ -585,7 +585,7 @@ export function CalendarItem(props: CalendarItemProps) {
           <View
             class={
               `${props.item.today ? quietFill : "group-disabled:bg-transparent"} transition-colors duration-100 motion-reduce:transition-none ` +
-              `group-hover:${quietFill} group-aria-selected:bg-primary group-data-range-middle:bg-transparent group-data-range-preview-middle:bg-transparent border border-transparent group-focus-visible:border-brand/30 group-focus-visible:bg-brand-tint group-aria-selected:group-focus-visible:bg-primary group-data-range-middle:group-focus-visible:bg-brand-tint group-data-range-preview-middle:group-focus-visible:bg-brand-tint`
+              `group-hover:${quietFill} group-aria-selected:bg-primary group-data-range-middle:bg-transparent group-data-range-preview-middle:bg-transparent border border-transparent group-focus-visible:border-brand/30 group-focus-visible:bg-accent group-aria-selected:group-focus-visible:bg-primary group-data-range-middle:group-focus-visible:bg-accent group-data-range-preview-middle:group-focus-visible:bg-accent`
             }
             style={{ width: cell, height: cell, borderRadius: cellRadius(), alignItems: "center", justifyContent: "center" }}
           >
@@ -641,11 +641,11 @@ export const calendarLook = {
   timeFieldClass,
   content: terminal ? { flexDirection: "row" as const, gap: 10 } : pointer ? { flexDirection: "row" as const, gap: 6 } : { gap: 12 },
   get presets(): ViewStyle {
-    if (terminal) return { gap: 2, minWidth: 110, paddingRight: 10, borderRightWidth: 1, borderColor: colors.border };
+    if (terminal) return { gap: 2, minWidth: 110, paddingEnd: 10, borderEndWidth: 1, borderColor: colors.border };
     // With a pointer a column of small ghost buttons beside the calendar, its first level with the header, parted
     // from the calendar by a hairline that holds in dark too.
     return pointer
-      ? { gap: 2, paddingTop: 8, paddingRight: 8, borderRightWidth: 1, borderColor: alpha(colors.text, 0.1) }
+      ? { gap: 2, paddingTop: 8, paddingEnd: 8, borderEndWidth: 1, borderColor: alpha(colors.text, 0.1) }
       : { flexDirection: "row", flexWrap: "wrap", gap: 6 };
   },
   get preset() {

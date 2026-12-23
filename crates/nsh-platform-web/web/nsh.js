@@ -131,8 +131,8 @@ function withinView(el, e) {
 const CARET_STYLE = [
   "direction", "boxSizing", "width", "height", "borderTopWidth", "borderRightWidth", "borderBottomWidth",
   "borderLeftWidth", "borderStyle", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "fontStyle",
-  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings", "textAlign",
-  "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
+  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings",
+  "fontVariationSettings", "textAlign", "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
 ];
 /** `accessibilityRole`s whose ARIA role has another name; others are the same. */
 const ARIA_ROLES = {
@@ -185,6 +185,11 @@ const PAN_SLOP = 6;
 /** Euclidean distance (points) a pointer moves before a press or auxiliary
  * click is cancelled (`nsh-core`'s `input::PRESS_SLOP`). */
 const PRESS_SLOP = 10;
+/** How far apart (points) a finger may go down for two taps to be
+ * consecutive (`nsh-core`'s `input::TAP_SLOP`), and how quickly after the
+ * last one a press counts on (ms). */
+const TAP_SLOP = 24;
+const DOUBLE_CLICK_MS = 500;
 /** One Ctrl + wheel notch's scale and size in points (`ZOOM_STEP` and
  * `ZOOM_NOTCH` of `crates/nsh-core/src/input.rs`: three lines of 16). */
 const ZOOM_STEP = 1.1;
@@ -475,6 +480,12 @@ const KEYFRAMES = `
 :where(.nsh-box-none > *) { pointer-events: auto; }
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
+/* A view that can show nothing and take nothing (\`updateAsleep\`). Its clip leaves nothing of it in sight, so the
+   browser skips its content's style, layout and paint, as it does off screen. \`auto\` rather than \`hidden\`: the content
+   can still take the focus, which has the browser draw it for as long as it holds it. On the view alone: Chromium checks
+   each element that has it against the viewport every frame, so a long list's rows would cost more than they save. Not
+   on a scroll view, which draws as before: skipped, Chromium has it report offset 0. */
+.nsh-asleep:not(.nsh-scroll) { clip-path: inset(100%) !important; content-visibility: auto; }
 .nsh-clip { overflow: clip; }
 /* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
 .nsh-move-clip.nsh-move-clip { overflow: clip; }
@@ -489,8 +500,13 @@ const KEYFRAMES = `
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
 .nsh-track > .nsh-v { position: sticky; margin-right: auto; }
+/* A scroll view's border stays on its edges as the content scrolls. It is the only box there with a height in the
+   flow, the viewport's, so it adds nothing to scroll. */
+.nsh-scroll > .nsh-border { position: sticky; box-sizing: border-box; width: 100%; height: 100%; }
 /* A list with sticky cells keeps their z-index to itself: above its other cells, never over the views after it. */
 .nsh-sticky { isolation: isolate; }
+/* Its border is over its sticky cells and a pinned bar too: after them, at the bar's z-index (op_sticky). */
+.nsh-sticky > .nsh-border { z-index: 6; }
 .nsh-fill { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; }
 img.nsh-fill { pointer-events: none; }
 .nsh-shader { pointer-events: none; border-radius: inherit; }
@@ -1153,6 +1169,20 @@ function restoreTransform(el) {
   if (el.style.transform !== base) el.style.transform = base;
 }
 
+/** When a change of `prop` under the transitions of rule `style` has
+ * ended (ms after it): 0 when it does not transition. */
+function transitionEnd(style, prop) {
+  const props = (style.transitionProperty || "").split(",").map((p) => p.trim());
+  const i = props.findIndex((p) => p === prop || p === "all");
+  if (i < 0) return 0;
+  const ms = (list) => {
+    const all = (list || "0s").split(",");
+    const v = all[i % all.length].trim();
+    return (parseFloat(v) || 0) * (v.endsWith("ms") ? 1 : 1000);
+  };
+  return Math.max(0, ms(style.transitionDuration) + ms(style.transitionDelay));
+}
+
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
@@ -1465,6 +1495,14 @@ function ensureMeasureBox() {
   return true;
 }
 
+/** Sets a run's OpenType features and variable font axes (`FontSettings::css`), after `font`, which resets them. */
+function setFontSettings(style, settings) {
+  if (settings === "normal") return;
+  const [features, variations = "normal"] = settings.split(";");
+  style.fontFeatureSettings = features;
+  style.fontVariationSettings = variations;
+}
+
 /**
  * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
  * (`normal`, `tabular-nums`, ...), measured on a hidden span with a run's
@@ -1479,7 +1517,7 @@ function measureDrawnText(font, numeric, text, features = "normal") {
     measureSpan.style.letterSpacing = "normal";
     measureSpan.style.font = font;
     measureSpan.style.fontVariantNumeric = numeric;
-    if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
+    setFontSettings(measureSpan.style, features);
     measureSpanFont = font;
     measureSpanNumeric = numeric;
     measureSpanFeatures = features;
@@ -1510,7 +1548,7 @@ function measureDrawnBatch(styles, texts, styleIndices, out) {
       + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
     group.style.font = font;
     group.style.fontVariantNumeric = numeric;
-    if (features !== "normal") group.style.fontFeatureSettings = features;
+    setFontSettings(group.style, features);
     groups[s] = group;
     frags[s] = document.createDocumentFragment();
   }
@@ -3534,6 +3572,7 @@ class Player {
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
+    if (this.woken) this.endOldTransitions(batch);
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -4025,6 +4064,7 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     this.cancelAuxIn(el);
+    this.cancelImeIn(el);
     this.hideHosted(el);
     if (el._kind === "modal") {
       this.goneModals?.delete(el);
@@ -4096,6 +4136,7 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     this.cancelAuxIn(el);
+    this.cancelImeIn(el);
     this.views.delete(id);
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
@@ -4266,6 +4307,7 @@ class Player {
     }
     el._styledIn = this.batchCount;
     swapClass(el, "_class", name);
+    this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
@@ -4420,6 +4462,7 @@ class Player {
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
     if (shown === value) return;
     el._animation[prop] = value;
+    if (prop === "opacity") this.updateAsleep(el);
     if (prop === "border-color") {
       // Borders are drawn by an overlay.
       if (el._border) el._border.style.borderColor = value;
@@ -4737,10 +4780,149 @@ class Player {
     // platforms. A long press still makes a button (`updateAria`).
     el._pressable = el._events.has("onPress");
     el._button = el._pressable || el._events.has("onLongPress");
+    this.updateTextInput(el);
     this.updateFocusable(el);
     this.updateTouchAction(el);
     if (el._kind === "scroll" && el._events.has("onRefresh")) this.installPull(el);
     if (!el._mouseEvents && MOUSE_EVENTS.some((e) => el._events.has(e))) this.installMouse(el);
+  }
+
+  /**
+   * A view that listens with `onTextInput` (not an `Input`): while focused,
+   * an invisible `<input>` proxy anchored at its top-left corner holds DOM
+   * focus so the browser's IME composes and places its candidate window
+   * there without touching the view's own child DOM.
+   */
+  updateTextInput(el) {
+    const listens = el._kind !== "input" && !el._field && !!el._events?.has("onTextInput");
+    if (listens && !el._textInput) {
+      el._textInput = true;
+      if (document.activeElement === el) this.activateImeProxy(el);
+    } else if (!listens && el._textInput) {
+      el._textInput = false;
+      this.deactivateImeProxy(el, true);
+    }
+  }
+
+  activateImeProxy(el) {
+    if (!el._textInput || !el.isConnected) return;
+    let proxy = el._imeProxy;
+    if (!proxy) {
+      proxy = document.createElement("input");
+      proxy.type = "text";
+      proxy.className = "nsh-ime-proxy";
+      proxy.tabIndex = -1;
+      proxy.setAttribute("aria-hidden", "true");
+      proxy.autocomplete = "off";
+      proxy.setAttribute("autocorrect", "off");
+      proxy.setAttribute("autocapitalize", "off");
+      proxy.spellcheck = false;
+      proxy.style.cssText =
+        "position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;border:0;padding:0;margin:0;overflow:hidden;font-size:16px;";
+      proxy._imeOwner = el;
+      proxy._composing = false;
+      proxy._compText = "";
+      proxy.addEventListener("compositionstart", (e) => {
+        if (!el._textInput) return;
+        proxy._composing = true;
+        proxy._compText = e.data ?? "";
+        this.textInputComposition(el, true, proxy._compText);
+      });
+      proxy.addEventListener("compositionupdate", (e) => {
+        if (!proxy._composing) return;
+        const text = e.data ?? "";
+        if (text === proxy._compText) return;
+        proxy._compText = text;
+        this.textInputComposition(el, true, text);
+      });
+      proxy.addEventListener("compositionend", (e) => {
+        if (!proxy._composing) return;
+        proxy._composing = false;
+        const text = e.data ?? proxy.value ?? "";
+        proxy._compText = "";
+        proxy.value = "";
+        if (text) this.event(el._id, "onTextInput", { text });
+        this.textInputComposition(el, false, "");
+      });
+      proxy.addEventListener("beforeinput", (e) => {
+        if (!el._textInput) return;
+        if (proxy._composing || composes(e)) return;
+        e.preventDefault();
+        if (e.inputType === "insertText" || e.inputType === "insertReplacementText") {
+          const text = e.data ?? "";
+          if (text) this.event(el._id, "onTextInput", { text });
+        }
+      });
+      proxy.addEventListener("input", () => {
+        if (!el._textInput || proxy._composing) return;
+        const text = proxy.value;
+        proxy.value = "";
+        if (text) this.event(el._id, "onTextInput", { text });
+      });
+      proxy.addEventListener("blur", () => {
+        if (proxy._imeDetaching) return;
+        this.cancelImeProxy(el, proxy);
+        this.setState(el, FOCUSED, false);
+        if (!el._keyFocus) return;
+        el._keyFocus = false;
+        this.event(el._id, "onBlur");
+      });
+      el._imeProxy = proxy;
+      el.appendChild(proxy);
+    } else if (proxy.parentNode !== el) {
+      el.appendChild(proxy);
+    }
+    if (document.activeElement === proxy) return;
+    el._imeRedirect = true;
+    try {
+      proxy.focus({ preventScroll: true });
+    } finally {
+      el._imeRedirect = false;
+    }
+  }
+
+  cancelImeProxy(el, proxy) {
+    if (!proxy || !proxy._composing) return;
+    proxy._composing = false;
+    proxy._compText = "";
+    proxy.value = "";
+    this.textInputComposition(el, false, "");
+  }
+
+  deactivateImeProxy(el, restoreFocus) {
+    const proxy = el._imeProxy;
+    if (!proxy) return;
+    const hadFocus = document.activeElement === proxy;
+    this.cancelImeProxy(el, proxy);
+    proxy._imeDetaching = true;
+    try {
+      proxy.remove();
+      el._imeProxy = null;
+      if (restoreFocus && hadFocus && el.tabIndex === 0 && el.isConnected) {
+        el._imeRestoring = true;
+        try {
+          el.focus({ preventScroll: true });
+        } finally {
+          el._imeRestoring = false;
+        }
+      }
+    } finally {
+      proxy._imeDetaching = false;
+    }
+  }
+
+  cancelImeIn(el) {
+    if (el._imeProxy) this.deactivateImeProxy(el, false);
+    for (const proxy of el.querySelectorAll?.(".nsh-ime-proxy") ?? []) {
+      const owner = proxy._imeOwner;
+      if (owner) this.deactivateImeProxy(owner, false);
+    }
+  }
+
+  textInputComposition(el, composing, text) {
+    if (el._events?.has("onCompositionChange")) {
+      this.event(el._id, "onCompositionChange", { composing, text: composing ? text : "" });
+    }
   }
 
   /**
@@ -4858,6 +5040,7 @@ class Player {
     else delete el.dataset.testid;
     const pe = props.pointerEvents;
     el.classList.toggle("nsh-inert", pe === "none");
+    this.updateAsleep(el);
     el.classList.toggle("nsh-box-none", pe === "box-none");
     el.classList.toggle("nsh-area", !!props.selectableView);
     // `hitSlop`, as [top, right, bottom, left]: the box around the view `.nsh-slop` draws for the hit test.
@@ -5000,7 +5183,10 @@ class Player {
     else if (el.hasAttribute("tabindex")) el.removeAttribute("tabindex");
     // No longer a stop with the focus on it: it leaves, as on macOS (browsers
     // move it without a `blur`, which would leave `focus:` on).
-    if (!focusable && !el._a11yFocus && document.activeElement === el) el.blur();
+    if (!focusable && !el._a11yFocus) {
+      if (el._imeProxy && document.activeElement === el._imeProxy) el._imeProxy.blur();
+      else if (document.activeElement === el) el.blur();
+    }
     if (focusable && !el._focusListeners) this.installFocus(el);
     this.updateAria(el);
   }
@@ -5011,10 +5197,17 @@ class Player {
   installFocus(el) {
     el._focusListeners = true;
     el.addEventListener("focus", () => {
+      if (el._imeRestoring) return;
+      if (el._textInput) {
+        this.keyFocus(el);
+        this.activateImeProxy(el);
+        return;
+      }
       if (!el._focusCall && !el.matches(":focus-visible")) return;
       this.keyFocus(el);
     });
     el.addEventListener("blur", () => {
+      if (el._imeRedirect) return;
       this.setState(el, FOCUSED, false);
       if (!el._keyFocus) return;
       el._keyFocus = false;
@@ -5116,8 +5309,9 @@ class Player {
       (this.focusing ??= new Set()).add(el);
       return;
     }
-    if (document.activeElement === el) {
+    if (document.activeElement === el || (el._imeProxy && document.activeElement === el._imeProxy)) {
       if (!el._keyFocus) this.keyFocus(el);
+      if (el._textInput) this.activateImeProxy(el);
       return;
     }
     el._focusCall = true;
@@ -8931,9 +9125,12 @@ class Player {
   }
 
   /** How screen `screen` comes and goes: `{ duration, fade }`, or null
-   * for at once (the Linux backend's motion). */
+   * for at once. By default it slides on phones and tablets and changes at
+   * once in the desktop idiom, as on the desktops
+   * (`nsh_core::navigation::screen_motion`). */
   screenMotion(screen) {
-    const animation = screen?._screen?.animation ?? "default";
+    let animation = screen?._screen?.animation ?? "default";
+    if (animation === "default") animation = this.idiom === "desktop" ? "none" : "slide";
     if (animation === "none") return null;
     if (animation === "fade" || this.reduceMotion()) return { duration: FADE_MS, fade: true };
     return { duration: SLIDE_MS, fade: false };
@@ -8977,8 +9174,9 @@ class Player {
     }
     const motion = moved ? null : this.screenMotion(pushing ? top : old);
     if (!motion) {
-      // At once: the screen that leaves shows no more.
-      if (!pushing && old) old.style.visibility = "hidden";
+      // At once: the screen that leaves or is covered shows no more.
+      if (pushing) this.hideCovered(stack);
+      else if (old) old.style.visibility = "hidden";
       ended();
       return;
     }
@@ -9081,6 +9279,75 @@ class Player {
     if (!browser || !top || !this.modalGoing(top)) return top;
     const modals = [...this.root.children].filter((el) => el._kind === "modal" && !this.modalGoing(el));
     return modals[modals.length - 1] ?? null;
+  }
+
+  /**
+   * Puts view `el` to sleep while it can show nothing and take nothing:
+   * its style's opacity is 0, no animation writes its opacity, and it takes
+   * no pointer events (a page stacked under the shown one, a menu closed
+   * with `opacity-0 pointer-events-none`). Asleep (`.nsh-asleep`), its
+   * subtree costs the browser no style, layout or paint, so the animations
+   * and changes inside it are free while no one can see them; a page of a
+   * few such screens otherwise repaints all of them for each frame a spinner
+   * on one of them draws. The engine still lays it out (its frames are
+   * inline), its texts and labels stay in the DOM (Chromium leaves them out
+   * of the accessibility tree), and a view in it can take the focus, by a
+   * command or by Tab, and keep it. It falls asleep once its opacity
+   * transition has finished (`sleepAfterFade`), and wakes in the batch that
+   * shows it or makes it a target.
+   */
+  updateAsleep(el) {
+    const style = CLASSES.rules.get(el._class)?.style;
+    const asleep = style?.opacity === "0" && !el._animation?.opacity && el.classList.contains("nsh-inert");
+    if (asleep === !!el._asleep) return;
+    el._asleep = asleep;
+    if (!asleep) {
+      if (el.classList.contains("nsh-asleep")) (this.woken ??= []).push(el);
+      el.classList.remove("nsh-asleep");
+    } else if (!transitionEnd(style, "opacity")) el.classList.add("nsh-asleep");
+    else queueMicrotask(() => this.sleepAfterFade(el._id));
+  }
+
+  /**
+   * Puts view `id` to sleep once the opacity transition its style started
+   * has finished: the browser's own end of it, so a clock that holds the
+   * page's animations (a frame capture, a paused test clock) holds this too.
+   * Run after the batch that styled it, so the browser takes in the batch's
+   * styles once. Looked up by id: `retag` may have replaced the element.
+   */
+  sleepAfterFade(id) {
+    const el = this.views.get(id);
+    if (!el?._asleep) return;
+    const fade = el.isConnected ? el.getAnimations?.().find((a) => a.transitionProperty === "opacity") : null;
+    if (!fade || fade.playState === "finished") {
+      el.classList.add("nsh-asleep");
+      return;
+    }
+    // Cancelled (restyled meanwhile): asleep still, it waits for the next one.
+    fade.finished.then(
+      () => this.sleepAfterFade(id),
+      () => this.sleepAfterFade(id),
+    );
+  }
+
+  /**
+   * Ends the transitions of what changed in the views `batch` woke while
+   * they slept. The browser takes in those styles only now, and would run
+   * their transitions in sight, long after the change. What the batch itself
+   * changed still transitions.
+   */
+  endOldTransitions(batch) {
+    const changed = new Set(batch.map((item) => item[1]));
+    for (const el of this.woken) {
+      for (const a of el.getAnimations?.({ subtree: true }) ?? []) {
+        if (!a.transitionProperty || !a.pending) continue;
+        const target = a.effect.target;
+        // The view's own `clip-path` comes back from the one that hid its content.
+        const own = target === el && a.transitionProperty === "clip-path";
+        if (own || !changed.has(target.closest(".nsh-v")?._id)) a.finish();
+      }
+    }
+    this.woken = null;
   }
 
   /** `back`, for an entry the browser went back over (`popState`). */
@@ -9969,15 +10236,17 @@ class Player {
     this.event(ROOT_ID, "onUrlScheme", payload);
   }
 
+  /** Hides the screens of `stack` under its top one. */
+  hideCovered(stack) {
+    clearTimeout(stack._hideTimer);
+    for (const screen of this.screensOf(stack).slice(0, -1)) screen.classList.add("nsh-hidden");
+  }
+
   stackChanged(stack, added) {
     const screens = this.screensOf(stack);
     clearTimeout(stack._hideTimer);
-    // The screen under the top one shows while the top one slides.
-    stack._hideTimer = setTimeout(() => {
-      screens.forEach((screen, i) => {
-        if (i < screens.length - 1 && screen.parentNode === stack) screen.classList.add("nsh-hidden");
-      });
-    }, 400);
+    // The screen under the top one shows while the top one moves.
+    stack._hideTimer = setTimeout(() => this.hideCovered(stack), 400);
     screens.forEach((screen, i) => {
       const top = i === screens.length - 1;
       screen.classList.toggle("nsh-hidden", !(top || i === screens.length - 2));
@@ -13027,6 +13296,7 @@ class Player {
       return this.topModal() ?? this.root;
     }
     if (!this.root.contains(focus)) return null;
+    if (focus._imeOwner) return focus._imeOwner;
     // An `Input`'s field lets the keys it does not use go on to its
     // ancestors: a function key, or Tab on a single-line field
     // (`nsh_core::keyboard::input_passes_key`).
@@ -13096,8 +13366,10 @@ class Player {
     // fixed when the key was dispatched.
     const path = e.composedPath();
     const focus = path.includes(this.root) ? path[0] : document.activeElement;
+    // A listening view composing: every key is the input method's.
+    if (focus?._imeOwner && (focus._composing || composes(e))) return;
     const inRoot = path.includes(this.root) || (focus && this.root.contains(focus));
-    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, .nsh-dialog-input, [contenteditable], iframe")
+    const editing = inRoot && (!!focus?._imeOwner || !!focus.isContentEditable || !!focus.closest(".nsh-field, .nsh-dialog-input, [contenteditable], iframe")
       || (this.inComponent(focus) && focus.matches("input, textarea, select")));
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
     // The control the focus is on, which Return and Space press (a stop
@@ -13128,6 +13400,13 @@ class Player {
       return;
     }
     if (e.defaultPrevented || composes(e)) return;
+    // A listening view's typing keys go to `onTextInput` (its hidden input
+    // proxy's `beforeinput`), not as raw keys, as a field's are.
+    if (
+      focus?._imeOwner &&
+      !e.ctrlKey && !e.altKey && !e.metaKey &&
+      (e.key?.length === 1 || e.key === "Dead")
+    ) return;
     // A key the focus hears as a raw transition goes to the core with the
     // browser's own logical key and DOM code, and its canonical
     // shortcut stroke for `captureKeys`; a mounted capture rule takes it
@@ -13333,6 +13612,8 @@ class Player {
     // (`nsh_key_event`), as a browser delivers the release to whatever has
     // the focus now.
     let captured = false;
+    const activeIme = document.activeElement?._imeOwner ? document.activeElement : null;
+    if (activeIme && (activeIme._composing || composes(e))) return;
     if (this.wasm && !e.isComposing && e.keyCode !== 229 && this.takesKeys()) {
       const keyView = this.keyFocusView(e);
       if (keyView && this.keyInterest(keyView)) captured = this.rawKey(keyView, false, e, keyCode(e));
@@ -14679,7 +14960,11 @@ class Player {
       sel.removeAllRanges();
     }
     const target = this.viewOf(e.target);
-    if (!target) return;
+    if (!target) {
+      // Beside every view: no tap to count on from (`tapCount`).
+      this.lastTap = null;
+      return;
+    }
     // A press anywhere on an input (its field or the padding around it).
     const field = target._field ?? null;
     const chain = this.ancestors(target);
@@ -14702,21 +14987,23 @@ class Player {
     const innerScrolls = (host) => (e.pointerType === "touch" && host
       ? chain.slice(0, chain.indexOf(host)).filter((v) => v._kind === "scroll")
       : null);
+    // A text field takes its own presses (the caret, a selection, the
+    // focus), on it or on the padding around it: its input hears them as
+    // a press when it listens, as on Linux and Windows, but no view
+    // around it does.
+    const press = field ? this.pickPress([target]) : link ? { press: link } : this.pickPress(chain);
+    const now = performance.now();
     const p = {
-      x, y, layer, startX: x, startY: y, t: performance.now(), vx: 0, vy: 0,
+      x, y, layer, startX: x, startY: y, startT: now, t: now, vx: 0, vy: 0,
       pointerType: e.pointerType,
       pressure: e.pressure, tiltX: e.tiltX || 0, tiltY: e.tiltY || 0,
       ...penButtons(e),
       touchPath: chain.filter((v) => v._events.has("onTouch")).map((v) => v._id),
-      // A text field takes its own presses (the caret, a selection, the
-      // focus), on it or on the padding around it: its input hears them as
-      // a press when it listens, as on Linux and Windows, but no view
-      // around it does.
-      ...(field ? this.pickPress([target]) : link ? { press: link } : this.pickPress(chain)),
+      ...press,
       field,
       // What presses report: the modifier keys at the press and its clicks.
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
-      clicks: e.pointerType === "mouse" ? this.clickCount(x, y) : 1,
+      clicks: e.pointerType === "touch" ? this.tapCount(press.press, x, y, now) : this.clickCount(x, y, now),
       pan,
       panScrolls: innerScrolls(pan),
       scroll: !selects && scrollView && e.pointerType !== "mouse" && this.zooms(scrollView) ? scrollView : null,
@@ -14800,7 +15087,10 @@ class Player {
     p.pressed = false;
     clearTimeout(p.longTimer);
     if (el._events.has("onPressOut")) this.event(el._id, "onPressOut", this.pressPayload(p));
-    if (!inside || p.long || !el._events.has("onPress")) return;
+    if (!inside || p.long) return;
+    // A finished tap: the finger's next press counts on from it.
+    if (p.pointerType === "touch") this.lastTap = { id: el._id, x: p.startX, y: p.startY, t: p.startT, n: p.clicks };
+    if (!el._events.has("onPress")) return;
     const payload = this.pressPayload(p);
     // Linux and Windows report a field's press after the focus it gives. A
     // click focuses it as it goes down; a touch only with the mouse events
@@ -14850,12 +15140,24 @@ class Player {
     };
   }
 
-  /** A mouse press's click count at `(x, y)` (root coordinates): 2 or 3
-   * when it follows the last one quickly and close by. */
-  clickCount(x, y) {
-    const now = performance.now();
+  /** The consecutive taps a finger's press of `el` at `(x, y)` (root
+   * coordinates) and `now` is, counted as on Linux and Windows
+   * (`nsh-core`'s `input::TapCounter`): one more than the last finished tap
+   * (`pressOut`) when that went down on the same view, quickly before and
+   * close by. Every press uses that tap up, one on nothing pressable (no
+   * `el`) too, so two fingers down together are no double tap. */
+  tapCount(el, x, y, now) {
+    const last = this.lastTap;
+    this.lastTap = null;
+    const follows = el && last?.id === el._id && now - last.t <= DOUBLE_CLICK_MS && Math.hypot(x - last.x, y - last.y) <= TAP_SLOP;
+    return follows ? last.n + 1 : 1;
+  }
+
+  /** A mouse's or a pen's click count at `(x, y)` (root coordinates) and
+   * `now`: 2 or 3 when it follows the last one quickly and close by. */
+  clickCount(x, y, now) {
     const last = this.lastClick;
-    const n = last && now - last.t <= 500 && Math.abs(x - last.x) <= 5 && Math.abs(y - last.y) <= 5 ? (last.n % 3) + 1 : 1;
+    const n = last && now - last.t <= DOUBLE_CLICK_MS && Math.abs(x - last.x) <= 5 && Math.abs(y - last.y) <= 5 ? (last.n % 3) + 1 : 1;
     this.lastClick = { t: now, x, y, n };
     return n;
   }

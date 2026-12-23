@@ -84,6 +84,11 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+    /// A multiline edit's layout has arrived, even if the box stayed the same size.
+    RevealCaret(NodeId, u32),
+    /// Texts painted again out of sparse atlases once the batches kept
+    /// quiet ([`crate::text::compact_rasters`]).
+    Moved(crate::text::Rasters),
 }
 
 /// A batch with `rasters` is about to wait behind `queued`: the batches
@@ -138,29 +143,16 @@ fn find(key: u64) -> Option<Rc<Surface>> {
     SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
 }
 
-/// Forwards batches from the engine thread to the main thread.
-struct Sink {
+/// Sends messages to the main thread, waking the surface with `key` once.
+#[derive(Clone)]
+struct Outbox {
     key: u64,
     tx: Sender<Message>,
     /// A wake-up is on its way: no need for another.
     pending: Arc<AtomicBool>,
-    /// A performance monitor measures: batches carry when they were sent.
-    perf: Arc<AtomicBool>,
-    /// The directory `import()` chunks load from ([`AppOptions::chunks`]).
-    chunks: Option<PathBuf>,
-    /// The backing scale of the surface's window (`f64` bits), which its
-    /// texts are painted at ([`Surface::raster_scale`]).
-    raster_scale: Arc<AtomicU64>,
-    /// Live node sizes and layouts remembered across batches so updated
-    /// texts without a new frame still paint off the main thread.
-    raster_state: Mutex<crate::text::RasterState>,
-    /// Latest main-thread scroll offsets (`(x, y)` in points; `NaN` when
-    /// zoomed or unknown) shared with `Surface` so `prerender` can skip
-    /// off-screen overscan texts without waiting for `MountItem` echoes.
-    raster_scrolls: Arc<Mutex<FxHashMap<NodeId, (f32, f32)>>>,
 }
 
-impl Sink {
+impl Outbox {
     fn send(&self, message: Message) {
         let _ = self.tx.send(message);
         if !self.pending.swap(true, Ordering::AcqRel) {
@@ -171,6 +163,99 @@ impl Sink {
                 }
             });
         }
+    }
+}
+
+/// Paints again, off the main thread, the texts that stay in sparse
+/// atlases once no batch came for a while ([`crate::text::compact_rasters`]):
+/// while batches come the engine thread moves them, but once the load
+/// stops a few texts on screen would hold whole atlases.
+#[derive(Clone)]
+struct Compaction {
+    outbox: Outbox,
+    raster_scale: Arc<AtomicU64>,
+    raster_state: Arc<Mutex<crate::text::RasterState>>,
+    /// Whether a look is due, so that one is at a time.
+    armed: Arc<AtomicBool>,
+}
+
+impl Compaction {
+    /// After a batch: looks once the batches keep quiet, if an atlas is
+    /// sparse.
+    fn batch(&self, state: &crate::text::RasterState) {
+        if let Some(delay) = state.compaction_due()
+            && !self.armed.swap(true, Ordering::SeqCst)
+        {
+            self.after(delay);
+        }
+    }
+
+    fn after(&self, delay: std::time::Duration) {
+        let when =
+            dispatch2::DispatchTime::NOW.time(delay.as_nanos().try_into().unwrap_or(i64::MAX));
+        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            dispatch2::DispatchQoS::Utility,
+        ));
+        let this = self.clone();
+        if queue.after(when, move || this.due()).is_err() {
+            // The next batch tries again.
+            self.armed.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Moves what is due, and looks again while there is more, or once
+    /// the batches keep quiet. The message leaves under the state's lock,
+    /// so it comes before any batch painted after it.
+    fn due(&self) {
+        let mut state = self
+            .raster_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        self.armed.store(false, Ordering::SeqCst);
+        let delay = match state.compaction_due() {
+            Some(delay) if delay.is_zero() => {
+                let scale = f64::from_bits(self.raster_scale.load(Ordering::Relaxed));
+                let rasters = crate::text::compact_rasters(scale, &mut state);
+                if rasters.is_empty() {
+                    return;
+                }
+                self.outbox.send(Message::Moved(rasters));
+                // A pass moves a few dozen texts: the next goes on after a
+                // frame, leaving the lock to the engine thread in between.
+                std::time::Duration::from_millis(16)
+            }
+            Some(delay) => delay,
+            None => return,
+        };
+        if !self.armed.swap(true, Ordering::SeqCst) {
+            self.after(delay);
+        }
+    }
+}
+
+/// Forwards batches from the engine thread to the main thread.
+struct Sink {
+    outbox: Outbox,
+    /// A performance monitor measures: batches carry when they were sent.
+    perf: Arc<AtomicBool>,
+    /// The directory `import()` chunks load from ([`AppOptions::chunks`]).
+    chunks: Option<PathBuf>,
+    /// The backing scale of the surface's window (`f64` bits), which its
+    /// texts are painted at ([`Surface::raster_scale`]).
+    raster_scale: Arc<AtomicU64>,
+    /// Live node sizes and layouts remembered across batches so updated
+    /// texts without a new frame still paint off the main thread.
+    raster_state: Arc<Mutex<crate::text::RasterState>>,
+    compaction: Compaction,
+    /// Latest main-thread scroll offsets (`(x, y)` in points; `NaN` when
+    /// zoomed or unknown) shared with `Surface` so `prerender` can skip
+    /// off-screen overscan texts without waiting for `MountItem` echoes.
+    raster_scrolls: Arc<Mutex<FxHashMap<NodeId, (f32, f32)>>>,
+}
+
+impl Sink {
+    fn send(&self, message: Message) {
+        self.outbox.send(message);
     }
 }
 
@@ -185,7 +270,9 @@ impl MountSink for Sink {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
             state.sync_scrolls(&self.raster_scrolls);
-            crate::text::prerender(&batch, scale, &mut state)
+            let rasters = crate::text::prerender(&batch, scale, &mut state);
+            self.compaction.batch(&state);
+            rasters
         };
         let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
         self.send(Message::Batch(batch, sent, rasters));
@@ -291,7 +378,7 @@ pub(crate) struct Surface {
     engine: RefCell<Option<Engine>>,
     control: RefCell<Option<EngineControl>>,
     rx: RefCell<Option<Receiver<Message>>>,
-    pending: RefCell<Arc<AtomicBool>>,
+    outbox: RefCell<Option<Outbox>>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
@@ -525,7 +612,7 @@ impl Surface {
             engine: RefCell::new(None),
             control: RefCell::new(None),
             rx: RefCell::new(None),
-            pending: RefCell::new(Arc::new(AtomicBool::new(false))),
+            outbox: RefCell::new(None),
             environment: Cell::new(environment),
             appearance: Cell::default(),
             host_dark: Cell::new(None),
@@ -656,23 +743,32 @@ impl Surface {
             model.set_up_engine(&mut config);
         }
         let (tx, rx) = crossbeam_channel::unbounded();
-        let pending = Arc::new(AtomicBool::new(false));
         self.raster_scrolls
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clear();
-        let sink = Sink {
+        let outbox = Outbox {
             key: self.key,
             tx,
-            pending: pending.clone(),
+            pending: Arc::default(),
+        };
+        let raster_state = Arc::new(Mutex::default());
+        let sink = Sink {
+            outbox: outbox.clone(),
             perf: self.perf_on.clone(),
             chunks: self.chunks.borrow().clone(),
             raster_scale: self.raster_scale.clone(),
-            raster_state: Mutex::default(),
+            raster_state: raster_state.clone(),
             raster_scrolls: self.raster_scrolls.clone(),
+            compaction: Compaction {
+                outbox: outbox.clone(),
+                raster_scale: self.raster_scale.clone(),
+                raster_state,
+                armed: Arc::default(),
+            },
         };
         *self.rx.borrow_mut() = Some(rx);
-        *self.pending.borrow_mut() = pending;
+        *self.outbox.borrow_mut() = Some(outbox);
         // The embedding app's theme overrides are in the first frame.
         let tokens = self.host_tokens.borrow().clone();
         // The displays are there as the app first renders.
@@ -735,6 +831,7 @@ impl Surface {
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
         self.rx.borrow_mut().take();
+        self.outbox.borrow_mut().take();
         self.mounter.borrow_mut().clear();
         self.native.clear();
         crate::system::clear(self);
@@ -789,6 +886,14 @@ impl Surface {
     /// Sends an event to JS.
     pub(crate) fn event(&self, id: NodeId, kind: EventKind, payload: EventPayload) {
         self.control(|c| c.dispatch_event(id, kind, payload));
+    }
+
+    /// A fixed-height input gets no new frame. Follow the edit's batches
+    /// through the same channel so the reveal waits behind them during animations too.
+    pub(crate) fn reveal_after_edit(&self, id: NodeId, count: u32) {
+        if let Some(outbox) = self.outbox.borrow().clone() {
+            self.control(|c| c.flush(move |_| outbox.send(Message::RevealCaret(id, count))));
+        }
     }
 
     /// Shows fatal app errors with `f` (development hosts).
@@ -979,7 +1084,9 @@ impl Surface {
         }
         let monitor = self.perf.borrow().clone();
         let start = monitor.as_ref().map(|_| Instant::now());
-        self.pending.borrow().store(false, Ordering::Release);
+        if let Some(outbox) = &*self.outbox.borrow() {
+            outbox.pending.store(false, Ordering::Release);
+        }
         let Some(rx) = self.rx.borrow().clone() else {
             return;
         };
@@ -1069,6 +1176,13 @@ impl Surface {
             // A module's main-thread function: this surface is current
             // while it runs (`crate::native_view`, `crate::presenting_view`).
             Message::Run(task) => crate::presenting::run_for(Rc::downgrade(self), || task.run()),
+            Message::RevealCaret(id, count) => {
+                let view = self.mounter.borrow().views.get(&id).cloned();
+                if let Some(view) = view {
+                    crate::text_input::reveal_after_edit(&view, count);
+                }
+            }
+            Message::Moved(rasters) => self.mounter.borrow().show_moved(rasters),
             Message::LoadChunk(id) => {
                 // The chunk's file name is its id: `is_chunk_name`
                 // (nsh-js) restricted it to a plain `<stem>.js`, so this

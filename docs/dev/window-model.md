@@ -408,10 +408,12 @@ current default (the window the component renders in) stays.
   and examples say so; a per-window module singleton is an app bug, not a
   framework feature.
 - `currentWindow()` inside a window returns that window's `WindowRef`.
-  A Rust component inside a JS `<Window>` (one the app's TSX uses) gets that window too: with no Rust
-  component above it, the core renders it under an owner per window that provides a `WindowRef` for that window's
-  node, whose state and title bar area follow what the platform reports of it (`Core::js_window_owner`), so
-  `current_window().title_bar()` there is the window's, not the hidden host's.
+  A Rust component inside a JS `<Window>` (one the app's TSX uses) gets that window too, also when the
+  `<Window>` is among the children of another Rust component: the core provides it a `WindowRef` for that
+  window's node (`Core::js_window_owner`) and keeps the rest of the context around the `<Window>`. The ref's
+  state, title bar area and close presses follow what the platform reports of it, so `current_window().title_bar()`
+  and `on_close_press` there are the window's, not the hidden host's. Only the context comes from the window: a
+  component JS goes on showing elsewhere after the window went keeps working, and its ref then does nothing.
   `focusedWindow()` and `windows()` work in the app root and in any window.
 - A `<Window>` unmount disposes its owner, its effects and its bindings; the
   app root is not disposed.

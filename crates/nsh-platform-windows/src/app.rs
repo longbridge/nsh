@@ -667,6 +667,9 @@ fn initial_environment() -> Environment {
         web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
         shaders: nsh_engine::shader::LINKED,
+        // UI Automation reports `accessibilityActiveDescendant` as the
+        // focused element while keyboard focus stays on the owning control.
+        reads_active_descendants: true,
         ..Environment::default()
     }
 }
@@ -1269,6 +1272,59 @@ mod tests {
         launch.attributes.title_bar = Some(title_bar);
         view.place_main_window(&launch, None);
         assert_eq!(content_size(hwnd), Some(made));
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// A main window without a frame has a client area while minimized, its
+    /// icon's: the app keeps the size it had (#7294).
+    #[test]
+    fn a_minimized_main_window_keeps_the_apps_size() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, ShowWindow,
+        };
+        let view = AppView::make(
+            None,
+            AppOptions {
+                size: (480, 320),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        let (surface, hwnd) = (view.surface(), view.hwnd());
+        let mut attrs = nsh_core::desktop::WindowAttributes::default();
+        attrs.frame = Some(nsh_core::desktop::WindowFrameStyle::None);
+        crate::shell::apply(surface, hwnd, &attrs);
+        // SAFETY: the test's own window.
+        let show = |command| unsafe {
+            let _ = ShowWindow(hwnd, command);
+        };
+        show(SW_SHOWNOACTIVATE);
+        let size = || (surface.pixel_size(), surface.environment.get().window);
+        let shown = size();
+        let made = content_size(hwnd);
+
+        show(SW_MINIMIZE);
+        let icon = content_size(hwnd).expect("a client area");
+        assert!(
+            icon.width.0 > 0.0 && icon.height.0 > 0.0 && Some(icon) != made,
+            "a minimized client area of its own, not {icon:?}"
+        );
+        assert_eq!(size(), shown, "minimized");
+        assert!(
+            surface
+                .environment
+                .get()
+                .window_state
+                .is_some_and(|state| state.minimized),
+            "the app hears that it is minimized"
+        );
+
+        show(SW_RESTORE);
+        assert_eq!(content_size(hwnd), made);
+        assert_eq!(size(), shown, "restored");
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
     }

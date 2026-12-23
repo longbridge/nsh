@@ -413,7 +413,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             return true;
         }
         if (Effects.layered(v) && overlapsRecorded(v)) return true;
-        if (v != view && v.getBackground() instanceof Decor && ((Decor) v.getBackground()).backdrop != null
+        if (v != view && Decor.under(v) instanceof Decor && Decor.of(v).backdrop != null
                 && overlapsRecorded(v)) {
             return true;
         }
@@ -465,7 +465,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private static void behind(Canvas canvas, java.util.List<View> chain, int depth, Backdrop capture, int from) {
         ViewGroup group = (ViewGroup) chain.get(depth);
         View next = chain.get(depth + 1);
-        android.graphics.drawable.Drawable background = group.getBackground();
+        android.graphics.drawable.Drawable background = Decor.under(group);
         if (background != null && depth >= from) {
             // A group drawn first in this frame sizes its background only when it draws
             // (`View.drawBackground`), after this pre-draw: until then it painted nothing here.
@@ -481,7 +481,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             if (child != next && (depth < from || child.getVisibility() != View.VISIBLE)) continue;
             int save = canvas.save();
             canvas.translate(child.getLeft() - group.getScrollX(), child.getTop() - group.getScrollY());
-            if (!Skew.matrix(child).isIdentity()) canvas.concat(Skew.matrix(child));
+            android.graphics.Matrix matrix = Skew.matrix(child);
+            if (!matrix.isIdentity()) canvas.concat(matrix);
             if (child.getAlpha() < 1) canvas.saveLayerAlpha(null, Math.round(child.getAlpha() * 255));
             if (child == next) {
                 if (depth + 2 < chain.size()) behind(canvas, chain, depth + 1, capture, from);
@@ -557,7 +558,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     /** Whether `view`'s background paints every pixel of its box opaquely (and nothing clips it). */
     private static boolean opaque(View view) {
-        android.graphics.drawable.Drawable background = view.getBackground();
+        android.graphics.drawable.Drawable background = Decor.under(view);
         if (background instanceof android.graphics.drawable.ColorDrawable) {
             return android.graphics.Color.alpha(((android.graphics.drawable.ColorDrawable) background).getColor()) == 255
                     && background.getColorFilter() == null;
@@ -581,9 +582,9 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * looks the same.
      */
     private static boolean onlyBlurs(View view) {
-        if (view.getClass() != Box.class || !(view.getBackground() instanceof Decor)) return false;
+        if (view.getClass() != Box.class || !(Decor.under(view) instanceof Decor)) return false;
         Box box = (Box) view;
-        return ((Decor) view.getBackground()).onlyBackdrop() && box.getChildCount() == 0
+        return box.decor.onlyBackdrop() && box.getChildCount() == 0
                 && !box.hasShader() && view.getForeground() == null;
     }
 

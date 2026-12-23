@@ -157,6 +157,12 @@ pub(crate) fn removing(
     true
 }
 
+/// Whether `view` is in the tree only as its removal, or that of a view
+/// around it, animates.
+pub(crate) fn animating_out(view: &NshView) -> bool {
+    view.state().live.as_ref().is_some_and(|l| l.dying()) || ancestor_dying(view)
+}
+
 /// `view` is deleted and does not animate out: its animations end with it.
 /// A keyframe `animation` repeats for good, and its frame callback would
 /// keep the deleted view and the display frames going.
@@ -318,7 +324,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
         }
         let old_frame = s.frame;
         let old_transform = s.transform();
-        let old_clip = s.style.clip_path().copied();
+        let old_clip = s.style.clip_path().cloned();
         let was_pure = live.pure_translation(&s.style).is_some();
         // Finishing clears `ticking`: being done drops the frame client.
         let step = if surface.display_frame() {
@@ -335,7 +341,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
         let geom_changed = step.removed || s.frame != old_frame || s.transform() != old_transform;
         if s.frame != old_frame
             || s.transform() != old_transform
-            || s.style.clip_path().copied() != old_clip
+            || s.style.clip_path() != old_clip.as_ref()
         {
             *geometry_moved = true;
         }
