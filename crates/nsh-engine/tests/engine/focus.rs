@@ -373,3 +373,65 @@ fn a_view_put_back_hears_its_blur_without_a_new_focused_state() {
     send(box_, EventKind::Blur);
     until_log(&rx, "log focus|blur|focus|blur");
 }
+
+const FOCUS_ON_LAYOUT: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Input, type InputRef } from "nsh/base";
+
+function App() {
+  const gap = signal(0);
+  const top = signal(10);
+  let field: InputRef;
+  return (
+    <View
+      style={{ height: 200 }}
+      onLayout={() => {
+        field.focus();
+        gap.set(40);
+      }}
+    >
+      <View style={{ height: gap() }} onLayout={(e) => top.set(10 + e.bounds.size.height)} />
+      <Input
+        testID="field"
+        ref={(r) => { field = r; }}
+        style={{ position: "absolute", top: top(), width: 100, height: 20 }}
+      />
+      <Text>{"log " + top()}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A field focused as it is first laid out, then moved by a later commit of
+/// the same turn (what the focus came with changed the layout around it):
+/// the platform hears where the field is before its focus, since it applies
+/// a batch in order and may refuse a focus to a view without an area.
+#[test]
+fn a_field_focused_on_its_first_layout_has_its_frame_first() {
+    let (_engine, rx) = start_with(FOCUS_ON_LAYOUT, "on-layout");
+    let batches = until_log(&rx, "log 50");
+    let field = test_id(&batches, "field");
+    let batch = batches
+        .iter()
+        .find(|b| {
+            b.items.iter().any(|i| {
+                matches!(i, MountItem::Command { id, command: nsh_core::Command::Focus } if *id == field)
+            })
+        })
+        .expect("the focus goes out");
+    // `None` is the focus.
+    let order: Vec<Option<f32>> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Frame { id, frame } if *id == field => Some(Some(frame.origin.y.0)),
+            MountItem::Command {
+                id,
+                command: nsh_core::Command::Focus,
+            } if *id == field => Some(None),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [Some(10.0), None, Some(50.0)]);
+}
