@@ -480,12 +480,12 @@ const KEYFRAMES = `
 :where(.nsh-box-none > *) { pointer-events: auto; }
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
-/* A view that can show nothing and take nothing (\`updateAsleep\`). Its clip leaves nothing of its content in sight, so
-   the browser skips the content's style, layout and paint, as it does off screen. \`auto\` rather than \`hidden\`: the
-   content can still take the focus, which has the browser draw it for as long as it holds it. Not on a scroll view or a
-   text area itself: skipped, Chromium has it report offset 0. */
-.nsh-asleep { clip-path: inset(100%) !important; }
-.nsh-asleep > :not(.nsh-scroll, textarea), .nsh-asleep > .nsh-scroll > * { content-visibility: auto; }
+/* A view that can show nothing and take nothing (\`updateAsleep\`). Its clip leaves nothing of it in sight, so the
+   browser skips its content's style, layout and paint, as it does off screen. \`auto\` rather than \`hidden\`: the content
+   can still take the focus, which has the browser draw it for as long as it holds it. On the view alone: Chromium checks
+   each element that has it against the viewport every frame, so a long list's rows would cost more than they save. Not
+   on a scroll view, which draws as before: skipped, Chromium has it report offset 0. */
+.nsh-asleep:not(.nsh-scroll) { clip-path: inset(100%) !important; content-visibility: auto; }
 .nsh-clip { overflow: clip; }
 /* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
 .nsh-move-clip.nsh-move-clip { overflow: clip; }
@@ -9284,11 +9284,12 @@ class Player {
    * subtree costs the browser no style, layout or paint, so the animations
    * and changes inside it are free while no one can see them; a page of a
    * few such screens otherwise repaints all of them for each frame a spinner
-   * on one of them draws. Nothing else changes: the engine lays it out (its
-   * frames are inline), its texts and accessibility labels stay, and a view
-   * in it can take the focus, by a command or by Tab, and keep it. It falls
-   * asleep once its opacity transition has finished (`sleepAfterFade`), and
-   * wakes in the batch that shows it or makes it a target.
+   * on one of them draws. The engine still lays it out (its frames are
+   * inline), its texts and labels stay in the DOM (Chromium leaves them out
+   * of the accessibility tree), and a view in it can take the focus, by a
+   * command or by Tab, and keep it. It falls asleep once its opacity
+   * transition has finished (`sleepAfterFade`), and wakes in the batch that
+   * shows it or makes it a target.
    */
   updateAsleep(el) {
     const style = CLASSES.rules.get(el._class)?.style;

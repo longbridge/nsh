@@ -178,19 +178,33 @@ test('Tab in a modal wraps around past stops in a sleeping step', { skip: !chrom
 `));
 
 test('a scroll view in a sleeping view keeps its offset', { skip: !chromium }, () => run(`
-  const scroll = add(5, 3, 'scroll'), row = add(6, 5);
+  const scroll = add(5, 3, 'scroll'), row = add(6, 5), area = document.createElement('textarea');
+  area.value = 'line\\n'.repeat(200);
+  area.style.cssText = 'position:absolute;width:100px;height:60px';
+  hidden.append(area);
   p.apply([['f', 6, 0, 0, 300, 2000], ['scs', 5, 300, 2000]]);
   show(3);
   scroll.scrollTop = 700;
+  area.scrollTop = 300;
   await drawn();
   hide(3);
   await drawn();
-  check(scroll.scrollTop === 700, 'offset lost asleep: ' + scroll.scrollTop);
+  check(scroll.scrollTop === 700 && area.scrollTop === 300, 'offset lost asleep: ' + scroll.scrollTop + ' ' + area.scrollTop);
   scroll.scrollTop = 900;
   await drawn();
   show(3);
   await drawn();
-  check(scroll.scrollTop === 900, 'offset lost awake: ' + scroll.scrollTop);
+  check(scroll.scrollTop === 900 && area.scrollTop === 300, 'offset lost awake: ' + scroll.scrollTop + ' ' + area.scrollTop);
+`));
+
+// Chromium checks each element with `content-visibility: auto` against the viewport every frame.
+test('a sleeping view costs one check a frame, however many rows it holds', { skip: !chromium }, () => run(`
+  add(5, 3, 'scroll');
+  for (let id = 100; id < 400; id++) add(id, id % 2 ? 3 : 5);
+  await drawn();
+  check(hidden.classList.contains('nsh-asleep'), 'not asleep');
+  const auto = [...p.root.querySelectorAll('*')].filter((el) => getComputedStyle(el).contentVisibility === 'auto');
+  check(auto.length === 1 && auto[0] === hidden, auto.length + ' elements are checked');
 `));
 
 test('a clipped view that slept is shown in its own clip at once', { skip: !chromium }, () => run(`
