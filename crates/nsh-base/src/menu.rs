@@ -2254,6 +2254,33 @@ fn surface(
             let placed = placed.clone();
             let kept = emit.clone();
             let room = signal(None::<Points>);
+            // A popup fits its items, not its header: a title longer than
+            // every item would widen it to the window. The header is as
+            // wide as the popup's inside, which a margin as wide takes back
+            // from what it asks of the popup (as the dropdown's list holds
+            // its `empty` and footer, `listbox.rs`). A view of no height
+            // across the popup tells that width.
+            let fitted = !is_terminal();
+            let inside = signal(None::<Points>);
+            let given = move || inside.get().unwrap_or_default();
+            let header = parts.header.place(move |header| match fitted {
+                true => header
+                    .w(move || Length::from(given()))
+                    .me(move || Length::from(-given())),
+                false => header,
+            });
+            let sizer = when(
+                move || fitted && parts.header.with(Option::is_some),
+                move || {
+                    view()
+                        .h(px(0.0))
+                        .self_stretch()
+                        .pointer_events(PointerEvents::None)
+                        .accessible(false)
+                        .accessibility_elements_hidden(true)
+                        .on_layout(move |frame: &Bounds<Points>| inside.set(Some(frame.size.width)))
+                },
+            );
             let popup = presence
                 .part(popup)
                 .placement(parts.placement)
@@ -2286,7 +2313,8 @@ fn surface(
                     }
                 })
                 .on_cancel(cancel.clone())
-                .child(parts.header.place(|header| header))
+                .child(header)
+                .child(sizer)
                 .child(items_scroll(&items, 0, children));
             backdrop
                 .into_iter()
