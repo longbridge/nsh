@@ -1180,6 +1180,12 @@ Things that were found the hard way. Read the section of the area you change bef
   taken out first keeps the focus (`NshView::detach_for_same_window_insert`); one the batch removes and puts back
   hears its blur from `Mounter::report_moved_blurs`. `tests/host/FocusMove.test.tsx` checks both.
 
+- **`NSWindow` moves the first responder only for a press whose `clickCount` is 1**: a repeated press goes to the view
+  under it as it is. When the focus moved elsewhere between two presses at the same place (a shortcut calling
+  `focus()`), the second counts 2 and an `NSTextView` takes it without the focus, so typing goes to the other view. A
+  text view NSH hosts takes the focus itself in `mouseDown:` (`text_input::focus_pressed`); an `NSTextField` does so on
+  its own. `tests/host/RepeatPress.test.tsx` checks both.
+
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's
   `NSMenuItem.h`); `chrome::set_icon` sets it, by `msg_send!` behind `respondsToSelector:` as objc2-app-kit has no

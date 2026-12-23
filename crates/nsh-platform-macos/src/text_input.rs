@@ -2240,6 +2240,7 @@ define_text_view!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            focus_pressed(self);
             let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             if let Some(input) = &input {
                 input.track_press(event, || {
@@ -3589,6 +3590,22 @@ define_class!(
         }
     }
 );
+
+/// Gives a pressed text view the keyboard focus before it handles the press.
+/// `NSWindow` does so only for a press with a click count of 1: when the focus
+/// moved elsewhere within the double-click interval, the next press at the
+/// same place counts 2 and reaches the text view without the focus.
+fn focus_pressed(text: &NSTextView) {
+    let Some(window) = text.window() else {
+        return;
+    };
+    let focused = crate::popup::focus_window(&window)
+        .firstResponder()
+        .is_some_and(|r| r.downcast_ref::<NSTextView>() == Some(text));
+    if !focused && text.acceptsFirstResponder() {
+        crate::popup::make_first_responder(&window, Some(text));
+    }
+}
 
 fn secure_editor(view: &NSView) -> bool {
     view.downcast_ref::<NSTextView>()
