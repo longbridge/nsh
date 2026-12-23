@@ -1204,8 +1204,13 @@ fn wheel_event(
 /// The edit menu of selectable text or a selectable view `target` (Copy,
 /// Select All, GTK's own labels), at `(x, y)` (root coordinates). Its
 /// items run the `clipboard.copy` / `selection.select-all` actions the
-/// target installs.
+/// target installs. A selectable view's `contextMenu` replaces the edit
+/// menu entirely with the app's items, and an empty list opens nothing.
 fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
+    let context = target.state().props.context_menu.clone();
+    if context.as_ref().is_some_and(|items| items.is_empty()) {
+        return true;
+    }
     let selected = if target.state().props.selectable_view {
         crate::selectable_view::has_selection(surface, target)
     } else {
@@ -1214,13 +1219,17 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
     let p = event_root(surface)
         .compute_point(target, &graphene::Point::new(x, y))
         .unwrap_or_else(|| graphene::Point::new(x, y));
-    let model = edit_menu_model(selected);
-    let app = app_menu(surface, target);
-    if let Some((section, _)) = &app {
-        model.append_section(None, section);
-    }
+    let (model, actions) = match context {
+        Some(items) => {
+            let Some((menu, actions)) = app_menu(surface, target, selected, &items) else {
+                return true;
+            };
+            (menu, Some(actions))
+        }
+        None => (edit_menu_model(selected), None),
+    };
     let popover = gtk::PopoverMenu::from_model(Some(&model));
-    if let Some((_, actions)) = &app {
+    if let Some(actions) = &actions {
         popover.insert_action_group("selection-menu", Some(actions));
     }
     popover.set_parent(target);
@@ -1233,20 +1242,58 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
         let menu = menu.clone();
         glib::idle_add_local_once(move || menu.unparent());
     });
-    popover.popup();
+    crate::key_focus::popup_menu(&popover);
     true
 }
 
-/// The app's items of a selectable view's menu (`selectionMenu`): a
+/// A selection role and its action, which forwards to the target's own
+/// selection action so `disabled` stays local to this menu.
+fn role_item(
+    target: &NshView,
+    selected: bool,
+    index: usize,
+    role: nsh_core::desktop::MenuRole,
+    item: &nsh_core::desktop::MenuAction,
+) -> Option<(String, gio::SimpleAction)> {
+    use nsh_core::desktop::MenuRole;
+    let (label, target_action) = match role {
+        MenuRole::Copy => (
+            glib::dgettext(Some("gtk40"), "_Copy").to_string(),
+            "clipboard.copy",
+        ),
+        MenuRole::SelectAll => (
+            glib::dgettext(Some("gtk40"), "Select _All").to_string(),
+            "selection.select-all",
+        ),
+        _ => return None,
+    };
+    let action = gio::SimpleAction::new(&format!("role-{index}"), None);
+    action.set_enabled(item.enabled && (role != MenuRole::Copy || selected));
+    let target = target.downgrade();
+    action.connect_activate(move |_, _| {
+        if let Some(target) = target.upgrade() {
+            let _ = target.activate_action(target_action, None);
+        }
+    });
+    let label = if item.label.is_empty() {
+        label
+    } else {
+        item.label.replace('_', "__")
+    };
+    Some((label, action))
+}
+
+/// The app's items of a selectable view's context menu (`contextMenu`): a
 /// section of them and the `selection-menu` actions they run, each
 /// reporting its item's id as the root's `Menu` event. `None` without
 /// items (selectable text alone has none).
 fn app_menu(
     surface: &Rc<Surface>,
     target: &NshView,
+    selected: bool,
+    items: &[nsh_core::desktop::MenuItem],
 ) -> Option<(gio::Menu, gio::SimpleActionGroup)> {
     use nsh_core::desktop::MenuItem;
-    let items = target.state().props.selection_menu.clone();
     if items.is_empty() {
         return None;
     }
@@ -1256,6 +1303,15 @@ fn app_menu(
     for (index, item) in items.iter().enumerate() {
         match item {
             MenuItem::Action(item) => {
+                if let Some(role) = item.role {
+                    let Some((label, action)) = role_item(target, selected, index, role, item)
+                    else {
+                        continue;
+                    };
+                    actions.add_action(&action);
+                    section.append(Some(&label), Some(&format!("selection-menu.role-{index}")));
+                    continue;
+                }
                 let name = format!("item-{index}");
                 let action = gio::SimpleAction::new(&name, None);
                 action.set_enabled(item.enabled && item.id != 0);
@@ -1366,7 +1422,7 @@ pub(crate) fn open_edit_menu(
         glib::idle_add_local_once(move || menu.unparent());
     });
     INPUT_EDIT_MENU.with(|m| *m.borrow_mut() = Some(popover.clone()));
-    popover.popup();
+    crate::key_focus::popup_menu(&popover);
 }
 
 /// Whether `focus` (a window's focus widget) is in the edit menu an input

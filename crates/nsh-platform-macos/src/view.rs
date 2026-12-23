@@ -5656,11 +5656,11 @@ impl NshView {
             && s.opacity() >= 1.0
     }
 
-    /// A text with no listener, props, tracked states, hosted views or
-    /// children: nothing needs it to be an `NSView` in the hierarchy, so
-    /// only its layer is (#2066). Its own view still answers for it:
-    /// picking, accessibility and selection reach it through its parent's
-    /// leaves.
+    /// A text with no listener (but [`leaf_events`]), props, tracked states,
+    /// hosted views or children: nothing needs it to be an `NSView` in the
+    /// hierarchy, so only its layer is (#2066). Its own view still answers
+    /// for it: picking, accessibility and selection reach it through its
+    /// parent's leaves.
     fn leaf_eligible(&self) -> bool {
         if self.kind() == ViewKind::View {
             return self.cell_leaf_eligible();
@@ -5675,7 +5675,7 @@ impl NshView {
         let s = self.state();
         // Shown by its content layer alone, it has no layer to decorate.
         crate::decor::bare(&s)
-            && s.events == Default::default()
+            && leaf_events(s.events)
             && (s.props.is_none() || *s.props() == *ViewState::default_props())
             && s.tracked == 0
             && s.natives().is_empty()
@@ -6491,6 +6491,16 @@ fn history_role(action: Sel) -> Option<MenuRole> {
     } else {
         None
     }
+}
+
+/// Whether a text listening to `events` can be a leaf: to none, or to the
+/// mouse coming and going alone, as every text that can be cut does
+/// (`nsh-core`'s `cut_text.rs`). The root hears the mouse, and its picking
+/// reaches leaves.
+pub(crate) fn leaf_events(mut events: nsh_core::EventMask) -> bool {
+    events.set(nsh_core::EventKind::MouseEnter, false);
+    events.set(nsh_core::EventKind::MouseLeave, false);
+    events.is_empty()
 }
 
 #[cfg(test)]

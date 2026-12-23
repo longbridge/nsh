@@ -677,7 +677,8 @@ impl<M: TextEngine> Core<M> {
                 Command::Load(load)
                     if !self
                         .access
-                        .allows_webview_with(&load.src, self.web_origin(key)) =>
+                        .allows_webview_with(&load.src, self.web_origin(key))
+                        && !self.serves_web_url(key, &load.src) =>
                 {
                     self.deny(not_granted("the web page", &load.src, "webview.hosts"));
                     continue;

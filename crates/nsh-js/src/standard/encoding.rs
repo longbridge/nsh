@@ -1,10 +1,31 @@
-//! LLRT recognizes `utf-16be` but not the `utf16be` spelling in its types.
-//! Keep the original Buffer constructor and pass the canonical label to LLRT.
+//! LLRT recognizes `utf-16be` but not the `utf16be` spelling in its types, and
+//! counts UTF-8 bytes in `Buffer.byteLength` for UTF-16 encodings.
+//! Keep the original Buffer constructor, normalize `utf16be`, and count UTF-16
+//! code units in `Buffer.byteLength` for every UTF-16 label LLRT accepts.
 use rquickjs::{
     Class, Ctx, Function, IntoJs, JsLifetime, Object, Result, Value,
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
     function::{Args, Constructor, Params},
 };
+
+fn is_utf16_label(label: &str) -> bool {
+    [
+        "csunicode",
+        "iso-10646-ucs-2",
+        "ucs-2",
+        "ucs2",
+        "unicode",
+        "unicodefeff",
+        "unicodefffe",
+        "utf-16",
+        "utf-16be",
+        "utf-16le",
+        "utf16be",
+        "utf16le",
+    ]
+    .iter()
+    .any(|candidate| label.eq_ignore_ascii_case(candidate))
+}
 
 struct Encoded<'js> {
     inner: Function<'js>,
@@ -46,16 +67,18 @@ impl<'js> JsClass<'js> for Encoded<'js> {
                 if let Some(label) = value.as_string() {
                     let label = label.to_string()?;
                     let label = label.trim_ascii();
+                    // LLRT counts UTF-8 bytes for byteLength even when
+                    // encoding a string as UTF-16. Count code units here for
+                    // every UTF-16 label LLRT accepts.
+                    if method.name == "byteLength"
+                        && is_utf16_label(label)
+                        && let Some(text) = params.arg(0).and_then(Value::into_string)
+                    {
+                        return (2 * text.to_string()?.encode_utf16().count()).into_js(cx);
+                    }
                     if label.eq_ignore_ascii_case("utf16be")
                         || label.eq_ignore_ascii_case("utf-16be")
                     {
-                        // LLRT counts UTF-8 bytes for byteLength even when
-                        // encoding a string as UTF-16. Count code units here.
-                        if method.name == "byteLength"
-                            && let Some(text) = params.arg(0).and_then(Value::into_string)
-                        {
-                            return (2 * text.to_string()?.encode_utf16().count()).into_js(cx);
-                        }
                         args.push_arg("utf-16be")?;
                         encoding = None;
                         continue;

@@ -50,6 +50,10 @@ const INPUTS: [(&str, Align); 7] = [
     ("number-right", Align::Right),
 ];
 
+/// The secure inputs exercised for focusing clicks (not focused beforehand,
+/// so the first click covers the window's initial `NSSecureTextView`).
+const SECURE_INPUTS: [&str; 2] = ["secure-left", "secure-right"];
+
 /// Width of every input, in points.
 const WIDTH: f32 = 240.0;
 /// Horizontal padding of every input.
@@ -127,6 +131,16 @@ fn Page() -> impl IntoElement {
                             .text_right()
                     }),
             ),
+        )
+        .child(
+            field("secure-left", Align::Left)
+                .masked(true)
+                .default_value("iiiiiiiiiiiiiiii"),
+        )
+        .child(
+            field("secure-right", Align::Right)
+                .masked(true)
+                .default_value("0123456789abcdef"),
         )
 }
 
@@ -301,7 +315,7 @@ pub(super) fn run() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(200.0, 100.0), NSSize::new(360.0, 320.0)),
+            NSRect::new(NSPoint::new(200.0, 100.0), NSSize::new(360.0, 400.0)),
             NSWindowStyleMask::Titled,
             NSBackingStoreType::Buffered,
             false,
@@ -312,7 +326,7 @@ pub(super) fn run() {
     let surface = platform::AppView::new(
         mtm,
         platform::AppOptions {
-            size: (360, 320),
+            size: (360, 400),
             ..Default::default()
         },
     );
@@ -323,7 +337,9 @@ pub(super) fn run() {
     window.makeKeyAndOrderFront(None);
     app.activate();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while INPUTS.iter().any(|(id, _)| field(&root, id).is_none()) {
+    while INPUTS.iter().any(|(id, _)| field(&root, id).is_none())
+        || SECURE_INPUTS.iter().any(|id| field(&root, id).is_none())
+    {
         assert!(Instant::now() < deadline, "inputs did not mount");
         settle();
     }
@@ -373,6 +389,19 @@ pub(super) fn run() {
         let got = click(&window, &field, &host, x);
         println!("input_align: {id}: a focusing click selects {got:?}");
         assert_eq!(got, NSRange::new(1, 0), "{id}: a focusing click");
+        assert!(window.makeFirstResponder(None));
+        settle();
+    }
+    for id in SECURE_INPUTS {
+        let field = field(&root, id).unwrap();
+        // SAFETY: an AppKit getter on the main thread.
+        let host = unsafe { field.superview() }.unwrap();
+        let ink = ink(&host);
+        let x = (ink.left + ink.right) / 2.0;
+        let got = click(&window, &field, &host, x);
+        println!("input_align: {id}: a focusing click selects {got:?}");
+        // Midpoint of 16 uniform bullets lies right after the 8th.
+        assert_eq!(got, NSRange::new(8, 0), "{id}: a focusing click");
         assert!(window.makeFirstResponder(None));
         settle();
     }
