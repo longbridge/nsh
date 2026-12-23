@@ -2279,6 +2279,34 @@ impl From<bool> for ScrollbarSetting {
 
 crate::static_reactive!(ScrollbarSetting: ScrollbarSetting, bool);
 
+impl crate::element::IntoReactive<Option<Vec<crate::element::desktop::MenuItem>>>
+    for crate::element::Reactive<Vec<crate::element::desktop::MenuItem>>
+{
+    fn into_reactive(
+        self,
+    ) -> crate::element::Reactive<Option<Vec<crate::element::desktop::MenuItem>>> {
+        self.map(Some)
+    }
+}
+
+macro_rules! context_menu_from_reactive {
+    ($ty:ident) => {
+        impl crate::element::IntoReactive<Option<Vec<crate::element::desktop::MenuItem>>>
+            for crate::element::$ty<Vec<crate::element::desktop::MenuItem>>
+        {
+            fn into_reactive(
+                self,
+            ) -> crate::element::Reactive<Option<Vec<crate::element::desktop::MenuItem>>> {
+                crate::element::Reactive::Bound(std::rc::Rc::new(move || Some(self.get())))
+            }
+        }
+    };
+}
+
+context_menu_from_reactive!(Signal);
+context_menu_from_reactive!(ReadSignal);
+context_menu_from_reactive!(Memo);
+
 /// How an `<image>` is shown, besides its source.
 #[derive(Debug, Clone, PartialEq, HostProps)]
 pub enum ImageProp {
@@ -4555,15 +4583,21 @@ pub enum Prop {
     /// another is part of the outer one.
     #[prop(js = "selectable", on = VIEW, shared)]
     SelectableView(bool),
-    /// `selectionMenu` of a selectable view: the app's items of the
-    /// system's selection menu (iOS's edit menu, Android's floating text
-    /// actions, the desktops' secondary-click menu), after the system's own,
-    /// which stay. Plain items and separators only: submenus, roles,
-    /// shortcuts and check marks are left out. A chosen item is reported
-    /// as the root's [`EventKind::Menu`] with its id, as a menu's; the web
-    /// shows the browser's menu alone. Empty is unset.
-    #[prop(js = "selectionMenu", on = VIEW, with = crate::js::host_values::selection_menu, reset = Prop::SelectionMenu(Vec::new()), ts = "import(\"nsh/desktop\").MenuItem[]")]
-    SelectionMenu(Vec<crate::desktop::MenuItem>),
+    /// `contextMenu` of a selectable view: the menu of its selection, plain
+    /// items and separators only. Unset keeps each native platform's own
+    /// selection menu (Copy, Select All, Look Up, Share…, or the desktops'
+    /// secondary-click menu; the web keeps the browser's menu); set to a
+    /// list, the app's items replace the system menu entirely, with no
+    /// automatic item merged in. An empty list shows no menu, for an app
+    /// drawing its own bar of actions over the selection from
+    /// `onSelectionChange`'s `pageBounds`, while the highlight, the handles,
+    /// copying, `clearSelection()`, `selectAll()` and `onSelectionChange`
+    /// stay. Copy and Select All roles act on the selection with the system's
+    /// labels; other roles, submenus, shortcuts and check marks are left out. A
+    /// chosen item is reported as the root's [`EventKind::Menu`] with its
+    /// id, as a menu's.
+    #[prop(js = "contextMenu", on = VIEW, with = crate::js::host_values::context_menu, reset = Prop::ContextMenu(None), ts = "import(\"nsh/desktop\").MenuItem[]")]
+    ContextMenu(Option<Vec<crate::desktop::MenuItem>>),
     /// The text continues the text before it in document order (a long
     /// line's next wrapped part): a selection's copy joins the two with
     /// nothing between them, and a double or triple click selects across
