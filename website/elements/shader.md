@@ -287,7 +287,9 @@ Pages and dialogs come and go through a shader with **`transitionShader`**: `{ s
 `NavPage` or a `Dialog` (Rust: `.transition_shader(TransitionShader::new(program))` on `nav_page()` or `dialog()`).
 When the page is pushed or popped, or the dialog shown or closed, the lower side (the page under it, the app without
 the dialog) is `sample_from` and the upper `sample_to`; `nsh.progress` goes from 0 to 1 as the page or the dialog
-comes and from 1 to 0 as it goes, so one shader draws both ways.
+comes and from 1 to 0 as it goes, so one shader draws both ways. On the web, write the key `transitionShader` out in
+the app's code: a web package has shaders only when the app's code names them, so a key that comes only from data
+(`{...props}`) gives no transition.
 
 ```tsx tabs
 <NavPage title="Details" transitionShader={{ source: RIPPLE, duration: 500 }}>…</NavPage>
