@@ -164,6 +164,10 @@ impl Decoration {
 
     /// The view `render` makes, drawn in the text at `pos`.
     ///
+    /// `pos` is inside a textblock: between two blocks nothing is drawn.
+    /// Deleting the character on the view's side (before it when `side` is
+    /// negative, after it otherwise) drops the decoration.
+    ///
     /// The view is kept while the decoration is the same: the same `render`
     /// (a clone of the decoration, mapped or not), or the same `key` in its
     /// [`spec`](Decoration::with_spec). A key names one view in the whole

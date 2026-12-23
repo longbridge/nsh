@@ -648,6 +648,9 @@ editor.setDecorations("references", [
 - The component gets `editor` and `getPos()`, where it is now (`null` once it is gone).
 - `side` says where content inserted at the same position goes: after the component when it is negative, before it
   otherwise.
+- `from` is inside a block of text: between two blocks nothing is drawn.
+- Deleting the character on the component's side removes the component, and undo does not bring it back: set the
+  decorations again when it should.
 - `spec.key` (a string or a number) names the component across calls. Set again with the same key in the same block of
   text, the one shown stays as it is, with its state and `spec.class`; without a key it is made anew. When it should show
   something else, read a signal in it or change the key. Keys are shared by all plugins of an editor: start them with

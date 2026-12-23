@@ -129,10 +129,38 @@ impl Entry {
     }
 }
 
+/// The node views of the editors made on this thread, by number.
+struct Entries {
+    /// `None` once their editor went.
+    slots: Vec<Option<Rc<Entry>>>,
+    /// The numbers of the `None` slots, to give out again.
+    free: Vec<usize>,
+}
+
+impl Entries {
+    fn insert(&mut self, entry: Rc<Entry>) -> usize {
+        if let Some(index) = self.free.pop() {
+            self.slots[index] = Some(entry);
+            return index;
+        }
+        self.slots.push(Some(entry));
+        self.slots.len() - 1
+    }
+
+    fn remove(&mut self, index: usize) -> Option<Rc<Entry>> {
+        let entry = self.slots.get_mut(index)?.take()?;
+        self.free.push(index);
+        Some(entry)
+    }
+}
+
 nsh_core::pooled_thread_local! {
-    /// The node views of the editors made on this thread, by number
-    /// (`None` once their editor went).
-    static ENTRIES: RefCell<Vec<Option<Rc<Entry>>>> = const { RefCell::new(Vec::new()) };
+    static ENTRIES: RefCell<Entries> = const {
+        RefCell::new(Entries {
+            slots: Vec::new(),
+            free: Vec::new(),
+        })
+    };
 }
 
 /// An app's node view, for the nodes of one type of one editor.
@@ -150,25 +178,13 @@ impl JsNodeView {
             editor,
             shared: RefCell::default(),
         });
-        let index = ENTRIES.with(|entries| {
-            let mut entries = entries.borrow_mut();
-            match entries.iter().position(Option::is_none) {
-                Some(free) => {
-                    entries[free] = Some(entry);
-                    free
-                }
-                None => {
-                    entries.push(Some(entry));
-                    entries.len() - 1
-                }
-            }
-        });
+        let index = ENTRIES.with(|entries| entries.borrow_mut().insert(entry));
         Self { index }
     }
 
     fn entry(&self) -> Option<Rc<Entry>> {
         ENTRIES
-            .try_with(|entries| entries.borrow().get(self.index).cloned().flatten())
+            .try_with(|entries| entries.borrow().slots.get(self.index).cloned().flatten())
             .ok()
             .flatten()
     }
@@ -211,10 +227,7 @@ impl Drop for JsNodeView {
     fn drop(&mut self) {
         // Elsewhere (a session dropped on another thread) the entry stays:
         // the function cannot be released there anyway.
-        let gone = ENTRIES.try_with(|entries| {
-            let mut entries = entries.try_borrow_mut().ok()?;
-            entries.get_mut(self.index)?.take()
-        });
+        let gone = ENTRIES.try_with(|entries| entries.try_borrow_mut().ok()?.remove(self.index));
         // Released after the table: it may hold the last of a transaction
         // whose decorations have views of their own.
         drop(gone);
