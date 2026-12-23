@@ -63,3 +63,13 @@ test("a hit layer still routes a press into a pointer-events-none target", async
   await app.press("Layer target");
   expect(app.shows("Pressed: hit layer")).toBe(true);
 });
+
+test("the hit slop of a view on top takes a press, as its bounds do", async () => {
+  const app = await open("./App.tsx");
+  await expect(() => app.press("id:row")).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });
+  await app.press("id:slop", { position: { x: 60, y: -14 } });
+  expect(app.shows("Pressed: slop at 60 -14")).toBe(true);
+  // Beside the slop, the row takes it.
+  await app.press("id:row", { position: { x: 60, y: 2 } });
+  expect(app.shows("Pressed: row")).toBe(true);
+});

@@ -1574,6 +1574,7 @@ impl Headless {
         self.modals_closed();
         self.leave_covered_pages();
         self.leave_disabled_views();
+        self.leave_hidden_views();
         self.exited |= batch.items.iter().any(|item| {
             matches!(
                 item,
@@ -3825,7 +3826,7 @@ mod tests {
         KeyCapture, WheelDelta,
         element::{Root, input},
         keymap::{Keystroke, When},
-        platform::Os,
+        platform::{Idiom, Os},
         prelude::*,
     };
 
@@ -6498,6 +6499,96 @@ mod tests {
         assert_eq!(focus(&app), None);
         app.press_key("return").unwrap();
         assert_eq!(app.screen().count("text:presses 0"), Ok(1));
+    }
+
+    /// A pane with a button and an input: F1 toggles its `visibility`, F2
+    /// its `display`. The text says how often what it holds was blurred.
+    #[component]
+    fn HidingPane() -> impl IntoElement {
+        let unseen = signal(false);
+        let gone = signal(false);
+        let blurs = signal(0_u32);
+        on_key("f1", move |_| unseen.update(|h| *h = !*h));
+        on_key("f2", move |_| gone.update(|h| *h = !*h));
+        view()
+            .flex_1()
+            .child(text(move || format!("blurs {}", blurs.get())))
+            .child(
+                view()
+                    .style_when(move || unseen.get(), |s| s.invisible())
+                    .style_when(move || gone.get(), |s| s.hidden())
+                    .child(
+                        view()
+                            .test_id("inner")
+                            .h(px(20.0))
+                            .on_press(|| {})
+                            .on_blur(move || blurs.update(|n| *n += 1))
+                            .child(text("inner")),
+                    )
+                    .child(
+                        input()
+                            .test_id("field")
+                            .h(px(20.0))
+                            .on_blur(move |_: &()| blurs.update(|n| *n += 1)),
+                    ),
+            )
+    }
+
+    /// Hides [`HidingPane`]'s pane both ways with the focus on its button,
+    /// then in its input: whether the focus left each time.
+    fn focus_leaves_a_hiding_pane(os: Os, idiom: Idiom) -> [bool; 4] {
+        let mut config = EngineConfig::new(crate::windowed_root::<HidingPane>());
+        config.environment.os = os;
+        config.environment.idiom = idiom;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let mut blurs = 0;
+        [
+            ("inner", "f1"),
+            ("inner", "f2"),
+            ("field", "f1"),
+            ("field", "f2"),
+        ]
+        .map(|(id, hide)| {
+            let Pick::One(id) = app
+                .screen()
+                .view(&Selector::parse(&format!("id:{id}")).unwrap())
+            else {
+                panic!("{id} is shown");
+            };
+            app.move_focus(Some(id));
+            app.settle();
+            app.press_key(hide).unwrap();
+            let left = app
+                .screen()
+                .focused()
+                .or(app.screen().key_focus())
+                .is_none();
+            blurs += u32::from(left);
+            let told = format!("text:blurs {blurs}");
+            assert_eq!(app.screen().count(&told), Ok(1), "{os:?} {hide}");
+            app.press_key(hide).unwrap();
+            app.move_focus(None);
+            app.settle();
+            blurs += u32::from(!left);
+            left
+        })
+    }
+
+    #[test]
+    fn a_view_that_hides_gives_up_the_focus_as_on_the_desktops_and_the_web() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            assert_eq!(
+                focus_leaves_a_hiding_pane(os, Idiom::Desktop),
+                [true; 4],
+                "{os:?}"
+            );
+        }
+        // UIKit keeps the first responder in a view that hides.
+        assert_eq!(
+            focus_leaves_a_hiding_pane(Os::Ios, Idiom::Phone),
+            [false; 4]
+        );
     }
 
     /// A page with two buttons and a dialog over it, open at first, with
