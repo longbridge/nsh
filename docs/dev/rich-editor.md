@@ -386,7 +386,9 @@ The range a gesture made is the touch selection; while it is the selection and t
 (a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's, and, but on
 Android, a 2-point stem of the knob's color along the line) stands at
 each end and moves that end as a finger drags it, scrolling the end into view. Anything else that changes the
-selection drops it (`Rv::touch_follow`, from `take_state`). The system's edit menu opens on the sink
+selection drops it (`Rv::touch_follow`, from `take_state`). On Android a tap also shows the insertion handle under the
+caret (`caret_handle`), whose hit area covers the caret's line: a double tap's taps that land on
+it are handed to the text (`Rv::end_caret_drag`) and select the word on that line. The system's edit menu opens on the sink
 (`ElementRef::open_edit_menu`, `Command::OpenEditMenu`: `UIEditMenuInteraction` on iOS, a floating `ActionMode`
 on Android) over the selection when the long press's finger lifts, after a sweep, a double tap, a handle let go and
 a tap on the selection, and at the caret after a long press on blank space or a tap on the caret. As gpui-kit's
