@@ -82,7 +82,7 @@ pub(crate) struct Chrome {
     /// The empty title bar given to a window the window manager decorated.
     empty: RefCell<Option<gtk::Widget>>,
     /// The window buttons at the start and the end, while hidden.
-    controls: RefCell<Option<(gtk::WindowControls, gtk::WindowControls)>>,
+    controls: RefCell<Option<(crate::window::ControlsBar, crate::window::ControlsBar)>>,
     /// Follows `gtk-decoration-layout` while the title bar is hidden.
     decoration_watch: RefCell<Option<crate::window::DecorationLayoutWatch>>,
     /// The application menu.
@@ -134,7 +134,12 @@ pub(crate) fn attach(surface: &Rc<Surface>, overlay: &gtk::Overlay, slot: &gtk::
 pub(crate) fn window_controls(
     surface: &Surface,
 ) -> Option<(gtk::WindowControls, gtk::WindowControls)> {
-    surface.chrome.controls.borrow().clone()
+    surface
+        .chrome
+        .controls
+        .borrow()
+        .as_ref()
+        .map(|(start, end)| (start.controls(), end.controls()))
 }
 
 pub(crate) fn menu_bar_slot(surface: &Surface) -> Option<gtk::Box> {
@@ -315,13 +320,23 @@ fn sync_decoration_layout(surface: &Rc<Surface>) {
         return;
     };
     let layout = hidden_layout(&window);
-    start.set_decoration_layout(Some(&layout));
-    end.set_decoration_layout(Some(&layout));
+    let dark = crate::window::main_dark(surface);
+    for bar in [&start, &end] {
+        let wc = bar.controls();
+        wc.set_decoration_layout(Some(&layout));
+        crate::window::controls_scheme(&wc, dark);
+    }
     update_area(surface);
-    // Measured once styled: the buttons' sizes come from the theme.
+    // Re-check theme artwork and re-measure once styled: the buttons' colors
+    // and sizes come from the theme.
     let weak: Weak<Surface> = Rc::downgrade(surface);
     glib::idle_add_local_once(move || {
         if let Some(surface) = weak.upgrade() {
+            if let Some((start, end)) = window_controls(&surface) {
+                let dark = crate::window::main_dark(&surface);
+                crate::window::controls_scheme(&start, dark);
+                crate::window::controls_scheme(&end, dark);
+            }
             update_area(&surface);
         }
     });
@@ -339,18 +354,19 @@ fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
         let layout = hidden_layout(window);
         let existing = c.controls.borrow().clone();
         if let Some((start, end)) = existing {
-            start.set_decoration_layout(Some(&layout));
-            end.set_decoration_layout(Some(&layout));
+            let dark = crate::window::main_dark(surface);
+            for bar in [&start, &end] {
+                let wc = bar.controls();
+                wc.set_decoration_layout(Some(&layout));
+                crate::window::controls_scheme(&wc, dark);
+            }
         } else if let Some(overlay) = &overlay {
             let make = |pack: gtk::PackType, align: gtk::Align| {
-                let controls = gtk::WindowControls::new(pack);
-                controls.set_halign(align);
-                controls.set_valign(gtk::Align::Start);
-                controls.set_margin_start(MARGIN);
-                controls.set_margin_end(MARGIN);
+                let bar = crate::window::ControlsBar::for_hidden_bar(pack, align);
+                let controls = bar.controls();
                 controls.set_decoration_layout(Some(&layout));
                 crate::window::controls_scheme(&controls, crate::window::main_dark(surface));
-                overlay.add_overlay(&controls);
+                overlay.add_overlay(&bar);
                 // The decoration layout changed (or first known).
                 let weak = Rc::downgrade(surface);
                 controls.connect_empty_notify(move |_| {
@@ -358,7 +374,7 @@ fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
                         update_area(&surface);
                     }
                 });
-                controls
+                bar
             };
             let start = make(gtk::PackType::Start, gtk::Align::Start);
             let end = make(gtk::PackType::End, gtk::Align::End);
@@ -392,10 +408,16 @@ fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
         }
     }
     update_area(surface);
-    // Measured once styled: the buttons' sizes come from the theme.
+    // Re-check theme artwork and re-measure once styled: the buttons' colors
+    // and sizes come from the theme.
     let weak: Weak<Surface> = Rc::downgrade(surface);
     glib::idle_add_local_once(move || {
         if let Some(surface) = weak.upgrade() {
+            if let Some((start, end)) = window_controls(&surface) {
+                let dark = crate::window::main_dark(&surface);
+                crate::window::controls_scheme(&start, dark);
+                crate::window::controls_scheme(&end, dark);
+            }
             update_area(&surface);
         }
     });
@@ -476,31 +498,34 @@ fn update_area(surface: &Surface) {
     let fullscreen = window(surface).is_some_and(|w| w.is_fullscreen());
     let area = match &*surface.chrome.controls.borrow() {
         Some((start, end)) => {
-            for controls in [start, end] {
-                controls.set_visible(!fullscreen && !controls.is_empty());
+            for slot in [start, end] {
+                let visible = !fullscreen && !slot.controls().is_empty();
+                slot.controls().set_visible(visible);
+                slot.set_visible(visible);
             }
             if fullscreen {
                 Edges::default()
             } else {
                 // GTK includes placement margins in measure(); exclude them
                 // so centering does not depend on the previous top margin.
-                let height = |w: &gtk::WindowControls| {
+                let height = |w: &crate::window::ControlsBar| {
                     let measured = w.measure(gtk::Orientation::Vertical, -1).1;
                     (measured - w.margin_top() - w.margin_bottom()).max(0)
                 };
-                let width = |w: &gtk::WindowControls| {
-                    if w.is_empty() {
+                let width = |w: &crate::window::ControlsBar| {
+                    if w.controls().is_empty() {
                         0.0
                     } else {
-                        (w.measure(gtk::Orientation::Horizontal, -1).1 + 2 * MARGIN) as f32
+                        // With its margins: the app keeps its own content clear of both.
+                        w.measure(gtk::Orientation::Horizontal, -1).1.max(0) as f32
                     }
                 };
                 let top = surface.chrome.height.get().unwrap_or_else(|| {
                     HEADER_HEIGHT.max((height(start).max(height(end)) + 2 * MARGIN) as f32)
                 });
-                for controls in [start, end] {
-                    let h = height(controls) as f32;
-                    controls.set_margin_top(((top - h) / 2.0).round() as i32);
+                for slot in [start, end] {
+                    let h = height(slot) as f32;
+                    slot.set_margin_top(((top - h) / 2.0).round().max(0.0) as i32);
                 }
                 let (mut left, mut right) = (width(start), width(end));
                 // The start is on the right in right-to-left layouts.

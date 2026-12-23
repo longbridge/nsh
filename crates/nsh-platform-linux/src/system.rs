@@ -391,6 +391,7 @@ pub(crate) fn install() {
     let settings = gtk::Settings::for_display(&display);
     settings.connect_gtk_xft_dpi_notify(|_| system_changed());
     settings.connect_gtk_enable_animations_notify(|_| system_changed());
+    settings.connect_gtk_theme_name_notify(|_| theme_changed());
 }
 
 /// Schedules the asynchronous D-Bus and GSettings live-change watchers once
@@ -479,6 +480,19 @@ fn system_changed() {
     let appearance = appearance();
     for surface in surfaces() {
         update(&surface, appearance);
+    }
+}
+
+/// The GTK theme changed: re-evaluate whether hidden title bar window buttons
+/// use custom theme artwork or should follow the surface foreground.
+fn theme_changed() {
+    for surface in surfaces() {
+        crate::window::schemes_applied(&surface);
+        if let Some((start, end)) = crate::chrome::window_controls(&surface) {
+            let dark = crate::window::main_dark(&surface);
+            crate::window::controls_scheme(&start, dark);
+            crate::window::controls_scheme(&end, dark);
+        }
     }
 }
 

@@ -81,7 +81,9 @@ window.nsh-transparent {root_class} {{ background: none; }}
 {scope}popover.menu modelbutton accelerator, {scope}popover.menu modelbutton:disabled, {root_class} text popover modelbutton accelerator, {root_class} text popover modelbutton:disabled, {root_class} textview popover modelbutton accelerator, {root_class} textview popover modelbutton:disabled {{ color: {muted}; }}
 {scope}popover.menu separator, {root_class} text popover separator, {root_class} textview popover separator {{ background-color: {border}; }}
 {controls} button {{ color: {text}; }}
-{controls} button:hover {{ background-color: {accent}; color: {accent_foreground}; }}
+{controls} button:backdrop {{ color: {muted}; }}
+{controls} button:backdrop:disabled {{ background-color: transparent; background-image: none; border-color: transparent; box-shadow: none; }}
+{controls} button:hover {{ color: {accent_foreground}; }}
 "
         ));
     }
@@ -210,6 +212,245 @@ mod tests {
             };
             assert!(near(light, 10.0 / 255.0), "{light:?}");
             assert!(near(dark, 250.0 / 255.0), "{dark:?}");
+        });
+    }
+
+    fn render_pixel(
+        renderer: &gtk::gsk::CairoRenderer,
+        widget: &gtk::Widget,
+        bg: gdk::RGBA,
+        x: usize,
+        y: usize,
+    ) -> (u8, u8, u8) {
+        let w = widget.width().max(1);
+        let h = widget.height().max(1);
+        let snap = gtk::Snapshot::new();
+        let rect = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+        snap.append_color(&bg, &rect);
+        gtk::WidgetPaintable::new(Some(widget)).snapshot(&snap, f64::from(w), f64::from(h));
+        let node = snap.to_node().expect("render node");
+        let tex = renderer.render_texture(&node, Some(&rect));
+        let mut dl = gdk::TextureDownloader::new(&tex);
+        dl.set_format(gdk::MemoryFormat::R8g8b8a8);
+        let (bytes, stride) = dl.download_bytes();
+        let data = bytes.as_ref();
+        let off = y.min(h as usize - 1) * stride + x.min(w as usize - 1) * 4;
+        (data[off], data[off + 1], data[off + 2])
+    }
+
+    /// Wrapping `WindowControls` in `ControlsBar` (`headerbar` CSS name) lets
+    /// themes scoping title button rules to `headerbar windowcontrols` match,
+    /// while stripping the wrapper's own chrome even over user `headerbar` CSS.
+    #[test]
+    fn controls_bar_matches_headerbar_scoped_theme_rules() {
+        crate::gtk_test::run(|| {
+            let display = gdk::Display::default().expect("a display");
+            let theme = gtk::CssProvider::new();
+            theme.load_from_string(
+                "windowcontrols button, windowcontrols button:backdrop { \
+                   background-color: #ffffff; background-image: linear-gradient(#ffffff, #eeeeee); \
+                   border: 1px solid #cccccc; color: #242424; \
+                 } \
+                 headerbar windowcontrols button, headerbar windowcontrols button:backdrop { \
+                   background-color: transparent; background-image: none; \
+                   border: none; color: #575757; \
+                 }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &theme,
+                gtk::STYLE_PROVIDER_PRIORITY_SETTINGS + 1,
+            );
+            let user = gtk::CssProvider::new();
+            user.load_from_string(
+                "headerbar, headerbar:backdrop { \
+                   min-height: 46px; padding: 8px; background-color: #ffffff; \
+                   border-bottom: 1px solid #cccccc; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2); \
+                 }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &user,
+                gtk::STYLE_PROVIDER_PRIORITY_USER,
+            );
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(&css(&Tokens::default()));
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+
+            let bar = crate::window::ControlsBar::new(gtk::PackType::Start);
+            let controls = bar.controls();
+            controls.set_decoration_layout(Some("close,minimize,maximize:"));
+            let window = gtk::Window::new();
+            window.set_default_size(240, 60);
+            window.set_child(Some(&bar));
+            window.present();
+            let ctx = glib::MainContext::default();
+            for _ in 0..20 {
+                ctx.iteration(false);
+            }
+            crate::window::controls_scheme(&controls, true);
+            for _ in 0..10 {
+                ctx.iteration(false);
+            }
+
+            let renderer = gtk::gsk::CairoRenderer::new();
+            let surface = window.surface();
+            let _ = renderer.realize(surface.as_ref());
+            let bg = gdk::RGBA::new(17.0 / 255.0, 17.0 / 255.0, 17.0 / 255.0, 1.0);
+            let bar_height = bar.measure(gtk::Orientation::Vertical, -1).1;
+            let bar_corner = render_pixel(&renderer, bar.upcast_ref(), bg, 0, 0);
+
+            let mut buttons = Vec::new();
+            let mut child = controls.first_child();
+            while let Some(widget) = child {
+                let c = widget.color();
+                let w = widget.width().max(1) as usize;
+                let h = widget.height().max(1) as usize;
+                let px = render_pixel(&renderer, &widget, bg, w / 4, h / 4);
+                buttons.push(((c.red(), c.green(), c.blue()), px));
+                child = widget.next_sibling();
+            }
+            renderer.unrealize();
+            window.close();
+            gtk::style_context_remove_provider_for_display(&display, &provider);
+            gtk::style_context_remove_provider_for_display(&display, &user);
+            gtk::style_context_remove_provider_for_display(&display, &theme);
+
+            assert_eq!(buttons.len(), 3);
+            assert!(
+                bar_height < 46,
+                "expected wrapper chrome reset below 46px, got {bar_height}"
+            );
+            assert!(
+                bar_corner.0 < 40 && bar_corner.1 < 40 && bar_corner.2 < 40,
+                "expected transparent wrapper corner, got {bar_corner:?}"
+            );
+            for ((r, g, b), px) in buttons {
+                assert!(
+                    px.0 < 40 && px.1 < 40 && px.2 < 40,
+                    "expected transparent button background, got {px:?}"
+                );
+                assert!(
+                    r > 0.5 && g > 0.5 && b > 0.5,
+                    "expected light glyph color, got ({r}, {g}, {b})"
+                );
+            }
+        });
+    }
+
+    /// Themes that draw custom artwork (both `headerbar windowcontrols` like
+    /// WhiteSur and bare `windowcontrols` like Dracula/Nordic) hide symbolic
+    /// glyphs with `color: transparent`; `controls_scheme` must leave them
+    /// untouched.
+    #[test]
+    fn controls_bar_preserves_themed_artwork_buttons() {
+        crate::gtk_test::run(|| {
+            let display = gdk::Display::default().expect("a display");
+            let cases = [
+                (
+                    "headerbar-scoped artwork",
+                    "windowcontrols button, windowcontrols button:backdrop { \
+                       background-color: #ffffff; border: 1px solid #cccccc; color: #242424; \
+                     } \
+                     headerbar windowcontrols button.close, \
+                     headerbar windowcontrols button.close:backdrop, \
+                     headerbar windowcontrols button.minimize, \
+                     headerbar windowcontrols button.minimize:backdrop, \
+                     headerbar windowcontrols button.maximize, \
+                     headerbar windowcontrols button.maximize:backdrop { \
+                       background-color: #ff5f56; background-image: none; \
+                       border: none; color: transparent; \
+                     }",
+                ),
+                (
+                    "direct windowcontrols artwork",
+                    "windowcontrols button.close, \
+                     windowcontrols button.close:backdrop, \
+                     windowcontrols button.minimize, \
+                     windowcontrols button.minimize:backdrop, \
+                     windowcontrols button.maximize, \
+                     windowcontrols button.maximize:backdrop { \
+                       background-color: #ff5555; background-image: none; \
+                       border: none; color: transparent; \
+                     }",
+                ),
+            ];
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(&css(&Tokens::default()));
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            let bg = gdk::RGBA::new(17.0 / 255.0, 17.0 / 255.0, 17.0 / 255.0, 1.0);
+            let mut results = Vec::new();
+            for (name, theme_css) in cases {
+                let theme = gtk::CssProvider::new();
+                theme.load_from_string(theme_css);
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &theme,
+                    gtk::STYLE_PROVIDER_PRIORITY_SETTINGS + 1,
+                );
+                let bar = crate::window::ControlsBar::new(gtk::PackType::Start);
+                let controls = bar.controls();
+                controls.set_decoration_layout(Some("close,minimize,maximize:"));
+                let window = gtk::Window::new();
+                window.set_default_size(240, 60);
+                window.set_child(Some(&bar));
+                window.present();
+                let ctx = glib::MainContext::default();
+                for _ in 0..20 {
+                    ctx.iteration(false);
+                }
+                crate::window::controls_scheme(&controls, true);
+                let dark_classes = (
+                    controls.has_css_class("nsh-on-dark"),
+                    controls.has_css_class("nsh-on-light"),
+                );
+                crate::window::controls_scheme(&controls, false);
+                let light_classes = (
+                    controls.has_css_class("nsh-on-dark"),
+                    controls.has_css_class("nsh-on-light"),
+                );
+                for _ in 0..10 {
+                    ctx.iteration(false);
+                }
+                let renderer = gtk::gsk::CairoRenderer::new();
+                let surface = window.surface();
+                let _ = renderer.realize(surface.as_ref());
+                let mut btns = Vec::new();
+                let mut child = controls.first_child();
+                while let Some(widget) = child {
+                    let w = widget.width().max(1) as usize;
+                    let h = widget.height().max(1) as usize;
+                    let center = render_pixel(&renderer, &widget, bg, w / 2, h / 2);
+                    btns.push((widget.color().alpha(), center));
+                    child = widget.next_sibling();
+                }
+                renderer.unrealize();
+                window.close();
+                gtk::style_context_remove_provider_for_display(&display, &theme);
+                results.push((name, dark_classes, light_classes, btns));
+            }
+            gtk::style_context_remove_provider_for_display(&display, &provider);
+
+            for (name, dark_classes, light_classes, btns) in results {
+                assert_eq!(dark_classes, (false, false), "{name}: dark classes");
+                assert_eq!(light_classes, (false, false), "{name}: light classes");
+                assert_eq!(btns.len(), 3, "{name}: button count");
+                for (alpha, px) in btns {
+                    assert_eq!(alpha, 0.0, "{name}: symbolic glyph alpha");
+                    assert!(
+                        px.0 > 200 && px.1 < 120 && px.2 < 120,
+                        "{name}: expected red artwork button, got {px:?}"
+                    );
+                }
+            }
         });
     }
 

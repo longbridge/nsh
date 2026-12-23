@@ -305,6 +305,100 @@ struct Tracker {
     settle: Option<glib::SourceId>,
 }
 
+/// The window buttons' `headerbar` wrapper keeps theme rules scoped to
+/// `headerbar windowcontrols` matching, while stripping the `headerbar` box's
+/// own chrome above user theme rules (`~/.config/gtk-4.0/gtk.css`).
+const CONTROLS_BAR_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
+const CONTROLS_BAR_CSS: &str = "
+headerbar.nsh-window-controls,
+headerbar.nsh-window-controls:backdrop {
+  background: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+}
+";
+
+mod controls_bar {
+    use gtk4::{self as gtk, glib, subclass::prelude::*};
+
+    #[derive(Default)]
+    pub(crate) struct ControlsBar;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for ControlsBar {
+        const NAME: &'static str = "NshControlsBar";
+        type Type = super::ControlsBar;
+        type ParentType = gtk::Box;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_css_name("headerbar");
+        }
+    }
+
+    impl ObjectImpl for ControlsBar {}
+    impl WidgetImpl for ControlsBar {}
+    impl BoxImpl for ControlsBar {}
+}
+
+glib::wrapper! {
+    /// A transparent `headerbar`-named wrapper around a `gtk::WindowControls`
+    /// so themes scoping title button rules to `headerbar windowcontrols`
+    /// (WhiteSur, Orchis, etc.) style the controls over a hidden title bar.
+    pub(crate) struct ControlsBar(ObjectSubclass<controls_bar::ControlsBar>)
+        @extends gtk::Box, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
+impl ControlsBar {
+    pub(crate) fn new(pack: gtk::PackType) -> Self {
+        ensure_controls_bar_style();
+        let bar: Self = glib::Object::builder()
+            .property("orientation", gtk::Orientation::Horizontal)
+            .property("spacing", 0)
+            .build();
+        bar.add_css_class("nsh-window-controls");
+        let controls = gtk::WindowControls::new(pack);
+        bar.append(&controls);
+        bar
+    }
+
+    pub(crate) fn for_hidden_bar(pack: gtk::PackType, align: gtk::Align) -> Self {
+        let bar = Self::new(pack);
+        bar.set_halign(align);
+        bar.set_valign(gtk::Align::Start);
+        bar.set_margin_start(MARGIN);
+        bar.set_margin_end(MARGIN);
+        bar
+    }
+
+    pub(crate) fn controls(&self) -> gtk::WindowControls {
+        self.first_child()
+            .and_downcast::<gtk::WindowControls>()
+            .expect("controls bar holds window controls")
+    }
+}
+
+fn ensure_controls_bar_style() {
+    thread_local! {
+        static CONTROLS_BAR_STYLED: Cell<bool> = const { Cell::new(false) };
+    }
+    if CONTROLS_BAR_STYLED.with(Cell::get) {
+        return;
+    }
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CONTROLS_BAR_CSS);
+    gtk::style_context_add_provider_for_display(&display, &provider, CONTROLS_BAR_PRIORITY);
+    CONTROLS_BAR_STYLED.with(|styled| styled.set(true));
+}
+
 /// A window of the app's own.
 pub(crate) struct AppWindow {
     window: gtk::Window,
@@ -324,7 +418,7 @@ pub(crate) struct AppWindow {
     header: Header,
     /// The window buttons at the start and the end, while the title bar is
     /// hidden.
-    controls: Option<(gtk::WindowControls, gtk::WindowControls)>,
+    controls: Option<(ControlsBar, ControlsBar)>,
     /// Follows `gtk-decoration-layout` while the title bar is hidden.
     decoration_watch: Option<DecorationLayoutWatch>,
     tracker: Tracker,
@@ -1152,23 +1246,31 @@ fn apply_scheme(surface: &Surface, id: NodeId) {
         .get(&id)
         .and_then(|w| w.controls.clone());
     if let Some((start, end)) = controls {
-        controls_scheme(&start, main_dark(surface));
-        controls_scheme(&end, main_dark(surface));
+        controls_scheme(&start.controls(), main_dark(surface));
+        controls_scheme(&end.controls(), main_dark(surface));
     }
 }
 
 /// The window buttons over a hidden title bar take the color of the app's
-/// surface under them: they are not in a header bar, so the theme gives
-/// them no title bar colors of their own (white icons on a light surface
-/// with Yaru).
+/// surface under them when the theme draws symbolic glyphs (white icons on a
+/// light surface with Yaru). Themes that draw their own button artwork
+/// (WhiteSur, Dracula, Nordic, Orchis mac) hide symbolic glyphs with
+/// `color: transparent` and are left untouched.
 pub(crate) fn controls_scheme(controls: &gtk::WindowControls, dark: bool) {
-    let (add, remove) = if dark {
-        ("nsh-on-dark", "nsh-on-light")
-    } else {
-        ("nsh-on-light", "nsh-on-dark")
-    };
-    controls.remove_css_class(remove);
-    controls.add_css_class(add);
+    controls.remove_css_class("nsh-on-dark");
+    controls.remove_css_class("nsh-on-light");
+    let mut child = controls.first_child();
+    while let Some(button) = child {
+        if button.color().alpha() == 0.0
+            || button
+                .first_child()
+                .is_some_and(|img| img.color().alpha() == 0.0)
+        {
+            return;
+        }
+        child = button.next_sibling();
+    }
+    controls.add_css_class(if dark { "nsh-on-dark" } else { "nsh-on-light" });
 }
 
 /// Whether the app's content is dark (its appearance).
@@ -1316,28 +1418,34 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
             .and_then(|w| w.controls.clone());
         let controls = existing.unwrap_or_else(|| {
             let make = |pack: gtk::PackType, align: gtk::Align| {
-                let controls = gtk::WindowControls::new(pack);
-                controls.set_halign(align);
-                controls.set_valign(gtk::Align::Start);
-                controls.set_margin_start(MARGIN);
-                controls.set_margin_end(MARGIN);
-                controls_scheme(&controls, main_dark(surface));
-                overlay.add_overlay(&controls);
-                controls
+                let bar = ControlsBar::for_hidden_bar(pack, align);
+                controls_scheme(&bar.controls(), main_dark(surface));
+                overlay.add_overlay(&bar);
+                bar
             };
             (
                 make(gtk::PackType::Start, gtk::Align::Start),
                 make(gtk::PackType::End, gtk::Align::End),
             )
         });
-        for c in [&controls.0, &controls.1] {
-            c.set_decoration_layout(Some(&layout));
+        for bar in [&controls.0, &controls.1] {
+            let wc = bar.controls();
+            wc.set_decoration_layout(Some(&layout));
+            controls_scheme(&wc, main_dark(surface));
         }
         place_controls(&controls, title_bar);
-        // Measured again once styled: the buttons' sizes come from the
-        // theme.
+        // Re-check theme artwork and re-measure once styled: the buttons'
+        // colors and sizes come from the theme.
         let again = controls.clone();
-        glib::idle_add_local_once(move || place_controls(&again, title_bar));
+        let weak = Rc::downgrade(surface);
+        glib::idle_add_local_once(move || {
+            if let Some(surface) = weak.upgrade() {
+                let dark = main_dark(&surface);
+                controls_scheme(&again.0.controls(), dark);
+                controls_scheme(&again.1.controls(), dark);
+            }
+            place_controls(&again, title_bar);
+        });
         Some(controls)
     } else {
         let taken = surface
@@ -1413,11 +1521,11 @@ fn title_bar_area(surface: &Surface, id: NodeId) -> EdgeInsets {
             ..EdgeInsets::default()
         };
     };
-    let width = |c: &gtk::WindowControls| {
-        if !c.is_visible() || c.is_empty() {
+    let width = |slot: &ControlsBar| {
+        if !slot.is_visible() || slot.controls().is_empty() {
             return 0.0;
         }
-        let measured = c.measure(gtk::Orientation::Horizontal, -1).1;
+        let measured = slot.measure(gtk::Orientation::Horizontal, -1).1;
         // With its margins: the app keeps its own content clear of both.
         measured.max(0) as f32
     };
@@ -1445,15 +1553,15 @@ fn title_bar_changed(surface: &Surface, id: NodeId) {
     report(surface, id, WindowEvent::TitleBar(area));
 }
 
-/// The height of window buttons `w`, without their margins.
-fn controls_height(w: &gtk::WindowControls) -> i32 {
-    let measured = w.measure(gtk::Orientation::Vertical, -1).1;
-    (measured - w.margin_top() - w.margin_bottom()).max(0)
+/// The height of window buttons `bar`, without their margins.
+fn controls_height(bar: &ControlsBar) -> i32 {
+    let measured = bar.measure(gtk::Orientation::Vertical, -1).1;
+    (measured - bar.margin_top() - bar.margin_bottom()).max(0)
 }
 
 /// The app's title bar's height: the one it set, else a header bar's,
 /// tall enough for the buttons.
-fn bar_height(controls: &(gtk::WindowControls, gtk::WindowControls), bar: &TitleBarOptions) -> f32 {
+fn bar_height(controls: &(ControlsBar, ControlsBar), bar: &TitleBarOptions) -> f32 {
     bar.height.map_or_else(
         || {
             let buttons = controls_height(&controls.0).max(controls_height(&controls.1));
@@ -1464,11 +1572,17 @@ fn bar_height(controls: &(gtk::WindowControls, gtk::WindowControls), bar: &Title
 }
 
 /// Centers the window buttons in the app's title bar.
-fn place_controls(controls: &(gtk::WindowControls, gtk::WindowControls), bar: TitleBarOptions) {
+fn place_controls(controls: &(ControlsBar, ControlsBar), bar: TitleBarOptions) {
     let top = bar_height(controls, &bar);
-    for c in [&controls.0, &controls.1] {
-        c.set_visible(!c.is_empty());
-        c.set_margin_top(((top - controls_height(c) as f32) / 2.0).round().max(0.0) as i32);
+    for slot in [&controls.0, &controls.1] {
+        let visible = !slot.controls().is_empty();
+        slot.controls().set_visible(visible);
+        slot.set_visible(visible);
+        slot.set_margin_top(
+            ((top - controls_height(slot) as f32) / 2.0)
+                .round()
+                .max(0.0) as i32,
+        );
     }
 }
 
@@ -3367,10 +3481,13 @@ mod tests {
                 title_bar_area(&surface, 40).right > Points(0.0)
             }));
 
-            let (start, end) = surface.windows.borrow()[&40]
+            let (start_bar, end_bar) = surface.windows.borrow()[&40]
                 .controls
                 .clone()
                 .expect("hidden title bar controls");
+            assert_eq!(start_bar.css_name(), "headerbar");
+            assert!(start_bar.has_css_class("nsh-window-controls"));
+            let (start, end) = (start_bar.controls(), end_bar.controls());
             assert_eq!(
                 start.decoration_layout().as_deref(),
                 Some(":minimize,maximize,close")
