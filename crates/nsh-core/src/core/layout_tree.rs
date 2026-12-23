@@ -1587,14 +1587,14 @@ where
         let known = inputs.parent_size.width.is_some();
         let mut reads_width = false;
         if !is_definite_dim(own, known) {
-            let (reads, image) = view.items_read_width(node);
+            let (reads, from_height) = view.items_read_width(node);
             reads_width = reads && view.widths_under(node) < WIDTHS_IN;
             // While the parent works out its own width, a height measured
             // here comes back as the known one it asks the width for, and an
-            // image has the width its height gives: a percentage applied to
-            // its height would narrow the parent. The parent's own layout
-            // resolves it, at a known width.
-            if image {
+            // image, or an `aspectRatio`, has the width its height gives: a
+            // percentage applied to its height would narrow the parent. The
+            // parent's own layout resolves it, at a known width.
+            if from_height {
                 view.tree.nodes[key(node)].asks_parent = true;
                 reads_width &= known;
             }
@@ -2076,8 +2076,9 @@ where
     }
 
     /// Whether an item of `node` reads its width, and whether one that does
-    /// is an image. In a row an item's `flexBasis` and the gap between two
-    /// of them are widths too.
+    /// has its width from its height: an image, or in a row what an
+    /// `aspectRatio` sizes. In a row an item's `flexBasis` and the gap
+    /// between two of them are widths too.
     fn items_read_width(&self, node: NodeId) -> (bool, bool) {
         let n = self.node(node);
         let row = is_row(n.style.flex_direction);
@@ -2088,7 +2089,9 @@ where
                 && (n.reads_parent.width || row && is_percent(n.style.flex_basis.into_raw()))
             {
                 reads = true;
-                if n.context.as_deref().is_some_and(self.tree.replaced) {
+                if n.context.as_deref().is_some_and(self.tree.replaced)
+                    || row && self.ratio_container(child).is_some()
+                {
                     return (true, true);
                 }
             }

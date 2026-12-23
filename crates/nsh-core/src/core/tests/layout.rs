@@ -1788,6 +1788,49 @@ fn an_image_with_a_percentage_keeps_the_boxes_around_it() {
     }
 }
 
+/// Nor does an item of a row with an `aspectRatio` and a percentage of its
+/// width: its height, from the ratio, came back as a smaller width too.
+#[test]
+fn a_ratio_with_a_percentage_keeps_the_boxes_around_it() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let row = ("flexDirection", text("row"));
+    let mut c = core();
+    let mut ops = Vec::new();
+    for (id, parent, style) in [
+        (2, ROOT_ID, &[("width", number(200.0)), row][..]),
+        (3, 2, &[]),
+        (4, 3, &[row]),
+        (
+            5,
+            4,
+            &[("width", text("50%")), ("aspectRatio", number(2.0))],
+        ),
+        (6, 5, &[("width", number(40.0)), ("height", number(30.0))]),
+        (7, 2, &[("width", number(30.0)), ("height", number(90.0))]),
+    ] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            style_op(id, style),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // As in Chrome.
+    assert_eq!(
+        [3, 4, 5].map(|id| frame_of(&batch, id).unwrap().size),
+        [
+            size_pt(40.0, 90.0),
+            size_pt(40.0, 10.0),
+            size_pt(20.0, 10.0)
+        ]
+    );
+}
+
 /// A box around an image with a percentage is laid out one way while its
 /// parent's width is worked out and another once it is known, so its cached
 /// layouts tell the two apart: a box next to it resized and back leaves it
