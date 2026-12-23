@@ -465,6 +465,13 @@ pub(crate) fn command(
                 window.closed.set(false);
                 window.hidden.set(false);
                 hold_owner(surface, &window);
+                // Hiding it dropped its swap chain: the frame it shows with
+                // is drawn first, as [`first_show`] does. Drawn once DWM
+                // composites it, it would show empty meanwhile (#7442).
+                // SAFETY: a plain query on the window, alive while listed.
+                if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                    paint(surface, &window);
+                }
                 crate::shell::request(hwnd, request);
             }
             request => {
@@ -3566,6 +3573,91 @@ pub(crate) mod tests {
             "SW_RESTORE must recreate swap chain and present synchronously inside WM_SIZE before WM_PAINT"
         );
 
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// Runs `act`, and says what `ready` gives each time `hwnd` is about to
+    /// show meanwhile (`WM_SHOWWINDOW`, sent before it is visible).
+    pub(crate) fn as_it_shows(
+        hwnd: HWND,
+        ready: impl Fn() -> bool,
+        act: impl FnOnce(),
+    ) -> Vec<bool> {
+        use windows::Win32::UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::WM_SHOWWINDOW,
+        };
+
+        const ID: usize = 7442;
+        struct Seen<'a> {
+            ready: &'a dyn Fn() -> bool,
+            answers: RefCell<Vec<bool>>,
+        }
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _: usize,
+            seen: usize,
+        ) -> LRESULT {
+            if msg == WM_SHOWWINDOW && wparam.0 != 0 {
+                // SAFETY: `as_it_shows` keeps it until it removes this.
+                let seen = unsafe { &*(seen as *const Seen<'_>) };
+                let ready = (seen.ready)();
+                seen.answers.borrow_mut().push(ready);
+            }
+            // SAFETY: the rest of the chain.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+
+        let seen = Seen {
+            ready: &ready,
+            answers: RefCell::default(),
+        };
+        // SAFETY: a window of this thread; `seen` outlives the subclass.
+        unsafe {
+            assert!(SetWindowSubclass(hwnd, Some(proc), ID, &raw const seen as usize).as_bool());
+            act();
+            let _ = RemoveWindowSubclass(hwnd, Some(proc), ID);
+        }
+        seen.answers.into_inner()
+    }
+
+    /// Hiding a window drops its swap chain: `show()` and `focus()` draw a
+    /// frame before it is visible again, so it never shows empty (#7442).
+    #[test]
+    fn a_hidden_app_window_is_drawn_before_it_shows_again() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = open_test_window(surface, 7, None);
+        set_test_show_state(surface, 7, 2);
+        let window = get(surface, 7).unwrap();
+        let request = |request| {
+            command(surface, 7, None, &DesktopCommand::Request(request));
+        };
+        let drawn = || {
+            window
+                .swap
+                .borrow()
+                .as_ref()
+                .is_some_and(|chain| chain.shows_a_frame())
+        };
+        request(WindowRequest::Show);
+        pump();
+        assert!(drawn(), "shown at first");
+        for reveal in [WindowRequest::Show, WindowRequest::Focus] {
+            request(WindowRequest::Hide);
+            pump();
+            assert!(window.swap.borrow().is_none(), "hidden, it keeps none");
+            let name = format!("{reveal:?}");
+            let seen = as_it_shows(hwnd, drawn, || request(reveal));
+            assert_eq!(seen, [true], "{name}");
+            pump();
+            assert!(drawn(), "{name}: it stays");
+        }
         close_all(surface);
         // SAFETY: the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
