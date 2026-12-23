@@ -3,8 +3,8 @@ import { Button, Slider } from "nsh/base";
 import { desktop, focusRing, Icon, sliderFill, sliderLook } from "./palette";
 
 // A mini player that opens into Now Playing. One animated value, how far down
-// the player is, drives everything: the panel a shader draws, the cover that
-// both states share, the two sets of controls and the list behind. The finger
+// the player is, drives everything: the panel a shader draws, the cover, title
+// and artist that both states share, the two sets of controls and the list behind. The finger
 // moves that value directly and springs move it the rest of the way, so the
 // player can be caught and turned back wherever it is.
 // Playback is simulated: there is no sound.
@@ -18,6 +18,9 @@ const BAR = 62; // the mini player's height
 const MARGIN = 10; // and the space around it
 const THUMB = 44; // its cover
 const TOP = 58; // the large cover's distance from the panel's top
+
+const TITLE = { size: 22, line: 28, mini: 15 / 22 }; // the title, and its scale in the bar
+const ARTIST = { size: 16, line: 21, mini: 13 / 16 };
 
 const TRACKS = [
   { title: "Harbor at Six", artist: "Copper Lanterns", length: 214, tint: "#c4482f" },
@@ -154,6 +157,12 @@ fn shade(uv: vec2f) -> vec4f {
 
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds) % 60).padStart(2, "0")}`;
 
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const smoothstep = (from: number, to: number, v: number) => {
+  const t = Math.min(1, Math.max(0, (v - from) / (to - from)));
+  return t * t * (3 - 2 * t);
+};
+
 /** Two triangles: the next track, or (`back`) the one before. */
 function Skip(props: { size: number; back?: boolean }) {
   return (
@@ -222,6 +231,18 @@ function Player(props: { width: number; height: number }) {
   const top = y.interpolate({ inputRange: [-240, 0, DOWN, DOWN + 160], outputRange: [-14, 0, DOWN, DOWN + 5] });
   const o = y.interpolate({ inputRange: [0, DOWN], outputRange: [1, 0] });
   const between = (from: number, to: number, a: number, b: number): AnimatedNode => o.interpolate({ inputRange: [from, to], outputRange: [a, b] });
+  // The title and artist go round the cover's corner as it grows: down its
+  // right side first, then in under it. `v` is how far open the player is.
+  const curve = (at: (v: number) => number) => {
+    const stops = Array.from({ length: 41 }, (_, i) => i / 40);
+    return o.interpolate({ inputRange: stops, outputRange: stops.map(at) });
+  };
+  const words = (v: number) => lerp((BAR - TITLE.line * TITLE.mini - ARTIST.line * ARTIST.mini) / 2, lerp((BAR + THUMB) / 2, TOP + BIG, v) + 10 + 12 * v, smoothstep(0, 0.16, v));
+  const beside = curve((v) => lerp(lerp(MARGIN + 9 + THUMB, (W + BIG) / 2, v) + 12, 36, smoothstep(0.15, 0.5, v)));
+  const titleTop = curve(words);
+  const artistTop = curve((v) => words(v) + TITLE.line * lerp(TITLE.mini, 1, v) + 3 * v);
+  // In the bar they end before its buttons.
+  const room = (scale: number) => Math.min(W - 72, (W - 2 * MARGIN - 9 - THUMB - 12 - 8 - 88) / scale);
   // The track's change (0 to 1) and how small the cover is while paused.
   const turn = createAnimatedValue(1);
   const rest = createAnimatedValue(0);
@@ -338,7 +359,7 @@ function Player(props: { width: number; height: number }) {
             paddingBottom: 26,
             justifyContent: "space-between",
             pointerEvents: open() ? "auto" : "none",
-            opacity: between(0.45, 0.85, 0, 1),
+            opacity: between(0.55, 0.95, 0, 1),
           }}
         >
           <View style={{ position: "absolute", left: 0, right: 0, top: 6, alignItems: "center" }}>
@@ -346,10 +367,8 @@ function Player(props: { width: number; height: number }) {
               <Icon name="chevron-down" size={24} tint="rgba(255,255,255,0.75)" />
             </Glyph>
           </View>
-          <View style={{ gap: 3 }}>
-            <Text style={{ fontSize: 22, fontWeight: "700", color: TEXT, numberOfLines: 1 }}>{song().title}</Text>
-            <Text style={{ fontSize: 16, color: "rgba(255,255,255,0.66)", numberOfLines: 1 }}>{song().artist}</Text>
-          </View>
+          {/* The title and artist come to rest here. */}
+          <View style={{ height: TITLE.line + 3 + ARTIST.line }} />
           <View style={{ gap: 2 }}>
             <Slider
               value={at()}
@@ -397,12 +416,9 @@ function Player(props: { width: number; height: number }) {
             testID="mini"
             accessibilityLabel={`Open Now Playing: ${song().title}, ${song().artist}`}
             onPress={() => settle(true)}
-            style={{ flex: 1, height: BAR, justifyContent: "center", paddingLeft: 9 + THUMB + 12, borderRadius: 20 }}
+            style={{ flex: 1, height: BAR, borderRadius: 20 }}
             focusVisibleStyle={focusRing()}
-          >
-            <Text style={{ fontSize: 15, fontWeight: "600", color: TEXT, numberOfLines: 1 }}>{song().title}</Text>
-            <Text style={{ fontSize: 13, color: MUTED, numberOfLines: 1 }}>{song().artist}</Text>
-          </Button>
+          />
           <Glyph label={playing() ? "Pause" : "Play"} size={44} onPress={() => playing.set(!playing())}>
             {toggle(24)}
           </Glyph>
@@ -411,8 +427,48 @@ function Player(props: { width: number; height: number }) {
           </Glyph>
         </View>
 
+        {/* The title and artist both share, laid out large as the cover is. */}
+        <View accessibilityElementsHidden={!open()} style={{ position: "absolute", left: 0, top: 0, width: W, height: H, pointerEvents: "none" }}>
+          <Text
+            testID="title"
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              maxWidth: room(TITLE.mini),
+              fontSize: TITLE.size,
+              lineHeight: TITLE.line,
+              fontWeight: "700",
+              color: TEXT,
+              numberOfLines: 1,
+              transformOrigin: "top left",
+              transform: [{ translateX: beside }, { translateY: titleTop }, { scale: between(0, 1, TITLE.mini, 1) }],
+            }}
+          >
+            {song().title}
+          </Text>
+          <Text
+            testID="artist"
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              maxWidth: room(ARTIST.mini),
+              fontSize: ARTIST.size,
+              lineHeight: ARTIST.line,
+              color: "rgba(255,255,255,0.66)",
+              numberOfLines: 1,
+              transformOrigin: "top left",
+              transform: [{ translateX: beside }, { translateY: artistTop }, { scale: between(0, 1, ARTIST.mini, 1) }],
+            }}
+          >
+            {song().artist}
+          </Text>
+        </View>
+
         {/* The cover both share, laid out large and scaled down into the bar. */}
         <Shader
+          testID="cover"
           source={COVER}
           uniforms={{ was: before(), now: track(), turn, way: way(), radius: between(0, 1, (9 * BIG) / THUMB, 16) }}
           style={{
