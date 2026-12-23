@@ -295,7 +295,7 @@ test('sharedBounds fade_out finishes without crashing and restacking keeps ifram
     </script>`);
     const result = await runPageInChrome(pathToFileURL(join(dir, 'index.html')).href);
     assert.equal(result, 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a shared element move clips its children, scales them on request, and lets go when it ends', { skip: !chromium }, async () => {
@@ -388,7 +388,7 @@ test('a shared element move clips its children, scales them on request, and lets
     </script>`);
     const result = await runPageInChrome(pathToFileURL(join(dir, 'index.html')).href);
     assert.equal(result, 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('an inset shadow inside a border fades in and out, and shows under an effect', { skip: !chromium }, async () => {
@@ -443,5 +443,5 @@ test('an inset shadow inside a border fades in and out, and shows under an effec
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
