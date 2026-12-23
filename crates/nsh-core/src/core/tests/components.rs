@@ -9370,3 +9370,18 @@ fn a_span_takes_its_hover_and_press_styles_where_the_pointer_is() {
     let t = paragraph(&mut c).expect("the pointer left");
     assert!(!style_at(&t, 17).decoration.underline);
 }
+
+/// The ids never wrap onto the root's and live nodes' (#7460).
+#[test]
+fn running_out_of_node_ids_panics_and_hands_out_no_more() {
+    let mut c = core();
+    c.components.next_id = u32::MAX - 2;
+    assert_eq!(c.components.alloc(), u32::MAX - 2);
+    assert_eq!(c.components.alloc(), u32::MAX);
+    for _ in 0..2 {
+        let stopped =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.components.alloc()));
+        let message = crate::element::component::panic_message(stopped.expect_err("no id is left"));
+        assert!(message.contains("NSH node ids ran out"), "{message}");
+    }
+}

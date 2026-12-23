@@ -1740,7 +1740,7 @@ pub(super) struct Components {
     pub(super) touch: super::touch::TouchState,
     /// Display frames and the layout direction.
     pub(super) services: super::services::Services,
-    next_id: NodeId,
+    pub(super) next_id: NodeId,
     dirty: Vec<NodeId>,
     /// Hosts whose `js_children` changed and need `js_kids` published once
     /// before the next view drain.
@@ -1941,9 +1941,18 @@ impl Components {
         components
     }
 
+    /// The id for a new node of a component. Ids are never reused; once the
+    /// odd `u32` ids are used up this panics, which stops the engine, as
+    /// wrapping would hand out the root's id and then live nodes'.
     pub(super) fn alloc(&mut self) -> NodeId {
         let id = self.next_id;
-        self.next_id += 2;
+        // 0 is never handed out: the counter is parked there once it runs out.
+        assert!(
+            id != 0,
+            "the app's components created more than 2147483647 views: NSH node ids \
+             ran out. A list or view is probably recreating its views on every frame"
+        );
+        self.next_id = id.checked_add(2).unwrap_or(0);
         id
     }
 
