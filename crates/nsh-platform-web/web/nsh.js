@@ -6113,6 +6113,7 @@ class Player {
     const host = this.shaderHost(el);
     const box = this.shaderBox(el);
     if (!box) return;
+    this.moving = undefined;
     const from = this.pictureCanvas(el, 2, box);
     if (s.running && el._shaderCanvas.width) {
       // What the running one shows.
@@ -6157,6 +6158,7 @@ class Player {
     if (this.reduceMotion()) return false;
     const r = host.getBoundingClientRect();
     if (!r.width || !r.height || !this.shaderDraws(nav.layer)) return false;
+    this.moving = undefined;
     // In the host's own points, whatever transforms it is under.
     this.watchPaint();
     const [w, h] = this.turned(host) ? [host.offsetWidth, host.offsetHeight] : [r.width, r.height];
@@ -6227,7 +6229,9 @@ class Player {
 
   /**
    * Paints `host`'s children up to `stop` for a picture: an effect's (or
-   * the root with a screen effect) as they show without the effect. `cx`
+   * the root with a screen effect) as they show without the effect, and so
+   * those of the effects a stop is in: its backdrop is what is under it
+   * there, which the effect's own output replaces only on the screen. `cx`
    * is in points from the top-left of `over`: `host` itself, a view in it
    * (a backdrop's reader), or a point of the window (`{ left, top }`) for a
    * host under no transform. The picture is in the own coordinates of
@@ -6239,10 +6243,13 @@ class Player {
     this.watchPaint();
     let touched = 0;
     for (let n = host; n; n = n.parentElement) touched = Math.max(touched, n._touched ?? 0);
-    const lifted = host.classList.contains("nsh-fx");
-    if (lifted) {
-      host.classList.add("nsh-painting");
-      host.classList.remove("nsh-fx");
+    const lifted = host.classList.contains("nsh-fx") ? [host] : [];
+    for (const el of stop instanceof Map ? stop.keys() : stop ? [stop] : []) {
+      for (let n = this.effectAbove(el, host); n; n = this.effectAbove(n, host)) if (!lifted.includes(n)) lifted.push(n);
+    }
+    for (const el of lifted) {
+      el.classList.add("nsh-painting");
+      el.classList.remove("nsh-fx");
     }
     try {
       const view = over === host || over.parentElement !== undefined;
@@ -6258,19 +6265,20 @@ class Player {
       }
       this.paintTree(cx, host, host.getBoundingClientRect(), 1, stop, owner, touched, over === host || this.turned(host) ? contentOrigin(host, 0, 0) : null);
     } finally {
-      if (lifted) {
-        host.classList.add("nsh-fx");
-        host.classList.remove("nsh-painting");
+      for (const el of lifted) {
+        el.classList.add("nsh-fx");
+        el.classList.remove("nsh-painting");
       }
-      // Lifting and putting back the host's class is the picture's own
+      // Lifting and putting back the class is the picture's own
       // doing, which changes no style it keeps.
       this._paintObserver.takeRecords();
     }
   }
 
-  /** The transform `el` paints with (`paintTransform`), `cs` its paint style. */
-  transformOf(el, cs) {
-    return this.moving?.has(el) ? paintTransform(getComputedStyle(el), el) : cs.transform;
+  /** The nearest view above `el` and in `host` whose effect hides its children (`nsh-fx`); null for none. */
+  effectAbove(el, host) {
+    for (let n = el.parentElement; n && n !== host; n = n.parentElement) if (n.classList.contains("nsh-fx")) return n;
+    return null;
   }
 
   /**
@@ -6288,7 +6296,7 @@ class Player {
       const n = path[i];
       kept ||= n === this.root;
       touched = Math.max(touched, n._touched ?? 0);
-      const t = kept ? this.transformOf(n, this.paintStyle(n, touched)) : paintTransform(getComputedStyle(n), n);
+      const t = kept ? this.paintStyle(n, touched).transform : paintTransform(getComputedStyle(n), n);
       if (t?.turns) return true;
     }
     return false;
@@ -6324,11 +6332,15 @@ class Player {
    * scheme stales all. Called before painting reads any: what changed since
    * the last picture is read again, and `moving` holds the elements an
    * animation or a CSS transition of the browser's runs on now, whose
-   * transforms change with no mutation (null for none).
+   * styles change with no mutation (null for none). Listing those costs as
+   * much as there are, so all the pictures of a frame share one list:
+   * what takes pictures forgets it first (`moving` undefined).
    */
   watchPaint() {
-    const running = this.root?.getAnimations?.({ subtree: true });
-    this.moving = running?.length ? new Set(running.map((a) => a.effect?.target)) : null;
+    if (this.moving === undefined) {
+      const running = this.root?.getAnimations?.({ subtree: true });
+      this.moving = running?.length ? new Set(running.map((a) => a.effect?.target)) : null;
+    }
     if (this._paintObserver) {
       this.touchAll(this._paintObserver.takeRecords());
       return;
@@ -6352,10 +6364,13 @@ class Player {
    * What `el` paints with from its computed style, kept until a change
    * reaches it: `touched` is the newest stamp of it and its ancestors
    * (`watchPaint`), so a picture taken again reads the styles of what
-   * changed only.
+   * changed only. A style that changes with no mutation is not kept: while
+   * the browser animates the element (`moving`), and while an effect hides
+   * it, which puts it at an opacity that is not its own.
    */
   paintStyle(el, touched) {
-    const kept = el._paintStyle;
+    const passing = this.moving?.has(el) || el.parentElement?.classList?.contains("nsh-fx");
+    const kept = passing ? null : el._paintStyle;
     if (kept && kept.stamp >= touched && kept.stamp >= this.paintReset) return kept;
     const cs = getComputedStyle(el);
     const visibleColor = (c) => c && c !== "transparent" && !/rgba\([^)]*,\s*0\)$/.test(c);
@@ -6400,7 +6415,7 @@ class Player {
       objectFit: cs.objectFit,
       transform: paintTransform(cs, el),
     };
-    el._paintStyle = style;
+    if (!passing) el._paintStyle = style;
     return style;
   }
 
@@ -6536,6 +6551,7 @@ class Player {
       d.right = r.right + m;
       d.bottom = r.bottom + m;
       d.ratio = this.pictureRatio(d.el._shader);
+      d.effect = this.effectAbove(d.el, this.root);
       d.pw = Math.max(1, Math.round((w + 2 * m) * d.ratio));
       d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
@@ -6594,6 +6610,8 @@ class Player {
       for (const set of sets) {
         // One painting has one scale: only views at the same one share it.
         if (set.ratio !== ratio) continue;
+        // And lifts the same effects (`paintHost`): a view outside one sees its output.
+        if (set.effect !== d.effect) continue;
         const dx = (d.x - set.x) * ratio;
         const dy = (d.y - set.y) * ratio;
         if (!whole(dx) || !whole(dy)) continue;
@@ -6612,7 +6630,7 @@ class Player {
         joined = true;
         break;
       }
-      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px, ratio });
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px, ratio, effect: d.effect });
     }
     const out = [];
     for (const set of sets) {
@@ -6663,6 +6681,7 @@ class Player {
    */
   paintTree(cx, node, base, opacity, stop, owner, touched = Infinity, within = null) {
     const stops = stop instanceof Map ? stop : null;
+    const veiled = node.classList?.contains("nsh-fx");
     for (const child of node.children) {
       if (stops) {
         const snap = stops.get(child);
@@ -6674,10 +6693,12 @@ class Player {
       } else if (child === stop) return true;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
+      // An effect's output shows in place of its children.
+      if (veiled && !child.classList.contains("nsh-fx-out")) continue;
       const stamp = Math.max(touched, child._touched ?? 0);
       const cs = this.paintStyle(child, stamp);
       if (!cs.shown) continue;
-      const t = this.transformOf(child, cs);
+      const t = cs.transform;
       const alpha = opacity * cs.opacity;
       if (alpha <= 0 || cs.hidden || t?.away) {
         if (stops) {
@@ -6913,6 +6934,7 @@ class Player {
     }
     let again = false;
     let shared = false;
+    this.moving = undefined;
     const now = performance.now();
     for (const el of this.shadersInOrder()) {
       const s = el._shader;
@@ -6959,6 +6981,8 @@ class Player {
       }
       again ||= runs;
     }
+    // Holds no view until the next frame.
+    this.moving = undefined;
     this.fitSharedCanvas(now);
     // A view this frame marked (a screen effect another shader drew under,
     // `shaderDirty`) has queued the next one already: a second callback

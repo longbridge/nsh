@@ -4,11 +4,12 @@
 // Run: node --test crates/nsh-platform-web/web/shader-picture-browser.test.mjs
 // Skipped without a Chromium (`CHROME` names one).
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
 const chromium = [process.env.CHROME, 'chromium', 'chromium-browser', 'google-chrome',
@@ -16,21 +17,20 @@ const chromium = [process.env.CHROME, 'chromium', 'chromium-browser', 'google-ch
   try { execFileSync(name, ['--version'], { stdio: 'ignore' }); return true; } catch { return false; }
 });
 
-/** Runs `body` (it returns a JSON value) in a page with a player whose `root` is 400 points square, at the window's top left. */
+/** Runs `body` (it returns a JSON value) in a page with a player whose `root` is 400 points square, at the window's top left.
+ * In real time: the page's animation frames run, and it posts what it got. */
 async function inPage(body) {
-  const dir = await mkdtemp(join(tmpdir(), 'nsh-shader-picture-'));
-  try {
-    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
-    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, measureDrawnText };').toString('base64');
-    await writeFile(join(dir, 'index.html'), `<!doctype html><style>
+  const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+  const page = `<!doctype html><style>
       body { margin: 0; } #root, #root * { box-sizing: border-box; }
       #root, #root div { position: absolute; } .nsh-run { position: absolute; white-space: pre; }
     </style><div id="root" style="left:0;top:0;width:400px;height:400px"></div>
     <script type="module">
-      import { Player, measureDrawnText } from '${module}';
+      import { Player, measureDrawnText, runtimeSheet, KEYFRAMES } from '/nsh.js';
+      runtimeSheet('shader-pictures', KEYFRAMES);
       const root = document.querySelector('#root');
       const player = Object.create(Player.prototype);
-      Object.assign(player, { root, shaderViews: new Set(), metricsCache: new Map(), shaderDraws: () => true });
+      Object.assign(player, { root, shaderViews: new Set(), metricsCache: new Map(), size: [400, 400] });
       /** A view in \`parent\`: its frame, more CSS and what it holds. */
       const add = (parent, [x, y, w, h], css = '', html = '') => {
         const el = document.createElement('div');
@@ -49,9 +49,27 @@ async function inPage(body) {
       };
       const picture = (el, input) => {
         shader(el, input);
+        player.moving = undefined;
         player.paintInputs(el);
         return el._shader.pictures[input];
       };
+      /** Mounts \`el\` as the engine does, its shader drawing what it samples: \`role\` 0 a fill, 1 an effect, 3 a screen's; no \`input\`, plain green. */
+      const mount = (el, role, input, animated = false) => {
+        const plain = input == null;
+        const head = '#version 300 es\\nprecision highp float;';
+        player.view = () => el;
+        player.op_sh(['sh', 1, {
+          key: plain ? 'plain' : 'copy', role, overflow: 0, words: [], slots: [], animated, progress: 0,
+          pictures: plain ? [] : [['t', input]],
+          vs: head + 'out vec2 uv; void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);'
+            + 'uv = vec2(p.x, 1.0 - p.y); gl_Position = vec4(p * 2.0 - 1.0, 0, 1); }',
+          fs: head + 'in vec2 uv; out vec4 o;'
+            + (plain ? 'void main() { o = vec4(0, 1, 0, 1); }' : 'uniform sampler2D t; void main() { o = texture(t, uv); }'),
+        }]);
+        return el;
+      };
+      const frames = async (n) => { for (let i = 0; i < n; i++) await new Promise((r) => requestAnimationFrame(r)); };
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       const data = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
       /** The largest difference of a channel between two pictures. */
       const differ = (a, b) => {
@@ -75,19 +93,45 @@ async function inPage(body) {
         }
         return [l, t, r, b].map((v) => v / devicePixelRatio);
       };
-      try {
-        const got = await (async () => { ${body} })();
-        document.body.dataset.result = encodeURIComponent(JSON.stringify(got));
-      } catch (e) { document.body.dataset.result = encodeURIComponent(JSON.stringify('failed: ' + e.stack)); }
-    </script>`);
-    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--window-size=800,600',
-      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=2000',
-      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 4 * 1024 * 1024 });
-    const got = JSON.parse(decodeURIComponent(html.match(/data-result="([^"]*)"/)?.[1] ?? '%22no result%22'));
-    assert.ok(typeof got !== 'string', got);
-    return got;
-  } finally { await rm(dir, { recursive: true, force: true }); }
+      let got;
+      try { got = { value: await (async () => { ${body} })() }; } catch (e) { got = { error: e.stack }; }
+      await fetch('/result', { method: 'POST', body: JSON.stringify(got) });
+    </script>`;
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-shader-picture-'));
+  let answer;
+  const answered = new Promise((resolve) => { answer = resolve; });
+  const server = createServer(async (req, res) => {
+    if (req.method === 'POST') {
+      let text = '';
+      for await (const part of req) text += part;
+      res.end();
+      answer(JSON.parse(text));
+      return;
+    }
+    const module = req.url === '/nsh.js';
+    if (!module && req.url !== '/') { res.writeHead(404).end(); return; }
+    res.writeHead(200, { 'content-type': module ? 'text/javascript' : 'text/html; charset=utf-8' });
+    res.end(module ? source + '\nexport { Player, measureDrawnText, runtimeSheet, KEYFRAMES };' : page);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const proc = spawn(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--window-size=800,600',
+    '--enable-unsafe-swiftshader', '--no-first-run', '--no-default-browser-check', '--user-data-dir=' + join(dir, 'profile'),
+    `http://127.0.0.1:${server.address().port}/`], { stdio: 'ignore' });
+  const late = setTimeout(() => answer({ error: 'no result' }), 30000);
+  try {
+    const got = await answered;
+    assert.ok(!got.error, got.error);
+    return got.value;
+  } finally {
+    clearTimeout(late);
+    const exited = once(proc, 'exit');
+    proc.kill('SIGKILL');
+    await exited;
+    server.closeAllConnections();
+    server.close();
+    // Its helpers may still write there for a moment.
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 }
 
 test("a shader's content is the same picture whatever transforms are above it", { skip: !chromium }, async () => {
@@ -173,6 +217,7 @@ test("backdrops share a painting as their content scrolls, those under a transfo
     for (let i = 0; i < 20; i++) add(list, [0, i * 50, 400, 50], 'background:rgb(' + i * 10 + ',0,0)');
     const views = [add(root, [10, 100, 40, 40]), add(root, [60, 100, 40, 40]), add(root, [110, 100, 40, 40], 'transform:rotate(180deg)')];
     const seen = [];
+    player.shaderDraws = () => true;
     let paints = 0;
     const paintHost = player.paintHost;
     player.paintHost = function (...args) { paints++; return paintHost.apply(this, args); };
@@ -250,6 +295,7 @@ test('a picture is taken after the shaders in it drew their frame, once', { skip
       return true;
     };
     player.fitSharedCanvas = () => {};
+    player.shaderDraws = () => true;
     let pictures = 0;
     const paintHost = player.paintHost;
     player.paintHost = function (...args) { pictures++; return paintHost.apply(this, args); };
@@ -266,4 +312,87 @@ test('a picture is taken after the shaders in it drew their frame, once', { skip
     return { drawn, pictures };
   `);
   assert.deepEqual(got, { drawn: ['inner', 'outer 255,0,0,255', 'inner', 'outer 0,128,0,255'], pictures: 2 });
+});
+
+test('an effect in an effect keeps both pictures whole as their content changes', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const outer = add(root, [0, 0, 200, 200]);
+    const page = add(outer, [0, 0, 200, 200], 'background:rgb(255,0,0)');
+    const inner = add(page, [10, 10, 50, 50]);
+    const leaf = add(inner, [0, 0, 50, 50], 'background:rgb(0,0,255)');
+    mount(outer, 1, 0);
+    mount(inner, 1, 0);
+    const seen = [];
+    for (let i = 0; i < 3; i++) {
+      leaf.style.left = i + 'px';
+      await frames(4);
+      seen.push([pixel(outer._shaderCanvas, 150, 150), pixel(outer._shaderCanvas, 40, 40), pixel(inner._shaderCanvas, 30, 30)]);
+    }
+    return seen;
+  `);
+  const whole = ['255,0,0,255', '0,0,255,255', '0,0,255,255'];
+  assert.deepEqual(got, [whole, whole, whole]);
+});
+
+test('backdrops in an effect read the surface under it, and one after it reads its output', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const effect = add(root, [0, 0, 300, 100]);
+    const page = add(effect, [20, 0, 200, 100], 'background:rgb(255,0,0)');
+    const a = add(page, [0, 0, 40, 40]), b = add(page, [60, 0, 40, 40]);
+    const after = add(root, [160, 0, 40, 40]);
+    mount(effect, 1, 0);
+    // What it draws is not its content: green over it all.
+    const draw = player.drawShader;
+    player.drawShader = function (el, t) {
+      draw.call(this, el, t);
+      if (el !== effect || !effect._green) return;
+      const g = el._shaderCanvas.getContext('2d');
+      g.globalCompositeOperation = 'source-over';
+      g.fillStyle = 'rgb(0,255,0)';
+      g.fillRect(0, 0, 900, 900);
+    };
+    for (const el of [a, b, after]) mount(el, 0, 1);
+    const seen = [];
+    for (const green of [false, true, true]) {
+      effect._green = green;
+      page.style.height = 100 + seen.length + 'px';
+      await frames(4);
+      seen.push([pixel(effect._shader.pictures[0], 150, 50), ...[a, b, after].map((el) => pixel(el._shader.pictures[1], 20, 20))]);
+    }
+    return seen;
+  `);
+  const [red, green] = ['255,0,0,255', '0,255,0,255'];
+  assert.deepEqual(got, [[red, red, red, red], [red, red, red, green], [red, red, red, green]]);
+});
+
+test("a picture taken after a view's transition ended shows it where it ended", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const card = add(root, [50, 50, 100, 40], 'background:rgb(255,0,0);transition:transform 150ms linear;transform:scale(0.8)');
+    const other = add(root, [300, 300, 5, 5]);
+    const glass = mount(add(root, [0, 0, 200, 200]), 0, 1);
+    await frames(4);
+    const pressed = ink(glass._shader.pictures[1]);
+    card.style.transform = 'scale(1)';
+    await wait(400);
+    other.style.left = '301px';
+    await frames(4);
+    return { pressed, released: ink(glass._shader.pictures[1]) };
+  `);
+  assert.deepEqual(got, { pressed: [60, 54, 140, 86], released: [50, 50, 150, 90] });
+});
+
+test("the pictures of a frame list the browser's animations once", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const list = root.getAnimations.bind(root);
+    let lists = 0;
+    root.getAnimations = (options) => { lists++; return list(options); };
+    const views = [];
+    for (let i = 0; i < 5; i++) views.push(mount(add(root, [i * 60, 0, 50, 50], '', '<div style="left:0;top:0;width:9px;height:9px"></div>'), 1, 0));
+    await frames(4);
+    lists = 0;
+    for (const el of views) el.firstChild.style.left = '1px';
+    await frames(4);
+    return lists;
+  `);
+  assert.equal(got, 1);
 });
