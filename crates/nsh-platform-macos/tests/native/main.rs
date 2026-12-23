@@ -185,6 +185,8 @@ mod selection_autoscroll;
 #[cfg(target_os = "macos")]
 mod selection_keys;
 #[cfg(target_os = "macos")]
+mod selection_menu;
+#[cfg(target_os = "macos")]
 mod selection_press;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod shader_content;
@@ -503,6 +505,8 @@ fn main() {
                 scroll_indicator_layout::run();
             } else if std::env::var_os("NSH_SELECTION_KEYS_CHECK_ONLY").is_some() {
                 selection_keys::run();
+            } else if std::env::var_os("NSH_SELECTION_MENU_CHECK_ONLY").is_some() {
+                selection_menu::run();
             } else if std::env::var_os("NSH_SELECTION_PRESS_CHECK_ONLY").is_some() {
                 selection_press::run();
             } else if std::env::var_os("NSH_EMBEDDED_SCROLL_CHECK_ONLY").is_some() {
@@ -675,6 +679,7 @@ fn main() {
                 input_wheel_chain::run();
                 selection_autoscroll::run();
                 selection_keys::run();
+                selection_menu::run();
                 selection_press::run();
                 nested_bounce::run();
                 nested_indicator::run();
