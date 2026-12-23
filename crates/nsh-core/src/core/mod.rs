@@ -2256,7 +2256,8 @@ pub struct Core<M: TextEngine> {
     detached_shader_refusals: Vec<(NodeId, u64)>,
     /// Web views whose URL `webview.hosts` does not grant, set while the
     /// app may add an origin at run time (`webview.runtimeOrigin`): their
-    /// `allowOrigin` may come later in the same render, so they are
+    /// `allowOrigin` may come later in the same render, as may the
+    /// `url_scheme` that serves a URL of the app's own scheme, so they are
     /// checked when their props go out ([`Self::settle_web_urls`]).
     web_unchecked: rustc_hash::FxHashSet<(Key, NodeId)>,
     /// Shader transitions this commit starts ([`MountItem::ShaderTransition`]),
