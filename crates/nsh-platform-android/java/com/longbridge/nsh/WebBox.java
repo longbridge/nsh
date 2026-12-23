@@ -620,7 +620,7 @@ final class WebBox extends WidgetBox {
         this.injected = injected;
         boolean beforeChanged = !Objects.equals(injectedBefore, this.injectedBefore);
         this.injectedBefore = injectedBefore;
-        if (revived || beforeChanged) setStartScript(revived);
+        if (beforeChanged) setStartScript();
         // The page shown takes the change now; pages loaded later as they start.
         if (this.source != null && scrollable != this.scrollable) web.evaluateJavascript(noScroll(scrollable), null);
         this.scrollable = scrollable;
@@ -656,9 +656,9 @@ final class WebBox extends WidgetBox {
         settings.setDisplayZoomControls(false);
     }
 
-    /** Before the source loads: the script counts from the next document on. {@code fresh}: a new WebView, with none. */
-    private void setStartScript(boolean fresh) {
-        if (startScript != null && !fresh) startScript.remove();
+    /** Before a page loads: the script counts from the next document on. */
+    private void setStartScript() {
+        if (startScript != null) startScript.remove();
         startScript = injectedBefore == null ? null : WebStartScript.add(web, injectedBefore);
     }
 
@@ -730,6 +730,9 @@ final class WebBox extends WidgetBox {
         if (zoomable) zoom(settings);
         settings.setJavaScriptEnabled(javaScriptEnabled);
         if (userAgent != null) settings.setUserAgentString(userAgent);
+        // The former one went with the WebView it was added to.
+        startScript = null;
+        setStartScript();
         fresh.setVerticalScrollBarEnabled(scrollable);
         fresh.setHorizontalScrollBarEnabled(scrollable);
         return true;
@@ -740,10 +743,7 @@ final class WebBox extends WidgetBox {
         if (disposed) return;
         if (processGone) {
             // reload() shows the app's page again in a new WebView.
-            if (kind == 4 && source != null && revive()) {
-                setStartScript(true);
-                loadSource();
-            }
+            if (kind == 4 && source != null && revive()) loadSource();
             return;
         }
         if (kind >= 4 && kind <= 6) {
