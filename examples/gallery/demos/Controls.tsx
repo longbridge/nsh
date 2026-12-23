@@ -1303,7 +1303,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     );
   }
 
-  /** What the lists of the cards below share: as wide as the trigger with a pointer (wider with `minWidth`), a sheet on a phone. */
+  /** What the lists of the cards below share: at least as wide as the trigger with a pointer (or as `minWidth`), a sheet on a phone. */
   const listProps = (minWidth?: number) => ({
     offset: 4,
     margin: 8,

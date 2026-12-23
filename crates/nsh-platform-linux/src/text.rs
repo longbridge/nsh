@@ -4847,7 +4847,7 @@ mod tests {
                 }
                 {
                     let mut state = view.state_mut();
-                    state.style = Box::new(s.view);
+                    *state.style = s.view;
                     state.frame = crate::gtk_test::frame(0.0, 0.0, w, h);
                 }
                 let snapshot = gtk::Snapshot::new();

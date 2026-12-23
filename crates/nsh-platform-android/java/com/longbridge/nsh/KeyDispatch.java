@@ -1,10 +1,12 @@
 package com.longbridge.nsh;
 
+import android.graphics.Rect;
 import android.os.SystemClock;
 import android.util.SparseArray;
 import android.util.SparseBooleanArray;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewParent;
 
 /**
@@ -49,6 +51,10 @@ import android.view.ViewParent;
  * scrolling that way) moves the focus to the first stop on screen
  * ({@link ArrowEntry}). From then on Android's own directional navigation
  * moves it. Enter and the D-pad centre keep Android's default.
+ *
+ * <p>A scroll key that neither the app nor Android took scrolls the page
+ * ({@link #scroll}): Android's scroll views take keys only while the focus
+ * is inside them.
  *
  * <p>An uncaptured Return or Space down reaches Android's native pressed
  * state. If a repeat or release becomes captured, the native state is
@@ -236,6 +242,78 @@ final class KeyDispatch {
         nativeCancelled.clear();
         back.reset();
         backDown = null;
+    }
+
+    /**
+     * A key down that neither the app nor the focused view took, the scroll
+     * views around the focus included: scrolls the innermost scroll view in
+     * the middle of the window that can move that way ({@link ScrollKeys}),
+     * as the desktops and the web do. A field or a hosted native view keeps
+     * its keys, also those it does not use. While a view has the focus an
+     * arrow moves the focus and Space presses, so both scroll only when
+     * none has; an arrow Android takes outside the app stays Android's.
+     */
+    boolean scroll(KeyEvent e) {
+        if (e.getAction() != KeyEvent.ACTION_DOWN || mounter.handle() == 0) return false;
+        int code = e.getKeyCode();
+        boolean shift = e.isShiftPressed();
+        int move = ScrollKeys.move(code, shift, e.isCtrlPressed(), e.isAltPressed() || e.isMetaPressed());
+        if (move == ScrollKeys.NONE) return false;
+        View focus = focus();
+        if (mounter.keyNode(focus, fallback) == 0) return false;
+        boolean arrow = move == ScrollKeys.LINE;
+        if ((arrow || code == ScrollKeys.SPACE) && focus != null && focus != root) return false;
+        if (arrow && elsewhere(ArrowEntry.direction(code))) return false;
+        ScrollBox box = scrollable(ScrollKeys.across(code), ScrollKeys.sign(code, shift));
+        if (box == null) return false;
+        box.keyScroll(move, ScrollKeys.sign(code, shift), ScrollKeys.across(code));
+        taken.put(code, true);
+        return true;
+    }
+
+    /**
+     * The innermost scroll view around the middle of the window that a key
+     * can move towards `sign`: for a vertical key a vertical one first,
+     * then a horizontal one, as a wheel moves those. A dialog's content may
+     * leave its window's middle free (a sheet at the bottom): there the one
+     * that shows the most.
+     */
+    private ScrollBox scrollable(boolean across, int sign) {
+        ScrollBox other = null;
+        View v = TouchTracker.deepest(root, root.getWidth() / 2f, root.getHeight() / 2f);
+        while (v != null) {
+            if (v instanceof ScrollBox) {
+                ScrollBox box = (ScrollBox) v;
+                if (box.keyScrolls(sign, across)) {
+                    if (box.horizontal() == across) return box;
+                    if (!across && other == null) other = box;
+                }
+            }
+            if (v == root) break;
+            ViewParent parent = v.getParent();
+            v = parent instanceof View ? (View) parent : null;
+        }
+        return other != null || !ModalHost.isRoot(root) ? other : largest(root, across, sign, null);
+    }
+
+    /** The scroll view along the key's axis in `v` that it can move and that shows the most, or `best`. */
+    private static ScrollBox largest(View v, boolean across, int sign, ScrollBox best) {
+        if (v.getVisibility() != View.VISIBLE) return best;
+        if (v instanceof ScrollBox) {
+            ScrollBox box = (ScrollBox) v;
+            if (box.horizontal() == across && box.keyScrolls(sign, across) && shown(box) > shown(best)) best = box;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) best = largest(group.getChildAt(i), across, sign, best);
+        }
+        return best;
+    }
+
+    /** The area (px²) of `view` on screen. */
+    private static long shown(View view) {
+        Rect rect = new Rect();
+        return view != null && view.getGlobalVisibleRect(rect) ? (long) rect.width() * rect.height() : 0;
     }
 
     private View focus() {
