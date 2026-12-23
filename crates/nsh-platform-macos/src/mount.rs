@@ -8,7 +8,10 @@ use std::{
     rc::Rc,
 };
 
-use nsh_core::{Command, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind, canvas::Damage};
+use nsh_core::{
+    Command, EventKind, EventPayload, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind,
+    canvas::Damage,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{sight::Sights, surface::Surface, view::NshView};
@@ -72,6 +75,10 @@ pub(crate) struct Mounter {
     /// Whether this batch mutated tree structure, geometry, scrolling, text, or
     /// selectability in a way that could affect an active area selection.
     selection_dirty: Cell<bool>,
+    /// The views that lost the keyboard focus as this batch took them out
+    /// of their window, and whether it put them in a parent again
+    /// ([`Mounter::report_moved_blurs`]).
+    unfocused: RefCell<Vec<(NshView, bool)>>,
 }
 
 /// Items known never to change tree structure, layout geometry, scroll
@@ -133,6 +140,7 @@ impl Mounter {
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
             selection_dirty: Cell::new(false),
+            unfocused: RefCell::default(),
         }
     }
 
@@ -453,9 +461,29 @@ impl Mounter {
         }
     }
 
+    /// The focused views the batch moved, taken out of their window and put
+    /// back in one, hear their blur. The core blurs a view left out of any
+    /// window itself (one still in it only as its removal animates too), and
+    /// a deleted one hears none.
+    fn report_moved_blurs(&self, surface: &Surface) {
+        let moved: Vec<NshView> = self
+            .unfocused
+            .borrow_mut()
+            .extract_if(.., |(view, moved)| {
+                *moved && view.key_window().is_some() && !crate::transition::animating_out(view)
+            })
+            .map(|(view, _)| view)
+            .collect();
+        for view in moved.iter().filter(|view| self.alive(view)) {
+            surface.event(view.id(), EventKind::Blur, EventPayload::None);
+        }
+    }
+
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
+        self.report_moved_blurs(surface);
+        self.unfocused.get_mut().clear();
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
         if !self.dirty_sticky.is_empty() {
@@ -565,6 +593,9 @@ impl Mounter {
                 let (Some(parent), Some(child)) = (self.get(parent_id), self.get(*child)) else {
                     return;
                 };
+                for (view, moved) in self.unfocused.borrow_mut().iter_mut() {
+                    *moved |= view.is_within(child.ns());
+                }
                 match child.kind() {
                     ViewKind::Modal => return crate::navigation::present(surface, child),
                     ViewKind::HeaderItem => {
@@ -585,6 +616,11 @@ impl Mounter {
                     return;
                 }
                 if child.has_parent() && !child.detach_for_same_window_insert(parent) {
+                    // It leaves the window, if for a moment, and the focus
+                    // does not go with it.
+                    if let Some(view) = crate::input::end_focus(surface, child) {
+                        self.unfocused.borrow_mut().push((view, true));
+                    }
                     child.unparent();
                 }
                 child.insert_before(parent, before);
@@ -600,7 +636,9 @@ impl Mounter {
             }
             MountItem::Remove { id } => {
                 if let Some(view) = self.get(*id) {
-                    crate::input::removed(surface, view);
+                    if let Some(focused) = crate::input::removed(surface, view) {
+                        self.unfocused.borrow_mut().push((focused, false));
+                    }
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
                         self.detach(surface, view);
@@ -628,8 +666,8 @@ impl Mounter {
                             .parent_view()
                             .is_some_and(|p| self.deleting.contains(&p.id()));
                     // Inside, it leaves with its root.
-                    if !inside {
-                        crate::input::removed(surface, &view);
+                    if !inside && let Some(focused) = crate::input::removed(surface, &view) {
+                        self.unfocused.borrow_mut().push((focused, false));
                     }
                     if inside {
                         // Its running layout animation ends with it.
@@ -998,7 +1036,11 @@ impl Mounter {
                     crate::native::component_props(surface, view, props);
                 }
             }
-            MountItem::Command { id, command } => self.command(surface, *id, command),
+            MountItem::Command { id, command } => {
+                // Before the focus it may give one of them again.
+                self.report_moved_blurs(surface);
+                self.command(surface, *id, command);
+            }
             // The animator's (`Surface::apply`).
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }

@@ -2910,9 +2910,11 @@ fn foreign_mark(holder: &NSView) -> Option<&Cell<bool>> {
 /// keyboard focus: re-adding it to `container` would take the focus out
 /// of it (AppKit removes a view before adding it again).
 fn holds_focus(container: &NSView, view: &NSView) -> bool {
-    if superview(view).as_deref() != Some(container) {
-        return false;
-    }
+    superview(view).as_deref() == Some(container) && focus_within(view)
+}
+
+/// Whether the first responder of `view`'s window is `view` or in it.
+fn focus_within(view: &NSView) -> bool {
     let Some(responder) = view
         .window()
         .and_then(|w| crate::popup::focus_window(&w).firstResponder())
@@ -5731,14 +5733,18 @@ impl NshView {
     }
 
     /// Detaches parent bookkeeping without calling `removeFromSuperview` or
-    /// blurring inputs when `self` holds inputs and moves to another parent
-    /// in the same `NSWindow`. AppKit's `addSubview:` then transfers the view
-    /// directly so first responder, field editors, and active IME compositions
-    /// stay intact. Returns `true` when detached in place.
+    /// blurring when `self` holds inputs or the keyboard focus and moves to
+    /// another parent in the same `NSWindow`. AppKit's `addSubview:` then
+    /// transfers the view directly so first responder, field editors, and
+    /// active IME compositions stay intact. Returns `true` when detached in
+    /// place.
     pub(crate) fn detach_for_same_window_insert(&self, parent: &NshView) -> bool {
         if self.is_leaf_layer()
-            || self.state().input_count == 0
             || self.parent_view().as_ref() == Some(parent)
+            || self.state().input_count == 0
+                // One that could go in the new parent as a leaf leaves the
+                // view hierarchy.
+                && (!focus_within(self.ns()) || self.box_ok(false))
         {
             return false;
         }
