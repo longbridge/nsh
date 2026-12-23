@@ -2935,6 +2935,27 @@ fn placeholders_ask_for_their_rows_as_they_come_near() {
     assert_eq!(asked_rows(&mut c), Vec::<NodeId>::new());
 }
 
+/// A windowed list's spacer stands for all the rows it leaves out: no
+/// placeholder is sized by it, or each would add a share of its height.
+#[test]
+fn placeholders_take_no_size_from_an_invisible_spacer() {
+    let mut c = core();
+    let mut ops = rows_and_placeholders(6);
+    ops.extend(child_view(
+        1000,
+        2,
+        80_000.0,
+        &[("visibility", StyleValue::Str("hidden"))],
+    ));
+    apply(&mut c, ops);
+    c.commit();
+    assert_eq!(c.measure(100).unwrap().frame, rect(0.0, 500.0, 320.0, 50.0));
+    assert_eq!(
+        c.measure(1000).unwrap().frame,
+        rect(0.0, 800.0, 320.0, 80_000.0)
+    );
+}
+
 #[test]
 fn placeholders_among_absolutely_placed_rows_ask_for_their_rows_at_once() {
     let mut c = core();

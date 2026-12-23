@@ -2896,32 +2896,16 @@ mod tests {
     /// command the page ignores: nothing is drawn and nothing is logged.
     #[test]
     fn the_apps_tokens_are_no_unsupported_command() {
-        use std::sync::Mutex;
-
-        static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        struct Capture;
-        impl log::Log for Capture {
-            fn enabled(&self, _: &log::Metadata) -> bool {
-                true
-            }
-            fn log(&self, record: &log::Record) {
-                if record.level() == log::Level::Warn {
-                    WARNINGS.lock().unwrap().push(record.args().to_string());
-                }
-            }
-            fn flush(&self) {}
-        }
-        log::set_logger(&Capture).expect("no other logger in these tests");
-        log::set_max_level(log::LevelFilter::Warn);
-
-        let mut out = Out::new();
-        encode_command(
-            &mut out,
-            nsh_core::ROOT_ID,
-            &Command::Tokens(std::sync::Arc::new(nsh_core::element::Tokens::default())),
-        );
-        assert_eq!(out.finish(), "[]");
-        assert_eq!(*WARNINGS.lock().unwrap(), Vec::<String>::new());
+        let warnings = crate::test_log::warnings_of(|| {
+            let mut out = Out::new();
+            encode_command(
+                &mut out,
+                nsh_core::ROOT_ID,
+                &Command::Tokens(std::sync::Arc::new(nsh_core::element::Tokens::default())),
+            );
+            assert_eq!(out.finish(), "[]");
+        });
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     #[test]

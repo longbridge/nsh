@@ -1986,6 +1986,10 @@ fn refusals_name_the_host_to_grant_or_how_to_write_the_url() {
         assert!(!message.contains("add `"), "{message}");
         assert!(message.contains("%5C"), "{message}");
     }
+    // The hosts are of http(s) pages: adding `app` would grant nothing.
+    let message = refusal("app-assets://app/index.html");
+    assert!(!message.contains("add `"), "{message}");
+    assert!(message.contains("not `app-assets:` ones"), "{message}");
 }
 
 #[test]
