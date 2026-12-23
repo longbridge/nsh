@@ -26,5 +26,7 @@ nsh-jsx = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/nsh
 nsh-base.workspace = true
 # The example app crate `examples/rust-exports` imports (`one`).
 rust-exports-native = { path = "../../examples/rust-exports/native" }
+# The UI set `examples/extra` imports (`one`).
+nsh-extra = { path = "../nsh-extra", features = ["share", "speech"] }
 env_logger.workspace = true
 serde_json.workspace = true

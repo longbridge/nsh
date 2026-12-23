@@ -36,6 +36,11 @@ const TYPES: &str = include_str!("../runtime/types.ts");
 const NSH_DECL: &str = include_str!("../runtime/decl/index.d.ts");
 const DESKTOP_DECL: &str = include_str!("../runtime/decl/desktop.d.ts");
 
+/// The runtime's modules written in Rust served from their registries, as
+/// UI sets are (their functions run by the core, which checks the app's
+/// capabilities).
+const RUNTIME_MODULES: &[&str] = &["fs/promises", "os", "process", "net", "websocket"];
+
 /// The function the runtime gives events to: `(id, handler name, payload
 /// as JSON)`.
 type Dispatcher = TsFunc<(f64, String, String), ()>;
@@ -196,9 +201,18 @@ impl App {
         env: &Environment,
         host: Option<Rc<dyn nsh_core::host_channel::HostBridge>>,
     ) -> Result<App, Error> {
+        // The UI sets and the runtime's modules written in Rust that
+        // `nsh-tsl` serves from their registries (`fs/promises`, ...).
+        let mut sets: Vec<&nsh_core::element::Registry> = ui_sets.iter().collect();
+        sets.extend(
+            nsh_core::runtime::registries()
+                .iter()
+                .filter(|r| r.specifier().is_some_and(|s| RUNTIME_MODULES.contains(&s))),
+        );
+        let ui_sets = &sets[..];
         let mut functions = HashMap::new();
         let mut classes = HashMap::new();
-        for set in ui_sets.iter().flat_map(nsh_core::element::Registry::sets) {
+        for set in ui_sets.iter().flat_map(|r| r.sets()) {
             for m in set.module_specs() {
                 for f in &m.functions {
                     functions.insert((m.name.to_owned(), f.name.to_owned()), f.call);

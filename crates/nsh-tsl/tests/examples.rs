@@ -352,6 +352,9 @@ fn one() {
             if example.starts_with("rust-exports/") {
                 sets.push(rust_exports_native::registry());
             }
+            if example.starts_with("extra/") {
+                sets.push(nsh_extra::registry());
+            }
             match nsh_tsl::App::start_with(&path, &source, &sets, &desktop()) {
                 Ok(mut app) => {
                     let mut ops = Vec::new();

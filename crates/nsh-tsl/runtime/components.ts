@@ -182,15 +182,47 @@ function revive(v: any): any {
 const cells: Map<number, Cell<any>> = new Map();
 
 /** The functions Rust holds, by id. */
-const callbacks: Map<number, (...args: any[]) => unknown> = new Map();
+const callbacks: Map<number, any> = new Map();
 let lastCallback = 0;
 
 /** Function `f` as an argument: a handle Rust calls it by. */
-export function cb(f: ((...args: any[]) => unknown) | null | undefined): unknown {
+export function cb(f: any): unknown {
   if (f === null || f === undefined) return f;
   lastCallback++;
   callbacks.set(lastCallback, f);
   return { $callback: lastCallback };
+}
+
+/** Argument `a` as it crosses: a function as a handle (`cb`). */
+function fnArg(a: any): any {
+  return typeof a === "function" ? cb(a) : a;
+}
+
+/** A call's arguments as they cross (functions as handles). Temporary:
+ * functions inside objects and arrays do not cross. */
+function encode(args: unknown[]): unknown[] {
+  const out: unknown[] = [];
+  for (const a of args) out.push(fnArg(a));
+  return out;
+}
+
+/** `f(...args)` of a function held as `any` (no spread through `any` on
+ * ts-lite). */
+function callAny(f: any, args: any[]): unknown {
+  switch (args.length) {
+    case 0:
+      return f();
+    case 1:
+      return f(args[0]);
+    case 2:
+      return f(args[0], args[1]);
+    case 3:
+      return f(args[0], args[1], args[2]);
+    case 4:
+      return f(args[0], args[1], args[2], args[3]);
+    default:
+      return f(args[0], args[1], args[2], args[3], args[4]);
+  }
 }
 
 setCallbackListener((id: number, json: string): string => {
@@ -214,7 +246,7 @@ setCallbackListener((id: number, json: string): string => {
   if (f === undefined) return JSON.stringify({ error: { message: "the function was let go" } });
   try {
     const args: any[] = revive(JSON.parse(json));
-    const r: unknown = f(...args);
+    const r: unknown = callAny(f, args);
     return JSON.stringify({ ok: r === undefined ? null : r });
   } catch (e) {
     return JSON.stringify({ error: { message: e instanceof Error ? e.message : String(e) } });
@@ -241,7 +273,7 @@ function sync(out: any): any {
 
 /** A call's answer as a promise of the core's answer. */
 function later<R>(run: () => any): Promise<R> {
-  return new Promise<R>((resolve: (v: R) => void, reject: (e: Error) => void): void => {
+  return new Promise<R>((resolve, reject): void => {
     const out: any = run();
     if (out.error !== undefined) {
       reject(thrownError(out.error));
@@ -252,7 +284,7 @@ function later<R>(run: () => any): Promise<R> {
 }
 
 function call(module: string, name: string, args: unknown[], wait: boolean): any {
-  return JSON.parse(moduleCall(module, name, JSON.stringify(args), wait));
+  return JSON.parse(moduleCall(module, name, JSON.stringify(encode(args)), wait));
 }
 
 /** A module function run in the call: its value, or what it throws. */
@@ -272,7 +304,7 @@ export function rustAsync<R>(module: string, name: string, args: unknown[]): Pro
 }
 
 function member(cls: string, name: string, kind: string, self: number, args: unknown[], wait: boolean): any {
-  return JSON.parse(classCall(cls, name, kind, self, JSON.stringify(args), wait));
+  return JSON.parse(classCall(cls, name, kind, self, JSON.stringify(encode(args)), wait));
 }
 
 /** A new instance of class `cls`: its id. */

@@ -29,9 +29,9 @@ pub(crate) struct Specs {
 }
 
 impl Specs {
-    pub(crate) fn new(sets: &[Registry]) -> Self {
+    pub(crate) fn new(sets: &[&Registry]) -> Self {
         let mut by_name = HashMap::new();
-        for set in sets.iter().flat_map(Registry::sets) {
+        for set in sets.iter().flat_map(|r| r.sets()) {
             for spec in set.specs() {
                 by_name.insert(spec.name.to_owned(), spec);
             }
@@ -114,11 +114,11 @@ impl Specs {
 /// names each exports (`nsh:types`, `nsh`): the declarations import the
 /// ones they mention (as nsh-js's `.nsh/types` do).
 pub(crate) fn modules(
-    sets: &[Registry],
+    sets: &[&Registry],
     known: &[(&str, std::collections::HashSet<String>)],
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for set in sets.iter().flat_map(Registry::sets) {
+    for set in sets.iter().flat_map(|r| r.sets()) {
         let Some(specifier) = set.specifier() else {
             continue;
         };
@@ -127,19 +127,40 @@ pub(crate) fn modules(
         let dts = with_imports(&nsh_core::element::declarations(set, &[]), known);
         let implementation = implementation(set, &dts, &decl_name);
         let implemented = crate::stubs::exported_names(&implementation);
-        let decl = crate::stubs::declarations(&dts, &impl_name, &implemented, IMPORTS);
+        let mut decl = crate::stubs::declarations(&dts, &impl_name, &implemented, IMPORTS);
+        // Values the declarations mention without declaring them
+        // (`typeof nextTick`): from the implementation.
+        let declared = crate::stubs::exported_names(&dts);
+        let words = words_of(&dts);
+        let mentioned: Vec<&str> = implemented
+            .iter()
+            .filter(|n| !declared.contains(*n) && words.contains(*n))
+            .map(String::as_str)
+            .collect();
+        if !mentioned.is_empty() {
+            decl = format!(
+                "import {{ {} }} from {impl_name:?};\n{decl}",
+                mentioned.join(", ")
+            );
+        }
         if let Some(dir) = std::env::var_os("NSH_TSL_DUMP") {
             let dir = std::path::Path::new(&dir);
             let file = specifier.replace('/', "_");
             let _ = std::fs::write(dir.join(format!("{file}.impl.ts")), &implementation);
             let _ = std::fs::write(dir.join(format!("{file}.decl.d.ts")), &decl);
         }
+        let has_default = implementation.contains("\nexport default ");
         out.push((impl_name, implementation));
         out.push((decl_name, decl));
         out.push((
             specifier.to_owned(),
             format!(
-                "export * from \"{specifier}:impl\";\nexport * from \"{specifier}:decl.d.ts\";\n"
+                "export * from \"{specifier}:impl\";\nexport * from \"{specifier}:decl.d.ts\";\n{}",
+                if has_default {
+                    format!("export {{ default }} from \"{specifier}:impl\";\n")
+                } else {
+                    String::new()
+                }
             ),
         ));
     }
@@ -150,15 +171,7 @@ pub(crate) fn modules(
 /// (and does not declare itself).
 fn with_imports(dts: &str, known: &[(&str, std::collections::HashSet<String>)]) -> String {
     let declared = crate::stubs::exported_names(dts);
-    let mut words = std::collections::BTreeSet::new();
-    let mut word = String::new();
-    for c in dts.chars().chain([' ']) {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-            word.push(c);
-        } else if !word.is_empty() {
-            words.insert(std::mem::take(&mut word));
-        }
-    }
+    let words = words_of(dts);
     let mut out = String::new();
     let mut taken = std::collections::HashSet::new();
     for (module, names) in known {
@@ -176,6 +189,20 @@ fn with_imports(dts: &str, known: &[(&str, std::collections::HashSet<String>)]) 
         }
     }
     out + dts
+}
+
+/// The identifiers in `text`.
+fn words_of(text: &str) -> std::collections::BTreeSet<String> {
+    let mut words = std::collections::BTreeSet::new();
+    let mut word = String::new();
+    for c in text.chars().chain([' ']) {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            word.push(c);
+        } else if !word.is_empty() {
+            words.insert(std::mem::take(&mut word));
+        }
+    }
+    words
 }
 
 /// The specifiers of nsh's declaration files, as ts-lite's modules.
@@ -222,7 +249,7 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
         .collect();
     let mut out = String::from(
         "// Made by nsh-tsl from the set's registry.\n\
-         import { rustComponent, hostComponent, rustAsync, rustOp, rustSync, takeWrapped, adopt, registerClass, classNew, classSync, classAsync, classFree, cb } from \"nsh:components\";\n",
+         import { rustComponent, hostComponent, rustAsync, rustOp, rustSync, takeWrapped, adopt, registerClass, classNew, classSync, classAsync, classFree } from \"nsh:components\";\n",
     );
     // What `INPUT` and the components need of `nsh:types`, and what the
     // declarations import of it.
@@ -241,6 +268,8 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
     .collect();
     // The declarations' imports and types, for the components' types.
     let mut body = String::new();
+    // The members of a runtime module's default object (`fs.readFile`).
+    let mut default_members = String::new();
     let mut types = Vec::new();
     let mut done = std::collections::HashSet::new();
     for line in dts.lines() {
@@ -326,6 +355,9 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
             done.insert("IOSInputProps".to_owned());
         } else if NAVIGATION.contains(name) && done.insert((*name).to_owned()) {
             navigation.push(*name);
+        } else if *name == "nextTick" && done.insert("nextTick".to_owned()) {
+            body.push_str(NEXT_TICK);
+            default_members.push_str("  nextTick: nextTick,\n");
         }
     }
     if !navigation.is_empty() {
@@ -368,14 +400,33 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
             continue;
         }
         if m.flat {
-            for f in m.functions.iter().filter(|f| !f.getter && !f.setter) {
-                if done.insert(f.name.to_owned()) {
-                    let (params, ret, call) = function_ts(m.name, f);
+            for f in &m.functions {
+                let (params, ret, call) = function_ts(m.name, f);
+                if f.getter {
+                    let _ = writeln!(
+                        default_members,
+                        "  get {}(): {ret} {{\n    return {call};\n  }},",
+                        f.name
+                    );
+                } else if !f.setter && done.insert(f.name.to_owned()) {
+                    overload_lines(
+                        &mut body,
+                        &format!("export function {}", f.name),
+                        &f.overloads,
+                        f.promises(),
+                    );
                     let _ = writeln!(
                         body,
                         "export function {}({params}): {ret} {{\n  return {call};\n}}",
                         f.name
                     );
+                    let _ = writeln!(default_members, "  {0}: {0},", f.name);
+                }
+            }
+            for c in &m.constants {
+                if done.insert(c.name.to_owned()) {
+                    let _ = writeln!(body, "export const {} = {};", c.name, constant(&c.value));
+                    let _ = writeln!(default_members, "  {0}: {0},", c.name);
                 }
             }
             continue;
@@ -387,13 +438,7 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
         done.insert(m.name.to_owned());
         let _ = writeln!(body, "export const {}: {module_type} = {{", m.name);
         for c in &m.constants {
-            let value = match c.value {
-                nsh_core::element::ConstantValue::Undefined => "undefined".to_owned(),
-                nsh_core::element::ConstantValue::String(v) => format!("{v:?}"),
-                nsh_core::element::ConstantValue::Number(v) => format!("{v}"),
-                nsh_core::element::ConstantValue::Bool(v) => format!("{v}"),
-            };
-            let _ = writeln!(body, "  {}: {value},", c.name);
+            let _ = writeln!(body, "  {}: {},", c.name, constant(&c.value));
         }
         for f in &m.functions {
             let (params, ret, call) = function_ts(m.name, f);
@@ -424,6 +469,15 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
             class_ts(&mut body, &c, c.name, true);
         }
     }
+    // A runtime module's default object (`import fs from "fs/promises"`).
+    // Temporary: untyped (its declared type's overloads do not take the
+    // overloaded functions' values on ts-lite).
+    if dts.contains("declare const defaultExport: ") {
+        let _ = writeln!(
+            body,
+            "const defaultExport = {{\n{default_members}}};\nexport default defaultExport;"
+        );
+    }
     let core_types: Vec<_> = core_types.into_iter().collect();
     let _ = writeln!(
         out,
@@ -437,17 +491,34 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
     out + &body
 }
 
+/// `process.nextTick`: `f(...args)` as a microtask.
+const NEXT_TICK: &str = "\
+export function nextTick(f: (...args: any[]) => void, ...args: any[]): void {
+  Promise.resolve().then((): void => f(...args));
+}
+";
+
+/// A module constant's value in TypeScript.
+fn constant(value: &nsh_core::element::ConstantValue) -> String {
+    match value {
+        nsh_core::element::ConstantValue::Undefined => "undefined".to_owned(),
+        nsh_core::element::ConstantValue::String(v) => format!("{v:?}"),
+        nsh_core::element::ConstantValue::Number(v) => format!("{v}"),
+        nsh_core::element::ConstantValue::Bool(v) => format!("{v}"),
+    }
+}
+
 /// Module function `f` of `module` in TypeScript: its parameters, its
 /// result type and the call (through `nsh:components`' `rustSync`,
 /// `rustOp` or `rustAsync`, its arguments as JSON).
 fn function_ts(module: &str, f: &nsh_core::element::FunctionSpec) -> (String, String, String) {
     use nsh_core::element::FunctionKind;
     if !f.overloads.is_empty() {
-        let call = if f.promises() {
-            format!("rustAsync<any>({module:?}, {:?}, args)", f.name)
-        } else {
-            format!("rustSync<any>({module:?}, {:?}, args)", f.name)
-        };
+        if f.promises() {
+            let call = format!("rustAsync<any>({module:?}, {:?}, args)", f.name);
+            return ("...args: any[]".to_owned(), "Promise<any>".to_owned(), call);
+        }
+        let call = format!("rustSync<any>({module:?}, {:?}, args)", f.name);
         return ("...args: any[]".to_owned(), "any".to_owned(), call);
     }
     let params = f
@@ -473,28 +544,43 @@ fn function_ts(module: &str, f: &nsh_core::element::FunctionSpec) -> (String, St
     (params, value, call)
 }
 
-/// The arguments of a call with `params` (`p0, cb(p1)`): functions as
-/// handles ([`is_function_type`]).
+/// The arguments of a call with `params` (`p0, p1`; functions among them
+/// become handles at run time, `nsh:components`' `encode`).
 fn arguments(params: &[(&'static str, String, bool)]) -> String {
-    params
-        .iter()
-        .enumerate()
-        .map(|(i, (_, ts, _))| {
-            if is_function_type(ts) {
-                format!("cb(p{i})")
-            } else {
-                format!("p{i}")
-            }
-        })
+    (0..params.len())
+        .map(|i| format!("p{i}"))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// Whether TypeScript type `ts` is a function type (or one or `null`):
-/// `(balance: number) => void`, `((e: E) => void) | null`. Temporary:
-/// functions inside objects and arrays do not cross.
-fn is_function_type(ts: &str) -> bool {
-    ts.starts_with('(') && ts.contains("=>")
+/// Parameters `params` in TypeScript (`p0: string, p1?: number`).
+fn parameters(params: &[(&'static str, String, bool)]) -> String {
+    params
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ts, optional))| format!("p{i}{}: {ts}", if *optional { "?" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The overload signatures of a function or member (`prefix`: `export
+/// function name` / `  name` / `  static name`), each ending `;`.
+fn overload_lines(
+    out: &mut String,
+    prefix: &str,
+    overloads: &[nsh_core::element::OverloadSpec],
+    promises: bool,
+) {
+    for (params, returns) in overloads {
+        // Temporary: a promise of `any` (ts-lite cannot retype the
+        // implementation's `Promise<any>` as each overload's promise).
+        let returns = if promises {
+            "Promise<any>".to_owned()
+        } else {
+            returns.clone().unwrap_or_else(|| "void".to_owned())
+        };
+        let _ = writeln!(out, "{prefix}({}): {returns};", parameters(params));
+    }
 }
 
 /// Class `c` in TypeScript, as class `name` (exported or not): its object
@@ -513,14 +599,7 @@ fn class_ts(out: &mut String, c: &nsh_core::element::ClassSpec, name: &str, expo
         if !m.overloads.is_empty() {
             return ("...args: any[]".to_owned(), "args".to_owned());
         }
-        let params = m
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, (_, ts, optional))| format!("p{i}{}: {ts}", if *optional { "?" } else { "" }))
-            .collect::<Vec<_>>()
-            .join(", ");
-        (params, format!("[{}]", arguments(&m.params)))
+        (parameters(&m.params), format!("[{}]", arguments(&m.params)))
     };
     let ctor = c.members.iter().find(|m| m.kind == MemberKind::Constructor);
     let ctor_params = match ctor {
@@ -552,6 +631,8 @@ fn class_ts(out: &mut String, c: &nsh_core::element::ClassSpec, name: &str, expo
         } else {
             "any".to_owned()
         };
+        // (An overloaded `async` member: a promise of `any`, as its
+        // overloads say, `overload_lines`.)
         let (kind, this) = match m.kind {
             MemberKind::Constructor => continue,
             MemberKind::Method => ("method", "this.$instance"),
@@ -570,6 +651,15 @@ fn class_ts(out: &mut String, c: &nsh_core::element::ClassSpec, name: &str, expo
         } else {
             value
         };
+        match m.kind {
+            MemberKind::Method => {
+                overload_lines(out, &format!("  {member}"), &m.overloads, m.is_async)
+            }
+            MemberKind::Static => {
+                overload_lines(out, &format!("  static {member}"), &m.overloads, m.is_async)
+            }
+            _ => {}
+        }
         let _ = match m.kind {
             MemberKind::Getter => writeln!(
                 out,

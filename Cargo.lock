@@ -4376,6 +4376,7 @@ dependencies = [
  "log",
  "nsh-base",
  "nsh-core",
+ "nsh-extra",
  "nsh-jsx",
  "rust-exports-native",
  "serde_json",
