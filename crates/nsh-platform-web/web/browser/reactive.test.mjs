@@ -186,7 +186,7 @@ async function fixture() {
     const invoke = (op, args) => values.boundary(() => values.with(args, ids => values.result(wasm.nsh_browser_call(op, ...ids))), () => raw.nsh_browser_trace());
     const api = createReactive(invoke, () => live, values);
     const dom = createDom(invoke, values, api, () => live, () => {});
-    const components = createComponents(invoke, values, api, dom);
+    const components = createComponents(invoke, values, api, dom, () => {});
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
     return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
@@ -677,7 +677,7 @@ test("an OffscreenCanvas cleared whole starts its recording anew", { skip: !path
 });
 
 test("navigation keeps duplicate route entries and keymaps validate atomically", { skip: !path }, async () => {
-  const f=await fixture();const env=createEnvironment(f.api,f.invoke,f.dom);
+  const f=await fixture();const env=createEnvironment(f.api,f.invoke,f.dom,()=>{});
   const {createNavStack}=createNavigation(f.api,f.dom,env);
   let dispose,nav;
   f.api.root(stop=>{dispose=stop;nav=createNavStack(["a","a","b"]);});
@@ -700,7 +700,7 @@ test("a pop reads the outgoing page's animation before the route disappears", { 
     if (op === 303 && args[1] === "animation") changes.push([args[0], args[2]]);
     return f.invoke(op, args);
   }, f.values, f.api, f.live, () => {});
-  const env = createEnvironment(f.api, f.invoke, dom);
+  const env = createEnvironment(f.api, f.invoke, dom, () => {});
   const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
   for (const method of ["pop", "popToRoot"]) {
     const pages = [];
@@ -747,7 +747,7 @@ test("a route's page made by nested hot components is the stack's own screen", {
     return result;
   };
   const dom = createDom(invoke, f.values, f.api, f.live, () => {});
-  const env = createEnvironment(f.api, f.invoke, dom);
+  const env = createEnvironment(f.api, f.invoke, dom, () => {});
   const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
   // A development bundle's components: each a proxy returning an accessor, here one around the next.
   const { hot } = createHot(f.api, error => { throw error; });
