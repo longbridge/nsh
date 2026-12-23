@@ -115,9 +115,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **An image's height gives a box its width back.** A column sized by its content asks a stretched item for its height in all of the
   space offered; for an image that height is as large as the space, and so was the box. `View::fit_image` asks an item with an image in
   it at the width its content gives it, and `compute_flex_layout` lays such a column out again at its final width. That width is worked
-  out without a known height, unless an image or an `aspectRatio` takes a percentage of it (`Images::read_height`): its width comes from there. An image
-  larger than the space is still fitted to it, where a browser lets it overflow. An answer that leaves out a known size must not read the space on
-  that axis either: the cache keys one or the other.
+  out without a known height, unless an image or an `aspectRatio` takes a percentage of it (`Images::read_height`): its width comes
+  from there. An image larger than the space is still fitted to it, where a browser lets it overflow. An answer that leaves out a known
+  size must not read the space on that axis either: the cache keys one or the other. A box with `IMAGE_WIDTHS` (3) boxes inside each
+  other in it that take a percentage of the width is laid out as if it held no image, or the layouts multiply with the depth
+  (`nested_boxes_around_an_image_do_not_multiply_layouts`): the image may fill the space there.
 - **List cells are independent Taffy roots** (not children of the list's Taffy node; their width follows the list's cross axis): scrolling only
   relays out dirty cells and only emits frames for relaid cell subtrees; when the main tree is clean, `compute_layout` and the frame walk of the
   main tree are skipped.

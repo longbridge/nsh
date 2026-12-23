@@ -1935,6 +1935,76 @@ fn a_box_of_known_height_is_as_wide_as_a_ratio_there() {
     );
 }
 
+/// Boxes sized by their content, each a percentage of the one around it at
+/// most, do not multiply layouts around an image: 16 deep with padding and
+/// one in each took 139,795.
+#[test]
+fn nested_boxes_around_an_image_do_not_multiply_layouts() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    // The layouts, and the size of the outermost image.
+    let nest = |depth: u32, padding: f32| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for level in 0..=depth {
+            let id = 2 + level * 2;
+            let parent = if level == 0 { ROOT_ID } else { id - 2 };
+            let style = if level == 0 {
+                vec![("width", number(300.0))]
+            } else {
+                vec![
+                    ("alignSelf", text("flex-start")),
+                    ("maxWidth", text("90%")),
+                    ("padding", number(padding)),
+                ]
+            };
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                style_op(id, &style),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+            if level > 0 {
+                ops.extend([
+                    Op::Create {
+                        id: id + 1,
+                        tag: Tag::Image,
+                    },
+                    Op::SetProp {
+                        id: id + 1,
+                        prop: Prop::Source(Some(ImageSource {
+                            uri: "asset:/photo.png".into(),
+                            size: Some(size_pt(40.0, 30.0)),
+                            scales: ImageScales::NONE,
+                            data: None,
+                        })),
+                    },
+                    Op::Insert {
+                        parent: id,
+                        child: id + 1,
+                        before: None,
+                    },
+                ]);
+            }
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let image = frame_of(&batch, 5).unwrap().size;
+        (c.layout.computed, image)
+    };
+    for (depth, padding, most) in [(16, 4.0, 1200), (16, 0.0, 1000), (8, 0.0, 270)] {
+        let (layouts, _) = nest(depth, padding);
+        assert!(
+            layouts <= most,
+            "{depth} deep, padding {padding}: {layouts} layouts"
+        );
+    }
+    // Within the limit, as in Chrome.
+    assert_eq!(nest(3, 4.0).1, size_pt(56.0, 42.0));
+}
+
 /// An image shown, hidden or given another natural size in a box sized by
 /// its content lays out as in a new tree.
 #[test]
