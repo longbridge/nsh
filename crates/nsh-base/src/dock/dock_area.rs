@@ -214,7 +214,7 @@ impl DockPanelOptions {
     }
 }
 
-/// Where `movePanel` puts a panel.
+/// Where `movePanel` puts a panel, also reported by `onPanelMove`.
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct DockTarget {
@@ -238,7 +238,7 @@ pub struct DockTarget {
 }
 
 impl DockTarget {
-    fn insert_target(&self) -> InsertTarget {
+    pub(super) fn insert_target(&self) -> InsertTarget {
         let node = NodeId::from_u64(self.group);
         match self.side {
             Some(placement) => InsertTarget::Split {
@@ -418,6 +418,15 @@ pub enum DockAreaEvent {
     /// modal (a `Dialog`) reports nothing.
     #[args(panel, screen_point)]
     PanelDropOutside(PanelId, Option<Point<Points>>),
+    /// A user pressed a tab, even the one already displayed. A selection
+    /// through the ref or a change of layout alone does not press a tab.
+    #[args(panel)]
+    TabPress(PanelId),
+    /// A tab drag proposed a different layout. After `onLayoutChange`,
+    /// once for the drop, with the destination in the original layout.
+    /// A controlled area still shows only the layout its owner passes back.
+    #[args(panel, target)]
+    PanelMove(PanelId, DockTarget),
 }
 
 /// The methods of a [`DockArea`]'s ref.
@@ -590,7 +599,7 @@ pub fn DockArea(props: DockAreaProps, cx: Scope<DockAreaEvent>) -> impl IntoElem
 /// (`SplitView`), so the slots it places in the panels are its own.
 pub(crate) fn area_view(a: AreaCx) -> View {
     a.watch();
-    super::tab_group::cancel_drag_on_escape(a);
+    super::tab_group::watch_drag(a);
     let me = element_ref();
     // Where it is in its root view, in the batch that moves it (also when
     // a container around it moved it without changing its frame).
@@ -648,6 +657,8 @@ pub(crate) struct TabDrag {
     /// The pointer, in the root view's coordinates.
     pub(crate) pointer: Point<Points>,
     pub(crate) target: Option<DropAt>,
+    /// The strip under the pointer and its next horizontal offset.
+    pub(crate) scroll: Option<(ElementRef, Points)>,
 }
 
 /// Where a drag would land.
@@ -670,8 +681,32 @@ pub(crate) struct DropAt {
 pub(crate) struct GroupRefs {
     pub(crate) group: Option<NodeId>,
     pub(crate) bar: ElementRef,
+    pub(crate) strip: ElementRef,
+    pub(crate) row: ElementRef,
     pub(crate) content: Option<ElementRef>,
     pub(crate) tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
+}
+
+impl GroupRefs {
+    pub(crate) fn new(group: Option<NodeId>) -> Self {
+        Self {
+            group,
+            bar: element_ref(),
+            strip: element_ref(),
+            row: element_ref(),
+            content: group.map(|_| element_ref()),
+            tabs: Rc::default(),
+        }
+    }
+}
+
+/// The scrollable part of a tab bar, excluding its prefix and toolbar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Strip {
+    pub(crate) view: ElementRef,
+    pub(crate) viewport: Bounds<Points>,
+    pub(crate) offset: Points,
+    pub(crate) limit: Points,
 }
 
 /// A group's measured views, in the root view's coordinates.
@@ -679,6 +714,7 @@ pub(crate) struct GroupRefs {
 pub(crate) struct Zone {
     pub(crate) group: Option<NodeId>,
     pub(crate) bar: Option<Bounds<Points>>,
+    pub(crate) strip: Option<Strip>,
     pub(crate) content: Option<Bounds<Points>>,
     pub(crate) tabs: Vec<(PanelId, Bounds<Points>)>,
 }

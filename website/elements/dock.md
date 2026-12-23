@@ -215,6 +215,10 @@ let area!: DockAreaRef;
 />
 ```
 
+Use `onTabPress` to direct keyboard commands to a group when the user presses its already displayed tab.
+Each group can have a displayed tab, so a press can change where commands go without changing the layout.
+Selecting a panel through the ref does not fire this event.
+
 ## Drag and drop
 
 A tab dragged over a group shows where it would land, and the drop puts it there:
@@ -234,6 +238,16 @@ vertical bar), in the theme's `ring` color, and the content is not tinted. It mo
 (`renderDragPreview`). A drop is one change of the layout, reported once; a drop that would change nothing changes nothing.
 
 A locked area, a zoomed one, and the center's last panel when nothing sits beside its group drag nothing. A dock's last panel can be dragged out: the dock keeps its `open` state and size but takes no room (and is no drop target) until a panel is added to it again with `addPanel`.
+
+Hold a dragged tab near either end of an overflowing tab strip to scroll it. The insertion line follows the
+tabs, even with the pointer still. This also works on the compact strip. The prefix and toolbar stay put.
+
+After a drop that changes the proposed layout, `onPanelMove` reports the dragged panel and its destination.
+The `target` has the same shape as the second argument of `movePanel`. Its `group` identifies the destination
+before the drop. A strip gives the insertion `index` after taking the dragged tab out. A content edge gives
+the `side` to split off. A drop in the middle appends the panel and omits both fields.
+In a controlled area the app still chooses which layout to pass back. Calling `movePanel` through the ref
+does not fire `onPanelMove`.
 
 ### Tearing a tab off
 
@@ -424,6 +438,8 @@ rest of the area.
 | Event | Rust | Description |
 |---|---|---|
 | `onLayoutChange` | `.on_layout_change(\|layout: &DockAreaLayout\| ..)` | The layout changed (a drag, a selection, a resize, a dock opened or closed, a method): `{ layout }`, the whole new layout, every id in it. |
+| `onTabPress` | `.on_tab_press(\|panel: &PanelId\| ..)` | `{ panel }` on each tab press, including a press on the displayed tab. |
+| `onPanelMove` | `.on_panel_move(\|e: &DockAreaEvent\| ..)` (`PanelMove(panel, target)`) | `{ panel, target }` once after `onLayoutChange` for a drag that changes the proposed layout. |
 | `onPanelActiveChange` | `.on_panel_active_change(\|e: &DockAreaEvent\| ..)` (`PanelActiveChange(panel, active)`) | `{ panel, active }`: a panel became, or stopped being, its group's displayed tab (a closed dock displays none). Once per change; a panel that leaves is not told `false`: `onPanelRemove` is its end. |
 | `onPanelRemove` | `.on_panel_remove(\|panel: &PanelId\| ..)` | `{ panel }`: a panel left the area for good: closed, removed, or missing from a new layout. A panel that moves never hears it. |
 | `onZoomChange` | `.on_zoom_change(\|panel: &Option<PanelId>\| ..)` | A group zoomed in or out: `{ panel }`, the panel it displays, or `null`. |
