@@ -214,14 +214,20 @@ impl RichSchema {
         doc: NodeJson,
         format: Option<RichFormat>,
     ) -> Result<String, String> {
-        let doc = Node::from_json(&self.schema, &doc.0).map_err(|e| e.to_string())?;
+        let doc = self
+            .schema
+            .node_from_json(&doc.0)
+            .map_err(|e| e.to_string())?;
         serialize(&doc, format.unwrap_or(RichFormat::Markdown))
     }
 
     /// Checks `doc` against the schema: the document, normalized (attribute
     /// defaults filled in); throws with what does not fit.
     pub(crate) fn check(&self, doc: NodeJson) -> Result<NodeJson, String> {
-        let doc = Node::from_json(&self.schema, &doc.0).map_err(|e| e.to_string())?;
+        let doc = self
+            .schema
+            .node_from_json(&doc.0)
+            .map_err(|e| e.to_string())?;
         doc.check().map_err(|e| e.to_string())?;
         Ok(NodeJson(doc.to_json()))
     }

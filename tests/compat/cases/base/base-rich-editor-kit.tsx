@@ -87,7 +87,21 @@ function App() {
         editor.setContent(html, "html");
         return editor.getHTML() === html;
       };
-      return `${read([StarterKit.configure()])} ${read([StarterKit.configure({ image: { inline: false } })])}`;
+      return `${read([StarterKit.configure()])} ${read([StarterKit.configure({ image: { inline: true } })])}`;
+    });
+    step("Inline image saved", () => {
+      const html = '<p>a <img src="a.png"> b</p>';
+      const inline = createRichEditor({ extensions: [StarterKit.configure({ image: { inline: true } })] });
+      inline.setContent(html, "html");
+      const json = inline.getJSON();
+      const block = createRichEditor({ extensions: [StarterKit.configure()], content: json });
+      const created = block.getHTML();
+      block.setContent(json);
+      const object = block.getHTML();
+      block.setContent(JSON.stringify(json), "json");
+      const text = block.getHTML();
+      block.setContent(inline.getHTML(), "html");
+      return `${created === object && object === text && text === block.getHTML()} ${created}`;
     });
     step("Extension", () => {
       const bold: RichExtension = Bold.configure({});

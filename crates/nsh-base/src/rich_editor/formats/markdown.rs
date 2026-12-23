@@ -42,7 +42,7 @@ use std::{
 use markdown::mdast;
 use serde_json::Value;
 
-use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions};
+use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
@@ -519,57 +519,26 @@ impl Reader<'_> {
     }
 
     /// Adds the textblock `make` makes of `content` to `out`. Markdown's
-    /// images are inline, but a schema's may be blocks (`image`'s option
-    /// `inline: false`), which no textblock holds: those split it, and the
-    /// white space beside them goes, as at a paragraph's ends.
+    /// images are inline, but a schema's may be blocks, which no textblock
+    /// holds: those split it ([`block_image::runs`]).
     fn textblocks(
         &self,
         content: Vec<Node>,
         make: impl Fn(Vec<Node>) -> Result<Node, FormatError>,
         out: &mut Vec<Node>,
     ) -> Result<(), FormatError> {
-        if content.iter().all(Node::is_inline) {
+        if content.is_empty() {
             out.push(make(content)?);
             return Ok(());
         }
-        for run in content.chunk_by(|a, b| a.is_inline() && b.is_inline()) {
-            if !run[0].is_inline() {
-                out.extend_from_slice(run);
-                continue;
-            }
-            let run = self.trimmed(run.to_vec());
-            if !run.is_empty() {
+        for run in block_image::runs(&content, &self.names.hard_break) {
+            if run[0].is_inline() {
                 out.push(make(run)?);
+            } else {
+                out.extend(run);
             }
         }
         Ok(())
-    }
-
-    /// `run` without the white space and hard breaks at its ends: a textblock
-    /// that ends in a break cannot be written (its `\` reads as text).
-    fn trimmed(&self, mut run: Vec<Node>) -> Vec<Node> {
-        let is_break = |node: &Node| node.ty().name() == self.names.hard_break;
-        while let Some(first) = run.first() {
-            let kept = match first.text() {
-                Some(text) if text.starts_with(char::is_whitespace) => {
-                    self.text(text.trim_start(), first.marks().to_vec())
-                }
-                None if is_break(first) => Vec::new(),
-                _ => break,
-            };
-            run.splice(..1, kept);
-        }
-        while let Some(last) = run.last() {
-            let kept = match last.text() {
-                Some(text) if text.ends_with(char::is_whitespace) => {
-                    self.text(text.trim_end(), last.marks().to_vec())
-                }
-                None if is_break(last) => Vec::new(),
-                _ => break,
-            };
-            run.splice(run.len() - 1.., kept);
-        }
-        run
     }
 
     fn blocks(&self, nodes: &[mdast::Node]) -> Result<Vec<Node>, FormatError> {
@@ -1710,7 +1679,15 @@ mod tests {
     use crate::rich_editor::extensions::starter;
 
     fn round_trip(md: &str) -> (Node, String) {
-        let schema = starter::schema();
+        round_trip_in(starter::schema(), md)
+    }
+
+    /// [`round_trip`] with images in the text.
+    fn round_trip_inline(md: &str) -> (Node, String) {
+        round_trip_in(starter::inline_image_schema(), md)
+    }
+
+    fn round_trip_in(schema: Schema, md: &str) -> (Node, String) {
         let f = MarkdownFormat::default();
         let doc = f.parse(&schema, md).unwrap();
         let out = f.serialize(&doc).unwrap();
@@ -2439,7 +2416,7 @@ mod tests {
                 continue;
             }
             let md = format!("[doc](<a{c}b>)![map](<c{c}d.png>)");
-            let (_, out) = round_trip(&md);
+            let (_, out) = round_trip_inline(&md);
             assert_eq!(out.trim_end(), md);
         }
     }
@@ -2501,15 +2478,16 @@ mod tests {
             r"[https\://example.org\&#10;\&#10;guide](/doc)",
             r"![www\.example.org&#13;&#10;&#13;&#10;map](/map.png)",
         ] {
-            let (_, out) = round_trip(md);
+            let (_, out) = round_trip_inline(md);
             assert_eq!(out.trim_end(), md);
         }
     }
 
     #[test]
     fn reference_labels_preserve_blank_lines() {
-        let (_, out) =
-            round_trip("[a&#10;&#10;b][doc] ![c&#10;&#10;d][map]\n\n[doc]: /doc\n[map]: /map.png");
+        let (_, out) = round_trip_inline(
+            "[a&#10;&#10;b][doc] ![c&#10;&#10;d][map]\n\n[doc]: /doc\n[map]: /map.png",
+        );
         assert_eq!(out, "[a&#10;&#10;b](/doc) ![c&#10;&#10;d](/map.png)\n");
     }
 

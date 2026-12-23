@@ -12,8 +12,8 @@ use std::sync::{
 use nsh_base::rich_editor::{
     commands::{CommandFactory, command, tiptap},
     extensions::{Extension, ExtensionManager, kit, starter},
-    formats::{DocFormat, DomParser, MarkdownFormat, ParseOptions, doc_to_html},
-    model::{MarkSpec, ParseRule},
+    formats::{DocFormat, DomParser, JsonFormat, MarkdownFormat, ParseOptions, doc_to_html},
+    model::{Fragment, MarkSpec, Node, ParseRule},
     state::{EditorState, EditorStateConfig, KeyEvent, TextSelection},
 };
 use serde_json::{Value, json};
@@ -231,28 +231,120 @@ fn duplicate_extensions_are_refused() {
     assert!(ExtensionManager::with_core(vec![kit::starter_kit(), kit::bold()]).is_err());
 }
 
-/// The starter kit with `RichImage`'s `inline` set to `false`.
+/// The starter kit, whose images are blocks.
 fn block_images() -> ExtensionManager {
+    ExtensionManager::with_core(vec![kit::starter_kit()]).unwrap()
+}
+
+/// The starter kit with images in the text.
+fn inline_images() -> ExtensionManager {
     ExtensionManager::with_core(vec![
-        kit::starter_kit().configure(json!({ "image": { "inline": false } })),
+        kit::starter_kit().configure(json!({ "image": { "inline": true } })),
     ])
     .unwrap()
 }
 
+fn read_html(manager: &ExtensionManager, html: &str) -> Node {
+    let doc = DomParser::from_schema(manager.schema()).parse(html, &ParseOptions::default());
+    doc.check().unwrap();
+    doc
+}
+
 #[test]
-fn images_are_inline_unless_configured_as_blocks() {
+fn images_are_blocks_unless_configured_inline() {
     let html = r#"<p>a</p><img src="a.png"><p>b</p>"#;
-    let read = |manager: &ExtensionManager| {
-        let doc = DomParser::from_schema(manager.schema()).parse(html, &ParseOptions::default());
-        doc.check().unwrap();
-        doc_to_html(&doc)
-    };
-    let starter = ExtensionManager::with_core(vec![kit::starter_kit()]).unwrap();
+    assert_eq!(doc_to_html(&read_html(&block_images(), html)), html);
     assert_eq!(
-        read(&starter),
+        doc_to_html(&read_html(&inline_images(), html)),
         r#"<p>a</p><p><img src="a.png"></p><p>b</p>"#
     );
-    assert_eq!(read(&block_images()), html);
+}
+
+/// Documents saved while images were inline, as JSON and as HTML, read with
+/// images that are blocks.
+#[test]
+fn documents_saved_with_inline_images_read_as_blocks() {
+    let (inline, block) = (inline_images(), block_images());
+    let img = r#"<img src="a.png">"#;
+    for (saved, expected) in [
+        (
+            format!("<p>a {img} b</p>"),
+            format!("<p>a</p>{img}<p>b</p>"),
+        ),
+        (format!("<p>{img}</p>"), img.to_owned()),
+        (format!("<p>{img}{img}</p>"), format!("{img}{img}")),
+        (format!("<h2>{img}</h2>"), img.to_owned()),
+        (format!("<p></p><p>{img}</p>"), format!("<p></p>{img}")),
+        (
+            format!("<p><a href=\"https://a.com\">{img}</a></p>"),
+            img.to_owned(),
+        ),
+        (
+            format!("<blockquote><p>{img}</p></blockquote>"),
+            format!("<blockquote>{img}</blockquote>"),
+        ),
+        // An item starts with a paragraph.
+        (
+            format!("<ul><li><p>{img}</p></li><li><p>b</p><p>{img}</p></li></ul>"),
+            format!("<ul><li><p></p>{img}</li><li><p>b</p>{img}</li></ul>"),
+        ),
+    ] {
+        let old = read_html(&inline, &saved);
+        assert_eq!(doc_to_html(&old), saved);
+        assert_eq!(doc_to_html(&read_html(&block, &saved)), expected, "HTML");
+        let json = old.to_json();
+        let doc = block.schema().node_from_json(&json).unwrap();
+        doc.check().unwrap();
+        assert_eq!(doc_to_html(&doc), expected, "JSON of {saved}");
+        let doc = JsonFormat::default()
+            .parse(block.schema(), &json.to_string())
+            .unwrap();
+        assert_eq!(doc_to_html(&doc), expected);
+        // Where images are in the text it reads as it is.
+        assert_eq!(inline.schema().node_from_json(&json).unwrap(), old);
+    }
+    // The pieces keep the paragraph's attributes.
+    let json = json!({"type": "doc", "content": [
+        {"type": "paragraph", "attrs": {"textAlign": "center"}, "content": [
+            {"type": "text", "text": "a"},
+            {"type": "image", "attrs": {"src": "a.png"}},
+            {"type": "text", "text": "b"},
+        ]},
+    ]});
+    let doc = block.schema().node_from_json(&json).unwrap();
+    for i in [0, 2] {
+        assert_eq!(
+            doc.child(i).attrs().get("textAlign"),
+            Some(&json!("center"))
+        );
+    }
+}
+
+/// A saved state's positions are those of its document as it was: once that
+/// is split, the state starts anew.
+#[test]
+fn a_state_saved_with_inline_images_starts_with_its_document() {
+    let old = state(&inline_images(), "ab", 3, 3);
+    let mut tr = old.tr();
+    let image = old
+        .schema()
+        .node(
+            "image",
+            Some([("src".into(), json!("a.png"))].into()),
+            Fragment::empty(),
+            vec![],
+        )
+        .unwrap();
+    tr.replace_with(2, 2, Fragment::from(image)).unwrap();
+    let json = old.apply(tr).unwrap().to_json();
+    let config = EditorStateConfig::new(block_images().schema().clone());
+    let new = EditorState::from_json(config, &json).unwrap();
+    new.doc().check().unwrap();
+    assert_eq!(
+        doc_to_html(new.doc()),
+        r#"<p>a</p><img src="a.png"><p>b</p>"#
+    );
+    assert_eq!(new.selection().from(), 1);
 }
 
 #[test]
@@ -374,11 +466,7 @@ fn markdown_beside_a_block_image_reads_back() {
 
 #[test]
 fn markdown_reads_a_block_image_in_a_table_cell() {
-    let manager = ExtensionManager::with_core(vec![
-        kit::starter_kit().configure(json!({ "image": { "inline": false } })),
-        kit::table_kit(),
-    ])
-    .unwrap();
+    let manager = ExtensionManager::with_core(vec![kit::starter_kit(), kit::table_kit()]).unwrap();
     let doc = MarkdownFormat::default()
         .parse(manager.schema(), "| h |\n| --- |\n| ![x](a.png) |")
         .unwrap();

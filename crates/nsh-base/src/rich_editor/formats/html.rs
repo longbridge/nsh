@@ -22,6 +22,7 @@ use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use serde_json::Value;
 
+use super::block_image;
 use crate::rich_editor::model::{
     AttrParse, AttrType, Attrs, ContentMatch, DomElement, DomNode, Fragment, Mark, MarkType, Node,
     NodeType, ParseRule, ResolvedPos, RuleInput, Schema, Slice, Whitespace,
@@ -825,6 +826,8 @@ struct NodeContext {
     mtch: Option<ContentMatch>,
     options: u8,
     content: Vec<Node>,
+    /// The parent's match before this node.
+    parent_match: Option<ContentMatch>,
 }
 
 impl NodeContext {
@@ -852,6 +855,7 @@ impl NodeContext {
             mtch,
             options,
             content: Vec::new(),
+            parent_match: None,
         }
     }
 
@@ -1046,7 +1050,11 @@ impl<'p> ParseContext<'p> {
                     let before = top.content.last();
                     let strip = match before {
                         None => true,
-                        Some(b) => place.prev_is_br || b.text().is_some_and(|t| t.ends_with(is_ws)),
+                        Some(b) => {
+                            place.prev_is_br
+                                || block_image::is_block_image(b)
+                                || b.text().is_some_and(|t| t.ends_with(is_ws))
+                        }
                     };
                     if strip {
                         value.remove(0);
@@ -1351,6 +1359,9 @@ impl<'p> ParseContext<'p> {
         {
             marks = self.enter_inner(block, None, marks, false, None);
         }
+        if block_image::is_block_image(&node) {
+            self.drop_empty_textblock(&node);
+        }
         let Some(inner) = self.find_place(&node, marks, cautious) else {
             return false;
         };
@@ -1399,7 +1410,8 @@ impl<'p> ParseContext<'p> {
         self.close_extra(false);
         let open = self.open;
         let top = &mut self.nodes[open];
-        top.mtch = top.mtch.as_ref().and_then(|m| m.match_type(&ty));
+        let parent_match = top.mtch.clone();
+        top.mtch = parent_match.as_ref().and_then(|m| m.match_type(&ty));
         let mut options = ws_options_for(Some(&ty), preserve, top.options);
         if top.options & OPT_OPEN_LEFT != 0 && top.content.is_empty() && !ty.spec().isolating {
             options |= OPT_OPEN_LEFT;
@@ -1419,16 +1431,38 @@ impl<'p> ParseContext<'p> {
                 !allowed
             })
             .collect();
-        self.nodes.push(NodeContext::new(
-            Some(ty),
-            attrs,
-            apply,
-            solid,
-            None,
-            options,
-        ));
+        self.nodes.push(NodeContext {
+            parent_match,
+            ..NodeContext::new(Some(ty), attrs, apply, solid, None, options)
+        });
         self.open += 1;
         rest
+    }
+
+    /// Drops the open textblock when it is empty and `node`, an image that
+    /// is a block, can stand in its place: `<p><img></p>` is the image, not
+    /// an empty paragraph before it. A list item keeps the paragraph it
+    /// starts with.
+    fn drop_empty_textblock(&mut self, node: &Node) {
+        self.close_extra(false);
+        let top = self.top();
+        if self.open == 0
+            || !top.content.is_empty()
+            || !top.ty.as_ref().is_some_and(NodeType::is_textblock)
+        {
+            return;
+        }
+        let parent = &self.nodes[self.open - 1];
+        let fits = match (&top.parent_match, &parent.ty) {
+            (Some(before), _) => before.match_type(node.ty()).is_some(),
+            (None, Some(ty)) => ty.content_match().match_type(node.ty()).is_some(),
+            (None, None) => true,
+        };
+        if fits {
+            let top = self.nodes.pop().expect("checked");
+            self.open -= 1;
+            self.nodes[self.open].mtch = top.parent_match;
+        }
     }
 
     /// Closes the nodes above the open one into their parents.
