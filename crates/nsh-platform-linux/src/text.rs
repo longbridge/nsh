@@ -3331,11 +3331,11 @@ pub(crate) struct Selection {
     dragging: Cell<bool>,
     /// The press began over a press target (links, `onPress`).
     over_press: Cell<bool>,
-    /// The view's controllers (click, drag, keys, focus).
-    controllers: [gtk::EventController; 4],
-    /// While there is a selection: the window's controller that clears it
-    /// on presses elsewhere.
-    outside: RefCell<Option<(gtk::Widget, gtk::EventController)>>,
+    /// The view's controllers (click, drag, keys).
+    controllers: [gtk::EventController; 3],
+    /// While there is a selection: the window, with its controller and
+    /// handler that clear it on presses and on the focus going elsewhere.
+    outside: RefCell<Option<(gtk::Window, gtk::EventController, glib::SignalHandlerId)>>,
 }
 
 impl Selection {
@@ -3346,7 +3346,6 @@ impl Selection {
         let drag = gtk::GestureDrag::new();
         drag.set_button(gtk::gdk::BUTTON_PRIMARY);
         let keys = gtk::EventControllerKey::new();
-        let focus = gtk::EventControllerFocus::new();
         let selection = Rc::new(Selection {
             range: Cell::new(None),
             anchor: Cell::new((0, 0)),
@@ -3357,7 +3356,6 @@ impl Selection {
                 click.clone().upcast(),
                 drag.clone().upcast(),
                 keys.clone().upcast(),
-                focus.clone().upcast(),
             ],
             outside: RefCell::new(None),
         });
@@ -3414,21 +3412,6 @@ impl Selection {
             }
             glib::Propagation::Stop
         });
-        let weak = view.downgrade();
-        focus.connect_leave(move |_| {
-            // The window going to the background keeps its focus widget,
-            // and so the selection.
-            if let Some(view) = weak.upgrade()
-                && !view
-                    .root()
-                    .and_then(|r| r.focus())
-                    .is_none_or(|f| &f == view.upcast_ref::<gtk::Widget>() || f.is_ancestor(&view))
-            {
-                // Its edit menu (a popover, which leaves the window with no
-                // focus widget) keeps it too.
-                select(&view, None);
-            }
-        });
         for c in &selection.controllers {
             view.add_controller(c.clone());
         }
@@ -3463,6 +3446,17 @@ impl Selection {
         self.release(view);
     }
 
+    /// The mouse, still down, selects no more: moving on would select
+    /// again, and take the focus with it.
+    fn stop_drag(&self) {
+        // Not dragging first: the reset's `drag-end` must not copy the
+        // partial selection to the primary selection.
+        self.dragging.set(false);
+        if let Some(drag) = self.controllers[1].downcast_ref::<gtk::Gesture>() {
+            drag.reset();
+        }
+    }
+
     /// Gives up what a selection took of the keyboard: GTK leaves the
     /// focus on a widget that stops being focusable, and a focused view
     /// still takes Ctrl+A, Ctrl+C and Ctrl+Insert for a selection that is
@@ -3472,15 +3466,17 @@ impl Selection {
         crate::key_focus::blur(view);
     }
 
-    /// Starts or stops clearing the selection on presses outside `view`.
+    /// Starts or stops clearing the selection as a press or the keyboard
+    /// focus goes outside `view`.
     fn watch_outside(&self, view: &NshView, on: bool) {
-        if let Some((root, controller)) = self.outside.take() {
-            root.remove_controller(&controller);
+        if let Some((window, controller, handler)) = self.outside.take() {
+            window.remove_controller(&controller);
+            window.disconnect(handler);
         }
         if !on {
             return;
         }
-        let Some(root) = view.root().map(|r| r.upcast::<gtk::Widget>()) else {
+        let Some(window) = view.root().and_downcast::<gtk::Window>() else {
             return;
         };
         let legacy = gtk::EventControllerLegacy::new();
@@ -3521,8 +3517,17 @@ impl Selection {
             }
             glib::Propagation::Proceed
         });
-        root.add_controller(legacy.clone());
-        self.outside.replace(Some((root, legacy.upcast())));
+        window.add_controller(legacy.clone());
+        let weak = view.downgrade();
+        let handler = window.connect_focus_widget_notify(move |window| {
+            if let Some(view) = weak.upgrade()
+                && crate::key_focus::settled_outside(window, &view)
+            {
+                clear_selection(&view);
+            }
+        });
+        self.outside
+            .replace(Some((window, legacy.upcast(), handler)));
     }
 }
 
@@ -3533,12 +3538,7 @@ pub(crate) fn responder_granted(responder: &NshView) {
     let mut current = Some(responder.clone());
     while let Some(view) = current {
         if let Some(s) = view_selection(&view) {
-            // Not dragging first: the reset's `drag-end` must not copy the
-            // partial selection to the primary selection.
-            s.dragging.set(false);
-            if let Some(drag) = s.controllers[1].downcast_ref::<gtk::Gesture>() {
-                drag.reset();
-            }
+            s.stop_drag();
             if s.range.get().is_some() {
                 select(&view, None);
             }
@@ -3588,8 +3588,12 @@ fn select(view: &NshView, range: Option<(u32, u32)>) {
     }
 }
 
-/// Clears the selection of `view`'s own text, and its focus with it.
+/// Clears the selection of `view`'s own text, its focus and the drag
+/// selecting it.
 pub(crate) fn clear_selection(view: &NshView) {
+    if let Some(s) = view_selection(view) {
+        s.stop_drag();
+    }
     select(view, None);
 }
 
@@ -4923,6 +4927,13 @@ mod tests {
             assert_eq!(selected(&view), (Some((0, 4)), true, true, true));
             select(&view, None);
             assert_eq!(selected(&view), (None, false, false, false));
+            // One ended while the mouse drags it (its pane hid) ends the
+            // drag, which would select again as the mouse moves on.
+            view_selection(&view).unwrap().dragging.set(true);
+            select(&view, Some((0, 4)));
+            clear_selection(&view);
+            assert_eq!(selected(&view), (None, false, false, false));
+            assert!(!view_selection(&view).unwrap().dragging.get());
             window.destroy();
         });
     }
