@@ -8,7 +8,7 @@ import type { PaginationItemState } from "nsh/base";
 import { platform, Text, token, View } from "nsh";
 import { Icon } from "../icons";
 import { alpha, colors, finish, focusRing, terminal } from "../theme";
-import { pressSink, pressTransition } from "./press";
+import { pressFade, pressTransition } from "./press";
 
 const pointer = platform.desktop;
 
@@ -20,7 +20,7 @@ const pointer = platform.desktop;
 export const carouselSizes = pointer ? { arrow: 30, arrowIcon: 16, dot: 7, hit: 15 } : { arrow: 38, arrowIcon: 18, dot: 8, hit: 22 };
 
 /** The properties a carousel control's states change, eased as a press. */
-const fade: ViewStyle = pressTransition("background-color, border-color, opacity");
+const fade: ViewStyle = pressTransition("background-color, border-color");
 
 /** Options of `carouselArrowLook`. */
 export interface CarouselArrowOptions {
@@ -34,8 +34,8 @@ export interface CarouselArrowOptions {
  * A carousel's arrow (spread it on `CarouselPrevious` / `CarouselNext`, or a
  * round control beside them): a circle, raised on a card or glass over a
  * photo, with an icon in the text color (`carouselSizes.arrowIcon`). Under
- * the pointer it takes the hover fill; pressed it sinks to 92% (none with
- * reduced motion); keyboard focus: `focusRing(2)`; with nothing to move to
+ * the pointer it takes the hover fill; pressed it lightens
+ * (`pressFade`); keyboard focus: `focusRing(2)`; with nothing to move to
  * it fades to 30%. A terminal sizes it to its glyph.
  */
 export function carouselArrowLook(o?: CarouselArrowOptions) {
@@ -57,9 +57,7 @@ export function carouselArrowLook(o?: CarouselArrowOptions) {
     get hoverStyle(): ViewStyle {
       return { ...finish.hover };
     },
-    get activeStyle(): ViewStyle {
-      return pressSink(0.92).activeStyle;
-    },
+    activeStyle: pressFade as ViewStyle,
     get focusVisibleStyle(): ViewStyle {
       return focusRing(2);
     },

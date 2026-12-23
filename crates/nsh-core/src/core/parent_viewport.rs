@@ -550,7 +550,7 @@ impl<M: TextEngine> Core<M> {
         let mut k = key;
         while k != outer.view {
             let n = &self.nodes[k as usize];
-            let at = main(n.frame.origin.x, n.frame.origin.y);
+            let mut at = main(n.frame.origin.x, n.frame.origin.y);
             if at.is_nan() || n.parent == NO_KEY {
                 return None;
             }
@@ -564,6 +564,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     _ => main(n.frame.size.width, n.frame.size.height),
                 };
+                at -= parent.border_start;
                 outer_anchors |= at < parent.offset && at + extent <= parent.offset;
             }
             start += at;

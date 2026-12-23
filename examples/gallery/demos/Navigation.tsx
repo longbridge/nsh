@@ -25,7 +25,7 @@ function Insets() {
  * chevron; a hairline above all but the first, the theme's hover fill. */
 function LinkRow(props: { icon: IconName; title: string; note: string; first?: boolean; onPress: () => void }) {
   return (
-    <Press onPress={props.onPress} scale={0.99} accessibilityLabel={props.title}>
+    <Press onPress={props.onPress} accessibilityLabel={props.title}>
       <View
         hoverStyle={hovered()}
         style={{

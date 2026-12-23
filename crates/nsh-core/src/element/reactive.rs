@@ -57,6 +57,12 @@ pub(crate) struct RustData {
     runaway: bool,
     /// Events components that run once emitted, for the core.
     emits: Vec<super::once::Emitted>,
+    /// The hosts of JS's components whose views went, for the core
+    /// ([`Runtime::take_ended`]).
+    ended: Vec<crate::NodeId>,
+    /// The hosts of JS's components that lost what they were placed in, for
+    /// the core ([`Runtime::take_displaced`]).
+    displaced: Vec<crate::NodeId>,
     /// Hosts with at least one event handler registered (the core keeps
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
@@ -121,6 +127,26 @@ pub(crate) fn register_api<A: super::Api>(host: crate::NodeId, api: A) {
     cleanup(move || {
         with_data(|d| d.apis.remove(&host));
     });
+}
+
+/// Tells the core once the current owner, the view of the component JS made
+/// on `host`, goes ([`Runtime::take_ended`]).
+pub(super) fn report_end(host: crate::NodeId) {
+    cleanup(move || with_data(|d| d.ended.push(host)));
+}
+
+/// Tells the core once `place`, where the component JS made on `host` is
+/// placed, goes ([`Runtime::take_displaced`]), or its `view` does, when
+/// there is nothing left to tell.
+pub(super) fn report_displaced(host: crate::NodeId, view: Owner, place: Owner) {
+    if !place.is_live() {
+        return;
+    }
+    let (watch, ()) = super::create_root(|| {
+        cleanup(move || with_data(|d| d.displaced.push(host)));
+    });
+    watch.dispose_with(place);
+    watch.dispose_with(view);
 }
 
 /// The API of type `A` the component on `host` registered.
@@ -352,6 +378,20 @@ impl Runtime {
             .into_iter()
             .map(|(id, message)| (Owner::of(graph, id), message))
             .collect()
+    }
+
+    /// The hosts of the components JS made whose views went since the last
+    /// call: with what they were placed in, or released.
+    pub(crate) fn take_ended(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        std::mem::take(&mut graph().data.ended)
+    }
+
+    /// The hosts of the components JS made that lost what they were placed
+    /// in since the last call, while their views stay.
+    pub(crate) fn take_displaced(&self) -> Vec<crate::NodeId> {
+        let _entered = self.enter();
+        std::mem::take(&mut graph().data.displaced)
     }
 
     /// The events components emitted since the last call.
@@ -1382,6 +1422,11 @@ fn use_context_any(ty: TypeId) -> Option<Rc<dyn Any>> {
     None
 }
 
+/// The innermost context an owner sees ([`Owner::context_mark`]): its
+/// address, which stays that context's while an owner that sees it lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ContextMark(usize);
+
 /// Provides on the current owner what `caller` sees and the current owner
 /// does not: the frames of the types it has no value of, the nearest of
 /// each. A component placed away from the code that built its element
@@ -1501,6 +1546,16 @@ impl Owner {
         let graph = graph();
         let parent = Self::of(graph, graph.parent(h.id));
         parent.0.map(|_| parent)
+    }
+
+    /// Names the context this owner sees: two live owners have the same mark
+    /// when neither sees anything provided that the other does not.
+    pub(crate) fn context_mark(&self) -> ContextMark {
+        ContextMark(
+            graph()
+                .context_of(self.graph_id())
+                .map_or(0, |frame| Rc::as_ptr(&frame).addr()),
+        )
     }
 
     /// Whether it is still live (not disposed).

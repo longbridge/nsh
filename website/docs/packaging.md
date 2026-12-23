@@ -1640,6 +1640,10 @@ unified log on macOS and iOS, under the app's id (Console, or `log stream --pred
 logcat on Android, the debugger's output on Windows, standard error on Linux and the browser console on the web. See
 [A packaged app's logs](./dev-server-and-debugging.md#a-packaged-apps-logs).
 
+Except on the web, errors in a TSX app's code are logged with positions in its bundle. `nsh package` writes the source
+map that turns them into yours next to the package, as `<Name>-<target>.map`; keep it with each release
+([Errors from a packaged app](./dev-server-and-debugging.md#errors-from-a-packaged-app)).
+
 ## Finding the runtime
 
 A Rust app builds its own runners, and so does a TSX app's package when Cargo is on the machine: they build in the generated workspace's `runner` profile, `release` with fat LTO over one codegen unit and without the symbol table, so linking one again after a change takes minutes rather than seconds, for a smaller executable. Without symbols, a crash report or a `RUST_BACKTRACE` backtrace of a packaged app shows addresses instead of Rust function names (a panic's message and source location are still logged); set `CARGO_PROFILE_RUNNER_STRIP=false` when packaging to keep them. Android's `libnsh.so` is the exception: the APK's copy is stripped, and the whole library, symbol table included, stays in `symbols/<abi>/` for `ndk-stack` and Play Console ([Android](./android.md#packaging)). A Rust app's development session is the other exception: `nsh run --target android` rebuilds its library on every Rust change, so it links plain `release` — no LTO, many codegen units — into its own `android-rust-run/`; the `runner` profile stays what this section is about, the artifacts `nsh package` ships. For TSX apps, `nsh package` looks for the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution). In a checkout of

@@ -5730,6 +5730,8 @@ tap id:case-base-rich-editor-kit
 tap text:RunKit
 expect Kit: true true true
 expect Configure: false true unknown
+expect Block image: true false
+expect Inline image saved: true <p>a</p><img src="a.png"><p>b</p>
 expect Extension: bold mark 100 true
 expect Extend: 200 underline true
 expect Define: HEY extension xHI
@@ -5859,6 +5861,30 @@ absent Ticker IBMX selected
 tap text:UndoTicker
 expect Ticker IBMX selected
 covers [nsh/base] RichNodeViewProps
+
+# base-rich-editor-decoration-view
+tap id:case-base-rich-editor-decoration-view
+# The app's component is drawn in the text, once.
+expect 3 references
+expect DecorationViewFacts: true true missing refused
+expect DecorationViewMounts: 1 pos none
+# An edit before it moves it, and it is not in the document's text.
+tap text:TypeBeforeReferences
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos 8 in Go Plan
+# Set again elsewhere with the same key, it is kept.
+tap text:MoveReferences
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos 3 in Go Plan
+tap text:ClearReferences
+absent 3 references
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos null in Go Plan
+# A transaction the app commits later brings the component with it.
+absent Shown later
+tap text:CommitHeld
+expect Shown later
+covers [nsh/base] RichDecorationViewProps
 
 # base-rich-editor-paste-hooks
 tap id:case-base-rich-editor-paste-hooks
@@ -6359,6 +6385,24 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-menu-header
+tap id:case-base-menu-header
+absent MhSortBy
+# The menu's sheet, from its top: the grabber (16), the header, the items.
+tap id:mh-menu
+expect MhSortBy
+expect MhName
+frame id:mh-header 0 0 390 24
+frame parent:id:mh-header 0 16 390 24
+# A choice closes it; the header comes with the next opening.
+tap text:MhName
+absent MhSortBy
+tap id:mh-menu
+expect MhSortBy
+tap text:MhName
+absent MhSortBy
+covers [props] Menu.header
+covers [props] ContextMenu.header
 # base-dropdown-presentation
 tap id:case-base-dropdown-presentation
 expect Presentation: popover

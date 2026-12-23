@@ -2371,8 +2371,11 @@ fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
             name,
             Function::new(
                 cx.clone(),
-                move |callback: Function<'js>, delay: Opt<f64>, args: Rest<Value<'js>>| -> u32 {
-                    add_timer(&s, callback, delay.0, args.0, repeat)
+                move |callback: Function<'js>,
+                      delay: Opt<rquickjs::Coerced<f64>>,
+                      args: Rest<Value<'js>>|
+                      -> u32 {
+                    add_timer(&s, callback, delay.0.map(|d| d.0), args.0, repeat)
                 },
             )?,
         )?;
@@ -4810,6 +4813,38 @@ const report = (v) => text(String(v));
         host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
             .unwrap();
         assert_eq!(reported(&host), ["a,a-micro,a-then,throws,throws-micro,b"]);
+    }
+
+    /// A delay is converted as the web converts it, `undefined` (a debounce
+    /// called without its optional wait) being 0.
+    #[test]
+    fn timer_delays_convert_to_numbers() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            globalThis.log = [];
+            const add = (name, delay) => {
+                setTimeout((a) => log.push(name + a), delay, "!");
+                const i = setInterval(() => { clearInterval(i); log.push(name); }, delay);
+            };
+            add("undefined", undefined);
+            add("null", null);
+            add("text", "soon");
+            add("string", "20");
+            add("object", { valueOf: () => 20 });
+            "#,
+        )
+        .unwrap();
+        while let Some(next) = host.next_timer() {
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            host.run_timers(Instant::now());
+        }
+        host.eval_source(&format!("{REPORT}report(log.join(\",\"));"))
+            .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["undefined!,undefined,null!,null,text!,text,string!,string,object!,object"]
+        );
     }
 
     #[test]

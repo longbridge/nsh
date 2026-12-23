@@ -8,7 +8,7 @@ import { keyboardFrame, platform, safeArea, token, windowSize } from "nsh";
 import { popupSurface } from "../popup";
 import { alpha, colors, finish, focusRing, hovered, radius, terminal } from "../theme";
 import { buttonLabel, buttonLook, type ButtonLookOptions } from "./button";
-import { pressSink, pressTransition } from "./press";
+import { pressFade, pressTransition } from "./press";
 
 const pointer = platform.desktop;
 
@@ -242,7 +242,7 @@ export function toastCloseLook() {
       return hovered();
     },
     get activeStyle(): ViewStyle {
-      return { backgroundColor: alpha(colors.text, 0.1), ...pressSink(0.9).activeStyle };
+      return { backgroundColor: alpha(colors.text, 0.1), ...pressFade };
     },
     get focusVisibleStyle(): ViewStyle {
       return focusRing();
