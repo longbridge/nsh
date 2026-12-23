@@ -3599,7 +3599,7 @@ mod tests {
 
     #[test]
     fn an_inline_image_reads_as_its_alt() {
-        let schema = starter::schema();
+        let schema = starter::inline_image_schema();
         // "Look at " at 1..9, the image 9..10, " here" 10..15; the second
         // paragraph's image, which has no `alt`, at 17..18, "!" 18..19.
         let d = schema

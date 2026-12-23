@@ -443,9 +443,15 @@ editor.run(command("toggleBold"));
 `Bold`, `Italic`, `Strike`, `Code`, `Underline`, `RichLink` (Tiptap's `Link`), `Highlight`, `Subscript`, `Superscript`, `RichTextStyle` (Tiptap's `TextStyle`),
 `TextAlign`, `History`, `TrailingNode`, `Typography` and `ListKeymap`. An option named as one set to `false` leaves
 it out, an object configures it (`heading: { levels }`, `history: { depth }`, `textAlign: { types }`,
-`codeBlock: { enableTabIndentation }`). Each class's `configure(options)` and `extend({...})` make a
+`codeBlock: { enableTabIndentation }`, `image: { inline }`). Each class's `configure(options)` and `extend({...})` make a
 `RichExtension`, which has `name`, `type`, `priority` and `options`. Every editor also gets the core keymap (Enter,
 Backspace, Delete, select all).
+
+Images are blocks, as in Tiptap: `<p>a</p><img src="a.png"><p>b</p>` keeps its image between the paragraphs. JSON, HTML
+and Markdown that have an image inside a paragraph read as the text before it, the image, and the text after it; a
+linked image loses its link. `RichImage.configure({ inline: true })`, or
+`StarterKit.configure({ image: { inline: true } })`, makes images part of the text around them. In Rust it is
+`kit::image().configure(json!({ "inline": true }))`.
 
 Code blocks that name a language (` ```rust `, `toggleCodeBlock({ language: "rust" })`) are colored as `TextView`
 colors fenced code, with the same syntaxes and palette: that is `CodeBlockHighlight`, which plays the part of Tiptap's

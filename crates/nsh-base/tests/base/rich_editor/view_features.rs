@@ -119,7 +119,7 @@ fn enter_at_a_gap_cursor_opens_a_paragraph() {
 /// A schema whose marks are all exitable and with a `todo` task item and
 /// a `picture` image leaf.
 fn feature_schema() -> Schema {
-    let mut spec = starter::schema_spec();
+    let mut spec = inline_image_spec();
     for (_, mark) in &mut spec.marks {
         mark.exitable = true;
     }
