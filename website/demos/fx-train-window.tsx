@@ -412,7 +412,6 @@ function Journey(props: { width: number; height: number; theme: Theme }) {
   return (
     <View style={{ width: W, height: H, backgroundColor: theme.panel }}>
       <Shader
-        testID="window"
         source={LAND}
         paused
         uniforms={{ place: looked, roll: rolled, pane }}
@@ -424,8 +423,8 @@ function Journey(props: { width: number; height: number; theme: Theme }) {
       <View style={{ position: "absolute", right: 0, top: beside ? Math.max(12, (H - head - listHeight - foot) / 2) : view.height, width: panelWidth }}>
         <View style={{ height: head, paddingLeft: pad, paddingRight: pad, flexDirection: "row", alignItems: "center", gap: 12 }}>
           <View accessibilityLiveRegion="polite" style={{ flex: 1, gap: 1 }}>
-            <Text testID="title" role="header" style={{ numberOfLines: 1, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink }}>{title()}</Text>
-            <Text testID="note" style={{ numberOfLines: 1, fontSize: 14, lineHeight: 20, color: theme.quiet, fontVariant: ["tabular-nums"] }}>{note()}</Text>
+            <Text role="header" style={{ numberOfLines: 1, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink }}>{title()}</Text>
+            <Text style={{ numberOfLines: 1, fontSize: 14, lineHeight: 20, color: theme.quiet, fontVariant: ["tabular-nums"] }}>{note()}</Text>
           </View>
           <If when={ahead()}>
             <Button

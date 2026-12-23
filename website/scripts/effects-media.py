@@ -809,10 +809,6 @@ def straighten(hand):
 
 
 def leaf(hand):
-    hand.press("strip-1")
-    hand.away()
-    hand.wait(1.5)
-    hand.begin()
     x, y = hand.on("hand", 0.88, 0.8)
     back = hand.on("hand", 0.12, 0.8)[0]
     hand.hold(x, y)

@@ -960,7 +960,7 @@ function Screen(props: { stage: Stage }) {
     <View style={{ flex: 1, backgroundColor: "#0e1016" }}>
       <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, pointerEvents: "none", backgroundImage: "radial-gradient(circle at 38% 34%, #23262e 0%, #171a21 48%, #0e1016 100%)" }} />
 
-      <View testID="book" style={{ position: "absolute", left: (props.stage.width - box().width) / 2, top: top(), width: box().width, height: box().height }}>
+      <View style={{ position: "absolute", left: (props.stage.width - box().width) / 2, top: top(), width: box().width, height: box().height }}>
         {/* The cover's boards, and the pages under those that are open. */}
         <View style={{ position: "absolute", left: single() ? -40 : EDGE - 16, width: single() ? spine().x + size().width + 40 + 13 : size().width * 2 + 32, top: EDGE - 7, height: size().height + 14, borderRadius: 5, backgroundColor: CLOTH, boxShadow: "0 18px 44px rgba(0,0,0,0.55), 0 3px 8px rgba(0,0,0,0.5)" }} />
         <View style={{ position: "absolute", left: spine().x, width: size().width + thick().right, top: EDGE, height: size().height, borderRadius: 1, backgroundColor: "#a49d90", backgroundImage: "repeating-linear-gradient(to right, rgba(0,0,0,0.22) 0px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 2px)" }} />
@@ -971,7 +971,6 @@ function Screen(props: { stage: Stage }) {
           const shown = () => flat().left === i || flat().right === i;
           return (
             <View
-              testID={`page-${i}`}
               accessible={shown()}
               role="image"
               accessibilityLabel={page.kind === "words" || page.kind === "framed" || page.kind === "pair" ? `Page ${i}. ${nameOf(page)}. ${page.text}` : page.kind === "end" ? "Endpaper" : `Page ${i}. ${nameOf(page)}`}
@@ -1032,7 +1031,7 @@ function Screen(props: { stage: Stage }) {
       </View>
 
       <View style={{ position: "absolute", left: 0, right: 0, bottom: 18 + safeArea().bottom, alignItems: "center", gap: 6 }}>
-        <Text testID="where" accessibilityLiveRegion="polite" style={{ fontSize: 14, lineHeight: 20, color: QUIET }}>
+        <Text accessibilityLiveRegion="polite" style={{ fontSize: 14, lineHeight: 20, color: QUIET }}>
           {label()}
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
@@ -1043,7 +1042,6 @@ function Screen(props: { stage: Stage }) {
               const pages = single() ? [rightOf(opening)] : [leftOf(opening), rightOf(opening)];
               return (
                 <Button
-                  testID={`strip-${opening}`}
                   accessibilityLabel={`Go to ${pages.filter((i) => PAGES[i].kind !== "end").map((i) => nameOf(PAGES[i])).join(", ")}`}
                   accessibilityState={{ selected: here() }}
                   onPress={() => book.go(opening)}

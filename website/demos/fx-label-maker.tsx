@@ -874,7 +874,6 @@ function Screen(props: { stage: Stage }) {
             const side = () => THING * k();
             return (
               <Button
-                testID={`thing-${i}`}
                 focusable={false}
                 accessibilityLabel={`${thing.name}, ${onThings()[i] ? `labelled ${onThings()[i]!.text}` : "no label"}`}
                 onPress={() => chosen.set(i)}
@@ -898,7 +897,6 @@ function Screen(props: { stage: Stage }) {
 
         <View
           ref={(it: ViewRef) => (tape = it)}
-          testID="tape"
           class="group"
           accessible
           role="button"
@@ -984,7 +982,7 @@ function Screen(props: { stage: Stage }) {
         </View>
 
         <View style={{ height: 24, flexDirection: "row", alignItems: "center", gap: 12 }}>
-          <Text testID="status" accessibilityLiveRegion="polite" style={{ flex: 1, numberOfLines: 1, fontSize: 15, lineHeight: 20, color: QUIET }}>
+          <Text accessibilityLiveRegion="polite" style={{ flex: 1, numberOfLines: 1, fontSize: 15, lineHeight: 20, color: QUIET }}>
             {status()}
           </Text>
           <Button
@@ -1007,7 +1005,7 @@ function Screen(props: { stage: Stage }) {
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <RadioGroup axis="horizontal" accessibilityLabel="Tape colour" style={{ flexDirection: "row", marginLeft: -5 }}>
             {TINTS.map((each, i) => (
-              <Radio testID={`tint-${i}`} checked={tint() === i} accessibilityLabel={each.name} onChange={() => tint.set(i)} activeStyle={{ scale: 0.97 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -1, borderRadius: 12 }} style={{ width: 38, height: 44, alignItems: "center", justifyContent: "center", ...quick }}>
+              <Radio checked={tint() === i} accessibilityLabel={each.name} onChange={() => tint.set(i)} activeStyle={{ scale: 0.97 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -1, borderRadius: 12 }} style={{ width: 38, height: 44, alignItems: "center", justifyContent: "center", ...quick }}>
                 <View style={{ width: 32, height: 32, borderRadius: 16, borderWidth: 2, borderColor: tint() === i ? INK : "#ffffff00", alignItems: "center", justifyContent: "center", ...quick }}>
                   <View style={{ width: 22, height: 22, borderRadius: 11, borderWidth: 1, borderColor: "#ffffff38", backgroundColor: each.ink }} />
                 </View>
@@ -1027,12 +1025,11 @@ function Screen(props: { stage: Stage }) {
         </View>
       </View>
 
-      <Scroll testID="sheet" horizontal scrollbar={false} accessibilityLabel="Labels you made" style={{ width: "100%", maxWidth: 680, alignSelf: "center", height: 76 }} contentStyle={{ flexDirection: "row", paddingHorizontal: 10, alignItems: "center" }}>
+      <Scroll horizontal scrollbar={false} accessibilityLabel="Labels you made" style={{ width: "100%", maxWidth: 680, alignSelf: "center", height: 76 }} contentStyle={{ flexDirection: "row", paddingHorizontal: 10, alignItems: "center" }}>
         {sheet().map((made) => {
           const s = 0.72;
           return (
             <Button
-              testID="made"
               accessibilityLabel={`Print ${made.text} again`}
               onPress={() => again(made)}
               activeStyle={{ scale: 0.97 }}
