@@ -157,7 +157,7 @@ the marks drawn by their source, `design/mark.js`.
 - **On dark** (`design/nsh-mark-dark.png`): the arch is solid, in a deeper,
   richer green, with no cast light; the bead is white glass that lets a
   little of the ground through.
-- **The bead contrasts with the arch** in lightness, never in another hue and
+- **The bead contrasts with the arch**, in the logo, in lightness, never in another hue and
   never in the arch's green. What it reflects is the arch, seen from the
   light's side and blurred, fading out to the right. Two things it must not
   become: an eye (a closed ring around a dark core) or a dent (a dark middle
@@ -183,8 +183,12 @@ the same glass, light and proportions. They never stand in for the logo:
   light, not paint: the glass keeps its wall, lines and highlights unbroken,
   and the light is strongest in the middle of the tube and thins out slowly
   toward the wall and along the arch.
-- **No red.** The mark never carries an alert: red in the tube looks like
-  blood. Alerts use the status colours in their own components.
+- **Not an alert.** A stretch of red light in clear glass looks like blood in
+  a tube. Alerts use the status colours in their own components.
+- **Colours** (`design/mark-colours.png`): red, yellow, blue, sky and violet,
+  beside the brand's green. The whole arch and its bead are one colour, clear
+  and bright, never dark or muddy; the bead looks raised, brightest toward the
+  light. The values are `COLOURS` in `design/mark.js`.
 - **Rainbow**: for many-coloured moments. The colours follow the rainbow's
   order along the arch and blend into each other; there are no blocks, seams
   or dividers. The bead is white glass on light and dark alike and holds a
