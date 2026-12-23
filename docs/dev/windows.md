@@ -538,6 +538,8 @@ drawing pass: `render::draw_into` opens a frame (`decor::begin_frame`, nested of
 closes it on early returns), `get_or_make` records it beside the LRU use, and eviction drops other passes' bitmaps
 first, so a pass keeps what it draws with. When every cached bitmap is current the bound still wins and the oldest
 current bitmaps go; the bitmap just returned is already cloned out for its caller.
+The stop collections of linear and radial gradients (`decor/gradient.rs`), a texture each, are kept while recent passes
+use them, at most 256.
 
 Outer shadows and translated continuous inset shadows use a compact bitmap where the middle can
 be stretched. The outer slices retain the blur and full corner transitions of both the mask and the
