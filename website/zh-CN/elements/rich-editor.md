@@ -431,6 +431,47 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 - `editor.setDecorations(key, decorations)`：不改变文档就能绘制的行内属性、节点属性和[文字里的组件](#components-in-the-text)。它们随每次修改移动，直到再次设置。
 - `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。`on("revision", …)` 收到每次修改，包括输入。
 
+#### 文字里的组件
+
+`kind: "view"` 的装饰在 `from` 所在的那一行里绘制一个组件：标题后的引用数、行尾的运行按钮、图片链接的预览。它不属于文档，因此不会被复制、保存，也不进入撤销记录。属于文档的内容请用[节点视图](#node-views)。
+
+```tsx
+import { Button, RichEditorPlugin, StarterKit, createRichEditor, type RichDecorationViewProps } from "nsh/base";
+
+function ReferenceCount(props: RichDecorationViewProps) {
+  return (
+    <Button class="rounded bg-accent px-2" onPress={() => showReferences(props.getPos())}>
+      <Text class="text-xs">3 references</Text>
+    </Button>
+  );
+}
+
+const editor = createRichEditor({ extensions: [StarterKit], plugins: [new RichEditorPlugin("references")] });
+
+editor.setDecorations("references", [
+  { from: 13, kind: "view", side: 1, view: ReferenceCount, spec: { key: "plan", class: "pl-2" } },
+]);
+```
+
+- 组件得到 `editor` 和 `getPos()`：它现在的位置，消失后为 `null`。
+- `side` 决定在同一位置插入的内容放在哪边：为负时在组件之后，否则在组件之前。
+- `spec.key` 是组件在多次调用之间的标识。用相同的 key 再次设置时，已显示的组件连同状态原样保留；没有 key 就重新创建。需要显示别的内容时，在组件里读取 signal，或者换一个 key。
+- `spec.class` 是组件外层盒子的样式。
+
+屏幕阅读器读的是文档的文字，不读画在其中的组件：按钮能做的事，在菜单等其他地方也要提供。
+
+在 Rust 中，插件的 `decorations` 返回 `Decoration::view(pos, side, render)`：
+
+```rust
+Decoration::view(pos, 1, |cx| {
+    let get_pos = cx.get_pos();
+    button()
+        .on_press(move || show_references(get_pos()))
+        .child(text("3 references"))
+})
+.with_spec([("key".to_owned(), json!("plan"))].into())
+```
+
 #### 粘贴
 
 插件可以用 ProseMirror 的 `transformPasted` 和 `handlePaste` 参与粘贴：
