@@ -1846,14 +1846,12 @@ final class ScrollBox extends FrameLayout implements Node {
             int x = Math.round(px * s + getPaddingLeft() + offsetX(s) - fx);
             int y = Math.round(py * s + getPaddingTop() + offsetY(s) - fy);
             int sx = getScrollX(), sy = getScrollY();
+            // Before the offset, whose report the new scale goes out with.
+            if (changed) mounter.zoom(id, s);
             scrollTo(clamp(x, maxX()), clamp(y, maxY()));
-            if (changed) {
-                mounter.zoom(id, s);
-                // The new scale goes out with an offset report.
-                if (sx == getScrollX() && sy == getScrollY()) {
-                    float d = mounter.density;
-                    mounter.scroll(id, getScrollX() / d, getScrollY() / d, applied);
-                }
+            if (changed && sx == getScrollX() && sy == getScrollY()) {
+                float d = mounter.density;
+                mounter.scroll(id, getScrollX() / d, getScrollY() / d, applied);
             }
         }
 

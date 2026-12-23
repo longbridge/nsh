@@ -375,7 +375,8 @@ the bundle carries). GTK Inspector (`GTK_DEBUG=interactive`) shows the widget tr
 the main thread's time per drawn frame (from the frame clock's `before-paint` to `after-paint`, and the drains of
 batches since the frame before; one inside the frame, the answer to input or a resize's layout, counts once) and its
 phases (`update`, `layout`, `paint`, and within `paint` NSH's `snapshot` and the canvases' rasterizing), batches
-applied per drain, the engine's commits (JS and core time, mount items), its busy share, and the process' CPU and resident memory.
+applied per drain, the engine's commits (JS and core time, mount items), its busy share, the process' CPU and resident memory,
+and what the app holds (JS heap and objects, nodes).
 A panel at the top right, which takes only the clicks on itself, also shows the frame rate over the display's rate, two rows of readings
 (frame time and p95, JS and core time per commit, in ms; CPU, resident memory, the JS heap and the nodes alive) over
 the latest 120 frame costs as a curve along its bottom edge (newest at the right; frames within the refresh budget
