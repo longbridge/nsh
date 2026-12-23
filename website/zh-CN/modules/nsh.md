@@ -2083,7 +2083,7 @@ pickImages(options?: PickImagesOptions): Promise<PickedImage[]>;
 - **按显示的样子。** `size` 是图片显示时的像素大小，已经按拍摄方向摆正。NSH 重新编码的图片不带元数据（没有位置信息）；
   原样交出的图片保留它自己的元数据。
 
-在 Windows、Linux 和 GPUI 窗口中，对话框只提供请求接受的格式（`"compatible"` 时是 JPEG、PNG、GIF 和 WebP），文件按保存时的
+在 Linux 和 GPUI 窗口中，对话框只提供请求接受的格式（`"compatible"` 时是 JPEG、PNG、GIF 和 WebP），文件按保存时的
 样子和大小交出。
 
 聊天输入框附加一张照片，编辑消息时显示它，发送时上传：
