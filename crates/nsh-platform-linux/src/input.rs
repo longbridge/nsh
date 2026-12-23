@@ -1231,9 +1231,9 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
     popover.set_pointing_to(Some(&gdk::Rectangle::new(p.x() as i32, p.y() as i32, 1, 1)));
     popover.connect_closed(|menu| {
         let menu = menu.clone();
-        glib::idle_add_local_once(move || crate::key_focus::unparent_menu(&menu));
+        glib::idle_add_local_once(move || menu.unparent());
     });
-    popover.popup();
+    crate::key_focus::popup_menu(&popover);
     true
 }
 
@@ -1363,10 +1363,10 @@ pub(crate) fn open_edit_menu(
                 *m = None;
             }
         });
-        glib::idle_add_local_once(move || crate::key_focus::unparent_menu(&menu));
+        glib::idle_add_local_once(move || menu.unparent());
     });
     INPUT_EDIT_MENU.with(|m| *m.borrow_mut() = Some(popover.clone()));
-    popover.popup();
+    crate::key_focus::popup_menu(&popover);
 }
 
 /// Whether `focus` (a window's focus widget) is in the edit menu an input

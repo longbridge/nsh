@@ -27,8 +27,9 @@
 //!   `selection` action groups on the area). Losing the focus to another
 //!   widget of the window clears it ([`focus_moved`]), which also ends a
 //!   single text's selection when an area takes the focus, and the other
-//!   way around. A GTK menu, or the window going to the background, does
-//!   not. Its texts changing takes the focus from no other widget.
+//!   way around. A menu, an overlay or a dialog over it, or the window
+//!   going to the background, does not. Its texts changing takes the focus
+//!   from no other widget.
 //! - Each text draws its part ([`ViewState::area_selection`]) with the
 //!   single-text highlight (`text::draw`); texts in an area never run a
 //!   selection of their own.
@@ -308,12 +309,7 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
             }
         }
         (true, false) => {
-            if state.drag.borrow().as_ref().is_some_and(|d| d.area == id)
-                && let Some(mut drag) = state.drag.take()
-                && let Some(timer) = drag.autoscroll.take()
-            {
-                timer.remove();
-            }
+            end_drag(surface, id);
             let had_report = state.areas.borrow_mut().get_mut(&id).is_some_and(|a| {
                 a.model.clear();
                 !a.reported.is_empty() || a.reported_dragging
@@ -628,6 +624,18 @@ fn follow(surface: &Surface) {
     }
 }
 
+/// The mouse, still down, selects in area `id` no more (the area goes, or
+/// hides), nor scrolls past an edge.
+fn end_drag(surface: &Surface, id: NodeId) {
+    let state = &surface.selection;
+    if state.drag.borrow().as_ref().is_some_and(|d| d.area == id)
+        && let Some(mut drag) = state.drag.take()
+        && let Some(timer) = drag.autoscroll.take()
+    {
+        timer.remove();
+    }
+}
+
 /// The mouse came up (or the grab broke).
 pub(crate) fn released(surface: &Surface) {
     let Some(mut drag) = surface.selection.drag.take() else {
@@ -888,7 +896,10 @@ pub(crate) fn clear_in(surface: &Surface, view: &NshView) {
     };
     let ids: Vec<NodeId> = surface.selection.areas.borrow().keys().copied().collect();
     for id in ids {
-        if view_of(surface, id).is_some_and(|area| within(&area, view) || within(view, &area)) {
+        if let Some(area) = view_of(surface, id)
+            && (within(&area, view) || within(view, &area))
+        {
+            end_drag(surface, id);
             clear(surface, id);
         }
     }

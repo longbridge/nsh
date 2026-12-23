@@ -1401,25 +1401,7 @@ impl DialogAnswer {
         });
         // The focus goes back where it was (as desktop dialogs do), not to
         // whatever GTK picks once the focused button goes.
-        match self.previous_focus.upgrade() {
-            Some(previous) if previous.root().is_some() && previous.is_sensitive() => {
-                // A text field would select all its text otherwise.
-                match previous.downcast_ref::<gtk::Text>() {
-                    Some(text) => text.grab_focus_without_selecting(),
-                    None => previous.grab_focus(),
-                };
-            }
-            _ => {}
-        }
-        // Nothing had it, or what had it takes it no more (a text area whose
-        // selection ended meanwhile).
-        if let Some(root) = self.backdrop.root()
-            && root
-                .focus()
-                .is_some_and(|focus| focus.is_ancestor(&self.backdrop))
-        {
-            root.set_focus(gtk::Widget::NONE);
-        }
+        crate::key_focus::give_back(&self.backdrop, self.previous_focus.upgrade());
         remove_overlay(&self.backdrop);
     }
 }

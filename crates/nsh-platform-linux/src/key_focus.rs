@@ -374,9 +374,10 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
 
 /// Whether the keyboard focus of `window` went from `view`, in it, to a
 /// widget elsewhere in the window, which ends a selection in `view`. A GTK
-/// menu (an edit menu, the menu bar's), an alert and a dialog of the app's
-/// over `view` have the focus only until they close, and may leave the
-/// window without a focus widget.
+/// menu (an edit menu, the menu bar's), an anchored overlay (a menu or
+/// popover of `nsh/base`, whose items the pointer focuses too), an alert and
+/// a dialog of the app's over `view` have the focus only until they close,
+/// and may leave the window without a focus widget.
 ///
 /// To be asked as the window's `focus-widget` is notified: while a focus
 /// controller hears of the change, GTK has no focus widget set, wherever
@@ -391,6 +392,11 @@ pub(crate) fn settled_outside(window: &gtk::Window, view: &NshView) -> bool {
         .filter_map(|menu| focus.ancestor(menu))
         .any(|menu| !view.is_ancestor(&menu))
     };
+    let in_overlay = |focus: &gtk::Widget| {
+        std::iter::successors(Some(focus.clone()), gtk::Widget::parent)
+            .filter_map(|widget| widget.downcast::<NshView>().ok())
+            .any(|over| over.state().props.overlay_anchor.is_some() && !view.is_ancestor(&over))
+    };
     // `can-focus` is off under a dialog (`ScreenNav::scope_focus`).
     let under_dialog = || {
         std::iter::successors(Some(view.clone()), NshView::parent_view)
@@ -401,34 +407,53 @@ pub(crate) fn settled_outside(window: &gtk::Window, view: &NshView) -> bool {
             focus != *view.upcast_ref::<gtk::Widget>()
                 && !focus.is_ancestor(view)
                 && !in_menu(&focus)
+                && !in_overlay(&focus)
                 && !crate::system::in_dialog(&focus)
                 && !under_dialog()
         })
 }
 
-/// Takes a closed `menu` off the view it was on. GTK moves the focus out of
-/// it only as the next frame is drawn, and from a menu that is gone by then
-/// to whatever widget comes first: the view takes it here if it can (a text
-/// with a selection, an input), or no widget has it.
-pub(crate) fn unparent_menu(menu: &gtk::PopoverMenu) {
-    let in_menu = || {
-        menu.root()
-            .filter(|root| root.focus().is_some_and(|focus| focus.is_ancestor(menu)))
+/// Shows `menu`, which gives the focus back as it closes.
+pub(crate) fn popup_menu(menu: &gtk::PopoverMenu) {
+    let previous = glib::WeakRef::new();
+    previous.set(menu.root().and_then(|root| root.focus()).as_ref());
+    // Not once the menu is taken down (from an idle callback): GTK moves the
+    // focus out of a hidden popover as it draws the next frame, to whatever
+    // widget comes first, and which of the two is first is timing.
+    menu.connect_closed(move |menu| give_back(menu.upcast_ref(), previous.upgrade()));
+    menu.popup();
+}
+
+/// `from`, a closing menu or alert, gives the focus back to `previous`,
+/// which had it as `from` opened, or to no widget if that takes it no more.
+/// A focus that went elsewhere meanwhile stays there.
+pub(crate) fn give_back(from: &gtk::Widget, previous: Option<gtk::Widget>) {
+    let Some(root) = from.root() else {
+        return;
     };
-    if in_menu().is_some()
-        && let Some(view) = menu.parent().and_downcast::<NshView>()
+    let inside = || root.focus().is_some_and(|focus| focus.is_ancestor(from));
+    if root.focus().is_some() && !inside() {
+        return;
+    }
+    if let Some(previous) = previous
+        && previous.root().as_ref() == Some(&root)
+        && previous.is_sensitive()
     {
-        // An input's own view takes no focus, its field does.
-        if view.kind() == ViewKind::Input {
-            crate::text_input::focus(&view);
-        } else if view.is_focusable() {
-            view.grab_focus();
+        if let Some(text) = previous.downcast_ref::<gtk::Text>() {
+            // It would select all its text otherwise.
+            text.grab_focus_without_selecting();
+        } else if let Some(view) = previous.downcast_ref::<NshView>()
+            && !view.is_focusable()
+        {
+            // A stop takes the focus only while it has it ([`moved`]).
+            focus(view);
+        } else {
+            previous.grab_focus();
         }
     }
-    if let Some(root) = in_menu() {
+    if inside() {
         root.set_focus(None::<&gtk::Widget>);
     }
-    menu.unparent();
 }
 
 /// The focused stop of `surface` in `window`.
@@ -1617,12 +1642,11 @@ mod tests {
 
     /// A menu open over an area, its own or the window's, keeps the area's
     /// selection, which it acts on, and the focus of its item as the area's
-    /// text changes. The area has the focus again once the menu is gone: GTK
-    /// gives it to the view the menu was on, or to none, and then the text
-    /// changing brings it back.
+    /// text changes. The area has the focus again as the menu closes, taken
+    /// down before GTK draws a frame or after.
     #[test]
     fn a_menu_over_a_selection_keeps_it() {
-        for on_area in [true, false] {
+        for (on_area, at_once) in [(true, true), (true, false), (false, true), (false, false)] {
             run(move || {
                 let surface = surface();
                 let window = selected_area(&surface);
@@ -1632,29 +1656,27 @@ mod tests {
                 model.append(Some("Copy"), Some("clipboard.copy"));
                 let menu = gtk::PopoverMenu::from_model(Some(&model));
                 menu.set_parent(if on_area { &area } else { &surface.root });
-                menu.popup();
+                popup_menu(&menu);
                 let in_menu =
                     || GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&menu));
                 let opened = wait_until(in_menu);
                 let open = selected();
                 batch(&surface, &[area_text("Selectable text")]);
                 let changed = (in_menu(), selected());
-                // Gone before a frame is drawn, which is when GTK moves the
-                // focus out of it.
                 menu.popdown();
-                unparent_menu(&menu);
+                if !at_once {
+                    frames();
+                }
+                menu.unparent();
                 frames();
-                let back = GtkWindowExt::focus(&window)
-                    == on_area.then(|| area.clone().upcast::<gtk::Widget>());
-                batch(&surface, &[area_text("Selectable texts")]);
                 let closed = (area.is_focus(), selected());
                 window.destroy();
                 assert_eq!((opened, open), (true, true), "on the area: {on_area}");
                 assert_eq!(changed, (true, true), "on the area: {on_area}");
                 assert_eq!(
-                    (back, closed),
-                    (true, (true, true)),
-                    "on the area: {on_area}"
+                    closed,
+                    (true, true),
+                    "on the area: {on_area}, at once: {at_once}"
                 );
             });
         }
@@ -1708,49 +1730,115 @@ mod tests {
         });
     }
 
-    /// An input's edit menu gives the focus back to the field, however soon
-    /// it is gone.
+    /// A menu gives the focus back to the stop or field that had it, not to
+    /// the first in the window, taken down before GTK draws a frame or after.
     #[test]
-    fn a_menu_over_a_field_gives_the_focus_back() {
+    fn a_menu_gives_the_focus_back() {
+        for (id, at_once) in [(3, true), (3, false), (4, true), (4, false)] {
+            run(move || {
+                let surface = surface();
+                pane(&surface);
+                let window = show(&surface);
+                let target = view(&surface, id);
+                assert!(wait_until(|| target.is_mapped()));
+                let command = Command::Focus;
+                batch(&surface, &[MountItem::Command { id, command }]);
+                let focused = || {
+                    GtkWindowExt::focus(&window).is_some_and(|focus| {
+                        focus == *target.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&target)
+                    })
+                };
+                assert!(focused());
+                let model = gtk::gio::Menu::new();
+                model.append(Some("Copy"), Some("clipboard.copy"));
+                let menu = gtk::PopoverMenu::from_model(Some(&model));
+                menu.set_parent(&surface.root);
+                popup_menu(&menu);
+                let opened = wait_until(|| {
+                    GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&menu))
+                });
+                menu.popdown();
+                if !at_once {
+                    frames();
+                }
+                menu.unparent();
+                frames();
+                let back = focused();
+                window.destroy();
+                assert_eq!(
+                    (opened, back),
+                    (true, true),
+                    "view {id}, at once: {at_once}"
+                );
+            });
+        }
+    }
+
+    /// The items of an anchored overlay (a menu of `nsh/base`), which the
+    /// pointer focuses, leave a selection outside it.
+    #[test]
+    fn an_overlay_over_a_selection_keeps_it() {
         run(|| {
             let surface = surface();
-            pane(&surface);
-            let window = show(&surface);
-            let field = view(&surface, 4);
-            assert!(wait_until(|| field.is_mapped()));
-            batch(
-                &surface,
-                &[MountItem::Command {
-                    id: 4,
-                    command: Command::Focus,
-                }],
+            let window = selected_area(&surface);
+            let area = view(&surface, 5);
+            let mut events = EventMask::default();
+            events.set(EventKind::Press, true);
+            let props = ViewProps {
+                overlay_anchor: Some(nsh_core::overlay::PlacedAnchor {
+                    bounds: frame(0.0, 0.0, 10.0, 10.0),
+                    node: None,
+                    placement: Default::default(),
+                }),
+                ..Default::default()
+            };
+            let mut items = Vec::new();
+            for (id, parent) in [(20, ROOT_ID), (21, 20)] {
+                items.extend([
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, 0.0, 40.0, 40.0),
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ]);
+            }
+            items.extend([
+                MountItem::ViewProps {
+                    id: 20,
+                    props: Box::new(props),
+                },
+                MountItem::Events { id: 21, events },
+            ]);
+            batch(&surface, &items);
+            let item = view(&surface, 21);
+            assert!(wait_until(|| item.is_mapped()));
+            focus(&item);
+            batch(&surface, &[area_text("Selectable text")]);
+            let now = (
+                item.is_focus(),
+                crate::selectable_view::has_selection(&surface, &area),
             );
-            let in_field = || GtkWindowExt::focus(&window).is_some_and(|f| f.is_ancestor(&field));
-            assert!(in_field());
-            let model = gtk::gio::Menu::new();
-            model.append(Some("Copy"), Some("clipboard.copy"));
-            let menu = gtk::PopoverMenu::from_model(Some(&model));
-            menu.set_parent(&field);
-            menu.popup();
-            let opened = wait_until(|| {
-                GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&menu))
-            });
-            menu.popdown();
-            unparent_menu(&menu);
-            frames();
-            let back = in_field();
             window.destroy();
-            assert_eq!((opened, back), (true, true));
+            assert_eq!(now, (true, true));
         });
     }
 
-    /// An alert over a selection has the focus until it closes: the area
-    /// keeps the selection, and has the focus again. One whose selection
-    /// ended meanwhile leaves the focus nowhere, not on the pane's field.
+    /// An alert has the focus until it closes, then what had it: a stop, or
+    /// an area, which keeps its selection under the alert. One whose
+    /// selection ended meanwhile leaves the focus nowhere, not on the pane's
+    /// field.
     #[test]
-    fn an_alert_over_a_selection_gives_the_focus_back() {
+    fn an_alert_gives_the_focus_back() {
         use nsh_core::{AlertDialogRequest, DialogButton, DialogButtonStyle};
-        for cleared in [false, true] {
+        for (stop, cleared) in [(false, false), (false, true), (true, false)] {
             run(move || {
                 let surface = surface();
                 let window = selected_area(&surface);
@@ -1760,6 +1848,10 @@ mod tests {
                     id: ROOT_ID,
                     command,
                 };
+                if stop {
+                    focus(&view(&surface, 3));
+                }
+                let before = GtkWindowExt::focus(&window);
                 batch(
                     &surface,
                     &[command(Command::Dialog(Box::new(AlertDialogRequest {
@@ -1775,21 +1867,45 @@ mod tests {
                         input: None,
                     })))],
                 );
-                let focus = || GtkWindowExt::focus(&window);
-                assert!(wait_until(|| focus().is_some_and(|f| f.is::<gtk::Button>())));
+                let focused = || GtkWindowExt::focus(&window);
+                assert!(wait_until(
+                    || focused().is_some_and(|f| f.is::<gtk::Button>())
+                ));
                 let open = selected();
                 if cleared {
                     crate::selectable_view::clear_in(&surface, &area);
                 }
                 batch(&surface, &[command(Command::CloseDialog(1))]);
                 frames();
-                let closed = (focus(), selected());
+                let closed = (focused(), selected());
                 window.destroy();
-                let back = (!cleared).then(|| area.clone().upcast::<gtk::Widget>());
-                assert!(open);
-                assert_eq!(closed, (back, !cleared), "cleared: {cleared}");
+                assert_eq!(open, !stop);
+                assert_eq!(
+                    closed,
+                    (before.filter(|_| !cleared), !stop && !cleared),
+                    "a stop: {stop}, cleared: {cleared}"
+                );
             });
         }
+    }
+
+    /// Clearing an area's selection, as its pane hides, ends the drag that
+    /// selects in it, and so its scrolling.
+    #[test]
+    fn clearing_a_selection_ends_its_drag() {
+        run(|| {
+            let surface = surface();
+            let window = selected_area(&surface);
+            let area = view(&surface, 5);
+            let none = gtk::gdk::ModifierType::empty();
+            crate::selectable_view::begin(&surface, &area, (1.0, 1.0), 0.0, none, false);
+            let drags = || crate::selectable_view::dragged(&surface, 30.0, 10.0);
+            let before = drags();
+            crate::selectable_view::clear_in(&surface, &area);
+            let after = drags();
+            window.destroy();
+            assert_eq!((before, after), (true, false));
+        });
     }
 
     /// The focus moving to a stop ends the selection of a selectable text of
