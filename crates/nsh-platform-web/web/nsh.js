@@ -1164,11 +1164,6 @@ function restoreTransform(el) {
   if (el.style.transform !== base) el.style.transform = base;
 }
 
-/** The first node of `el` over its inset shadows (`placeInset`). */
-function firstOver(el) {
-  return el._inset ? el._inset.nextSibling : el.firstChild;
-}
-
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
@@ -1176,6 +1171,11 @@ function swapClass(el, slot, name) {
   if (old) el.classList.remove(old);
   if (name) el.classList.add(name);
   el[slot] = name;
+}
+
+/** The first node of `el` over its inset shadows (`placeInset`). */
+function firstOver(el) {
+  return el._inset ? el._inset.nextSibling : el.firstChild;
 }
 
 /**
