@@ -3579,6 +3579,7 @@ class Player {
       if (handler) handler.call(this, item);
     }
     this.staleValues = null;
+    this.settleMirrors();
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
     if (this.removals.length) this.finishRemovals();
@@ -4002,6 +4003,7 @@ class Player {
     const last = host._borderOver && host._border?.parentNode === host ? host._border : null;
     const wasOff = this.keysOff(child);
     this.placeChild(host, child, before && before.parentNode === host ? before : last);
+    if (parent._mirrored) this.placeFrame(child);
     // Into or out of a disabled view: its stops follow (`keysOff`).
     if (wasOff !== this.keysOff(child)) this.keysOffChanged(child, true);
     this.contentChanged(child);
@@ -4217,6 +4219,7 @@ class Player {
     // at one again changes whether it shows (`stackShown`).
     const emptied = el._kind === "stack" && el._frame && !(el._frame[2] > 0 && el._frame[3] > 0) !== !(w > 0 && h > 0);
     const seen = this.seenByKeys(el);
+    if (resized && el._mirrored) this.mirrorChanges(el);
     el._frame = [x, y, w, h];
     if (resized && el._kind === "scroll") {
       this.scrollFits(el);
@@ -4236,7 +4239,7 @@ class Player {
     this.readingChanged(el.parentNode);
     if (resized && el._corners) this.placeCorners(el);
     if (from && from.some((v, i) => v !== el._frame[i])) {
-      const box = (f) => ({ left: `${f[0]}px`, top: `${f[1]}px`, width: `${f[2]}px`, height: `${f[3]}px` });
+      const box = (f) => ({ left: this.leftOf(el, f), top: `${f[1]}px`, width: `${f[2]}px`, height: `${f[3]}px` });
       const a = this.animateLayout(el, [box(from), box(el._frame)], update);
       a.onfinish = () => {
         if (el._frameAnimation !== a) return;
@@ -4261,7 +4264,7 @@ class Player {
       return;
     }
     const s = el.style;
-    s.left = `${f[0]}px`;
+    s.left = this.leftOf(el, f);
     s.top = `${f[1]}px`;
     s.width = `${f[2]}px`;
     s.height = `${f[3]}px`;
@@ -5481,7 +5484,10 @@ class Player {
   shownFrame(el) {
     if (!el._frameAnimation) return el._frame;
     const cs = getComputedStyle(el);
-    return [cs.left, cs.top, cs.width, cs.height].map((v) => parseFloat(v) || 0);
+    const f = [cs.left, cs.top, cs.width, cs.height].map((v) => parseFloat(v) || 0);
+    const list = this.mirrorOf(el);
+    if (list) f[0] = list._mirrorWidth - f[0] - f[2];
+    return f;
   }
 
   /** Runs `keyframes` on `el` with layout transition `t`. */
@@ -7153,9 +7159,69 @@ class Player {
 
   // Scroll views
 
-  op_sc([, id, horizontal, indicator, , replaced]) {
+  // The start of a horizontal right-to-left list (`_mirrored`) is at its
+  // right: the core's frames and offsets count from there, and its cells and
+  // offsets turn into the browser's here. Its cells are placed from
+  // `--nsh-mirror`, the width of what it scrolls, so they stay in place as
+  // that changes; its offset from the left then moves by as much
+  // (`settleMirrors`). What reads the browser's offset for itself (bars,
+  // glides, touches, snap points) stays left to right.
+
+  /** The mirrored list `el` is a cell of, or undefined. */
+  mirrorOf(el) {
+    const host = el.parentNode;
+    const list = host?.classList?.contains("nsh-layer") ? host.parentNode : host;
+    return list?._mirrored ? list : undefined;
+  }
+
+  /** The CSS `left` of `el` at frame `f`. */
+  leftOf(el, f) {
+    return this.mirrorOf(el) ? `calc(var(--nsh-mirror) - ${f[0] + f[2]}px)` : `${f[0]}px`;
+  }
+
+  /** `el`'s offset along x as the core counts it. */
+  offsetX(el) {
+    return el._mirrored ? el._mirrorMax - el.scrollLeft : el.scrollLeft;
+  }
+
+  /** Mirrored list `el` or its content is about to change width: keeps
+   * where it is, before the browser clamps it. */
+  mirrorChanges(el) {
+    this.mirrors ??= new Map();
+    if (!this.mirrors.has(el)) this.mirrors.set(el, this.scrollAim(el)[0]);
+  }
+
+  /** The mirrored lists whose width or content changed keep their distance
+   * from the right: before the core scrolls them, and as a batch ends (they
+   * are in the document then). */
+  settleMirrors() {
+    for (const [el, x] of this.mirrors ?? []) {
+      this.mirrors.delete(el);
+      const width = el._frame?.[2] ?? 0;
+      const was = el._mirrorMax;
+      el._mirrorWidth = Math.max(el._content?.[0] ?? 0, width);
+      el._mirrorMax = el._mirrorWidth - width;
+      el.style.setProperty("--nsh-mirror", `${el._mirrorWidth}px`);
+      if (el._mirrorMax !== was || el.scrollLeft !== x) this.shiftScroll(el, el._mirrorMax - was, 0, [x, el.scrollTop]);
+    }
+  }
+
+  setMirrored(el, mirrored) {
+    if (mirrored === !!el._mirrored) return;
+    const offset = this.offsetX(el);
+    (this.mirrors ??= new Map()).delete(el);
+    el._mirrored = mirrored;
+    el._mirrorMax = 0;
+    if (mirrored) this.mirrors.set(el, -offset);
+    else el.scrollLeft = offset;
+    for (const child of (el._layer ?? el).children) if (child._frame) this.placeFrame(child);
+    for (const cell of el._tracks?.values() ?? []) this.placeTrack(cell);
+  }
+
+  op_sc([, id, horizontal, indicator, mirrored, replaced]) {
     const el = this.view(id);
     if (!el) return;
+    this.setMirrored(el, !!(horizontal && mirrored));
     el._horizontal = horizontal;
     el._indicator = indicator;
     el._replaced = replaced;
@@ -7168,6 +7234,7 @@ class Player {
   op_scs([, id, w, h]) {
     const el = this.view(id);
     if (!el?._spacer) return;
+    if (el._mirrored) this.mirrorChanges(el);
     el._content = [w, h];
     this.scrollFits(el);
     // Also refreshes the fading edges.
@@ -7181,6 +7248,13 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     el._applied++;
+    this.settleMirrors();
+    this.shiftScroll(el, el._mirrored ? -dx : dx, dy);
+  }
+
+  /** Moves `el` and the scrolls it is in by (`dx`, `dy`) of the browser's
+   * offsets, from `aim`. */
+  shiftScroll(el, dx, dy, aim = this.scrollAim(el)) {
     // A scroll animation of the core's in flight moves with the content,
     // as on the native backends (`nsh-core`'s `shifted`): it goes on from
     // the content it was on.
@@ -7204,7 +7278,7 @@ class Player {
     // one frame each adding to a rounded offset leave the list short of
     // where the core put it by more than its slack. A list following its
     // end then takes itself for scrolled up and stops following.
-    const [x, y] = this.scrollAim(el);
+    const [x, y] = aim;
     el.scrollLeft = x + dx;
     el.scrollTop = y + dy;
     el._aim = [x + dx, y + dy];
@@ -7295,6 +7369,7 @@ class Player {
       for (let i = 0; i <= Math.ceil(max / viewport); i++) points.push(Math.min(max, i * viewport));
     }
     if (!points.length) return;
+    if (el._mirrored) points = points.map((p) => max - p);
     el._snapPoints = [...points].sort((a, b) => a - b);
     el.classList.add(el._horizontal ? "nsh-snap-x" : "nsh-snap-y");
     for (const p of points) {
@@ -7406,6 +7481,7 @@ class Player {
     } else {
       track.remove();
     }
+    if (cell.style.margin) cell.style.margin = "";
     this.placeFrame(cell);
     this.readingChanged(cell.parentNode);
   }
@@ -7491,14 +7567,17 @@ class Player {
     cell._trackLead?.remove();
     const content = list._content?.[horizontal ? 0 : 1] ?? 0;
     const length = size + Math.max(0, page ? travel : Math.min(travel, content - at - size));
-    t.left = `${f[0]}px`;
+    // A mirrored list's cells travel to the left, from the track's right.
+    const mirrored = !page && list._mirrored;
+    t.left = mirrored ? `calc(var(--nsh-mirror) - ${at + length}px)` : `${f[0]}px`;
     t.top = `${f[1]}px`;
     t.width = `${horizontal ? length : 0}px`;
     t.height = `${horizontal ? 0 : length}px`;
     const inset = `${at + origin - range[0] + (cell._stickyOffset ?? 0)}px`;
-    s.left = horizontal ? inset : "auto";
+    if (s.margin || mirrored) s.margin = mirrored ? "0 0 0 auto" : "";
+    s.left = horizontal && !mirrored ? inset : "auto";
     s.top = horizontal ? "auto" : inset;
-    if (s.right) s.right = "auto";
+    if (s.right || mirrored) s.right = mirrored ? inset : "auto";
     if (s.bottom) s.bottom = "auto";
     s.width = `${f[2]}px`;
     s.height = `${f[3]}px`;
@@ -7792,7 +7871,7 @@ class Player {
       // Kept for the fading edges, which then never read layout.
       el._offset = [scrollLeft, scrollTop];
       this.fadeEdges(el);
-      return w.nsh_scroll(el._id, scrollLeft, scrollTop - (el._pull ?? 0), el._applied);
+      return w.nsh_scroll(el._id, el._mirrored ? el._mirrorMax - scrollLeft : scrollLeft, scrollTop - (el._pull ?? 0), el._applied);
     });
   }
 
@@ -14175,14 +14254,16 @@ class Player {
     // pages (1), to the start (2), to the end (3).
     const [kind, amount] = { ArrowUp: [0, -40], ArrowLeft: [0, -40], ArrowDown: [0, 40], ArrowRight: [0, 40],
       PageUp: [1, -1], PageDown: [1, 1], " ": [1, e.shiftKey ? -1 : 1], Home: [2, 0], End: [3, 0] }[k];
-    const d = [amount, amount * page, -pos, max - pos][kind];
+    // Onward is to the left in a mirrored list; the arrows go where they point.
+    const mirrored = !!el._mirrored;
+    const d = [amount, mirrored ? -amount * page : amount * page, -pos, max - pos][mirrored && kind > 1 ? 5 - kind : kind];
     if (el._snapPoints) {
-      if (kind === 2 || kind === 3) this.snapTo(el, el._snapPoints[kind === 2 ? 0 : el._snapPoints.length - 1]);
+      if (kind === 2 || kind === 3) this.snapTo(el, el._snapPoints[(kind === 2) !== mirrored ? 0 : el._snapPoints.length - 1]);
       else this.snapStep(el, Math.sign(d));
     } else this.scrollSmoothly(el, h ? d : 0, h ? 0 : d, true);
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it.
-    this.call((w) => w.nsh_key_scroll(el._id, kind, amount));
+    this.call((w) => w.nsh_key_scroll(el._id, kind, mirrored && kind === 0 ? -amount : amount));
     return true;
   }
 
@@ -14220,6 +14301,8 @@ class Player {
     let dx = e.deltaX * unit;
     let dy = e.deltaY * unit;
     if (e.shiftKey && !dx) [dx, dy] = [dy, 0];
+    // A vertical wheel moves a horizontal view onward: to the left in a mirrored list.
+    const onward = (v) => (v._mirrored ? -dy : dy);
     const now = performance.now();
     let lock = this.wheelLock;
     if (!lock || now - lock.t > 200 || !lock.el.isConnected) {
@@ -14232,7 +14315,7 @@ class Player {
         return d < 0 ? pos > 0.5 : d > 0 && pos < max - 0.5;
       };
       const el = chain.find((v) => !!v._horizontal === horizontal && can(v, horizontal ? dx : dy))
-        ?? (horizontal ? null : chain.find((v) => v._horizontal && can(v, dy)));
+        ?? (horizontal ? null : chain.find((v) => v._horizontal && can(v, onward(v))));
       // The browser scrolls it itself, with its own smooth wheel and the
       // touchpad's momentum, when it would pick the same view: the
       // innermost along the scroll's axis (`overscroll-behavior: contain`
@@ -14256,7 +14339,7 @@ class Player {
     }
     e.preventDefault();
     const el = lock.el;
-    const d = el._horizontal ? dx || dy : dy;
+    const d = el._horizontal ? dx || onward(el) : dy;
     if (el._snapPoints) {
       // One snap point per scroll.
       lock.total += d;
@@ -14484,6 +14567,8 @@ class Player {
    * animating it over `SCROLL_MS` when `animated`. */
   scrollCommand(el, x, y, animated) {
     el._applied++;
+    this.settleMirrors();
+    if (el._mirrored) x = el._mirrorMax - x;
     // A command takes over the view's pan momentum, as the native
     // backends interrupt theirs.
     this.stopPanGlide(el);
@@ -14513,7 +14598,7 @@ class Player {
     el._heldFrame ||= requestAnimationFrame(() => {
       el._heldFrame = 0;
       if (this.view(el._id) !== el) return;
-      this.call((w) => w.nsh_scroll(el._id, el.scrollLeft, el.scrollTop - (el._pull ?? 0), el._applied));
+      this.call((w) => w.nsh_scroll(el._id, this.offsetX(el), el.scrollTop - (el._pull ?? 0), el._applied));
     });
   }
 
@@ -14661,7 +14746,7 @@ class Player {
   scrollEvent(el, name) {
     // Snapping animated values that follow it settle, listened to or not.
     if (name === "onScrollEnd") this.call((w) => w.nsh_scroll_ended(el._id));
-    if (el._events.has(name)) this.event(el._id, name, { x: el.scrollLeft, y: el.scrollTop });
+    if (el._events.has(name)) this.event(el._id, name, { x: this.offsetX(el), y: el.scrollTop });
   }
 
   /** Where `e` is in the coordinates of the root view it is on: the root,

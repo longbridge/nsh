@@ -965,6 +965,13 @@ browsers' touches into what phones report:
   stay `direction: ltr`: the core gives frames and offsets from the left in either direction, while a browser scrolls a
   right-to-left box from its right end to negative offsets, and what lies past its right edge is out of reach. What is
   in them has the root's direction again.
+- **A horizontal list right to left** (`mirrored` in `op_sc`): the core counts its cells and offsets from its start, at
+  the right. Its box stays `direction: ltr` and `nsh.js` converts at the edges: a cell's `left` is
+  `calc(var(--nsh-mirror) - x - width)`, `--nsh-mirror` the wider of the content and the list, so no cell is placed
+  again as the content grows; offsets to and from the core are the largest one less `scrollLeft` (`offsetX`). As the
+  content or the list changes width, `settleMirrors` keeps its distance from the right, at the end of the batch or
+  before the core's next scroll in it. The arrow keys go where they point; the other keys and a vertical wheel go
+  onward, to the left.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while

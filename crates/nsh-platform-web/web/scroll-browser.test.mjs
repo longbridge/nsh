@@ -388,3 +388,69 @@ test('a right-to-left app scrolls and pins what the core placed from the left', 
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('a horizontal right-to-left list starts at its right and scrolls to the left', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-mirrored-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const root=document.createElement('div'); root.className='nsh-root'; root.dir='rtl';
+        const make=(id,kind)=>{ const el=document.createElement('div'); el.className='nsh-v'; el._id=id; el._kind=kind; el._events=new Set(); return el; };
+        const list=make(1,'scroll'); list.classList.add('nsh-scroll'); root.append(list);
+        list._spacer=document.createElement('div'); list._spacer.className='nsh-spacer'; list.append(list._spacer); list._applied=0;
+        const cells=[2,3,4,5].map((id)=>make(id,'view'));
+        const player=Object.create(Player.prototype); player.root=root; player.removals=[]; player.changedStacks=new Set();
+        player.views=new Map([list,...cells].map((el)=>[el._id,el]));
+        const reports=[]; player.call=(f)=>f({ nsh_scroll:()=>{}, nsh_scroll_ended:()=>{}, nsh_key_scroll:(id,kind,by)=>reports.push([kind,by]) });
+        const run=(...ops)=>{ for (const op of ops) player['op_'+op[0]](op); player.settleMirrors(); };
+        const at=(i)=>Math.round(cells[i].getBoundingClientRect().left);
+        const expect=(what,got,want)=>{ if (JSON.stringify(got)!==JSON.stringify(want)) throw Error(what+': '+JSON.stringify(got)+' for '+JSON.stringify(want)); };
+        // Four cells of 100 points, the first of them sticky, and room for six more; mounted before the list is in the page.
+        run(['f',1,0,0,300,50],['sc',1,true,false,true,false],...cells.map((c,i)=>['f',c._id,100*i,0,100,50]),
+          ...cells.map((c)=>['i',1,c._id]));
+        document.body.append(root);
+        run(['scs',1,1000,50]);
+        expect('at its start',[at(0),at(1),at(3)],[200,100,-100]);
+        run(['cmd',1,'scrollTo',150,0,false]);
+        expect('scrolled 150',[at(0),at(1),at(3)],[350,250,50]);
+        // Longer content and another width leave it as far from its start.
+        run(['scs',1,1200,50]);
+        expect('with longer content',[at(0),at(1),at(3)],[350,250,50]);
+        run(['f',1,0,0,400,50]);
+        expect('in a wider list',[at(0),at(1),at(3)],[450,350,150]);
+        run(['sb',1,50,0]);
+        expect('moved by 50',[at(0),at(1),at(3)],[500,400,200]);
+        expect('its offset',player.offsetX(list),200);
+        run(['sticky',1,[[2,0,1000]]]);
+        expect('its sticky cell',[at(0),at(1)],[300,400]);
+        run(['cmd',1,'scrollToEnd',false]);
+        expect('at its end',[list.scrollLeft,player.offsetX(list)],[0,800]);
+        expect('its sticky cell at the end',at(0),300);
+        run(['sticky',1,[]],['cmd',1,'scrollTo',0,0,false]);
+        expect('back at its start',[at(0),at(1)],[300,200]);
+        // Left and Right go where they point; the other keys, and a vertical wheel, onward to the left.
+        const moves=[]; reports.length=0; player.scrollChain=()=>[list]; player.scrollSmoothly=(_,dx)=>moves.push(dx); player.wheelEvent=()=>null;
+        for (const key of ['ArrowLeft','PageDown','Home','End']) player.scrollKey({ key },list);
+        player.wheel({ deltaMode:0, deltaX:0, deltaY:30, target:list, preventDefault() {} });
+        expect('keys and a wheel',moves,[-40,-350,0,-800,-30]);
+        expect('the keys the core hears of',reports,[[0,40],[1,1],[2,0],[3,0]]);
+        // Shorter content than the list lies at its right.
+        run(['scs',1,250,50]);
+        expect('short',[at(0),at(1)],[300,200]);
+        run(['sc',1,true,false,false,false]);
+        expect('left to right',[at(0),at(1)],[0,100]);
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message.replaceAll('"',''); }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
