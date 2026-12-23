@@ -2,32 +2,31 @@
 // An effect's tile on the wall and under "Related": a still, a short silent
 // loop over it while it is pointed at, focused or, on touch, nearest the
 // middle of the screen (`lib/effects-client.ts`), and the effect's name.
-import { SHOWPIECES, effectMedia, slugOf, type Effect } from '../lib/effects';
-import { BASE, url, type Lang } from '../lib/site';
+import { SHOWPIECES, effectMedia, mediaHref, slugOf, type Effect } from '../lib/effects';
+import { url } from '../lib/site';
 
 export interface Props {
   effect: Effect;
-  lang?: Lang;
   /** Load the still at once: the wall's first tiles. */
   eager?: boolean;
   style?: string;
 }
 
-const { effect, lang = 'en', eager = false, style } = Astro.props;
+const { effect, eager = false, style } = Astro.props;
 const { poster, loop } = effectMedia(effect.id);
 ---
 
 <a
   class="effect-tile"
-  href={url(`${lang === 'zh-CN' ? 'zh-CN/' : ''}effects/${effect.id}`)}
+  href={url(`effects/${effect.id}`)}
   style={style}
   data-effect={effect.id}
   data-filter={slugOf(effect.category ?? SHOWPIECES)}
   data-techniques={effect.techniques.map(slugOf).join(' ')}
   data-bare={poster ? undefined : ''}
 >
-  {poster && <img src={`${BASE}${poster}`} alt="" loading={eager ? 'eager' : 'lazy'} decoding="async" draggable="false" />}
-  {loop && <video data-src={`${BASE}${loop}`} muted loop playsinline preload="none" disablepictureinpicture tabindex="-1" aria-hidden="true"></video>}
+  {poster && <img src={mediaHref(poster)} alt="" loading={eager ? 'eager' : 'lazy'} decoding="async" draggable="false" />}
+  {loop && <video data-src={mediaHref(loop)} muted loop playsinline preload="none" disablepictureinpicture tabindex="-1" aria-hidden="true"></video>}
   <span class="effect-tile__name">{effect.name}</span>
 </a>
 

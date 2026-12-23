@@ -148,9 +148,41 @@ export function initWall(root: HTMLElement) {
   delete root.dataset.pending;
 }
 
+/**
+ * Adds the rest of an effect's source to its first lines when the reader comes
+ * to it. Returns the whole text, waiting for the rest if it is not there yet.
+ */
+export function initSource(root: HTMLElement): () => Promise<string> {
+  const code = root.querySelector('code')!;
+  let rest: Promise<void> | undefined;
+  const load = () =>
+    (rest ??= (async () => {
+      if (!root.dataset.rest) return;
+      const answer = await fetch(root.dataset.rest);
+      if (!answer.ok) throw new Error(`${answer.status}`);
+      code.insertAdjacentHTML('beforeend', ((await answer.json()) as { rest: string }).rest);
+    })());
+  const seen = new IntersectionObserver(
+    ([entry]) => {
+      if (!entry.isIntersecting) return;
+      seen.disconnect();
+      // The Markdown page has it all: its link shows when the rest does not come.
+      load().catch(() => (root.querySelector<HTMLElement>('p')!.hidden = false));
+    },
+    { rootMargin: '200px' },
+  );
+  seen.observe(root);
+  return async () => {
+    await load();
+    return code.textContent ?? '';
+  };
+}
+
 /** A canvas that stays empty holds the still no longer than this after the app's first views. */
 const LONGEST_WAIT = 2500;
 const SETTLE_FRAMES = 10;
+/** A player that still says "Loading…" this long after its page came is shown saying so. */
+const LONGEST_LOAD = 30_000;
 
 /** Whether anything is drawn on `canvas`; `probe` is a small one to look through. */
 function drawn(canvas: HTMLCanvasElement, probe: CanvasRenderingContext2D) {
@@ -171,6 +203,9 @@ export function initStage(stage: HTMLElement) {
   if (!frame || !still) return;
   const probe = Object.assign(document.createElement('canvas'), { width: 16, height: 16 }).getContext('2d', { willReadFrequently: true })!;
   let since = 0;
+  let loading = 0;
+  let page: Document | undefined;
+  let asked = false;
   let bars = stage.dataset.stage !== 'phone';
 
   // The player is on the site's origin: its page says how far it is.
@@ -184,7 +219,19 @@ export function initStage(stage: HTMLElement) {
       doc.head.append(Object.assign(doc.createElement('style'), { textContent: NO_SCROLLBARS }));
     }
     const status = doc.getElementById('status');
-    if (status && status.style.display !== 'none') return status.textContent !== 'Loading…';
+    if (status && page !== doc) {
+      page = doc;
+      loading = now;
+    }
+    // The player's script runs nothing when `nsh.js` does not load: its page
+    // would say "Loading…" for good.
+    if (status && !asked && doc.readyState === 'complete' && status.textContent === 'Loading…') {
+      asked = true;
+      fetch(new URL('nsh.js', doc.URL))
+        .then((answer) => answer.ok, () => false)
+        .then((ok) => ok || (status.textContent = 'The demo did not load.'));
+    }
+    if (status && status.style.display !== 'none') return status.textContent !== 'Loading…' || now - loading > LONGEST_LOAD;
     // The app's first view (`nsh-v`) comes a while after the player's own root,
     // which is empty and white. It is hidden while the app's fonts load.
     const view = app.querySelector('.nsh-v');

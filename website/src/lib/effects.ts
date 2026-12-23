@@ -1141,11 +1141,27 @@ export function builtEffects(root = ROOT): Effect[] {
  * The files of an effect's tile below `public/`, made by
  * `scripts/effects-media.py`: a still and a short silent loop that starts on
  * it. Without them the tile shows the name alone. `stage` is a phone effect's
- * whole screen, as its page's phone frame shows it.
+ * whole screen, as its page's phone frame shows it. Every version of the site
+ * reads them from the root (`mediaHref`).
  */
 export function effectMedia(id: string, root = ROOT): { poster?: string; loop?: string; stage?: string } {
   const file = (path: string) => (existsSync(join(root, 'public', path)) ? path : undefined);
   return { poster: file(`effects/${id}.webp`), loop: file(`effects/${id}.mp4`), stage: file(`effects/${id}-stage.webp`) };
+}
+
+/** A media file's address. The site holds the files once, at its root, whatever the version's base. */
+export const mediaHref = (path: string) => `/${path}`;
+
+/** The files the pages of `effects` need that are not below `public/`: a published site has them all. */
+export function missingMedia(effects: Effect[], root = ROOT): string[] {
+  return effects.flatMap((effect) => {
+    const { poster, loop, stage } = effectMedia(effect.id, root);
+    return [
+      poster ? '' : `${effect.id}.webp`,
+      loop ? '' : `${effect.id}.mp4`,
+      stage || effect.stage !== 'phone' ? '' : `${effect.id}-stage.webp`,
+    ].filter(Boolean);
+  });
 }
 
 /** The most bytes a still and a loop may take; `scripts/effects-media.py` picks its quality to stay within them. */

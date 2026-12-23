@@ -194,6 +194,8 @@ GitHub Pages takes a deployment of up to 1 GB, compressed, and each release adds
 about 42 MB. So the script leaves out what the site never serves or already has:
 the `.br` and `.gz` copies in a player (Pages compresses responses itself), and
 an earlier release's own `public/brand` (its Brand page shows the root's files).
+The Effects pages' stills and loops are at the root alone, for every version that
+has the pages.
 
 ## App Stories
 
@@ -233,10 +235,19 @@ that fills the page's stage and `phone` for one shown in a phone's frame; both r
 live. A `product` pattern has a `category`; a `showpiece` has none and is listed under
 Showpieces. The wall shows the entries in their order in the file: the strongest first,
 and light and dark, phone and wide in turn. `platforms` lists only the
-platforms the effect has been run on. The pages' text is English in both languages.
+platforms the effect has been run on. The pages' text is English: the wall is also at
+`/zh-CN/effects`, under the Chinese header, and its tiles lead to the English pages.
+A page holds the first lines of its source and takes the rest (`source.json`) when the
+reader comes to it. The Playground's list leaves the effects out; `#demo=fx-<id>` opens one.
 
 The wall's stills and loops are recorded from the running demos into
 `public/effects/<id>.webp` and `<id>.mp4`; without them a tile shows its name.
+That folder is their one place, and it is not in the repository. Record what you work
+on to see it; a pull request needs none of them. The deployment has to put all of them
+there before `scripts/versions.js` runs: with `NSH_REQUIRE_EFFECTS_MEDIA=1`, which CI
+sets for it, a missing file fails the build instead of publishing empty tiles. The
+script publishes them once, at `/effects/` of the site's root, and the pages of every
+version read them there, so keep an effect's files while a published version shows it.
 Record an effect again after changing its demo, and give a new one a scene in the
 script: what to press and drag, ending as it began. `hand.tell()` marks its most telling
 moment, which is the still and where the loop is entered; `hand.begin()` leaves out what
@@ -250,9 +261,8 @@ python3 scripts/effects-media.py [id ...]   # Chrome, ffmpeg, Python's playwrigh
 
 A still takes at most 40 kB and a loop 400 kB (`MEDIA_BUDGET` in `effects.ts`): the
 script lowers its quality to stay within them, and a test fails for a larger file.
-A detail page covers its demo until that has drawn (`initStage`): in the phone frame
-with `<id>-stage.webp`, the demo's own 390 by 844 screen, elsewhere with the tile's
-still, blurred. `use` tells a `showpiece` from a pattern for a `product`.
+A detail page covers its demo until that has drawn (`initStage`): a phone effect with
+`<id>-stage.webp`, the demo's own 390 by 844 screen, any other with the tile's still. `use` tells a `showpiece` from a pattern for a `product`.
 
 `src/lib/masonry.ts` places the tiles, at build time and again when a filter changes.
 

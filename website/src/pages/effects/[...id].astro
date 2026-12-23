@@ -27,11 +27,11 @@ const route = effect ? `effects/${effect.id}` : 'effects';
   theme="dark"
   title={effect ? `${effect.name} · Effects` : 'Effects'}
   description={effect ? `${effect.description} Built with Native Shell, with its source.` : 'Motion and visual effects built with Native Shell, each running live with its source: gestures, springs and shaders in the screens apps ship.'}
-  alternates={{ en: `/${route}`, 'zh-CN': `/zh-CN/${route}` }}
+  alternates={{ en: `/${route}`, 'zh-CN': effect ? undefined : '/zh-CN/effects' }}
 >
-  <Nav lang="en" currentPath={Astro.url.pathname} langHref={url(`zh-CN/${route}`)} />
+  <Nav lang="en" currentPath={Astro.url.pathname} langHref={url('zh-CN/effects')} />
   <main id="main">
-    {effect ? <EffectDetail effect={effect} effects={effects} lang="en" /> : <EffectsWall effects={effects} lang="en" />}
+    {effect ? <EffectDetail effect={effect} effects={effects} /> : <EffectsWall effects={effects} />}
   </main>
   <SiteFooter lang="en" />
 </BaseLayout>

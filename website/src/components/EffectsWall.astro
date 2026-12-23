@@ -8,14 +8,12 @@ import ToggleGroup from './ui/ToggleGroup.astro';
 import ToggleGroupItem from './ui/ToggleGroupItem.astro';
 import { CATEGORIES, SHOWPIECES, TECHNIQUES, TILE_WIDTH, slugOf, type Effect } from '../lib/effects';
 import { styleText, wallStyles } from '../lib/masonry';
-import type { Lang } from '../lib/site';
 
 export interface Props {
   effects: Effect[];
-  lang?: Lang;
 }
 
-const { effects, lang = 'en' } = Astro.props;
+const { effects } = Astro.props;
 const layout = wallStyles(effects.map((effect) => effect.height / TILE_WIDTH));
 const filters = [
   ...(effects.some((effect) => effect.use === 'showpiece') ? [SHOWPIECES] : []),
@@ -39,7 +37,7 @@ const techniques = JSON.stringify(Object.fromEntries(TECHNIQUES.map((name) => [s
   </div>
   <div class="effects__columns">
     <div class="effects__wall" data-wall style={styleText(layout.wall)}>
-      {effects.map((effect, i) => <EffectTile effect={effect} lang={lang} eager={i < 4} style={styleText(layout.tiles[i])} />)}
+      {effects.map((effect, i) => <EffectTile effect={effect} eager={i < 4} style={styleText(layout.tiles[i])} />)}
     </div>
   </div>
 </div>
@@ -47,6 +45,8 @@ const techniques = JSON.stringify(Object.fromEntries(TECHNIQUES.map((name) => [s
 <script is:inline>
   if (/[?&](category|technique)=/.test(location.search)) document.querySelector('[data-effects]').dataset.pending = '';
 </script>
+<!-- Only the script filters. -->
+<noscript><style>.effects__bar { display: none !important; }</style></noscript>
 <script>
   import { initWall } from '../lib/effects-client';
   for (const root of document.querySelectorAll<HTMLElement>('[data-effects]')) initWall(root);

@@ -2,7 +2,8 @@ import { expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CATEGORIES, CREDITED, EFFECTS, MEDIA_BUDGET, TILE_WIDTH, builtEffects, mediaOverBudget, relatedEffects, slugOf, sourcesOf, type Effect } from '../src/lib/effects';
+import { CATEGORIES, CREDITED, EFFECTS, MEDIA_BUDGET, TILE_WIDTH, builtEffects, mediaHref, mediaOverBudget, missingMedia, relatedEffects, slugOf, sourcesOf, type Effect } from '../src/lib/effects';
+import { lineHtml, sourceParts } from '../src/lib/effect-source';
 import { COLUMNS, masonry, wallStyles } from '../src/lib/masonry';
 
 const website = join(import.meta.dir, '..');
@@ -74,6 +75,33 @@ test('no still or loop is over its budget', () => {
   }
 });
 
+test('a published site needs every still and loop, and a phone effect its screen', () => {
+  const root = mkdtempSync(join(tmpdir(), 'nsh-effects-'));
+  const effects = [{ ...EFFECTS[0], id: 'a', stage: 'phone' as const }, { ...EFFECTS[0], id: 'b', stage: 'wide' as const }];
+  try {
+    expect(missingMedia(effects, root)).toEqual(['a.webp', 'a.mp4', 'a-stage.webp', 'b.webp', 'b.mp4']);
+    const folder = join(root, 'public/effects');
+    mkdirSync(folder, { recursive: true });
+    for (const file of ['a.webp', 'a.mp4', 'a-stage.webp', 'b.webp']) writeFileSync(join(folder, file), '');
+    expect(missingMedia(effects, root)).toEqual(['b.mp4']);
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+  expect(mediaHref('effects/a.webp')).toBe('/effects/a.webp');
+});
+
+test("a source's lines keep their text, with one element for neighbors of a color", async () => {
+  const line = [{ content: 'if', color: '#8250DF' }, { content: ' ', color: '#24292F' }, { content: 'else', color: '#8250df' }, { content: ' a<b&c', color: '#24292f' }];
+  expect(lineHtml(line)).toBe('<span class="k">if else</span> a&lt;b&amp;c');
+
+  const text = (html: string) => html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
+  for (const { demo } of builtEffects(website).slice(0, 3)) {
+    const { first, rest } = await sourceParts(demo);
+    expect(text(first + rest)).toBe(readFileSync(join(website, 'demos', `${demo}.tsx`), 'utf8').trimEnd());
+    expect(first).toContain('<span class="k">');
+  }
+});
+
 test('related effects start with the same category and never repeat the page', () => {
   const [first] = EFFECTS;
   const like = (id: string, category: Effect['category']): Effect => ({ ...first, id, category });
@@ -105,15 +133,16 @@ test('the built pages, sitemap and llms.txt list the same effects', () => {
   const dist = join(website, process.env.SITE_TEST_DIST ?? 'dist');
   const read = (file: string) => readFileSync(join(dist, file), 'utf8');
   const effects = builtEffects(website);
-  expect(existsSync(join(dist, 'effects/index.html'))).toBe(effects.length > 0);
+  for (const file of ['effects/index.html', 'zh-CN/effects/index.html', 'effects.md']) expect(existsSync(join(dist, file))).toBe(effects.length > 0);
   for (const { id } of effects) {
-    for (const prefix of ['', 'zh-CN/']) {
-      const page = read(`${prefix}effects/${id}/index.html`);
-      expect(page).toContain('data-theme-only="dark"');
-      expect(page).toContain('class="effect__credit"');
-      expect(read(`${prefix}effects/index.html`)).toContain(`data-effect="${id}"`);
-      expect(read('sitemap.xml')).toContain(`/${prefix}effects/${id}</loc>`);
-    }
+    const page = read(`effects/${id}/index.html`);
+    expect(page).toContain('data-theme-only="dark"');
+    expect(page).toContain('class="effect__credit"');
+    // The Chinese wall leads to the one page there is.
+    for (const wall of ['effects/index.html', 'zh-CN/effects/index.html']) expect(read(wall)).toMatch(new RegExp(`href="[^"]*(?<!zh-CN)/effects/${id}"[^>]* data-effect="${id}"`));
+    expect(existsSync(join(dist, 'zh-CN/effects', id))).toBe(false);
+    expect(read('sitemap.xml')).toContain(`/effects/${id}</loc></url>`);
+    expect(read('sitemap.xml')).not.toContain(`/zh-CN/effects/${id}`);
     expect(read('llms.txt')).toContain(`/effects/${id}.md)`);
     expect(read(`effects/${id}.md`)).toContain('## Source');
   }

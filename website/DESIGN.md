@@ -369,9 +369,9 @@ disabled on Dark.
   "Recreated from" when it is close to its source, "Inspired by" when only the
   idea is. One without a source says "Our own idea."
 - Until the demo has drawn its first frame, shaders included, a still covers
-  it, then fades out in 180ms (at once with reduced motion). In the phone frame
-  it is the demo's own first screen; elsewhere the tile's still, strongly
-  blurred and dimmed, so nothing shows twice as the demo comes in.
+  it, sharp and whole, then fades out in 180ms (at once with reduced motion).
+  In the phone frame it is the demo's own first screen; elsewhere the tile's
+  still. Without JavaScript it stays.
 
 ## Motion
 
