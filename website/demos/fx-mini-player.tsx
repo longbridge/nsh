@@ -1,14 +1,15 @@
 import { type AnimatedNode, cleanup, createAnimatedValue, Easing, effect, type JSX, mount, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, windowSize } from "nsh";
 import { Button, Slider } from "nsh/base";
-import { desktop, focusRing, Icon, sliderFill, sliderLook } from "./palette";
+import { focusRing, Icon, sliderFill, sliderLook } from "./palette";
 
 // A mini player that opens into Now Playing. One animated value, how far down
 // the player is, drives everything: the panel a shader draws, the cover, title
-// and artist that both states share, the two sets of controls and the list behind. The finger
-// moves that value directly and springs move it the rest of the way, so the
-// player can be caught and turned back wherever it is.
+// and artist that both states share, the two sets of controls and the list
+// behind. The finger moves that value directly, up as well as down, and a
+// spring without bounce takes it the rest of the way at the finger's speed, so
+// the player can be caught and turned back wherever it is.
 // Playback is simulated: there is no sound.
-// Inspired by Mini player that expands like Apple Music: https://kitesmotion.com/a/mini-player-that-expands-like-apple-music-281378
+// Inspired by Mini-player that expands like Apple Music by Nathan Schroeder: https://kitesmotion.com/a/mini-player-that-expands-like-apple-music-281378
 const PAGE = "#0e1016";
 const SURFACE = "#14171d";
 const TEXT = "#eceef1";
@@ -17,94 +18,55 @@ const MUTED = "#9a9ea5";
 const BAR = 62; // the mini player's height
 const MARGIN = 10; // and the space around it
 const THUMB = 44; // its cover
-const TOP = 58; // the large cover's distance from the panel's top
+const TOP = 72; // the large cover's distance from the panel's top
+const SIDE = 28; // the space beside what Now Playing shows
 
-const TITLE = { size: 22, line: 28, mini: 15 / 22 }; // the title, and its scale in the bar
-const ARTIST = { size: 16, line: 21, mini: 13 / 16 };
+const TITLE = { size: 24, line: 30, mini: 15 / 24 }; // the title, and its scale in the bar
+const ARTIST = { size: 17, line: 22, mini: 13 / 17 };
 
 const TRACKS = [
-  { title: "Harbor at Six", artist: "Copper Lanterns", length: 214, tint: "#c4482f" },
-  { title: "Slow Orbit", artist: "Vela North", length: 187, tint: "#3b3f9e" },
-  { title: "Paper Kites", artist: "Odd Weather", length: 243, tint: "#0f7f78" },
-  { title: "Second Staircase", artist: "The Quiet Annex", length: 176, tint: "#a2407c" },
-  { title: "Low Hills", artist: "Marrow & Pine", length: 268, tint: "#3f7a45" },
-  { title: "Night Bus Home", artist: "Copper Lanterns", length: 201, tint: "#b9791f" },
-  { title: "Tin Roof Rain", artist: "Sable June", length: 232, tint: "#2d6fa8" },
-  { title: "All the Small Doors", artist: "Vela North", length: 195, tint: "#7a4fc0" },
+  { title: "Harbor at Six", artist: "Copper Lanterns", length: 214, tint: "#a8604a" },
+  { title: "Slow Orbit", artist: "Vela North", length: 187, tint: "#4a5688" },
+  { title: "Paper Kites", artist: "Odd Weather", length: 243, tint: "#43807c" },
+  { title: "Second Staircase", artist: "The Quiet Annex", length: 176, tint: "#94647c" },
+  { title: "Low Hills", artist: "Marrow & Pine", length: 268, tint: "#587a58" },
+  { title: "Night Bus Home", artist: "Copper Lanterns", length: 201, tint: "#957048" },
+  { title: "Tin Roof Rain", artist: "Sable June", length: 232, tint: "#4a7090" },
+  { title: "All the Small Doors", artist: "Vela North", length: 195, tint: "#73649a" },
 ];
 
-// The covers: flat shapes, one design per track. Changing the track slides
-// the next cover in over the one before.
+// The covers: one quiet landscape each, by its light and its hills. Changing
+// the track slides the next cover in over the one before.
 const COVER = /* wgsl */ `
 struct Uniforms { was: i32, now: i32, turn: f32, way: f32, radius: f32 }
+
+struct Scene { high: vec3f, low: vec3f, far: vec3f, near: vec3f, sun: vec3f, lean: f32 }
+
+fn scene(i: i32) -> Scene {
+  switch i {
+    case 0: { return Scene(vec3f(0.55, 0.36, 0.42), vec3f(0.95, 0.69, 0.50), vec3f(0.60, 0.33, 0.35), vec3f(0.31, 0.18, 0.25), vec3f(0.10, -0.05, 0.30), 0.0); }
+    case 1: { return Scene(vec3f(0.15, 0.18, 0.33), vec3f(0.42, 0.46, 0.66), vec3f(0.25, 0.29, 0.47), vec3f(0.12, 0.15, 0.27), vec3f(-0.34, -0.38, 0.17), 0.6); }
+    case 2: { return Scene(vec3f(0.31, 0.54, 0.55), vec3f(0.85, 0.87, 0.75), vec3f(0.36, 0.56, 0.54), vec3f(0.14, 0.33, 0.35), vec3f(0.36, -0.28, 0.20), -0.7); }
+    case 3: { return Scene(vec3f(0.62, 0.49, 0.60), vec3f(0.94, 0.79, 0.78), vec3f(0.64, 0.46, 0.55), vec3f(0.37, 0.25, 0.36), vec3f(-0.20, -0.16, 0.24), 0.9); }
+    case 4: { return Scene(vec3f(0.62, 0.73, 0.68), vec3f(0.92, 0.89, 0.71), vec3f(0.48, 0.61, 0.46), vec3f(0.24, 0.38, 0.29), vec3f(0.38, -0.34, 0.18), -1.0); }
+    case 5: { return Scene(vec3f(0.25, 0.23, 0.31), vec3f(0.80, 0.60, 0.42), vec3f(0.42, 0.33, 0.34), vec3f(0.17, 0.15, 0.21), vec3f(-0.10, 0.06, 0.22), 0.4); }
+    case 6: { return Scene(vec3f(0.36, 0.46, 0.56), vec3f(0.74, 0.81, 0.84), vec3f(0.45, 0.56, 0.65), vec3f(0.22, 0.31, 0.41), vec3f(0.10, -0.42, 0.16), -0.4); }
+    default: { return Scene(vec3f(0.44, 0.41, 0.62), vec3f(0.85, 0.77, 0.87), vec3f(0.54, 0.48, 0.70), vec3f(0.29, 0.25, 0.43), vec3f(0.24, -0.20, 0.26), 0.8); }
+  }
+}
 
 fn cut(d: f32) -> f32 { let w = 1.5 / (nsh.size.x * nsh.scale) * 2.0; return smoothstep(w, -w, d); }
 
 fn art(i: i32, p: vec2f) -> vec3f {
-  switch i {
-    case 0: {
-      // A sun over a banded sea.
-      var c = vec3f(0.95, 0.42, 0.27);
-      c = mix(c, vec3f(1.0, 0.83, 0.48), cut(length(p - vec2f(0.0, -0.02)) - 0.52));
-      let band = select(vec3f(0.42, 0.12, 0.20), vec3f(0.62, 0.18, 0.22), fract(p.y * 5.0) < 0.5);
-      return mix(c, band, cut(0.12 - p.y));
-    }
-    case 1: {
-      // Rings around a small moon.
-      let d = length(p - vec2f(-0.35, 0.35));
-      var c = mix(vec3f(0.17, 0.18, 0.46), vec3f(0.25, 0.27, 0.64), step(0.5, fract(d * 2.6)));
-      c = mix(c, vec3f(0.96, 0.93, 0.84), cut(d - 0.24));
-      return mix(c, vec3f(1.0, 0.55, 0.42), cut(length(p - vec2f(0.36, -0.36)) - 0.13));
-    }
-    case 2: {
-      // Two kites.
-      var c = vec3f(0.06, 0.45, 0.43);
-      let a = p - vec2f(-0.22, 0.12);
-      let b = p - vec2f(0.30, -0.24);
-      c = mix(c, select(vec3f(0.98, 0.87, 0.60), vec3f(0.93, 0.70, 0.34), a.x > 0.0), cut(abs(a.x) * 1.35 + abs(a.y) - 0.62));
-      return mix(c, select(vec3f(0.99, 0.55, 0.42), vec3f(0.85, 0.35, 0.30), b.x > 0.0), cut(abs(b.x) * 1.35 + abs(b.y) - 0.40));
-    }
-    case 3: {
-      // Steps going up.
-      let k = floor((p.x + 1.0) * 2.5);
-      let rise = 0.62 - k * 0.30;
-      let c = mix(vec3f(0.98, 0.78, 0.82), vec3f(0.95, 0.60, 0.70), cut(length(p - vec2f(-0.42, -0.42)) - 0.30));
-      return mix(c, mix(vec3f(0.36, 0.12, 0.34), vec3f(0.72, 0.26, 0.52), k / 4.0), cut(rise - p.y));
-    }
-    case 4: {
-      // Hills, one behind the other.
-      var c = vec3f(0.86, 0.90, 0.70);
-      c = mix(c, vec3f(0.99, 0.75, 0.36), cut(length(p - vec2f(0.38, -0.40)) - 0.25));
-      c = mix(c, vec3f(0.52, 0.68, 0.42), cut(length(p - vec2f(-0.55, 0.95)) - 1.05));
-      c = mix(c, vec3f(0.26, 0.49, 0.31), cut(length(p - vec2f(0.75, 1.25)) - 1.20));
-      return mix(c, vec3f(0.12, 0.29, 0.22), cut(length(p - vec2f(-0.25, 1.85)) - 1.30));
-    }
-    case 5: {
-      // Windows, some of them lit.
-      let g = (p + 1.0) * 2.5;
-      let cell = floor(g);
-      let q = abs(fract(g) - 0.5);
-      let lit = fract(cell.x * 0.37 + cell.y * 0.71 + cell.x * cell.y * 0.29) < 0.42;
-      let window = cut((max(q.x, q.y) - 0.32) * 0.4);
-      return mix(vec3f(0.14, 0.13, 0.20), select(vec3f(0.24, 0.23, 0.34), vec3f(0.99, 0.76, 0.33), lit), window);
-    }
-    case 6: {
-      // Slanting rain.
-      let s = p.x * 0.86 + p.y * 0.5;
-      let lane = floor(s * 5.0);
-      let along = fract((p.y * 0.86 - p.x * 0.5) * 0.9 + lane * 0.37);
-      let drop = cut((abs(fract(s * 5.0) - 0.5) - 0.17) * 0.2) * step(along, 0.62);
-      return mix(vec3f(0.11, 0.30, 0.50), vec3f(0.62, 0.84, 0.94), drop);
-    }
-    default: {
-      // Arches inside arches.
-      let q = vec2f(p.x, p.y - 0.18);
-      let d = select(length(q), abs(q.x), q.y > 0.0);
-      let k = floor(d * 5.0);
-      let shade = select(vec3f(0.95, 0.87, 0.98), vec3f(0.49, 0.31, 0.78), k % 2.0 < 0.5);
-      return mix(shade, vec3f(0.26, 0.15, 0.46), cut(0.8 - d));
-    }
-  }
+  let s = scene(i);
+  var c = mix(s.high, s.low, smoothstep(-1.0, 0.45, p.y));
+  let away = length(p - s.sun.xy);
+  c += (vec3f(1.0, 0.94, 0.84) - c) * 0.35 * exp(-away * 2.4);
+  c = mix(c, vec3f(1.0, 0.95, 0.86), cut(away - s.sun.z) * 0.88);
+  let far = 0.24 - 0.13 * sin(p.x * 1.9 + 0.8) * s.lean;
+  c = mix(c, mix(s.far, s.low, 0.22 * smoothstep(0.5, 0.0, p.y - far)), cut(far - p.y));
+  let near = 0.58 + 0.12 * sin(p.x * 1.5 - 0.5) * s.lean;
+  return mix(c, s.near, cut(near - p.y));
 }
 
 fn shade(uv: vec2f) -> vec4f {
@@ -138,7 +100,8 @@ fn shade(uv: vec2f) -> vec4f {
   let start = vec2f(inset, 0.0);
   let end = vec2f(nsh.size.x - inset, low);
   let half = (end - start) * 0.5;
-  let r = mix(20.0, 26.0, settle);
+  // Rounded on its way, square once it fills the stage.
+  let r = mix(20.0, 30.0, settle) * (1.0 - smoothstep(0.94, 1.0, o));
   let q = abs(p - (start + end) * 0.5) - half + vec2f(r);
   let d = length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
   let aa = 0.75 / nsh.scale;
@@ -149,6 +112,8 @@ fn shade(uv: vec2f) -> vec4f {
   let bar = mix(vec3f(0.135, 0.150, 0.185), tint, 0.16);
   let page = mix(tint * 0.72 + 0.03, mix(vec3f(0.055, 0.062, 0.085), tint, 0.12), smoothstep(0.0, 0.85, down));
   var c = mix(bar, page, settle);
+  // Less than one step of color, at random: a slow gradient without bands.
+  c += (fract(52.9829189 * fract(dot(floor(uv * nsh.size * nsh.scale), vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
   c += vec3f(0.09) * smoothstep(-1.4, -0.3, d) * (1.0 - 0.6 * settle);
 
   let shadow = 0.42 * exp(-max(d, 0.0) / 9.0) * smoothstep(uniforms.edge, uniforms.edge * 0.4, d);
@@ -182,7 +147,7 @@ function Glyph(props: { label: string; size: number; onPress: () => void; childr
       onPress={props.onPress}
       style={{ width: props.size, height: props.size, borderRadius: props.size / 2, alignItems: "center", justifyContent: "center", transitionProperty: "transform, colors", transitionDuration: 140 }}
       hoverStyle={{ backgroundColor: "rgba(255,255,255,0.07)" }}
-      activeStyle={{ scale: 0.88, backgroundColor: "rgba(255,255,255,0.12)" }}
+      activeStyle={{ scale: 0.94, backgroundColor: "rgba(255,255,255,0.12)" }}
       focusVisibleStyle={focusRing()}
     >
       {props.children}
@@ -190,20 +155,12 @@ function Glyph(props: { label: string; size: number; onPress: () => void; childr
   );
 }
 
-/** Three bars that dance while the track plays. */
+/** Marks the track that is on: three bars, low while it is paused. */
 function Playing(props: { playing: boolean }) {
-  const bars = [0.5, 0.9, 0.65].map((v) => createAnimatedValue(v));
-  effect(() => {
-    if (props.playing && !reduceMotion()) {
-      bars.forEach((bar, i) => bar.keyframes([0.35, 1, 0.5, 0.85, 0.35], { duration: 900 + i * 170, iterations: "infinite", easing: "easeInOut", frameRate: 30 }));
-    } else {
-      bars.forEach((bar) => bar.timing(0.25, { duration: 180 }));
-    }
-  });
   return (
     <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 2.5, height: 16 }}>
-      <Each of={bars}>
-        {(bar) => <View style={{ width: 3, height: 16, borderRadius: 1.5, backgroundColor: TEXT, transformOrigin: "bottom", transform: [{ scaleY: bar() }] }} />}
+      <Each of={[9, 15, 11]}>
+        {(height) => <View style={{ width: 3, height: props.playing ? height() : 4, borderRadius: 1.5, backgroundColor: TEXT, transitionProperty: "height", transitionDuration: 180 }} />}
       </Each>
     </View>
   );
@@ -217,14 +174,13 @@ const playing = signal(true);
 const at = signal(38);
 const open = signal(false);
 
-const bounce = signal(25);
-const depth = signal(60);
+const liked = signal<Record<number, boolean>>({ 0: true });
 
 function Player(props: { width: number; height: number }) {
   const W = props.width;
   const H = props.height;
   const DOWN = H - BAR - MARGIN;
-  const BIG = Math.min(W - 72, Math.round(H * 0.44));
+  const BIG = Math.min(W - 2 * SIDE, Math.round(H * 0.43));
 
   // How far down the player is, in points: 0 open, DOWN the mini player.
   const y = createAnimatedValue(open() ? 0 : DOWN);
@@ -238,11 +194,11 @@ function Player(props: { width: number; height: number }) {
     return o.interpolate({ inputRange: stops, outputRange: stops.map(at) });
   };
   const words = (v: number) => lerp((BAR - TITLE.line * TITLE.mini - ARTIST.line * ARTIST.mini) / 2, lerp((BAR + THUMB) / 2, TOP + BIG, v) + 10 + 12 * v, smoothstep(0, 0.16, v));
-  const beside = curve((v) => lerp(lerp(MARGIN + 9 + THUMB, (W + BIG) / 2, v) + 12, 36, smoothstep(0.15, 0.5, v)));
+  const beside = curve((v) => lerp(lerp(MARGIN + 9 + THUMB, (W + BIG) / 2, v) + 12, SIDE, smoothstep(0.12, 0.34, v)));
   const titleTop = curve(words);
   const artistTop = curve((v) => words(v) + TITLE.line * lerp(TITLE.mini, 1, v) + 3 * v);
   // In the bar they end before its buttons.
-  const room = (scale: number) => Math.min(W - 72, (W - 2 * MARGIN - 9 - THUMB - 12 - 8 - 88) / scale);
+  const room = (scale: number) => Math.min(W - 2 * SIDE - 52, (W - 2 * MARGIN - 9 - THUMB - 12 - 8 - 88) / scale);
   // The track's change (0 to 1) and how small the cover is while paused.
   const turn = createAnimatedValue(1);
   const rest = createAnimatedValue(0);
@@ -251,7 +207,7 @@ function Player(props: { width: number; height: number }) {
     open.set(up);
     const to = up ? 0 : DOWN;
     if (reduceMotion()) y.timing(to, { duration: 1 });
-    else y.spring(to, { stiffness: 300, damping: 34 - bounce() * 0.16, velocity });
+    else y.spring(to, { stiffness: 340, damping: 37, velocity });
   };
   const play = (index: number, direction = 1) => {
     const next = (index + TRACKS.length) % TRACKS.length;
@@ -263,12 +219,12 @@ function Player(props: { width: number; height: number }) {
     way.set(direction);
     turn.set(0);
     if (reduceMotion()) turn.set(1);
-    else turn.timing(1, { duration: 420, easing: Easing.out(Easing.cubic) });
+    else turn.timing(1, { duration: 300, easing: Easing.out(Easing.cubic) });
   };
   effect(() => {
     const to = playing() ? 0 : 1;
     if (reduceMotion()) rest.set(to);
-    else rest.spring(to, { stiffness: 260, damping: 20 });
+    else rest.spring(to, { stiffness: 320, damping: 36 });
   });
   // The simulated playback: a second at a time.
   const timer = setInterval(() => {
@@ -283,25 +239,28 @@ function Player(props: { width: number; height: number }) {
     <Icon name={playing() ? "pause" : "play"} size={size} tint={TEXT} />
   );
   return (
-    <View style={{ width: W, height: H, borderRadius: 28, overflow: "hidden", backgroundColor: SURFACE }}>
+    <View style={{ width: W, height: H, borderRadius: full() ? 0 : 32, overflow: "hidden", backgroundColor: SURFACE }}>
       <View
         accessibilityElementsHidden={open()}
-        style={{ flex: 1, pointerEvents: open() ? "none" : "auto", scale: o.interpolate({ inputRange: [0, 1], outputRange: [1, 1 - depth() * 0.0016] }) }}
+        style={{ flex: 1, pointerEvents: open() ? "none" : "auto", scale: o.interpolate({ inputRange: [0, 1], outputRange: [1, 0.96] }) }}
       >
-        <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 12, paddingTop: 20, paddingBottom: BAR + MARGIN + 16 }}>
-          <Text style={{ fontSize: 26, fontWeight: "700", color: TEXT, paddingHorizontal: 8, marginBottom: 10 }}>Late Shift</Text>
+        <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 12, paddingTop: 44, paddingBottom: BAR + MARGIN + 16 }}>
+          <Text role="header" style={{ fontSize: 32, fontWeight: "700", color: TEXT, paddingHorizontal: 8 }}>Late Shift</Text>
+          <Text style={{ fontSize: 15, color: MUTED, paddingHorizontal: 8, marginTop: 4, marginBottom: 16 }}>
+            {`${TRACKS.length} songs, ${Math.round(TRACKS.reduce((sum, item) => sum + item.length, 0) / 60)} min`}
+          </Text>
           <Each of={TRACKS}>
             {(item, index) => (
               <Button
                 testID={`track-${index()}`}
                 accessibilityLabel={`${item().title}, ${item().artist}`}
                 onPress={() => play(index(), index() < track() ? -1 : 1)}
-                style={{ flexDirection: "row", alignItems: "center", gap: 14, height: 66, paddingHorizontal: 8, borderRadius: 14 }}
+                style={{ flexDirection: "row", alignItems: "center", gap: 14, height: 72, paddingHorizontal: 8, borderRadius: 14 }}
                 hoverStyle={{ backgroundColor: "rgba(255,255,255,0.04)" }}
                 activeStyle={{ backgroundColor: "rgba(255,255,255,0.08)" }}
                 focusVisibleStyle={focusRing()}
               >
-                <Shader source={COVER} uniforms={{ was: index(), now: index(), turn: 1, way: 1, radius: 9 }} style={{ width: 50, height: 50 }} />
+                <Shader source={COVER} uniforms={{ was: index(), now: index(), turn: 1, way: 1, radius: 9 }} style={{ width: 54, height: 54 }} />
                 <View style={{ flex: 1, gap: 2 }}>
                   <Text style={{ fontSize: 16, fontWeight: "600", color: TEXT, numberOfLines: 1 }}>{item().title}</Text>
                   <Text style={{ fontSize: 13, color: MUTED, numberOfLines: 1 }}>{item().artist}</Text>
@@ -354,36 +313,49 @@ function Player(props: { width: number; height: number }) {
             top: 0,
             width: W,
             height: H,
-            paddingHorizontal: 36,
+            paddingHorizontal: SIDE,
             paddingTop: TOP + BIG + 22,
-            paddingBottom: 26,
+            paddingBottom: Math.max(20, H * 0.035),
             justifyContent: "space-between",
             pointerEvents: open() ? "auto" : "none",
-            opacity: between(0.55, 0.95, 0, 1),
+            opacity: between(0.75, 1, 0, 1),
           }}
         >
-          <View style={{ position: "absolute", left: 0, right: 0, top: 6, alignItems: "center" }}>
+          <View style={{ position: "absolute", left: 0, right: 0, top: 14, alignItems: "center" }}>
             <Glyph label="Close Now Playing" size={44} onPress={() => settle(false)}>
               <Icon name="chevron-down" size={24} tint="rgba(255,255,255,0.75)" />
             </Glyph>
           </View>
           {/* The title and artist come to rest here. */}
-          <View style={{ height: TITLE.line + 3 + ARTIST.line }} />
+          <View style={{ height: TITLE.line + 3 + ARTIST.line, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", marginRight: -10 }}>
+            <Button
+              accessibilityLabel="Favorite"
+              accessibilityState={{ selected: !!liked()[track()] }}
+              onPress={() => liked.set({ ...liked(), [track()]: !liked()[track()] })}
+              style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" }}
+              activeStyle={{ scale: 0.92 }}
+              focusVisibleStyle={focusRing()}
+            >
+              <Icon name="heart" size={24} tint={liked()[track()] ? "#f0958c" : "rgba(255,255,255,0.6)"} />
+            </Button>
+          </View>
           <View style={{ gap: 2 }}>
-            <Slider
-              value={at()}
-              max={song().length}
-              onChange={({ value }) => at.set(value as number)}
-              accessibilityLabel="Playback position"
-              rangeStyle={sliderFill(0, at() / song().length)}
-              {...sliderLook()}
-            />
+            <View style={{ marginHorizontal: -10 }}>
+              <Slider
+                value={at()}
+                max={song().length}
+                onChange={({ value }) => at.set(value as number)}
+                accessibilityLabel="Playback position"
+                rangeStyle={sliderFill(0, at() / song().length)}
+                {...sliderLook()}
+              />
+            </View>
             <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-              <Text style={{ fontSize: 12, color: "rgba(255,255,255,0.6)", fontVariant: ["tabular-nums"] }}>{clock(at())}</Text>
-              <Text style={{ fontSize: 12, color: "rgba(255,255,255,0.6)", fontVariant: ["tabular-nums"] }}>{`-${clock(song().length - at())}`}</Text>
+              <Text style={{ fontSize: 13, color: "rgba(255,255,255,0.7)", fontVariant: ["tabular-nums"] }}>{clock(at())}</Text>
+              <Text style={{ fontSize: 13, color: "rgba(255,255,255,0.7)", fontVariant: ["tabular-nums"] }}>{`-${clock(song().length - at())}`}</Text>
             </View>
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 26 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 30 }}>
             <Glyph label="Previous track" size={60} onPress={() => play(track() - 1, -1)}>
               <Skip size={26} back />
             </Glyph>
@@ -394,6 +366,7 @@ function Player(props: { width: number; height: number }) {
               <Skip size={26} />
             </Glyph>
           </View>
+          <Text style={{ fontSize: 14, color: "rgba(255,255,255,0.7)", textAlign: "center", numberOfLines: 1 }}>{`Next: ${TRACKS[(track() + 1) % TRACKS.length].title}`}</Text>
         </View>
 
         {/* The mini player */}
@@ -456,7 +429,7 @@ function Player(props: { width: number; height: number }) {
               maxWidth: room(ARTIST.mini),
               fontSize: ARTIST.size,
               lineHeight: ARTIST.line,
-              color: "rgba(255,255,255,0.66)",
+              color: "rgba(255,255,255,0.78)",
               numberOfLines: 1,
               transformOrigin: "top left",
               transform: [{ translateX: beside }, { translateY: artistTop }, { scale: between(0, 1, ARTIST.mini, 1) }],
@@ -490,42 +463,20 @@ function Player(props: { width: number; height: number }) {
   );
 }
 
-/** A parameter: its name and value over a slider. */
-function Param(props: { label: string; value: number; onChange: (value: number) => void }) {
-  return (
-    <View style={{ flex: 1, gap: 4 }}>
-      <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-        <Text style={{ fontSize: 13, color: MUTED }}>{props.label}</Text>
-        <Text style={{ fontSize: 13, color: TEXT, fontVariant: ["tabular-nums"] }}>{`${props.value}%`}</Text>
-      </View>
-      <Slider
-        value={props.value}
-        onChange={({ value }) => props.onChange(value as number)}
-        accessibilityLabel={props.label}
-        rangeStyle={sliderFill(0, props.value / 100)}
-        {...sliderLook()}
-      />
-    </View>
-  );
-}
+/** On a phone the app is the screen; in a larger window it stands in the middle. */
+const full = () => windowSize().width < 520;
 
 function App() {
   setColorScheme("dark");
-  const width = () => Math.min(400, windowSize().width - 24);
-  const height = () => Math.max(560, Math.min(740, windowSize().height - (desktop ? 112 : 120)));
+  const width = () => (full() ? windowSize().width : 430);
+  const height = () => (full() ? windowSize().height : Math.min(880, windowSize().height - 32));
   return (
-    <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ padding: 12, alignItems: "center", minHeight: windowSize().height, justifyContent: "center" }}>
-      <View style={{ width: width(), gap: 12 }}>
-        {/* Laid out in points: made again when the window's size changes. */}
-        <Each of={[{ width: width(), height: height() }]} key={(size) => `${size.width}x${size.height}`}>
-          {(size) => <Player width={size().width} height={size().height} />}
-        </Each>
-        <View style={{ flexDirection: "row", gap: 24, borderRadius: 24, backgroundColor: SURFACE, paddingHorizontal: 20, paddingVertical: 14 }}>
-          <Param label="Bounce" value={bounce()} onChange={(v) => bounce.set(v)} />
-          <Param label="Depth" value={depth()} onChange={(v) => depth.set(v)} />
-        </View>
-      </View>
-    </Scroll>
+    <View style={{ flex: 1, backgroundColor: PAGE, alignItems: "center", justifyContent: "center" }}>
+      {/* Laid out in points: made again when the window's size changes. */}
+      <Each of={[{ width: width(), height: height() }]} key={(size) => `${size.width}x${size.height}`}>
+        {(size) => <Player width={size().width} height={size().height} />}
+      </Each>
+    </View>
   );
 }
 

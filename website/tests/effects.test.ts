@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CATEGORIES, EFFECTS, MEDIA_BUDGET, TILE_WIDTH, builtEffects, mediaOverBudget, relatedEffects, slugOf, type Effect } from '../src/lib/effects';
+import { CATEGORIES, CREDITED, EFFECTS, MEDIA_BUDGET, TILE_WIDTH, builtEffects, mediaOverBudget, relatedEffects, slugOf, type Effect } from '../src/lib/effects';
 import { COLUMNS, masonry, wallStyles } from '../src/lib/masonry';
 
 const website = join(import.meta.dir, '..');
@@ -22,11 +22,16 @@ test('filters have addresses of their own', () => {
   expect(CATEGORIES.map(slugOf)).toEqual(['input', 'menus-search', 'lists-sheets', 'data', 'cards']);
 });
 
-test("a demo's own credit is the page's", () => {
-  for (const effect of builtEffects(website)) {
-    const source = readFileSync(join(website, 'demos', `${effect.demo}.tsx`), 'utf8');
-    const credit = /^\/\/ Inspired by .*?: (https:\S+)$/m.exec(source);
-    if (credit) expect(credit[1]).toBe(effect.inspiredBy.url);
+test('every effect credits its source, on its page and in its demo', () => {
+  for (const { credit } of EFFECTS) {
+    expect(Object.keys(CREDITED)).toContain(credit.kind);
+    expect(credit.title.trim()).not.toBe('');
+    expect(credit.creator.trim()).not.toBe('');
+    expect(credit.url).toMatch(/^https:\/\/\S+$/);
+  }
+  for (const { demo, credit } of builtEffects(website)) {
+    const source = readFileSync(join(website, 'demos', `${demo}.tsx`), 'utf8');
+    expect(source).toContain(`// ${CREDITED[credit.kind]} ${credit.title} by ${credit.creator}: ${credit.url}\n`);
   }
 });
 
@@ -96,6 +101,7 @@ test('the built pages, sitemap and llms.txt list the same effects', () => {
     for (const prefix of ['', 'zh-CN/']) {
       const page = read(`${prefix}effects/${id}/index.html`);
       expect(page).toContain('data-theme-only="dark"');
+      expect(page).toContain('class="effect__credit"');
       expect(read(`${prefix}effects/index.html`)).toContain(`data-effect="${id}"`);
       expect(read('sitemap.xml')).toContain(`/${prefix}effects/${id}</loc>`);
     }

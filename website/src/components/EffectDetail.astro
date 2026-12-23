@@ -9,7 +9,7 @@ import EffectTile from './EffectTile.astro';
 import Badge from './ui/Badge.astro';
 import Button from './ui/Button.astro';
 import { demoSource, hasPlayer, highlight } from '../lib/demo.js';
-import { effectMedia, relatedEffects, slugOf, type Effect } from '../lib/effects';
+import { CREDITED, effectMedia, relatedEffects, slugOf, type Effect } from '../lib/effects';
 import { BASE, type Lang } from '../lib/site';
 
 export interface Props {
@@ -68,6 +68,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   <header class="effect__about">
     <div data-pagefind-body>
       <h1 data-pagefind-meta="title">{effect.name}</h1>
+      <p class="effect__credit">{CREDITED[effect.credit.kind]} <a href={effect.credit.url} target="_blank" rel="noopener noreferrer">{effect.credit.title}</a> by {effect.credit.creator}</p>
       <p>{effect.description}</p>
       <p class="effect__good">{effect.goodFor}</p>
     </div>
@@ -100,10 +101,6 @@ const external = arrow('M7 7h10v10M7 17 17 7');
       <div>
         <dt>Platforms</dt>
         <dd>{effect.platforms.join(', ')}</dd>
-      </div>
-      <div>
-        <dt>Inspired by</dt>
-        <dd><a href={effect.inspiredBy.url} target="_blank" rel="noopener noreferrer">{effect.inspiredBy.name}</a></dd>
       </div>
     </dl>
   </div>
@@ -200,6 +197,9 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   .effect__about h1 { margin: 0; font-size: clamp(1.9rem, 3vw, 2.4rem); font-weight: 600; line-height: 1.1; letter-spacing: -0.03em; }
   .effect__about p { max-width: 40rem; margin: 0.6rem 0 0; font-size: 1.05rem; line-height: 1.6; }
   .effect__about .effect__good { margin-top: 0.15rem; color: var(--muted-foreground); }
+  .effect__credit { color: var(--muted-foreground); }
+  .effect__credit a { color: var(--foreground); text-decoration: underline; text-decoration-color: var(--border-hover); text-underline-offset: 4px; }
+  .effect__credit a:hover { text-decoration-color: currentColor; }
   .effect__actions { display: flex; flex-shrink: 0; gap: 0.5rem; padding-top: 0.25rem; }
 
   .effect__body { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 2.5rem 3rem; align-items: start; }
@@ -212,8 +212,6 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   .effect__facts { display: grid; gap: 1.5rem; margin: 0; font-size: 0.875rem; line-height: 1.5; }
   .effect__facts dt { margin-bottom: 0.5rem; color: var(--foreground); font-weight: 600; }
   .effect__facts dd { margin: 0; color: var(--muted-foreground); }
-  .effect__facts dd > a:not([data-slot]) { color: var(--doc-link); text-underline-offset: 3px; }
-  .effect__facts dd > a:not([data-slot]):hover { text-decoration: underline; }
   .effect__techniques { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .effect__techniques a:hover { border-color: var(--border-hover); color: var(--foreground); }
 

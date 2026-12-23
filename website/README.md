@@ -221,7 +221,8 @@ and the catalog's workflow dispatches
 
 `/effects` (`src/components/EffectsWall.astro`, `EffectDetail.astro`) shows motion
 and visual effects, each a demo in `demos/fx-<id>.tsx`. To add one, write the demo
-and give it an entry in `src/lib/effects.ts`; an entry whose demo is missing is left
+and give it an entry in `src/lib/effects.ts`, with the `credit` its page shows under the
+name (the demo's opening comment ends with the same line); an entry whose demo is missing is left
 out, and so is the nav's link when a version has none. `stage` is `wide` for a demo
 that fills the page's stage and `phone` for one shown in a phone's frame; both run
 live. `platforms` lists only the

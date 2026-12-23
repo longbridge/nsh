@@ -267,6 +267,9 @@ disabled on Dark.
   (`stage: 'wide'`) fills it, unframed. One in the style of a phone app
   (`stage: 'phone'`) runs in a plain, drawn, dark phone of 390 by 844 points,
   scaled to fit; on a phone's screen it fills the stage without the frame.
+- Whose work an effect goes back to stands right under its name, linked:
+  "Recreated from" when it is close to its source, "Inspired by" when only the
+  idea is.
 - Until the demo has drawn its first frame, shaders included, a still covers
   it, then fades out in 180ms (at once with reduced motion). In the phone frame
   it is the demo's own first screen; elsewhere the tile's still, strongly

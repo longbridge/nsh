@@ -13,29 +13,36 @@ import {
   Text,
   untracked,
   View,
+  type ViewStyle,
   windowSize,
 } from "nsh";
-import { Button, Slider } from "nsh/base";
-import { Icon, type IconName, sliderFill, sliderLook } from "./palette";
+import { Button } from "nsh/base";
+import { focusRing, Icon, type IconName } from "./palette";
 
 // A tab bar of Liquid Glass. One shader draws the whole piece: it reads what is
 // behind the bar (`sample_backdrop`), frosts it, bends it along the edges and
 // lights the rim, then draws the bar's own icons and labels (`sample_content`)
-// through the lens of the selected pill. Springs and the drag feed its uniforms
+// over it and the selected pill. Springs and the drag feed its uniforms
 // natively. The avatar's menu is the same shape grown taller, not a second one.
 //
-// Inspired by Liquid Glass Tab Bar with Expanding Status Menu: https://kitesmotion.com/a/liquid-glass-tab-bar-with-expanding-status-menu-930074
+// The glass stays dark enough for white labels over any picture. Tabs are used
+// all day, so the pill is there in a fifth of a second, and at once from the
+// keyboard.
+//
+// Recreated from Liquid Glass tab bar with expanding status menu by rit3zh: https://kitesmotion.com/a/liquid-glass-tab-bar-with-expanding-status-menu-930074
 const BAR = 64;
 const ROW = 46;
 const MENU = { width: 232, height: ROW * 3 + 16 };
 /** How far around its box the shader draws: the shadow and the lifted pill. */
 const PAD = 28;
 const INSET = 4;
+const REFRACTION = 20;
+const FROST = 12;
 
 const GLASS = /* wgsl */ `
 struct Uniforms {
   x: f32, trail: f32, step: f32, last: f32, held: f32, open: f32,
-  refraction: f32, frost: f32, dim: f32, pad: f32, menu: vec2f,
+  refraction: f32, frost: f32, pad: f32, menu: vec2f,
 }
 const BAR = ${BAR}.0;
 const INSET = ${INSET}.0;
@@ -103,12 +110,12 @@ fn frosted(p: vec2f, turn: f32) -> vec3f {
   return mix(disc(p, radius, 24, turn), disc(p, 44.0 + radius, 32, turn), 0.6);
 }
 
-// Dark glass: lightness runs along a curve that lifts black and holds white
-// back, so white labels stay readable, and color passes through whole.
+// Dark glass: however bright the picture is, lightness stays under a third, so
+// white labels keep their contrast. Some of the color passes through.
 fn material(c: vec3f) -> vec3f {
   let l = dot(c, LUMA);
-  let body = vec3f(0.165 + 0.497 * (1.0 - exp(-2.05 * l))) + (c - vec3f(l)) * 1.2;
-  return mix(clamp(body, vec3f(0.0), vec3f(1.0)), vec3f(0.07, 0.08, 0.10), uniforms.dim);
+  let body = vec3f(0.12 + 0.24 * (1.0 - exp(-2.05 * l))) + (c - vec3f(l)) * 0.55;
+  return clamp(body, vec3f(0.0), vec3f(1.0));
 }
 
 fn over(top: vec4f, under: vec3f) -> vec3f {
@@ -162,23 +169,14 @@ fn shade(uv: vec2f) -> vec4f {
     let depth = max(-e, 0.0);
     let band = 1.0 - clamp(depth / 20.0, 0.0, 1.0);
     let bend = m * band * band * uniforms.refraction;
-    // Resting, the pill is a lighter patch of the bar. Lifted, it is a clear
-    // lens: what is behind comes through larger, its colors apart at the rim.
-    let resting = mix(color, vec3f(1.0), 0.15);
+    // Resting, the pill is a lighter patch of the bar. Lifted, it is a clearer
+    // lens: what is behind comes through larger, still too soft to compete.
+    let resting = mix(color, vec3f(1.0), 0.12);
     let at = lens.center + q * 0.94 - bend * 0.75;
-    let split = bend * 0.12;
-    let r = behind(at + split);
-    let c = behind(at);
-    let b = behind(at - split);
-    var clear = vec3f(r.r, c.g, b.b) * 0.90 + vec3f(0.10);
-    clear = mix(clear, vec3f(0.07, 0.08, 0.10), uniforms.dim * 0.6);
+    let clear = material(disc(at, 9.0, 24, turn)) * 1.1;
     var body = mix(resting, clear, lens.lift);
-    // Icons and labels grow with the lens.
-    let through = lens.center + q / (1.0 + 0.14 * lens.lift) - bend * 0.1 * lens.lift;
-    let glyph = sample_content(through / nsh.size);
-    // Over something bright the lens turns them dark.
-    let ink = mix(vec3f(1.0), vec3f(0.08, 0.09, 0.12), smoothstep(0.58, 0.72, dot(body, LUMA)));
-    body = over(vec4f(ink, glyph.a * lens.lift), body);
+    // The lens bends the page, never the labels: they stay whole under it.
+    body = over(vec4f(content.rgb, content.a * lens.lift), body);
     let line = smoothstep(1.6, 0.4, depth);
     body += (vec3f(0.12) + body * 0.4) * line * (0.2 + 0.8 * abs(dot(m, normalize(vec2f(-0.4, -1.0))))) * (0.15 + 0.85 * lens.lift);
     color = mix(color, body, in_pill);
@@ -191,105 +189,190 @@ fn shade(uv: vec2f) -> vec4f {
 }`;
 
 const TABS: { label: string; icon: IconName }[] = [
-  { label: "Posters", icon: "photos" },
-  { label: "Search", icon: "search" },
+  { label: "Today", icon: "sun" },
+  { label: "Stories", icon: "text" },
+  { label: "Places", icon: "leaf" },
   { label: "Saved", icon: "heart" },
-  { label: "Sounds", icon: "media" },
 ];
 
 const STATUSES = [
-  { label: "Online", color: "#34d27b" },
-  { label: "Idle", color: "#ffb43a" },
-  { label: "Do not disturb", color: "#ff5c5c" },
+  { label: "Online", color: "#5fc795" },
+  { label: "Idle", color: "#e3b35e" },
+  { label: "Do not disturb", color: "#e07a72" },
 ];
 
-// ---- The posters behind the glass: flat shapes, drawn here ----
+// ---- The journal behind the glass ----
 
-const INKS = [
-  ["#ff5a36", "#ffd23f", "#2b1a5a", "#fff3df"],
-  ["#1746d1", "#ff8fb8", "#ffe14d", "#eef3ff"],
-  ["#0a8f6a", "#d5f25a", "#043b36", "#fff6e3"],
-  ["#ef2f6c", "#3ad0ff", "#3b0d3a", "#ffe9f0"],
-  ["#f5b700", "#e2341d", "#173b57", "#fffaf0"],
-  ["#6b3df0", "#ff9a3d", "#12c2a9", "#f3ecff"],
+const TEXT = "#eceef1";
+const MUTED = "#a3a8b0";
+
+interface Story {
+  title: string;
+  place: string;
+  minutes: number;
+  /** Sky above, sky at the horizon, far hills, near hills. */
+  light: [string, string, string, string];
+  /** Where the sun stands, from 0 to 1 across and down. */
+  sun: [number, number];
+}
+const STORIES: Story[] = [
+  { title: "The slow road to Marram Bay", place: "Marram Bay", minutes: 8, light: ["#6d7f9c", "#e6bf9f", "#8c7f8c", "#454a5c"], sun: [0.68, 0.5] },
+  { title: "Four mornings in the high meadows", place: "Alder Pass", minutes: 6, light: ["#7f9ba3", "#dcd9bd", "#83998a", "#445a52"], sun: [0.3, 0.38] },
+  { title: "Where the ferry waits for the fog", place: "Isle of Senn", minutes: 5, light: ["#74828f", "#c3c9c9", "#8794a0", "#4a5764"], sun: [0.5, 0.42] },
+  { title: "Tea at the edge of the dunes", place: "Tarfa", minutes: 9, light: ["#8a7f94", "#e3b999", "#b38d7c", "#6b5250"], sun: [0.74, 0.4] },
+  { title: "A winter lake, and nobody on it", place: "Lake Orrin", minutes: 4, light: ["#5d7292", "#c2c8d8", "#7c8dab", "#3c4a66"], sun: [0.24, 0.46] },
+  { title: "The last orchard before the border", place: "Velm", minutes: 7, light: ["#8393a0", "#e2cda4", "#98966f", "#525a45"], sun: [0.56, 0.36] },
 ];
-const TITLES = ["Night Swim", "Paper Moon", "Greenhouse", "Slow Signal", "Dry Season", "Cold Open", "Low Tide", "Field Notes"];
 
-type Paint = (cx: CanvasRenderingContext2D, w: number, h: number, ink: string[]) => void;
-const disc = (cx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string) => {
-  cx.fillStyle = color;
-  cx.beginPath();
-  cx.arc(x, y, r, 0, Math.PI * 2);
-  cx.fill();
-};
-const POSTERS: Paint[] = [
-  // Rings.
-  (cx, w, h, ink) => {
-    for (let i = 7; i > 0; i--) disc(cx, w / 2, h * 0.52, (w * 0.52 * i) / 7, ink[i % 2 ? 1 : 2]);
-  },
-  // A sun behind blinds.
-  (cx, w, h, ink) => {
-    disc(cx, w * 0.5, h * 0.44, w * 0.38, ink[1]);
-    cx.fillStyle = ink[2];
-    for (let i = 0; i < 7; i++) cx.fillRect(0, h * (0.42 + i * 0.085), w, h * (0.012 + i * 0.009));
-  },
-  // Quarter circles on a grid.
-  (cx, w, h, ink) => {
-    const s = w / 3;
-    for (let i = 0; i < 12; i++) {
-      const x = (i % 3) * s;
-      const y = Math.floor(i / 3) * s;
-      const turn = (i * 7) % 4;
-      cx.fillStyle = ink[1 + ((i * 5) % 3)];
+const saved = signal<Record<number, boolean>>({ 2: true });
+
+/** A landscape in soft light: two rows of hills under a low sun. */
+function Picture(props: { index: number; style: ViewStyle }) {
+  const draw = (cx: CanvasRenderingContext2D, w: number, h: number) => {
+    const { light, sun } = STORIES[props.index];
+    const sky = cx.createLinearGradient(0, 0, 0, h * 0.72);
+    sky.addColorStop(0, light[0]);
+    sky.addColorStop(1, light[1]);
+    cx.fillStyle = sky;
+    cx.fillRect(0, 0, w, h);
+    const x = w * sun[0];
+    const y = h * sun[1];
+    const glow = cx.createRadialGradient(x, y, 0, x, y, w * 0.42);
+    glow.addColorStop(0, "rgba(255,244,222,0.75)");
+    glow.addColorStop(0.16, "rgba(255,240,214,0.34)");
+    glow.addColorStop(1, "rgba(255,236,206,0)");
+    cx.fillStyle = glow;
+    cx.fillRect(0, 0, w, h);
+    const lean = props.index % 2 ? 1 : -1;
+    const hill = (from: number, rise: number, color: string, low: string) => {
+      const ground = cx.createLinearGradient(0, h * (from - rise), 0, h);
+      ground.addColorStop(0, color);
+      ground.addColorStop(1, low);
+      cx.fillStyle = ground;
       cx.beginPath();
-      cx.moveTo(x + (turn === 1 || turn === 2 ? s : 0), y + (turn > 1 ? s : 0));
-      cx.arc(x + (turn === 1 || turn === 2 ? s : 0), y + (turn > 1 ? s : 0), s, (turn * Math.PI) / 2, ((turn + 1) * Math.PI) / 2);
+      cx.moveTo(0, h * (from + rise * 0.5 * lean));
+      cx.bezierCurveTo(w * 0.3, h * (from - rise * lean), w * 0.62, h * (from + rise * lean), w, h * (from - rise * 0.6 * lean));
+      cx.lineTo(w, h);
+      cx.lineTo(0, h);
+      cx.closePath();
       cx.fill();
-    }
-  },
-  // Dots that grow.
-  (cx, w, h, ink) => {
-    for (let i = 0; i < 48; i++) {
-      const row = Math.floor(i / 6);
-      disc(cx, (w * ((i % 6) + 0.5)) / 6, (h * (row + 0.5)) / 8, w * (0.018 + row * 0.0085), ink[(i + row) % 5 ? 1 : 3]);
-    }
-  },
-  // Stripes cut by a disc.
-  (cx, w, h, ink) => {
-    for (let i = 0; i < 5; i++) {
-      cx.fillStyle = ink[1 + (i % 3)];
-      cx.fillRect(w * (0.1 + i * 0.17), h * 0.08, w * 0.1, h * 0.84);
-    }
-    disc(cx, w * 0.62, h * 0.66, w * 0.27, ink[0]);
-    disc(cx, w * 0.62, h * 0.66, w * 0.19, ink[3]);
-  },
-];
-
-function Poster(props: { index: number }) {
-  const ink = () => INKS[props.index % INKS.length];
+    };
+    hill(0.64, 0.09, light[2], light[2]);
+    hill(0.82, 0.07 * -lean, light[3], light[3]);
+  };
   return (
-    <View style={{ flex: 1, gap: 8 }}>
-      <Canvas
-        accessibilityLabel={`Poster: ${TITLES[props.index % TITLES.length]}`}
-        style={{ width: "100%", aspectRatio: 0.78, borderRadius: 14, overflow: "hidden", backgroundColor: ink()[0] }}
-        draw={(cx, { width, height }) => POSTERS[(props.index * 3) % POSTERS.length](cx, width, height, ink())}
-      />
-      <Text style={{ fontSize: 14, fontWeight: "600", color: "#eceef1" }}>{TITLES[props.index % TITLES.length]}</Text>
+    <Canvas
+      accessibilityLabel={`Picture: ${STORIES[props.index].place}`}
+      style={{ borderRadius: 14, overflow: "hidden", ...props.style }}
+      draw={(cx, { width, height }) => draw(cx, width, height)}
+    />
+  );
+}
+
+function Heart(props: { index: number }) {
+  const on = () => !!saved()[props.index];
+  return (
+    <Button
+      accessibilityLabel={`Save ${STORIES[props.index].title}`}
+      accessibilityState={{ selected: on() }}
+      onPress={() => saved.set({ ...saved(), [props.index]: !on() })}
+      style={{ width: 44, height: 44, marginRight: -12, borderRadius: 22, alignItems: "center", justifyContent: "center" }}
+      activeStyle={{ scale: 0.92 }}
+      focusVisibleStyle={focusRing()}
+    >
+      <Icon name="heart" size={20} tint={on() ? "#e58a84" : "#7d838c"} />
+    </Button>
+  );
+}
+
+function Row(props: { index: number }) {
+  const story = () => STORIES[props.index];
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
+      <Picture index={props.index} style={{ width: 76, height: 76 }} />
+      <View style={{ flex: 1, gap: 4 }}>
+        <Text style={{ fontSize: 16, lineHeight: 21, fontWeight: "600", color: TEXT, numberOfLines: 2 }}>{story().title}</Text>
+        <Text style={{ fontSize: 13, color: MUTED }}>{`${story().place} · ${story().minutes} min`}</Text>
+      </View>
+      <Heart index={props.index} />
     </View>
+  );
+}
+
+function Rows(props: { of: number[] }) {
+  return (
+    <View style={{ gap: 18 }}>
+      <Each of={props.of}>{(index) => <Row index={index()} />}</Each>
+    </View>
+  );
+}
+
+function Today() {
+  return (
+    <View style={{ gap: 28 }}>
+      <View style={{ gap: 14 }}>
+        <Picture index={0} style={{ width: "100%", aspectRatio: 1.05, borderRadius: 20 }} />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+          <View style={{ flex: 1, gap: 5 }}>
+            <Text style={{ fontSize: 22, lineHeight: 28, fontWeight: "700", color: TEXT }}>{STORIES[0].title}</Text>
+            <Text style={{ fontSize: 14, color: MUTED }}>{`${STORIES[0].place} · ${STORIES[0].minutes} min`}</Text>
+          </View>
+          <Heart index={0} />
+        </View>
+      </View>
+      <Rows of={[1, 2, 3, 4, 5]} />
+    </View>
+  );
+}
+
+function Places() {
+  return (
+    <View style={{ gap: 24 }}>
+      <Each of={STORIES}>
+        {(story, index) => (
+          <View style={{ gap: 10 }}>
+            <Picture index={index()} style={{ width: "100%", aspectRatio: 1.7, borderRadius: 18 }} />
+            <Text style={{ fontSize: 17, fontWeight: "600", color: TEXT }}>{story().place}</Text>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+function Saved() {
+  const kept = () => STORIES.map((_, index) => index).filter((index) => saved()[index]);
+  return (
+    <If when={kept().length} else={<Text style={{ fontSize: 16, lineHeight: 23, color: MUTED }}>Nothing saved yet. Tap the heart next to a story to keep it here.</Text>}>
+      <Rows of={kept()} />
+    </If>
+  );
+}
+
+const PAGES = [Today, () => <Rows of={STORIES.map((_, index) => index)} />, Places, Saved];
+
+const tab = signal(0);
+
+/** The page of the chosen tab, from its top. It changes at once: only the pill moves. */
+function Page(props: { index: number }) {
+  const Body = PAGES[props.index];
+  return (
+    <Scroll testID="feed" style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 20, paddingTop: 44, paddingBottom: 124, alignItems: "center" }}>
+      <View style={{ width: "100%", maxWidth: 560, gap: 18 }}>
+        <Text role="header" style={{ fontSize: 32, fontWeight: "700", color: TEXT }}>
+          {TABS[props.index].label}
+        </Text>
+        <Body />
+      </View>
+    </Scroll>
   );
 }
 
 // ---- The bar ----
 
-const refraction = signal(20);
-const frost = signal(1);
-const dim = signal(0);
-const stiffness = signal(420);
-
 function GlassBar() {
   const width = () => Math.min(400, windowSize().width - 32);
   const step = () => (width() - BAR - INSET) / TABS.length;
-  const tab = signal(0);
   const status = signal(0);
   const open = signal(false);
   // The rows stay until the glass has closed over them.
@@ -309,24 +392,29 @@ function GlassBar() {
     trail.set(at);
   });
 
+  // Return or Space is on its way to a press.
+  let typed = false;
   const select = (index: number, velocity?: number) => {
+    const still = reduceMotion() || typed;
+    typed = false;
     tab.set(index);
     const to = index * step();
-    if (reduceMotion()) {
+    if (still) {
       x.set(to);
       trail.set(to);
       return;
     }
-    const k = stiffness();
-    x.spring(to, { stiffness: k, damping: 1.55 * Math.sqrt(k), velocity });
-    trail.spring(to, { stiffness: k * 0.45, damping: 1.7 * Math.sqrt(k * 0.45) });
+    x.spring(to, { stiffness: 1500, damping: 74, velocity });
+    trail.spring(to, { stiffness: 900, damping: 58 });
   };
 
   const show = async (next: boolean) => {
     open.set(next);
     if (next) rows.set(true);
-    if (reduceMotion()) grown.set(next ? 1 : 0);
-    else await grown.spring(next ? 1 : 0, next ? { stiffness: 260, damping: 24 } : { stiffness: 320, damping: 34 });
+    const still = reduceMotion() || typed;
+    typed = false;
+    if (still) grown.set(next ? 1 : 0);
+    else await grown.spring(next ? 1 : 0, { stiffness: 900, damping: 58 });
     if (!open()) rows.set(false);
   };
 
@@ -347,13 +435,13 @@ function GlassBar() {
             last: last(),
             held,
             open: grown,
-            refraction: refraction(),
-            frost: Math.max(frost(), 0.01),
-            dim: dim() / 100,
+            refraction: REFRACTION,
+            frost: FROST,
             pad: PAD,
             menu: [MENU.width, MENU.height],
           }}
           onKeyDown={(e) => {
+            typed = e.key === "Enter" || e.key === " " || e.key === "Escape";
             if (e.key === "Escape" && open()) show(false);
           }}
           style={{ pointerEvents: "box-none", width: width(), height: BAR + MENU.height, justifyContent: "flex-end" }}
@@ -408,7 +496,7 @@ function GlassBar() {
                   }}
                 >
                   <Icon name={item().icon} size={23} tint="#ffffff" />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#ffffff" }}>{item().label}</Text>
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: "#ffffff" }}>{item().label}</Text>
                 </Button>
               )}
             </Each>
@@ -419,9 +507,9 @@ function GlassBar() {
               onPress={() => show(!open())}
               style={{ width: BAR, height: BAR, alignItems: "center", justifyContent: "center" }}
             >
-              <View style={{ width: 42, height: 42, borderRadius: 21, overflow: "hidden", backgroundColor: "#ffcf5c", alignItems: "center" }}>
-                <View style={{ position: "absolute", top: 9, width: 15, height: 15, borderRadius: 8, backgroundColor: "#3a1d6e" }} />
-                <View style={{ position: "absolute", top: 27, width: 28, height: 28, borderRadius: 14, backgroundColor: "#3a1d6e" }} />
+              <View style={{ width: 42, height: 42, borderRadius: 21, overflow: "hidden", backgroundColor: "#d9c3a5", alignItems: "center" }}>
+                <View style={{ position: "absolute", top: 9, width: 15, height: 15, borderRadius: 8, backgroundColor: "#5b5366" }} />
+                <View style={{ position: "absolute", top: 27, width: 28, height: 28, borderRadius: 14, backgroundColor: "#5b5366" }} />
               </View>
               <View style={{ position: "absolute", right: 9, bottom: 9, width: 15, height: 15, borderRadius: 8, borderWidth: 2, borderColor: "#23262e", backgroundColor: STATUSES[status()].color }} />
             </Button>
@@ -430,12 +518,13 @@ function GlassBar() {
               accessibilityElementsHidden
               importantForAccessibility="no-hide-descendants"
               pan={{ x }}
-              onPanStart={() => held.timing(1, { duration: reduceMotion() ? 0 : 140 })}
+              onPanStart={() => held.timing(1, { duration: reduceMotion() ? 0 : 100 })}
               onPanEnd={(e) => {
                 const at = Math.min(Math.max(e.value?.x ?? 0, 0), last());
                 x.set(at);
                 trail.set(at);
-                held.timing(0, { duration: reduceMotion() ? 0 : 320 });
+                typed = false;
+                held.timing(0, { duration: reduceMotion() ? 0 : 200 });
                 const to = Math.round((at + e.velocity.x * 0.08) / step());
                 select(Math.min(Math.max(to, 0), TABS.length - 1), e.velocity.x);
               }}
@@ -448,55 +537,14 @@ function GlassBar() {
   );
 }
 
-function Parameter(props: { label: string; value: number; max: number; min?: number; unit?: string; onChange: (value: number) => void }) {
-  const min = () => props.min ?? 0;
-  return (
-    <View style={{ flexGrow: 1, flexBasis: 150 }}>
-      <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-        <Text style={{ fontSize: 13, fontWeight: "500", color: "#eceef1" }}>{props.label}</Text>
-        <Text style={{ fontSize: 13, color: "#9a9ea5", fontVariant: ["tabular-nums"] }}>{`${props.value}${props.unit ?? ""}`}</Text>
-      </View>
-      <Slider
-        accessibilityLabel={props.label}
-        value={props.value}
-        min={min()}
-        max={props.max}
-        onChange={({ value }) => props.onChange(value as number)}
-        rangeStyle={sliderFill(0, (props.value - min()) / (props.max - min()))}
-        {...sliderLook()}
-      />
-    </View>
-  );
-}
-
 function App() {
   setColorScheme("dark");
-  const columns = () => (windowSize().width < 640 ? 2 : 4);
-  const rows = () => Array.from({ length: columns() === 2 ? 12 : 7 }, (_, row) => row);
   return (
     <View style={{ flex: 1, backgroundColor: "#0e1016" }}>
-      <View style={{ flex: 1 }}>
-        <Scroll testID="feed" style={{ flex: 1 }} contentStyle={{ padding: 16, paddingBottom: 120, alignItems: "center" }}>
-          <View style={{ width: "100%", maxWidth: 1080, gap: 18 }}>
-            <Each of={rows()}>
-              {(row) => (
-                <View style={{ flexDirection: "row", gap: 14 }}>
-                  <Each of={Array.from({ length: columns() }, (_, i) => i)}>{(i) => <Poster index={row() * columns() + i() + (row() % 2)} />}</Each>
-                </View>
-              )}
-            </Each>
-          </View>
-        </Scroll>
-        <GlassBar />
-      </View>
-      <View style={{ backgroundColor: "#14171d", borderTopWidth: 1, borderColor: "#23262e", alignItems: "center", paddingHorizontal: 16, paddingVertical: 12 }}>
-        <View style={{ width: "100%", maxWidth: 1080, flexDirection: "row", flexWrap: "wrap", columnGap: 24, rowGap: 6 }}>
-          <Parameter label="Refraction" max={40} value={refraction()} unit=" pt" onChange={refraction.set} />
-          <Parameter label="Frost" max={30} value={frost()} unit=" pt" onChange={frost.set} />
-          <Parameter label="Dim" max={80} value={dim()} unit="%" onChange={dim.set} />
-          <Parameter label="Stiffness" min={80} max={800} value={stiffness()} onChange={stiffness.set} />
-        </View>
-      </View>
+      <Each of={[tab()]} key={(index) => index}>
+        {(index) => <Page index={index()} />}
+      </Each>
+      <GlassBar />
     </View>
   );
 }

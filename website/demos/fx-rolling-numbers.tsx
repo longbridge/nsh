@@ -1,27 +1,18 @@
-import { type AnimatedValue, createAnimatedValue, effect, type JSX, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, windowSize } from "nsh";
-import { Button, Slider } from "nsh/base";
-import { desktop, focusRing, Icon, Segmented, sliderFill, sliderLook } from "./palette";
+import { type AnimatedValue, Canvas, type CanvasRenderingContext2D, createAnimatedValue, effect, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
+import { focusRing, Icon } from "./palette";
 
-// A value whose digits roll to the next one. Every place of the number (the
-// ones, the tens, the separator, the sign, the unit) is a slot that stays: a
-// digit's slot is a strip of 0 to 9 on a spring of its own, which turns the
-// way the value went, and each slot springs sideways to where the new number
-// has it. JS starts the springs; the UI thread runs them. Screen readers get
-// the value as one text.
-// Inspired by Number flow, digits that roll between values: https://kitesmotion.com/a/number-flow-digits-that-roll-between-values-797515
+// A shopping bag whose total rolls to its next amount. Every place of the total
+// (the ones, the tens, the separator) is a slot that stays: a digit's slot is a
+// strip of 0 to 9 on a spring of its own, which turns the way the amount went,
+// and a digit that did not change does not move. JS starts the springs; the UI
+// thread runs them. Only the total rolls: it is the one number to watch. Screen
+// readers get it as one text.
+// Inspired by Number flow: digits that roll between values by Max Barvian: https://kitesmotion.com/a/number-flow-digits-that-roll-between-values-797515
 const PAGE = "#0e1016";
-const SURFACE = "#14171d";
+const LINE = "#262a32";
 const TEXT = "#eceef1";
-const MUTED = "#9a9ea5";
-
-type Format = "Currency" | "Percent" | "Plain";
-
-// A format shows an amount: 1284.5 is $1,284.50, +12.8% and 1,285.
-const FORMATS: Record<Format, { places: number; per: number; prefix?: string; suffix?: string; plus?: boolean; step: number }> = {
-  Currency: { places: 2, per: 1, prefix: "$", step: 1 },
-  Percent: { places: 1, per: 100, suffix: "%", plus: true, step: 10 },
-  Plain: { places: 0, per: 1, step: 1 },
-};
+const MUTED = "#a3a8b0";
 
 /** A slot: a digit of a place (10 to the `place`), or a fixed character. */
 interface Slot {
@@ -31,10 +22,7 @@ interface Slot {
 }
 // From left to right, the only order they ever have.
 const SLOTS: Slot[] = [
-  { key: "minus", char: "−" },
-  { key: "plus", char: "+" },
   { key: "$", char: "$" },
-  { key: "5", place: 5 },
   { key: "4", place: 4 },
   { key: "3", place: 3 },
   { key: "group", char: "," },
@@ -44,9 +32,7 @@ const SLOTS: Slot[] = [
   { key: "point", char: "." },
   { key: "-1", place: -1 },
   { key: "-2", place: -2 },
-  { key: "%", char: "%" },
 ];
-const LARGEST = 999_999;
 
 // The width of each character, measured once at 100 points.
 const RULER = 100;
@@ -72,32 +58,21 @@ function Ruler() {
   );
 }
 
-const speed = signal(50);
-const bounce = signal(30);
-const spread = signal(50);
+const money = (amount: number) => `$${amount.toFixed(2).replace(/\B(?=(\d{3})+\.)/g, ",")}`;
 
-/** Which slots a number fills, each digit's value and the number as text. */
-function layout(amount: number, format: Format) {
-  const f = FORMATS[format];
-  const units = Math.round((Math.abs(amount) / f.per) * 10 ** f.places);
-  const digits = String(units).padStart(f.places + 1, "0");
+/** Which slots an amount fills, each digit's value and the amount in cents. */
+function layout(amount: number) {
+  const units = Math.round(amount * 100);
+  const digits = String(units).padStart(3, "0");
   const digit = new Map<string, number>();
-  for (let i = 0; i < digits.length; i++) digit.set(String(digits.length - 1 - i - f.places), Number(digits[i]));
-  const shown = new Set(digit.keys());
-  if (units && amount < 0) shown.add("minus");
-  if (units && amount > 0 && f.plus) shown.add("plus");
-  if (f.prefix) shown.add(f.prefix);
-  if (f.suffix) shown.add(f.suffix);
+  for (let i = 0; i < digits.length; i++) digit.set(String(digits.length - 3 - i), Number(digits[i]));
+  const shown = new Set(["$", "point", ...digit.keys()]);
   if (digit.has("3")) shown.add("group");
-  if (f.places) shown.add("point");
-  const text = SLOTS.filter((slot) => shown.has(slot.key))
-    .map((slot) => slot.char ?? digit.get(slot.key))
-    .join("");
-  return { shown, digit, text, value: (Math.sign(amount) * units) / 10 ** f.places };
+  return { shown, digit, text: money(amount), units };
 }
 
-/** The number, centered in `width` and scaled down when it is wider. */
-function Rolling(props: { amount: number; format: Format; size: number; width: number; live?: boolean; testID?: string }) {
+/** An amount against the right edge of `width`, so its cents stay where they are; scaled down when it is wider. */
+function Rolling(props: { amount: number; size: number; width: number; testID?: string }) {
   const size = props.size;
   const line = Math.round(size * 1.42);
   const slots = SLOTS.map((slot) => ({
@@ -111,32 +86,30 @@ function Rolling(props: { amount: number; format: Format; size: number; width: n
   }));
   const fit = createAnimatedValue(1);
   let last: number | undefined;
-  let edges = [0, 0];
+  let start = 0;
 
   effect(() => {
     if (!ready()) return;
-    const next = layout(props.amount, props.format);
+    const next = layout(props.amount);
     const wide = (slot: Slot) => (widths()[slot.char ?? "0"] * size) / RULER;
     const total = slots.reduce((sum, slot) => sum + (next.shown.has(slot.key) ? wide(slot) : 0), 0);
     const first = last === undefined;
     const still = first || reduceMotion();
-    const up = first || next.value >= last!;
-    last = next.value;
+    const up = first || next.units >= last!;
+    last = next.units;
 
-    const stiffness = 60 + speed() * 3.2;
-    const move = (value: AnimatedValue, to: number, slower = 0, bouncy = true) => {
+    const move = (value: AnimatedValue, to: number, slower = 0) => {
       if (still) return value.set(to);
-      const k = stiffness / (1 + slower * (spread() / 100) * 0.9);
-      value.spring(to, { stiffness: k, damping: 2 * Math.sqrt(k) * (bouncy ? 1 - bounce() * 0.0055 : 1) });
+      const k = 520 / (1 + slower * 0.12);
+      value.spring(to, { stiffness: k, damping: 2 * Math.sqrt(k) });
     };
 
-    let x = -total / 2;
-    slots.forEach((slot, index) => {
+    let x = -total;
+    slots.forEach((slot) => {
       const shown = next.shown.has(slot.key);
       if (shown && !slot.on) {
-        // It comes in from the end of the number it joins.
-        const leading = index < SLOTS.findIndex((s) => s.key === "0");
-        slot.x.set(leading ? edges[0] - (edges[0] ? wide(slot) * 0.5 : 0) : edges[1]);
+        // It comes in at the number's start.
+        slot.x.set(start);
         if (slot.place !== undefined) {
           slot.at = 0;
           slot.roll.set(0);
@@ -150,13 +123,13 @@ function Rolling(props: { amount: number; format: Format; size: number; width: n
         slot.at += up ? (to - now + 10) % 10 : -((now - to + 10) % 10);
         move(slot.roll, slot.at, slower);
       }
-      move(slot.x, x, 0, false);
-      move(slot.seen, shown ? 1 : 0, 0, false);
+      move(slot.x, x);
+      move(slot.seen, shown ? 1 : 0);
       slot.on = shown;
       if (shown) x += wide(slot);
     });
-    edges = [-total / 2, total / 2];
-    move(fit, Math.min(1, props.width / total), 0, false);
+    start = -total;
+    move(fit, Math.min(1, props.width / total));
   });
 
   return (
@@ -164,10 +137,10 @@ function Rolling(props: { amount: number; format: Format; size: number; width: n
       {/* What screen readers read: the value as one text, clear over the slots. */}
       <Text
         testID={props.testID}
-        accessibilityLiveRegion={props.live ? "polite" : "none"}
-        style={{ position: "absolute", left: 0, top: 0, width: props.width, height: line, fontSize: size * 0.5, lineHeight: line, textAlign: "center", numberOfLines: 1, color: "transparent" }}
+        accessibilityLiveRegion="polite"
+        style={{ position: "absolute", left: 0, top: 0, width: props.width, height: line, fontSize: size * 0.5, lineHeight: line, textAlign: "right", numberOfLines: 1, color: "transparent" }}
       >
-        {layout(props.amount, props.format).text}
+        {layout(props.amount).text}
       </Text>
       <View
         accessibilityElementsHidden
@@ -179,7 +152,7 @@ function Rolling(props: { amount: number; format: Format; size: number; width: n
           maskImage: "linear-gradient(180deg, transparent 0%, black 17%, black 83%, transparent 100%)",
         }}
       >
-        <View style={{ position: "absolute", left: props.width / 2, top: 0, width: 0, height: line, scale: fit }}>
+        <View style={{ position: "absolute", left: props.width, top: 0, width: 0, height: line, scale: fit }}>
           <Each of={slots}>
             {(item) => {
               const slot = item();
@@ -208,108 +181,147 @@ function Rolling(props: { amount: number; format: Format; size: number; width: n
   );
 }
 
-/** A parameter: its name and value over a slider. */
-function Param(props: { label: string; value: number; onChange: (value: number) => void }) {
-  return (
-    <View style={{ flex: 1, minWidth: 180, gap: 6 }}>
-      <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-        <Text style={{ fontSize: 13, color: MUTED }}>{props.label}</Text>
-        <Text style={{ fontSize: 13, color: TEXT, fontVariant: ["tabular-nums"] }}>{`${props.value}%`}</Text>
-      </View>
-      <Slider
-        value={props.value}
-        onChange={({ value }) => props.onChange(value as number)}
-        accessibilityLabel={props.label}
-        rangeStyle={sliderFill(0, props.value / 100)}
-        {...sliderLook()}
-      />
-    </View>
-  );
-}
+// ---- The bag ----
 
-function Round(props: { label: string; onPress: () => void; wide?: boolean; children: JSX.Element }) {
+type Draw = (cx: CanvasRenderingContext2D, s: number) => void;
+/** A shape filled from `top` to `low`, `from` and `to` in fractions of the height. */
+const fill = (cx: CanvasRenderingContext2D, s: number, from: number, to: number, top: string, low: string) => {
+  const paint = cx.createLinearGradient(0, s * from, 0, s * to);
+  paint.addColorStop(0, top);
+  paint.addColorStop(1, low);
+  cx.fillStyle = paint;
+  cx.fill();
+};
+const mug: Draw = (cx, s) => {
+  cx.strokeStyle = "#a9b4b4";
+  cx.lineWidth = s * 0.055;
+  cx.beginPath();
+  cx.arc(s * 0.66, s * 0.5, s * 0.115, -Math.PI / 2, Math.PI / 2);
+  cx.stroke();
+  cx.beginPath();
+  cx.roundRect(s * 0.28, s * 0.3, s * 0.4, s * 0.42, [s * 0.03, s * 0.03, s * 0.12, s * 0.12]);
+  fill(cx, s, 0.3, 0.72, "#dfe4e1", "#a9b4b4");
+};
+const throwRug: Draw = (cx, s) => {
+  [0.58, 0.46, 0.34].forEach((y, i) => {
+    cx.beginPath();
+    cx.roundRect(s * 0.2, s * y, s * 0.6, s * 0.15, s * 0.07);
+    fill(cx, s, y, y + 0.15, ["#c59f86", "#d1ae96", "#dfc1ab"][i], ["#a88470", "#b8937c", "#c9a68f"][i]);
+  });
+};
+const tray: Draw = (cx, s) => {
+  cx.beginPath();
+  cx.ellipse(s * 0.5, s * 0.53, s * 0.33, s * 0.2, 0, 0, Math.PI * 2);
+  fill(cx, s, 0.33, 0.73, "#c9a477", "#8f6c48");
+  cx.beginPath();
+  cx.ellipse(s * 0.5, s * 0.505, s * 0.27, s * 0.145, 0, 0, Math.PI * 2);
+  fill(cx, s, 0.36, 0.65, "#a98257", "#bb946a");
+};
+
+const ITEMS = [
+  { name: "Stoneware mug", note: "Fog, 350 ml", price: 24, draw: mug, back: "#2d3638" },
+  { name: "Linen throw", note: "Clay, 130 × 180 cm", price: 86.5, draw: throwRug, back: "#38302e" },
+  { name: "Oak serving tray", note: "Oiled, 38 cm", price: 48.75, draw: tray, back: "#33302a" },
+];
+const MOST = 9;
+const FREE_FROM = 150;
+const DELIVERY = 12;
+
+function Step(props: { label: string; icon: "plus" | "minus"; disabled: boolean; onPress: () => void }) {
   return (
     <Button
       accessibilityLabel={props.label}
+      disabled={props.disabled}
       onPress={props.onPress}
-      style={{
-        height: 48,
-        width: props.wide ? undefined : 48,
-        paddingHorizontal: props.wide ? 22 : 0,
-        borderRadius: 24,
-        flexDirection: "row",
-        gap: 8,
-        alignItems: "center",
-        justifyContent: "center",
-        backgroundColor: "#232833",
-        transitionProperty: "transform, colors",
-        transitionDuration: 140,
-      }}
-      hoverStyle={{ backgroundColor: "#2c3240" }}
-      activeStyle={{ scale: 0.94, backgroundColor: "#343b4b" }}
+      style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", opacity: props.disabled ? 0.35 : 1 }}
+      hoverStyle={{ backgroundColor: "rgba(255,255,255,0.06)" }}
+      activeStyle={{ scale: 0.94, backgroundColor: "rgba(255,255,255,0.12)" }}
       focusVisibleStyle={focusRing()}
     >
-      {props.children}
+      <Icon name={props.icon} size={18} tint={TEXT} />
     </Button>
   );
 }
 
-const TILES: { label: string; format: Format; from: number; to: number }[] = [
-  { label: "Steps today", format: "Plain", from: 800, to: 24_000 },
-  { label: "Against last week", format: "Percent", from: -6_000, to: 14_000 },
-  { label: "Left this month", format: "Currency", from: -400, to: 2_400 },
-];
-const between = (from: number, to: number) => from + Math.random() * (to - from);
+function Line(props: { label: string; value: string }) {
+  return (
+    <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+      <Text style={{ fontSize: 15, color: MUTED }}>{props.label}</Text>
+      <Text style={{ fontSize: 15, color: TEXT, fontVariant: ["tabular-nums"] }}>{props.value}</Text>
+    </View>
+  );
+}
 
 function App() {
   setColorScheme("dark");
-  const format = signal<Format>("Currency");
-  const amount = signal(1284.5);
-  const tiles = [signal(9_482), signal(1_240), signal(812.4)];
-  const step = (way: number) => amount.set(Math.max(-LARGEST, Math.min(LARGEST, amount() + way * FORMATS[format()].step)));
-  const shuffle = () => {
-    // Any size, from a few to hundreds of thousands, and now and then below zero.
-    const size = 10 ** between(0.8, 5.9);
-    amount.set(Math.round(size * (Math.random() < 0.3 ? -1 : 1) * 100) / 100);
-    TILES.forEach((tile, i) => tiles[i].set(between(tile.from, tile.to)));
+  const counts = signal([2, 1, 1]);
+  const placed = signal(false);
+  const count = () => counts().reduce((sum, n) => sum + n, 0);
+  const goods = () => ITEMS.reduce((sum, item, i) => sum + item.price * counts()[i], 0);
+  const delivery = () => (count() === 0 || goods() >= FREE_FROM ? 0 : DELIVERY);
+  const change = (index: number, by: number) => {
+    placed.set(false);
+    counts.set(counts().map((n, i) => (i === index ? Math.min(MOST, Math.max(0, n + by)) : n)));
   };
-  const room = () => Math.min(760, windowSize().width - 32);
-  const tile = () => (room() - 24) / 3;
+  const width = () => Math.min(430, windowSize().width);
   return (
-    <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ padding: 16, alignItems: "center", minHeight: windowSize().height, justifyContent: "center" }}>
+    <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ alignItems: "center", minHeight: windowSize().height }}>
       <Ruler />
-      <View style={{ width: room(), gap: 12 }}>
-        <View style={{ borderRadius: 24, backgroundColor: SURFACE, alignItems: "center", paddingTop: 20, paddingBottom: 28, gap: desktop ? 30 : 38 }}>
-          <View style={{ width: desktop ? undefined : 280 }}>
-            <Segmented options={["Currency", "Percent", "Plain"] as const} value={format()} onChange={(v) => format.set(v)} />
-          </View>
-          <Rolling testID="number" live amount={amount()} format={format()} size={room() >= 600 ? 104 : 68} width={room() - 40} />
-          <View style={{ flexDirection: "row", gap: 12 }}>
-            <Round label="Decrease" onPress={() => step(-1)}>
-              <Icon name="minus" size={20} tint={TEXT} />
-            </Round>
-            <Round label="Shuffle" wide onPress={shuffle}>
-              <Text style={{ fontSize: 15, fontWeight: "600", color: TEXT }}>Shuffle</Text>
-            </Round>
-            <Round label="Increase" onPress={() => step(1)}>
-              <Icon name="plus" size={20} tint={TEXT} />
-            </Round>
-          </View>
+      <View style={{ width: width(), flexGrow: 1, maxHeight: 900, paddingHorizontal: 24, paddingTop: 44, paddingBottom: 28, gap: 28 }}>
+        <View style={{ gap: 4 }}>
+          <Text role="header" style={{ fontSize: 32, fontWeight: "700", color: TEXT }}>Your bag</Text>
+          <Text style={{ fontSize: 15, color: MUTED }}>{count() === 1 ? "1 item" : `${count()} items`}</Text>
         </View>
-        <View style={{ flexDirection: "row", gap: 12 }}>
-          <Each of={TILES}>
+        <View style={{ gap: 24 }}>
+          <Each of={ITEMS}>
             {(item, index) => (
-              <View style={{ width: tile(), borderRadius: 20, backgroundColor: SURFACE, paddingVertical: 14, alignItems: "center", gap: 4 }}>
-                <Rolling amount={tiles[index()]()} format={item().format} size={26} width={tile() - 20} />
-                <Text style={{ fontSize: 12, color: MUTED, numberOfLines: 1 }}>{item().label}</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
+                <Canvas
+                  accessibilityElementsHidden
+                  style={{ width: 84, height: 84, borderRadius: 18, overflow: "hidden", backgroundColor: item().back, opacity: counts()[index()] ? 1 : 0.45 }}
+                  draw={(cx, size) => item().draw(cx, size.width)}
+                />
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={{ fontSize: 16, fontWeight: "600", color: TEXT, numberOfLines: 1 }}>{item().name}</Text>
+                  <Text style={{ fontSize: 13, color: MUTED, numberOfLines: 1 }}>{item().note}</Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginLeft: -13 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center" }}>
+                      <Step label={`One ${item().name} less`} icon="minus" disabled={counts()[index()] === 0} onPress={() => change(index(), -1)} />
+                      <Text accessibilityLabel={`${item().name}: ${counts()[index()]}`} style={{ width: 22, textAlign: "center", fontSize: 16, fontWeight: "600", color: TEXT, fontVariant: ["tabular-nums"] }}>
+                        {String(counts()[index()])}
+                      </Text>
+                      <Step label={`One ${item().name} more`} icon="plus" disabled={counts()[index()] === MOST} onPress={() => change(index(), 1)} />
+                    </View>
+                    <Text style={{ fontSize: 15, color: counts()[index()] ? TEXT : MUTED, fontVariant: ["tabular-nums"] }}>
+                      {counts()[index()] ? money(item().price * counts()[index()]) : "Not included"}
+                    </Text>
+                  </View>
+                </View>
               </View>
             )}
           </Each>
         </View>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 28, rowGap: 12, borderRadius: 24, backgroundColor: SURFACE, padding: 20 }}>
-          <Param label="Speed" value={speed()} onChange={(v) => speed.set(v)} />
-          <Param label="Bounce" value={bounce()} onChange={(v) => bounce.set(v)} />
-          <Param label="Stagger" value={spread()} onChange={(v) => spread.set(v)} />
+        <View style={{ flexGrow: 1 }} />
+        <View style={{ gap: 12, borderTopWidth: 1, borderColor: LINE, paddingTop: 20 }}>
+          <Line label="Items" value={money(goods())} />
+          <Line label={count() && delivery() ? `Delivery, free from $${FREE_FROM}` : "Delivery"} value={delivery() ? money(delivery()) : count() ? "Free" : "–"} />
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
+            <Text style={{ fontSize: 17, fontWeight: "600", color: TEXT }}>Total</Text>
+            <Rolling testID="number" amount={goods() + delivery()} size={44} width={width() - 48 - 60} />
+          </View>
+          <Button
+            testID="checkout"
+            disabled={count() === 0}
+            onPress={() => placed.set(!placed())}
+            style={{ height: 54, marginTop: 8, borderRadius: 27, flexDirection: "row", gap: 8, alignItems: "center", justifyContent: "center", backgroundColor: placed() ? "#2a3a33" : TEXT, opacity: count() ? 1 : 0.4 }}
+            activeStyle={{ scale: 0.97 }}
+            focusVisibleStyle={focusRing()}
+          >
+            <If when={placed()}>
+              <Icon name="check" size={20} tint="#a9dcc0" />
+            </If>
+            <Text style={{ fontSize: 17, fontWeight: "600", color: placed() ? "#a9dcc0" : PAGE }}>{placed() ? "Order placed" : "Check out"}</Text>
+          </Button>
         </View>
       </View>
     </Scroll>

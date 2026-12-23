@@ -93,10 +93,29 @@ def tabs(hand):
         hand.wait(0.95)
 
 
+def player(hand):
+    # Up with the finger, a look at the open player, and down again.
+    hand.move(0.4, 0.95)
+    hand.drag(0.4, 0.15, 0.8)
+    hand.wait(1.3)
+    hand.move(0.5, 0.2)
+    hand.drag(0.5, 0.95, 0.8)
+    hand.move(0.4, 0.95)
+    hand.wait(0.8)
+
+
+def bag(hand):
+    for name, way in (("Oak serving tray", "more"), ("Linen throw", "less"), ("Linen throw", "more"), ("Oak serving tray", "less")):
+        hand.page.get_by_label(f"One {name} {way}").click()
+        hand.wait(1)
+
+
 # What to do with each effect while it is recorded. A scene ends as it began,
 # so the loop has no seam.
 SCENES = {
     "liquid-glass-tabs": tabs,
+    "mini-player": player,
+    "rolling-numbers": bag,
 }
 
 

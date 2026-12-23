@@ -19,6 +19,16 @@ export type StageKind = 'wide' | 'phone';
 /** What an effect is for: `showpiece` to be looked at, `product` a pattern an everyday app needs. */
 export type Use = 'showpiece' | 'product';
 
+export interface Credit {
+  kind: 'inspired' | 'recreated';
+  title: string;
+  creator: string;
+  url: string;
+}
+
+/** The credit's words before its title. */
+export const CREDITED = { inspired: 'Inspired by', recreated: 'Recreated from' };
+
 export type Platform = 'iOS' | 'Android' | 'macOS' | 'Windows' | 'Linux' | 'Web';
 
 export interface Effect {
@@ -38,7 +48,8 @@ export interface Effect {
   /** Where it is useful, in one line. */
   goodFor: string;
   techniques: Technique[];
-  inspiredBy: { name: string; url: string };
+  /** Whose work it goes back to: `recreated` when it is close to it, `inspired` when only the idea is. */
+  credit: Credit;
   /** Platforms the effect has been run and looked at on. */
   platforms: Platform[];
 }
@@ -54,12 +65,14 @@ export const EFFECTS: Effect[] = [
     category: 'Menus & search',
     use: 'product',
     stage: 'phone',
-    height: 380,
-    description: 'A bar of glass that bends what scrolls behind it, with a pill to drag between tabs and a status menu that grows out of the bar.',
-    goodFor: 'Good for the main navigation of media and photo apps.',
+    height: 560,
+    description: 'A bar of dark glass over the page, with a pill to drag between tabs and a status menu that grows out of the bar.',
+    goodFor: 'Good for the main navigation of reading, photo and media apps.',
     techniques: ['Drag', 'Spring', 'Shader'],
-    inspiredBy: {
-      name: 'Liquid Glass tab bar with expanding status menu',
+    credit: {
+      kind: 'recreated',
+      title: 'Liquid Glass tab bar with expanding status menu',
+      creator: 'rit3zh',
       url: 'https://kitesmotion.com/a/liquid-glass-tab-bar-with-expanding-status-menu-930074',
     },
     platforms: ['Web'],
@@ -71,12 +84,14 @@ export const EFFECTS: Effect[] = [
     category: 'Lists & sheets',
     use: 'product',
     stage: 'phone',
-    height: 480,
-    description: 'A small player grows into the full one, and follows the finger back down.',
+    height: 600,
+    description: 'A small player grows into the full one, follows the finger both ways and can be caught on its way.',
     goodFor: 'Good for music, podcasts and calls in progress.',
     techniques: ['Drag', 'Spring', 'Shader'],
-    inspiredBy: {
-      name: 'Mini-player that expands like Apple Music',
+    credit: {
+      kind: 'inspired',
+      title: 'Mini-player that expands like Apple Music',
+      creator: 'Nathan Schroeder',
       url: 'https://kitesmotion.com/a/mini-player-that-expands-like-apple-music-281378',
     },
     platforms: ['Web'],
@@ -87,13 +102,15 @@ export const EFFECTS: Effect[] = [
     demo: 'fx-rolling-numbers',
     category: 'Data',
     use: 'product',
-    stage: 'wide',
-    height: 260,
-    description: 'Each digit rolls to its next value on its own, while signs and separators slide into place.',
-    goodFor: 'Good for balances, counters and live figures.',
+    stage: 'phone',
+    height: 640,
+    description: 'The total of a shopping bag rolls to its next amount, moving only the digits that change.',
+    goodFor: 'Good for totals, balances and prices that people change themselves.',
     techniques: ['Spring', 'Text'],
-    inspiredBy: {
-      name: 'Number flow: digits that roll between values',
+    credit: {
+      kind: 'inspired',
+      title: 'Number flow: digits that roll between values',
+      creator: 'Max Barvian',
       url: 'https://kitesmotion.com/a/number-flow-digits-that-roll-between-values-797515',
     },
     platforms: ['Web'],

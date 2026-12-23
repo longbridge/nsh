@@ -1,7 +1,7 @@
 // The Effects pages as Markdown: `/effects.md`, `/effects/<id>.md` and their
 // place in `llms.txt` and `llms-full.txt`.
 import { demoSource } from './demo.js';
-import type { Effect } from './effects';
+import { CREDITED, type Effect } from './effects';
 import { SITE_URL, url } from './site';
 
 const href = (path: string) => `${SITE_URL}${url(path)}`;
@@ -24,10 +24,11 @@ export function effectMarkdown(effect: Effect): string {
     `description: ${JSON.stringify(effect.description)}`,
     `demo: ${href('play/index.html')}#${effect.demo}`,
   ];
+  const { kind, title, creator, url: source } = effect.credit;
+  const credit = `${CREDITED[kind]} [${title}](${source}) by ${creator}`;
   const facts = [
     `- Techniques: ${effect.techniques.join(', ')}`,
     `- Platforms: ${effect.platforms.join(', ')}`,
-    `- Inspired by [${effect.inspiredBy.name}](${effect.inspiredBy.url})`,
   ];
-  return `---\n${front.join('\n')}\n---\n\n# ${effect.name}\n\n${effect.description} ${effect.goodFor}\n\n${facts.join('\n')}\n\n## Source\n\n\`\`\`tsx\n${demoSource(effect.demo) ?? ''}\n\`\`\`\n`;
+  return `---\n${front.join('\n')}\n---\n\n# ${effect.name}\n\n${credit}\n\n${effect.description} ${effect.goodFor}\n\n${facts.join('\n')}\n\n## Source\n\n\`\`\`tsx\n${demoSource(effect.demo) ?? ''}\n\`\`\`\n`;
 }
