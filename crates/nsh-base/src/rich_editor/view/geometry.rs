@@ -24,8 +24,9 @@ pub(crate) fn slot_id(id: u64) -> u64 {
     id | (1 << 62)
 }
 
-/// The side of the run an input method's composition is drawn as: after
-/// every widget at the caret's position.
+/// The side of the run an input method's composition is drawn as. It is drawn
+/// where its text will be: after the views that stick before the caret's
+/// position, before the others.
 pub(crate) const COMPOSITION_SIDE: i32 = i32::MAX;
 
 /// A stretch of a textblock's content and of its rendered text.
@@ -413,7 +414,8 @@ impl Geometry {
     /// and descender less their own gap, as gpui-kit's input draws 0.85 of
     /// a normal line), centred in the line, rather than the whole line box
     /// [`Self::caret_rect`] gives. While an input method composes at
-    /// `pos`, after the composed text, as a native text view draws it.
+    /// `pos`, after the composed text and on its line, as a native text
+    /// view draws it: where the next character wraps, not at that one.
     pub(crate) fn caret_glyph_rect(
         &self,
         pos: usize,
@@ -421,10 +423,10 @@ impl Geometry {
     ) -> Option<Bounds<Points>> {
         let id = self.text_at(pos)?;
         let (origin, geo) = self.text_box(id)?;
-        let t = geo
-            .map
-            .past_composition(pos - self.start(geo))
-            .unwrap_or_else(|| self.text_offset(geo, pos));
+        let (t, affinity) = match geo.map.past_composition(pos - self.start(geo)) {
+            Some(t) => (t, Affinity::Upstream),
+            None => (self.text_offset(geo, pos), affinity),
+        };
         let b = text_caret_rect(origin, geo, t, affinity);
         let Some(line) = line_of(&geo.lines, t, affinity).map(|i| &geo.lines[i]) else {
             return Some(b);

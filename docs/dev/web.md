@@ -568,6 +568,11 @@ The browser calls the glue's closures outside any `nsh_*` call (a WebSocket mess
 the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `request_pump` import, which
 `Player.requestPump` coalesces into one `nsh_pump`.
 
+The app's own timers and promises are the browser's too: nothing pumps after one. So whatever `web/browser/` calls that
+queues work for the core asks for a pump itself, with the `wake` its module is given (`requestPump`). A write without it
+shows at the engine's next deadline or the next input. `browser-check.py` (`idle-writes`) writes from a timer while the
+engine has nothing due.
+
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
@@ -714,6 +719,8 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   After a batch every bound value goes out, so what it inserted (again) gets its values; on a frame, a gesture or a
   scroll only the values that changed since they last went (`UiAnimation::outputs`), so values that hold still cost a
   frame nothing however many views hold them.
+  A motion handed to the compositor covers the inline values, so whatever changes what it shows (an animation
+  replacing it on the same value, a value or an offset set) has to take it back in the same batch.
 - **Without frames** (a hidden tab, and often an iframe out of view: browsers run no `requestAnimationFrame` there),
   what an animation ends still happens on time, as on macOS (`Surface::keep_deadline`). After each call into the
   engine that asked for a frame, `Player.keepDeadline` asks `nsh_deadline` (through `Player.call`, so a query reached from inside another engine call waits for it) when the graph next has an animation that

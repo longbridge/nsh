@@ -796,7 +796,8 @@ whenever the window is shown.
 The `capture` attribute calls `SetWindowDisplayAffinity` with
 `WDA_EXCLUDEFROMCAPTURE` (`false`) or `WDA_NONE`; a window opening with the
 default makes no call. Before Windows 10 2004 the call fails, which is logged at
-debug level, and the window stays in captures.
+debug level, and the window stays in captures. The popups of the window's
+overlays (`popup.rs`) take its affinity as they open and as it changes.
 
 ### Windows
 

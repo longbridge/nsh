@@ -1086,6 +1086,72 @@ test("view and field ARIA write only changed attributes", () => {
   assert.deepEqual(field.writes, []);
 });
 
+/** What a view says of `aria-pressed` and `aria-selected` as its props change. */
+function pressedAndSelected(own = {}) {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+    ...own,
+  };
+  return (props) => {
+    el._props = props;
+    player.updateAria(el);
+    return [attrs.get("aria-pressed") ?? null, attrs.get("aria-selected") ?? null];
+  };
+}
+
+test("a selected button is aria-pressed, and says it is not once it has been", () => {
+  // Every role that is ARIA's button, and a pressable view, a button without one.
+  for (const [role, own] of [["button"], ["togglebutton"], ["imagebutton"], ["keyboardkey"], ["none", { _button: true }]]) {
+    const aria = pressedAndSelected(own);
+    assert.deepEqual(aria({ role }), [null, null], `${role}: never selected, no toggle button`);
+    assert.deepEqual(aria({ role, selected: true }), ["true", null], role);
+    assert.deepEqual(aria({ role }), ["false", null], role);
+    assert.deepEqual(aria({ role, selected: true }), ["true", null], role);
+    // What the app says of `pressed` wins.
+    assert.deepEqual(aria({ role, selected: true, pressed: "false" }), ["false", null], role);
+    assert.deepEqual(aria({ role, pressed: "mixed" }), ["mixed", null], role);
+  }
+});
+
+test("a role that can be selected keeps aria-selected", () => {
+  for (const role of ["tab", "option", "row", "cell", "columnheader", "treeitem", "radio", "link", "none"]) {
+    const aria = pressedAndSelected();
+    assert.deepEqual(aria({ role, selected: true }), [null, "true"], role);
+    assert.deepEqual(aria({ role }), [null, null], role);
+  }
+  // A view that is a button no more is no toggle button when it is one again.
+  const aria = pressedAndSelected();
+  assert.deepEqual(aria({ role: "button", selected: true }), ["true", null]);
+  assert.deepEqual(aria({ role: "tab", selected: true }), [null, "true"]);
+  assert.deepEqual(aria({ role: "button" }), [null, null]);
+});
+
+test("a pagination's page is the current one, no toggle button", () => {
+  const aria = pressedAndSelected();
+  assert.deepEqual(aria({ role: "button", selected: true, current: "page" }), [null, null]);
+  assert.deepEqual(aria({ role: "button" }), [null, null]);
+});
+
+test("a button that opens something is selected while that is open, no toggle button", () => {
+  // A popup's trigger, with and without `expanded`, and a disclosure.
+  for (const [shut, open] of [
+    [{ hasPopup: true, expanded: false }, { hasPopup: true, expanded: true }],
+    [{ hasPopup: true }, { hasPopup: true }],
+    [{ expanded: false }, { expanded: true }],
+  ]) {
+    const aria = pressedAndSelected();
+    assert.deepEqual(aria({ role: "button", ...shut }), [null, null]);
+    assert.deepEqual(aria({ role: "button", ...open, selected: true }), [null, null]);
+    assert.deepEqual(aria({ role: "button", ...shut }), [null, null]);
+    const pressed = { role: "button", ...open, selected: true, pressed: "true" };
+    assert.deepEqual(aria(pressed), ["true", null], "the app says so");
+  }
+});
+
 test("an invalid view is aria-invalid, and so is the field of an input", () => {
   const { player } = fakePlayer();
   const element = () => {
@@ -4583,6 +4649,8 @@ function shaderPlayer({ gl = { isContextLost: () => false }, program = () => ({}
     shaderDirty() {},
     pictureCanvas: () => ({ canvas: {}, cx: {} }),
     paintHost() {},
+    watchPaint() {},
+    turned: () => false,
     zoomOf: () => 1,
     shaderGl: () => gl,
     shaderProgram: (_gl, layer) => program(layer),
@@ -5203,11 +5271,12 @@ test("a touch on a zoomable view stops the pan glide it lands on, ending its mom
     player.drive(view, 1);
     player.glide(view, 0, -2000);
     assert.equal(pending(), 1, "the glide's frame");
+    assert.equal(player.frameSteps.size, 1);
     player.pointerDown({
       pointerId: 1, pointerType: "touch", button: 0, isPrimary: true,
       clientX: 10, clientY: 10, target: view, preventDefault() {},
     });
-    assert.equal(pending(), 0, "the touch stops the glide's frame");
+    assert.equal(player.frameSteps.size, 0, "the touch stops the glide's frame");
     const top = view.scrollTop;
     frame(performance.now() + 16);
     assert.equal(view.scrollTop, top, "the content does not move on under the finger");
@@ -5534,6 +5603,229 @@ test("frameRate limits only time-driven shader frames", () => {
   } finally {
     [globalThis.requestAnimationFrame, globalThis.devicePixelRatio] = saved;
   }
+});
+
+/**
+ * Runs `f` with a player whose shaders draw: `mount(role, animated)` adds a
+ * view with one animated uniform, `drawn` lists each draw as `[view, uniform]`,
+ * `frames` the animation frames asked for, and `run(t)` runs those asked for
+ * before `t`, to the end of their microtasks.
+ */
+async function withShaderFrames(f) {
+  const { gl } = sizedGl();
+  const { player } = shaderPlayer({ gl, program: drawingProgram });
+  delete player.shaderDirty;
+  player.size = [200, 100];
+  const drawn = [];
+  const { drawShader } = player;
+  player.drawShader = function (el, t) {
+    drawn.push([el, new Float32Array(el._shader.words.buffer)[0]]);
+    return drawShader.call(this, el, t);
+  };
+  const mount = (role = 0, animated = false) => {
+    const el = sizedView(100, 50, role);
+    Object.assign(el, { classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, getBoundingClientRect() {} });
+    Object.assign(el._shader, { dirty: false, fresh: [], words: new Uint32Array(1) });
+    Object.assign(el._shader.layer, { animated, slots: [[0, 0]] });
+    player.shaderViews.add(el);
+    return el;
+  };
+  let frames = [];
+  const saved = [globalThis.requestAnimationFrame, globalThis.devicePixelRatio];
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.devicePixelRatio = 1;
+  const run = async (t) => {
+    const due = frames;
+    frames = [];
+    for (const callback of due) callback(t);
+    await task();
+  };
+  try {
+    await f({ player, mount, drawn, run, asked: () => frames.length });
+  } finally {
+    [globalThis.requestAnimationFrame, globalThis.devicePixelRatio] = saved;
+  }
+}
+
+test("a shader draws what the engine's frame writes in that frame, once", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const still = mount();
+    let value = 0;
+    // A spring: it moves a uniform twice in a batch, and wants more frames.
+    player.wasm.nsh_frame = () => {
+      player.shaderSlot(still, 0, value + 0.5);
+      player.shaderSlot(still, 0, ++value);
+      if (value < 3) player.requestFrame();
+      return -1;
+    };
+    player.requestFrame();
+    for (let i = 1; i <= 3; i++) {
+      await run(i * 16);
+      assert.deepEqual(drawn.splice(0), [[still, i]], `frame ${i}`);
+    }
+    assert.equal(asked(), 0, "nothing asks for a frame at rest");
+  });
+});
+
+test("a shader that runs all the time draws once a frame, after the engine", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const runs = mount(0, true);
+    let value = 0;
+    player.wasm.nsh_frame = () => {
+      player.shaderSlot(runs, 0, ++value);
+      if (value < 3) player.requestFrame();
+      return -1;
+    };
+    // The shader asked for its frame before the animation starts.
+    player.shaderDirty(runs);
+    await run(0);
+    drawn.length = 0;
+    player.requestFrame();
+    for (let i = 1; i <= 5; i++) await run(i * 16);
+    assert.deepEqual(drawn.map(([, v]) => v), [1, 2, 3, 3, 3]);
+  });
+});
+
+test("what a view's observer marks after the engine's frame draws in that frame", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const effect = mount();
+    player.wasm.nsh_frame = () => {
+      // As a `MutationObserver` runs, once the callback is over.
+      queueMicrotask(() => player.shaderDirty(effect));
+      return -1;
+    };
+    player.requestFrame();
+    await run(16);
+    assert.equal(drawn.length, 1);
+    assert.equal(asked(), 0);
+  });
+});
+
+test("the player's own motions step before the engine and the shaders, whichever asked first", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const view = mount();
+    const order = [];
+    player.wasm.nsh_frame = () => (order.push("engine"), -1);
+    player.requestFrame();
+    const el = { scrollLeft: 0, scrollTop: 0 };
+    const step = () => {
+      order.push("step");
+      player.shaderSlot(view, 0, 7);
+      if (order.length < 4) player.askStep(el, step);
+    };
+    player.askStep(el, step);
+    player.dropStep(player.askStep(el, () => order.push("dropped")));
+    await run(16);
+    assert.deepEqual(order, ["step", "engine"]);
+    assert.deepEqual(drawn.splice(0), [[view, 7]], "drawn in the frame, once");
+    assert.equal(asked(), 1, "a step asked for in a frame runs in the next");
+    await run(32);
+    await run(48);
+    assert.deepEqual(order, ["step", "engine", "step", "step"], "without the engine");
+    assert.equal(asked(), 0, "nothing asks for a frame at rest");
+  });
+});
+
+test("a motion's offsets are read only where a shader may show them", async () => {
+  await withShaderFrames(async ({ player, mount, run }) => {
+    let reads = 0;
+    const el = { get scrollLeft() { return reads++, 0; }, get scrollTop() { return reads++, 0; } };
+    player.askStep(el, () => {});
+    await run(16);
+    assert.equal(reads, 0, "reading them may lay the page out");
+    mount();
+    player.askStep(el, () => {});
+    await run(32);
+    assert.equal(reads, 4);
+  });
+});
+
+test("a motion that throws leaves the others, the engine and the shaders their frame", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const view = mount();
+    const ran = [];
+    player.wasm.nsh_frame = () => (ran.push("engine"), -1);
+    player.requestFrame();
+    player.askStep({}, () => { throw new Error("moved wrong"); });
+    player.askStep({}, () => { ran.push("other"); player.shaderSlot(view, 0, 1); });
+    await assert.rejects(run(16), /moved wrong/);
+    await task();
+    assert.deepEqual(ran, ["other", "engine"]);
+    assert.equal(drawn.length, 1);
+    player.askStep({}, () => ran.push("later"));
+    await run(32);
+    assert.equal(ran.at(-1), "later");
+  });
+});
+
+test("an app's motions stop with it", async () => {
+  await withShaderFrames(async ({ player, run }) => {
+    let steps = 0;
+    const el = {};
+    const step = () => {
+      steps++;
+      player.askStep(el, step);
+    };
+    player.askStep(el, step);
+    await run(16);
+    player.stop();
+    await run(32);
+    assert.equal(steps, 1, "none of its steps reaches the next app");
+  });
+});
+
+test("a shader changed outside a frame waits for the next one", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const view = mount();
+    // Pointer moves: several between two frames.
+    for (const v of [1, 2, 3]) player.shaderSlot(view, 0, v);
+    await task();
+    assert.deepEqual(drawn, []);
+    assert.equal(asked(), 1);
+    await run(16);
+    assert.deepEqual(drawn, [[view, 3]]);
+    // One out of sight draws nothing, and asks for nothing more.
+    view._shaderVisible = false;
+    player.shaderSlot(view, 0, 4);
+    await run(32);
+    assert.equal(drawn.length, 1);
+    assert.equal(asked(), 0);
+  });
+});
+
+test("a transition the engine's frame starts draws its first frame once", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const change = mount(2);
+    player.view = () => change;
+    player.paintInputs = (el) => (el._shader.stale = 0);
+    player.wasm.nsh_frame = () => {
+      player.op_sht(["sht", 1, 1e6]);
+      return -1;
+    };
+    player.requestFrame();
+    await run(16);
+    assert.equal(drawn.length, 1, "in the frame it starts");
+    await run(32);
+    assert.equal(drawn.length, 2, "and it goes on in the next");
+  });
+});
+
+test("an app that stops leaves the frame its shaders asked for", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const view = mount();
+    let stepped = 0;
+    player.wasm.nsh_frame = () => (stepped++, -1);
+    player.requestFrame();
+    player.shaderDirty(view);
+    // What `stop` does with the engine's.
+    player.frame = false;
+    await run(16);
+    assert.equal(stepped, 0);
+    assert.equal(drawn.length, 1);
+    player.shaderDirty(view);
+    await run(32);
+    assert.equal(drawn.length, 2, "later changes still draw");
+  });
 });
 
 test("a screen effect over an animated shader asks for one shader frame at a time", () => {
@@ -5898,6 +6190,8 @@ test("a backdrop that meets another shader drawing this frame paints its own", (
   player.paintHost = () => {
     paints += 1;
   };
+  player.watchPaint = () => {};
+  player.turned = () => false;
   const savedRatio = globalThis.devicePixelRatio;
   globalThis.devicePixelRatio = 1;
   try {
