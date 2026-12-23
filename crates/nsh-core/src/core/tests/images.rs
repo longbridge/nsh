@@ -1622,3 +1622,222 @@ fn canvas_animated_values_past_the_slots_do_not_alias() {
     );
     assert_eq!(drawing.ops.len(), SLOTS + 6);
 }
+
+/// The sizes of a box styled `hug` in a view 300 × 200, and of what it
+/// holds: a 40 × 30 image styled `image`, in `depth` plain views, after a
+/// box as wide as `beside`.
+fn image_in_box(
+    hug: &[(&str, StyleValue)],
+    image: &[(&str, StyleValue)],
+    depth: u32,
+    beside: Option<f32>,
+) -> [Size<Points>; 2] {
+    let mut c = core();
+    let view = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let number = StyleValue::Number;
+    let mut ops = vec![
+        view(2),
+        style_op(2, &[("width", number(300.0)), ("height", number(200.0))]),
+        insert(ROOT_ID, 2),
+        view(3),
+        style_op(3, hug),
+        insert(2, 3),
+    ];
+    let mut parent = 3;
+    for id in 10..10 + depth {
+        ops.extend([view(id), insert(parent, id)]);
+        parent = id;
+    }
+    if let Some(width) = beside {
+        ops.extend([
+            view(4),
+            style_op(4, &[("width", number(width)), ("height", number(10.0))]),
+            insert(parent, 4),
+        ]);
+    }
+    ops.extend([
+        Op::Create {
+            id: 5,
+            tag: Tag::Image,
+        },
+        style_op(5, image),
+        Op::SetProp {
+            id: 5,
+            prop: Prop::Source(Some(ImageSource {
+                uri: "asset:/logo.png".into(),
+                size: Some(size_pt(40.0, 30.0)),
+                scales: ImageScales::NONE,
+                data: None,
+            })),
+        },
+        insert(parent, 5),
+    ]);
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    [3, 5].map(|id| frame_of(&batch, id).unwrap().size)
+}
+
+/// An image without a size keeps its natural one in a box sized by its
+/// content, as in a browser (the sizes are Chrome's): a column asked for its
+/// height in all of the space offered, and that height made the image and
+/// the boxes around it as wide as the space.
+#[test]
+fn a_box_sized_by_its_content_keeps_its_image_at_its_natural_size() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let start = ("alignSelf", text("flex-start"));
+    let absolute = ("position", text("absolute"));
+    let grow = ("flexGrow", number(1.0));
+    let cases: [(&[_], &[_], u32, Option<f32>, _, _); 14] = [
+        (&[start], &[], 0, None, (40.0, 30.0), (40.0, 30.0)),
+        (&[start], &[], 3, None, (40.0, 30.0), (40.0, 30.0)),
+        (&[absolute], &[], 0, None, (40.0, 30.0), (40.0, 30.0)),
+        (
+            &[("alignSelf", text("center"))],
+            &[],
+            1,
+            None,
+            (40.0, 30.0),
+            (40.0, 30.0),
+        ),
+        (
+            &[start, ("direction", text("rtl"))],
+            &[],
+            0,
+            None,
+            (40.0, 30.0),
+            (40.0, 30.0),
+        ),
+        (
+            &[start, ("padding", number(10.0))],
+            &[],
+            0,
+            None,
+            (60.0, 50.0),
+            (40.0, 30.0),
+        ),
+        (
+            &[start],
+            &[("padding", number(5.0))],
+            0,
+            None,
+            (50.0, 40.0),
+            (50.0, 40.0),
+        ),
+        (
+            &[start],
+            &[("maxWidth", number(20.0))],
+            0,
+            None,
+            (20.0, 15.0),
+            (20.0, 15.0),
+        ),
+        (
+            &[start],
+            &[("maxWidth", text("100%"))],
+            1,
+            None,
+            (40.0, 30.0),
+            (40.0, 30.0),
+        ),
+        (
+            &[start],
+            &[("maxHeight", number(15.0))],
+            0,
+            None,
+            (20.0, 15.0),
+            (20.0, 15.0),
+        ),
+        (
+            &[start],
+            &[("aspectRatio", number(2.0))],
+            0,
+            None,
+            (40.0, 20.0),
+            (40.0, 20.0),
+        ),
+        // Stretched, it is as wide as the box a wider item makes, and as
+        // tall as its proportions make it there.
+        (&[start], &[], 0, Some(120.0), (120.0, 100.0), (120.0, 90.0)),
+        (&[start], &[], 2, Some(120.0), (120.0, 100.0), (120.0, 90.0)),
+        (
+            &[start, ("minWidth", number(80.0))],
+            &[grow],
+            1,
+            None,
+            (80.0, 60.0),
+            (80.0, 60.0),
+        ),
+    ];
+    for (hug, image, depth, beside, outer, inner) in cases {
+        assert_eq!(
+            image_in_box(hug, image, depth, beside),
+            [size_pt(outer.0, outer.1), size_pt(inner.0, inner.1)],
+            "an image {image:?} in {hug:?}, {depth} views deep, beside {beside:?}"
+        );
+    }
+    // Without a box sized by its content, a column stretches it as before.
+    let [_, image] = image_in_box(&[], &[], 0, None);
+    assert_eq!(image, size_pt(300.0, 225.0));
+}
+
+/// An image shown, hidden or given another natural size in a box sized by
+/// its content lays out as in a new tree.
+#[test]
+fn a_box_sized_by_its_content_follows_its_image() {
+    let mut c = core();
+    let view = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let source = |w, h| Op::SetProp {
+        id: 5,
+        prop: Prop::Source(Some(ImageSource {
+            uri: "asset:/logo.png".into(),
+            size: Some(size_pt(w, h)),
+            scales: ImageScales::NONE,
+            data: None,
+        })),
+    };
+    apply(
+        &mut c,
+        vec![
+            view(2),
+            style_op(2, &[("width", StyleValue::Number(300.0))]),
+            insert(ROOT_ID, 2),
+            view(3),
+            style_op(3, &[("alignSelf", StyleValue::Str("flex-start"))]),
+            insert(2, 3),
+            view(4),
+            insert(3, 4),
+            Op::Create {
+                id: 5,
+                tag: Tag::Image,
+            },
+            source(40.0, 30.0),
+            insert(4, 5),
+        ],
+    );
+    let size = |c: &mut Core<_>| frame_of(&c.commit().unwrap(), 3).unwrap().size;
+    assert_eq!(size(&mut c), size_pt(40.0, 30.0));
+    apply(&mut c, vec![source(60.0, 20.0)]);
+    assert_eq!(size(&mut c), size_pt(60.0, 20.0));
+    apply(
+        &mut c,
+        vec![style_op(5, &[("display", StyleValue::Str("none"))])],
+    );
+    assert_eq!(size(&mut c), size_pt(0.0, 0.0));
+    apply(&mut c, vec![style_op(5, &[])]);
+    assert_eq!(size(&mut c), size_pt(60.0, 20.0));
+    apply(
+        &mut c,
+        vec![style_op(5, &[("width", StyleValue::Number(30.0))])],
+    );
+    assert_eq!(size(&mut c), size_pt(30.0, 10.0));
+}
