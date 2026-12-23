@@ -1785,6 +1785,105 @@ fn a_box_sized_by_its_content_keeps_its_image_at_its_natural_size() {
     assert_eq!(image, size_pt(300.0, 225.0));
 }
 
+/// An image that takes a percentage of its box's height is as wide as its
+/// proportions make it there, and so is the box (the sizes are Chrome's):
+/// the box's width was worked out without its known height, and the image
+/// filled the space.
+#[test]
+fn a_box_of_known_height_is_as_wide_as_its_image_there() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let center = [("alignItems", text("center"))];
+    let row = [
+        ("flexDirection", text("row")),
+        ("alignItems", text("flex-start")),
+    ];
+    let height = ("height", number(40.0));
+    let most = [("maxHeight", text("100%"))];
+    let cases: [(&[_], &[_], &[_], bool, _, _); 7] = [
+        (&center, &[height], &most, false, (80.0, 40.0), (80.0, 40.0)),
+        (
+            &center,
+            &[height, ("padding", number(5.0))],
+            &most,
+            false,
+            (70.0, 40.0),
+            (60.0, 30.0),
+        ),
+        (
+            &center,
+            &[("maxHeight", number(40.0))],
+            &most,
+            false,
+            (80.0, 40.0),
+            (80.0, 40.0),
+        ),
+        (
+            &center,
+            &[height, ("position", text("absolute"))],
+            &most,
+            false,
+            (80.0, 40.0),
+            (80.0, 40.0),
+        ),
+        (&row, &[height], &most, false, (80.0, 40.0), (80.0, 40.0)),
+        (&center, &[height], &most, true, (80.0, 40.0), (80.0, 40.0)),
+        (
+            &center,
+            &[height],
+            &[("maxHeight", text("50%"))],
+            false,
+            (40.0, 40.0),
+            (40.0, 20.0),
+        ),
+    ];
+    for (outer, hug, image, beside, box_size, image_size) in cases {
+        let mut c = core();
+        let mut outer = outer.to_vec();
+        outer.extend([("width", number(300.0)), ("height", number(200.0))]);
+        let mut ops = Vec::new();
+        // The box holds a 400 x 200 image, after a plain one with `beside`.
+        for (id, parent, style, natural) in [
+            (2, ROOT_ID, &outer[..], None),
+            (3, 2, hug, None),
+            (4, 3, &[], Some(size_pt(40.0, 30.0))),
+            (5, 3, image, Some(size_pt(400.0, 200.0))),
+        ] {
+            if id == 4 && !beside {
+                continue;
+            }
+            let tag = natural.map_or(Tag::View, |_| Tag::Image);
+            ops.extend([Op::Create { id, tag }, style_op(id, style)]);
+            if natural.is_some() {
+                let source = ImageSource {
+                    uri: "asset:/photo.png".into(),
+                    size: natural,
+                    scales: ImageScales::NONE,
+                    data: None,
+                };
+                ops.push(Op::SetProp {
+                    id,
+                    prop: Prop::Source(Some(source)),
+                });
+            }
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            [3, 5].map(|id| frame_of(&batch, id).unwrap().size),
+            [
+                size_pt(box_size.0, box_size.1),
+                size_pt(image_size.0, image_size.1)
+            ],
+            "an image {image:?} in {hug:?} in {outer:?}, beside another: {beside}"
+        );
+    }
+}
+
 /// An image shown, hidden or given another natural size in a box sized by
 /// its content lays out as in a new tree.
 #[test]

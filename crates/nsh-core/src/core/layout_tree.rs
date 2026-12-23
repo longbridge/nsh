@@ -58,6 +58,7 @@
 use std::{
     cell::Cell,
     hash::{Hash, Hasher},
+    num::NonZeroU8,
     rc::Rc,
 };
 
@@ -142,9 +143,9 @@ struct LayoutNode<C> {
     /// Detached children wait in [`Self::children`] until compacted in one
     /// pass ([`LayoutTree::flush_detached`]).
     detached_children: bool,
-    /// Whether an image is in it ([`View::holds_image`]), once asked since
-    /// its cache was last cleared.
-    holds_image: Cell<Option<bool>>,
+    /// The images in it ([`View::images_in`]), once asked since its cache
+    /// was last cleared.
+    images: Cell<Option<Images>>,
     /// A leaf's answers to the inputs the layout asked of it since its
     /// cache was last cleared, each once: what the layouts above it were
     /// computed from. `None` once there were more than [`MEASURED`] to keep.
@@ -195,7 +196,7 @@ impl<C> LayoutNode<C> {
             boxed: false,
             aligned: Aligned::Edges,
             detached_children: false,
-            holds_image: Cell::new(None),
+            images: Cell::new(None),
             measured: Some(Vec::new()),
         }
     }
@@ -220,7 +221,7 @@ impl<C> LayoutNode<C> {
         // `None` (tracking given up) tracks again; a kept buffer keeps its
         // capacity.
         self.measured.get_or_insert_with(Vec::new).clear();
-        self.holds_image.set(None);
+        self.images.set(None);
     }
 }
 
@@ -1579,9 +1580,13 @@ where
     // then, not from a height they grow or shrink to.
     if vertical && inputs.known_dimensions.width.is_none() {
         let space = inputs.available_space.width.into_option();
-        let image = view.holds_image(node);
+        let images = view.images_in(node);
+        let image = images.natural();
         if inputs.axis == RequestedAxis::Horizontal {
+            // An image that takes a percentage of the height has its width
+            // from it.
             if image
+                && !images.read_height()
                 && n.style.aspect_ratio.is_none()
                 && inputs.known_dimensions.height.take().is_some()
             {
@@ -1660,6 +1665,32 @@ where
         }
     }
     compute_flexbox_layout(view, node, inputs)
+}
+
+/// What the images in a node do to its width ([`View::images_in`]), in one
+/// byte of the node.
+#[derive(Clone, Copy)]
+struct Images(NonZeroU8);
+
+impl Images {
+    const NONE: Self = Self(NonZeroU8::MIN);
+
+    fn new(natural: bool, read_height: bool) -> Self {
+        Self(Self::NONE.0 | (u8::from(natural) << 1) | (u8::from(read_height) << 2))
+    }
+
+    /// Whether one gives it its natural size: not one whose `width` or
+    /// `height` is a percentage. Applied to the width it gives the boxes
+    /// around it, that would narrow them again.
+    fn natural(self) -> bool {
+        self.0.get() & 2 != 0
+    }
+
+    /// Whether one takes a percentage of its parent's height, and its width
+    /// from it.
+    fn read_height(self) -> bool {
+        self.0.get() & 4 != 0
+    }
 }
 
 /// Whether `style` lays its items out in a column.
@@ -1995,7 +2026,7 @@ where
             && inputs.axis == RequestedAxis::Vertical
             && inputs.known_dimensions.height.is_none()
             && inputs.parent_size.width.is_none()
-            && self.holds_image(node)
+            && self.images_in(node).natural()
             && self.tree.layout_parent(node).is_some_and(|parent| {
                 let style = &self.node(parent).style;
                 style.display == Display::Flex && is_column(style)
@@ -2010,31 +2041,31 @@ where
         inputs
     }
 
-    /// Whether `node`'s width may come from an image's natural size: it is
-    /// an image, or has one in it, and no width in points is on the way. Not
-    /// one whose `width` or `height` is a percentage: applied to the width
-    /// it gives the boxes around it, it would narrow them again.
-    fn holds_image(&self, node: NodeId) -> bool {
+    /// The images `node`'s width may come from: itself, or those in it with
+    /// no width in points on the way.
+    fn images_in(&self, node: NodeId) -> Images {
         let n = self.node(node);
         let size = n.style.size;
         if self.tree.grid().is_some()
             || n.style.display == Display::None
             || size.width.into_raw().tag() == taffy::CompactLength::LENGTH_TAG
         {
-            return false;
+            return Images::NONE;
         }
-        if let Some(holds) = n.holds_image.get() {
-            return holds;
+        if let Some(images) = n.images.get() {
+            return images;
         }
-        let holds = if n.context.as_deref().is_some_and(self.tree.replaced) {
-            !is_percent(size.width.into_raw()) && !is_percent(size.height.into_raw())
+        let images = if n.context.as_deref().is_some_and(self.tree.replaced) {
+            let percent = is_percent(size.width.into_raw()) || is_percent(size.height.into_raw());
+            Images::new(!percent, n.reads_parent.height)
         } else {
-            self.child_ids(node).any(|child| {
-                !self.node(child).style.position.is_out_of_flow() && self.holds_image(child)
-            })
+            self.child_ids(node)
+                .filter(|&child| !self.node(child).style.position.is_out_of_flow())
+                .map(|child| self.images_in(child))
+                .fold(Images::NONE, |a, b| Images(a.0 | b.0))
         };
-        n.holds_image.set(Some(holds));
-        holds
+        n.images.set(Some(images));
+        images
     }
 
     /// Measures the leaf `node` with `inputs` (with no style of its own
