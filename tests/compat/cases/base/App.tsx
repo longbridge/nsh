@@ -122,6 +122,7 @@ import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
 import BaseMenuPresentation from "./base-menu-presentation";
 import BaseDropdownPresentation from "./base-dropdown-presentation";
+import BaseDropdownHeader from "./base-dropdown-header";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -242,6 +243,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-field-described-by": BaseFieldDescribedBy,
   "base-menu-presentation": BaseMenuPresentation,
   "base-dropdown-presentation": BaseDropdownPresentation,
+  "base-dropdown-header": BaseDropdownHeader,
 };
 const shown = signal("");
 

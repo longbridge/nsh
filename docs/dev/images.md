@@ -243,9 +243,13 @@
   orientation, and re-encoded with `BitmapFactory` (power-of-two sampling), an orientation `Matrix` and
   `Bitmap.compress`; `Native.picked` hands them over. Web: an `<input type=file>` (`cancel` answers empty), scaled
   with `createImageBitmap` (`imageOrientation: "from-image"`) and an `OffscreenCanvas`; `nsh_picked_file` /
-  `nsh_picked` hand the bytes over. Windows (`IFileOpenDialog` on a thread of its own), Linux (`gtk::FileDialog`) and
-  GPUI (`prompt_for_paths`) read the files as they are (`nsh_core::picker::read_files`), offering only the formats
-  `dialog_extensions` lists for the request (with `Compatible`: the four that stay as they are); they scale nothing.
+  `nsh_picked` hand the bytes over. Windows: `IFileOpenDialog` on a thread of its own, and WIC preparation through
+  `nsh_core::picker::prepare_image` (`picker.rs`: EXIF orientation with rotated sources cached before flipping,
+  scaling with `IWICBitmapScaler` before rotation, PNG and `ImageQuality` JPEG encoding, alpha composited over white
+  for JPEG, preserving RGB ICC color profiles, with an `image`-crate fallback for GIF logical canvases and WebP when
+  no WIC codec is installed). Linux (`gtk::FileDialog`) and GPUI (`prompt_for_paths`)
+  read the files as they are (`nsh_core::picker::read_files`), offering only the formats `dialog_extensions` lists for
+  the request (with `Compatible`: the four that stay as they are); they scale nothing.
   Every backend answers once with the root `Pick` event, `EventPayload::Picked { id, files }`, the bytes in
   `ImageData` (no base64 anywhere); the core cuts the list to the limit and fills in sizes, types and file extensions
   from the bytes (`PickedFile::fill_in`, `imagesize`), and `nsh-js` makes each a `File` over a `Blob` sharing those

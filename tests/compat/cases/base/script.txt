@@ -844,7 +844,6 @@ covers [props] TextView.renderImage
 covers [events] TextView.onLinkPress
 covers [events] TextView.onCodeBlockAction
 covers [events] TextView.onImagePress
-covers [props] TextView.contextMenu
 # base-selectable-view
 tap id:case-base-selectable-view
 # One area around a text, a TextView, a label kept out and an inner
@@ -856,6 +855,7 @@ expect Area label
 expect Inner text
 expect Own selection
 expect Outside text
+expect App menu text
 prop id:area selectableView true
 prop id:inner selectableView true
 prop id:own selectableView true
@@ -894,6 +894,7 @@ event id:own onSelectionChange text=
 expect Own read: nothing
 expect Area selected: nothing
 covers [events] onSelectionChange
+covers [props] contextMenu
 # base-popups
 tap id:case-base-popups
 # Shown at first: a controlled popover, one with `defaultOpen`, a tooltip
@@ -6387,6 +6388,33 @@ expect DpDateHeader
 frame parent:parent:text:DpDateHeader 20 167 120 100
 tap id:dp-date
 absent DpDateHeader
+# base-dropdown-header
+tap id:case-base-dropdown-header
+absent DhPickFood
+# The select's sheet, from its top: the header, the search field, the rows.
+tap id:dh-select
+expect DhPickFood
+frame id:dh-select-header 0 0 390 24
+frame id:dh-search 0 24 390 26
+frame scroll:label:DhApple 0 50 390 30
+# A choice closes both.
+tap text:DhApple
+absent DhPickFood
+# It is there again at the next opening.
+tap id:dh-select
+expect DhPickFood
+tap text:DhApple
+absent DhPickFood
+# The combobox's sheet: the header, the rows, the footer.
+tap id:dh-combobox
+expect DhPickTag
+frame id:dh-combobox-header 0 0 390 24
+frame scroll:label:DhRust 0 24 390 30
+frame parent:parent:id:dh-combobox-footer 0 54 390 20
+tap text:DhRust
+absent DhPickTag
+covers [props] Select.header
+covers [props] Combobox.header
 # base-text-view-search
 tap id:case-base-text-view-search
 # The plain text the ranges are of: the filler paragraph (40 times 34

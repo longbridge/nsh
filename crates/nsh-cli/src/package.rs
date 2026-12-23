@@ -3073,6 +3073,60 @@ fn package_android(
     Ok(())
 }
 
+/// Whether a Linux app may make a web view, so its Debian and RPM packages
+/// depend on WebKitGTK. Any of these says so, as a dependency too many only
+/// installs more and one missed breaks the view:
+///
+/// - What its package is built by: the bundle, the app's own Rust code and
+///   `nsh.json`'s `features` ([`crate::native_features::choose`]).
+/// - Its `nsh.json` grants web views (`granted`): an update over the air may
+///   bring the first one.
+/// - The runner of an app with Rust code opens WebKitGTK: a crate it uses
+///   turned `webview` on. The prebuilt runner always can and says nothing
+///   about the app.
+fn linux_web_view(
+    built: &crate::build::Built,
+    config: &AppConfig,
+    runner: &Path,
+) -> anyhow::Result<bool> {
+    let granted = built
+        .capabilities
+        .as_ref()
+        .is_some_and(|c| c.webview.is_some());
+    let Some(app) = crate::rust_app::current() else {
+        return Ok(granted || may_make_web_view(built, config, Default::default()));
+    };
+    let code = crate::rust_app::rust_code_use(&app);
+    let may = if built.rust_root {
+        code.web_view
+    } else {
+        may_make_web_view(built, config, code)
+    };
+    if granted || may {
+        return Ok(true);
+    }
+    let runner = fs::read(runner).with_context(|| format!("read {}", runner.display()))?;
+    Ok(opens_webkit(&runner))
+}
+
+/// Whether a TSX app's package keeps the runner's `webview`.
+fn may_make_web_view(
+    built: &crate::build::Built,
+    config: &AppConfig,
+    code: crate::native_features::RustCodeUse,
+) -> bool {
+    crate::native_features::choose(built.native_use.as_ref(), &config.features, code)
+        .iter()
+        .any(|c| c.feature == "webview" && c.keep)
+}
+
+/// Whether a Linux runner names WebKitGTK's library, which it opens for its
+/// first web view (`nsh-platform-linux`'s `native::webkit`).
+fn opens_webkit(runner: &[u8]) -> bool {
+    const LIBRARY: &[u8] = b"libwebkitgtk-6.0.so";
+    runner.windows(LIBRARY.len()).any(|w| w == LIBRARY)
+}
+
 /// A directory `<out>/<stem>` ([`output_stem`]): the release runner as
 /// `<executable>`, the bundle and assets in `nsh/` (where the runner
 /// looks, next to itself), `nsh/app.json` (the window's title, the
@@ -3201,6 +3255,7 @@ fn package_linux(
         ui::path(&dir),
         ui::path(&archive)
     ));
+    let web_view = || linux_web_view(built, config, &dir.join(executable));
     match options.format {
         crate::android::Format::Appimage => {
             let step = ui::Step::start(format!("making the AppImage of {name}"));
@@ -3225,12 +3280,12 @@ fn package_linux(
         }
         crate::android::Format::Deb => {
             let step = ui::Step::start(format!("making the Debian package of {name}"));
-            let deb = crate::linux_pkg::deb(&dir, options.out, &store_app)?;
+            let deb = crate::linux_pkg::deb(&dir, options.out, &store_app, web_view()?)?;
             step.done(format!("packaged {}", ui::path(&deb)));
         }
         crate::android::Format::Rpm => {
             let step = ui::Step::start(format!("making the RPM package of {name}"));
-            let rpm = crate::linux_pkg::rpm(&dir, options.out, &store_app)?;
+            let rpm = crate::linux_pkg::rpm(&dir, options.out, &store_app, web_view()?)?;
             step.done(format!("packaged {}", ui::path(&rpm)));
         }
         _ => {}
@@ -4847,6 +4902,33 @@ mod tests {
     /// `nsh run --window-size` opens the window at its size, not at
     /// `nsh.json` `window.defaultSize`, which the host would otherwise
     /// resize the window to once the app loads (#3670).
+    /// Debian and RPM packages depend on WebKitGTK when a bundle makes a web
+    /// view, was not analyzed, or `nsh.json` names or grants web views, which
+    /// an update may bring (#7525).
+    #[test]
+    fn a_linux_package_depends_on_webkit_when_web_views_may_come() {
+        let needs = |edit: fn(&mut crate::build::Built, &mut AppConfig)| {
+            let mut built = crate::build::rust_root();
+            built.rust_root = false;
+            built.native_use = Some(Default::default());
+            let mut config = AppConfig::default();
+            edit(&mut built, &mut config);
+            linux_web_view(&built, &config, Path::new("none")).unwrap()
+        };
+        assert!(!needs(|_, _| {}));
+        assert!(needs(|b, _| b.native_use.as_mut().unwrap().web_view = true));
+        assert!(needs(|b, _| b.native_use = None));
+        assert!(needs(|_, c| c.features = vec!["webview".into()]));
+        assert!(needs(|b, _| {
+            let mut granted = nsh_core::access::Capabilities::default();
+            granted.webview = Some(Vec::new());
+            b.capabilities = Some(granted);
+        }));
+        assert!(!needs(|b, _| b.capabilities = Some(Default::default())));
+        assert!(opens_webkit(b"\0libwebkitgtk-6.0.so.4\0"));
+        assert!(!opens_webkit(b"\0libgtk-4.so.1\0"));
+    }
+
     #[test]
     fn the_window_size_argument_replaces_default_size() {
         let window = serde_json::json!({

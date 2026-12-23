@@ -186,8 +186,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   underlay of their own. Background colors that would be hidden by a gradient replace it (`docs/dev/styles.md`,
   Effects). Safe areas and the keyboard are CSS environment variables in padding and margin
   (`env(safe-area-inset-top)`, `env(keyboard-inset-height)`, `docs/dev/styles.md` "Environment variables"); a view
-  with `selectable` makes its texts select together (`text.md` "Selectable views"), and `selectionMenu` adds the
-  app's items to their selection menu (`text.md` "Selection menu").
+  with `selectable` makes its texts select together (`text.md` "Selectable views"), and `contextMenu` replaces their
+  selection menu with the app's items, or none when empty, so the app can draw its own (`text.md` "Selection menu").
 - **Platform modules**: `platform` (`nsh`'s environment, a constant: `os`: `ios` / `android` / `macos` / `windows` / `linux` / `web`, from the platform's
   `Environment::os` (`nsh_engine::Os`; the default is the build's mobile OS, so `nsh test` is iOS); `version` (a string,
   Android's API level), `idiom` (`phone` / `pad` / `mac` / `tv` / `desktop` / `terminal`: `Environment::reported_idiom()`, `terminal` in the terminal idiom, else `desktop` exactly where `Environment::desktop()` holds, else the platform's idiom, so a test's `Os::Linux` + `Idiom::Phone` reports `desktop`), `desktop` (`Environment::desktop()`), `catalyst` (`Os::is_catalyst()`: an iOS build for `target_abi = "macabi"`, in the iPad and the Mac idiom alike), `select` (the OS, then `desktop` / `mobile` by `Environment::desktop()`, `native` (not on the web), `default`); NSH's one definition of desktop (`api-naming.md`): `Environment::desktop()`, a desktop OS, the web in the desktop idiom, or the terminal idiom, which `platform.desktop`, the `desktop` idiom (outside a terminal), `select`'s `desktop` and `desktop={{…}}` all follow; Mac Catalyst is mobile (the iOS backend, `ios={{…}}`, its idiom `pad` or `mac`); `nsh/desktop`'s `isAvailable` is `Os::is_desktop()`, where its window and menu APIs work), `pixelRatio()` (an accessor: the window moving to another screen writes it), `nsh`'s
@@ -569,7 +569,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   refs up each round into the native ids of `Accessibility::active_descendant` / `controls` (`core/relations.rs`),
   so what is named may render later or go away; the web sets the ARIA attributes on the focused element (an input's
   field), macOS answers them as `AXSelectedChildren` / `AXLinkedUIElements` and tells VoiceOver when the active item
-  changes (an input that is a combo box is its field's `AXComboBox`). `Environment::reads_active_descendants` says
+  changes (an input that is a combo box is its field's `AXComboBox`), and Windows UIA reports the valid active
+  descendant as the focused element (`GetFocus`, `HasKeyboardFocus`, and `UIA_AutomationFocusChangedEventId`) while
+  keyboard focus stays on the owning control. `Environment::reads_active_descendants` says
   the platform reads them; elsewhere `nsh-base`'s `Select`, `Combobox` and `Command` announce the highlighted item
   themselves. `accessibilityControls` also accepts an ordered array of refs (`AccessibilityProp::Controls` holds a
   `Vec<ElementTarget>`, resolved into `Accessibility::controls: Vec<NodeId>` in declaration order without duplicates).
@@ -1018,12 +1020,15 @@ next `reload()`, `load()` or new source shows a page again. Android's `WebBox` h
 same web view.
 
 `injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
-document-created scripts do this themselves. Android's WebView has no such script, so `WebBox` writes it into the
-`html` source as its first `<script>` (after a doctype, which must stay first; `WebBox.withBefore`), as the web
-backend writes it into `srcdoc`, and does not run it again when that document starts, is reloaded or comes back from
-the history (the URL Android reports for it: `about:blank` or its base URL; a link to that URL is a page of its own).
-Every other document gets it from `evaluateJavascript` in `onPageStarted`, which runs after the document's first
-scripts; run there for the `html` document, it landed in the blank document before it and never ran.
+document-created scripts do this themselves. Android's framework has no such script, but the WebView package offers
+one to androidx.webkit (`addDocumentStartJavaScript`); `WebStartScript` calls the same interfaces without the
+dependency, wrapped to skip frames as on Windows. Where it cannot (before Android 9, an old WebView package), `WebBox`
+writes the script into the `html` source as its first `<script>` (after a doctype, which must stay first;
+`WebBox.withBefore`), as the web backend writes it into `srcdoc`, and does not run it again when that document starts,
+is reloaded or comes back from the history (the URL Android reports for it: `about:blank` or its base URL; a link to
+that URL is a page of its own). Every other document then gets it from `evaluateJavascript` in `onPageStarted`, which
+runs after the document's first scripts; run there for the `html` document, it landed in the blank document before it
+and never ran.
 
 A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
 sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key

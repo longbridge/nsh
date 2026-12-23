@@ -257,6 +257,20 @@ const split = (title: string, q: string) => {
 
 没有 `searchable` 时没有搜索框，也不会有搜索词筛选条目。
 
+<a id="header"></a>
+
+## 头部
+
+`header` 是应用放在搜索框和各行上方的元素：一个说明在选什么的标题，在触摸屏上尤其有用，因为那里的 sheet 会盖住触发元素。各行滚动时它保持不动。头部只放供阅读的内容：在桌面平台上键盘留在列表里，按 Tab 会关闭列表。
+
+```tsx
+<Select
+  items={cities}
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">城市</Text>}
+  trigger={trigger}
+/>
+```
+
 <a id="rows-the-app-draws"></a>
 
 ## 应用绘制的行
@@ -319,6 +333,7 @@ const split = (title: string, q: string) => {
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | 无 | 清除按钮的内容：一个叉号、一个图标。 |
 | `clearButtonAccessibilityLabel` | `.clear_button_accessibility_label(..)` | `string` | 无 | 屏幕阅读器对清除按钮的称呼。 |
 | `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 按下时打开列表的元素；列表依它定位。 |
+| `header` | `.header(..)` | `JSX.Element` | 无 | 弹出层或 sheet 在搜索框和各行上方显示的内容：一个标题。 |
 | `empty` | `.empty(..)` | `JSX.Element` | 无 | 没有任何条目显示时（搜索没有匹配项）列表显示的内容。 |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | 无 | 由应用根据条目本身绘制的条目行（状态是行的类）；不提供时显示条目的标题。 |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | 无 | 由应用绘制的分组标题；不提供时显示分组名称。 |
@@ -362,13 +377,14 @@ const split = (title: string, q: string) => {
 | 清除按钮 | 选择框的视图，触发元素之后（`cleanable`，有选中条目时） | `clearButtonClass`、`clearButtonStyle`；内容 `clearButton` |
 | 弹出层或 sheet | 位于所有内容之上，在触发元素处（桌面）或屏幕底部（触摸屏） | `popupClass`、`popupStyle` |
 | 背景层 | sheet 后面（触摸屏） | `backdropClass`、`backdropStyle` |
-| 搜索框 | 弹出层中的第一个（`searchable`） | `searchClass`、`searchStyle`、`searchPlaceholder`、`searchAccessibilityLabel`、`searchTestID` |
+| 头部 | 弹出层中的第一个（`header`） | 应用自己的元素 |
+| 搜索框 | 弹出层中，头部之后（`searchable`） | `searchClass`、`searchStyle`、`searchPlaceholder`、`searchAccessibilityLabel`、`searchTestID` |
 | 列表 | 弹出层中，搜索框之后 | `listClass`、`listStyle` |
 | 分组标题 | 列表中，分组的条目之前 | `groupClass`、`groupStyle`、`renderGroup` |
 | 条目的行 | 列表中 | `itemClass`、`itemStyle`、`renderItem`（其中用 `group-focus:`、`group-selected:`、`group-disabled:`，`itemClass` 里加 `group`） |
 | 空状态 | 弹出层中，没有条目显示时 | 它自己的元素（`empty`） |
 
-弹出层是一列：它的高度随搜索框和各行变化，列表在其中滚动。不加限制时，弹出层受触发器那一侧的空间约束：它开在能完整放下的一侧（两侧都放不下时开在空间更大的一侧），并且不会高过那一侧的空间。在 `popupClass` 上加 `max-h-*` 则改由它来封顶：弹出层在哪一侧都最多这么高，并按这个高度选择开在哪一侧，但不再受那一侧空间的约束，所以封顶的高度要低于小窗口能留出的空间。
+弹出层是一列：它的高度随头部、搜索框和各行变化，列表在其中滚动。不加限制时，弹出层受触发器那一侧的空间约束：它开在能完整放下的一侧（两侧都放不下时开在空间更大的一侧），并且不会高过那一侧的空间。在 `popupClass` 上加 `max-h-*` 则改由它来封顶：弹出层在哪一侧都最多这么高，并按这个高度选择开在哪一侧，但不再受那一侧空间的约束，所以封顶的高度要低于小窗口能留出的空间。
 
 <a id="keyboard"></a>
 

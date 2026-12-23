@@ -664,6 +664,28 @@ struct NaturalHeights {
     strut_box: Option<(i32, i32)>,
 }
 
+/// A font's vertical metrics (Pango units).
+#[derive(Clone, Copy)]
+struct FontMetrics {
+    ascent: i32,
+    descent: i32,
+    /// The space the font asks for between lines (`hhea`'s or `OS/2`'s line
+    /// gap): Pango's own lines leave it out.
+    gap: i32,
+}
+
+impl FontMetrics {
+    /// The box of a line without a `lineHeight`, above and below its
+    /// baseline: the font's ascent and descent, with its line gap spread
+    /// evenly around them, as a browser lays out `line-height: normal`.
+    fn line_box(self) -> (i32, i32) {
+        // Half as Pango halves a run's leading, so a run in the font itself
+        // needs no rise.
+        let above = self.gap / 2;
+        (self.ascent + above, self.descent + self.gap - above)
+    }
+}
+
 /// The text engine of one engine thread.
 pub(crate) struct PangoTextEngine {
     font_map: pango::FontMap,
@@ -673,9 +695,8 @@ pub(crate) struct PangoTextEngine {
     /// The family of `fontFamily` unset (the desktop's UI font).
     ui_family: Arc<str>,
     fonts: RefCell<FxHashMap<(pango::Font, u32), Arc<FontInfo>>>,
-    /// The ascent and descent (Pango units) of each font description's
-    /// primary face, by its string.
-    line_heights: RefCell<FxHashMap<pango::FontDescription, (i32, i32)>>,
+    /// The metrics of each font description's primary face.
+    line_heights: RefCell<FxHashMap<pango::FontDescription, FontMetrics>>,
     /// Spare layouts made with `ltr` and with `rtl`.
     ltr_pool: Rc<LayoutPool>,
     rtl_pool: Rc<LayoutPool>,
@@ -686,8 +707,8 @@ pub(crate) struct PangoTextEngine {
 type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>);
 
 /// Sets the line height of spans without one to their font's natural
-/// height (`natural`: byte range, ascent and descent of the spans' own
-/// fonts), around the attachments' placeholders, which keep their own.
+/// height (`natural`: byte range and [`FontMetrics::line_box`] of the spans'
+/// own fonts), around the attachments' placeholders, which keep their own.
 ///
 /// Runs in fallback fonts (CJK, emoji) take exactly the primary font's box
 /// too: Pango spreads an absolute line height evenly above and below a run,
@@ -764,13 +785,14 @@ fn natural_line_heights(
                     let baseline = line.y() - own.y();
                     let above = baseline - logical.y();
                     let below = logical.y() + logical.height() - baseline;
-                    if (above, below) != (ascent, descent) {
-                        // Pango moves the box up by half the leading; the
-                        // rise moves it onto the primary font's box,
-                        // moved the same way.
-                        let height = (ascent + descent).max(root_height);
-                        let target = ascent + (height - ascent - descent) / 2;
-                        let rise = target - above - (height - above - below) / 2;
+                    // Pango moves the box up by half the leading; the rise
+                    // moves it onto the primary font's line box, moved the
+                    // same way. A run in the primary font needs none, and
+                    // takes its span's line height below.
+                    let height = (ascent + descent).max(root_height);
+                    let target = ascent + (height - ascent - descent) / 2;
+                    let rise = target - above - (height - above - below) / 2;
+                    if rise != 0 {
                         fallbacks.push((start, end, ascent + descent, rise));
                     }
                 }
@@ -784,7 +806,13 @@ fn natural_line_heights(
         if end > start {
             let mut attr = pango::AttrInt::new_line_height_absolute(height.max(root_height));
             attr.set_start_index(start);
-            attr.set_end_index(end);
+            // On past the text's end, for the empty line after a final
+            // break: it starts there.
+            attr.set_end_index(if end as usize == s.len() {
+                u32::MAX
+            } else {
+                end
+            });
             attrs.insert(attr);
         }
     };
@@ -1005,8 +1033,6 @@ unsafe fn log_attrs(layout: &pango::Layout) -> &[u32] {
 }
 
 impl PangoTextEngine {
-    /// Ascent and descent of the font `desc` names (its primary face,
-    /// not fallbacks), in Pango units; cached.
     /// The metrics of the font around attachment `a` of `text` (its
     /// placeholder's), which its `verticalAlign` places it against.
     fn attachment_font(
@@ -1019,7 +1045,9 @@ impl PangoTextEngine {
             .span_at(a.index)
             .map_or_else(Default::default, |s| s.style);
         let desc = font_description(&style, &self.ui_family);
-        let (ascent, descent) = self.natural_metrics(context, &desc);
+        let FontMetrics {
+            ascent, descent, ..
+        } = self.natural_metrics(context, &desc);
         let size = style.font_size.0;
         let x = context
             .load_font(&desc)
@@ -1031,16 +1059,23 @@ impl PangoTextEngine {
         )
     }
 
+    /// Ascent, descent and line gap of the font `desc` names (its primary
+    /// face, not fallbacks), in Pango units; cached.
     fn natural_metrics(
         &self,
         context: &pango::Context,
         desc: &pango::FontDescription,
-    ) -> (i32, i32) {
+    ) -> FontMetrics {
         if let Some(&m) = self.line_heights.borrow().get(desc) {
             return m;
         }
         let metrics = context.metrics(Some(desc), None);
-        let m = (metrics.ascent(), metrics.descent());
+        let (ascent, descent) = (metrics.ascent(), metrics.descent());
+        let m = FontMetrics {
+            ascent,
+            descent,
+            gap: (metrics.height() - ascent - descent).max(0),
+        };
         self.line_heights.borrow_mut().insert(desc.clone(), m);
         m
     }
@@ -1622,7 +1657,9 @@ impl TextEngine for PangoTextEngine {
         let mut strut_box = None;
         let strut = if root_height > 0 {
             let desc = font_description(&root_strut, &self.ui_family);
-            let (ascent, descent) = self.natural_metrics(context, &desc);
+            let FontMetrics {
+                ascent, descent, ..
+            } = self.natural_metrics(context, &desc);
             let up = ascent + (root_height - ascent - descent) / 2;
             strut_box = Some((up, root_height - up));
             Some((from_pango(up), root_strut.font_size.0))
@@ -1640,8 +1677,8 @@ impl TextEngine for PangoTextEngine {
             placeholders.push((start as u32, end as u32));
         }
         let mut sizes = Vec::with_capacity(text.spans.len());
-        // Spans on their font's natural line height: byte range, ascent,
-        // descent.
+        // Spans on their font's natural line height: byte range, and what
+        // the line takes above and below the baseline.
         let mut natural = Vec::new();
         // Spans on the root's line height (byte ranges).
         let mut fixed = Vec::new();
@@ -1701,8 +1738,8 @@ impl TextEngine for PangoTextEngine {
                     from = from.max(b);
                 }
             } else {
-                let (ascent, descent) = self.natural_metrics(context, &desc);
-                natural.push((start, end, ascent, descent));
+                let (up, down) = self.natural_metrics(context, &desc).line_box();
+                natural.push((start, end, up, down));
             }
             use std::fmt::Write;
             let mut features = String::new();
@@ -1746,7 +1783,9 @@ impl TextEngine for PangoTextEngine {
                 .map_or_else(Default::default, |s| s.style);
             let reserve = |style: &ResolvedTextStyle, height: f32| {
                 let desc = font_description(style, &self.ui_family);
-                let (ascent, descent) = self.natural_metrics(context, &desc);
+                let FontMetrics {
+                    ascent, descent, ..
+                } = self.natural_metrics(context, &desc);
                 let height = to_pango(height);
                 let above = ascent + (height - ascent - descent) / 2;
                 (above, height - above)
@@ -3292,11 +3331,11 @@ pub(crate) struct Selection {
     dragging: Cell<bool>,
     /// The press began over a press target (links, `onPress`).
     over_press: Cell<bool>,
-    /// The view's controllers (click, drag, keys, focus).
-    controllers: [gtk::EventController; 4],
-    /// While there is a selection: the window's controller that clears it
-    /// on presses elsewhere.
-    outside: RefCell<Option<(gtk::Widget, gtk::EventController)>>,
+    /// The view's controllers (click, drag, keys).
+    controllers: [gtk::EventController; 3],
+    /// While there is a selection: the window, with its controller and
+    /// handler that clear it on presses and on the focus going elsewhere.
+    outside: RefCell<Option<(gtk::Window, gtk::EventController, glib::SignalHandlerId)>>,
 }
 
 impl Selection {
@@ -3307,7 +3346,6 @@ impl Selection {
         let drag = gtk::GestureDrag::new();
         drag.set_button(gtk::gdk::BUTTON_PRIMARY);
         let keys = gtk::EventControllerKey::new();
-        let focus = gtk::EventControllerFocus::new();
         let selection = Rc::new(Selection {
             range: Cell::new(None),
             anchor: Cell::new((0, 0)),
@@ -3318,7 +3356,6 @@ impl Selection {
                 click.clone().upcast(),
                 drag.clone().upcast(),
                 keys.clone().upcast(),
-                focus.clone().upcast(),
             ],
             outside: RefCell::new(None),
         });
@@ -3375,21 +3412,6 @@ impl Selection {
             }
             glib::Propagation::Stop
         });
-        let weak = view.downgrade();
-        focus.connect_leave(move |_| {
-            // The window going to the background keeps its focus widget,
-            // and so the selection.
-            if let Some(view) = weak.upgrade()
-                && !view
-                    .root()
-                    .and_then(|r| r.focus())
-                    .is_none_or(|f| &f == view.upcast_ref::<gtk::Widget>() || f.is_ancestor(&view))
-            {
-                // Its edit menu (a popover, which leaves the window with no
-                // focus widget) keeps it too.
-                select(&view, None);
-            }
-        });
         for c in &selection.controllers {
             view.add_controller(c.clone());
         }
@@ -3424,6 +3446,17 @@ impl Selection {
         self.release(view);
     }
 
+    /// The mouse, still down, selects no more: moving on would select
+    /// again, and take the focus with it.
+    fn stop_drag(&self) {
+        // Not dragging first: the reset's `drag-end` must not copy the
+        // partial selection to the primary selection.
+        self.dragging.set(false);
+        if let Some(drag) = self.controllers[1].downcast_ref::<gtk::Gesture>() {
+            drag.reset();
+        }
+    }
+
     /// Gives up what a selection took of the keyboard: GTK leaves the
     /// focus on a widget that stops being focusable, and a focused view
     /// still takes Ctrl+A, Ctrl+C and Ctrl+Insert for a selection that is
@@ -3433,15 +3466,17 @@ impl Selection {
         crate::key_focus::blur(view);
     }
 
-    /// Starts or stops clearing the selection on presses outside `view`.
+    /// Starts or stops clearing the selection as a press or the keyboard
+    /// focus goes outside `view`.
     fn watch_outside(&self, view: &NshView, on: bool) {
-        if let Some((root, controller)) = self.outside.take() {
-            root.remove_controller(&controller);
+        if let Some((window, controller, handler)) = self.outside.take() {
+            window.remove_controller(&controller);
+            window.disconnect(handler);
         }
         if !on {
             return;
         }
-        let Some(root) = view.root().map(|r| r.upcast::<gtk::Widget>()) else {
+        let Some(window) = view.root().and_downcast::<gtk::Window>() else {
             return;
         };
         let legacy = gtk::EventControllerLegacy::new();
@@ -3482,8 +3517,17 @@ impl Selection {
             }
             glib::Propagation::Proceed
         });
-        root.add_controller(legacy.clone());
-        self.outside.replace(Some((root, legacy.upcast())));
+        window.add_controller(legacy.clone());
+        let weak = view.downgrade();
+        let handler = window.connect_focus_widget_notify(move |window| {
+            if let Some(view) = weak.upgrade()
+                && crate::key_focus::settled_outside(window, &view)
+            {
+                clear_selection(&view);
+            }
+        });
+        self.outside
+            .replace(Some((window, legacy.upcast(), handler)));
     }
 }
 
@@ -3494,12 +3538,7 @@ pub(crate) fn responder_granted(responder: &NshView) {
     let mut current = Some(responder.clone());
     while let Some(view) = current {
         if let Some(s) = view_selection(&view) {
-            // Not dragging first: the reset's `drag-end` must not copy the
-            // partial selection to the primary selection.
-            s.dragging.set(false);
-            if let Some(drag) = s.controllers[1].downcast_ref::<gtk::Gesture>() {
-                drag.reset();
-            }
+            s.stop_drag();
             if s.range.get().is_some() {
                 select(&view, None);
             }
@@ -3549,8 +3588,12 @@ fn select(view: &NshView, range: Option<(u32, u32)>) {
     }
 }
 
-/// Clears the selection of `view`'s own text, and its focus with it.
+/// Clears the selection of `view`'s own text, its focus and the drag
+/// selecting it.
 pub(crate) fn clear_selection(view: &NshView) {
+    if let Some(s) = view_selection(view) {
+        s.stop_drag();
+    }
     select(view, None);
 }
 
@@ -4884,6 +4927,13 @@ mod tests {
             assert_eq!(selected(&view), (Some((0, 4)), true, true, true));
             select(&view, None);
             assert_eq!(selected(&view), (None, false, false, false));
+            // One ended while the mouse drags it (its pane hid) ends the
+            // drag, which would select again as the mouse moves on.
+            view_selection(&view).unwrap().dragging.set(true);
+            select(&view, Some((0, 4)));
+            clear_selection(&view);
+            assert_eq!(selected(&view), (None, false, false, false));
+            assert!(!view_selection(&view).unwrap().dragging.get());
             window.destroy();
         });
     }
@@ -5726,6 +5776,40 @@ mod fallback_tests {
         let (h, b, runs) = line("机器 macbook");
         assert_eq!((h, b), (height, baseline), "mixed");
         assert!(runs.iter().all(|&r| r == baseline), "mixed runs");
+    }
+
+    /// A line without a `lineHeight` holds its font's line gap, half above
+    /// and half below, as a browser's does: lines without text and ones
+    /// in a fallback font too.
+    #[test]
+    fn natural_lines_hold_the_font_line_gap() {
+        let engine = PangoTextEngine::new("Liberation Sans".into());
+        let desc = font_description(&one("a").spans[0].style, &engine.ui_family);
+        let family = engine
+            .ltr
+            .load_font(&desc)
+            .and_then(|f| f.describe().family());
+        if family.as_deref() != Some("Liberation Sans") {
+            return; // Not installed: another font may have no gap.
+        }
+        let m = engine.natural_metrics(&engine.ltr, &desc);
+        assert!(m.gap > 0, "Liberation Sans has a line gap");
+        let line = from_pango(m.ascent + m.descent + m.gap);
+        let height = |s: &str| engine.measure(&engine.prepare(&one(s)), None).height.0;
+        for (s, lines) in [
+            ("Grace", 1),
+            ("a\nb", 2),
+            ("a\n\nb", 3),
+            ("a\n", 2),
+            ("你好", 1),
+        ] {
+            let (got, want) = (height(s), line * lines as f32);
+            assert!((got - want).abs() < 0.01, "{s:?}: {got}, not {want}");
+        }
+        let prepared = engine.prepare(&one("Grace"));
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let baseline = layout.downcast::<LinuxLayout>().unwrap().lines[0].baseline;
+        assert!((baseline - from_pango(m.ascent + m.gap / 2)).abs() < 0.01);
     }
 
     /// Pango aligns a line's runs to the baseline of the run that starts

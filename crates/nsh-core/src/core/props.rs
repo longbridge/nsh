@@ -287,9 +287,9 @@ impl<M: TextEngine> Core<M> {
                     Prop::Source(None)
                 }
             },
-            Prop::SelectionMenu(mut items) => {
+            Prop::ContextMenu(Some(mut items)) => {
                 self.check_item_icons(&mut items);
-                Prop::SelectionMenu(items)
+                Prop::ContextMenu(Some(items))
             }
             Prop::Image(ImageProp::Placeholder(Some(mut source))) => {
                 match self.media_source(&source.uri) {
@@ -2160,12 +2160,11 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
-            Prop::SelectionMenu(items) => {
-                let items: std::sync::Arc<[crate::desktop::MenuItem]> =
-                    crate::desktop::MenuItem::selection_menu(&items).into();
+            Prop::ContextMenu(menu) => {
+                let menu = menu.map(|items| crate::desktop::MenuItem::context_menu(&items).into());
                 let props = node.props.get_or_insert_default();
-                if props.selection_menu != items {
-                    props.selection_menu = items;
+                if props.context_menu != menu {
+                    props.context_menu = menu;
                     flags |= dirty::VIEW_PROPS;
                 }
             }
