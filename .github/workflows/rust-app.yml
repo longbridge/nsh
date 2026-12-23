@@ -43,6 +43,7 @@ on:
       - "tests/compat/rust/generic-maps/**"
       - "tests/compat/rust/tagged-enum/**"
       - "tests/web/by-name/**"
+      - "tests/web/set-shader/**"
       - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -237,6 +238,11 @@ jobs:
           ./target/debug/nsh package tests/web/by-name --target web -o target/by-name-web
           CHROME=google-chrome NSH_BY_NAME_SITE="target/by-name-web/By Name Web" \
             node --test crates/nsh-platform-web/web/by-name-browser.test.mjs
+      - name: Publish a TSX entry whose UI set shows shaders from Rust
+        run: |
+          ./target/debug/nsh package tests/web/set-shader --target web -o target/set-shader-web
+          CHROME=google-chrome NSH_SET_SHADER_SITE="target/set-shader-web/Set Shader Web" \
+            node --test crates/nsh-platform-web/web/set-shader-browser.test.mjs
       - name: Test the Rust app and check that it builds no JS engine, bundler or WebKitGTK
         run: |
           # `nsh` describes the app's crates with the generated `describe`
