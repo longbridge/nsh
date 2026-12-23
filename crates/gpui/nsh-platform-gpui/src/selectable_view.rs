@@ -811,26 +811,38 @@ fn selected_text(surface: u64) -> Option<String> {
     })
 }
 
-/// The app's items of `area`'s selection menu (`selectionMenu`), after a
-/// separator: each reports its id as the root's `Menu` event.
-fn app_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
-    use nsh_core::desktop::MenuItem;
+/// The app's items of `area`'s context menu (`contextMenu`): Copy and Select
+/// All act on that area; an app's action reports its id as the root's `Menu`.
+fn context_items(area: &NshView, selected: bool, out: &mut Vec<crate::chrome::LocalItem>) {
+    use nsh_core::desktop::{MenuItem, MenuRole};
 
     use crate::chrome::LocalItem;
-    let menu = area.state().props.selection_menu.clone();
-    if menu.is_empty() {
+    let Some(menu) = area.state().props.context_menu.clone() else {
         return;
-    }
-    out.push(LocalItem::Separator);
+    };
     for item in menu.iter() {
         match item {
             MenuItem::Action(action) => {
                 let id = action.id;
+                let role = action.role;
+                let target = area.clone();
                 out.push(LocalItem::Item {
-                    role: None,
+                    role,
                     label: action.label.clone().into(),
-                    enabled: action.enabled,
+                    enabled: action.enabled && (role != Some(MenuRole::Copy) || selected),
                     action: Rc::new(move |s| {
+                        if let Some(role) = role {
+                            match role {
+                                MenuRole::Copy => {
+                                    if let Some(text) = selected_text(s.key()) {
+                                        crate::system::set_clipboard_text(&text);
+                                    }
+                                }
+                                MenuRole::SelectAll => select_all(s.key(), &target),
+                                _ => {}
+                            }
+                            return;
+                        }
                         if id != 0 {
                             s.event(
                                 nsh_core::ROOT_ID,
@@ -847,7 +859,9 @@ fn app_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
     }
 }
 
-/// A right click in `area`: Copy (its selection), Select All and the app's items.
+/// A right click in `area`: the app's `contextMenu` when set (no system
+/// items merged; an empty menu opens nothing), else Copy (its selection)
+/// and Select All.
 pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     use nsh_core::desktop::MenuRole;
 
@@ -855,8 +869,17 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     // The area becomes the active one, for Select All and the keys.
     let key = surface.key();
     let selected = with_area(key, area, |a| !a.model.is_empty());
+    if let Some(menu) = area.state().props.context_menu.clone() {
+        if menu.is_empty() {
+            return;
+        }
+        let mut items = Vec::new();
+        context_items(area, selected, &mut items);
+        crate::chrome::popup_actions(surface, items);
+        return;
+    }
     let all = area.clone();
-    let mut items = vec![
+    let items = vec![
         LocalItem::Item {
             role: Some(MenuRole::Copy),
             label: "".into(),
@@ -874,7 +897,6 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
             action: Rc::new(move |s| select_all(s.key(), &all)),
         },
     ];
-    app_items(area, &mut items);
     crate::chrome::popup_actions(surface, items);
 }
 

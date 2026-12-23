@@ -31,8 +31,7 @@ play at 1×), and `onEnd` only comes for videos that do not loop.
 
 On [Windows](./windows.md) a web view is a WebView2 control in a child window that follows its view: it is clipped to
 its parents and rounded corners, but NSH content drawn over it (a dialog, a sheet) stays under it. It needs the
-WebView2 Runtime (part of Windows 11; installed with Edge on Windows 10), else it shows a placeholder;
-`baseUrl` for HTML, `scrollable` and `allowsBackForwardNavigationGestures` are not supported. Videos are
+WebView2 Runtime (part of Windows 11; installed with Edge on Windows 10), else it shows a placeholder. Videos are
 ordinary content (clipped, transformed and covered like any view) and play the formats the installed Media Foundation
 codecs decode; `rate` works, and the control bar always shows while `controls` is on.
 
@@ -82,7 +81,7 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 |---|---|---|---|
 | `src` | `string` | | The URL of the page to show. |
 | `html` | `string` | | Inline HTML, shown instead of `src`. |
-| `baseUrl` | `string` | | What `html`'s relative URLs resolve against. It needs the same grant as a page there (`webview.hosts`); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
+| `baseUrl` | `string` | | What `html`'s relative URLs resolve against. It needs the same grant as a page there (`webview.hosts`, or a scheme the web view [serves](#pages-the-app-ships)); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
 | `allowOrigin` | `string` | | One more origin this web view may show and navigate to besides `webview.hosts`, for an origin known only while the app runs (a server the user named): `scheme://host[:port]`, `http` or `https`, matched exactly (same scheme, host and port; never a subdomain). Needs `"runtimeOrigin": true` in [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview); another value is refused with a message. Set in the same render as `src`, it applies to it; changed later, from the next navigation. Other web views and the windows a page opens do not have it. |
 | `allowNavigation` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. |
 | `injectedJavaScript` | `string` | | Runs after each page loads. |
@@ -358,6 +357,45 @@ URL can load the scheme's images but cannot `fetch` it or read it with `XMLHttpR
 request with an `Origin` header through from that page's opaque origin; give such a page a base URL when its scripts
 read the scheme.
 
+### Pages the app ships
+
+The same scheme can serve a whole page, so a web app bundled with yours runs without a local server. Point the web
+view at it, and answer the document as you answer its scripts and styles:
+
+```rust
+fn serve(request: WebResourceRequest) {
+    let path = request.url().trim_start_matches("app-assets://app/");
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let (mime, bytes): (_, &[u8]) = match path {
+        "main.js" => ("text/javascript", include_bytes!("../web/main.js")),
+        "style.css" => ("text/css", include_bytes!("../web/style.css")),
+        // The page itself, at any of its routes.
+        _ => ("text/html", include_bytes!("../web/index.html")),
+    };
+    request.respond(WebResource::new(mime, bytes));
+}
+
+web_view("app-assets://app/").url_scheme("app-assets", serve).flex_1()
+```
+
+The page names its own files from the root (`<script type="module" src="/main.js">`), so that they load at any of its routes.
+It has an origin of its own, `app-assets://app`, that stays the same from run to run. It is a secure context, and
+`localStorage`, `history.pushState`, ES modules, relative URLs and links between its pages work as on an `https` site.
+Requests to other origins are cross-origin ones, as from any site: a server must allow them with CORS.
+
+No `webview.hosts` entry is needed, only `webview` itself when your `nsh.json` declares `"capabilities"`
+(`"webview": { "hosts": [] }` is enough). The scheme opens once your app shows a page of it: with `src`, with inline
+HTML that has it as its base URL, or with the ref's `load`. From then on that page and the ones it leads to may
+navigate within the scheme, until your app shows something else. A remote page in a web view that uses a scheme only
+for resources can never navigate to it.
+
+If a page links to a site in `webview.hosts`, that site can lead back into the scheme, with a query and fragment of its
+choice, so treat both as untrusted input. Serve files from outside your app (a message's attachments) under another
+scheme than your pages, so that they never run at your page's origin.
+
+On Windows, give the scheme to the first web views the app shows, as above: one that comes later is not registered, and its pages
+are refused. Android and the web do not serve `url_scheme`, so they refuse such a page and report `ERR_ACCESS_DENIED`.
+
 ### Signed-in pages: request headers
 
 To show a page of a service the app has signed in to, send the credential as a header of the page's request rather than in its URL, where history, logs and `Referer` would keep it. The ref's `load` loads a page with headers on that one request:
@@ -473,7 +511,7 @@ If your `nsh.json` declares `"capabilities"`, a web view may only show and navig
 }
 ```
 
-The check covers the web view's `src` and every top-level navigation the page makes (links, redirects, `location` changes); it is decided natively when the platform asks whether a navigation may proceed. A page's own subresources (scripts, images, frames) are the web content's business and are not checked. `*.example.com` matches subdomains only; list `example.com` as well for the bare domain. An app without a `"capabilities"` key may show any page. See [Sandbox and capabilities](./sandbox-and-capabilities.md).
+The check covers the web view's `src` and every top-level navigation the page makes (links, redirects, `location` changes); it is decided natively when the platform asks whether a navigation may proceed. A page's own subresources (scripts, images, frames) are the web content's business and are not checked. `*.example.com` matches subdomains only; list `example.com` as well for the bare domain. An app without a `"capabilities"` key may show any page. Pages of [a scheme the app serves](#pages-the-app-ships) need no host. See [Sandbox and capabilities](./sandbox-and-capabilities.md).
 
 ### When there is no web engine
 

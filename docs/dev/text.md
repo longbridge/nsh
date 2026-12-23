@@ -17,7 +17,8 @@
   `fontVariationSettings` (CSS's `font-variation-settings`, interned as `fontFeatureSettings` is; part of every engine's
   font key. A `wght` in it wins over `fontWeight`: on Apple the axes are set after the weight, Android and DirectWrite get
   the weight among them, as either takes the place of the font's own coordinates. GPUI's `Font` has no axes),
-  `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
+  `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform` (`capitalize` starts words where browsers do: after
+  any punctuation or symbol but an apostrophe, a middle dot or `_` inside a word; `style::capitalize`), `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
   `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
   `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
@@ -119,6 +120,11 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
+  AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
+  out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
+  coming to it measures it with and without its limit, and only then are the hint's nodes made. They are released when
+  the pointer leaves. A hint of the app's on the text or around it (a `tooltip`, a link's URL) goes first.
 - Words stay whole where a text's box takes its width from its content (an absolutely positioned label, an item
   not stretched across a column): the core measures it as CSS's fit-content, no narrower than its longest word
   (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between
@@ -253,20 +259,28 @@
   innermost one's index. The core lists a cell's texts with `selection::list_texts`, which macOS and the headless
   backend also use for an area; the other backends still walk their views themselves. An end outside a list item
   leaves its field out. The web does not report them yet.
-- **Selection menu**: `selectionMenu` on a selectable view (Rust `Element::selection_menu`, the host prop
-  `Prop::SelectionMenu`, `ViewProps::selection_menu`) takes `nsh/desktop`'s `MenuItem`s, each running its `onSelect`;
-  they go after the system's items, which always stay. The core keeps plain items and separators
-  (`desktop::MenuItem::selection_menu`: inline sections expanded; submenus, roles, shortcuts and check marks left
-  out; no leading, trailing or repeated separators); a chosen item is reported as the root's `Menu` event with its id,
-  as a menu's (nsh-js keeps the functions by the view's id and frees them with it; Rust's live with the binding). The
-  outermost area's items are the selection's. macOS appends them to the secondary-click menu (`text::context_menu`,
-  built by `chrome::menu`), Windows and GPUI to their popup (`selectable_view::context_menu`), GTK as a section of
-  the edit popover (`selection-menu.item-N` actions), iOS 16 and later to the edit menu
-  (`editMenuInteraction:menuForConfiguration:suggestedActions:`; groups between separators are inline sections; iOS
-  15's `UIMenuController` shows the system's items alone), Android to the floating `ActionMode` before the
-  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`), with their icons
-  (`loadIcons`: AOSP's toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for
-  an item without one). The web shows the browser's menu alone: the browser's renderer drops the prop.
+- **Selection menu**: `contextMenu` on a selectable view (Rust `Element::context_menu`; the host prop
+  `Prop::ContextMenu`; `ViewProps::context_menu: Option<Arc<[MenuItem]>>`) replaces the platform's selection menu when
+  set. Unset, each platform's own menu opens as it does today: macOS, Windows and GPUI build their secondary-click
+  menu (`text::context_menu`, `chrome::menu`; Windows and GPUI `selectable_view::context_menu`), GTK opens the edit
+  popover (`edit_menu`), iOS 16 and later shows the edit menu
+  (`editMenuInteraction:menuForConfiguration:suggestedActions:`; iOS 15's `UIMenuController` shows the system's items
+  alone), and Android opens the floating `ActionMode` with Copy, Select All, Share and `PROCESS_TEXT` actions
+  (`SelectableView.showToolbar`). Set to `nsh/desktop`'s `MenuItem`s, the app's menu replaces the system menu entirely,
+  with no automatic item merged: the core keeps plain items, separators and the Copy / Select All roles
+  (`desktop::MenuItem::context_menu`: inline sections expanded; other roles, submenus, shortcuts and check marks left
+  out; no leading, trailing or repeated separators). The roles keep the platform's labels and act on the selection.
+  Each app action runs its `onSelect` (nsh-js keeps the functions by the view's id and frees them with it; Rust's live
+  with the binding), reported as the root's `Menu` event with its id, as a menu's. An empty list shows no
+  menu, for an app that draws its own bar of actions over the selection (from `onSelectionChange`'s `pageBounds`); the
+  highlight, the handles, copying, `clearSelection()`, `selectAll()` and `onSelectionChange` stay. The outermost
+  area's menu is the selection's. macOS builds the app-only menu with `chrome::popup_menu`, Windows and GPUI pass the
+  app's items alone to their popup, GTK builds the popover from `app_menu` alone, iOS 16's `menu_with` uses the app's
+  items alone (groups between separators are inline sections; iOS 15 shows no menu when `contextMenu` is set), and
+  Android's `SelectableView.onCreateActionMode` adds only the app's items (`encode.rs` `context_menu`, a count of `-1`
+  when unset; an empty menu hides the toolbar without clearing the selection), with their icons (`loadIcons`: AOSP's
+  toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for an item without one).
+  The web shows the browser's menu alone: the browser's renderer drops the prop.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new
@@ -333,8 +347,11 @@
   moves its background and decorations. DirectWrite (Windows) shifts each run's baseline in `WinLayout`, splits runs
   across differing shifts (keeping default shaping without `SetTypography`, so kerning stays identical across
   paragraphs), grows the line by the shifted font's extent (without shifting half-leading on fixed `lineHeight`), and
-  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux), GPUI and the terminal draw
-  shifted runs on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote
+  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux) places each shifted run's box
+  with a rise and a line height (`shifted_box`, `natural_line_heights`), so the line grows to hold the run's line box, or
+  with a fixed `lineHeight` only where its font reaches past that; `LinuxLayout` raises the run's baseline, which glyphs,
+  backgrounds and decorations follow. GPUI and the terminal draw shifted runs on the baseline so far (their attachments
+  shift). `TextView` sets `super` on `<sup>` and footnote
   references and `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub`
   from the app's part classes.
 - **Hidden spans**: `visibility: "hidden"` on a nested `<Text>` (`.invisible()`) marks its runs, and those of the

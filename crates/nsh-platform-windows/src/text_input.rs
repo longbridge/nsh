@@ -130,9 +130,8 @@ use windows::{
                 SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
                 TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
                 TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
-                TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
-                TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
-                TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                TXTBIT_HIDESELECTION, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
+                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -599,6 +598,13 @@ impl InputState {
 
     /// What of `text` may replace the selection: cut to what `maxLength`
     /// (characters, Unicode scalar values) leaves room for.
+    ///
+    /// RichEdit's own `TxGetMaxLength` stays unlimited (`i32::MAX`) so TSF and
+    /// IMM32 compositions remain whole even when they exceed the room left (or
+    /// when none is left), and so supplementary-plane characters (two UTF-16
+    /// units) fit whenever one character of room remains. Direct edits clip
+    /// here before insertion, and RichEdit-driven commits or insertions are
+    /// clipped in [`process`] before reporting `onChangeText`.
     fn fit<'a>(&self, text: &'a str) -> &'a str {
         let Some(max) = self.config.borrow().max_length else {
             return text;
@@ -609,42 +615,6 @@ impl InputState {
         let end = (a.max(b) as usize).min(units.len());
         let kept = char_count(&units[..start]) + char_count(&units[end..]);
         clip_chars(text, (max as usize).saturating_sub(kept))
-    }
-
-    /// RichEdit's limit (`TxGetMaxLength`) for `maxLength`. RichEdit counts
-    /// UTF-16 units, `maxLength` characters: the limit is the units the
-    /// text has plus one per character of room left, set again after each
-    /// edit, so what RichEdit inserts by itself (an input method's
-    /// composition and commit, the emoji panel, a drop) stays within
-    /// `maxLength` characters. A character of one unit leaves the limit as
-    /// it was; one of two (an emoji) raises it by one, though RichEdit
-    /// takes such a character by itself only while two characters of room
-    /// are left. The field's own insertions (typing, pastes, `insertText`)
-    /// cut their text by characters first ([`InputState::fit`]) and lift
-    /// the limit ([`uncut`]), so they fill the room exactly.
-    fn limit(&self) -> u32 {
-        let Some(max) = self.config.borrow().max_length else {
-            return i32::MAX as u32;
-        };
-        let units = self.units();
-        let room = (max as usize).saturating_sub(char_count(&units));
-        (units.len() + room).min(i32::MAX as usize) as u32
-    }
-
-    fn set_limit(&self, units: u32) {
-        self.with_editor(|e| {
-            if e.props().max_length != units {
-                e.update(|p| p.max_length = units, TXTBIT_MAXLENGTHCHANGE);
-            }
-        });
-    }
-
-    /// Sets RichEdit's limit for the text it holds now
-    /// ([`InputState::limit`]).
-    fn follow_limit(&self) {
-        if self.config.borrow().max_length.is_some() {
-            self.set_limit(self.limit());
-        }
     }
 
     /// The text being composed, while there is any.
@@ -1316,7 +1286,6 @@ impl InputState {
         let style = &config.style;
         let color = self.anim_color.get().unwrap_or(style.color);
         let bits = self.bits();
-        let limit = self.limit_of(e);
         let target_lcid = locale_to_lcid(config.locale);
         let composing = self.is_composing();
         // Keep the previously published LCID while an IME composition is
@@ -1351,10 +1320,7 @@ impl InputState {
         } else {
             None
         };
-        let mut notify = TXTBIT_CHARFORMATCHANGE
-            | TXTBIT_PARAFORMATCHANGE
-            | TXTBIT_MAXLENGTHCHANGE
-            | TXTBIT_SCROLLBARCHANGE;
+        let mut notify = TXTBIT_CHARFORMATCHANGE | TXTBIT_PARAFORMATCHANGE | TXTBIT_SCROLLBARCHANGE;
         if shrink_client.is_some() {
             notify |= TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE;
         }
@@ -1425,7 +1391,6 @@ impl InputState {
                 if let Some(client) = shrink_client {
                     p.client = client;
                 }
-                p.max_length = limit;
                 p.scroll = scroll_flags(&config);
                 p.highlight = highlight;
             },
@@ -1497,20 +1462,6 @@ impl InputState {
             None => over(window, system_window()),
         };
         Some((colorref(selection_back(selection, under)), colorref(text)))
-    }
-
-    fn limit_of(&self, e: &Editor) -> u32 {
-        let Some(max) = self.config.borrow().max_length else {
-            return i32::MAX as u32;
-        };
-        let mut units = e.text_units();
-        for u in &mut units {
-            if *u == u16::from(b'\r') {
-                *u = u16::from(b'\n');
-            }
-        }
-        let room = (max as usize).saturating_sub(char_count(&units));
-        (units.len() + room).min(i32::MAX as usize) as u32
     }
 
     /// Reports how far several lines scrolled, the text's height and the
@@ -3032,7 +2983,7 @@ fn end_test_composition(surface: &Surface, cancel: bool) -> bool {
     if cancel {
         let (start, end) = test_marked(&input);
         input.send(EM_SETSEL, start as usize, end as isize);
-        replace_selection(&input, "");
+        replace_selection_raw(&input, "");
     }
     input.with_editor(Editor::end_composition);
     // What the IME's `WM_IME_ENDCOMPOSITION` would report.
@@ -3079,7 +3030,7 @@ pub(crate) fn compose_focused(surface: &Surface, text: &str) -> Result<(), Strin
         let (start, end) = test_marked(&input);
         input.send(EM_SETSEL, start as usize, end as isize);
     }
-    replace_selection(&input, text);
+    replace_selection_raw(&input, text);
     if text.is_empty() {
         input.test_composing.set(false);
         input.with_editor(Editor::end_composition);
@@ -3523,10 +3474,10 @@ fn report_text(surface: &Surface, view: &NshView, input: &InputState) -> bool {
 /// a composition's end, a new composition's start, edits (the text, or what
 /// is composed), the selection and the caret. Returns whether the text changed.
 fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
-    let Some(notes) = input.with_editor(Editor::take_notes) else {
+    let Some(mut notes) = input.with_editor(Editor::take_notes) else {
         return false;
     };
-    let started = notes
+    let mut started = notes
         .composition_start
         .map(|(start, end, len)| (start, len.saturating_sub(end)));
     if let Some((start, end)) = notes.inserted {
@@ -3535,6 +3486,36 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
             None => (start, end),
         };
         input.pending_inserted.set(Some(merged));
+    }
+    let mut clipped = false;
+    if !input.programmatic.get()
+        && let Some(max) = input.config.borrow().max_length
+    {
+        if notes.composition_end || notes.composition_ended_unseen {
+            if let Some((removed_at, removed)) =
+                clip_ended_composition(input, max as usize, notes.composition_ended_span, started)
+            {
+                clipped = true;
+                if let Some((s, _)) = started.as_mut()
+                    && *s >= removed_at
+                {
+                    *s = s.saturating_sub(removed);
+                }
+                adjust_inserted_after_delete(input, removed_at, removed);
+            }
+        } else if notes.changed
+            && !notes.from_undo_redo
+            && !input.is_composing()
+            && started.is_none()
+            && let Some((removed_at, removed)) = clip_external_insert(input, max as usize)
+        {
+            clipped = true;
+            adjust_inserted_after_delete(input, removed_at, removed);
+        }
+    }
+    if clipped {
+        notes.changed = true;
+        notes.selection = true;
     }
     let mut changed = false;
     if notes.composition_end {
@@ -3583,7 +3564,6 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     input.record_retries.set(0);
     if notes.changed || notes.composition_end {
         input.with_editor(Editor::invalidate_empty);
-        input.follow_limit();
     }
     if (notes.changed || notes.selection) && !input.is_composing() {
         input.with_editor(Editor::clamp_selection);
@@ -3622,26 +3602,209 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     changed
 }
 
+/// Replaces the selection with `text` as RichEdit receives it, without
+/// clipping to `maxLength` (used for active test compositions, mirroring TSF).
+#[cfg(feature = "dev")]
+fn replace_selection_raw(input: &InputState, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+}
+
 /// Replaces the selection with `text`, cut to what `maxLength` leaves room
 /// for ([`InputState::fit`]); undo takes it back.
 fn replace_selection(input: &InputState, text: &str) {
     let wide: Vec<u16> = input.fit(text).encode_utf16().chain(Some(0)).collect();
-    uncut(input, || {
-        input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
-    });
+    input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
 }
 
-/// Runs `insert`, an insertion of text [`InputState::fit`] cut already, with
-/// RichEdit's limit lifted, so that its count of UTF-16 units does not cut
-/// it again; then sets the limit for the text it made.
-fn uncut(input: &InputState, insert: impl FnOnce()) {
-    if input.config.borrow().max_length.is_none() {
-        insert();
-        return;
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xD800..=0xDBFF).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xDC00..=0xDFFF).contains(&unit)
+}
+
+fn adjust_offset_after_delete(offset: u32, removed_at: u32, removed: u32) -> u32 {
+    let del_end = removed_at.saturating_add(removed);
+    if offset <= removed_at {
+        offset
+    } else if offset >= del_end {
+        offset - removed
+    } else {
+        removed_at
     }
-    input.set_limit(i32::MAX as u32);
-    insert();
-    input.set_limit(input.limit());
+}
+
+fn adjust_inserted_after_delete(input: &InputState, removed_at: u32, removed: u32) {
+    if let Some((s, e)) = input.pending_inserted.get() {
+        let s = adjust_offset_after_delete(s, removed_at, removed);
+        let e = adjust_offset_after_delete(e, removed_at, removed);
+        input.pending_inserted.set((s < e).then_some((s, e)));
+    }
+}
+
+fn clip_span_to_room(
+    input: &InputState,
+    units: &[u16],
+    (span_start, span_end): (usize, usize),
+    kept: usize,
+    max: usize,
+    move_caret: bool,
+    undo_target: Option<(&[u16], usize, usize)>,
+) -> Option<(u32, u32)> {
+    if span_start >= span_end {
+        return None;
+    }
+    let room = max.saturating_sub(kept);
+    if char_count(&units[span_start..span_end]) <= room {
+        return None;
+    }
+    let committed = String::from_utf16_lossy(&units[span_start..span_end]);
+    let fit = clip_chars(&committed, room);
+    let keep_end = (span_start + fit.encode_utf16().count()).min(span_end);
+    if keep_end >= span_end {
+        return None;
+    }
+    let replaced = if move_caret && let Some((old, orig_start, orig_end)) = undo_target {
+        input
+            .with_editor(|e| e.replace_via_undo(old, orig_start as u32, orig_end as u32, fit))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !replaced {
+        input.with_editor(|e| e.delete_range(keep_end as u32, span_end as u32, move_caret));
+    }
+    Some((keep_end as u32, (span_end - keep_end) as u32))
+}
+
+/// Clips the committed text of a composition that just ended to the room
+/// `maxLength` leaves around it, before `onChangeText` is reported.
+fn clip_ended_composition(
+    input: &InputState,
+    max: usize,
+    ended_span: Option<(u32, u32)>,
+    next_comp: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    let units = input.units();
+    let (next_start, next_end) = match next_comp {
+        Some((nb, na)) => {
+            let end = units.len().saturating_sub(na as usize);
+            ((nb as usize).min(end), end)
+        }
+        None => (units.len(), units.len()),
+    };
+    let (span_start, span_end) = match ended_span {
+        Some((s, e)) => {
+            let start = (s as usize).min(next_start);
+            let end = (e as usize).clamp(start, next_start);
+            (start, end)
+        }
+        None if next_comp.is_none() => {
+            let (before, after) = input.composing.get()?;
+            let end = units.len().saturating_sub(after as usize);
+            ((before as usize).min(end), end)
+        }
+        None => return None,
+    };
+    let kept = char_count(&units[..span_start])
+        + char_count(&units[span_end..next_start])
+        + char_count(&units[next_end..]);
+    let old: Vec<u16>;
+    let undo_target = if next_comp.is_none() {
+        old = input.reported_text.borrow().encode_utf16().collect();
+        let after = units.len() - span_end;
+        old.len()
+            .checked_sub(after)
+            .filter(|&oe| {
+                span_start <= oe
+                    && old.get(..span_start) == Some(&units[..span_start])
+                    && old.get(oe..) == Some(&units[span_end..])
+            })
+            .map(|oe| (old.as_slice(), span_start, oe))
+    } else {
+        None
+    };
+    clip_span_to_room(
+        input,
+        &units,
+        (span_start, span_end),
+        kept,
+        max,
+        next_comp.is_none(),
+        undo_target,
+    )
+}
+
+/// Clips text RichEdit inserted outside an `EN_STARTCOMPOSITION` pair (for
+/// example through the Emoji Panel, voice typing, or the touch keyboard)
+/// against `reported_text` so over-length programmatic values stay intact.
+fn clip_external_insert(input: &InputState, max: usize) -> Option<(u32, u32)> {
+    let units = input.units();
+    if char_count(&units) <= max {
+        return None;
+    }
+    let old: Vec<u16> = input.reported_text.borrow().encode_utf16().collect();
+    let caret = (input.selection().1 as usize).min(units.len());
+    let max_suffix_after_caret = (units.len() - caret).min(old.len());
+    let mut suffix = 0;
+    while suffix < max_suffix_after_caret
+        && units[units.len() - 1 - suffix] == old[old.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let rem_old = old.len() - suffix;
+    let rem_units = units.len() - suffix;
+    let max_prefix = rem_old.min(rem_units);
+    let mut prefix = 0;
+    while prefix < max_prefix && units[prefix] == old[prefix] {
+        prefix += 1;
+    }
+    let max_extra_suffix = (rem_old - prefix).min(rem_units - prefix);
+    let mut extra = 0;
+    while extra < max_extra_suffix && units[rem_units - 1 - extra] == old[rem_old - 1 - extra] {
+        extra += 1;
+    }
+    suffix += extra;
+    let mut span_end = units.len() - suffix;
+    if prefix > 0
+        && prefix < units.len()
+        && is_high_surrogate(units[prefix - 1])
+        && is_low_surrogate(units[prefix])
+    {
+        prefix -= 1;
+    }
+    if span_end > 0
+        && span_end < units.len()
+        && is_high_surrogate(units[span_end - 1])
+        && is_low_surrogate(units[span_end])
+    {
+        span_end += 1;
+    }
+    if prefix >= span_end {
+        return None;
+    }
+    let kept = char_count(&units[..prefix]) + char_count(&units[span_end..]);
+    let after = units.len() - span_end;
+    let undo_target = old
+        .len()
+        .checked_sub(after)
+        .filter(|&oe| {
+            prefix <= oe
+                && old.get(..prefix) == Some(&units[..prefix])
+                && old.get(oe..) == Some(&units[span_end..])
+        })
+        .map(|oe| (old.as_slice(), prefix, oe));
+    clip_span_to_room(
+        input,
+        &units,
+        (prefix, span_end),
+        kept,
+        max,
+        true,
+        undo_target,
+    )
 }
 
 /// Runs `edit`, whose own text fits `maxLength`, and undoes the word RichEdit
@@ -3844,9 +4007,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     input.invalidate_native_line();
     input.programmatic.set(true);
     // The app's value is never cut to `maxLength`, as on every platform.
-    uncut(input, || {
-        input.with_editor(|e| e.set_text(text));
-    });
+    input.with_editor(|e| e.set_text(text));
     // `TxSetText` resets every run's face to the default format.
     input.clear_fallback_faces();
     if !text.is_empty()
@@ -4012,7 +4173,7 @@ pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
     }
     input.follow(&view);
     let fit = input.fit(&text);
-    within_limit(&input, || uncut(&input, || type_text(&input, fit)));
+    within_limit(&input, || type_text(&input, fit));
     let changed = process(surface, &view, &input);
     if changed {
         key_press(surface, &view, key_of(fit));
@@ -5266,6 +5427,7 @@ mod tests {
                 assert_eq!(text(), "a\rb\r");
             }
             // As many units as the limit says, typed.
+            use windows::Win32::UI::Controls::RichEdit::TXTBIT_MAXLENGTHCHANGE;
             editor.set_text("");
             editor.update(|p| p.max_length = 5, TXTBIT_MAXLENGTHCHANGE);
             for _ in 0..7 {
@@ -10257,5 +10419,746 @@ mod tests {
 
         blur(&view);
         destroyed(&surface);
+    }
+
+    /// Runs `test` in its own process when `env` is unset, returning `true` if
+    /// the caller should return early. `msftedit.dll` can drop undo records when
+    /// editors on several `cargo test` threads run concurrently.
+    fn run_in_own_process(env: &str, test: &str) -> bool {
+        if std::env::var_os(env).is_some() {
+            return false;
+        }
+        let alone = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test])
+            .env(env, "1")
+            .output()
+            .expect("the test's own process");
+        let report = String::from_utf8_lossy(&alone.stdout);
+        assert!(
+            alone.status.success() && report.contains(" 1 passed;"),
+            "alone: {}\n{report}",
+            alone.status
+        );
+        true
+    }
+
+    #[test]
+    fn max_length_keeps_composition_whole_and_clips_commit() {
+        if run_in_own_process(
+            "NSH_MAX_LENGTH_IME_UNDO_ALONE",
+            "text_input::tests::max_length_keeps_composition_whole_and_clips_commit",
+        ) {
+            return;
+        }
+        for multiline in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let view = NshView::new(10, nsh_core::ViewKind::Input);
+            view.state_mut()
+                .events
+                .set(EventKind::CompositionChange, true);
+            create(&surface, &view);
+            let input = input_of(&view).expect("input");
+            let id = view.id();
+            config(
+                &surface,
+                &view,
+                &InputConfig {
+                    multiline,
+                    max_length: Some(3),
+                    ..Default::default()
+                },
+            );
+            let raw_insert = |text: &str| {
+                let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+            };
+            let raw_type = |text: &str| {
+                for ch in text.chars() {
+                    input.send(WM_CHAR, ch as usize, 1);
+                }
+            };
+            let end_to_end_comp = |text: &str| {
+                input.with_editor(Editor::start_composition);
+                raw_type(text);
+            };
+
+            // 1. Composition longer than maxLength stays whole via direct RichEdit
+            //    WM_CHAR input (proving TxGetMaxLength does not clip mid-preedit).
+            end_to_end_comp("n");
+            process(&surface, &view, &input);
+            for (ch, expected) in [("i", "ni"), ("h", "nih"), ("a", "niha"), ("o", "nihao")] {
+                raw_type(ch);
+                process(&surface, &view, &input);
+                assert_eq!(input.text(), expected, "multiline={multiline}");
+            }
+            let events = surface.take_events();
+            assert_eq!(
+                events.last(),
+                Some(&(
+                    id,
+                    EventKind::CompositionChange,
+                    composition_payload(true, "nihao"),
+                )),
+                "multiline={multiline}"
+            );
+            assert!(
+                !events.iter().any(|e| e.1 == EventKind::ChangeText),
+                "no ChangeText during composition: {events:?}"
+            );
+
+            // Commit fits within maxLength (2 <= 3).
+            input.send(EM_SETSEL, 0, 5);
+            raw_insert("你好");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "你好", "multiline={multiline}");
+            assert_eq!(
+                surface.take_events(),
+                vec![
+                    (
+                        id,
+                        EventKind::ChangeText,
+                        EventPayload::Text {
+                            text: "你好".into(),
+                            count: 1,
+                        },
+                    ),
+                    (
+                        id,
+                        EventKind::CompositionChange,
+                        composition_payload(false, ""),
+                    ),
+                ],
+                "multiline={multiline}"
+            );
+
+            // 2. Commit past maxLength is clipped before ChangeText; undo cannot
+            //    resurrect the clipped characters.
+            input.with_editor(Editor::start_composition);
+            raw_type("mama");
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "你好mama", "multiline={multiline}");
+            surface.take_events();
+
+            input.send(EM_SETSEL, 2, 6);
+            raw_insert("妈妈");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "你好妈", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+            assert_eq!(
+                surface.take_events(),
+                vec![
+                    (
+                        id,
+                        EventKind::ChangeText,
+                        EventPayload::Text {
+                            text: "你好妈".into(),
+                            count: 2,
+                        },
+                    ),
+                    (
+                        id,
+                        EventKind::CompositionChange,
+                        composition_payload(false, ""),
+                    ),
+                ],
+                "multiline={multiline}"
+            );
+            input.send(EM_UNDO, 0, 0);
+            process(&surface, &view, &input);
+            assert_eq!(
+                input.text(),
+                "你好",
+                "undo must restore pre-commit text without resurrecting clipped text (multiline={multiline})"
+            );
+            input.send(EM_REDO, 0, 0);
+            process(&surface, &view, &input);
+            assert_eq!(
+                input.text(),
+                "你好妈",
+                "redo must restore the clipped commit (multiline={multiline})"
+            );
+
+            // 3. Composing when room == 0 still accepts preedit and clips commit
+            //    away without emitting ChangeText.
+            surface.take_events();
+            input.with_editor(Editor::start_composition);
+            raw_type("nihao");
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "你好妈nihao", "multiline={multiline}");
+            surface.take_events();
+
+            input.send(EM_SETSEL, 3, 8);
+            raw_insert("世界");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "你好妈", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+            assert_eq!(
+                surface.take_events(),
+                vec![(
+                    id,
+                    EventKind::CompositionChange,
+                    composition_payload(false, ""),
+                )],
+                "multiline={multiline}"
+            );
+
+            // 4. Replacing a selection at maxLength via composition frees room.
+            input.send(EM_SETSEL, 2, 3);
+            input.with_editor(Editor::take_notes);
+            surface.take_events();
+            input.with_editor(Editor::start_composition);
+            raw_type("nihao");
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "你好nihao", "multiline={multiline}");
+            input.send(EM_SETSEL, 2, 7);
+            raw_insert("世界");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "你好世", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+
+            // 5. Accepted preedit past maxLength (end without replacing) clips.
+            value(&view, "", 5);
+            input.with_editor(Editor::take_notes);
+            surface.take_events();
+            input.with_editor(Editor::start_composition);
+            raw_type("nihao");
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "nihao", "multiline={multiline}");
+            surface.take_events();
+
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "nih", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+            assert_eq!(
+                surface.take_events(),
+                vec![
+                    (
+                        id,
+                        EventKind::ChangeText,
+                        EventPayload::Text {
+                            text: "nih".into(),
+                            count: 6,
+                        },
+                    ),
+                    (
+                        id,
+                        EventKind::CompositionChange,
+                        composition_payload(false, ""),
+                    ),
+                ],
+                "multiline={multiline}"
+            );
+
+            // 6. Unseen composition (start + insert + end before process()) clips.
+            value(&view, "你好吗", 6);
+            input.with_editor(Editor::take_notes);
+            surface.take_events();
+            input.with_editor(Editor::start_composition);
+            raw_insert("！");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "你好吗", "multiline={multiline}");
+            assert!(
+                !surface
+                    .take_events()
+                    .iter()
+                    .any(|e| e.1 == EventKind::ChangeText),
+                "unseen commit past maxLength must not emit ChangeText"
+            );
+
+            // 7. Over-length programmatic value stays intact on commit and backspace.
+            value(&view, "12345", 6);
+            input.with_editor(Editor::take_notes);
+            surface.take_events();
+            input.with_editor(Editor::start_composition);
+            raw_type("ni");
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "12345ni", "multiline={multiline}");
+            input.send(EM_SETSEL, 5, 7);
+            raw_insert("你好");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "12345", "multiline={multiline}");
+            input.send(EM_SETSEL, 5, 5);
+            send_key(&input, VK_BACK.0, Modifiers::default());
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "1234", "multiline={multiline}");
+
+            destroyed(&surface);
+        }
+    }
+
+    #[test]
+    fn max_length_clips_middle_commit_and_coalesced_composition() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
+        };
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(11, nsh_core::ViewKind::Input);
+        view.state_mut()
+            .events
+            .set(EventKind::CompositionChange, true);
+        create(&surface, &view);
+        let input = input_of(&view).expect("input");
+        let id = view.id();
+        let raw_insert = |text: &str| {
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        };
+        let lcid_at = |pos: usize| -> u32 {
+            let sel = input.with_editor(Editor::selection).unwrap_or((0, 0));
+            input.send(EM_SETSEL, pos, pos as isize + 1);
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_SELECTION as usize,
+                &mut cf as *mut _ as isize,
+            );
+            input.send(EM_SETSEL, sel.0 as usize, sel.1 as isize);
+            cf.lcid
+        };
+
+        // Middle commit preserves suffix and places caret right after kept text.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                max_length: Some(4),
+                ..Default::default()
+            },
+        );
+        value(&view, "ab", 0);
+        input.send(EM_SETSEL, 1, 1);
+        input.with_editor(Editor::take_notes);
+        surface.take_events();
+        input.with_editor(Editor::start_composition);
+        raw_insert("nihao");
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "anihaob");
+        input.send(EM_SETSEL, 1, 6);
+        raw_insert("你好世界");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "a你好b");
+        assert_eq!(input.selection(), (3, 3));
+
+        // Coalesced EN_ENDCOMPOSITION + EN_STARTCOMPOSITION clips comp1, keeps
+        // comp2 active, shifts active_comp, and confines LCID retargeting.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                max_length: Some(3),
+                locale: nsh_core::platform::Locale::parse("ja"),
+                ..Default::default()
+            },
+        );
+        value(&view, "ab", 1);
+        input.with_editor(|e| e.set_range_lcid(0, 2, 0x0804));
+        input.send(EM_SETSEL, 1, 1);
+        input.with_editor(Editor::take_notes);
+        surface.take_events();
+
+        input.with_editor(Editor::start_composition);
+        raw_insert("n");
+        process(&surface, &view, &input);
+        surface.take_events();
+
+        // Comp1 commits "你好" (exceeds room 1 -> clipped to "你"), comp2 starts
+        // immediately before "b" and composes "h".
+        input.send(EM_SETSEL, 1, 2);
+        raw_insert("你好");
+        input.with_editor(|e| e.set_range_lcid(1, 3, 0x0409));
+        input.with_editor(Editor::end_composition);
+        input.with_editor(Editor::start_composition);
+        raw_insert("h");
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "a你hb");
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (
+                    id,
+                    EventKind::ChangeText,
+                    EventPayload::Text {
+                        text: "a你b".into(),
+                        count: 2,
+                    },
+                ),
+                (
+                    id,
+                    EventKind::CompositionChange,
+                    composition_payload(false, ""),
+                ),
+                (
+                    id,
+                    EventKind::CompositionChange,
+                    composition_payload(true, "h"),
+                ),
+            ]
+        );
+
+        // Comp2 commits "好" with 0 room left; shifted active_comp removes all
+        // of comp2 and leaves "a你b" with sentinel LCIDs intact on "a" and "b".
+        input.send(EM_SETSEL, 2, 3);
+        raw_insert("好");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "a你b");
+        assert_eq!(lcid_at(0), 0x0804);
+        assert_eq!(lcid_at(1), 0x0411);
+        assert_eq!(lcid_at(2), 0x0804);
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn max_length_respects_scalar_and_grapheme_boundaries_on_direct_inserts() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(12, nsh_core::ViewKind::Input);
+        create(&surface, &view);
+        let input = input_of(&view).expect("input");
+        let raw_insert = |text: &str| {
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        };
+
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                max_length: Some(3),
+                ..Default::default()
+            },
+        );
+        // Room = 1: single emoji (2 UTF-16 units, 1 scalar value) fits whole.
+        value(&view, "ab", 0);
+        input.send(EM_SETSEL, 2, 2);
+        input.with_editor(Editor::take_notes);
+        raw_insert("😀");
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "ab😀");
+
+        // Room = 1: skin-tone emoji cluster (2 scalar values) is rejected whole.
+        value(&view, "ab", 1);
+        input.send(EM_SETSEL, 2, 2);
+        input.with_editor(Editor::take_notes);
+        raw_insert("👍🏽");
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "ab");
+
+        // Same via IME commit.
+        input.with_editor(Editor::start_composition);
+        raw_insert("👍🏽");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "ab");
+
+        // Room = 1: two emoji clip cleanly between scalar/cluster boundaries.
+        raw_insert("😀🎉");
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "ab😀");
+
+        // Surrogate-pair snap when replacing an emoji sharing a high surrogate.
+        config(
+            &surface,
+            &view,
+            &InputConfig {
+                max_length: Some(2),
+                ..Default::default()
+            },
+        );
+        value(&view, "😀a", 2);
+        input.send(EM_SETSEL, 0, 2);
+        input.with_editor(Editor::take_notes);
+        raw_insert("😁🎉");
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "😁a");
+
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn undo_and_redo_preserve_over_length_programmatic_value() {
+        if run_in_own_process(
+            "NSH_OVER_LENGTH_UNDO_ALONE",
+            "text_input::tests::undo_and_redo_preserve_over_length_programmatic_value",
+        ) {
+            return;
+        }
+        use nsh_core::desktop::MenuRole;
+
+        use crate::chrome::LocalItem;
+
+        let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        for multiline in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let id = 13;
+            let view = NshView::new(id, nsh_core::ViewKind::Input);
+            create(&surface, &view);
+            view.insert_before(&surface.root, None);
+            let input = input_of(&view).expect("input");
+            config(
+                &surface,
+                &view,
+                &InputConfig {
+                    max_length: Some(3),
+                    multiline,
+                    ..Default::default()
+                },
+            );
+            set_focus(&surface, Some(&view));
+            value(&view, "12345", 0);
+            input.with_editor(Editor::take_notes);
+            surface.take_events();
+
+            // Row 1: Backspace ("12345" -> "1234"), Ctrl+Z -> "12345", Ctrl+Y -> "1234",
+            // then context menu Undo -> "12345".
+            input.send(EM_SETSEL, 5, 5);
+            assert!(key(&surface, &key_event(VK_BACK.0, Modifiers::default())));
+            assert_eq!(input.text(), "1234", "multiline={multiline}");
+            surface.take_events();
+
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "12345", "multiline={multiline}");
+            assert!(
+                surface.take_events().iter().any(|e| matches!(
+                    e,
+                    (
+                        eid,
+                        EventKind::ChangeText,
+                        EventPayload::Text { text, .. }
+                    ) if *eid == id && text == "12345"
+                )),
+                "Ctrl+Z must emit ChangeText with 12345 (multiline={multiline})"
+            );
+
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "1234", "multiline={multiline}");
+
+            let (undo_enabled, undo_action) = context_menu_items(&surface, &view, &input)
+                .into_iter()
+                .find_map(|item| match item {
+                    LocalItem::Item {
+                        role: Some(MenuRole::Undo),
+                        enabled,
+                        action,
+                        ..
+                    } => Some((enabled, action)),
+                    _ => None,
+                })
+                .expect("Undo menu item");
+            assert!(undo_enabled, "multiline={multiline}");
+            undo_action(&surface);
+            assert_eq!(input.text(), "12345", "multiline={multiline}");
+
+            // Row 2: Select all, type "x" ("12345" -> "x"), Ctrl+Z -> "12345",
+            // Ctrl+Y -> "x", Ctrl+Z -> "12345".
+            assert!(key(&surface, &key_event(0x41, ctrl)));
+            char_input(&surface, "x");
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "12345", "multiline={multiline}");
+
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "12345", "multiline={multiline}");
+
+            destroyed(&surface);
+        }
+    }
+
+    /// A process of its own: when editors on several threads run concurrently in
+    /// `cargo test`, `msftedit.dll` can drop `EM_REPLACESEL` undo records.
+    #[test]
+    fn clipped_commit_preserves_earlier_undo_history() {
+        if run_in_own_process(
+            "NSH_CLIPPED_COMMIT_UNDO_ALONE",
+            "text_input::tests::clipped_commit_preserves_earlier_undo_history",
+        ) {
+            return;
+        }
+        let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        for multiline in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            let view = NshView::new(14, nsh_core::ViewKind::Input);
+            create(&surface, &view);
+            view.insert_before(&surface.root, None);
+            let input = input_of(&view).expect("input");
+            let raw_type = |text: &str| {
+                for unit in text.encode_utf16() {
+                    input.send(WM_CHAR, unit as usize, 1);
+                }
+            };
+            let raw_insert = |text: &str| {
+                let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+            };
+            config(
+                &surface,
+                &view,
+                &InputConfig {
+                    max_length: Some(3),
+                    multiline,
+                    ..Default::default()
+                },
+            );
+            set_focus(&surface, Some(&view));
+            value(&view, "abc", 0);
+            input.with_editor(Editor::take_notes);
+
+            // Earlier edit: "abc" -> "x".
+            assert!(key(&surface, &key_event(0x41, ctrl)));
+            char_input(&surface, "x");
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+
+            // Clipped IME commit: "x" + "你好世界" -> "x你好".
+            input.with_editor(Editor::start_composition);
+            raw_type("nihao");
+            process(&surface, &view, &input);
+            input.send(EM_SETSEL, 1, 6);
+            raw_insert("你好世界");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "x你好", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+
+            // Undo steps walk back to "x" and then "abc"; Redo walks forward.
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "abc", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x你好", "multiline={multiline}");
+
+            // Selection-replacing clipped commit at maxLength preserves earlier undo.
+            value(&view, "abc", input.count.get());
+            input.with_editor(Editor::take_notes);
+            assert!(key(&surface, &key_event(0x41, ctrl)));
+            char_input(&surface, "xyz");
+            assert_eq!(input.text(), "xyz", "multiline={multiline}");
+            input.send(EM_SETSEL, 2, 3);
+            input.with_editor(Editor::take_notes);
+            input.with_editor(Editor::start_composition);
+            raw_type("nihao");
+            process(&surface, &view, &input);
+            input.send(EM_SETSEL, 2, 7);
+            raw_insert("你好世界");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "xy你", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "xyz", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "abc", "multiline={multiline}");
+
+            // Zero-room no-op clipped commit falls back to delete_range so RichEdit
+            // never retains discarded redo entries or resurrects clipped text.
+            value(&view, "abc", input.count.get());
+            input.with_editor(Editor::take_notes);
+            input.send(EM_SETSEL, 3, 3);
+            assert!(key(&surface, &key_event(VK_BACK.0, Modifiers::default())));
+            assert_eq!(input.text(), "ab", "multiline={multiline}");
+            char_input(&surface, "z");
+            assert_eq!(input.text(), "abz", "multiline={multiline}");
+
+            input.with_editor(Editor::start_composition);
+            raw_type("nihao");
+            process(&surface, &view, &input);
+            input.send(EM_SETSEL, 3, 8);
+            raw_insert("世界");
+            input.with_editor(Editor::end_composition);
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "abz", "multiline={multiline}");
+            assert_eq!(input.send(EM_CANREDO, 0, 0).0.0, 0, "multiline={multiline}");
+
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(
+                input.text(),
+                "abz",
+                "Ctrl+Y after zero-room clipped commit must not resurrect clipped text (multiline={multiline})"
+            );
+            input.send(EM_REDO, 0, 0);
+            process(&surface, &view, &input);
+            assert_eq!(
+                input.text(),
+                "abz",
+                "direct EM_REDO after zero-room clipped commit must not resurrect clipped text (multiline={multiline})"
+            );
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(
+                input.text(),
+                "abz",
+                "Ctrl+Z after zero-room fallback stays at abz (multiline={multiline})"
+            );
+
+            // Direct external insert after typing preserves earlier undo ("x你好" -> "x" -> "abc").
+            value(&view, "abc", input.count.get());
+            input.with_editor(Editor::take_notes);
+            assert!(key(&surface, &key_event(0x41, ctrl)));
+            char_input(&surface, "x");
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            raw_insert("你好世界");
+            process(&surface, &view, &input);
+            assert_eq!(input.text(), "x你好", "multiline={multiline}");
+            assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x5A, ctrl)));
+            assert_eq!(input.text(), "abc", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x", "multiline={multiline}");
+            assert!(key(&surface, &key_event(0x59, ctrl)));
+            assert_eq!(input.text(), "x你好", "multiline={multiline}");
+
+            destroyed(&surface);
+        }
     }
 }
