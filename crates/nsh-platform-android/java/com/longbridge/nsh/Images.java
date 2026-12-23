@@ -489,26 +489,25 @@ final class Images {
     /** Decodes `bytes` for `request` (off the UI thread), or reads their size for `info`. */
     private void serve(String uri, byte[] bytes, Inflight request, InfoCallback info) {
         if (info != null) {
-            if (maybeSvg(bytes)) {
-                // An SVG's size takes parsing it: measured on the image threads.
-                POOL.submit(() -> {
-                    int[] size = new int[4];
-                    boolean svg;
-                    try {
-                        svg = Native.svg(bytes, -1, 0, size, new float[2]) != null;
-                    } catch (Throwable e) {
-                        String error = String.valueOf(e);
-                        main.post(() -> info.done(0, 0, error));
+            // An SVG's size takes parsing it, a photo's reading its EXIF orientation: measured on the image threads.
+            POOL.submit(() -> {
+                int[] size = new int[4];
+                try {
+                    if (maybeSvg(bytes) && Native.svg(bytes, -1, 0, size, new float[2]) != null) {
+                        main.post(() -> info.done(size[2], size[3], null));
                         return;
                     }
-                    main.post(() -> {
-                        if (svg) info.done(size[2], size[3], null);
-                        else infoOfBitmap(uri, bytes, info);
-                    });
+                } catch (Throwable e) {
+                    String error = String.valueOf(e);
+                    main.post(() -> info.done(0, 0, error));
+                    return;
+                }
+                int[] pixels = bitmapSize(bytes);
+                main.post(() -> {
+                    if (pixels != null) info.done(pixels[0], pixels[1], null);
+                    else info.done(0, 0, "cannot read the size of " + uri);
                 });
-                return;
-            }
-            infoOfBitmap(uri, bytes, info);
+            });
             return;
         }
         if (request == null || inflight.get(request.key) != request) return;
@@ -542,13 +541,14 @@ final class Images {
         if (image != null && image.content instanceof Bitmap) ((Bitmap) image.content).prepareToDraw();
     }
 
-    /** Answers {@code info} with the pixel size in a bitmap's header. */
-    private static void infoOfBitmap(String uri, byte[] bytes, InfoCallback info) {
+    /** The pixel size in a bitmap's header, as the image is shown ({@link #decode}); null when it has none. */
+    private static int[] bitmapSize(byte[] bytes) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
-        if (bounds.outWidth > 0 && bounds.outHeight > 0) info.done(bounds.outWidth, bounds.outHeight, null);
-        else info.done(0, 0, "cannot read the size of " + uri);
+        int width = bounds.outWidth, height = bounds.outHeight;
+        if (width <= 0 || height <= 0) return null;
+        return Picker.turned(orientation(bytes, bounds)) ? new int[] {height, width} : new int[] {width, height};
     }
 
     /** Download progress for the views waiting for `download`'s decodes. */
@@ -974,22 +974,46 @@ final class Images {
         return Math.max(1, Math.max(metrics.widthPixels, metrics.heightPixels));
     }
 
+    /** The EXIF orientation of a still image whose header is {@code bounds}: GIF and BMP files have none. */
+    private static int orientation(byte[] bytes, BitmapFactory.Options bounds) {
+        String type = bounds.outMimeType;
+        return "image/gif".equals(type) || "image/bmp".equals(type) ? 1 : Picker.orientation(bytes);
+    }
+
+    /**
+     * A still image, upright: BitmapFactory leaves a photo as the camera stored it, which is on its side for a phone
+     * held up.
+     */
     private static Image decode(byte[] bytes, int maxPx, int coverWidth, int coverHeight, int blurPx) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        int orientation = orientation(bytes, bounds);
+        boolean turned = Picker.turned(orientation);
+        // As it is shown; the bitmap below is as it is stored until it is turned.
+        int width = turned ? bounds.outHeight : bounds.outWidth, height = turned ? bounds.outWidth : bounds.outHeight;
         BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inSampleSize = sample(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
+        options.inSampleSize = sample(width, height, maxPx, coverWidth, coverHeight);
         Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
         if (bitmap == null) return null;
         // A covering decode, past the view's longer side, is scaled from its power-of-two sample to the size it needs.
-        int[] exact = CoverDecode.size(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
-        if (exact != null && exact[0] < bitmap.getWidth() && exact[1] < bitmap.getHeight()) {
-            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, exact[0], exact[1], true);
-            if (scaled != bitmap) bitmap.recycle();
-            bitmap = scaled;
+        int[] exact = CoverDecode.size(width, height, maxPx, coverWidth, coverHeight);
+        if (exact != null) {
+            int w = turned ? exact[1] : exact[0], h = turned ? exact[0] : exact[1];
+            if (w < bitmap.getWidth() && h < bitmap.getHeight()) {
+                Bitmap scaled = Bitmap.createScaledBitmap(bitmap, w, h, true);
+                if (scaled != bitmap) bitmap.recycle();
+                bitmap = scaled;
+            }
+        }
+        android.graphics.Matrix upright = Picker.orientationMatrix(orientation);
+        if (!upright.isIdentity()) {
+            Bitmap shown = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), upright, false);
+            if (shown != bitmap) bitmap.recycle();
+            bitmap = shown;
         }
         if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
-        return new Image(bitmap, bounds.outWidth, bounds.outHeight);
+        return new Image(bitmap, width, height);
     }
 }
