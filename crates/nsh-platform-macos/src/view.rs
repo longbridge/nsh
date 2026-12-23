@@ -56,13 +56,14 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
-    NSEvent, NSEventType, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
+    NSEvent, NSEventType, NSResponder, NSTextInputClient, NSTextInputContext, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
 use objc2_foundation::{
-    NSArray, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSObject, NSObjectProtocol, NSPoint,
+    NSRange, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::{CALayer, CALayerDelegate, CATransform3D, kCAGravityBottomLeft};
 
@@ -704,6 +705,9 @@ pub(crate) struct Ivars {
     /// only once it goes into the view hierarchy or needs one
     /// ([`NshView::ensure_backed`], #2066).
     backed: Cell<bool>,
+    /// Something outside the tree keeps a weak reference to it: once
+    /// deleted it is not reused for another node ([`NshView::recycle`]).
+    weakly_held: Cell<bool>,
 }
 
 // Keeps `ViewObj` (`NSView` ~552 B + `Ivars`) within macOS libmalloc's
@@ -711,6 +715,110 @@ pub(crate) struct Ivars {
 const _: () = assert!(std::mem::size_of::<Ivars>() <= 448);
 
 impl Ivars {
+    /// Those of a new view of node `id` (`lazy`: with no backing layer yet).
+    fn new(id: NodeId, kind: ViewKind, lazy: bool) -> Self {
+        Ivars {
+            state: RefCell::new(ViewState::new(id, kind)),
+            container: RefCell::new(None),
+            glass_content: RefCell::new(None),
+            root: RefCell::new(None),
+            content: RefCell::new(None),
+            canvas_layers: RefCell::new(None),
+            stale: Cell::new(false),
+            unplaced: Cell::new(false),
+            // Not known until a first scan.
+            foreign: Cell::new(true),
+            dropped_draw: Cell::new(false),
+            rastered: Cell::new(false),
+            waiting: Cell::new(0),
+            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
+            sharpened: Cell::new(0.0),
+            parent: RefCell::new(None),
+            parent_id: Cell::new(None),
+            ns_hidden: Cell::new(false),
+            #[cfg(test)]
+            test_top_shown: Cell::new(None),
+            ns_frame: Cell::new(NSRect::ZERO),
+            layer_shifted: Cell::new(false),
+            leaf_of: Cell::new(0),
+            leaf_kids: RefCell::new(None),
+            listed_in: Cell::new(0),
+            listed_by: RefCell::new(None),
+            cell_box: RefCell::new(None),
+            box_paint: Cell::new(Default::default()),
+            box_sides: RefCell::new(None),
+            backed: Cell::new(!lazy),
+            weakly_held: Cell::new(false),
+        }
+    }
+
+    /// Makes them those of `new`. Every field is named, so that one added
+    /// later cannot be left out.
+    fn reset(&self, new: Ivars) {
+        let Ivars {
+            state,
+            container,
+            glass_content,
+            root,
+            content,
+            canvas_layers,
+            stale,
+            unplaced,
+            foreign,
+            dropped_draw,
+            rastered,
+            waiting,
+            scrolls,
+            sharpened,
+            parent,
+            parent_id,
+            ns_hidden,
+            ns_frame,
+            layer_shifted,
+            leaf_of,
+            leaf_kids,
+            listed_in,
+            listed_by,
+            cell_box,
+            box_paint,
+            box_sides,
+            backed,
+            weakly_held,
+            #[cfg(test)]
+            test_top_shown,
+        } = new;
+        self.state.replace(state.into_inner());
+        self.container.replace(container.into_inner());
+        self.glass_content.replace(glass_content.into_inner());
+        self.root.replace(root.into_inner());
+        self.content.replace(content.into_inner());
+        self.canvas_layers.replace(canvas_layers.into_inner());
+        self.stale.replace(stale.into_inner());
+        self.unplaced.replace(unplaced.into_inner());
+        self.foreign.replace(foreign.into_inner());
+        self.dropped_draw.replace(dropped_draw.into_inner());
+        self.rastered.replace(rastered.into_inner());
+        self.waiting.replace(waiting.into_inner());
+        self.scrolls.replace(scrolls.into_inner());
+        self.sharpened.replace(sharpened.into_inner());
+        self.parent.replace(parent.into_inner());
+        self.parent_id.replace(parent_id.into_inner());
+        self.ns_hidden.replace(ns_hidden.into_inner());
+        self.ns_frame.replace(ns_frame.into_inner());
+        self.layer_shifted.replace(layer_shifted.into_inner());
+        self.leaf_of.replace(leaf_of.into_inner());
+        self.leaf_kids.replace(leaf_kids.into_inner());
+        self.listed_in.replace(listed_in.into_inner());
+        self.listed_by.replace(listed_by.into_inner());
+        self.cell_box.replace(cell_box.into_inner());
+        self.box_paint.replace(box_paint.into_inner());
+        self.box_sides.replace(box_sides.into_inner());
+        self.backed.replace(backed.into_inner());
+        self.weakly_held.replace(weakly_held.into_inner());
+        #[cfg(test)]
+        self.test_top_shown.set(test_top_shown.get());
+    }
+
     fn has_surface(&self) -> bool {
         self.root
             .borrow()
@@ -932,7 +1040,119 @@ define_class!(
         }
     }
 
+    // SAFETY: AppKit invokes these SDK-typed callbacks on the main thread.
+    // `inputContext` returns `None` unless the view listens with `onTextInput`,
+    // so unsubscribed focusable views never open an input method context.
+    unsafe impl NSTextInputClient for ViewObj {
+        #[unsafe(method(insertText:replacementRange:))]
+        unsafe fn insert_text(&self, text: &AnyObject, _range: NSRange) {
+            if let Some(surface) = self.keyboard_surface() {
+                let view = NshView(self.retain());
+                if crate::text_input::custom_listening(&view)
+                    && let Some(text) = Self::client_text(text)
+                {
+                    crate::text_input::custom_insert(&surface, &view, &text);
+                }
+            }
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        unsafe fn command(&self, selector: Sel) {
+            if selector == sel!(cancelOperation:)
+                && let Some(surface) = self.keyboard_surface()
+            {
+                let view = NshView(self.retain());
+                crate::text_input::custom_cancel_view(&surface, &view);
+            }
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        unsafe fn set_marked(&self, text: &AnyObject, _selected: NSRange, _range: NSRange) {
+            if let Some(surface) = self.keyboard_surface() {
+                let view = NshView(self.retain());
+                if crate::text_input::custom_listening(&view)
+                    && let Some(text) = Self::client_text(text)
+                {
+                    crate::text_input::custom_set_marked(&surface, &view, &text);
+                }
+            }
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark(&self) {
+            if let Some(surface) = self.keyboard_surface() {
+                let view = NshView(self.retain());
+                crate::text_input::custom_finish(&surface, &view);
+            }
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selection(&self) -> NSRange {
+            match self.custom_marked() {
+                Some(text) => NSRange::new(text.encode_utf16().count(), 0),
+                None => NSRange::new(0, 0),
+            }
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            match self.custom_marked() {
+                Some(text) => NSRange::new(0, text.encode_utf16().count()),
+                None => NSRange::new(isize::MAX as usize, 0),
+            }
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked(&self) -> bool {
+            self.custom_marked().is_some()
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        unsafe fn substring(
+            &self,
+            _range: NSRange,
+            _actual: *mut NSRange,
+        ) -> Option<Retained<NSAttributedString>> {
+            None
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn attributes(&self) -> Retained<NSArray<NSAttributedStringKey>> {
+            NSArray::new()
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        unsafe fn first_rect(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
+            if !actual.is_null() {
+                // SAFETY: the caller gives a valid out pointer by contract.
+                unsafe { *actual = range };
+            }
+            let Some(window) = self.window() else {
+                return NSRect::ZERO;
+            };
+            // Top-left of this flipped view in window coordinates, then screen coordinates.
+            let in_window = self.convertRect_toView(NSRect::new(NSPoint::ZERO, NSSize::ZERO), None);
+            window.convertRectToScreen(in_window)
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index(&self, _point: NSPoint) -> usize {
+            0
+        }
+    }
+
     impl ViewObj {
+        #[unsafe(method_id(inputContext))]
+        fn input_context(&self) -> Option<Retained<NSTextInputContext>> {
+            let view = NshView(self.retain());
+            if crate::text_input::custom_listening(&view) {
+                // SAFETY: NSView's default NSTextInputContext lookup on the main thread.
+                unsafe { msg_send![super(self), inputContext] }
+            } else {
+                None
+            }
+        }
+
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -1139,6 +1359,8 @@ define_class!(
                 && let Some(surface) = self.keyboard_surface()
             {
                 let view = NshView(self.retain());
+                // The composition does not outlive the focus.
+                crate::text_input::custom_cancel_view(&surface, &view);
                 // Not when leaving the tree: its focus went unannounced
                 // (`input::removed`).
                 let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
@@ -1437,7 +1659,25 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            let handled = self.keyboard_surface().is_some_and(|surface| {
+            let surface = self.keyboard_surface();
+            // A focused view that listens with `onTextInput` gets its
+            // composing and typing keys interpreted by the input method, as
+            // a text view does; other keys report as usual.
+            if let Some(surface) = &surface {
+                let view = NshView(self.retain());
+                if crate::text_input::custom_listening(&view) {
+                    let composing = crate::text_input::custom_composing(surface, &view);
+                    let typing = crate::keyboard::types_text_input(event);
+                    if composing || typing {
+                        surface.measure(false, || {
+                            self.interpret(event);
+                            surface.revisit_if_moved();
+                        });
+                        return;
+                    }
+                }
+            }
+            let handled = surface.is_some_and(|surface| {
                 surface.measure(false, || {
                     // The raw key first, with the capture rules of the
                     // focused view: a captured key runs no default. The
@@ -1588,8 +1828,11 @@ define_class!(
             // SAFETY: NSView's own resize.
             unsafe { msg_send![super(self), setFrameSize: size] }
             // The root resized by its window or host (the rest also moves
-            // in [`NshView::place`]).
-            crate::sight::moved();
+            // in [`NshView::place`]). One never in a hierarchy shows nothing
+            // by its own frame ([`NshView::clear_for_reuse`]).
+            if self.ivars().backed.get() {
+                crate::sight::moved();
+            }
             if let Some(surface) = self.surface() {
                 surface.resized(size.width as f32, size.height as f32);
             } else if let Some(surface) = self.ivars().upgrade_window() {
@@ -2147,6 +2390,44 @@ impl ViewObj {
     // ancestors for keyboard handling; drawing and pointer hooks stay root-only.
     fn keyboard_surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.root_surface(Self::input_surface)
+    }
+
+    /// The marked text this view composes as a text input client, if any.
+    fn custom_marked(&self) -> Option<String> {
+        let surface = self.keyboard_surface()?;
+        let view = NshView(self.retain());
+        crate::text_input::custom_marked(&surface, &view)
+    }
+
+    /// Extracts plain text from an AppKit `NSTextInputClient` string argument,
+    /// which may be either an `NSString` or an `NSAttributedString`.
+    fn client_text(object: &AnyObject) -> Option<String> {
+        if let Some(string) = object.downcast_ref::<NSString>() {
+            Some(string.to_string())
+        } else {
+            object
+                .downcast_ref::<NSAttributedString>()
+                .map(|attributed| attributed.string().to_string())
+        }
+    }
+
+    /// Hands `event` to the input method, which calls this responder's
+    /// `NSTextInputClient` methods.
+    fn interpret(&self, event: &NSEvent) {
+        let events = NSArray::from_slice(&[event]);
+        // SAFETY: NSResponder's own method on the main thread.
+        let _: () = unsafe { msg_send![self, interpretKeyEvents: &*events] };
+    }
+
+    /// Discards AppKit's active marked-text session on this view, even after
+    /// `onTextInput` was removed from its event mask.
+    fn discard_marked_text(&self) {
+        // SAFETY: NSView's superclass `inputContext` on the main thread.
+        let context: Option<Retained<NSTextInputContext>> =
+            unsafe { msg_send![super(self), inputContext] };
+        if let Some(context) = context {
+            context.discardMarkedText();
+        }
     }
 
     /// `of` for this view, else for its nearest root: an ancestor, or the
@@ -2739,9 +3020,11 @@ fn foreign_mark(holder: &NSView) -> Option<&Cell<bool>> {
 /// keyboard focus: re-adding it to `container` would take the focus out
 /// of it (AppKit removes a view before adding it again).
 fn holds_focus(container: &NSView, view: &NSView) -> bool {
-    if superview(view).as_deref() != Some(container) {
-        return false;
-    }
+    superview(view).as_deref() == Some(container) && focus_within(view)
+}
+
+/// Whether the first responder of `view`'s window is `view` or in it.
+fn focus_within(view: &NSView) -> bool {
     let Some(responder) = view
         .window()
         .and_then(|w| crate::popup::focus_window(&w).firstResponder())
@@ -3082,6 +3365,71 @@ impl NshView {
         )
     }
 
+    /// A weak reference to it for what outlives its node (a selection).
+    pub(crate) fn weak(&self) -> objc2::rc::Weak<ViewObj> {
+        self.ivars().weakly_held.set(true);
+        objc2::rc::Weak::from_retained(&self.0)
+    }
+
+    /// Whether this handle is all that keeps the view alive.
+    pub(crate) fn sole_owner(&self) -> bool {
+        self.0.retainCount() == 1
+    }
+
+    /// Lets go of this deleted view, and of the leaves it alone still
+    /// holds, and puts the texts among them that can be another node's in
+    /// `spare`, up to `limit`.
+    ///
+    /// Freeing an `NSView` is most of what releasing a page of texts costs:
+    /// AppKit takes each out of a key view loop it never was in.
+    pub(crate) fn recycle(self, spare: &mut Vec<NshView>, limit: usize) {
+        // Held elsewhere (its parent, a client): it keeps what it is.
+        if !self.sole_owner() {
+            return;
+        }
+        let leaves = self.ivars().leaf_kids.take();
+        if let Some(leaves) = leaves {
+            let LeafChildren {
+                leaves, kids_order, ..
+            } = *leaves;
+            drop(kids_order);
+            for leaf in leaves {
+                NshView(leaf).recycle(spare, limit);
+            }
+        }
+        if spare.len() < limit && self.clear_for_reuse() {
+            spare.push(self);
+        }
+    }
+
+    /// Makes a text that never was more than a leaf what [`Self::mounted`]
+    /// returns, if nothing can tell it from a new one: AppKit has nothing of
+    /// it but its frame, and nothing refers to it.
+    fn clear_for_reuse(&self) -> bool {
+        let ivars = self.ivars();
+        if self.kind() != ViewKind::Text
+            || ivars.backed.get()
+            || ivars.weakly_held.get()
+            || ivars.ns_hidden.get()
+            // Written on its `NSView` with nobody asking.
+            || self.state().access().is_some_and(|a| a.test_id.is_some())
+            || self.ns().subviews().count() != 0
+            // A client was given its attributes, or itself.
+            || crate::access::asked()
+        {
+            return false;
+        }
+        ivars.reset(Ivars::new(self.id(), ViewKind::Text, true));
+        self.ns().setFrame(NSRect::ZERO);
+        true
+    }
+
+    /// A view [`Self::recycle`] kept, as node `id`'s.
+    pub(crate) fn reused(self, id: NodeId) -> Self {
+        self.ivars().state.borrow_mut().id = id;
+        self
+    }
+
     /// Gives it its backing layer if it was made without one, with what
     /// its layer shows written again: its leaves' box, decoration,
     /// opacity, transform and visibility.
@@ -3122,38 +3470,7 @@ impl NshView {
     }
 
     fn new_with(mtm: MainThreadMarker, id: NodeId, kind: ViewKind, lazy: bool) -> Self {
-        let obj = mtm.alloc::<ViewObj>().set_ivars(Ivars {
-            state: RefCell::new(ViewState::new(id, kind)),
-            container: RefCell::new(None),
-            glass_content: RefCell::new(None),
-            root: RefCell::new(None),
-            content: RefCell::new(None),
-            canvas_layers: RefCell::new(None),
-            stale: Cell::new(false),
-            unplaced: Cell::new(false),
-            // Not known until a first scan.
-            foreign: Cell::new(true),
-            dropped_draw: Cell::new(false),
-            rastered: Cell::new(false),
-            waiting: Cell::new(0),
-            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
-            sharpened: Cell::new(0.0),
-            parent: RefCell::new(None),
-            parent_id: Cell::new(None),
-            ns_hidden: Cell::new(false),
-            #[cfg(test)]
-            test_top_shown: Cell::new(None),
-            ns_frame: Cell::new(NSRect::ZERO),
-            layer_shifted: Cell::new(false),
-            leaf_of: Cell::new(0),
-            leaf_kids: RefCell::new(None),
-            listed_in: Cell::new(0),
-            listed_by: RefCell::new(None),
-            cell_box: RefCell::new(None),
-            box_paint: Cell::new(Default::default()),
-            box_sides: RefCell::new(None),
-            backed: Cell::new(!lazy),
-        });
+        let obj = mtm.alloc::<ViewObj>().set_ivars(Ivars::new(id, kind, lazy));
         // SAFETY: NSView's designated initializer.
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
         if !lazy {
@@ -3205,6 +3522,10 @@ impl NshView {
     /// The AppKit view.
     pub(crate) fn ns(&self) -> &NSView {
         &self.0
+    }
+
+    pub(crate) fn discard_marked_text(&self) {
+        self.0.discard_marked_text();
     }
 
     /// Its state.
@@ -5556,14 +5877,18 @@ impl NshView {
     }
 
     /// Detaches parent bookkeeping without calling `removeFromSuperview` or
-    /// blurring inputs when `self` holds inputs and moves to another parent
-    /// in the same `NSWindow`. AppKit's `addSubview:` then transfers the view
-    /// directly so first responder, field editors, and active IME compositions
-    /// stay intact. Returns `true` when detached in place.
+    /// blurring when `self` holds inputs or the keyboard focus and moves to
+    /// another parent in the same `NSWindow`. AppKit's `addSubview:` then
+    /// transfers the view directly so first responder, field editors, and
+    /// active IME compositions stay intact. Returns `true` when detached in
+    /// place.
     pub(crate) fn detach_for_same_window_insert(&self, parent: &NshView) -> bool {
         if self.is_leaf_layer()
-            || self.state().input_count == 0
             || self.parent_view().as_ref() == Some(parent)
+            || self.state().input_count == 0
+                // One that could go in the new parent as a leaf leaves the
+                // view hierarchy.
+                && (!focus_within(self.ns()) || self.box_ok(false))
         {
             return false;
         }
@@ -6296,6 +6621,55 @@ mod tests {
         state.style_box_mut().hidden = true;
         assert!(state.style.is_some());
         assert!(state.style().hidden);
+    }
+
+    /// A deleted page's texts are the next one's views, as new; not one
+    /// that something still holds, refers to, or that was a view.
+    #[test]
+    fn deleted_leaf_texts_are_reused_as_new() {
+        use nsh_core::prelude::px;
+        crate::access::forget_asked();
+        // SAFETY: detached views, on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let row = NshView::mounted(mtm, 1, ViewKind::View);
+        let texts: Vec<NshView> = (2..6)
+            .map(|id| {
+                let text = NshView::mounted(mtm, id, ViewKind::Text);
+                text.state_mut().frame = nsh_core::Bounds {
+                    origin: nsh_core::Point::new(px(3.0), px(4.0)),
+                    size: nsh_core::Size::new(px(50.0), px(20.0)),
+                };
+                text.state_mut().style_box_mut().opacity = 0.5;
+                text.insert_before(&row, None);
+                assert!(text.is_leaf_layer() && text.placed_once());
+                text
+            })
+            .collect();
+        let address = |v: &NshView| Retained::as_ptr(&v.0);
+        let plain = address(&texts[0]);
+        let held = texts[1].clone();
+        let weak = texts[2].weak();
+        texts[3].ensure_backed();
+
+        let mut spare = Vec::new();
+        // The texts first, while their row still holds them, then the row.
+        for text in texts {
+            text.recycle(&mut spare, 8);
+        }
+        assert!(spare.is_empty(), "the row holds them");
+        row.recycle(&mut spare, 8);
+        assert_eq!(spare.iter().map(address).collect::<Vec<_>>(), [plain]);
+        assert!(weak.load().is_none());
+        assert_eq!(held.id(), 3);
+
+        let text = spare.pop().unwrap().reused(9);
+        assert_eq!((text.id(), text.kind()), (9, ViewKind::Text));
+        assert!(!text.placed_once() && !text.is_leaf_layer() && !text.has_parent());
+        assert_eq!(text.ns().frame(), NSRect::ZERO);
+        assert!(text.state().style.is_none() && text.state().text.is_none());
+        assert!(text.ivars().content.borrow().is_none());
+        text.recycle(&mut spare, 0);
+        assert!(spare.is_empty(), "no more than the limit");
     }
 
     #[test]

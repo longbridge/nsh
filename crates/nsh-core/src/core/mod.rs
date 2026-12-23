@@ -2428,6 +2428,9 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// The view the core blurred as it left the window, until it takes the
+    /// focus again (`classes::blur_detached_focus`).
+    blur_told: Option<NodeId>,
     /// The chain changed since the focus watches last looked
     /// (`ElementRef::on_focus_in`).
     focus_within_changed: bool,
@@ -2527,6 +2530,9 @@ pub struct Core<M: TextEngine> {
     /// between calls for its capacity.
     inheriting: Vec<(Key, Rc<Inherited>)>,
     queue: Vec<Key>,
+    /// Texts changed in this flush whose boxes may resize, with the width
+    /// each was last measured in (`Core::remeasure_changed_texts`).
+    remeasure: Vec<(LayoutId, Option<Option<f32>>)>,
     /// Parents whose children moved, each once: their children's positions
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.

@@ -1247,6 +1247,43 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 
 没有图标时，系统显示默认图标。
 
+## 附带程序和其他文件
+
+桌面应用如果带有附带程序（例如语言服务器或本地服务），在 `nsh.json` 的 `assets` 中列出：即应用在导入的文件之外还要发布的
+文件和目录，路径相对于 `nsh.json`。只有某个平台的包需要的文件，写在 `macos`、`windows` 或 `linux` 中：
+
+```json
+{
+  "assets": ["worker/locales"],
+  "macos": { "assets": ["worker/macos"] },
+  "windows": { "assets": ["worker/windows"] },
+  "linux": { "assets": ["worker/linux"] }
+}
+```
+
+启动程序由应用的代码完成，用 `asset:/` URL 指定它：
+
+```tsx
+import process from "process";
+
+const program = process.platform === "windows" ? "worker.exe" : "worker";
+const worker = process.spawn(`asset:/worker/${process.platform}/${program}`);
+```
+
+应用可以直接运行自己发布的程序，不需要声明[能力](./sandbox-and-capabilities.md)。
+
+请在 `nsh package` 之前构建好这些文件。它会把它们和应用的其他资源一起复制，并保持目录结构，因此程序可以按相对位置找到
+自己的动态库和数据；压缩包、安装包和[更新](./app-updates.md)包里都有这些文件。路径指向应用目录之外或不存在时，打包会停止；空目录不会放进包里。
+[OTA 更新](./ota-updates.md)沿用已安装应用中的这些文件，修改它们需要新的应用构建。
+
+`asset:/` URL 指定文件时不必关心它在包里的位置，参数中也可以使用（[进程](../modules/standard-modules.md#进程)）。Rust crate 用
+[`registry.assets(assets!())`](./images-and-assets.md) 发布自己 `assets/` 目录中的文件，地址以 `asset:/@<package>/` 开头。
+
+在 macOS 上，这些文件位于 `Contents/Resources/nsh/assets/`。使用 `--sign` 时，`nsh package` 会在签名应用之前，先为其中的
+每个程序、动态库、framework 和附带应用签名（包括 crate 发布的），并按公证的要求启用 Hardened Runtime。每个文件保留它原有
+签名中的 entitlements，因此需要 entitlements 的程序（例如 JavaScript 运行时）请先带着它们签名。对于[未签名的包](#未签名的包)，
+请自行在签名应用之前为它们签名。
+
 ## 启动画面
 
 从点下图标到应用画出第一帧，iOS 显示应用的启动画面：`nsh.json` 没给时，是系统在应用外观下的背景色。`ios.launchScreen` 设置它的颜色和屏幕中央的一张图，浅色、深色外观可以共用一个，也可以各给一个：

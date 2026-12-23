@@ -119,6 +119,7 @@ final class Native {
     static final int SHARE_TEXT = 106;
     static final int AUX_CLICK = 107;
     static final int MEDIA_SESSION = 108;
+    static final int TEXT_INPUT = 109;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long

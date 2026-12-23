@@ -11,7 +11,8 @@
 //! which opens the device (the default adapter on Windows Direct3D 12 to match
 //! the window's Direct3D 11 device, otherwise a high-performance adapter, with
 //! all of its features and limits), so a surface without GPU views opens none
-//! and the main thread never waits for one.
+//! and the main thread never waits for one. A surface left without views closes
+//! it again after a while ([`IDLE_DEVICE`]); the next view opens another.
 //!
 //! On its frame clock, while [`GpuViews::wants_frame`], the backend calls
 //! [`GpuViews::tick`]: it asks the render thread for the frames due (a view
@@ -32,10 +33,16 @@
 //! goes to the background and comes back): the backend passes the new one,
 //! and the render thread lets go of the old one's surface before it lets go
 //! of the window, then renders into the new one at once.
+//!
+//! A renderer is the app's code and may panic. Every call into it goes through
+//! [`Renderer`] or [`caught`], so a panic takes that renderer away from its view
+//! and the render thread goes on with the other views. Should the thread itself
+//! end, no view wants a frame any more ([`GpuViews::wants_frame`]).
 
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -57,6 +64,11 @@ use crate::{
     frames::FrameTarget,
     shader_frame::{Frame, MAX_SIDE, PixelFormat},
 };
+
+/// How long a surface without views keeps its device: going from one page
+/// with a view to another does not open it again, and a surface that is done
+/// with views gives its memory back.
+const IDLE_DEVICE: Duration = Duration::from_secs(30);
 
 /// The device GPU views render with.
 struct Device {
@@ -273,8 +285,42 @@ struct Worker {
     tx: mpsc::Sender<Command>,
     /// Joined when the views go, so the device is gone with them.
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Set once the thread opened the device (`None`: no GPU).
-    device: Arc<OnceLock<Option<Device>>>,
+    device: Arc<Mutex<Opened>>,
+}
+
+/// The render thread's device, as the main thread sees it.
+#[derive(Default)]
+enum Opened {
+    /// Not open yet, or closed while no view needed it.
+    #[default]
+    Closed,
+    /// No GPU: views draw nothing.
+    Failed,
+    Open(wgpu::Device),
+}
+
+impl Worker {
+    /// Lets the device report the work it finished; `false` when none is
+    /// open. The lock is held meanwhile, so the main thread never has the
+    /// last handle of a device being closed, whose drop waits for the GPU.
+    fn poll(&self) -> bool {
+        let device = match self.device.try_lock() {
+            Ok(device) => device,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            // Being opened or closed: a later tick polls.
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let Opened::Open(device) = &*device else {
+            return false;
+        };
+        let _ = device.poll(wgpu::PollType::Poll);
+        true
+    }
+
+    /// The render thread panicked or never started: nothing answers commands.
+    fn ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
 }
 
 /// The main thread's side of a view.
@@ -342,6 +388,8 @@ pub struct GpuViews {
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
+    /// [`IDLE_DEVICE`], shorter in tests.
+    idle_device: Duration,
 }
 
 impl GpuViews {
@@ -363,6 +411,7 @@ impl GpuViews {
             outbox: Default::default(),
             wake: Default::default(),
             vulkan_guard,
+            idle_device: IDLE_DEVICE,
         }
     }
 
@@ -382,10 +431,17 @@ impl GpuViews {
                 self.outbox.clone(),
                 self.wake.clone(),
                 self.vulkan_guard.clone(),
+                self.idle_device,
             )
         });
-        // The thread ends only when `tx` drops: it is there.
+        // Fails once the thread ended, which was logged where it did: the
+        // command has no renderer to reach, and no view wants a frame.
         let _ = worker.tx.send(command);
+    }
+
+    /// The render thread ended: no view draws again.
+    fn ended(&self) -> bool {
+        self.worker.as_ref().is_some_and(Worker::ended)
     }
 
     /// View `id`'s renderer (`MountItem::GpuView`): a new one from
@@ -530,7 +586,8 @@ impl GpuViews {
     }
 
     /// Whether a call to [`Self::tick`] has something to do: a frame due,
-    /// one on its way back, or a displayed frame being cleared.
+    /// one on its way back, or a displayed frame being cleared. Nothing once
+    /// the render thread ended.
     pub fn wants_frame(&self) -> bool {
         self.views.values().any(|v| {
             v.needs_render()
@@ -539,7 +596,7 @@ impl GpuViews {
                         || frames.target.pending()
                         || (!has_area(v.pixels) && frames.presentation == Presentation::Frame)
                 })
-        })
+        }) && !self.ended()
     }
 
     /// Whether a view out of sight ([`Self::set_hidden`]) has a frame due,
@@ -550,6 +607,7 @@ impl GpuViews {
         self.views
             .values()
             .any(|v| v.due() && v.shared.hidden.load(Ordering::Acquire))
+            && !self.ended()
     }
 
     /// Asks the render thread for the frames due, and collects the frames
@@ -559,8 +617,7 @@ impl GpuViews {
         // Collect first: a collected frame frees its read-back buffer, so the
         // frame asked for below has one to render into instead of being
         // skipped while the GPU is only one frame ahead.
-        if let Some(Some(device)) = self.worker.as_ref().and_then(|w| w.device.get()) {
-            let _ = device.device.poll(wgpu::PollType::Poll);
+        if self.worker.as_ref().is_some_and(Worker::poll) {
             for (&id, view) in &self.views {
                 let changed = {
                     // Held by the render thread: collected on a later tick.
@@ -665,10 +722,63 @@ fn has_area((width, height): (u32, u32)) -> bool {
     width != 0 && height != 0
 }
 
+/// Runs an app's code, catching a panic as its message.
+fn caught<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+        match (
+            payload.downcast_ref::<String>(),
+            payload.downcast_ref::<&str>(),
+        ) {
+            (Some(message), _) => message.clone(),
+            (_, Some(message)) => (*message).to_owned(),
+            _ => "a panic".to_owned(),
+        }
+    })
+}
+
+/// A view's renderer. The app's code runs in its drop too, wherever that is.
+struct Renderer {
+    view: NodeId,
+    /// There until the drop.
+    renderer: Option<Box<dyn GpuRenderer>>,
+}
+
+impl Renderer {
+    /// View `view`'s renderer, made by `source`; `None` (logged) when it makes
+    /// none.
+    fn new(view: NodeId, source: &GpuSource) -> Option<Self> {
+        match caught(|| nsh_gpu::make_renderer(source)) {
+            Ok(Some(renderer)) => Some(Self {
+                view,
+                renderer: Some(renderer),
+            }),
+            Ok(None) => {
+                log::warn!("GPU views: view {view}'s renderer is no GPU renderer");
+                None
+            }
+            Err(message) => {
+                log::error!("GPU views: making view {view}'s renderer panicked: {message}");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        let renderer = self.renderer.take();
+        if let Err(message) = caught(|| drop(renderer)) {
+            let view = self.view;
+            log::error!("GPU views: dropping view {view}'s renderer panicked: {message}");
+        }
+    }
+}
+
 /// A view on the render thread.
 struct RenderView {
     shared: Arc<Shared>,
-    renderer: Option<Box<dyn GpuRenderer>>,
+    /// `None` too once it panicked ([`Self::call`]).
+    renderer: Option<Renderer>,
     made: Instant,
     pixels: (u32, u32),
     scale: f32,
@@ -696,11 +806,37 @@ impl Drop for RenderView {
 }
 
 impl RenderView {
-    fn update_due(&self) {
+    /// Calls its renderer's `method` through `f`; `None` without a renderer.
+    /// One that panics is in an unknown state, so it goes: the view keeps its
+    /// last frame and draws no other until it gets a new renderer.
+    fn call<R>(&mut self, method: &str, f: impl FnOnce(&mut dyn GpuRenderer) -> R) -> Option<R> {
+        let Renderer { view, renderer } = self.renderer.as_mut()?;
+        let renderer = renderer.as_mut()?;
+        match caught(|| f(renderer.as_mut())) {
+            Ok(result) => Some(result),
+            Err(message) => {
+                log::error!(
+                    "GPU views: view {view}'s renderer panicked in `{method}` and draws no more: {message}"
+                );
+                self.renderer = None;
+                // `dirty` stays: a collapsed view's frame is still to clear.
+                self.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
+                self.shared.external_dirty.store(false, Ordering::Release);
+                self.shared.due.store(false, Ordering::Release);
+                None
+            }
+        }
+    }
+
+    fn animating(&mut self) -> bool {
+        self.call("animating", |r| r.animating()).unwrap_or(false)
+    }
+
+    fn update_due(&mut self) {
         let due = self.renderer.is_some()
             && (self.dirty
                 || self.shared.external_dirty.load(Ordering::Acquire)
-                || self.renderer.as_ref().is_some_and(|r| r.animating()));
+                || self.animating());
         self.shared.due.store(due, Ordering::Release);
     }
 }
@@ -741,25 +877,41 @@ fn start(
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
+    idle_device: Duration,
 ) -> Worker {
     let (tx, rx) = mpsc::channel();
-    let device: Arc<OnceLock<Option<Device>>> = Arc::default();
+    let device: Arc<Mutex<Opened>> = Arc::default();
     let opened = device.clone();
     let spawned = std::thread::Builder::new()
         .name("nsh-gpu-views".into())
         .spawn(move || {
-            let device = opened.get_or_init(|| open_device(vulkan_guard)).as_ref();
-            run(device, format, &rx, &outbox, &wake);
+            let ran = caught(|| {
+                let open = || open_device(vulkan_guard.clone());
+                run(open, &opened, idle_device, format, &rx, &outbox, &wake);
+            });
+            if let Err(message) = ran {
+                log::error!("GPU views: the render thread panicked, they draw no more: {message}");
+            }
         });
     let thread = match spawned {
         Ok(thread) => Some(thread),
         Err(e) => {
             log::warn!("GPU views: no render thread ({e}); they draw nothing");
-            let _ = device.set(None);
+            publish(&device, Opened::Failed);
             None
         }
     };
     Worker { tx, thread, device }
+}
+
+/// Shows the main thread the device's new state. The state before is dropped
+/// with the lock released.
+fn publish(shown: &Mutex<Opened>, state: Opened) {
+    let before = std::mem::replace(
+        &mut *shown.lock().unwrap_or_else(PoisonError::into_inner),
+        state,
+    );
+    drop(before);
 }
 
 impl Drop for Worker {
@@ -778,15 +930,18 @@ impl Drop for Worker {
 /// pending on a live device, polls with bounded exponential backoff
 /// (`2 -> 4 -> 8 -> 16 -> max_backoff_ms`) until every pending callback has run
 /// or the device is lost, so long GPU submissions never lose callbacks even
-/// after the display clock stops.
+/// after the display clock stops. With none pending, `idle` bounds the wait:
+/// `Err(Timeout)` when no command came for that long. `Err(Disconnected)` once
+/// the main thread's side is gone.
 fn recv_next_command(
     rx: &mpsc::Receiver<Command>,
     pending_gpu_done: &AtomicUsize,
     device_lost: Option<&AtomicBool>,
     poll_backoff_ms: &mut u64,
     max_backoff_ms: u64,
+    idle: Option<Duration>,
     mut poll_device: impl FnMut(),
-) -> Option<Command> {
+) -> Result<Command, mpsc::RecvTimeoutError> {
     loop {
         let should_poll = device_lost.is_some_and(|lost| !lost.load(Ordering::Acquire))
             && pending_gpu_done.load(Ordering::Acquire) > 0;
@@ -795,7 +950,7 @@ fn recv_next_command(
             match rx.recv_timeout(Duration::from_millis(*poll_backoff_ms)) {
                 Ok(cmd) => {
                     *poll_backoff_ms = 2;
-                    return Some(cmd);
+                    return Ok(cmd);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     poll_device();
@@ -806,45 +961,80 @@ fn recv_next_command(
                         *poll_backoff_ms = (*poll_backoff_ms * 2).min(max_backoff_ms);
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(e) => return Err(e),
             }
         } else {
             *poll_backoff_ms = 2;
-            return rx.recv().ok();
+            return match idle {
+                Some(idle) => rx.recv_timeout(idle),
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
         }
     }
 }
 
 /// The render thread: takes the main thread's commands, renders the views
-/// due when asked, until the [`GpuViews`] goes.
+/// due when asked, until the [`GpuViews`] goes. The first view opens the
+/// device, and it closes once there has been no view for `idle_device`.
 fn run(
-    device: Option<&Device>,
+    open: impl Fn() -> Option<Device>,
+    shown: &Mutex<Opened>,
+    idle_device: Duration,
     format: PixelFormat,
     rx: &mpsc::Receiver<Command>,
     outbox: &Mutex<Outbox>,
     wake: &Arc<Mutex<Option<Wake>>>,
 ) {
     let mut views: FxHashMap<NodeId, RenderView> = FxHashMap::default();
-    let pending_gpu_done = Arc::new(AtomicUsize::new(0));
+    // `None`: closed; `Some(None)`: there is no GPU.
+    let mut opened: Option<Option<Device>> = None;
+    let mut pending_gpu_done = Arc::new(AtomicUsize::new(0));
     let mut poll_backoff_ms: u64 = 2;
-    while let Some(first) = recv_next_command(
-        rx,
-        &pending_gpu_done,
-        device.map(|d| d.lost.as_ref()),
-        &mut poll_backoff_ms,
-        32,
-        || {
-            if let Some(device) = device {
-                let _ = device.device.poll(wgpu::PollType::Poll);
+    loop {
+        let device = opened.as_ref().and_then(Option::as_ref);
+        let first = match recv_next_command(
+            rx,
+            &pending_gpu_done,
+            device.map(|d| d.lost.as_ref()),
+            &mut poll_backoff_ms,
+            32,
+            (views.is_empty() && opened.is_some()).then_some(idle_device),
+            || {
+                if let Some(device) = device {
+                    let _ = device.device.poll(wgpu::PollType::Poll);
+                }
+            },
+        ) {
+            Ok(command) => command,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                publish(shown, Opened::Closed);
+                opened = None;
+                // A lost device may never run its callbacks: they are not the
+                // next device's to wait for.
+                pending_gpu_done = Arc::default();
+                log::debug!("GPU views: no view left, device closed");
+                continue;
             }
-        },
-    ) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
         // Everything queued meanwhile, then one round of frames.
         let mut frame = false;
         for command in std::iter::once(first).chain(rx.try_iter()) {
+            if opened.is_none() && matches!(command, Command::Set(..)) {
+                let device = open();
+                publish(
+                    shown,
+                    match &device {
+                        Some(device) => Opened::Open(device.device.clone()),
+                        None => Opened::Failed,
+                    },
+                );
+                opened = Some(device);
+            }
+            let device = opened.as_ref().and_then(Option::as_ref);
             frame |= apply(&mut views, device, command, wake);
         }
-        let Some(device) = device else {
+        let Some(device) = opened.as_ref().and_then(Option::as_ref) else {
             for view in views.values() {
                 view.shared.due.store(false, Ordering::Release);
             }
@@ -889,13 +1079,7 @@ fn apply(
 ) -> bool {
     match command {
         Command::Set(id, shared, source) => {
-            let renderer = source.as_ref().and_then(|s| {
-                let made = nsh_gpu::make_renderer(s);
-                if made.is_none() {
-                    log::warn!("GPU views: view {id}'s renderer is no GPU renderer");
-                }
-                made
-            });
+            let renderer = source.as_ref().and_then(|s| Renderer::new(id, s));
             let view = views.entry(id).or_insert_with(|| RenderView {
                 shared,
                 renderer: None,
@@ -924,12 +1108,14 @@ fn apply(
             view.made = Instant::now();
             view.dirty = true;
             view.shared.external_dirty.store(false, Ordering::Release);
-            if let (Some(device), Some(renderer)) = (device, view.renderer.as_mut()) {
+            if let Some(device) = device
+                && view.renderer.is_some()
+            {
                 let waker = make_waker(&view.shared, wake);
                 let cx = GpuContext::new(&device.device, &device.queue)
                     .with_origin(&device.adapter, &device.instance)
                     .with_waker(waker);
-                renderer.prepare(&cx);
+                view.call("prepare", |r| r.prepare(&cx));
             } else {
                 // Invalidate any waker owned by a previous renderer on this view.
                 view.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
@@ -938,29 +1124,27 @@ fn apply(
         }
         Command::Props(id, props) => {
             if let Some(view) = views.get_mut(&id) {
-                if let Some(renderer) = view.renderer.as_mut() {
+                view.call("set_prop", |r| {
                     for (name, value) in &props {
-                        renderer.set_prop(name, value.as_ref());
+                        r.set_prop(name, value.as_ref());
                     }
-                }
+                });
                 view.dirty = true;
                 view.update_due();
             }
         }
         Command::Number(id, name, value) => {
             if let Some(view) = views.get_mut(&id) {
-                if let Some(renderer) = view.renderer.as_mut() {
-                    renderer.set_animated_number(&name, value);
-                }
+                view.call("set_animated_number", |r| {
+                    r.set_animated_number(&name, value)
+                });
                 view.dirty = true;
                 view.update_due();
             }
         }
         Command::Color(id, name, value) => {
             if let Some(view) = views.get_mut(&id) {
-                if let Some(renderer) = view.renderer.as_mut() {
-                    renderer.set_animated_color(&name, value);
-                }
+                view.call("set_animated_color", |r| r.set_animated_color(&name, value));
                 view.dirty = true;
                 view.update_due();
             }
@@ -1080,20 +1264,20 @@ fn render(
         }
         return cleared;
     }
-    let Some(renderer) = view.renderer.as_mut() else {
+    if view.renderer.is_none() {
         // Clear any stale `external_dirty` left by a race between an old
         // `GpuWaker` and `Command::Set(id, _, None)` so the host clock stops.
         view.shared.external_dirty.store(false, Ordering::Release);
         view.update_due();
         return false;
-    };
+    }
     if view.shared.hidden.load(Ordering::Acquire) {
         return false;
     }
     if view.shared.external_dirty.swap(false, Ordering::AcqRel) {
         view.dirty = true;
     }
-    if !view.dirty && !renderer.animating() {
+    if !view.dirty && !view.animating() {
         return false;
     }
     let (width, height) = view.pixels;
@@ -1146,8 +1330,18 @@ fn render(
         &mut encoder,
         &mut events,
     ));
-    renderer.render(&mut gpu_frame);
+    let rendered = view.call("render", |r| r.render(&mut gpu_frame));
     let on_gpu_done = gpu_frame.take_on_gpu_done();
+    if rendered.is_none() {
+        // A half-encoded frame is not submitted: its events are not sent and
+        // its callbacks do not run ([`GpuFrame::on_gpu_done`]).
+        drop((encoder, target));
+        view.shared.frames().target.abandon();
+        if let Err(message) = caught(|| drop(on_gpu_done)) {
+            log::error!("GPU views: dropping an `on_gpu_done` callback panicked: {message}");
+        }
+        return false;
+    }
     view.shared
         .frames()
         .target
@@ -1184,7 +1378,9 @@ fn render(
         let pending = Arc::clone(pending_gpu_done);
         device.queue.on_submitted_work_done(move || {
             for cb in on_gpu_done {
-                cb();
+                if let Err(message) = caught(cb) {
+                    log::error!("GPU views: an `on_gpu_done` callback panicked: {message}");
+                }
             }
             pending.fetch_sub(1, Ordering::AcqRel);
         });
@@ -1280,8 +1476,7 @@ mod tests {
             if views
                 .worker
                 .as_ref()
-                .and_then(|w| w.device.get())
-                .is_some_and(Option::is_none)
+                .is_some_and(|w| matches!(*w.device.lock().unwrap(), Opened::Failed))
             {
                 return false;
             }
@@ -1616,6 +1811,221 @@ mod tests {
         assert!(views.wants_frame(), "a frame may be on its way");
         drop(held);
         assert!(!views.wants_frame(), "nothing due once let go");
+    }
+
+    /// Where a [`Faulty`] renderer panics.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        Make,
+        Prepare,
+        SetProp,
+        AnimatedNumber,
+        AnimatedColor,
+        Animating,
+        Render,
+        Drop,
+        GpuDone,
+    }
+
+    /// Draws as [`Fill`] until its callback `fault` panics.
+    struct Faulty {
+        fault: Fault,
+        fill: Fill,
+        waker: Arc<Mutex<Option<GpuWaker>>>,
+    }
+
+    impl Faulty {
+        fn reach(&self, at: Fault) {
+            assert!(self.fault != at, "a renderer's fault in {at:?}");
+        }
+    }
+
+    impl GpuRenderer for Faulty {
+        fn prepare(&mut self, cx: &GpuContext<'_>) {
+            *self.waker.lock().unwrap() = Some(cx.waker());
+            self.reach(Fault::Prepare);
+        }
+
+        fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {
+            self.reach(Fault::SetProp);
+        }
+
+        fn set_animated_number(&mut self, _: &str, _: f64) {
+            self.reach(Fault::AnimatedNumber);
+        }
+
+        fn set_animated_color(&mut self, _: &str, _: Rgba) {
+            self.reach(Fault::AnimatedColor);
+        }
+
+        fn animating(&self) -> bool {
+            self.reach(Fault::Animating);
+            false
+        }
+
+        fn render(&mut self, frame: &mut GpuFrame<'_>) {
+            if self.fault == Fault::GpuDone {
+                frame.on_gpu_done(|| panic!("a renderer's fault in on_gpu_done"));
+            }
+            self.fill.render(frame);
+            self.reach(Fault::Render);
+        }
+    }
+
+    impl Drop for Faulty {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                self.reach(Fault::Drop);
+            }
+        }
+    }
+
+    /// Ticks until no view wants a frame, as a backend's frame clock does.
+    fn settle(views: &mut GpuViews, what: impl std::fmt::Debug) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while views.wants_frame() {
+            assert!(Instant::now() < deadline, "{what:?}: the clock never stops");
+            views.tick(|_| {});
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_panicking_renderer_stops_alone() {
+        for fault in [
+            Fault::Make,
+            Fault::Prepare,
+            Fault::SetProp,
+            Fault::AnimatedNumber,
+            Fault::AnimatedColor,
+            Fault::Animating,
+            Fault::Render,
+            Fault::Drop,
+            Fault::GpuDone,
+        ] {
+            let mut views = GpuViews::new(PixelFormat::Rgba);
+            // View 1 draws beside the faulty view 2.
+            let (source, _) = fill();
+            views.set(1, Some(source));
+            views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+            if !wait_for_frame(&mut views) {
+                eprintln!("no GPU: skipped");
+                return;
+            }
+            let waker = Arc::new(Mutex::new(None));
+            let frames = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let source = nsh_gpu::renderer_source({
+                let (waker, frames) = (waker.clone(), frames.clone());
+                move || {
+                    assert!(fault != Fault::Make, "a renderer's fault in its factory");
+                    Faulty {
+                        fault,
+                        fill: Fill {
+                            red: 0.0,
+                            frames: frames.clone(),
+                        },
+                        waker: waker.clone(),
+                    }
+                }
+            });
+            let red = [("red".into(), Some(JsonValue::from(1.0)))];
+            views.set(2, Some(source));
+            views.set_size(2, size(px(2.0), px(2.0)), 1.0);
+            views.set_props(2, &red);
+            views.set_animated(2, "red", AnimatedPropValue::Number(1.0));
+            views.set_animated(2, "red", AnimatedPropValue::Color(0xffff0000));
+            settle(&mut views, fault);
+
+            // It is not called again, whatever changes or wakes it.
+            let drawn = frames.load(Ordering::Relaxed);
+            let alive = matches!(fault, Fault::Drop | Fault::GpuDone);
+            assert_eq!(
+                drawn > 0,
+                alive || matches!(fault, Fault::Render | Fault::Animating),
+                "{fault:?}"
+            );
+            if !alive {
+                if let Some(waker) = waker.lock().unwrap().clone() {
+                    waker.wake();
+                }
+                assert!(!views.wants_frame(), "{fault:?}: its waker still wakes");
+                views.set_props(2, &red);
+                settle(&mut views, fault);
+                assert_eq!(frames.load(Ordering::Relaxed), drawn, "{fault:?}");
+            }
+
+            // The other view still draws.
+            views.set_props(1, &red);
+            assert!(wait_for_frame(&mut views));
+            views
+                .with_frame(1, |f| assert_eq!(f.pixels[..4], [255, 0, 0, 255]))
+                .unwrap();
+
+            // So does the view itself with another renderer, and without area
+            // it lets its last frame go.
+            let (source, frames) = fill();
+            views.set(2, Some(source));
+            settle(&mut views, fault);
+            assert!(frames.load(Ordering::Relaxed) > 0, "{fault:?}");
+            views.set_size(2, size(px(0.0), px(0.0)), 1.0);
+            settle(&mut views, fault);
+            views.remove(2);
+            settle(&mut views, fault);
+        }
+    }
+
+    /// A view collapsed in the same batch as its renderer's panic is still
+    /// cleared, which the frame clock waits for.
+    #[test]
+    fn a_view_collapsing_as_its_renderer_panics_is_cleared() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let source = nsh_gpu::renderer_source(|| Faulty {
+            fault: Fault::SetProp,
+            fill: Fill {
+                red: 0.0,
+                frames: Arc::default(),
+            },
+            waker: Arc::default(),
+        });
+        views.set(1, Some(source));
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        views.set_size(1, size(px(0.0), px(0.0)), 1.0);
+        views.set_props(1, &[("red".into(), None)]);
+        settle(&mut views, "collapsed");
+        assert_eq!(views.with_frame(1, |f| f.width), Some(0));
+    }
+
+    /// Without its render thread (it panicked, or never started) no view can
+    /// draw: the frame clocks stop asking.
+    #[test]
+    fn views_without_a_render_thread_want_no_frame() {
+        let ended = std::thread::spawn(|| {});
+        while !ended.is_finished() {
+            std::thread::yield_now();
+        }
+        for thread in [Some(ended), None] {
+            let mut views = GpuViews::new(PixelFormat::Rgba);
+            views.worker = Some(Worker {
+                tx: mpsc::channel().0,
+                thread,
+                device: Arc::default(),
+            });
+            let (source, _) = fill();
+            views.set(1, Some(source));
+            views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+            #[cfg(target_os = "android")]
+            views.views[&1]
+                .shared
+                .windowed
+                .store(true, Ordering::Release);
+            assert!(!views.wants_frame());
+            views.set_hidden(1, true);
+            assert!(!views.due_out_of_sight());
+        }
     }
 
     #[test]
@@ -2067,7 +2477,7 @@ mod tests {
         let polls_bg = Arc::clone(&polls);
         let worker = std::thread::spawn(move || {
             let mut backoff = 1;
-            recv_next_command(&rx, &p_bg, Some(&l_bg), &mut backoff, 1, || {
+            recv_next_command(&rx, &p_bg, Some(&l_bg), &mut backoff, 1, None, || {
                 let n = polls_bg.fetch_add(1, Ordering::AcqRel) + 1;
                 if n == 120 {
                     p_bg.fetch_sub(1, Ordering::AcqRel);
@@ -2088,7 +2498,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(polls.load(Ordering::Acquire), 120);
         tx.send(Command::Frame).unwrap();
-        assert!(matches!(worker.join().unwrap(), Some(Command::Frame)));
+        assert!(matches!(worker.join().unwrap(), Ok(Command::Frame)));
 
         // 2. Device lost while a callback is still pending: polling stops
         // immediately instead of spinning forever.
@@ -2101,7 +2511,7 @@ mod tests {
         let polls2_bg = Arc::clone(&polls2);
         let worker2 = std::thread::spawn(move || {
             let mut backoff = 1;
-            recv_next_command(&rx2, &p2, Some(&l2), &mut backoff, 1, || {
+            recv_next_command(&rx2, &p2, Some(&l2), &mut backoff, 1, None, || {
                 let n = polls2_bg.fetch_add(1, Ordering::AcqRel) + 1;
                 if n == 5 {
                     l2.store(true, Ordering::Release);
@@ -2116,7 +2526,139 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(polls2.load(Ordering::Acquire), 5);
         drop(tx2);
-        assert!(worker2.join().unwrap().is_none());
+        assert!(matches!(
+            worker2.join().unwrap(),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    /// Has the device it is prepared with keep a value, which goes once every
+    /// handle of that device did.
+    struct Marked(Option<Arc<()>>, Fill);
+
+    impl GpuRenderer for Marked {
+        fn prepare(&mut self, cx: &GpuContext<'_>) {
+            if let Some(mark) = self.0.take() {
+                cx.device().on_uncaptured_error(Arc::new(move |e| {
+                    let _ = &mark;
+                    panic!("{e}");
+                }));
+            }
+        }
+
+        fn render(&mut self, frame: &mut GpuFrame<'_>) {
+            self.1.render(frame);
+        }
+    }
+
+    /// Mounts view 1 and waits for its frame: what is left of its device's
+    /// mark, or `None` when there is no GPU.
+    fn mount_marked(views: &mut GpuViews) -> Option<Weak<()>> {
+        let mark = Arc::new(());
+        let marked = Arc::downgrade(&mark);
+        let mark = Mutex::new(Some(mark));
+        let source = nsh_gpu::renderer_source(move || {
+            let fill = Fill {
+                red: 0.0,
+                frames: Arc::default(),
+            };
+            Marked(mark.lock().unwrap().take(), fill)
+        });
+        views.set(1, Some(source));
+        views.set_size(1, size(px(8.0), px(8.0)), 1.0);
+        wait_for_frame(views).then_some(marked)
+    }
+
+    #[test]
+    fn the_device_closes_without_views_and_opens_for_the_next() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.idle_device = Duration::from_millis(50);
+        let Some(first) = mount_marked(&mut views) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        // A view with nothing new to show still needs its device.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(first.strong_count() > 0, "closed under a mounted view");
+
+        views.remove(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while first.strong_count() > 0 {
+            assert!(Instant::now() < deadline, "the idle device stays open");
+            views.tick(|_| panic!("no view to report"));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!views.wants_frame());
+
+        let second = mount_marked(&mut views).expect("the device opens again");
+        assert!(second.strong_count() > 0);
+        let shown = views.with_frame(1, |f| (f.width, f.height, f.pixels[3]));
+        assert_eq!(shown, Some((8, 8, 255)), "the next view shows its frame");
+    }
+
+    /// A view whose renderer panicked holds the device only while it is
+    /// mounted, and the next view draws with a new one.
+    #[test]
+    fn the_device_closes_after_a_view_whose_renderer_panicked() {
+        struct Broken(Marked);
+
+        impl GpuRenderer for Broken {
+            fn prepare(&mut self, cx: &GpuContext<'_>) {
+                self.0.prepare(cx);
+            }
+
+            fn render(&mut self, _: &mut GpuFrame<'_>) {
+                panic!("a renderer's fault in render");
+            }
+        }
+
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.idle_device = Duration::from_millis(50);
+        // Opens the device, or finds that there is no GPU.
+        let Some(first) = mount_marked(&mut views) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let source = nsh_gpu::renderer_source(|| {
+            let fill = Fill {
+                red: 0.0,
+                frames: Arc::default(),
+            };
+            Broken(Marked(None, fill))
+        });
+        views.set(1, Some(source));
+        settle(&mut views, "broken");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(first.strong_count() > 0, "closed under a mounted view");
+
+        views.remove(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while first.strong_count() > 0 {
+            assert!(Instant::now() < deadline, "the idle device stays open");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!views.wants_frame());
+
+        let second = mount_marked(&mut views).expect("the device opens again");
+        assert!(second.strong_count() > 0);
+        let shown = views.with_frame(1, |f| (f.width, f.height, f.pixels[3]));
+        assert_eq!(shown, Some((8, 8, 255)), "the next view shows its frame");
+    }
+
+    #[test]
+    fn a_view_soon_after_the_last_keeps_the_device() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let Some(first) = mount_marked(&mut views) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        views.remove(1);
+        std::thread::sleep(Duration::from_millis(100));
+        let (source, _) = fill();
+        views.set(1, Some(source));
+        views.set_size(1, size(px(8.0), px(8.0)), 1.0);
+        assert!(wait_for_frame(&mut views));
+        assert!(first.strong_count() > 0, "opened another device");
     }
 
     /// Release benchmark for `GpuViews` hot path (`wants_frame` + `tick`),

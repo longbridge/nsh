@@ -1566,8 +1566,10 @@ impl MenuItem {
     /// the color of the menu's text; a bitmap keeps its colors. It loads
     /// off the main thread and shows once it has (one that fails to load
     /// leaves the item without an icon, with a warning). GTK's menus show
-    /// no icons beside labels, and a terminal shows no images. For an SF
-    /// Symbol name for iOS header menus, use [`Self::symbol`] instead.
+    /// no icons beside labels, and a terminal shows no images. Android's own
+    /// selection menu (`selectionMenu`) shows none either; some
+    /// manufacturers' versions show them in its overflow. For an SF Symbol
+    /// name for iOS header menus, use [`Self::symbol`] instead.
     pub fn icon(mut self, src: impl Into<ImageSrc>) -> Self {
         self.icon = Some(src.into());
         self
