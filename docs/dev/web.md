@@ -568,6 +568,11 @@ The browser calls the glue's closures outside any `nsh_*` call (a WebSocket mess
 the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `request_pump` import, which
 `Player.requestPump` coalesces into one `nsh_pump`.
 
+The app's own timers and promises are the browser's too: nothing pumps after one. So whatever `web/browser/` calls that
+queues work for the core asks for a pump itself, with the `wake` its module is given (`requestPump`). A write without it
+shows at the engine's next deadline or the next input. `browser-check.py` (`idle-writes`) writes from a timer while the
+engine has nothing due.
+
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was

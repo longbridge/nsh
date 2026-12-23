@@ -67,7 +67,7 @@ export function createDom(invoke, values, reactive, live, wake) {
           ownedNodes.set(key, list);
           reactive.cleanup(() => {
             ownedNodes.delete(key);
-            if (live() && !values.closed && list.length) invoke(317, [list]);
+            if (live() && !values.closed && list.length) { invoke(317, [list]); wake(); }
           });
         }
         list.push(id);
