@@ -45,6 +45,12 @@
 //! adapter, with all of its features and limits (read them from
 //! [`GpuContext::device`]). Where no GPU answers, GPU views draw nothing of
 //! their own.
+//!
+//! A native surface left without GPU views closes its device after a while,
+//! which gives its memory back, and the next view opens another. So what is
+//! made with a device belongs to the renderer [`GpuRenderer::prepare`] made it
+//! for: something shared by several renderers is used only with the device that
+//! made it.
 
 use std::{sync::Arc, time::Duration};
 
