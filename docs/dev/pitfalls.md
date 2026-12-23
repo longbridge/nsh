@@ -614,6 +614,12 @@ Things that were found the hard way. Read the section of the area you change bef
   return early on an unchanged value, `setCameraDistance` does not: it invalidates the view on every call. Animated
   values and transitions write a view's whole transform each frame, so `Mounter.setPerspective` sets it only when it
   moves (it was a fifth of the UI thread's time on the gallery's Animations demo).
+- **Android, ripples without bounds need a background above them**: a `RippleDrawable` with no mask is drawn past its
+  view, by projecting its render node onto the nearest background above it. Boxes, texts and images draw their
+  decoration themselves, without a `View` background (`Decor.decorate`), so such a ripple would land on a view further
+  up, under the fill of the box it is in. `Decor.UNBOUNDED_RIPPLE` gives the nearest one above the ripple its
+  background back, and a box that holds native views keeps its own, for their ripples. What a view shows under its
+  content is `Decor.under(view)`, not `getBackground()`.
 - **Android, transforms animated every frame and accessibility**: View's transform setters report a subtree change to
   accessibility whenever the value moves, so a transform set every frame keeps a screen reader receiving content
   changes (and `uiautomator dump` never finds the window idle) for as long as a spinner turns. The platform's own
@@ -837,6 +843,10 @@ Things that were found the hard way. Read the section of the area you change bef
   edit, connection call and batch end, since keyboards start and end it in many ways (`setComposingRegion` included); a
   value JS sets meanwhile waits for its end (`setText` restarts the keyboard, which commits the pre-edit text), and is
   never applied from inside the text watcher.
+  `setSingleLine`, `setInputType` and `setKeyListener` restart the keyboard as well and drop the composing span, even
+  when they set what is already set: `InputBox.configure` calls them only as the type, `multiline` or `editable`
+  changes, so a field restyled while an input method composes keeps the composition
+  (`tests/input-composition/run.py`).
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on
@@ -969,6 +979,12 @@ Things that were found the hard way. Read the section of the area you change bef
   the first stop on screen (`ArrowEntry`, #2361). An embedded `NshView` can have host views beside it and host scroll
   views around it, which Android's handling of an unconsumed arrow reaches (`focusSearch` from `NshView`, a host
   `ScrollView`'s `arrowScroll`): `KeyDispatch.elsewhere` asks the same and leaves such an arrow to the host.
+- **Native chrome keeps the old display density.** A `Toolbar` reads its insets, its title's margins and its
+  navigation button's size from the theme in pixels when it is made, and has no way to read them again. The activity
+  keeps its views when the density changes (Settings' display size, a window moved to another display), so
+  `StackBox.ScreenBox` makes the toolbar again and applies its last configuration to it; a screen out of the window
+  does so as it comes back. `TabBarComponent` makes its tabs again for the same reason. `tests/header-density/run.py`
+  checks both on a device or emulator.
 - **Android, a GPU view's `TextureView` window, replaced**: Android destroys a `TextureView`'s `SurfaceTexture` when
   the app goes to the background or the view leaves its window, and makes a new one when it shows. A hand-rolled render
   thread that kept the old window, or set the new one up on a stale surface, left half the screen black after the app
@@ -1491,5 +1507,6 @@ Things that were found the hard way. Read the section of the area you change bef
   emulators) intercepts taps on inputs — turn it off with `adb shell settings put secure stylus_handwriting_enabled 0`.
 
 - **Windows RichEdit**: never set `TXTBIT_ADVANCEDINPUT` on a windowless RichEdit host; msftedit aborts (0x40000015) on focus. Enable TSF with `EM_SETEDITSTYLE SES_USECTF` instead.
+- **Windows RichEdit checks no spelling without key downs**: `IMF_SPELLCHECKING` alone does nothing for text that comes as `WM_CHAR` only: no underline, no correction, until any `WM_KEYDOWN` (a Backspace) reaches it, after which the next words are checked. Test spelling in a fresh field, with real keys and no edit key pressed. A correction ignores the length limit (`TxGetMaxLength`), so `char_input` undoes one that goes past `maxLength`.
 - **Windows RichEdit draws by GDI's DPI**: `TxDrawD2D` turns its client pixels into the target's units with the window DC's DPI (`richedit::dpi`, the system's DPI in a per-monitor aware process), not with the target's own DPI. On a monitor of another scale than the system's the two differ, and the text was drawn scaled from the target's origin, out of the field (typed text invisible, caret and placeholder in place). `InputState::record` scales the recording by `richedit::target_scale`.
 - **Windows RichEdit invalidates while it draws**: `TxDrawD2D` and the client-rectangle updates around it call `TxInvalidateRect` inside the window's `WM_PAINT`; a paint asked for there never comes back as another `WM_PAINT`, which left the surface waiting forever (typed text not shown until something else repainted). The field ignores what RichEdit invalidates while it is drawn (`Editor::drawing`), and `Surface::paint` asks again, once the frame is done, for what was requested during it.

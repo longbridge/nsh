@@ -34,7 +34,7 @@ final class ModalHost {
     private final KeyDispatch keys;
     private Dialog dialog;
     int animation; // 0 slide, 1 fade, 2 none
-    /** `closeOnEscape`: the back button (Android's Escape) closes it here, then tells JS. */
+    /** `closeOnEscape`: the back button or a keyboard's Escape closes it here, then tells JS. */
     boolean closeOnEscape = true;
     /** The content reaches under the status bar (else it starts below). */
     private boolean translucent;
@@ -205,6 +205,20 @@ final class ModalHost {
             @SuppressWarnings("deprecation")
             public void onBackPressed() {
                 backPressed();
+            }
+
+            /**
+             * A keyboard's Escape that neither a view nor a shortcut in this
+             * window took. Android's dialogs cancel on it only while they are
+             * cancelable, which this one is not: it goes back as Back does.
+             * A held key asks once, so its repeats leave a dialog under this
+             * one alone.
+             */
+            @Override
+            public boolean onKeyDown(int keyCode, KeyEvent event) {
+                if (keyCode != KeyEvent.KEYCODE_ESCAPE || !event.hasNoModifiers()) return super.onKeyDown(keyCode, event);
+                if (event.getRepeatCount() == 0) backPressed();
+                return true;
             }
         };
         if (container.getParent() instanceof ViewGroup) ((ViewGroup) container.getParent()).removeView(container);
@@ -422,7 +436,7 @@ final class ModalHost {
     }
 
     /**
-     * The back button, Android's Escape. Answered from `closeOnEscape`, not
+     * The back button, or a keyboard's Escape. Answered from `closeOnEscape`, not
      * by asking JS: close here (reported as `RequestClose` with reason
      * `cancel`, then `Dismiss` when gone), or only report it (`open`
      * decides).
@@ -707,7 +721,7 @@ final class ModalHost {
             if (mounter.contextClick(this, e)) return true;
             android.view.MotionEvent t = mounter.keyboardTap(e);
             boolean tracking = touches.onTouch(t);
-            boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.holdsGlass();
+            boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.followsGesture();
             if (t != e) t.recycle();
             return handled;
         }
@@ -723,12 +737,12 @@ final class ModalHost {
 
         @Override
         public boolean dispatchKeyEvent(KeyEvent e) {
-            return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);
+            return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e) || keys.scroll(e);
         }
 
         @Override
         public boolean dispatchKeyShortcutEvent(KeyEvent e) {
-            return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e);
+            return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e) || mounter.selectionShortcut(e);
         }
 
         @Override

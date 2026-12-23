@@ -9879,7 +9879,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 return;
             }
-            _ => return,
+            // Nothing to keep for a ref made later.
+            WindowEvent::ClosePress { .. } => {}
+            // The root's.
+            WindowEvent::QuitRequest | WindowEvent::Reopen => return,
         }
         if let Some((_, this)) = self.components.js_windows.get(&id) {
             let _entered = self.components.runtime.enter();
