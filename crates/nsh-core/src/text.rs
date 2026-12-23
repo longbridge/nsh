@@ -1717,7 +1717,7 @@ pub trait TextEngine {
     }
 
     /// Whether the editable input's native text honors explicit OpenType
-    /// feature settings. If not, the core measures its value and field
+    /// features and variable font axes. If not, the core measures its value and field
     /// sample without them, while still allowing them on the placeholder.
     #[doc(hidden)]
     fn supports_input_font_features(&self) -> bool {
@@ -3352,6 +3352,24 @@ mod tests {
         assert_ne!(a.layout_hash(), b.layout_hash());
         b = a.clone();
         b.paragraph_strut.as_mut().unwrap().font_feature_settings = FontFeatureSettings::default();
+        assert!(!a.layout_eq(&b));
+        assert_ne!(a.layout_hash(), b.layout_hash());
+    }
+
+    #[test]
+    fn font_axes_are_part_of_text_measurement_identity() {
+        let style = ResolvedTextStyle {
+            font_variation_settings: FontVariationSettings::parse("'wdth' 75, 'GRAD' 150").unwrap(),
+            ..Default::default()
+        };
+        let mut a = AttributedText::default();
+        a.push("123", style);
+        let mut b = a.clone();
+        b.spans[0].style.font_variation_settings =
+            FontVariationSettings::parse("'GRAD' 150.0, 'wdth' 75").unwrap();
+        assert!(a.layout_eq(&b));
+        assert_eq!(a.layout_hash(), b.layout_hash());
+        b.spans[0].style.font_variation_settings = Default::default();
         assert!(!a.layout_eq(&b));
         assert_ne!(a.layout_hash(), b.layout_hash());
     }

@@ -1418,9 +1418,20 @@ fn tagged_settings(input: &str, value: impl Fn(&str) -> Option<u32>) -> Option<V
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FontVariationSettings(u32);
 
-/// The interned lists: the axes with their values' bits, and their CSS.
-static VARIATIONS: LazyLock<Mutex<Vec<InternedFeatures>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+#[derive(Default)]
+struct VariationTable {
+    /// By the axes and their values' bits.
+    ids: HashMap<&'static [Feature], FontVariationSettings>,
+    values: Vec<InternedVariations>,
+}
+
+struct InternedVariations {
+    axes: &'static [([u8; 4], f32)],
+    css: &'static str,
+}
+
+static VARIATIONS: LazyLock<Mutex<VariationTable>> =
+    LazyLock::new(|| Mutex::new(VariationTable::default()));
 
 impl FontVariationSettings {
     /// Parses CSS: quoted axis tags (four ASCII letters, digits or
@@ -1441,40 +1452,41 @@ impl FontVariationSettings {
         let axes: BTreeMap<_, _> = axes.into_iter().collect();
         let entries: Vec<Feature> = axes.into_iter().collect();
         let mut table = VARIATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = table.iter().position(|v| v.entries == entries) {
-            return Some(Self(at as u32 + 1));
+        if let Some(&id) = table.ids.get(entries.as_slice()) {
+            return Some(id);
         }
-        use std::fmt::Write;
-        let mut css = String::new();
-        for (tag, value) in &entries {
-            if !css.is_empty() {
-                css.push_str(", ");
-            }
-            let tag = std::str::from_utf8(tag).expect("validated ASCII tag");
-            write!(css, "\"{tag}\" {}", f32::from_bits(*value)).ok()?;
-        }
-        table.push(InternedFeatures {
-            entries: Box::leak(entries.into_boxed_slice()),
-            css: Box::leak(css.into_boxed_str()),
+        let id = Self(u32::try_from(table.values.len()).ok()?.checked_add(1)?);
+        let axes: Vec<_> = entries
+            .iter()
+            .map(|&(tag, value)| (tag, f32::from_bits(value)))
+            .collect();
+        let css: Vec<_> = axes
+            .iter()
+            .map(|(tag, value)| format!("\"{}\" {value}", tag.escape_ascii()))
+            .collect();
+        // For the process's lifetime, as `FontFeatureSettings::intern`.
+        table.values.push(InternedVariations {
+            axes: Box::leak(axes.into_boxed_slice()),
+            css: Box::leak(css.join(", ").into_boxed_str()),
         });
-        u32::try_from(table.len()).ok().map(Self)
+        table.ids.insert(Box::leak(entries.into_boxed_slice()), id);
+        Some(id)
     }
 
     /// The axes and their values, by tag.
-    pub fn axes(self) -> impl Iterator<Item = ([u8; 4], f32)> {
-        let entries: &'static [Feature] = match self.0 {
-            0 => &[],
-            at => VARIATIONS.lock().unwrap_or_else(|e| e.into_inner())[at as usize - 1].entries,
-        };
-        entries.iter().map(|&(tag, v)| (tag, f32::from_bits(v)))
+    pub fn axes(self) -> &'static [([u8; 4], f32)] {
+        if self.0 == 0 {
+            return &[];
+        }
+        VARIATIONS.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].axes
     }
 
     /// The canonical CSS.
     pub fn css(self) -> &'static str {
-        match self.0 {
-            0 => "normal",
-            at => VARIATIONS.lock().unwrap_or_else(|e| e.into_inner())[at as usize - 1].css,
+        if self.0 == 0 {
+            return "normal";
         }
+        VARIATIONS.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].css
     }
 }
 
@@ -6226,10 +6238,7 @@ mod tests {
     fn font_variation_settings_parse_css() {
         let parse = FontVariationSettings::parse;
         let settings = parse("'wdth' 75, \"GRAD\" -12.5, 'wdth' 60").unwrap();
-        assert_eq!(
-            settings.axes().collect::<Vec<_>>(),
-            [(*b"GRAD", -12.5), (*b"wdth", 60.0)]
-        );
+        assert_eq!(settings.axes(), [(*b"GRAD", -12.5), (*b"wdth", 60.0)]);
         assert_eq!(settings.css(), "\"GRAD\" -12.5, \"wdth\" 60");
         assert_eq!(parse(settings.css()), Some(settings));
         assert_eq!(parse("'GRAD' -0"), parse("'GRAD' 0"));

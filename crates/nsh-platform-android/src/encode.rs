@@ -2090,6 +2090,10 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         Some(features) => e.string(features),
         None => e.int(-1),
     }
+    match crate::text::font_axes(s) {
+        Some(axes) => e.string(axes),
+        None => e.int(-1),
+    }
 }
 
 // --- Canvas drawings (`CanvasPainter.java`) ---------------------------------
@@ -2878,7 +2882,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_carry_text_layout_align_letter_spacing_and_font_features() {
+    fn inputs_carry_text_layout_align_letter_spacing_and_font_settings() {
         use nsh_core::{FontVariant, InputConfig, Points, ResolvedTextStyle, TextAlign};
 
         let config = InputConfig {
@@ -2932,23 +2936,30 @@ mod tests {
         assert_eq!(with_variant[7], 2.5f32.to_bits() as i32);
         let encoded = encode_for(config.clone());
         assert!(
-            matches!(&encoded.objects[*with_variant.last().unwrap() as usize],
+            matches!(&encoded.objects[with_variant[with_variant.len() - 2] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'tnum' 1")
         );
+        assert_eq!(with_variant.last(), Some(&-1));
 
         let mut explicit = config.clone();
         explicit.style.font_feature_settings =
             nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
-        let index = *ints_for(explicit.clone()).last().unwrap() as usize;
-        assert!(matches!(&encode_for(explicit.clone()).objects[index],
+        explicit.style.font_variation_settings =
+            nsh_core::FontVariationSettings::parse("'wdth' 75.5, 'GRAD' 150").unwrap();
+        let ints = ints_for(explicit.clone());
+        let objects = encode_for(explicit.clone()).objects;
+        assert!(matches!(&objects[ints[ints.len() - 2] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'ss01' 3, 'tnum' 0"));
+        assert!(matches!(&objects[*ints.last().unwrap() as usize],
+            Obj::Str(s) if s == "'GRAD' 150, 'wdth' 75.5"));
 
         let mut reset = explicit;
         reset.style.letter_spacing = Points(0.0);
         reset.style.font_variant = FontVariant(0);
         reset.style.font_feature_settings = Default::default();
+        reset.style.font_variation_settings = Default::default();
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
-        assert_eq!(*reset_ints.last().unwrap(), -1);
+        assert_eq!(reset_ints[reset_ints.len() - 2..], [-1, -1]);
     }
 }

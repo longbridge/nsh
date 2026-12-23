@@ -4092,23 +4092,35 @@ pub trait Styled: Sized {
         self
     }
 
-    /// Explicit OpenType feature settings (an empty list resets inheritance).
-    fn font_feature_settings(mut self, settings: crate::FontFeatureSettings) -> Self {
-        self.style().value(
-            StyleKey::FontFeatureSettings,
-            PropertyValue::FontFeatureSettings(Some(settings)),
-        );
+    /// Turns OpenType features on and off (CSS's `font-feature-settings`),
+    /// written as in CSS, or `normal` to reset inherited ones:
+    ///
+    /// ```
+    /// use nsh_core::prelude::*;
+    ///
+    /// text("Office").font_feature_settings("'liga' off, 'ss01' 2");
+    /// ```
+    ///
+    /// Also takes a [`FontFeatureSettings`](crate::FontFeatureSettings).
+    fn font_feature_settings(mut self, settings: impl IntoReactive<SharedString>) -> Self {
+        self.style()
+            .bind_value(settings, |s, settings: SharedString| {
+                s.css(StyleKey::FontFeatureSettings, &settings);
+            });
         self
     }
 
-    /// The values of a variable font's axes (CSS's `font-variation-settings`),
-    /// written as in CSS:
+    /// Sets the axes of a variable font (CSS's `font-variation-settings`),
+    /// written as in CSS, or `normal` to reset inherited ones:
     ///
     /// ```
     /// use nsh_core::prelude::*;
     ///
     /// text("Selected").font_variation_settings("'GRAD' 150, 'wdth' 75");
     /// ```
+    ///
+    /// A `wght` in it wins over [`font_weight`](Styled::font_weight), and an
+    /// axis the font does not have does nothing.
     fn font_variation_settings(mut self, settings: impl IntoReactive<SharedString>) -> Self {
         self.style()
             .bind_value(settings, |s, settings: SharedString| {
@@ -4899,6 +4911,27 @@ mod tests {
 
     fn s() -> StyleRefinement {
         StyleRefinement::default()
+    }
+
+    #[test]
+    fn font_settings_take_css() {
+        let new = StyleRefinement::default;
+        let features = crate::FontFeatureSettings::new(&[(*b"liga", 0), (*b"ss01", 2)]).unwrap();
+        let classes = "font-features-['liga'_off,'ss01'_2]";
+        same(new().font_feature_settings("'liga' off, 'ss01' 2"), classes);
+        same(new().font_feature_settings(features), classes);
+        same(
+            new().font_feature_settings(crate::FontFeatureSettings::default()),
+            "font-features-[normal]",
+        );
+        same(
+            new().font_variation_settings("'GRAD' 150, 'wdth' 75"),
+            "[font-variation-settings:'GRAD'_150,'wdth'_75]",
+        );
+        same(
+            new().font_variation_settings(format!("'wdth' {}", 60)),
+            "[font-variation-settings:'wdth'_60]",
+        );
     }
 
     #[test]

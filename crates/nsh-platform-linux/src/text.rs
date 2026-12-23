@@ -161,8 +161,7 @@ pub(crate) fn font_description(
             if !axes.is_empty() {
                 axes.push(',');
             }
-            let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
-            let _ = write!(axes, "{tag}={value}");
+            let _ = write!(axes, "{}={value}", tag.escape_ascii());
         }
         desc.set_variations(Some(&axes));
     }
@@ -4268,6 +4267,40 @@ mod tests {
         assert!(width("'sups' 1") > normal);
         assert_eq!(width("'sups' 0"), normal);
         assert_eq!(width("normal"), normal);
+    }
+
+    #[test]
+    fn font_variations_change_measured_width() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        // Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+        engine
+            .register_font(include_bytes!(
+                "../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf"
+            ))
+            .unwrap();
+        let width = |axes, font_weight| {
+            let style = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+                font_size: Points(40.0),
+                font_weight,
+                font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                ..Default::default()
+            };
+            engine
+                .measure(&engine.prepare(&text(&[("HHHHHHHH", style)])), None)
+                .width
+        };
+        let normal = width("normal", 400);
+        // Both ends of the axis: the platform may pick one by the font size.
+        let small = width("'opsz' 14", 400);
+        let display = width("'opsz' 32", 400);
+        assert!((display - small).abs() > Points(1.0));
+        // The weight stays, and a `wght` axis wins over it, as in CSS.
+        let bold = width("normal", 900);
+        assert!((bold - normal).abs() > Points(1.0));
+        assert!((width("'opsz' 32", 900) - display).abs() > Points(1.0));
+        assert_eq!(width("'wght' 900", 400), bold);
+        assert_eq!(width("normal", 400), normal);
     }
 
     /// Sweeps `t` from 400pt down to 35pt and back up in sub-point steps,

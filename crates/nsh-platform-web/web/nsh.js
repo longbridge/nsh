@@ -131,8 +131,8 @@ function withinView(el, e) {
 const CARET_STYLE = [
   "direction", "boxSizing", "width", "height", "borderTopWidth", "borderRightWidth", "borderBottomWidth",
   "borderLeftWidth", "borderStyle", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "fontStyle",
-  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings", "textAlign",
-  "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
+  "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily", "fontFeatureSettings",
+  "fontVariationSettings", "textAlign", "textTransform", "textIndent", "letterSpacing", "wordSpacing", "tabSize",
 ];
 /** `accessibilityRole`s whose ARIA role has another name; others are the same. */
 const ARIA_ROLES = {
@@ -1465,6 +1465,14 @@ function ensureMeasureBox() {
   return true;
 }
 
+/** Sets a run's OpenType features and variable font axes (`FontSettings::css`), after `font`, which resets them. */
+function setFontSettings(style, settings) {
+  if (settings === "normal") return;
+  const [features, variations = "normal"] = settings.split(";");
+  style.fontFeatureSettings = features;
+  style.fontVariationSettings = variations;
+}
+
 /**
  * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
  * (`normal`, `tabular-nums`, ...), measured on a hidden span with a run's
@@ -1479,7 +1487,7 @@ function measureDrawnText(font, numeric, text, features = "normal") {
     measureSpan.style.letterSpacing = "normal";
     measureSpan.style.font = font;
     measureSpan.style.fontVariantNumeric = numeric;
-    if (features !== "normal") measureSpan.style.fontFeatureSettings = features;
+    setFontSettings(measureSpan.style, features);
     measureSpanFont = font;
     measureSpanNumeric = numeric;
     measureSpanFeatures = features;
@@ -1510,7 +1518,7 @@ function measureDrawnBatch(styles, texts, styleIndices, out) {
       + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;";
     group.style.font = font;
     group.style.fontVariantNumeric = numeric;
-    if (features !== "normal") group.style.fontFeatureSettings = features;
+    setFontSettings(group.style, features);
     groups[s] = group;
     frags[s] = document.createDocumentFragment();
   }

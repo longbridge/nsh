@@ -96,6 +96,26 @@ fn arbitrary_font_feature_settings() {
     }
 }
 
+#[test]
+fn arbitrary_font_variation_settings() {
+    let settings = |classes| styled(classes).text.font_variation_settings;
+    assert_eq!(
+        settings("[font-variation-settings:'GRAD'_150,'wdth'_75]"),
+        crate::FontVariationSettings::parse("'GRAD' 150, 'wdth' 75")
+    );
+    assert_eq!(
+        settings("[font-variation-settings:'GRAD'_150] [font-variation-settings:normal]"),
+        Some(Default::default())
+    );
+    for invalid in [
+        "[font-variation-settings:GRAD]",
+        "[font-variation-settings:'GRAD']",
+        "-[font-variation-settings:'GRAD'_150]",
+    ] {
+        assert!(!parse(&themed(), invalid).unknown().is_empty(), "{invalid}");
+    }
+}
+
 fn styled(classes: &str) -> Style {
     let (env, states) = cx(0);
     styled_with(classes, env, (390.0, 844.0), states).0
