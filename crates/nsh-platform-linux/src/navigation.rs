@@ -1290,8 +1290,12 @@ impl Nav {
         }
         if view.kind() == ViewKind::Input {
             crate::text_input::focus(&view);
-        } else {
+        } else if crate::key_focus::is_stop(&view) {
             crate::key_focus::focus(&view);
+        } else if view.is_focusable() {
+            // Text selected in it, which stayed selected under the modal,
+            // gets its keys back (Ctrl+C, Escape).
+            view.grab_focus();
         }
     }
 

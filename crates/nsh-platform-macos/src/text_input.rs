@@ -2740,16 +2740,18 @@ fn with_focused<R>(
 }
 
 /// The input focused in `window` leaves the tree
-/// ([`crate::input::removed`]): its focus is reported gone now, so the end
-/// of its editing says nothing to it.
-pub(crate) fn taken_out(window: &objc2_app_kit::NSWindow) {
-    let _ = with_focused(window, |_, cx| {
-        if let Some((surface, view, input)) = cx.get()
-            && input.focused.replace(false)
-        {
+/// ([`crate::input::end_focus`]): its focus is reported gone now, so the end
+/// of its editing says nothing to it. Returns the input's view.
+pub(crate) fn taken_out(window: &objc2_app_kit::NSWindow) -> Option<NshView> {
+    with_focused(window, |_, cx| {
+        let (surface, view, input) = cx.get()?;
+        input.focused.replace(false).then(|| {
             set_focused(&surface, &view, false);
-        }
-    });
+            view
+        })
+    })
+    .ok()
+    .flatten()
 }
 
 /// The input that has the keyboard focus, if one of the app's has it.
@@ -4138,6 +4140,15 @@ impl InputState {
         let keep = keep
             || self.pending_selection.get().is_some()
             || self.config.borrow().select_text_on_focus;
+        if !self.focused.get()
+            && self.config.borrow().caret_hidden
+            && let Some((surface, _, _)) = self.cx.get()
+        {
+            // The user goes on in an Editor or a RichEditor: Copy and Select
+            // All are about its text, not one selected before around it
+            // ([`selects_around`]).
+            crate::text::clear(&surface);
+        }
         let editor = self.editor.borrow().clone();
         editor.focus(keep);
     }

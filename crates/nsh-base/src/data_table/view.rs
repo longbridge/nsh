@@ -2545,9 +2545,15 @@ fn overlays(dt: Dt) -> impl IntoElement {
             .child(props.empty.place(|slot| slot))
         }))
         .child(when(loading, move || {
+            let wheel = dt.clone();
             view()
                 .absolute()
                 .inset_0()
+                // As over the empty state: the rows around what the app put
+                // in it stay the hit layer's, and a wheel over that moves
+                // the table from here.
+                .pointer_events(PointerEvents::BoxNone)
+                .on_wheel(move |e: &nsh_core::WheelEvent| wheel.pan_by_wheel(e))
                 .child(props.loading_view.place(|slot| slot))
         }))
 }

@@ -88,6 +88,7 @@ impl Mounter {
         self.stale_values.clear();
         crate::access::end_batch(surface, &self.views);
         crate::navigation::end_batch(surface);
+        crate::key_focus::release_hidden_focus(surface);
         crate::system::end_batch(surface);
         crate::selectable_view::end_batch(surface);
         crate::view::warm_spares();

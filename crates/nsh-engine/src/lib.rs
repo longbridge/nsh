@@ -3633,6 +3633,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             App::Js(bundle) => bundle.trial.clone(),
             App::Rust(_) => None,
         };
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        updates::started();
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let system_tx = tx.clone();
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
@@ -6874,6 +6876,9 @@ fn handle<M: TextEngine>(
                 if dismiss {
                     return true;
                 }
+            }
+            if state.core.blur_told(id, event) {
+                return true;
             }
             // A built-in menu yields to the app's around it, to a JS
             // listener as to a Rust one.

@@ -24,6 +24,7 @@ OTA（over-the-air，空中下发）更新把打包应用的 TSX 作为[签名�
 | 界面、逻辑、样式、导入的图片和字体（TSX） | 可以 | |
 | TSX 需要更新版本的 NSH | | 需要 |
 | 应用的 Rust 代码：其 crate 的组件、模块和原生视图 | | 需要 |
+| `nsh.json` [`assets`](./packaging.md#附带程序和其他文件) 列出的附带程序和文件 | | 需要 |
 | 平台从已安装应用读取的内容：名称、图标、URL scheme、`ios`、`android` 和 `macos` 键、权限 | | 需要 |
 | 超出已安装应用声明的[能力](./sandbox-and-capabilities.md) | | 需要：包最多获得已安装应用的能力 |
 | `nsh.json` 的 `"updater"`：清单来源、信任的根密钥 | | 需要 |

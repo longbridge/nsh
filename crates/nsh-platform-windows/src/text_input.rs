@@ -2584,14 +2584,13 @@ pub(crate) fn blink_caret_for_test(view: &NshView) {
 }
 
 /// `view` was removed ([`crate::input::removed`]): a field in it loses the
-/// focus without a blur, its `FOCUSED` state cleared.
-pub(crate) fn removed(surface: &Surface, view: &NshView) {
-    let field = FOCUS.with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()));
-    if let Some(field) = field
-        && crate::input::holds(view, &field)
-    {
-        drop_quietly(surface, &field);
-    }
+/// focus without a blur, its `FOCUSED` state cleared. Returns that field.
+pub(crate) fn removed(surface: &Surface, view: &NshView) -> Option<NshView> {
+    let field = FOCUS
+        .with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))
+        .filter(|field| crate::input::holds(view, field))?;
+    drop_quietly(surface, &field);
+    Some(field)
 }
 
 /// The focused `field` loses the focus without a word.
@@ -3923,6 +3922,12 @@ pub(crate) fn focus(view: &NshView) {
 /// anyway ([`tab_to`]).
 fn focus_selecting(surface: &Rc<Surface>, view: &NshView) {
     let arrives = focused(surface).as_ref() != Some(view);
+    if arrives && crate::access::is_editor_sink(&view.state()) {
+        // The user goes on in the editor: Copy and Select All are about its
+        // text, not one selected before around it ([`copies_around`]).
+        crate::text::clear_selected();
+        crate::selectable_view::clear();
+    }
     set_focus(surface, Some(view));
     if arrives
         && let Some(input) = input_of(view)
@@ -6550,6 +6555,34 @@ mod tests {
             fallback_px, segoe_px,
             "fallback stack rendered as Segoe UI instead of Consolas"
         );
+    }
+
+    /// GDI has the family of a variable font under the name Windows derives,
+    /// not the one in the file.
+    #[test]
+    fn a_registered_variable_font_renders_in_an_input() {
+        use nsh_core::TextEngine;
+
+        crate::text::DWriteTextEngine::default()
+            .register_font(include_bytes!(
+                "../tests/fonts/InterVariable-Stat-Subset.ttf"
+            ))
+            .expect("register the font");
+        let surface = Surface::new(Default::default());
+        let (_, input, _) = make_input_with_family(&surface, 204, "NSH Test Variable", "HHHH");
+        assert!(input.use_gdi.get());
+        assert_eq!(format_family(&input), "NSH Test Variable");
+        assert_eq!(face_name(&input), "NSH Test Variable Text");
+        let (_, missing, _) = make_input_with_family(&surface, 205, "NSH Test Variable", "HHHH");
+        missing.with_editor(|e| {
+            e.update(
+                |p| copy_face_name(&mut p.char_format.Base.szFaceName, "UnregFont"),
+                TXTBIT_CHARFORMATCHANGE,
+            );
+        });
+        let (pixels, ink) = render_input(&input);
+        assert!(ink.is_some(), "the input drew no ink");
+        assert_ne!(pixels, render_input(&missing).0, "GDI lacks the font");
     }
 
     #[test]
