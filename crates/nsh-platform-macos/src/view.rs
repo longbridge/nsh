@@ -1662,10 +1662,12 @@ define_class!(
             let surface = self.keyboard_surface();
             // A focused view that listens with `onTextInput` gets its
             // composing and typing keys interpreted by the input method, as
-            // a text view does; other keys report as usual.
+            // a text view does; other keys report as usual. A key that
+            // bubbled here from a focused view inside is not this view's
+            // text.
             if let Some(surface) = &surface {
                 let view = NshView(self.retain());
-                if crate::text_input::custom_listening(&view) {
+                if self.is_first_responder() && crate::text_input::custom_listening(&view) {
                     let composing = crate::text_input::custom_composing(surface, &view);
                     let typing = crate::keyboard::types_text_input(event);
                     if composing || typing {
@@ -2410,6 +2412,14 @@ impl ViewObj {
                 .downcast_ref::<NSAttributedString>()
                 .map(|attributed| attributed.string().to_string())
         }
+    }
+
+    /// Whether this view is its window's first responder, and not only an
+    /// ancestor a key bubbles to.
+    fn is_first_responder(&self) -> bool {
+        self.window()
+            .and_then(|window| window.firstResponder())
+            .is_some_and(|responder| std::ptr::addr_eq(&*responder, self))
     }
 
     /// Hands `event` to the input method, which calls this responder's

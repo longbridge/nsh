@@ -201,6 +201,8 @@ mod tap_feedback;
 #[cfg(target_os = "macos")]
 mod text_clip;
 #[cfg(target_os = "macos")]
+mod text_input_bubble;
+#[cfg(target_os = "macos")]
 mod text_view_selection;
 #[cfg(target_os = "macos")]
 mod title_bar;
@@ -451,6 +453,7 @@ fn main() {
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
                 window_press::run();
                 keyboard::run();
+                text_input_bubble::run();
             } else if std::env::var_os("NSH_CLAMPED_SCROLL_CHECK_ONLY").is_some() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
@@ -604,6 +607,7 @@ fn main() {
                 window_tab_layout::run();
                 presenting::run();
                 keyboard::run();
+                text_input_bubble::run();
                 ime::run();
                 input_hidden::run();
                 input_tab_stops::run();
