@@ -567,67 +567,105 @@ fn the_header_stays_above_a_long_menus_items() {
     }
 }
 
-/// A menu of two short items under a header whose text is far longer.
+const LONG_HEADER: &str = "A header far longer than the widest of the items in the menu below it";
+
+/// A menu and a context menu, each of two short items under a header whose
+/// text is far longer, and a menu of two short items under a short one.
 #[component]
-fn LongTitledMenu() -> impl IntoElement {
-    view().pt(px(100.0)).pl(px(40.0)).child(
-        menu()
-            .trigger(
-                view()
-                    .test_id("sort")
-                    .w(px(80.0))
-                    .h(px(30.0))
-                    .child(text("Sort")),
-            )
-            .header(text(
-                "A header far longer than the widest of the items in the menu below it",
-            ))
-            .child(menu_item().test_id("name").h(px(30.0)).child(text("Name")))
-            .child(menu_item().test_id("size").h(px(30.0)).child(text("Size"))),
-    )
+fn LongTitledMenus() -> impl IntoElement {
+    let trigger = |id: &'static str| view().test_id(id).w(px(80.0)).h(px(30.0)).child(text(id));
+    let item = |id: &'static str, label: &'static str| {
+        menu_item().test_id(id).h(px(30.0)).child(text(label))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(trigger("sort"))
+                .header(text(LONG_HEADER))
+                .child(item("name", "Name"))
+                .child(item("size", "Size")),
+        )
+        .child(
+            context_menu()
+                .trigger(trigger("doc"))
+                .header(text(LONG_HEADER))
+                .child(item("name", "Name"))
+                .child(item("size", "Size")),
+        )
+        .child(
+            menu()
+                .trigger(trigger("order"))
+                .header(text("Sort by"))
+                .child(item("name", "Up"))
+                .child(item("size", "Down")),
+        )
 }
 
-/// As a popup the menu fits its items, not its header: a header longer
-/// than every item wraps in the width the items give the popup, and does
-/// not widen it.
+/// As a popup a menu fits its items, not its header: a header longer than
+/// every item wraps in the popup's width and does not widen it, a `Menu`'s
+/// and a `ContextMenu`'s alike. With a header the popup is at least 128
+/// points wide, so a short one stays on its line over narrow items.
 #[test]
 fn a_long_header_wraps_in_the_popups_width() {
-    let mut config = EngineConfig {
-        viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root::<LongTitledMenu>())
-    };
-    config.environment.os = Os::MacOs;
-    config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).expect("the engine starts");
-    app.first_render().unwrap();
-    app.press("id:sort").unwrap();
-    app.wait_for("Name").unwrap();
-    app.wait(std::time::Duration::from_millis(400)).unwrap();
-    let item = app
-        .screen()
-        .layout_nodes()
-        .into_iter()
-        .find(|n| n.test_id.as_deref() == Some("name"))
-        .expect("the first item")
-        .bounds;
-    let header = app
-        .screen()
-        .layout("text:A header far longer than the widest of the items in the menu below it")
-        .unwrap()
-        .unwrap()
-        .bounds;
-    assert!(
-        item.size.width < px(200.0),
-        "the popup keeps its items' width: {item:?}"
-    );
-    assert!(
-        header.size.width <= item.size.width && header.size.height > px(30.0),
-        "the header wraps in the popup's width: {header:?} over {item:?}"
-    );
-    assert!(
-        header.bottom() <= item.origin.y,
-        "the items start under all of it: {header:?} over {item:?}"
-    );
+    // The trigger to open, by a press or the secondary button, and the
+    // header's text.
+    for (trigger, secondary, title) in [
+        ("sort", false, LONG_HEADER),
+        ("doc", true, LONG_HEADER),
+        ("order", false, "Sort by"),
+    ] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<LongTitledMenus>())
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        match secondary {
+            true => app.right_click(&format!("id:{trigger}")).unwrap(),
+            false => app.press(&format!("id:{trigger}")).unwrap(),
+        }
+        app.wait_for(title).unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        let item = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("name"))
+            .unwrap_or_else(|| panic!("{trigger}: the first item"))
+            .bounds;
+        let header = app
+            .screen()
+            .layout(&format!("text:{title}"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert_eq!(
+            item.size.width,
+            px(128.0),
+            "{trigger}: the floor, not the header's width: {item:?}"
+        );
+        assert!(
+            item.origin.x >= px(40.0),
+            "{trigger}: it stays where it opened: {item:?}"
+        );
+        assert!(
+            header.size.width <= item.size.width,
+            "{trigger}: the header keeps to the popup's width: {header:?} over {item:?}"
+        );
+        assert_eq!(
+            header.size.height > px(30.0),
+            title == LONG_HEADER,
+            "{trigger}: a long header wraps, a short one does not: {header:?}"
+        );
+        assert!(
+            header.bottom() <= item.origin.y,
+            "{trigger}: the items start under all of it: {header:?} over {item:?}"
+        );
+    }
 }
 
 /// A search field over the File menu: the field edits while the pointer

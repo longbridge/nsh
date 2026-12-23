@@ -73,6 +73,13 @@ use crate::{
 /// (less than the platforms' long press, so it opens while the finger is
 /// still down), and how far it may move meanwhile.
 const HOLD: Duration = Duration::from_millis(400);
+/// How wide a popup with a `header` is at least. Its items give it its
+/// width, and a menu of narrow items (a column of icons, two-letter
+/// labels) would wrap a short title over them: a dropdown's list has its
+/// trigger's width as this floor, a menu has none. What menus commonly take
+/// as their least width (shadcn/ui's `min-w-[8rem]`); the app's `min-w-*`
+/// on `popupClass` asks for more.
+const HEADER_FLOOR: Points = px(128.0);
 /// How long the pointer rests on a submenu's trigger before the submenu
 /// opens: sweeping down a column of triggers opens none of them on the
 /// way, as the desktops' menus wait (GTK's popover menus, Windows' menu
@@ -2259,7 +2266,8 @@ fn surface(
             // wide as the popup's inside, which a margin as wide takes back
             // from what it asks of the popup (as the dropdown's list holds
             // its `empty` and footer, `listbox.rs`). A view of no height
-            // across the popup tells that width.
+            // across the popup tells that width, and keeps it from going
+            // under `HEADER_FLOOR`.
             let fitted = !is_terminal();
             let inside = signal(None::<Points>);
             let given = move || inside.get().unwrap_or_default();
@@ -2279,6 +2287,7 @@ fn surface(
                         .accessible(false)
                         .accessibility_elements_hidden(true)
                         .on_layout(move |frame: &Bounds<Points>| inside.set(Some(frame.size.width)))
+                        .child(view().w(HEADER_FLOOR))
                 },
             );
             let popup = presence
