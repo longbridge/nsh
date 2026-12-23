@@ -1,7 +1,7 @@
 // Our own idea.
 import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, keymap, mount, reduceMotion, safeArea, setColorScheme, ShaderEffect, signal, Text, untracked, View } from "nsh";
 import { Button } from "nsh/base";
-import { focusRing, Icon } from "./palette";
+import { Icon } from "./palette";
 
 // A printed photo book. A page can be taken anywhere: the point under the
 // finger stays under it, and the paper bends over to follow. The picture on its
@@ -724,7 +724,7 @@ type Sheet =
 
 const PAGES: Sheet[] = [
   { kind: "end" },
-  { kind: "title", title: "Four days north", line: "Photographs from the first week of October" },
+  { kind: "title", title: "Four days north", line: "Pictures from the first week of October" },
   { kind: "full", name: "The ridges at dawn", scene: "ridges" },
   { kind: "framed", name: "The sea at six", scene: "sea", day: "Thursday", text: "The wind dropped at six, so we stayed until the light had gone." },
   { kind: "framed", name: "The track", scene: "road", day: "Friday", text: "Eleven kilometres, one gate, nobody." },
@@ -812,6 +812,8 @@ function Printed(props: { index: number; width: number; height: number }) {
 
 const INK = "#f4f5f7";
 const QUIET = "#a9afba";
+/** The keyboard's focus, light enough for the dark table. */
+const FOCUS = { outlineWidth: 2, outlineStyle: "solid", outlineColor: "#8fc1ff", outlineOffset: 2 } as const;
 /** The shade beside the spine, the same as the shader's. */
 const GUTTER = [0, 0.02, 0.045, 0.08, 0.13, 0.2, 0.3, 0.45, 0.7, 1].map((x) => [x, 0.30 * Math.exp(-x / 0.035) + 0.13 * Math.exp(-x / 0.16)]);
 const gutter = (to: "left" | "right") => `linear-gradient(to ${to}, ${GUTTER.map(([x, dark]) => `rgba(0,0,0,${dark.toFixed(4)}) ${x * 100}%`).join(", ")})`;
@@ -934,7 +936,7 @@ function Screen(props: { stage: Stage }) {
       onPress={arrow.onPress}
       activeStyle={{ scale: 0.97 }}
       hoverStyle={{ backgroundColor: "#2a2f3a" }}
-      focusVisibleStyle={focusRing(22)}
+      focusVisibleStyle={FOCUS}
       style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#20242d", opacity: arrow.off ? 0.4 : 1, transitionProperty: "background-color, scale, opacity", transitionDuration: 120 }}
     >
       <Icon name={arrow.icon} size={18} weight={1.8} tint={INK} />
@@ -1031,7 +1033,7 @@ function Screen(props: { stage: Stage }) {
                   onPress={() => book.go(opening)}
                   activeStyle={{ scale: 0.97 }}
                   hoverStyle={{ opacity: 1 }}
-                  focusVisibleStyle={focusRing(4)}
+                  focusVisibleStyle={{ ...FOCUS, outlineOffset: -2, borderRadius: 8, opacity: 1 }}
                   style={{ height: 48, paddingHorizontal: single() ? 2 : 6, justifyContent: "center", opacity: here() ? 1 : 0.55, transitionProperty: "opacity, scale", transitionDuration: 160 }}
                 >
                   <View style={{ flexDirection: "row", gap: 1, padding: 2, borderRadius: 4, borderWidth: 1.5, borderColor: here() ? INK : "#ffffff00" }}>
