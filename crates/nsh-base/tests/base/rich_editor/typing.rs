@@ -503,6 +503,67 @@ fn the_caret_shows_after_the_composition() {
     });
 }
 
+/// A composition that fits at the end of a line, before text that wraps:
+/// the caret stays with it, not at the next line's start, where the caret
+/// between the same two characters is drawn otherwise.
+#[test]
+fn the_caret_stays_after_a_composition_at_a_lines_end() {
+    // 26 letters of 20 points, then one of 120 that does not fit in 600.
+    let doc = paragraphs(&[&format!("{}W", "a".repeat(26))]);
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+            HarnessProps {
+                session: Some(session(doc.clone())),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app =
+        Headless::start_with_text_engine(config, || super::sizing::ProportionalWrapEngine)
+            .expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    focus(&mut app);
+    keys(&mut app, &["ctrl+end", "left"]);
+    see(&mut app, "Sel 27-27");
+    let caret = |app: &Headless| {
+        let caret = app.screen().layout("id:rich-editor-caret").unwrap();
+        caret.expect("a caret").bounds.origin
+    };
+    let start = caret_x(&mut app, "the caret at the second line's start", |x| {
+        x < px(100.0)
+    });
+    let second_line = caret(&app).y;
+
+    compose(&mut app, true, "i");
+    see(&mut app, &format!("{}iW", "a".repeat(26)));
+    caret_x(&mut app, "the caret after the composed i", |x| {
+        (x - start - px(27.0 * 20.0)).0.abs() < 0.5
+    });
+    assert_eq!(caret(&app).y, second_line - px(20.0));
+
+    // Composed past the line's end, it takes the caret along.
+    compose(&mut app, true, "iiiii");
+    see(&mut app, &format!("{}iiiiiW", "a".repeat(26)));
+    caret_x(&mut app, "the caret after the wrapped composition", |x| {
+        (x - start - px(20.0)).0.abs() < 0.5
+    });
+    assert_eq!(caret(&app).y, second_line);
+
+    // Without a composition, the caret is at the next line's start again.
+    compose(&mut app, false, "");
+    caret_x(
+        &mut app,
+        "the caret at the second line's start again",
+        |x| (x - start).0.abs() < 0.5,
+    );
+    assert_eq!(caret(&app).y, second_line);
+    see(&mut app, "Sel 27-27");
+}
+
 #[test]
 fn committing_a_composition_inserts_its_text_as_one_undo_step() {
     let mut app = start(paragraphs(&["ab"]));
