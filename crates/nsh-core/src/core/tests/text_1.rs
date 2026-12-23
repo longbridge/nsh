@@ -3216,6 +3216,81 @@ fn attachments_are_laid_out_in_their_texts_width() {
     );
 }
 
+/// A label in an attachment as wide as a share of the paragraph around it
+/// takes its new box each time the paragraph's width changes: the attachment
+/// is laid out again while the texts of the commit make their final layouts,
+/// and the texts that queues are not lost.
+#[test]
+fn a_label_in_an_attachment_follows_the_paragraphs_width() {
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let raw = |id, text: &str| Op::CreateText {
+        id,
+        text: text.into(),
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            class_op(2, "w-80"),
+            raw(3, "ab"),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            class_op(4, "w-[50%]"),
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            raw(6, "label"),
+            insert(5, 6),
+            insert(4, 5),
+            insert(2, 3),
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    // The width the label's text is last mounted in, by a commit that leaves
+    // nothing for the next one.
+    let label = |c: &mut Core<FakeEngine>| {
+        let width = c.commit().and_then(|batch| {
+            batch.items.iter().rev().find_map(|i| match i {
+                MountItem::Text { id: 5, content, .. } => Some(content.size.width.0),
+                _ => None,
+            })
+        });
+        assert!(c.commit().is_none(), "nothing is left to lay out");
+        width
+    };
+    let mut widths = vec![label(&mut c)];
+    for class in ["w-60", "w-40", "w-80"] {
+        apply(&mut c, vec![class_op(2, class)]);
+        widths.push(label(&mut c));
+    }
+    // Its own characters change, in the same box.
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 6,
+            text: "other".into(),
+        }],
+    );
+    widths.push(label(&mut c));
+    assert_eq!(
+        widths,
+        [160.0, 120.0, 80.0, 160.0, 160.0].map(Some),
+        "half the paragraph's width"
+    );
+}
+
 #[test]
 fn max_width_inline_attachment_constrains_percentage_capped_descendants() {
     let mut c = core();
