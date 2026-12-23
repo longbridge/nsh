@@ -9,7 +9,7 @@ import { alpha, Badge, Button, buttonLook, Caption, Card, colors, DemoPage, fini
 // the button role; the look is the gallery's (`buttonLook` of
 // `nsh-gallery-ui`): a raised neutral, the citrus main action, a quiet
 // ghost, a destructive tint, each with its hover, pressed, focus and
-// disabled states. The motion is the gallery's too: a press sinks (natively,
+// disabled states. The motion is the gallery's too: a press lightens (natively,
 // its `activeStyle`), a new icon or a spinner grows in and
 // the label's new width eases in (`motion.control`), all at once with
 // reduced motion.
@@ -95,7 +95,7 @@ function FillButton(props: {
   onLongPress?: () => void;
 }) {
   const glyph = follow(() => (props.busy || props.icon ? 1 : 0));
-  // `buttonLook`'s raised button: the press sinks it natively
+  // `buttonLook`'s raised button: the press shades it natively
   // (`activeStyle`); press down and up reach the app only for what a held
   // press means (the hold's fill).
   return (
@@ -180,7 +180,7 @@ export function ButtonDemo() {
             <Text style={{ fontSize: pointer ? 12 : 14, color: colors.accent }}>↗</Text>
           </View>
         </View>
-        <Caption label={pointer ? "Hover, press and Tab to each: one focus ring for every control" : "Press each: it sinks under the finger"} />
+        <Caption label={pointer ? "Hover, press and Tab to each: one focus ring for every control" : "Press each: it lightens under the finger"} />
       </Card>
     );
   }

@@ -373,6 +373,36 @@ function imageDensity(uri) {
   return Number.isFinite(n) && n > 0 && Number.isFinite(Math.fround(MAX_IMAGE_PIXELS / n)) ? n : 1;
 }
 
+/** Whether CSS `zoom` works here (Firefox has it since 126). */
+const ZOOMS = globalThis.CSS?.supports?.("zoom", "0.5") ?? true;
+
+/** The file pixels per point of the image at `uri`: its name's density, but
+ * 1 for an SVG, whose size is in points (`Natural::points`). */
+function pixelsPerPoint(uri) {
+  return uri && !/\.svg(?:[?#]|$)/i.test(uri) ? imageDensity(uri) : 1;
+}
+
+/**
+ * The classes of an `<img>` showing `uri` with `object-fit: mode`. `none` and
+ * `scale-down` count a file's pixels as points, so an `@3x` file is zoomed to
+ * a third; its box, in percentages, stays, and its lengths are written three
+ * times as long. (`srcset`'s `3x` would divide `naturalWidth` too, which
+ * `onLoad` reports, and Chrome ignores it for `scale-down`.)
+ */
+function imageClass(uri, mode, blur, position, pixelated) {
+  const density = ZOOMS && (mode === "none" || mode === "scale-down") ? pixelsPerPoint(uri) : 1;
+  let name = `nsh-fill nsh-fit-${mode}`;
+  if (density !== 1) {
+    name += ` ${cssClass(`zoom:${1 / density};`)}`;
+    blur *= density;
+    position = position?.replace(/(-?[\d.]+)px/g, (_, v) => `${v * density}px`);
+  }
+  if (blur > 0) name += ` ${cssClass(`filter:blur(${blur}px);`)}`;
+  if (position) name += ` ${cssClass(`object-position:${position};`)}`;
+  if (pixelated) name += ` ${cssClass("image-rendering:pixelated;")}`;
+  return name;
+}
+
 function originOf(src) {
   try {
     return new URL(src, location.href).origin;
@@ -878,6 +908,14 @@ function charLength(text) {
 
 let graphemes;
 
+/** The user-perceived characters of `text`; without `Intl.Segmenter`, its code points. */
+function clusters(text) {
+  graphemes ??= typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+  return graphemes ? Array.from(graphemes.segment(text), (part) => part.segment) : [...text];
+}
+
 /** The longest prefix of `text` of at most `max` characters
  * ({@link charLength}) that ends between user-perceived characters, as the
  * core's `clip_chars` cuts: a letter with its accent or an emoji with its
@@ -1153,6 +1191,131 @@ function inlineUrl(data, type) {
 /** Frees `url`, made by `inlineUrl`: a `data:` URL holds nothing to free. */
 function revokeInlineUrl(url) {
   if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+}
+
+/**
+ * What computed style `cs` transforms `el` by when a picture paints it:
+ * `matrix` (`[a, b, c, d, e, f]`) about the point `x`, `y` of its box, and
+ * whether it does more than move it (`turns`). Null for no transform. A
+ * canvas draws no perspective: the matrix is the projection's slope at the
+ * transform's origin.
+ */
+function paintTransform(cs, el) {
+  const set = (v) => (v && v !== "none" ? v : "");
+  const translate = set(cs.translate), rotate = set(cs.rotate), scale = set(cs.scale), transform = set(cs.transform);
+  if (!translate && !rotate && !scale && !transform) return null;
+  // The properties as functions: `rotate` is an angle, or an axis (a letter
+  // or a vector) and an angle.
+  const turn = rotate.split(" ");
+  const angle = turn.pop();
+  const axis = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[turn[0]] ?? (turn.length ? turn : [0, 0, 1]);
+  const [sx, sy = sx, sz = 1] = scale.split(" ");
+  const m = new DOMMatrix([
+    rotate && `rotate3d(${axis.join()},${angle})`,
+    scale && `scale3d(${sx},${sy},${sz})`,
+    transform,
+  ].filter(Boolean).join(" "));
+  const [tx, ty = 0] = translate.split(" ").map((v, i) =>
+    (v.endsWith("%") ? (parseFloat(v) / 100) * (i ? el.offsetHeight : el.offsetWidth) : parseFloat(v) || 0));
+  const [x = 0, y = 0] = (cs.transformOrigin ?? "").split(" ").map((v) => parseFloat(v) || 0);
+  const k = m.m44, k2 = k * k;
+  const a = (m.m11 * k - m.m41 * m.m14) / k2, b = (m.m12 * k - m.m42 * m.m14) / k2;
+  const c = (m.m21 * k - m.m41 * m.m24) / k2, d = (m.m22 * k - m.m42 * m.m24) / k2;
+  const same = (v, to) => Math.abs(v - to) < 1e-6;
+  return {
+    matrix: [a, b, c, d, m.m41 / k + tx, m.m42 / k + ty],
+    x,
+    y,
+    turns: !(same(a, 1) && same(b, 0) && same(c, 0) && same(d, 1)),
+    // Its back faces the viewer: a hidden one draws nothing.
+    away: cs.backfaceVisibility === "hidden" && m.inverse().m33 < 0,
+  };
+}
+
+/** What `inherits` found of each animation: reading the keyframes of many takes longer than listing them. */
+const INHERITS = new WeakMap();
+
+/** Whether animation `a` changes a style its element's children inherit and pictures paint (their text's color, say). */
+function inherits(a) {
+  const known = INHERITS.get(a);
+  if (known !== undefined) return known;
+  const names = a.transitionProperty ? [a.transitionProperty] : (a.effect.getKeyframes?.() ?? []).flatMap((k) => Object.keys(k));
+  const found = names.some((name) => /^(--|color$|visibility$|font|letter)/.test(name));
+  INHERITS.set(a, found);
+  return found;
+}
+
+/** `font-stretch`'s keywords, the only widths a `font` shorthand takes, by percentage. */
+const STRETCHES = { "50%": "ultra-condensed", "62.5%": "extra-condensed", "75%": "condensed", "87.5%": "semi-condensed",
+  "112.5%": "semi-expanded", "125%": "expanded", "150%": "extra-expanded", "200%": "ultra-expanded" };
+
+/** The `font` shorthand of computed style `cs` from its longhands. */
+function longhandFont(cs) {
+  if (!cs.fontSize) return "";
+  return `${cs.fontStyle} ${cs.fontWeight} ${STRETCHES[cs.fontStretch] ?? "normal"} ${cs.fontSize} ${cs.fontFamily}`;
+}
+
+/**
+ * Where the pieces of `text`, a run `w` wide, go: `[piece, x]`. Canvas has
+ * no tabular figures: with `tabular` each digit is centered in a cell, all
+ * of one width, which is what the run's width leaves them beside its other
+ * text. `apart` is the letter spacing of a canvas that applies none (each
+ * character is a piece then).
+ */
+function placePieces(cx, text, w, tabular, apart) {
+  // A digit with a mark on it (a keycap emoji) is not a figure.
+  const pieces = apart ? clusters(text) : text.split(/([0-9](?!\p{M}))/u).filter(Boolean);
+  const digit = (piece) => tabular && piece >= "0" && piece <= "9" && piece.length === 1;
+  const widths = pieces.map((piece) => cx.measureText(piece).width + apart);
+  let rest = w;
+  let digits = 0;
+  pieces.forEach((piece, i) => {
+    if (digit(piece)) digits += 1;
+    else rest -= widths[i];
+  });
+  const cell = rest / digits;
+  let x = 0;
+  return pieces.map((piece, i) => {
+    const wide = digit(piece) && cell > 0;
+    const at = [piece, wide ? x + (cell - widths[i]) / 2 : x];
+    x += wide ? cell : widths[i];
+    return at;
+  });
+}
+
+/** The CSS `zoom` of computed style `cs`: 1 for none. */
+function zoomIn(cs) {
+  return parseFloat(cs.zoom) || 1;
+}
+
+/**
+ * `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where
+ * its parent's content starts (`contentOrigin`). All in `el`'s own points: a
+ * CSS `zoom` of its own scales the place in its parent as it scales the box.
+ */
+function layoutBox(el) {
+  // Inside an inline SVG: nothing a picture paints.
+  if (el.offsetWidth === undefined) return [0, 0, 0, 0];
+  const cs = getComputedStyle(el);
+  const px = (v, whole) => {
+    const n = parseFloat(v);
+    return Number.isNaN(n) ? whole : n;
+  };
+  // The offsets are whole points, the styles are not.
+  const border = cs.boxSizing === "border-box";
+  const w = border ? px(cs.width, el.offsetWidth) : el.offsetWidth;
+  const h = border ? px(cs.height, el.offsetHeight) : el.offsetHeight;
+  if (cs.position === "absolute" || cs.position === "fixed") {
+    return [px(cs.left, el.offsetLeft) + px(cs.marginLeft, 0), px(cs.top, el.offsetTop) + px(cs.marginTop, 0), w, h];
+  }
+  const parent = el.parentElement;
+  if (el.offsetParent === parent) return [el.offsetLeft, el.offsetTop, w, h];
+  return [el.offsetLeft - parent.offsetLeft - parent.clientLeft, el.offsetTop - parent.offsetTop - parent.clientTop, w, h];
+}
+
+/** Where the content of `el` starts (inside its border, as scrolled), its box at `x`, `y`. */
+function contentOrigin(el, x, y) {
+  return [x + el.clientLeft - el.scrollLeft, y + el.clientTop - el.scrollTop];
 }
 
 /** The class of CSS text `text` (as the engine names them), defined when
@@ -1859,7 +2022,11 @@ class Player {
     this.trapped = false;
     // An `nsh_pump` is queued (`requestPump`).
     this.pumpRequested = false;
-    this.frame = 0;
+    // Whether the engine waits for the next animation frame
+    // (`requestFrame`), and the one callback it shares with the player's
+    // own steps (`askStep`) and the shaders (`askFrame`).
+    this.frame = false;
+    this.frameAsked = false;
     this.measure = measureContext();
     this.measureUses = 0;
     this.metricsCache = new Map();
@@ -3128,8 +3295,10 @@ class Player {
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
-    cancelAnimationFrame(this.frame);
-    this.frame = 0;
+    // Shaders that wait for the same callback still draw in it. The motions
+    // that do are of this app's views, whose ids the next one uses again.
+    this.frame = false;
+    this.frameSteps?.clear();
     clearTimeout(this.keeper?.timer);
     this.keeper = null;
     this.layoutEnds = this.layoutRuns = null;
@@ -3201,18 +3370,111 @@ class Player {
    * run, or JS asked for one. */
   requestFrame() {
     this.deadlineSoon();
-    if (this.frame) return;
-    this.frame = requestAnimationFrame((now) => {
-      this.frame = 0;
-      this.frameAt = performance.now();
-      // What the frame changes is drawn in it (`drawSoon`).
-      this.inFrame = true;
+    this.frame = true;
+    this.askFrame();
+  }
+
+  /**
+   * Runs `step(now)` in the next animation frame, before the engine and the
+   * shaders: a motion of the player's own of `el` (a scroll, a zoom, a
+   * pull). With a callback of its own it could come after the shaders drew,
+   * and their pictures of `el` would trail it. Returns what `dropStep`
+   * takes, never 0.
+   */
+  askStep(el, step) {
+    const id = (this.lastStep = (this.lastStep ?? 0) + 1);
+    (this.frameSteps ??= new Map()).set(id, [el, step]);
+    this.askFrame();
+    return id;
+  }
+
+  /** The step `id` (`askStep`) no longer runs, as `cancelAnimationFrame`; 0 is none. */
+  dropStep(id) {
+    this.frameSteps?.delete(id);
+  }
+
+  /** Runs the steps that wait for this frame; one asked for by them waits for the next. All run: the first error is thrown after them. */
+  runSteps(now) {
+    if (!this.frameSteps?.size) return;
+    let failed = null;
+    // Only with shaders to mark: read after a step that changed the layout
+    // (a pull), the offsets lay the page out once more in the frame.
+    const shaders = this.shaderViews.size > 0;
+    for (const [id, [el, step]] of [...this.frameSteps]) {
+      if (!this.frameSteps.delete(id)) continue;
+      const { scrollLeft, scrollTop } = shaders ? el : {};
       try {
-        this.call((w) => w.nsh_frame(this.frameTime(now), 1));
-      } finally {
-        this.inFrame = false;
+        step(now);
+      } catch (err) {
+        failed ??= { err };
       }
-    });
+      if (shaders && (el.scrollLeft !== scrollLeft || el.scrollTop !== scrollTop)) this.scrolledInFrame(el);
+    }
+    if (failed) throw failed.err;
+  }
+
+  /**
+   * Marks the pictures that show `el`, just scrolled in a frame: its scroll
+   * event, which marks them (`watchInputs`), comes in the next one. Outside
+   * a frame the event comes before the shaders draw.
+   */
+  scrolledInFrame(el) {
+    if (!this.inFrame) return;
+    for (const view of this.shaderViews) {
+      if (view._contentMark && this.shaderHost(view).contains(el)) view._contentMark();
+    }
+    this._backdropMark?.();
+  }
+
+  /**
+   * Asks for the next animation frame, once for the player's own steps
+   * (`askStep`), the engine and the shaders: with a callback each, shaders
+   * whose callback came first would draw before what they read moved.
+   */
+  askFrame() {
+    if (this.frameAsked) return;
+    this.frameAsked = true;
+    requestAnimationFrame((now) => this.runFrame(now));
+  }
+
+  /**
+   * An animation frame: the player's own motions step (`askStep`), the
+   * engine steps its animations, then the shaders draw, once, with what
+   * those wrote, so a shader shows the same moment as the views the same
+   * value moves. They draw in a microtask, after those the writes queued:
+   * canvases draw (`drawSoon`), and the observers mark the pictures that
+   * show a changed view (`watchInputs`).
+   */
+  runFrame(now) {
+    const engine = this.frame;
+    if (!engine && !this.frameSteps?.size) {
+      this.frameAsked = false;
+      if (this.shaderFrameQueued) this.shaderFrame(now);
+      return;
+    }
+    // What the frame changes is drawn in it (`drawSoon`, `shaderDirty`).
+    this.inFrame = this.shadersWait = true;
+    try {
+      try {
+        // Before the engine: what they report to it (an offset) is in its step.
+        this.runSteps(now);
+      } finally {
+        if (engine) {
+          this.frame = false;
+          this.frameAt = performance.now();
+          this.call((w) => w.nsh_frame(this.frameTime(now), 1));
+        }
+      }
+    } finally {
+      this.inFrame = false;
+      // Asked for in this frame: the next one.
+      this.frameAsked = false;
+      if (this.frame || this.frameSteps?.size) this.askFrame();
+      queueMicrotask(() => {
+        this.shadersWait = false;
+        if (this.shaderFrameQueued) this.shaderFrame(now);
+      });
+    }
   }
 
   /**
@@ -5162,8 +5424,8 @@ class Player {
     // its view is no button around it. Nor is a view that is no element
     // (`accessible: false`), as on the other platforms: what it holds is
     // read on its own (a rich editor's text area, which places its caret).
-    const button = el._button && el._kind !== "input" && p.accessible !== false;
-    const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : button ? "button" : null);
+    const pressable = el._button && el._kind !== "input" && p.accessible !== false;
+    const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : pressable ? "button" : null);
     // A combo box or text box that is an input is its field, which keeps
     // the focus (`fieldAria`); the view around it is no second element.
     set("role", el._field && (p.role === "combobox" || p.role === "textbox") ? null : role);
@@ -5175,13 +5437,24 @@ class Player {
     // too: ARIA applies an ancestor's `aria-disabled` only to descendants
     // that can take the focus, and Chromium follows that.
     set("aria-disabled", (p.disabled || el._keysOff) && "true");
-    set("aria-selected", p.selected && "true");
+    // ARIA has no `aria-selected` on a button, so nobody hears it there: a
+    // selected button is a pressed one. Only `true` arrives, so one says it is
+    // not pressed once it has been: before that it may be no toggle button. The
+    // current item of a set (a pagination's page) is read as current already,
+    // and what opens something (a popup, a disclosure), selected while that is
+    // open, as expanded: `aria-pressed` would make it a toggle button instead.
+    const button = role === "button";
+    if (!button) el._toggled = false;
+    const said = p.current || p.hasPopup || p.expanded != null;
+    if (button && p.selected && !said) el._toggled = true;
+    const toggled = el._toggled && !said ? String(!!p.selected) : null;
+    set("aria-selected", !button && p.selected && "true");
     set("aria-checked", p.checked);
     set("aria-busy", p.busy && "true");
     // `false` too: a collapsed combo box or disclosure says so.
     set("aria-expanded", p.expanded == null ? null : String(p.expanded));
     set("aria-haspopup", p.hasPopup && "true");
-    set("aria-pressed", p.pressed);
+    set("aria-pressed", p.pressed ?? toggled);
     set("aria-current", p.current);
     set("aria-invalid", p.invalid && "true");
     if (el._field) this.fieldAria(el, el._field);
@@ -5644,11 +5917,9 @@ class Player {
     el._fit = mode;
     el._position = position || "";
     el._pixelated = !!pixelated;
-    // The image's and the placeholder's classes (`nsh-hidden` is their state).
-    el._imgClass = `nsh-fill nsh-fit-${mode}${blur > 0 ? ` ${cssClass(`filter:blur(${blur}px);`)}` : ""}${
-      position ? ` ${cssClass(`object-position:${position};`)}` : ""
-    }${pixelated ? ` ${cssClass("image-rendering:pixelated;")}` : ""}`;
-    img.className = el._imgClass + (img.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
+    // Each has its own file's density; `nsh-hidden` is their state.
+    img._density = pixelsPerPoint(uri);
+    img.className = imageClass(uri, mode, blur, position, pixelated) + (img.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
     el._fade = fade;
     const ph = placeholder ? this.asset(placeholder) : "";
     if (ph && !el._ph) {
@@ -5657,7 +5928,8 @@ class Player {
       el.insertBefore(el._ph, img);
     }
     if (el._ph) {
-      el._ph.className = el._imgClass + (el._ph.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
+      el._ph._density = pixelsPerPoint(placeholder);
+      el._ph.className = imageClass(placeholder, mode, blur, position, pixelated) + (el._ph.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
       if (ph) {
         if (el._ph.getAttribute("src") !== ph) this.setImageSource(el._ph, placeholder, ph);
       } else {
@@ -5781,10 +6053,15 @@ class Player {
       const fit = el._fit;
       const size =
         fit === "fill" ? "100% 100%" : fit === "scale-down" ? "contain" : fit === "none" ? "auto" : fit || "cover";
-      const mask = `url(${JSON.stringify(el._src)}) ${el._position || "center"} / ${size} no-repeat`;
+      const url = `url(${JSON.stringify(el._src)})`;
+      const place = `${el._position || "center"} / ${size} no-repeat`;
+      const mask = `${url} ${place}`;
+      // At its natural size, an `@3x` file is a third of its pixels; a browser without `image-set` keeps the mask above.
+      const density = el._img._density ?? 1;
+      const dense = fit === "none" && density !== 1 ? `mask:image-set(${url} ${density}x) ${place};` : "";
       // Over the view's own background. `image-rendering` applies to the mask too (CSS Images 3).
       const rendering = el._pixelated ? "image-rendering:pixelated;" : "";
-      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${rendering}`, 3));
+      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${dense}${rendering}`, 3));
     } else {
       el._img.classList.toggle("nsh-hidden", !el._loaded);
       swapClass(el, "_tintClass", null);
@@ -6054,20 +6331,21 @@ class Player {
       // its `sample_to` held while it goes back toward `sample_from`.
       s.running = { start: now - (r.ms - (now - r.start)), ms: r.ms, reverse: !r.reverse, held: !r.held };
       if (!s.running.held) s.stale |= 8;
-      if (this.renderShader(el, now)) this.shaderDirty(el);
+      if (this.renderShader(el, now)) this.shaderStarted(el);
       else this.shaderFailed(el);
       return;
     }
     const host = this.shaderHost(el);
     const box = this.shaderBox(el);
     if (!box) return;
+    this.moving = undefined;
     const from = this.pictureCanvas(el, 2, box);
     if (s.running && el._shaderCanvas.width) {
       // What the running one shows.
       from.cx.setTransform(1, 0, 0, 1, 0, 0);
       from.cx.drawImage(el._shaderCanvas, 0, 0, from.canvas.width, from.canvas.height);
     } else {
-      this.paintHost(from.cx, host, host.getBoundingClientRect(), null, host);
+      this.paintHost(from.cx, host, null, host);
     }
     s.fresh[2] = true;
     s.running = { start: performance.now(), ms: Math.max(1, ms), reverse: false };
@@ -6077,7 +6355,7 @@ class Player {
     s.fresh[3] = true;
     s.stale |= 8;
     host.classList.add("nsh-fx");
-    if (this.renderShader(el, performance.now())) this.shaderDirty(el);
+    if (this.renderShader(el, performance.now())) this.shaderStarted(el);
     else this.shaderFailed(el);
   }
 
@@ -6105,15 +6383,19 @@ class Player {
     if (this.reduceMotion()) return false;
     const r = host.getBoundingClientRect();
     if (!r.width || !r.height || !this.shaderDraws(nav.layer)) return false;
+    this.moving = undefined;
+    // In the host's own points, whatever transforms it is under.
+    this.watchPaint();
+    const [w, h] = this.turned(host) ? [host.offsetWidth, host.offsetHeight] : [r.width, r.height];
     const o = document.createElement("div");
     o.className = "nsh-nav-shader";
-    Object.assign(o.style, { position: "absolute", left: "0", top: "0", width: `${r.width}px`, height: `${r.height}px`, zIndex: "2147483001", pointerEvents: "none" });
+    Object.assign(o.style, { position: "absolute", left: "0", top: "0", width: `${w}px`, height: `${h}px`, zIndex: "2147483001", pointerEvents: "none" });
     const canvas = document.createElement("canvas");
     canvas.className = "nsh-fill";
     canvas._shaderOutput = true;
     o.append(canvas);
     const layer = { ...nav.layer, role: 2, overflow: 0 };
-    o._frame = [0, 0, r.width, r.height];
+    o._frame = [0, 0, w, h];
     o._shaderCanvas = canvas;
     o._shaderVisible = true;
     o._shader = {
@@ -6140,10 +6422,10 @@ class Player {
       reads: 0,
       nav: true,
     };
-    const from = this.pictureCanvas(o, 2, [r.width, r.height, 0]);
-    this.paintHost(from.cx, host, r, upper, null);
-    const to = this.pictureCanvas(o, 3, [r.width, r.height, 0]);
-    this.paintHost(to.cx, host, r, null, null);
+    const from = this.pictureCanvas(o, 2, [w, h, 0]);
+    this.paintHost(from.cx, host, upper, null);
+    const to = this.pictureCanvas(o, 3, [w, h, 0]);
+    this.paintHost(to.cx, host, null, null);
     host.append(o);
     if (!this.renderShader(o, performance.now())) {
       o.remove();
@@ -6152,7 +6434,7 @@ class Player {
     }
     host._navOverlay = o;
     this.shaderViews.add(o);
-    this.shaderDirty(o);
+    this.shaderStarted(o);
     // Its frames end it (`shaderFrame`); without them (a hidden tab) this
     // does, and the change is reported on time all the same.
     const running = o._shader.running;
@@ -6172,42 +6454,140 @@ class Player {
 
   /**
    * Paints `host`'s children up to `stop` for a picture: an effect's (or
-   * the root with a screen effect) as they show without the effect.
+   * the root with a screen effect) as they show without the effect, and so
+   * those of the effects a stop is in: its backdrop is what is under it
+   * there, which the effect's own output replaces only on the screen. `cx`
+   * is in points from the top-left of `over`: `host` itself, a view in it
+   * (a backdrop's reader), or a point of the window (`{ left, top }`) for a
+   * host under no transform. The picture is in the own coordinates of
+   * `over`, so it is the same whatever the transforms above it are.
    */
-  paintHost(cx, host, r, stop, owner) {
+  paintHost(cx, host, stop, owner, over = host) {
     // A canvas changed since the last frame shows its new drawing.
     this.flushDraws();
     this.watchPaint();
-    // What changed since the last picture: its styles are read again.
-    this.touchAll(this._paintObserver.takeRecords());
     let touched = 0;
-    for (let n = host; n; n = n.parentElement) touched = Math.max(touched, n._touched ?? 0);
-    const lifted = host.classList.contains("nsh-fx");
-    if (lifted) {
-      host.classList.add("nsh-painting");
-      host.classList.remove("nsh-fx");
+    for (let n = host; n; n = n.parentElement) touched = this.stampOf(n, touched);
+    const lifted = host.classList.contains("nsh-fx") ? [host] : [];
+    for (const el of stop instanceof Map ? stop.keys() : stop ? [stop] : []) {
+      for (let n = this.effectAbove(el, host); n; n = this.effectAbove(n, host)) if (!lifted.includes(n)) lifted.push(n);
+    }
+    for (const el of lifted) {
+      el.classList.add("nsh-painting");
+      el.classList.remove("nsh-fx");
     }
     try {
-      this.paintTree(cx, host, r, 1, stop, owner, touched);
-    } finally {
-      if (lifted) {
-        host.classList.add("nsh-fx");
-        host.classList.remove("nsh-painting");
+      const view = over === host || over.parentElement !== undefined;
+      if (!view || !this.turned(over)) {
+        this.paintTree(cx, host, view ? over.getBoundingClientRect() : over, 1, stop, owner, touched);
+        return;
       }
-      // Lifting and putting back the host's class is the picture's own
+      if (over !== host) {
+        // The host as it is seen from `over`.
+        const back = this.placeIn(over, host).inverse();
+        if (!Number.isFinite(back.a)) return;
+        cx.transform(back.a, back.b, back.c, back.d, back.e, back.f);
+      }
+      this.paintTree(cx, host, host.getBoundingClientRect(), 1, stop, owner, touched, over === host || this.turned(host) ? contentOrigin(host, 0, 0) : null);
+    } finally {
+      for (const el of lifted) {
+        el.classList.add("nsh-fx");
+        el.classList.remove("nsh-painting");
+      }
+      // Lifting and putting back the class is the picture's own
       // doing, which changes no style it keeps.
       this._paintObserver.takeRecords();
     }
+  }
+
+  /** The nearest view above `el` and in `host` whose effect hides its children (`nsh-fx`); null for none. */
+  effectAbove(el, host) {
+    for (let n = el.parentElement; n && n !== host; n = n.parentElement) if (n.classList.contains("nsh-fx")) return n;
+    return null;
+  }
+
+  /**
+   * Whether `el` or an ancestor (the page's around the root among them) is
+   * rotated, scaled (by a CSS `zoom` too) or skewed: its rectangle in the
+   * window is then not its box. A move alone does not count.
+   */
+  turned(el) {
+    const path = [];
+    for (let n = el; n; n = n.parentElement) path.push(n);
+    // Kept styles are the root's and what it holds (`watchPaint`).
+    let kept = false;
+    let touched = 0;
+    for (let i = path.length - 1; i >= 0; i--) {
+      const n = path[i];
+      kept ||= n === this.root;
+      touched = this.stampOf(n, touched);
+      if (kept) {
+        const { transform, zoom } = this.paintStyle(n, touched);
+        if (transform?.turns || zoom !== 1) return true;
+        continue;
+      }
+      const cs = getComputedStyle(n);
+      if (paintTransform(cs, n)?.turns || zoomIn(cs) !== 1) return true;
+    }
+    return false;
+  }
+
+  /** The matrix from `el`'s own points (from its top-left) to `host`'s, which holds it: layout and transforms between them. */
+  placeIn(el, host) {
+    const path = [];
+    for (let n = el; n !== host; n = n.parentElement) path.push(n);
+    const m = new DOMMatrix();
+    let at = contentOrigin(host, 0, 0);
+    let x = 0, y = 0;
+    for (let i = path.length - 1; i >= 0; i--) {
+      const n = path[i];
+      const cs = getComputedStyle(n);
+      const zoom = zoomIn(cs);
+      if (zoom !== 1) {
+        // From here on in its own points.
+        m.translateSelf(at[0], at[1]);
+        m.scaleSelf(zoom);
+        at = [0, 0];
+      }
+      const box = layoutBox(n);
+      x = at[0] + box[0];
+      y = at[1] + box[1];
+      const t = paintTransform(cs, n);
+      if (t) {
+        m.translateSelf(x + t.x, y + t.y);
+        m.multiplySelf(new DOMMatrix(t.matrix));
+        m.translateSelf(-x - t.x, -y - t.y);
+      }
+      at = contentOrigin(n, x, y);
+    }
+    return m.translateSelf(x, y);
   }
 
   /**
    * Notices the changes in the surface that make a kept paint style
    * (`paintStyle`) stale: each mutation stamps its element (`_touched`),
    * which stales its own style and its descendants'; a change of the color
-   * scheme stales all.
+   * scheme stales all. Called before painting reads any: what changed since
+   * the last picture is read again, and `moving` holds the elements an
+   * animation or a CSS transition of the browser's runs on now, whose
+   * styles change with no mutation (null for none), each with whether that
+   * changes the styles of what it holds too (`inherits`). Listing those costs as
+   * much as there are, so all the pictures of a frame share one list:
+   * what takes pictures forgets it first (`moving` undefined).
    */
   watchPaint() {
-    if (this._paintObserver) return;
+    if (this.moving === undefined) {
+      const running = this.root?.getAnimations?.({ subtree: true });
+      this.moving = running?.length ? new Map() : null;
+      for (const a of running ?? []) {
+        const el = a.effect?.target;
+        if (el) this.moving.set(el, this.moving.get(el) || inherits(a));
+      }
+    }
+    if (this._paintObserver) {
+      this.touchAll(this._paintObserver.takeRecords());
+      return;
+    }
     this.paintGen = 0;
     this.paintReset = 0;
     this._paintObserver = new MutationObserver((list) => this.touchAll(list));
@@ -6223,14 +6603,23 @@ class Player {
     for (const m of list) if (m.type !== "characterData") m.target._touched = ++this.paintGen;
   }
 
+  /** The newest stamp of `el` and of what is above it, whose own is `above`; `Infinity` while an animation changes what they pass down. */
+  stampOf(el, above) {
+    return this.moving?.get(el) ? Infinity : Math.max(above, el._touched ?? 0);
+  }
+
   /**
    * What `el` paints with from its computed style, kept until a change
    * reaches it: `touched` is the newest stamp of it and its ancestors
    * (`watchPaint`), so a picture taken again reads the styles of what
-   * changed only.
+   * changed only. A style that changes with no mutation is not kept: while
+   * the browser animates the element (`moving`) or one it inherits from
+   * (`touched` is `Infinity`, `stampOf`), and while an effect hides it,
+   * which puts it at an opacity that is not its own.
    */
   paintStyle(el, touched) {
-    const kept = el._paintStyle;
+    const passing = touched === Infinity || this.moving?.has(el) || el.parentElement?.classList?.contains("nsh-fx");
+    const kept = passing ? null : el._paintStyle;
     if (kept && kept.stamp >= touched && kept.stamp >= this.paintReset) return kept;
     const cs = getComputedStyle(el);
     const visibleColor = (c) => c && c !== "transparent" && !/rgba\([^)]*,\s*0\)$/.test(c);
@@ -6264,11 +6653,19 @@ class Player {
       borders: border ? null : borders.some(Boolean) ? borders : null,
       outline,
       clips: cs.overflowX !== "visible" || cs.overflowY !== "visible",
-      font: cs.font,
+      // Empty beside a setting the shorthand has no place for (`font-variant-numeric`).
+      font: cs.font || longhandFont(cs),
+      caps: cs.fontVariantCaps && cs.fontVariantCaps !== "normal" ? cs.fontVariantCaps : null,
+      spacing: parseFloat(cs.letterSpacing) || 0,
+      tabular: /tabular-nums/.test(cs.fontVariantNumeric) || /"tnum"(?! 0)/.test(cs.fontFeatureSettings),
+      // A run's font as the engine measured it, by which `metrics` keeps its ascent.
+      measured: el.classList.contains("nsh-run") ? runFont(el.classList[1]) : null,
       color: cs.color,
       objectFit: cs.objectFit,
+      transform: paintTransform(cs, el),
+      zoom: zoomIn(cs),
     };
-    el._paintStyle = style;
+    if (!passing) el._paintStyle = style;
     return style;
   }
 
@@ -6394,6 +6791,7 @@ class Player {
       else others.push({ el, box });
     }
     if (due.length < 2) return;
+    this.watchPaint();
     const drawn = [...due, ...others];
     for (const d of drawn) {
       const [w, h, m] = d.box;
@@ -6403,11 +6801,13 @@ class Player {
       d.right = r.right + m;
       d.bottom = r.bottom + m;
       d.ratio = this.pictureRatio(d.el._shader);
+      d.effect = this.effectAbove(d.el, this.root);
       d.pw = Math.max(1, Math.round((w + 2 * m) * d.ratio));
       d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
-    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
+    // One under a transform paints its own, in its own coordinates.
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el));
     if (apart.length < 2) return;
     for (const set of this.backdropSets(apart)) {
       const { x, y, w, h, at, ratio } = set;
@@ -6435,7 +6835,7 @@ class Player {
         d.el._shader.stale &= ~2;
       }
       // The surface up to each view, as it shows without a screen effect.
-      this.paintHost(cx, this.root, { left: x, top: y }, stops, this.root);
+      this.paintHost(cx, this.root, stops, this.root, { left: x, top: y });
       // Views painting never reached (in a subtree that does not show) have
       // the whole surface, as painting up to them gives.
       for (const snap of stops.values()) snap();
@@ -6460,6 +6860,8 @@ class Player {
       for (const set of sets) {
         // One painting has one scale: only views at the same one share it.
         if (set.ratio !== ratio) continue;
+        // And lifts the same effects (`paintHost`): a view outside one sees its output.
+        if (set.effect !== d.effect) continue;
         const dx = (d.x - set.x) * ratio;
         const dy = (d.y - set.y) * ratio;
         if (!whole(dx) || !whole(dy)) continue;
@@ -6478,7 +6880,7 @@ class Player {
         joined = true;
         break;
       }
-      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px, ratio });
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px, ratio, effect: d.effect });
     }
     const out = [];
     for (const set of sets) {
@@ -6500,17 +6902,16 @@ class Player {
     if (!stale || !box || s.nav) return;
     const transition = role === 2 || role === 4;
     const host = this.shaderHost(el);
-    const base = host.getBoundingClientRect();
     const children = transition ? (s.running && !s.running.held ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
     if (children) {
       const { cx } = this.pictureCanvas(el, transition ? 3 : 0, box);
-      this.paintHost(cx, host, base, null, host);
+      this.paintHost(cx, host, null, host);
     }
     if (stale & 2) {
       const { cx } = this.pictureCanvas(el, 1, box);
       // The surface up to the view (what draws after it is above it), as
       // it shows without a screen effect.
-      this.paintHost(cx, this.root, el.getBoundingClientRect(), el, this.root);
+      this.paintHost(cx, this.root, el, this.root, el);
     }
   }
 
@@ -6518,14 +6919,19 @@ class Player {
    * Paints `node`'s children into `cx`, in points from `base`'s top-left:
    * backgrounds, rounded corners, borders, outlines, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
-   * their opacities. Stops at `stop` (returns true); skips `owner`'s own
-   * shader canvas. Rotations, gradients and shadows are left out. `stop`
+   * their opacities and transforms (perspective as it is at the
+   * transform's origin). Stops at `stop` (returns true); skips `owner`'s own
+   * shader canvas. Gradients and shadows are left out. Boxes are the
+   * window's rectangles where nothing is transformed; from a rotated,
+   * scaled (by a CSS `zoom` too) or skewed view down they are its layout's, drawn through its
+   * matrix, and `within` is where `node`'s content starts in `cx`. `stop`
    * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
    * each is called where painting would stop at its element, which leaves
    * the map; painting stops once the map is empty.
    */
-  paintTree(cx, node, base, opacity, stop, owner, touched = Infinity) {
+  paintTree(cx, node, base, opacity, stop, owner, touched = Infinity, within = null) {
     const stops = stop instanceof Map ? stop : null;
+    const veiled = node.classList?.contains("nsh-fx");
     for (const child of node.children) {
       if (stops) {
         const snap = stops.get(child);
@@ -6537,11 +6943,14 @@ class Player {
       } else if (child === stop) return true;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
-      const stamp = Math.max(touched, child._touched ?? 0);
+      // An effect's output shows in place of its children.
+      if (veiled && !child.classList.contains("nsh-fx-out")) continue;
+      const stamp = this.stampOf(child, touched);
       const cs = this.paintStyle(child, stamp);
       if (!cs.shown) continue;
+      const t = cs.transform;
       const alpha = opacity * cs.opacity;
-      if (alpha <= 0 || cs.hidden) {
+      if (alpha <= 0 || cs.hidden || t?.away) {
         if (stops) {
           for (const [el, snap] of stops) {
             if (child.contains(el)) {
@@ -6555,14 +6964,42 @@ class Player {
       }
       // Boxes come from the layout the first one reads (painting writes
       // nothing that would lay it out again).
-      const r = child.getBoundingClientRect();
-      const x = r.left - base.left, y = r.top - base.top, w = r.width, h = r.height;
+      let at = within;
+      const zoom = cs.zoom;
+      if ((t?.turns || zoom !== 1) && !at) {
+        const r = node.getBoundingClientRect();
+        at = contentOrigin(node, r.left - base.left, r.top - base.top);
+      }
+      let x, y, w, h;
+      if (at) {
+        [x, y, w, h] = layoutBox(child);
+        // Zoomed, it and what it holds are painted in its own points.
+        if (zoom === 1) {
+          x += at[0];
+          y += at[1];
+        }
+      } else {
+        const r = child.getBoundingClientRect();
+        x = r.left - base.left;
+        y = r.top - base.top;
+        w = r.width;
+        h = r.height;
+      }
       const radii = cs.radii.map((v) => Math.min(v, w / 2, h / 2));
       const shape = () => {
         cx.beginPath();
         cx.roundRect(x, y, w, h, radii);
       };
       cx.save();
+      if (zoom !== 1) {
+        cx.translate(at[0], at[1]);
+        cx.scale(zoom, zoom);
+      }
+      if (at && t) {
+        cx.translate(x + t.x, y + t.y);
+        cx.transform(...t.matrix);
+        cx.translate(-x - t.x, -y - t.y);
+      }
       cx.globalAlpha = alpha;
       if (cs.background) {
         cx.fillStyle = cs.background;
@@ -6620,26 +7057,48 @@ class Player {
           cx.restore();
         }
       } else if (child.classList.contains("nsh-run")) {
-        cx.font = cs.font;
-        cx.fillStyle = cs.color;
-        cx.textBaseline = "alphabetic";
-        const text = child.textContent;
-        // The spaces of a justified line, as wide as on the page.
-        cx.wordSpacing = child.style.wordSpacing || "0px";
-        const m = cx.measureText(text);
-        // Its glyphs sit `_lead` below its top in a line box of its line's height.
-        cx.fillText(text, x, y + (child._lead ?? 0) + (m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent));
+        this.paintRun(cx, child, cs, x, y, w);
       }
       // A view that clips its content (a scroll view among them) clips it here too.
       if (cs.clips) {
         shape();
         cx.clip();
       }
-      const done = this.paintTree(cx, child, base, alpha, stop, owner, stamp);
+      const done = this.paintTree(cx, child, base, alpha, stop, owner, stamp, at && contentOrigin(child, x, y));
       cx.restore();
       if (done) return true;
     }
     return false;
+  }
+
+  /** A text run in its box `w` wide: its glyphs as the DOM draws them, as far as canvas can. */
+  paintRun(cx, run, cs, x, y, w) {
+    cx.font = cs.font;
+    cx.fillStyle = cs.color;
+    cx.textBaseline = "alphabetic";
+    if (cs.caps) cx.fontVariantCaps = cs.caps;
+    if (cs.spacing) cx.letterSpacing = `${cs.spacing}px`;
+    // The spaces of a justified line, as wide as on the page.
+    cx.wordSpacing = run.style.wordSpacing || "0px";
+    const text = run.textContent;
+    // Its baseline as the DOM lays it out, which canvas rounds otherwise (`fontMetrics`).
+    let ascent = this.metricsCache?.get(cs.measured)?.[0];
+    if (ascent == null) {
+      const m = cx.measureText(text);
+      ascent = m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent;
+    }
+    // Its glyphs sit `_lead` below its top in a line box of its line's height.
+    const baseline = y + (run._lead ?? 0) + ascent;
+    const apart = cs.spacing && !("letterSpacing" in cx);
+    if (!apart && !(cs.tabular && /[0-9]/.test(text))) {
+      cx.fillText(text, x, baseline);
+      return;
+    }
+    let kept = run._pieces;
+    if (kept?.cs !== cs || kept.text !== text || kept.w !== w) {
+      kept = run._pieces = { cs, text, w, at: placePieces(cx, text, w, cs.tabular, apart ? cs.spacing : 0) };
+    }
+    for (const [piece, dx] of kept.at) cx.fillText(piece, x + dx, baseline);
   }
 
   /** Whether an image can be painted without tainting the picture (same origin, `data:` or CORS). */
@@ -6656,7 +7115,9 @@ class Player {
 
   /** An image in its box, fitted as its `object-fit` says. */
   paintImage(cx, img, cs, x, y, w, h, radii) {
-    const iw = img.naturalWidth, ih = img.naturalHeight;
+    // In points, as `imageClass` shows it.
+    const density = img._density ?? 1;
+    const iw = img.naturalWidth / density, ih = img.naturalHeight / density;
     let dw = w, dh = h;
     const fit = cs.objectFit;
     if (fit === "contain" || fit === "cover" || fit === "scale-down") {
@@ -6705,7 +7166,39 @@ class Player {
     if (el._shader) el._shader.dirty = true;
     if (this.shaderFrameQueued) return;
     this.shaderFrameQueued = true;
-    requestAnimationFrame((t) => this.shaderFrame(t));
+    // Marked by the engine's frame, it draws at the end of that one
+    // (`runFrame`); anything else waits for the next.
+    if (!this.shadersWait) this.askFrame();
+  }
+
+  /** A transition drew its first frame as it started: it goes on with the next animation frame, not again in the one it started in. */
+  shaderStarted(el) {
+    el._shader.started = Boolean(this.shadersWait);
+    this.shaderDirty(el);
+  }
+
+  /**
+   * The shaders' views in the order a frame draws them. When pictures are
+   * due, or may come due as the frame draws (a screen effect's, by each
+   * shader in the surface), those they show draw before they are taken, so
+   * in the order the views paint: what comes before a view in the surface
+   * before it, a fill, which is under what it holds (their backdrop),
+   * before that, any other, which pictures what it holds, after that, and
+   * the screens' last, which picture all.
+   */
+  shadersInOrder() {
+    const views = [...this.shaderViews];
+    if (views.length < 2 || !(this.screenShader || views.some((el) => el._shader?.stale))) return views;
+    const screen = (el) => el._shader?.layer.role >= 3;
+    const fill = (el) => el._shader?.layer.role === 0;
+    return views.sort((a, b) => {
+      if (screen(a) !== screen(b)) return screen(a) ? 1 : -1;
+      const at = a.compareDocumentPosition(b);
+      // One holds the other: a fill comes first, another role last.
+      if (at & 16) return fill(a) ? -1 : 1;
+      if (at & 8) return fill(b) ? 1 : -1;
+      return at & 4 ? -1 : at & 2 ? 1 : 0;
+    });
   }
 
   shaderFrame(t) {
@@ -6718,13 +7211,16 @@ class Player {
     }
     let again = false;
     let shared = false;
+    this.moving = undefined;
     const now = performance.now();
-    for (const el of [...this.shaderViews]) {
+    for (const el of this.shadersInOrder()) {
       const s = el._shader;
       if (!s) {
         this.shaderViews.delete(el);
         continue;
       }
+      const started = s.started;
+      s.started = false;
       if (s.layer.role >= 3 && !s.nav) this.screenShown(el);
       if (!el.isConnected) {
         // A page's or a dialog's overlay whose host went: it ends.
@@ -6737,6 +7233,11 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      if (started) {
+        // Its first frame was drawn as it started, in this very frame.
+        again = true;
+        continue;
+      }
       const hz = s.layer.frameRate;
       const changed = s.dirty || s.stale;
       if (hz && !changed && !s.running && t + 1e-6 < s.nextFrame) {
@@ -6764,13 +7265,15 @@ class Player {
       }
       again ||= runs;
     }
+    // Holds no view until the next frame.
+    this.moving = undefined;
     this.fitSharedCanvas(now);
     // A view this frame marked (a screen effect another shader drew under,
     // `shaderDirty`) has queued the next one already: a second callback
     // would run the next frame twice, and each of those twice again.
     if (again && !this.shaderFrameQueued) {
       this.shaderFrameQueued = true;
-      requestAnimationFrame((t) => this.shaderFrame(t));
+      this.askFrame();
     }
   }
 
@@ -7208,6 +7711,7 @@ class Player {
     el.scrollLeft = x + dx;
     el.scrollTop = y + dy;
     el._aim = [x + dx, y + dy];
+    this.scrolledInFrame(el);
   }
 
   /** Where the core's last `ScrollBy` put `el`, while the browser's offset
@@ -8020,15 +8524,15 @@ class Player {
       const t = Math.min(1, (now - t0) / 250);
       const k = 1 - Math.pow(1 - t, 3);
       this.zoomContent(el, z0 + (scale - z0) * k, x0 + (cx - x0) * k, y0 + (cy - y0) * k, fx, fy);
-      if (t < 1) el._zoomAnimation = requestAnimationFrame(step);
+      if (t < 1) el._zoomAnimation = this.askStep(el, step);
       else done?.();
     };
-    el._zoomAnimation = requestAnimationFrame(step);
+    el._zoomAnimation = this.askStep(el, step);
   }
 
   /** Stops `el`'s zoom animation (`animateZoom`) where it is. */
   stopZoom(el) {
-    cancelAnimationFrame(el._zoomAnimation);
+    this.dropStep(el._zoomAnimation);
     el._zoomAnimation = 0;
   }
 
@@ -8306,14 +8810,14 @@ class Player {
       el._pullAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       this.setPull(el, from + (target - from) * (1 - Math.pow(1 - t, 3)));
-      if (t < 1) el._pullAnimation = requestAnimationFrame(step);
+      if (t < 1) el._pullAnimation = this.askStep(el, step);
     };
-    el._pullAnimation = requestAnimationFrame(step);
+    el._pullAnimation = this.askStep(el, step);
   }
 
   /** Stops `el`'s pull animation (`animatePull`) where it is. */
   stopPull(el) {
-    cancelAnimationFrame(el._pullAnimation);
+    this.dropStep(el._pullAnimation);
     el._pullAnimation = 0;
   }
 
@@ -14288,7 +14792,7 @@ class Player {
     el._wheelAt = performance.now();
     const a = el._glide;
     if (a) {
-      cancelAnimationFrame(a.frame);
+      this.dropStep(a.frame);
       clearTimeout(a.timer);
       clearTimeout(a.watch);
       el._glide = null;
@@ -14393,7 +14897,7 @@ class Player {
       this.ownEnd(el);
     };
     if (!smooth) {
-      cancelAnimationFrame(a.frame);
+      this.dropStep(a.frame);
       a.frame = 0;
       el.scrollLeft = a.x;
       el.scrollTop = a.y;
@@ -14410,10 +14914,10 @@ class Player {
         a.at = done ? [a.x, a.y] : [x, y];
         el.scrollLeft = a.at[0];
         el.scrollTop = a.at[1];
-        a.frame = done ? 0 : requestAnimationFrame(step);
+        a.frame = done ? 0 : this.askStep(el, step);
         if (done) settle();
       };
-      a.frame = requestAnimationFrame(step);
+      a.frame = this.askStep(el, step);
     }
     // Its frames stopped (a hidden tab): it is where it was going, and
     // ends there.
@@ -14423,7 +14927,7 @@ class Player {
         a.watch = setTimeout(watch, 200);
         return;
       }
-      cancelAnimationFrame(a.frame);
+      this.dropStep(a.frame);
       a.frame = 0;
       a.at = [a.x, a.y];
       el.scrollLeft = a.x;
@@ -14462,7 +14966,7 @@ class Player {
   cancelGlide(el) {
     const a = el._glide;
     if (!a) return false;
-    cancelAnimationFrame(a.frame);
+    this.dropStep(a.frame);
     clearTimeout(a.timer);
     clearTimeout(a.watch);
     el._glide = null;
@@ -14476,7 +14980,7 @@ class Player {
   stopPanGlide(el) {
     const a = el._panGlide;
     if (!a) return;
-    cancelAnimationFrame(a.frame);
+    this.dropStep(a.frame);
     a.end();
   }
 
@@ -14492,6 +14996,7 @@ class Player {
       this.stopGlide(el, x, y);
       const [left, top] = [el.scrollLeft, el.scrollTop];
       el.scrollTo({ left: x, top: y, behavior: "instant" });
+      this.scrolledInFrame(el);
       // Held where it was by the ends of its content, it moved nothing, and
       // no scroll event follows: the core takes the view to be at (`x`, `y`)
       // until it is told, and shows the rows of a list there (none, past
@@ -14543,7 +15048,7 @@ class Player {
       el.scrollTop = a.y;
       this.endScrollAnimation(el, true);
     }, SCROLL_MS + 200);
-    if (!a.frame) a.frame = requestAnimationFrame(a.step);
+    if (!a.frame) a.frame = this.askStep(el, a.step);
   }
 
   /** One frame of `el`'s scroll animation (`animateScroll`). */
@@ -14553,7 +15058,7 @@ class Player {
     el.scrollLeft = a.fromX + (a.x - a.fromX) * k;
     el.scrollTop = a.fromY + (a.y - a.fromY) * k;
     if (t < 1) {
-      a.frame = requestAnimationFrame(a.step);
+      a.frame = this.askStep(el, a.step);
       return;
     }
     a.frame = 0;
@@ -14566,7 +15071,7 @@ class Player {
   endScrollAnimation(el, reached) {
     const a = el._smooth;
     if (!a) return;
-    cancelAnimationFrame(a.frame);
+    this.dropStep(a.frame);
     clearTimeout(a.watch);
     el._smooth = null;
     el.classList.remove("nsh-scroll-animating");
@@ -15633,10 +16138,10 @@ class Player {
       s.scrollLeft += w * dt;
       v *= Math.pow(0.995, dt);
       w *= Math.pow(0.995, dt);
-      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) pan.frame = requestAnimationFrame(step);
+      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) pan.frame = this.askStep(s, step);
       else end();
     };
-    pan = { frame: requestAnimationFrame(step), end };
+    pan = { frame: this.askStep(s, step), end };
     s._panGlide = pan;
   }
 

@@ -784,7 +784,7 @@ pub(super) struct ListState {
     pub(super) horizontal: bool,
     /// Shown mirrored (a horizontal list right to left): laid out left to
     /// right, so the content's left padding is its main axis' end.
-    mirrored: bool,
+    pub(super) mirrored: bool,
     pub(super) inverted: bool,
     /// `maintainVisibleContentPosition`'s `autoscrollToBottomThreshold`:
     /// a list that is not inverted follows the end of its content while
@@ -853,6 +853,12 @@ pub(super) struct ListState {
     pub(super) offset: f32,
     /// Main-axis size of the list viewport (from layout).
     pub(super) viewport: f32,
+    /// The border before the content of a list that scrolls itself, along
+    /// the main axis ([`Core::list_border`]): its lengths and offsets here
+    /// are inside its borders, its cells' frames count from their outside.
+    ///
+    /// [`Core::list_border`]: super::Core::list_border
+    pub(super) border_start: f32,
     /// The list's `contentInset` along the main axis (leading, trailing):
     /// its offsets run from `-leading` to the content's end plus
     /// `trailing`, as the platforms scroll it.
@@ -984,6 +990,7 @@ impl ListState {
             prefetched: None,
             offset: 0.0,
             viewport: 0.0,
+            border_start: 0.0,
             inset: (0.0, 0.0),
             dirty: true,
             cells_cross: f32::NAN,

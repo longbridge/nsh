@@ -163,8 +163,8 @@ function Field(
 
 /**
  * A small button inside a field (show the password, clear the text): its
- * name for screen readers, faint until the pointer is over it; it sinks
- * while pressed. `show` false shrinks and fades it out, untouchable. A
+ * name for screen readers, faint until the pointer is over it; it
+ * lightens while pressed. `show` false shrinks and fades it out, untouchable. A
  * terminal draws no icons: it shows `short` there, as text, in a slot with
  * a blank Cell each side (` × `) that all takes the press; the text turns
  * the accent while the pointer is over the slot or presses it, no band.
@@ -182,7 +182,7 @@ function FieldButton(props: { icon: IconName; label: string; short: string; show
       hitSlop={4}
       focusVisibleStyle={focusRing()}
       hoverStyle={{ backgroundColor: alpha(colors.text, 0.06) }}
-      activeStyle={{ backgroundColor: alpha(colors.text, 0.12), transform: [{ scale: 0.9 }] }}
+      activeStyle={{ backgroundColor: alpha(colors.text, 0.12) }}
       style={{
         // The terminal sizes it to its text, and keeps no columns for it
         // while it is hidden: its field's band then reaches the end.
@@ -240,7 +240,7 @@ function TerminalFieldButton(props: { label: string; short: string; show?: boole
  * title and the API on one row in the terminal, the API at its end). */
 function LinkRow(props: { icon: IconName; title: string; note: string; first?: boolean; onPress: () => void }) {
   return (
-    <Press onPress={props.onPress} scale={0.98} accessibilityLabel={props.title}>
+    <Press onPress={props.onPress} accessibilityLabel={props.title}>
       <View
         style={
           terminal

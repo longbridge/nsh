@@ -263,14 +263,14 @@ export function createBrowserHost(player) {
         dom.setBase(player.baseURL);
         const hot = app.hot = createHot(reactive, report);
         dom.setHot(hot);
-        const env = createEnvironment(reactive, call, dom);
+        const env = createEnvironment(reactive, call, dom, requestPump);
         dom.setPlatform(env.api.platform);
         const gestures = createGestures(call, values, reactive, dom, active, requestPump);
         dom.setTouches(gestures);
         dom.rt.setup = env.setup;
-        const i18n = createI18n(reactive, call, env);
+        const i18n = createI18n(reactive, call, env, requestPump);
         dom.rt.i18n = i18n.setup;
-        dom.rt.font = (uri, family) => call(404, [uri, family]);
+        dom.rt.font = (uri, family) => { const name = call(404, [uri, family]); requestPump(); return name; };
         stopped.push(() => dom.dispose(), () => modules?.dispose(), () => host?.dispose(), () => animation?.dispose(), () => player.wasm.nsh_stop(), () => player.wasm.nsh_browser_dispose());
         const event = (name, args) => {
           if (!active()) return;
@@ -313,7 +313,7 @@ export function createBrowserHost(player) {
         scope.installFetch(realm, call, { active, wake: requestPump, network, base: player.siteBase });
         lists = createLists(call, values, reactive, dom, active, requestPump);
         dom.rt.list = lists.render;
-        components = createComponents(call, values, reactive, dom);
+        components = createComponents(call, values, reactive, dom, requestPump);
         modules = createModules(call, values, active, requestPump, components.make);
         // A UI set a later gate registers fills this namespace in place.
         for (const specifier of Object.keys(nativeExports)) if (!modules.exports.has(specifier)) modules.exports.set(specifier, Object.create(null));

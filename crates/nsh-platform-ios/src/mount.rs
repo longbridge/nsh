@@ -4316,7 +4316,8 @@ impl Mounter {
                 {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
-                            s.decor.set_image(Some(&decoded.image), 0.0);
+                            let natural = decoded.natural_points(s.image.as_ref());
+                            s.decor.set_image(Some((&decoded.image, natural)), 0.0);
                             s.image_shown = true;
                             s.image_can_sharpen = decoded.can_sharpen;
                         }
@@ -4348,7 +4349,9 @@ impl Mounter {
                 {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
-                            s.decor.set_image(Some(&decoded.image), 0.0);
+                            let natural =
+                                decoded.natural_points(s.image_options.placeholder.as_ref());
+                            s.decor.set_image(Some((&decoded.image, natural)), 0.0);
                         }
                     }
                     Request::Pending => {
@@ -4512,7 +4515,8 @@ impl Mounter {
             if s.placeholder_key.as_deref() == Some(key) {
                 s.placeholder_key = None;
                 if let (Ok(decoded), false) = (&result, s.image_shown) {
-                    s.decor.set_image(Some(&decoded.image), 0.0);
+                    let natural = decoded.natural_points(s.image_options.placeholder.as_ref());
+                    s.decor.set_image(Some((&decoded.image, natural)), 0.0);
                 }
                 continue;
             }
@@ -4530,7 +4534,8 @@ impl Mounter {
                     } else {
                         0.0
                     };
-                    s.decor.set_image(Some(&decoded.image), fade);
+                    let natural = decoded.natural_points(s.image.as_ref());
+                    s.decor.set_image(Some((&decoded.image, natural)), fade);
                     s.image_shown = true;
                     s.image_can_sharpen = decoded.can_sharpen;
                     if first_load {

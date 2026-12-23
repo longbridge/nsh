@@ -112,7 +112,7 @@ export function Popovers() {
                         disabled={p().role === "Owner"}
                         onPress={() => toggleRole(p().email)}
                         hoverStyle={hovered()}
-                        activeStyle={{ backgroundColor: alpha(colors.text, 0.09), transform: [{ scale: 0.96 }] }}
+                        activeStyle={{ backgroundColor: alpha(colors.text, 0.09) }}
                         style={{ paddingHorizontal: 8, height: pointer ? 24 : 32, justifyContent: "center", borderRadius: 6, transitionProperty: "background-color, transform", transitionDuration: 120 }}
                       >
                         <Text style={{ fontSize: pointer ? 12 : 13, color: p().role === "Owner" ? colors.faint : colors.muted }}>{p().role}</Text>

@@ -202,7 +202,7 @@ function runs(demos: DemoEntry[]): { title?: string; demos: DemoEntry[] }[] {
 /** A demo of the phone's index: its icon, its name and one line of what it shows. */
 function DemoRow(props: { demo: DemoEntry; first: boolean }) {
   return (
-    <Press onPress={() => nav.push({ name: "demo", demo: props.demo })} scale={0.98} accessibilityLabel={props.demo.name}>
+    <Press onPress={() => nav.push({ name: "demo", demo: props.demo })} accessibilityLabel={props.demo.name}>
       <View style={{ minHeight: 60, flexDirection: "row", alignItems: "center", gap: 14, paddingHorizontal: 16 }}>
         <If when={!props.first}>
           <View style={{ position: "absolute", top: 0, left: 60, right: 0, height: 1, backgroundColor: colors.line }} />
@@ -343,9 +343,9 @@ const found = computed(() => {
     .filter((g) => g.demos.length > 0);
 });
 
-/** A demo in the sidebar: 28 pt, a fill under the pointer, one quiet fill
- * when selected, the focus ring too while the
- * list has the keyboard focus (`focused`). No stop of Tab: the list is. One
+/** A demo in the sidebar: 28 pt, a fill under the pointer, one flat grey fill
+ * when selected, a step stronger while the list has the keyboard focus
+ * (`focused`); no edge, light or ring. No stop of Tab: the list is. One
  * row of text in the terminal, which shows the selection as a bar of its own. */
 function SidebarRow(props: { demo: DemoEntry; focused: boolean; onLayout: (bounds: Bounds) => void }) {
   const active = () => selected().name === props.demo.name;
@@ -381,14 +381,10 @@ function SidebarRow(props: { demo: DemoEntry; focused: boolean; onLayout: (bound
         flexDirection: "row",
         alignItems: "center",
         gap: 9,
-        paddingHorizontal: 8,
+        paddingHorizontal: 9,
         borderRadius: radius.control,
         borderCurve: "continuous",
-        borderWidth: 1,
-        borderColor: "transparent",
-        backgroundColor: "transparent",
-        ...(active() ? finish.thumb : {}),
-        ...(active() && props.focused ? focusRing() : {}),
+        backgroundColor: active() ? alpha(colors.text, props.focused ? 0.12 : 0.08) : "transparent",
       }}
     >
       <Icon name={props.demo.icon} size={15} tint={active() ? colors.text : colors.muted} />
@@ -711,7 +707,7 @@ function ThemeSetting() {
           ...(terminal ? { paddingHorizontal: TERMINAL_COLUMN } : { width: 30 }),
           alignItems: "center",
           justifyContent: "center",
-          borderRadius: 6,
+          borderRadius: 10,
           borderCurve: "continuous",
           borderWidth: 1,
           borderColor: "transparent",

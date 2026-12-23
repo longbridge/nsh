@@ -311,7 +311,7 @@ export function CarouselDemo() {
                   }}
                   selectedStyle={{ borderColor: colors.text, opacity: 1 }}
                   hoverStyle={{ opacity: 0.85 }}
-                  activeStyle={{ transform: [{ scale: 0.94 }] }}
+                  activeStyle={{ opacity: 0.7 }}
                   focusVisibleStyle={focusRing(1)}
                 >
                   <Image src={photoUrl(p().name, "360x360")} style={{ flex: 1, borderRadius: 5, backgroundColor: colors.raised }} />
@@ -387,7 +387,6 @@ export function CarouselDemo() {
                 playing.set(!playing());
                 last.set(`Banners: ${playing() ? "playing" : "paused"}`);
               }}
-              scale={0.92}
               style={raised.style}
               hoverStyle={raised.hoverStyle}
             >
