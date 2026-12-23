@@ -3145,10 +3145,8 @@ fn package_linux(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    crate::app_assets::copy(
-        built.assets_for(options.target.asset_target()),
-        &resources.join("assets"),
-    )?;
+    let target = options.target.asset_target();
+    crate::app_assets::copy(built.assets_for(target), &resources.join("assets"), target)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let info = desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
@@ -3292,10 +3290,8 @@ fn package_tui(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    crate::app_assets::copy(
-        built.assets_for(options.target.asset_target()),
-        &resources.join("assets"),
-    )?;
+    let target = options.target.asset_target();
+    crate::app_assets::copy(built.assets_for(target), &resources.join("assets"), target)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     fs::write(
         resources.join("app.json"),
@@ -3449,10 +3445,8 @@ fn package_macos(
     if let Some(json) = built.capabilities_json() {
         fs::write(nsh.join("capabilities.json"), json)?;
     }
-    crate::app_assets::copy(
-        built.assets_for(options.target.asset_target()),
-        &nsh.join("assets"),
-    )?;
+    let target = options.target.asset_target();
+    crate::app_assets::copy(built.assets_for(target), &nsh.join("assets"), target)?;
     copy_apple_sounds(config, built, &resources)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let mut info = serde_json::json!({ "name": name, "id": id, "version": version });
