@@ -208,26 +208,24 @@ pub fn current_window() -> WindowRef {
 }
 
 /// The ref of a window JS opened (`<Window>` of `nsh/desktop`) at node
-/// `node`, under its own owner, for the Rust components rendered inside it
-/// (which read the rest of their context from `above`):
-/// [`current_window`] finds it as it finds a [`window`]'s, with the state
-/// and title bar area `reported` gives and [`WindowRef::report`] keeps, and
-/// the close presses it passes on.
+/// `node`, for the Rust components rendered inside it, with the owner of
+/// its signals: the state and title bar area `reported` gives and
+/// [`WindowRef::report`] keeps, and the close presses it passes on.
+/// [`WindowRef::provided_under`] makes it their [`current_window`].
 /// Commands go to the node; JS keeps its own handle of the window.
 pub(crate) fn js_window(
     id: &str,
     node: crate::NodeId,
     executor: &Rc<super::Executor>,
     reported: (Option<WindowState>, Edges<Points>),
-    above: Owner,
 ) -> (Owner, WindowRef) {
-    above.run(|| {
+    Owner::detached().run(|| {
         super::create_root(|| {
             let element = ElementRef::new(executor);
             if let Some(target) = element.target() {
                 target.attach(node);
             }
-            let this = WindowRef {
+            WindowRef {
                 id: Rc::from(id),
                 target: Target::Own(element),
                 state: Some(super::signal(reported.0)),
@@ -235,14 +233,20 @@ pub(crate) fn js_window(
                 close: None,
                 close_press: Some(super::signal((0, CloseReason::default()))),
                 early: None,
-            };
-            super::provide_context(this.clone());
-            this
+            }
         })
     })
 }
 
 impl WindowRef {
+    /// A new owner whose context is `above`'s with this window as the
+    /// [`current_window`]; `above` does not dispose it.
+    pub(crate) fn provided_under(&self, above: Owner) -> Owner {
+        above
+            .run(|| super::create_root(|| super::provide_context(self.clone())))
+            .0
+    }
+
     /// Its id: the app's (`"main"` is a conventional first-window id, with
     /// no special behavior).
     pub fn id(&self) -> &str {

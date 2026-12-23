@@ -907,6 +907,117 @@ fn what_a_js_window_shows_goes_before_the_component_around_it() {
     }
 }
 
+thread_local! {
+    static PLACES: std::cell::Cell<Option<Signal<i32>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Places its children again whenever [`PLACES`] changes.
+#[component]
+fn PlacesAgain(props: AroundWindowProps) -> impl IntoElement {
+    let places = signal(0);
+    PLACES.set(Some(places));
+    let children = props.children;
+    view().child(crate::element::dynamic(move || {
+        crate::element::provide_context(signal(places.get()));
+        view().child(children)
+    }))
+}
+
+/// Each time the component around a window JS opened places its children
+/// again, what mounts in the window next reads a context of its own. The
+/// ones before stay for what reads them, and all go with the node.
+#[test]
+fn the_contexts_of_a_js_window_go_with_its_node() {
+    const AROUND: NodeId = 2;
+    const WINDOW: NodeId = 4;
+    HEARD.with(|h| h.borrow_mut().clear());
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    let mut registry = crate::element::Registry::new();
+    registry.register::<PlacesAgain>();
+    registry.register::<ReadsAsItGoes>();
+    c.set_components(registry);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let reads = |id| {
+        [
+            Op::Create { id, tag: Tag::View },
+            Op::SetProp {
+                id,
+                prop: crate::Prop::Component(std::any::type_name::<ReadsAsItGoes>().into()),
+            },
+            insert(WINDOW, id),
+        ]
+    };
+    let mut open = OpenWindow::default();
+    open.options.id = "inner".into();
+    let mut ops = vec![
+        Op::Create {
+            id: AROUND,
+            tag: Tag::View,
+        },
+        Op::SetProp {
+            id: AROUND,
+            prop: crate::Prop::Component(std::any::type_name::<PlacesAgain>().into()),
+        },
+        Op::Create {
+            id: WINDOW,
+            tag: Tag::Modal,
+        },
+        Op::Command {
+            id: WINDOW,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        },
+        insert(AROUND, WINDOW),
+        insert(ROOT_ID, AROUND),
+    ];
+    // Two at once share one.
+    ops.extend(reads(6));
+    ops.extend(reads(8));
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    let first = c.js_window_contexts(WINDOW);
+    assert_eq!(first.len(), 1);
+    {
+        let _entered = c.components.runtime.enter();
+        PLACES.get().expect("made").set(1);
+    }
+    while c.commit().is_some() {}
+    apply(&mut c, reads(10).into());
+    while c.commit().is_some() {}
+    let contexts = c.js_window_contexts(WINDOW);
+    assert_eq!(contexts.len(), 2, "one more");
+    assert_eq!(contexts[0], first[0]);
+    let live = |c: &Core<FakeEngine>| {
+        let _entered = c.components.runtime.enter();
+        contexts.iter().filter(|o| o.is_live()).count()
+    };
+    assert_eq!(live(&c), 2, "the first is still read");
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: AROUND,
+                child: WINDOW,
+            },
+            Op::Release { id: WINDOW },
+        ],
+    );
+    while c.commit().is_some() {}
+    assert_eq!(live(&c), 0);
+    assert!(!c.keeps_js_window(WINDOW));
+    assert!(
+        HEARD.with(|h| h.borrow().is_empty()),
+        "what JS still holds stays"
+    );
+}
+
 /// The root's desktop commands that are not about a window.
 fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
     batch
