@@ -194,7 +194,7 @@ fn secret_key(
 
 /// Whether `TranslateMessage` queued a typed character (printable `WM_CHAR`,
 /// high UTF-16 surrogate, or dead-key `WM_DEADCHAR`) for `window`.
-fn has_queued_typed_char(surface: &Surface, window: NodeId) -> bool {
+pub(crate) fn has_queued_typed_char(surface: &Surface, window: NodeId) -> bool {
     let Some(hwnd) = keyboard_window(surface, window) else {
         return false;
     };

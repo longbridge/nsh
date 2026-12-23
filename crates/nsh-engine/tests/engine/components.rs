@@ -763,7 +763,11 @@ fn a_sheet_makes_its_content_when_it_opens() {
 /// The status bar configs the app sends, until there are `count`.
 fn status_bars(rx: &Receiver<MountBatch>, count: usize) -> Vec<(StatusBarStyle, bool)> {
     let mut configs = Vec::new();
-    until(rx, |batch| {
+    while configs.len() < count {
+        // Longer than `until` waits: a busy machine makes a batch late.
+        let Ok(batch) = rx.recv_timeout(Duration::from_secs(10)) else {
+            break;
+        };
         for item in &batch.items {
             if let MountItem::Command {
                 id: ROOT_ID,
@@ -773,8 +777,7 @@ fn status_bars(rx: &Receiver<MountBatch>, count: usize) -> Vec<(StatusBarStyle, 
                 configs.push((c.style, c.hidden));
             }
         }
-        configs.len() >= count
-    });
+    }
     configs
 }
 
@@ -2827,11 +2830,20 @@ type Route = { name: string };
 const nav = createNavStack<Route>([{ name: "home" }]);
 const home = signal<"auto" | "dark">("dark");
 const open = signal(false);
-setTimeout(() => nav.push({ name: "detail" }), 30);
-setTimeout(() => home.set("auto"), 50);
-setTimeout(() => open.set(true), 70);
-setTimeout(() => open.set(false), 100);
-setTimeout(() => nav.pop(), 130);
+// Each step waits for the one before it: timers of their own come due
+// together on a busy machine and run in one turn.
+const steps = [
+  () => nav.push({ name: "detail" }),
+  () => home.set("auto"),
+  () => open.set(true),
+  () => open.set(false),
+  () => nav.pop(),
+];
+const next = () => {
+  steps.shift()?.();
+  if (steps.length) setTimeout(next, 30);
+};
+setTimeout(next, 30);
 
 mount(() => (
   <View style={{ flex: 1 }}>
@@ -2856,8 +2868,10 @@ const STATUS_BAR_DEFAULT: &str = r##"import { signal, mount, View } from "nsh";
 import { Dialog } from "nsh/base";
 
 const open = signal(false);
-setTimeout(() => open.set(true), 30);
-setTimeout(() => open.set(false), 60);
+setTimeout(() => {
+  open.set(true);
+  setTimeout(() => open.set(false), 30);
+}, 30);
 
 mount(() => (
   <View>

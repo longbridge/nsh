@@ -12,6 +12,7 @@ members = [
     "tests/compat/rust/tagged-enum/native",
     "tests/web/by-name/native",
     "tests/web/gpu-view/native",
+    "tests/web/set-shader/native",
 ]
 # The GPUI backend is a workspace of its own (`crates/gpui/Cargo.toml`).
 exclude = ["crates/gpui"]
