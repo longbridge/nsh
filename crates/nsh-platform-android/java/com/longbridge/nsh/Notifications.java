@@ -285,7 +285,10 @@ final class Notifications {
                 .setContentTitle(title)
                 .setAutoCancel(true)
                 .setShowWhen(true);
-        if (!body.isEmpty()) builder.setContentText(body);
+        if (!body.isEmpty()) {
+            // Without the style the text is cut after a line or two, also when the user expands the notification.
+            builder.setContentText(body).setStyle(new Notification.BigTextStyle().bigText(body));
+        }
         if (badge > 0) builder.setNumber(badge);
         Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
         if (launch != null) {
