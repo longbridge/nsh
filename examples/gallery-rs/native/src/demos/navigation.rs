@@ -652,7 +652,7 @@ pub(crate) fn Navigation() -> impl IntoElement {
         }
     });
     type Make = fn() -> NavPage;
-    let screens: [(&str, IconName, &str, &str, Make); 8] = [
+    let screens: [(&str, IconName, &str, &str, Make); 9] = [
         (
             "large-title",
             IconName::Text,
