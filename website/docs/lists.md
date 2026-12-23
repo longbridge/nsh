@@ -1,8 +1,8 @@
 ---
 title: Lists
 description: Long and endless lists in TSX and Rust - recycling, row identity, columns, sticky headers, inverted chat lists, horizontal lists, lists in a page, loading more, viewability and scrolling to an item.
-order: 40
-group: ui
+order: 30
+group: interaction
 demo: guide-lists
 ---
 

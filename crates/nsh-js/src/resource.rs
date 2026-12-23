@@ -70,7 +70,7 @@ impl Data {
 
 /// The resource class: calls read the value; its methods are each
 /// object's own, bound to it (`const loading = user.loading` works).
-pub(crate) fn register(raw: *mut JsContext) -> qjs::JSClassID {
+pub(crate) fn register(raw: *mut JsContext) -> rquickjs::Result<qjs::JSClassID> {
     // SAFETY: registering a class on the context's runtime.
     unsafe {
         let rt = qjs::JS_GetRuntime(raw);
@@ -83,11 +83,13 @@ pub(crate) fn register(raw: *mut JsContext) -> qjs::JSClassID {
             call: Some(call),
             exotic: ptr::null_mut(),
         };
-        qjs::JS_NewClass(rt, id, &def);
+        if qjs::JS_NewClass(rt, id, &def) < 0 {
+            return Err(rquickjs::Error::Allocation);
+        }
         // Callable: `typeof user` is "function".
         let proto = qjs::JS_GetFunctionProto(raw);
         qjs::JS_SetClassProto(raw, id, proto);
-        id
+        Ok(id)
     }
 }
 
@@ -355,6 +357,13 @@ fn make(
             qjs::JS_FreeValue(cx, v);
         }
         let obj = qjs::JS_NewObjectClass(cx, reactive::resource_class(cx) as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: no object owns the data, so its values go now.
+            for v in data.values() {
+                qjs::JS_FreeValue(cx, v);
+            }
+            return obj;
+        }
         qjs::JS_SetOpaque(obj, Box::into_raw(data) as *mut c_void);
         // Own and bound: `onRefresh={user.refetch}` keeps its resource.
         for (name, f, length) in [
@@ -461,7 +470,11 @@ fn hold_boundary(cx: *mut JsContext, obj: JsValue) {
         return;
     };
     let n = reactive::peek_number(cx, count).unwrap_or(0.0);
-    reactive::set_signal(cx, count, qjs::JS_NewFloat64(n + 1.0));
+    // Bookkeeping, untracked: a resource made in an effect does not count
+    // as the effect writing the boundary's signal.
+    reactive::untracked_with(cx, || {
+        reactive::set_signal(cx, count, qjs::JS_NewFloat64(n + 1.0));
+    });
     if let Some(d) = data(cx, obj) {
         d.boundary = count;
     } else {
@@ -484,7 +497,9 @@ fn release(cx: *mut JsContext, obj: JsValue) {
         return;
     }
     let n = reactive::peek_number(cx, count).unwrap_or(1.0);
-    reactive::set_signal(cx, count, qjs::JS_NewFloat64((n - 1.0).max(0.0)));
+    reactive::untracked_with(cx, || {
+        reactive::set_signal(cx, count, qjs::JS_NewFloat64((n - 1.0).max(0.0)));
+    });
     // SAFETY: the data's value, now ours.
     unsafe { qjs::JS_FreeValue(cx, count) };
 }
@@ -508,8 +523,44 @@ fn bound_value(cx: *mut JsContext, f: Bound, obj: JsValue) -> JsValue {
 }
 
 /// Starts a load of `obj` for `source` (owned; `None`: a resource with
-/// no source), or none when the source is not set.
+/// no source), or none when the source is not set. Called tracked for a
+/// tracked fetcher (`computed(async fn)`): only the fetcher's call reads
+/// under the resource's effect; the rest is the resource's bookkeeping
+/// and runs untracked, as in the web backend.
 fn start(cx: *mut JsContext, obj: JsValue, source: Option<JsValue>) -> JsValue {
+    let begun = reactive::untracked_with(cx, || begin(cx, obj, source));
+    let (run, fetcher, mut args) = match begun {
+        Ok(Some(load)) => load,
+        Ok(None) => return UNDEFINED,
+        Err(e) => return e,
+    };
+    // SAFETY: a call with owned arguments, freed after it.
+    let result = unsafe {
+        let r = qjs::JS_Call(
+            cx,
+            fetcher,
+            UNDEFINED,
+            args.len() as c_int,
+            args.as_mut_ptr(),
+        );
+        qjs::JS_FreeValue(cx, fetcher);
+        for a in args {
+            qjs::JS_FreeValue(cx, a);
+        }
+        r
+    };
+    reactive::untracked_with(cx, || follow(cx, obj, run, result));
+    UNDEFINED
+}
+
+/// The load of `start` up to the fetcher's call: its run, the fetcher and
+/// the arguments (all owned); `None` when nothing loads, `Err` a thrown
+/// exception.
+fn begin(
+    cx: *mut JsContext,
+    obj: JsValue,
+    source: Option<JsValue>,
+) -> Result<Option<(Run, JsValue, Vec<JsValue>)>, JsValue> {
     // SAFETY: inline checks of a live value.
     let unset = source.is_some_and(|s| unsafe {
         qjs::JS_IsUndefined(s)
@@ -518,7 +569,7 @@ fn start(cx: *mut JsContext, obj: JsValue, source: Option<JsValue>) -> JsValue {
     });
     let Some(d) = data(cx, obj) else {
         free_opt(cx, source);
-        return UNDEFINED;
+        return Ok(None);
     };
     let refetching = std::mem::take(&mut d.refetching);
     if unset {
@@ -527,14 +578,14 @@ fn start(cx: *mut JsContext, obj: JsValue, source: Option<JsValue>) -> JsValue {
         write(cx, obj, |d| d.state, state_name(cx, state));
         // Nothing loads: no longer a first load to wait for.
         release(cx, obj);
-        return UNDEFINED;
+        return Ok(None);
     }
     let (run, state) = d.runs.start();
     let signal = match crate::web::new_abort_signal(cx) {
         Ok(s) => s,
         Err(_) => {
             free_opt(cx, source);
-            return qjs::JS_EXCEPTION;
+            return Err(qjs::JS_EXCEPTION);
         }
     };
     // SAFETY: the signal is owned by the data now; a dup goes to the load.
@@ -560,24 +611,8 @@ fn start(cx: *mut JsContext, obj: JsValue, source: Option<JsValue>) -> JsValue {
         );
         info
     };
-    let mut args: Vec<JsValue> = source.into_iter().chain([info]).collect();
-    // SAFETY: a call with owned arguments, freed after it.
-    let result = unsafe {
-        let r = qjs::JS_Call(
-            cx,
-            fetcher,
-            UNDEFINED,
-            args.len() as c_int,
-            args.as_mut_ptr(),
-        );
-        qjs::JS_FreeValue(cx, fetcher);
-        for a in args {
-            qjs::JS_FreeValue(cx, a);
-        }
-        r
-    };
-    follow(cx, obj, run, result);
-    UNDEFINED
+    let args: Vec<JsValue> = source.into_iter().chain([info]).collect();
+    Ok(Some((run, fetcher, args)))
 }
 
 /// Follows what the fetcher gave for `run` (owned): a promise or another
@@ -641,12 +676,10 @@ unsafe extern "C" fn settled(
     // SAFETY: a number made by `follow`.
     unsafe { qjs::JS_ToFloat64(cx, &mut n, bits) };
     let run = Run::from_bits(n as u64);
-    settle(
-        cx,
-        obj,
-        run,
-        if magic == 0 { Ok(value) } else { Err(value) },
-    );
+    let outcome = if magic == 0 { Ok(value) } else { Err(value) };
+    // A thenable may call back from inside another effect: still the
+    // resource's own writes.
+    reactive::untracked_with(cx, || settle(cx, obj, run, outcome));
     UNDEFINED
 }
 

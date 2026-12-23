@@ -53,6 +53,11 @@ final class InputBox extends FrameLayout implements Node {
     /** The text as last reported or set. */
     private String known = "";
     private boolean multiline;
+
+    boolean multiline() {
+        return multiline;
+    }
+
     /** Not `readOnly`: the user (and `insertText`) can edit it. */
     private boolean editable = true;
     /** What return does (`submitBehavior`, resolved by the core; encode.rs's codes). */
@@ -704,7 +709,7 @@ final class InputBox extends FrameLayout implements Node {
         };
         if (java.util.Arrays.equals(now, caret)) return;
         System.arraycopy(now, 0, caret, 0, 4);
-        mounter.eventMap(id, Native.CARET_MOVE, new String[] {"caretX", "caretY", "caretWidth", "caretHeight"},
+        mounter.eventMap(id, Native.CARET_MOVE, new String[] {"boundsX", "boundsY", "boundsWidth", "boundsHeight"},
                 new Object[] {(double) now[0], (double) now[1], (double) now[2], (double) now[3]});
     }
 
@@ -1214,6 +1219,9 @@ final class InputBox extends FrameLayout implements Node {
     @Override
     protected void onDetachedFromWindow() {
         cancelPendingFocus();
+        // The edit menu is started from the root view, so it outlives the field: end it with the field.
+        closeEditMenu();
+        finishTextActions();
         super.onDetachedFromWindow();
     }
 

@@ -89,7 +89,10 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
     };
     view()
         .element_ref(&ed.hooks.outer)
-        .on_layout(move |_: &Bounds<Points>| place_ed.measure_place())
+        .on_layout(move |b: &Bounds<Points>| {
+            place_ed.box_height.set(b.size.height);
+            place_ed.measure_place();
+        })
         .relative()
         .overflow_hidden()
         .h(move || match grow_height(&grow_ed) {
@@ -109,11 +112,16 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                 .element_ref(&ed.vscroll)
                 .absolute()
                 .inset_0()
+                // The editor's own taps keep its keyboard, as `RichEditor`'s:
+                // its caret sink is a 1 px input under no tap, so Android's
+                // scroll views took a tap on the text, to place the caret or
+                // to focus the editor from another field, as one outside the
+                // input that only dismisses the keyboard.
+                .keyboard_taps(KeyboardTaps::Always)
                 .scrollbar_inset(move || super::layout::bar_inset(props.scrollbar_inset.get()))
                 .on_scroll(move |e: &ScrollEvent| {
-                    vscroll_ed.scroll_y.set(e.offset.y);
+                    vscroll_ed.on_scroll(e.offset.y);
                     vscroll_ed.viewport.set(e.size);
-                    vscroll_ed.reveal_pending();
                     // Lines scrolled into view far past the parse are guessed.
                     vscroll_ed.schedule_highlight();
                 })
@@ -126,7 +134,9 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                         .flex_row()
                         .items_stretch()
                         .on_layout(move |b: &Bounds<Points>| {
-                            content_ed.content_height.set(b.size.height)
+                            content_ed.content_height.set(b.size.height);
+                            // A line owed at the top is clamped to it.
+                            content_ed.reveal_pending();
                         })
                         .child(gutter(ed.clone(), pointer))
                         .child(text_area(ed.clone())),
@@ -744,27 +754,31 @@ pub(crate) fn rows_content_height(st: &super::state::State) -> Points {
 }
 
 /// The height of the rows' box: every row, and a screen more past the end
-/// when the text scrolls beyond its last line.
+/// when the text scrolls beyond its last line. An editor growing with its
+/// text has no room past it, but its box holds `minRows` rows before the
+/// text fills them: the rows' box covers them, so that a press there,
+/// under the last row, reaches the rows and focuses the editor.
 fn rows_height(ed: &Ed) -> Points {
     ed.text_rev.get();
-    let (content, lh) = {
+    let (min, max) = (ed.props.min_rows.get(), ed.props.max_rows.get());
+    let (content, lh, least) = {
         let st = ed.st.borrow();
-        (rows_content_height(&st), st.line_height())
+        // The rows of an empty text, within the bounds: `minRows` of them.
+        let least = super::layout::grow_height(0, min, max, |rows| st.display.slot_top(rows));
+        (rows_content_height(&st), st.line_height(), least)
     };
-    // An editor growing with its text has no room past it.
-    let grows = ed.props.min_rows.get().is_some() || ed.props.max_rows.get().is_some();
-    let beyond = if grows {
-        px(0.0)
-    } else {
-        let beyond = ed.props.scroll_beyond_last_line.get();
-        beyond.room(ed.viewport.get().height, lh)
-    };
-    content.max(lh) + beyond
+    let content = content.max(lh);
+    if let Some(least) = least {
+        return content.max(least);
+    }
+    let beyond = ed.props.scroll_beyond_last_line.get();
+    content + beyond.room(ed.viewport.get().height, lh)
 }
 
 /// The height of an editor growing with its text (`minRows` /
-/// `maxRows`): its rows within their bounds, and the room its parts' padding
-/// takes around them; `None` when the app sizes it.
+/// `maxRows`): its rows within their bounds, and the room its parts'
+/// padding and its own border take around them; `None` when the app sizes
+/// it.
 fn grow_height(ed: &Ed) -> Option<Points> {
     let (min, max) = (ed.props.min_rows.get(), ed.props.max_rows.get());
     if min.is_none() && max.is_none() {
@@ -777,10 +791,13 @@ fn grow_height(ed: &Ed) -> Option<Points> {
             st.display.slot_top(rows)
         })?
     };
-    // What the content holds besides the rows (the parts' padding), as
-    // last laid out.
+    // What the content holds besides the rows (the parts' padding), and
+    // what the box holds besides the vertical scroll view (its border), as
+    // last laid out: without the border, rows that fill the box would
+    // scroll by its width.
     let padding = (ed.content_height.get() - rows_height(ed)).max(px(0.0));
-    Some(rows_h + padding)
+    let frame = (ed.box_height.get() - ed.viewport.get().height).max(px(0.0));
+    Some(rows_h + padding + frame)
 }
 
 /// The text area: the rows' box, in a horizontal scroll view unless lines
@@ -812,6 +829,7 @@ fn text_area(ed: Ed) -> impl IntoElement {
             .horizontal()
             .flex_1()
             .element_ref(&ed.hscroll)
+            .keyboard_taps(KeyboardTaps::Always)
             .scrollbar_inset(move || inset.get())
             .on_scroll(move |e: &ScrollEvent| scroll_ed.scroll_x.set(e.offset.x))
             .on_layout(move |bounds: &Bounds<Points>| {
@@ -883,6 +901,16 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
         Layer::Hit => el
             .element_ref(&ed.hooks.rows)
             .cursor(Cursor::Text)
+            // A read-only editor without the keyboard's focus reads as part
+            // of the view around it: the pointer keeps the default look.
+            .style_when(
+                {
+                    let read_only = props.read_only;
+                    let focused = ed.focused;
+                    move || read_only.get() && !focused.get()
+                },
+                |s| s.cursor(Cursor::Default),
+            )
             // A hand over the definition link (the pointer leaving it hides
             // it).
             .style_when(
@@ -1393,6 +1421,9 @@ fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<A
                 el = el
                     .font_family(font.family)
                     .text_size(Length::from(font.size));
+                if font.weight != FontWeight::NORMAL {
+                    el = el.font_weight(font.weight);
+                }
             }
             let tags = span.tags;
             if span.composition {
@@ -1484,6 +1515,9 @@ fn label_box(
         outer = outer
             .font_family(font.family)
             .text_size(Length::from(font.size));
+        if font.weight != FontWeight::NORMAL {
+            outer = outer.font_weight(font.weight);
+        }
     }
     outer = outer
         .align_middle()
@@ -1659,7 +1693,7 @@ fn carets(ed: Ed) -> impl IntoElement {
 /// the platforms scroll a focused field into view, which the editor does
 /// itself for its caret, and would scroll the text from under it.
 fn sink(ed: Ed) -> impl IntoElement {
-    // Where the primary caret is, and its row's height.
+    // The sink in the viewport, its height and its origin in the rows' box.
     let at = {
         let ed = ed.clone();
         computed(move || {
@@ -1669,13 +1703,13 @@ fn sink(ed: Ed) -> impl IntoElement {
                 let st = ed.st.borrow();
                 st.caret_box(st.primary_head())
             };
-            let at = ed.in_editor(caret);
+            let anchor = ed.in_editor(caret);
             let size = ed.viewport.get();
             let at = Point::new(
-                at.x.min(size.width - px(1.0)).max(px(0.0)),
-                at.y.min(size.height - height).max(px(0.0)),
+                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
+                anchor.y.min(size.height - height).max(px(0.0)),
             );
-            (at, height)
+            (at, height, caret + (at - anchor))
         })
     };
     let document_text = {
@@ -1700,20 +1734,25 @@ fn sink(ed: Ed) -> impl IntoElement {
             )
         })
     };
+    // While the sink follows the caret, scrolling within a row leaves
+    // their relative positions unchanged. Only clamping shifts the origin.
+    let sink_origin = computed(move || at.get().2);
     let selection_accessibility = {
         let ed = ed.clone();
         computed(move || {
             ed.text_rev.get();
             ed.sel_rev.get();
             let rows = accessible_rows.get();
+            let origin = sink_origin.get();
             let st = ed.st.borrow();
             (
                 super::hooks::selection_utf16(&st),
-                accessible_selection_rects(&st, rows),
+                accessible_selection_rects(&st, rows, origin),
             )
         })
     };
     let props = ed.props;
+    let scope = ed.cx;
     let (change, composition, key, paste, focus, blur) = (
         ed.clone(),
         ed.clone(),
@@ -1785,31 +1824,26 @@ fn sink(ed: Ed) -> impl IntoElement {
             }
         })
         .on_key_press(move |k: &str| key.sink_key(k))
-        .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
+        .__on_paste_forward(scope, move |p, emit| paste.paste_event(p, emit))
         .on_focus(move || focus.focus_changed(true))
         .on_blur(move || blur.focus_changed(false))
 }
 
-/// Where the primary selection is drawn, relative to the sink at the
-/// primary caret: the caret's rect for an empty selection, else one rect
-/// per visible display row it covers. A selection outside `rows` has none.
+/// Selection boxes relative to the keyboard sink, one per visible row,
+/// or a zero-width caret for an empty selection.
 fn accessible_selection_rects(
     st: &super::state::State,
     rows: std::ops::Range<usize>,
+    origin: Point<Points>,
 ) -> Arc<[Bounds<Points>]> {
     let selection = st.selections.primary();
     if selection.is_empty() {
-        let (_, height) = st.caret_box(st.primary_head());
-        return Arc::from([Bounds::new(Point::default(), Size::new(px(0.0), height))]);
+        let (caret, height) = st.caret_box(st.primary_head());
+        return Arc::from([Bounds::new(caret - origin, Size::new(px(0.0), height))]);
     }
     let mut rects = st.range_rects(selection.range(), rows, true);
-    if rects.is_empty() {
-        return Arc::from(rects);
-    }
-    let (caret, _) = st.caret_box(st.primary_head());
     for rect in &mut rects {
-        rect.origin.x -= caret.x;
-        rect.origin.y -= caret.y;
+        rect.origin -= origin;
     }
     Arc::from(rects)
 }
@@ -1923,6 +1957,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =
@@ -1947,22 +1982,31 @@ mod tests {
         assert_eq!(rows, 0..20);
 
         st.selections = Selections::single(Selection::new(0, st.buffer.len()));
-        assert_eq!(accessible_selection_rects(&st, rows.clone()).len(), 20);
+        let sink = Point::new(px(0.0), px(380.0));
+        let rects = accessible_selection_rects(&st, rows.clone(), sink);
+        assert_eq!(rects.len(), 20);
+        assert_eq!(rects[0].origin.y, -sink.y);
+        assert_eq!(rects[19].origin.y, px(0.0));
 
         // A collapsed caret is always one rect.
         st.selections = Selections::single(Selection::caret(st.buffer.line_start(10)));
-        assert_eq!(accessible_selection_rects(&st, rows.clone()).len(), 1);
+        let caret = accessible_selection_rects(&st, rows.clone(), sink);
+        assert_eq!(caret.len(), 1);
+        assert_eq!(caret[0].origin.y, px(-180.0));
 
         // A selection outside the rows in view has no rects.
         let start = st.buffer.line_start(4_000);
         let end = st.buffer.line_end(4_000);
         st.selections = Selections::single(Selection::new(start, end));
-        assert!(accessible_selection_rects(&st, rows).is_empty());
+        assert!(accessible_selection_rects(&st, rows, Point::default()).is_empty());
 
         // Before layout (no viewport height), clipping still bounds the work.
         let rows = rows_in_view(&st, px(0.0), px(0.0), px(0.0));
         assert_eq!(rows, 0..1);
         st.selections = Selections::single(Selection::new(0, st.buffer.len()));
-        assert_eq!(accessible_selection_rects(&st, rows).len(), 1);
+        assert_eq!(
+            accessible_selection_rects(&st, rows, Point::default()).len(),
+            1
+        );
     }
 }

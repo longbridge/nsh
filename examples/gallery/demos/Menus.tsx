@@ -38,7 +38,7 @@ function Item(props: {
       closeOnSelect={!props.keepOpen}
       destructive={props.danger}
       indicatorClass={menuIndicator}
-      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.radio ? "dot" : "check"} size={menuItemSize.icon} tint={colors.accent} />}
+      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.radio ? "dot" : "check"} size={menuItemSize.icon} tint={colors.text} />}
       {...menuItemLook()}
     >
       <If when={props.icon && props.checked === undefined}>
@@ -161,7 +161,7 @@ function Preview(props: { sidebar: boolean; minimap: boolean; sort: SortBy; zoom
       >
         <Each of={sorted(props.sort)} key={(f) => f.name}>
           {(f, i) => (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, height: 22, paddingHorizontal: 8, backgroundColor: i() === 0 ? alpha(colors.accent, 0.12) : "transparent" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, height: 22, paddingHorizontal: 8, backgroundColor: i() === 0 ? alpha(colors.text, 0.08) : "transparent" }}>
               <LucideIcon name="file-text" size={11} tint={i() === 0 ? colors.accent : colors.faint} />
               <Text style={{ numberOfLines: 1, fontSize: 11, fontFamily: mono, color: i() === 0 ? colors.text : colors.muted }}>{f().name}</Text>
             </View>

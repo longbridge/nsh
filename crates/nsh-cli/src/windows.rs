@@ -65,10 +65,28 @@ const DXC_FILES: [&str; 4] = [
     "dxcompiler.LICENSE-MS.txt",
 ];
 
-/// The runtime's `dxcompiler.dll` when the app keeps the `shader` feature:
-/// wgpu compiles a shader view's pipeline with it, next to the executable,
-/// about ten times faster than with Windows' own FXC (#4763). An app
-/// without shader views is packaged without it (22 MB). `None` also when
+/// Whether the app's release runner has the `shader` feature. A Rust app
+/// has no bundle to read: its runner has what Cargo built it with.
+pub(crate) fn keeps_shader(
+    app: Option<&crate::rust_app::RustApp>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+) -> bool {
+    if let Some(app) = app
+        && built.rust_root
+    {
+        return app.windows_runner_links_shaders();
+    }
+    let rust = app.map(crate::rust_app::rust_code_use).unwrap_or_default();
+    crate::native_features::choose(built.native_use.as_ref(), &config.features, rust)
+        .into_iter()
+        .any(|c| c.feature == "shader" && c.keep)
+}
+
+/// The runtime's `dxcompiler.dll` when the app keeps the `shader` feature
+/// ([`keeps_shader`]): wgpu compiles a shader view's pipeline with it, next
+/// to the executable, about ten times faster than with Windows' own FXC
+/// (#4763). An app without shader views is packaged without it (22 MB). `None` also when
 /// the runtime has none (a checkout's, an older one): the app then
 /// compiles with FXC, as before.
 fn shader_compiler(
@@ -76,13 +94,8 @@ fn shader_compiler(
     built: &crate::build::Built,
     runner: &Path,
 ) -> Option<std::path::PathBuf> {
-    let rust = crate::rust_app::current()
-        .map(|app| crate::rust_app::rust_code_use(&app))
-        .unwrap_or_default();
-    let shader = crate::native_features::choose(built.native_use.as_ref(), &config.features, rust)
-        .into_iter()
-        .any(|c| c.feature == "shader" && c.keep);
-    if !shader {
+    if !keeps_shader(crate::rust_app::current().as_ref(), config, built) {
+        ui::debug("leave out `dxcompiler.dll`: the runner has no `shader`");
         return None;
     }
     let runtime_dir = |root: std::path::PathBuf| root.join(Platform::Windows.dir());
@@ -331,6 +344,7 @@ fn installer(
     let exe_name = exe_file_name(&paths.exe);
     let icon = paths.dir.join("nsh").join("icon.ico");
     let icon_rel = Path::new(stem.as_str()).join("nsh").join("icon.ico");
+    let arch = crate::msix::arch(&paths.exe).unwrap_or("x64");
     let script = inno_script(&InnoApp {
         name,
         id,
@@ -344,6 +358,7 @@ fn installer(
         icon: icon
             .is_file()
             .then(|| icon_rel.to_string_lossy().replace('/', "\\")),
+        arch,
         removes: uninstall_removes(config, id),
     });
     fs::write(script_path, script).with_context(|| format!("write {}", script_path.display()))?;
@@ -468,6 +483,8 @@ struct InnoApp<'a> {
     setup: &'a str,
     /// The app's `.ico`, the installer's icon too.
     icon: Option<String>,
+    /// Target architecture (`"x64"` or `"arm64"`).
+    arch: &'a str,
     /// What the uninstaller deletes besides the installation, as Inno
     /// Setup names it ([`uninstall_removes`]): written as is.
     removes: Vec<String>,
@@ -491,8 +508,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str("DisableProgramGroupPage=yes\n");
     s.push_str("DisableDirPage=auto\n");
     s.push_str("PrivilegesRequired=lowest\n");
-    s.push_str("ArchitecturesAllowed=x64compatible\n");
-    s.push_str("ArchitecturesInstallIn64BitMode=x64compatible\n");
+    let inno_arch = match app.arch {
+        "arm64" => "arm64",
+        _ => "x64compatible",
+    };
+    s.push_str(&format!("ArchitecturesAllowed={inno_arch}\n"));
+    s.push_str(&format!("ArchitecturesInstallIn64BitMode={inno_arch}\n"));
     s.push_str("MinVersion=10.0.17763\n");
     s.push_str(&format!("OutputBaseFilename={}\n", esc(app.setup)));
     s.push_str("Compression=lzma2\nSolidCompression=yes\nWizardStyle=modern\n");
@@ -508,6 +529,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     // The bundle and assets of the previous version go: a file it had and
     // this one has not must not stay.
     s.push_str("Type: filesandordirs; Name: \"{app}\\nsh\"\n");
+    // The optional DirectX Shader Compiler lives next to the executable,
+    // outside `{app}\nsh`; remove any copies from a previous version so an
+    // upgrade that drops the `shader` feature does not leave them behind.
+    for file in DXC_FILES {
+        s.push_str(&format!("Type: files; Name: \"{{app}}\\{file}\"\n"));
+    }
     s.push_str("\n[Files]\n");
     s.push_str(&format!(
         "Source: \"{}\\*\"; DestDir: \"{{app}}\"; Flags: ignoreversion recursesubdirs createallsubdirs\n",
@@ -1247,6 +1274,7 @@ mod tests {
             exe: "Hopper {Lab}.exe",
             setup: "Hopper {Lab}-setup",
             icon: None,
+            arch: "x64",
             removes: Vec::new(),
         });
         assert!(script.contains("AppId=com.example.hopper\n"));
@@ -1257,7 +1285,26 @@ mod tests {
         assert!(script.contains(r#"AppUserModelID: "com.example.hopper""#));
         assert!(script.contains(r#"Type: filesandordirs; Name: "{app}\nsh""#));
         assert!(script.contains("{cm:LaunchProgram,Hopper %7bLab%7d}"));
+        assert!(script.contains("ArchitecturesAllowed=x64compatible\n"));
         assert!(!script.contains("SetupIconFile"));
+    }
+
+    #[test]
+    fn installer_scripts_emit_arm64_for_arm64_executables() {
+        let script = inno_script(&InnoApp {
+            name: "Hopper",
+            id: "com.example.hopper",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-arm64-setup",
+            icon: None,
+            arch: "arm64",
+            removes: Vec::new(),
+        });
+        assert!(script.contains("ArchitecturesAllowed=arm64\n"));
+        assert!(script.contains("ArchitecturesInstallIn64BitMode=arm64\n"));
+        assert!(script.contains("MinVersion=10.0.17763\n"));
     }
 
     #[test]
@@ -1270,6 +1317,7 @@ mod tests {
             exe: "MyApp.exe",
             setup: "MyApp-setup",
             icon: None,
+            arch: "x64",
             removes: Vec::new(),
         });
         assert!(script.contains("AppName=My?App\n"));
@@ -1278,6 +1326,38 @@ mod tests {
         assert!(script.contains(r"DefaultDirName={autopf}\MyApp"));
         assert!(script.contains(r#"Source: "MyApp\*""#));
         assert!(script.contains("OutputBaseFilename=MyApp-setup\n"));
+    }
+
+    #[test]
+    fn installer_scripts_delete_stale_dxcompiler_files_before_installing() {
+        let script = inno_script(&InnoApp {
+            name: "Hopper",
+            id: "com.example.hopper",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-setup",
+            icon: None,
+            arch: "x64",
+            removes: Vec::new(),
+        });
+        let install_delete_start = script
+            .find("\n[InstallDelete]\n")
+            .expect("an [InstallDelete] section");
+        let files_start = script.find("\n[Files]\n").expect("a [Files] section");
+        assert!(
+            install_delete_start < files_start,
+            "[InstallDelete] must precede [Files]\n{script}"
+        );
+        let rest = &script[install_delete_start + "\n[InstallDelete]\n".len()..];
+        let install_delete = &rest[..rest.find("\n[").unwrap_or(rest.len())];
+        for file in DXC_FILES {
+            let expected = format!("Type: files; Name: \"{{app}}\\{file}\"");
+            assert!(
+                install_delete.lines().any(|line| line == expected),
+                "missing `{expected}` in [InstallDelete]\n{script}"
+            );
+        }
     }
 
     fn removes(config: serde_json::Value) -> Vec<String> {
@@ -1341,6 +1421,7 @@ mod tests {
             exe: "Hopper.exe",
             setup: "Hopper-setup",
             icon: None,
+            arch: "x64",
             removes: vec![r"{userappdata}\com.example.hopper\engine".into()],
         });
         assert!(script.contains("\n[UninstallDelete]\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n"), "{script}");
@@ -1356,6 +1437,7 @@ mod tests {
             exe: "Hopper.exe",
             setup: "Hopper-setup",
             icon: None,
+            arch: "x64",
             removes: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
@@ -1383,6 +1465,7 @@ mod tests {
             exe: "O'Hare {Lab}.exe",
             setup: "O'Hare {Lab}-setup",
             icon: None,
+            arch: "x64",
             removes: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];

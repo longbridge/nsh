@@ -1001,36 +1001,40 @@ pub fn register_font(data: impl Into<Vec<u8>>) -> Answer<Result<String, String>>
     answer
 }
 
-/// Shows the system's open dialog and gives the files (or folders,
-/// [`OpenDialog::folders`](crate::file_dialog::OpenDialog::folders)) the
-/// user picked, to await in a task: `None` when cancelled, the error when
-/// the dialog could not show (on Linux without a file chooser portal, or
-/// on a platform without file dialogs, such as the web;
-/// [`crate::platform::Environment::file_requests`]). GPUI's
-/// `prompt_for_paths`. On iOS and Android, returns app-owned copies without
-/// loading the files into memory or imposing a size limit. Android copies
-/// into the app cache; move files you need to keep to persistent storage.
-/// Android's folder picker selects one folder at a time. Mobile pickers use
-/// the system's title, button label and initial location.
-pub fn pick_paths(
+/// Starts a system file or folder dialog builder ([`crate::file_dialog::FileDialog`]):
+/// `.open_file()`, `.open_files()`, `.open_folder()`, `.open_folders()` or
+/// `.save_file()` (TS: `nsh/desktop`'s `FileDialog`).
+pub fn file_dialog() -> crate::file_dialog::FileDialog {
+    crate::file_dialog::FileDialog::new()
+}
+
+/// Shows the open dialog for a single file or folder (`None` when cancelled).
+pub(crate) fn open_dialog_single(
     dialog: crate::file_dialog::OpenDialog,
-) -> Answer<Result<Option<Vec<PathBuf>>, String>> {
+) -> Answer<Result<Option<PathBuf>, String>> {
     file_request(
         crate::file_dialog::FileRequest::OpenDialog(dialog),
-        FileAnswer::OpenDialog,
+        FileAnswer::SinglePath,
     )
 }
 
-/// Shows the system's save dialog and gives the path the user chose to
-/// save to, to await in a task: `None` when cancelled, the error when the
-/// dialog could not show ([`pick_paths`]). The file is not created. GPUI's
-/// `prompt_for_new_path`.
-pub fn pick_save_path(
+/// Shows the open dialog for multiple files or folders (empty when cancelled).
+pub(crate) fn open_dialog_multiple(
+    dialog: crate::file_dialog::OpenDialog,
+) -> Answer<Result<Vec<PathBuf>, String>> {
+    file_request(
+        crate::file_dialog::FileRequest::OpenDialog(dialog),
+        FileAnswer::MultiplePaths,
+    )
+}
+
+/// Shows the save dialog (`None` when cancelled). The file is not created.
+pub(crate) fn save_dialog(
     dialog: crate::file_dialog::SaveDialog,
 ) -> Answer<Result<Option<PathBuf>, String>> {
     file_request(
         crate::file_dialog::FileRequest::SaveDialog(dialog),
-        FileAnswer::SaveDialog,
+        FileAnswer::SinglePath,
     )
 }
 
@@ -1091,11 +1095,9 @@ pub fn pick_images(request: crate::picker::PickRequest) -> Answer<Vec<crate::pic
 /// Shows the system's picker for files of any type (the open dialog on the
 /// desktops, the document picker on iOS and Android, a file input on the web;
 /// TS: `Picker.pickFiles`), to await in a task: the files the user picked,
-/// their bytes as they are; none when cancelled ([`crate::picker`]). A
-/// request for a folder ([`FilePickRequest::folder`](crate::picker::FilePickRequest::folder);
-/// TS: `Picker.pickFolder`) gives the files in the folder the user picked,
-/// with their paths in it; none on iOS and Android, which pick no folder
-/// here.
+/// their bytes as they are; none when cancelled ([`crate::picker`]). To
+/// pick a folder, ask for its path ([`crate::file_dialog::FileDialog::open_folder`])
+/// and read it with the file system APIs.
 pub fn pick_files(
     request: crate::picker::FilePickRequest,
 ) -> Answer<Vec<crate::picker::PickedFile>> {
@@ -1456,8 +1458,8 @@ pub(crate) fn set_app_url_from_js(url: String, history: crate::url_scheme::Histo
 
 /// Whether a web view's ref gives its page trusted input here (TS:
 /// `WebView.inputAvailable()`, [`ElementRef::send_input`](super::ElementRef::send_input)):
-/// the platform delivers it (macOS, Windows) and the app's capabilities grant
-/// `webview.input`. Elsewhere `send_input` does nothing. To await in a
+/// the platform delivers it (macOS, Windows, Android) and the app's
+/// capabilities grant `webview.input`. Elsewhere `send_input` does nothing. To await in a
 /// task.
 pub fn web_input_available() -> Answer<bool> {
     let (answer, slot) = Answer::new();
@@ -2171,24 +2173,51 @@ pub fn on_key_with_handle(
     handle
 }
 
-/// Runs `handler` with the characters a key types while no text input
-/// edits and the current owner lives: what the key types on the layout in
-/// use, in its case (Shift+A is `"A"`, a French layout's key `"é"`, a
-/// Russian layout's `"ж"`), as the DOM's `key` of a printable key, GPUI's
-/// `key_char`, AppKit's `characters` or Windows' `WM_CHAR` give it. A
-/// list's typeahead takes them, which no keystroke can name.
+/// Turns the app's shortcuts off while the current owner lives: the
+/// bindings of [`on_key`] and JS's keymap do not fire, so the keys reach
+/// the focused view. `nsh-base`'s `ShortcutInput` holds it while it
+/// records. The platform's own keys (quitting, full screen) and the
+/// application menu's shortcuts are not part of the keymap and are not
+/// affected.
+#[doc(hidden)]
+pub fn suspend_shortcuts() {
+    let keys = executor().keys.clone();
+    {
+        let mut keys = keys.borrow_mut();
+        keys.suspended += 1;
+        keys.changed = true;
+    }
+    let weak = Rc::downgrade(&keys);
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let mut keys = keys.borrow_mut();
+            keys.suspended -= 1;
+            keys.changed = true;
+        }
+    });
+}
+
+/// Runs `handler` with the characters a key types while the current owner
+/// lives: what the key types on the layout in use, in its case (Shift+A is
+/// `"A"`, a French layout's key `"é"`, a Russian layout's `"ж"`), as the
+/// DOM's `key` of a printable key, GPUI's `key_char`, AppKit's
+/// `characters` or Windows' `WM_CHAR` give it. A list's typeahead takes
+/// them, which no keystroke can name.
 ///
 /// Only text comes: a key a binding of [`on_key`] takes goes there; Space
 /// alone, named keys and control characters do not come; nor a key typed
 /// with Command, or with Control or Alt unless AltGr typed it (Option,
 /// which types characters on Apple platforms, does); nor anything while an
-/// input method composes or a text input has the focus. The key is
-/// consumed. The newest binding of the window takes it, as with `on_key`;
-/// `options` say which window ([`KeyOptions::scope`]) and whether a held
-/// key's auto-repeats come ([`KeyOptions::repeat`]); its `when`,
-/// `pass_through`, `for_focus` and `over_focused` do not apply. Desktop
-/// platforms and browsers deliver it; elsewhere it is kept but nothing
-/// comes.
+/// input method composes. The key is consumed. The newest binding of the
+/// window takes it, as with `on_key`; `options` say which window
+/// ([`KeyOptions::scope`]), whether a held key's auto-repeats come
+/// ([`KeyOptions::repeat`]) and whether the characters come while a text
+/// input has the focus ([`KeyOptions::when`]): only with
+/// [`When::Always`](crate::keymap::When::Always), as a menu the pointer
+/// opened over a field that keeps editing takes them; by default the
+/// input types them. Its `pass_through`, `for_focus` and `over_focused`
+/// do not apply. Desktop platforms and browsers deliver it; elsewhere it
+/// is kept but nothing comes.
 pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
     let owner = Owner::current();
     let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
@@ -2204,16 +2233,17 @@ pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
         modifiers: crate::keymap::Modifiers::default(),
         key: crate::keymap::Key::Char(' '),
     };
+    // Typed characters are what a text input edits by: only `Always`
+    // takes them from one.
+    let when = match options.when {
+        crate::keymap::When::Always => crate::keymap::When::Always,
+        crate::keymap::When::Auto | crate::keymap::When::NotEditing => {
+            crate::keymap::When::NotEditing
+        }
+    };
     let keys = executor().keys.clone();
     let id = keys.borrow_mut().add(
-        |id| {
-            crate::keymap::KeyBinding::new(
-                id,
-                stroke,
-                crate::keymap::When::NotEditing,
-                options.repeat,
-            )
-        },
+        |id| crate::keymap::KeyBinding::new(id, stroke, when, options.repeat),
         "".into(),
         handler,
         window,
@@ -2351,10 +2381,44 @@ pub fn watch_order(
     elements: impl Fn() -> Vec<super::ElementRef> + 'static,
     handler: impl Fn(&[usize]) + 'static,
 ) -> super::OrderWatch {
+    add_order_watch(elements, false, move |order, _| {
+        // In order already (what the watch keeps sorted stays so): nothing
+        // to tell, no round to run.
+        if order.iter().enumerate().all(|(at, &i)| at == i) {
+            return false;
+        }
+        handler(order);
+        true
+    })
+}
+
+/// [`watch_order`] that also follows the elements out of the tree and back:
+/// a component TSX removes lives on while JS holds its node (a kept `ref`),
+/// and may be inserted again. `handler` hears, each time the core looks,
+/// the order and which elements of the list are on a node out of the tree
+/// (not those on no node yet), and returns whether it changed anything. The
+/// core looks after a round that took a node out of the subtree the
+/// elements share too, and while an element is away, after any that put a
+/// node in or took one out.
+#[doc(hidden)]
+pub fn watch_placement(
+    elements: impl Fn() -> Vec<super::ElementRef> + 'static,
+    handler: impl Fn(&[usize], &[bool]) -> bool + 'static,
+) -> super::OrderWatch {
+    add_order_watch(elements, true, handler)
+}
+
+fn add_order_watch(
+    elements: impl Fn() -> Vec<super::ElementRef> + 'static,
+    placement: bool,
+    handler: impl Fn(&[usize], &[bool]) -> bool + 'static,
+) -> super::OrderWatch {
     let owner = Owner::current();
-    let handler = Rc::new(move |order: &[usize]| owner.run(|| handler(order)));
+    let handler = Rc::new(move |order: &[usize], away: &[bool]| owner.run(|| handler(order, away)));
     let watches = executor().watches.clone();
-    let (id, dirty) = watches.borrow_mut().add_order(Rc::new(elements), handler);
+    let (id, dirty) = watches
+        .borrow_mut()
+        .add_order(Rc::new(elements), handler, placement);
     let weak = Rc::downgrade(&watches);
     cleanup(move || {
         if let Some(watches) = weak.upgrade() {

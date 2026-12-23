@@ -670,10 +670,27 @@ pub(crate) fn start_transition(
     surface: &Rc<Surface>,
     view: &NshView,
     duration: std::time::Duration,
+    reverse: bool,
 ) {
     let Some(renderer) = surface.shaders.renderer() else {
         return;
     };
+    // Back to the value the run left: it turns around from where it is.
+    let now = Instant::now();
+    if reverse
+        && view.state_mut().shader.as_mut().is_some_and(|s| {
+            s.view.reverse_transition(now) && {
+                s.stale = true;
+                true
+            }
+        })
+    {
+        refresh_mask(surface, view, now);
+        if tick_due(view) {
+            start(surface);
+        }
+        return;
+    }
     let (role, overflow) = {
         let state = view.state();
         let Some(shader) = state.shader.as_ref() else {
@@ -721,6 +738,18 @@ pub(crate) fn start_transition(
                 .set_input(renderer, ShaderInput::From, Some(from));
         }
         shader.view.start_transition(duration, now);
+        // The mask hides the children now, and the run's first frame comes
+        // back from the GPU a few display frames later: until then its
+        // layer shows `from`, so no frame shows neither (#6654). A run that
+        // starts over a running one shows that one's frame already; a run
+        // already over at `now` never masks, so it shows nothing.
+        if let Some(from) = from
+            && shader.view.is_transitioning(now)
+            && !shader.masked
+        {
+            place_over(&shader.layer, size, overflow.0);
+            show_picture(&shader.layer, from);
+        }
         if shader.view.has_transition() {
             shader.stale = true;
             shader.backdrop_stale |= shader
@@ -2016,17 +2045,7 @@ fn show_frame(
         nsh_engine::shader::SizeChange::Collapsed
     );
     if role != ShaderRole::Fill {
-        // Over the box, `overflow` points beyond it.
-        let o = shader.view.overflow().0 as f64;
-        crate::surface::quiet(|| {
-            shader.layer.setFrame(CGRect::new(
-                CGPoint::new(-o, -o),
-                CGSize::new(
-                    size.width.0 as f64 + 2.0 * o,
-                    size.height.0 as f64 + 2.0 * o,
-                ),
-            ));
-        });
+        place_over(&shader.layer, size, shader.view.overflow().0);
     }
     if collapsed {
         shader.stale = false;
@@ -2062,6 +2081,34 @@ fn show_frame(
     }
     let more = shader.view.wants_frame() || shader.stale || shader.backdrop_stale;
     (more, showed)
+}
+
+/// Places an effect's or a transition's `layer` over a box of `size`,
+/// `overflow` points beyond it.
+fn place_over(layer: &CALayer, size: nsh_core::Size<nsh_core::Points>, overflow: f32) {
+    let o = overflow as f64;
+    crate::surface::quiet(|| {
+        layer.setFrame(CGRect::new(
+            CGPoint::new(-o, -o),
+            CGSize::new(
+                size.width.0 as f64 + 2.0 * o,
+                size.height.0 as f64 + 2.0 * o,
+            ),
+        ));
+    });
+}
+
+/// Shows a picture ([`children_picture`]'s) in `layer`, as a CGImage,
+/// without Core Animation's implicit animation.
+fn show_picture(layer: &CALayer, (pixels, width, height, stride): Pixels<'_>) {
+    let (width, height, stride) = (width as usize, height as usize, stride as usize);
+    let rows = pixels
+        .chunks(stride.max(1))
+        .take(height)
+        .map(|row| &row[..(width * 4).min(row.len())]);
+    let contents = rgba_image(width, height, rows).map(|i| crate::decor::image_object(&i));
+    // SAFETY: a CGImage is a valid `contents` object (none clears it).
+    crate::surface::quiet(|| unsafe { layer.setContents(contents.as_deref()) });
 }
 
 /// A layer showing frames under a view's children, as a background
@@ -2115,7 +2162,9 @@ pub(crate) fn show_pixels(layer: &CALayer, frame: &Frame) {
 }
 
 /// An IOSurface as an object (a `contents` value).
-fn surface_object(surface: &objc2_io_surface::IOSurfaceRef) -> Retained<objc2::runtime::AnyObject> {
+pub(crate) fn surface_object(
+    surface: &objc2_io_surface::IOSurfaceRef,
+) -> Retained<objc2::runtime::AnyObject> {
     let ptr = surface as *const objc2_io_surface::IOSurfaceRef as *mut objc2::runtime::AnyObject;
     // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`, toll-free
     // bridged); retained for the result.

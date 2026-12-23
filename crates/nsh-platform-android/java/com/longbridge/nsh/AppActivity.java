@@ -51,7 +51,7 @@ public final class AppActivity extends Activity {
         // `nsh run` passes the app's declared environment as extras. Only a
         // development build (debuggable) takes them: the activity is
         // exported, so any app could start a store build with extras.
-        if (intent != null && !ShareReceiver.isShare(intent)
+        if (intent != null && !ShareReceiver.isShare(intent) && !ShareReceiver.opensFile(this, intent)
                 && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             DevActivity.applyEnv(intent.getExtras());
         }
@@ -65,7 +65,7 @@ public final class AppActivity extends Activity {
         handleIntent(intent, state == null);
         if (rustApp()) view.runRustApp("nsh");
         // A newer signed package of the app's code it downloaded runs instead.
-        else view.loadAssetBundle("nsh", true);
+        else view.loadAssetBundle("nsh");
     }
 
     /** A Rust app (`nsh package --rust` sets the manifest's `com.longbridge.nsh.RUST`). */
@@ -86,7 +86,7 @@ public final class AppActivity extends Activity {
         if (view != null) view.mounter().applySystemBars();
     }
 
-    /** A notification pressed, a URL opened or files shared while this activity is in its task. */
+    /** A notification pressed, a URL opened or files shared or opened while this activity is in its task. */
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -94,7 +94,7 @@ public final class AppActivity extends Activity {
     }
 
     private void handleIntent(Intent intent, boolean firstDelivery) {
-        if (ShareReceiver.isShare(intent)) {
+        if (ShareReceiver.isShare(intent) || ShareReceiver.opensFile(this, intent)) {
             if (firstDelivery) shares.handle(this, intent, view::openUrl, view::openText);
             return;
         }

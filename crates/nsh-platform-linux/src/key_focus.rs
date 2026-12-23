@@ -269,6 +269,9 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
             crate::access::clear_reader_focus(&surface);
             moved(&surface, window, &current);
             crate::native::focus_moved(&surface);
+            // A focus inside a widget a view hosts (WebKit focuses a page
+            // pressed into): that view's.
+            crate::native::focus_entered(&surface, window);
         }
     });
 }
@@ -481,8 +484,18 @@ pub(crate) fn press(
     let Some((view, at_root)) = target else {
         // A native field (or no focus) has no view to notify: the app's
         // bindings first, then the menu's shortcuts, then Tab's traversal.
-        if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
-            return false;
+        if let Some(event) = event
+            && crate::keymap::claims(surface, event)
+        {
+            // An input method sees the key before a binding takes it: one
+            // that composes in a window of its own (Fcitx 5 with its
+            // preedit off) sends the field no preedit, so nothing knows it
+            // is composing, and its Backspace would edit the text (#7330).
+            // The field then never sees the key, so the input method is
+            // asked once per press.
+            return focus
+                .as_ref()
+                .is_some_and(|focus| crate::text_input::input_method_takes(focus, event));
         }
         if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
             return true;
@@ -590,7 +603,7 @@ pub(crate) fn press(
 fn types_text(keyval: gdk::Key, modifiers: gdk::ModifierType) -> bool {
     use gdk::ModifierType as M;
     if modifiers.intersects(M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK)
-        || keyval == gdk::Key::space
+        || matches!(keyval, gdk::Key::space | gdk::Key::KP_Space)
     {
         return false;
     }
@@ -696,7 +709,7 @@ fn defaults(
     }
     let pressing = match keyval {
         gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => Key::Enter,
-        gdk::Key::space => Key::Char(' '),
+        gdk::Key::space | gdk::Key::KP_Space => Key::Char(' '),
         _ => return false,
     };
     presses(surface, view, pressing, held, repeat)
@@ -1163,6 +1176,19 @@ mod tests {
                 ["first", if move_focus { "second" } else { "first" }]
             );
             window.destroy();
+        });
+    }
+
+    #[test]
+    fn keypad_space_activates_a_control_instead_of_typing() {
+        run(|| {
+            let surface = surface();
+            views(&surface);
+            let button = view(&surface, 2);
+            let key = gdk::Key::KP_Space;
+            let none = gdk::ModifierType::empty();
+            assert!(!types_text(key, none));
+            assert!(defaults(&surface, &button, key, none, false));
         });
     }
 
@@ -2165,6 +2191,137 @@ mod tests {
                 })
                 .expect("real XTest is required");
                 assert!(wait_until(|| !menu.is_visible()));
+                window.destroy();
+            });
+        }
+
+        /// An input method that composes in a window of its own: it takes
+        /// Backspace and sends the field no preedit (Fcitx 5 with its
+        /// preedit off), counting the presses it sees.
+        mod hidden_preedit {
+            use std::cell::Cell;
+
+            use gtk4::{gdk, glib, subclass::prelude::*};
+
+            #[derive(Default)]
+            pub(super) struct Imp {
+                pub(super) backspaces: Cell<u32>,
+            }
+
+            #[glib::object_subclass]
+            impl ObjectSubclass for Imp {
+                const NAME: &'static str = "NshTestHiddenPreeditIm";
+                type Type = Im;
+                type ParentType = gtk4::IMContext;
+            }
+
+            impl ObjectImpl for Imp {}
+
+            impl IMContextImpl for Imp {
+                fn filter_keypress(&self, event: &gdk::Event) -> bool {
+                    let Some(key) = event.downcast_ref::<gdk::KeyEvent>() else {
+                        return false;
+                    };
+                    if event.event_type() == gdk::EventType::KeyPress
+                        && key.keyval() == gdk::Key::BackSpace
+                    {
+                        self.backspaces.set(self.backspaces.get() + 1);
+                        return true;
+                    }
+                    false
+                }
+            }
+
+            glib::wrapper! {
+                pub(super) struct Im(ObjectSubclass<Imp>) @extends gtk4::IMContext;
+            }
+
+            impl Im {
+                pub(super) fn backspaces(&self) -> u32 {
+                    self.imp().backspaces.get()
+                }
+            }
+        }
+
+        /// #7330: the field's input method sees a key the app binds before
+        /// the binding takes it, once per press.
+        #[test]
+        fn an_input_method_takes_a_bound_key_before_the_binding() {
+            run(|| {
+                if !x11() {
+                    return;
+                }
+                let surface = surface();
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 2,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 2,
+                            frame: frame(0.0, 0.0, 100.0, 30.0),
+                        },
+                        MountItem::Input {
+                            id: 2,
+                            config: Box::default(),
+                        },
+                    ],
+                );
+                // A binding of Backspace for every focus, as a `RichEditor`'s
+                // own keys are.
+                crate::keymap::set(
+                    &surface,
+                    std::sync::Arc::new(nsh_core::keymap::Keymap::new(vec![
+                        nsh_core::keymap::KeyBinding::new(
+                            1,
+                            nsh_core::keymap::Keystroke::parse(
+                                "backspace",
+                                nsh_core::platform::Os::Linux,
+                            )
+                            .expect("a stroke"),
+                            When::Always,
+                            false,
+                        ),
+                    ])),
+                );
+                let window = show(&surface);
+                let field = view(&surface, 2);
+                assert!(wait_until(|| field.is_mapped()));
+                crate::text_input::focus(&field);
+                let editor = crate::text_input::editor(&field).expect("an editor");
+                let im: hidden_preedit::Im = glib::Object::new();
+                for item in editor.observe_controllers().into_iter().flatten() {
+                    if let Ok(keys) = item.downcast::<gtk::EventControllerKey>()
+                        && keys.im_context().is_some()
+                    {
+                        keys.set_im_context(Some(&im));
+                    }
+                }
+                crate::xtest::Xtest::with(|x| {
+                    x.focus(&window);
+                    assert!(wait_until(|| window.is_active()));
+                    assert!(wait_until(|| GtkWindowExt::focus(&window)
+                        .is_some_and(|f| f == editor || f.is_ancestor(&editor))));
+                    let backspace = crate::xtest::key_keysym(nsh_core::keymap::Key::Backspace);
+                    for n in 1..=2 {
+                        assert!(x.stroke(&[], backspace));
+                        assert!(
+                            wait_until(|| im.backspaces() >= n),
+                            "press {n}: the input method sees Backspace before the binding"
+                        );
+                    }
+                    // Settle, then check no press was offered twice.
+                    wait_until(|| false);
+                    assert_eq!(im.backspaces(), 2, "once per press");
+                })
+                .expect("real XTest is required");
                 window.destroy();
             });
         }

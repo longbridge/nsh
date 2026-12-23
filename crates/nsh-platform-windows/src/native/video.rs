@@ -131,6 +131,8 @@ struct Status {
     buffering: Cell<bool>,
     /// Playing was asked for (applied again once the metadata is known).
     playing: Cell<bool>,
+    /// Playback reached the end (not looping).
+    ended: Cell<bool>,
 }
 
 /// A frame in a texture shared with Direct2D.
@@ -181,9 +183,15 @@ impl VideoItem {
         // changed.
         let toggled = reopened || old.as_ref().is_none_or(|o| o.paused != p.paused);
         *self.props.borrow_mut() = Some(p.clone());
-        self.status.playing.set(!p.paused);
+        if toggled {
+            self.status.playing.set(!p.paused);
+        }
         if reopened || old.as_ref().is_none_or(|o| o.poster != p.poster) {
             self.show_poster(surface, p.poster.as_deref(), p.resize_mode);
+        }
+        let rate = rate_update(reopened, old.as_ref().map(|o| o.rate), p.rate);
+        if rate.warn {
+            log::warn!(target: "js", "video: invalid playback rate {}, using 1.0", p.rate);
         }
         let engine = self.engine.borrow().clone();
         if let Some(engine) = engine {
@@ -192,19 +200,23 @@ impl VideoItem {
                 let _ = engine.SetMuted(p.muted);
                 let _ = engine.SetVolume(p.volume.clamp(0.0, 1.0) as f64);
                 let _ = engine.SetLoop(p.repeat);
-                // A rate of 0 would freeze the picture rather than pause it.
-                let rate = if p.rate > 0.0 { p.rate as f64 } else { 1.0 };
-                let _ = engine.SetDefaultPlaybackRate(rate);
-                let _ = engine.SetPlaybackRate(rate);
+                if let Some(rate) = rate.apply {
+                    let _ = engine.SetDefaultPlaybackRate(rate);
+                    let _ = engine.SetPlaybackRate(rate);
+                }
                 if toggled && p.paused {
                     let _ = engine.Pause();
                 } else if toggled && !self.status.failed.get() {
+                    if self.status.ended.replace(false) || engine.IsEnded().as_bool() {
+                        let _ = engine.SetCurrentTime(0.0);
+                    }
                     let _ = engine.Play();
                 }
             }
-            let waiting = !p.paused && !self.status.loaded.get() && !self.status.failed.get();
+            let playing = self.status.playing.get();
+            let waiting = playing && !self.status.loaded.get() && !self.status.failed.get();
             self.set_buffering(waiting);
-            if !p.paused {
+            if playing {
                 self.pump(surface);
             }
         }
@@ -251,9 +263,12 @@ impl VideoItem {
         base: Option<&AssetBase>,
     ) {
         self.close();
+        // Drop the previous source's frame so it does not cover the next
+        // source's poster; `close()` alone keeps it for removal animations.
+        self.frame.borrow_mut().take();
         let Some(source) = source else { return };
-        let url = match locate(source, base) {
-            Some(location) => location.url(),
+        let location = match locate(source, base) {
+            Some(location) => location,
             None => {
                 self.status.failed.set(true);
                 let message = format!("{source}: no asset directory to resolve it from");
@@ -261,6 +276,7 @@ impl VideoItem {
                 return;
             }
         };
+        let url = location.url();
         let serial = self.serial.get();
         let engine = match make_engine(self.key, surface.ui_thread(), self.id, serial) {
             Ok(engine) => engine,
@@ -277,10 +293,15 @@ impl VideoItem {
         // SAFETY: a call on the engine just made.
         if let Err(err) = unsafe { engine.SetSource(&BSTR::from(url.as_str())) } {
             self.status.failed.set(true);
+            // SAFETY: shuts down the engine that will not be stored.
+            unsafe {
+                let _ = engine.Shutdown();
+            }
             let message = format!("{source}: {}", err.message());
             self.emitter.emit(EventKind::Error, || error(message));
+            return;
         }
-        if matches!(locate(source, base), Some(Location::Path(ref p)) if !p.exists()) {
+        if matches!(location, Location::Path(ref p) if !p.exists()) {
             log::warn!(target: "js", "video {source}: no such file");
         }
         *self.engine.borrow_mut() = Some(engine);
@@ -306,6 +327,7 @@ impl VideoItem {
             &self.status.loaded,
             &self.status.failed,
             &self.status.buffering,
+            &self.status.ended,
         ] {
             flag.set(false);
         }
@@ -315,10 +337,23 @@ impl VideoItem {
     }
 
     pub(crate) fn seek(self: &Rc<Self>, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
         let engine = self.engine.borrow().clone();
         if let Some(engine) = engine {
+            // SAFETY: calls on a live engine.
+            let was_ended =
+                self.status.ended.replace(false) || unsafe { engine.IsEnded().as_bool() };
             // SAFETY: a call on a live engine.
             let _ = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
+            if was_ended && self.status.playing.get() && !self.status.failed.get() {
+                // SAFETY: a call on a live engine.
+                let _ = unsafe { engine.Play() };
+                if let Some(surface) = self.surface() {
+                    self.pump(&surface);
+                }
+            }
         }
     }
 
@@ -371,6 +406,7 @@ impl VideoItem {
                 self.pump(surface);
             }
             MF_MEDIA_ENGINE_EVENT_PLAYING => {
+                self.status.ended.set(false);
                 if self.status.loaded.get() {
                     self.set_buffering(false);
                 }
@@ -397,6 +433,7 @@ impl VideoItem {
             MF_MEDIA_ENGINE_EVENT_ENDED => {
                 let repeat = self.props.borrow().as_ref().is_some_and(|p| p.repeat);
                 if !repeat {
+                    self.status.ended.set(true);
                     self.emitter.emit(EventKind::End, || EventPayload::None);
                 }
                 surface.invalidate();
@@ -537,6 +574,10 @@ impl VideoItem {
         self.props.borrow().as_ref().is_some_and(|p| p.controls)
     }
 
+    fn bar_shown(&self, size: (f32, f32)) -> bool {
+        self.controls() && size.0 >= BUTTON + 24.0 && size.1 >= BAR
+    }
+
     fn resize_mode(&self) -> ResizeMode {
         self.props
             .borrow()
@@ -564,12 +605,16 @@ impl VideoItem {
 
     /// Seeks to where `x` falls on the scrubber of a bar `width` wide.
     fn scrub(&self, x: f32, width: f32) {
+        if self.status.failed.get() {
+            return;
+        }
         let (start, end) = scrubber(width);
         let (_, duration) = self.times();
         let Some(engine) = self.engine.borrow().clone() else {
             return;
         };
         if duration > 0.0 && end > start {
+            self.status.ended.set(false);
             let fraction = ((x - start) / (end - start)).clamp(0.0, 1.0) as f64;
             // SAFETY: a call on a live engine.
             let _ = unsafe { engine.SetCurrentTime(fraction * duration) };
@@ -581,10 +626,10 @@ impl VideoItem {
     }
 
     fn draw_bar(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
-        let (w, h) = size;
-        if w < BUTTON + 24.0 || h < BAR {
+        if !self.bar_shown(size) {
             return;
         }
+        let (w, h) = size;
         let top = h - BAR;
         let dc = cx.dc;
         // SAFETY: Direct2D calls between BeginDraw and EndDraw.
@@ -729,8 +774,8 @@ impl Hosted for VideoItem {
     }
 
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
-        // Only the control bar: touches elsewhere go to the view.
-        self.controls() && x >= 0.0 && x < size.0 && y >= size.1 - BAR && y < size.1
+        // Only the drawn control bar: touches elsewhere go to the view.
+        self.bar_shown(size) && x >= 0.0 && x < size.0 && y >= size.1 - BAR && y < size.1
     }
 
     fn pointer(&self, event: &ItemPointer) -> bool {
@@ -748,9 +793,11 @@ impl Hosted for VideoItem {
                     // SAFETY: calls on a live engine.
                     unsafe {
                         if self.playing() {
+                            self.status.playing.set(false);
                             let _ = engine.Pause();
-                        } else {
-                            if engine.IsEnded().as_bool() {
+                        } else if !self.status.failed.get() {
+                            self.status.playing.set(true);
+                            if self.status.ended.replace(false) || engine.IsEnded().as_bool() {
                                 let _ = engine.SetCurrentTime(0.0);
                             }
                             let _ = engine.Play();
@@ -759,8 +806,10 @@ impl Hosted for VideoItem {
                 }
             }
             PointerKind::Down => {
-                self.scrubbing.set(true);
-                self.scrub(event.x, width);
+                if !self.status.failed.get() {
+                    self.scrubbing.set(true);
+                    self.scrub(event.x, width);
+                }
             }
             PointerKind::Move if self.scrubbing.get() => self.scrub(event.x, width),
             PointerKind::Up | PointerKind::Cancel => self.scrubbing.set(false),
@@ -823,6 +872,44 @@ fn clock(seconds: f64) -> String {
 /// duration).
 fn finite(x: f64) -> f64 {
     if x.is_finite() { x } else { 0.0 }
+}
+
+/// Playback-rate decision for one [`VideoItem::set`] call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RateUpdate {
+    /// Rate to apply to `IMFMediaEngine`, or `None` when the engine already
+    /// holds the effective rate.
+    apply: Option<f64>,
+    /// True when the caller supplied a new invalid rate and should be warned.
+    warn: bool,
+}
+
+/// Normalizes a requested playback rate for Media Foundation, returning
+/// `(effective_rate, valid)`. Non-finite or non-positive rates fall back to
+/// `1.0`: `0` would freeze the picture rather than pause it, and non-finite
+/// values are invalid for `IMFMediaEngine`.
+fn effective_rate(rate: f32) -> (f64, bool) {
+    if rate.is_finite() && rate > 0.0 {
+        (f64::from(rate), true)
+    } else {
+        (1.0, false)
+    }
+}
+
+/// Decides whether `IMFMediaEngine`'s playback rate needs updating and whether
+/// to log an invalid-rate warning. A freshly opened engine starts at `1.0`.
+fn rate_update(reopened: bool, old: Option<f32>, new: f32) -> RateUpdate {
+    let (rate, valid) = effective_rate(new);
+    let prev = if reopened {
+        1.0
+    } else {
+        old.map_or(1.0, |o| effective_rate(o).0)
+    };
+    let same_raw = old.is_some_and(|o| (o.is_nan() && new.is_nan()) || o == new);
+    RateUpdate {
+        apply: (rate != prev).then_some(rate),
+        warn: !valid && !same_raw,
+    }
 }
 
 fn load_payload(duration: f64, width: u32, height: u32) -> EventPayload {
@@ -1155,5 +1242,308 @@ mod tests {
     fn lays_out_the_scrubber() {
         let (start, end) = scrubber(400.0);
         assert!(start > BUTTON && end < 400.0 - TIME + 1.0 && end > start);
+    }
+
+    fn with_test_video(f: impl FnOnce(&Rc<Surface>, &Rc<VideoItem>)) {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let item = VideoItem::new(surface, 1);
+        f(surface, &item);
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn control_bar_hit_matches_drawn_bar_bounds() {
+        with_test_video(|surface, item| {
+            item.set(
+                surface,
+                &VideoProps {
+                    controls: true,
+                    ..Default::default()
+                },
+                None,
+            );
+            assert!(!item.hit(10.0, 10.0, (BUTTON + 23.0, BAR)));
+            assert!(!item.hit(10.0, 10.0, (BUTTON + 24.0, BAR - 1.0)));
+            assert!(!item.hit(10.0, 0.0, (200.0, 100.0)));
+            assert!(!item.hit(200.0, 90.0, (200.0, 100.0)));
+            assert!(item.hit(10.0, 60.0, (200.0, 100.0)));
+            assert!(item.hit(199.0, 99.0, (200.0, 100.0)));
+        });
+    }
+
+    #[test]
+    fn open_clears_stale_frame_while_close_keeps_it() {
+        with_test_video(|surface, item| {
+            let gfx = gfx::get().expect("test Direct3D/Direct2D device");
+            let mut frame = make_frame(&gfx, (2, 2), gfx::generation()).expect("frame");
+            frame.filled = true;
+            *item.frame.borrow_mut() = Some(frame);
+            item.status.ended.set(true);
+
+            item.close();
+            assert!(item.frame.borrow().is_some());
+            assert!(!item.status.ended.get());
+
+            item.status.ended.set(true);
+            item.open(surface, None, None);
+            assert!(item.frame.borrow().is_none());
+            assert!(!item.status.ended.get());
+        });
+    }
+
+    #[test]
+    fn open_clears_engine_and_want_frame_on_failure() {
+        with_test_video(|surface, item| {
+            let gfx = gfx::get().expect("test Direct3D/Direct2D device");
+            let mut frame = make_frame(&gfx, (2, 2), gfx::generation()).expect("frame");
+            frame.filled = true;
+            *item.frame.borrow_mut() = Some(frame);
+
+            item.open(surface, Some("asset:/missing.mp4"), None);
+            assert!(item.status.failed.get());
+            assert!(item.engine.borrow().is_none());
+            assert!(item.want_frame.get().is_none());
+            assert!(item.frame.borrow().is_none());
+        });
+    }
+
+    #[test]
+    fn set_preserves_control_bar_pause_across_unrelated_prop_updates() {
+        with_test_video(|surface, item| {
+            let mut props = VideoProps {
+                paused: false,
+                volume: 1.0,
+                ..Default::default()
+            };
+            item.set(surface, &props, None);
+            assert!(item.status.playing.get());
+
+            // Simulate pausing via the control bar while `props.paused` stays false.
+            item.status.playing.set(false);
+            props.volume = 0.5;
+            props.muted = true;
+            item.set(surface, &props, None);
+            assert!(!item.status.playing.get());
+
+            props.paused = true;
+            item.set(surface, &props, None);
+            assert!(!item.status.playing.get());
+
+            props.paused = false;
+            item.set(surface, &props, None);
+            assert!(item.status.playing.get());
+        });
+    }
+
+    #[test]
+    fn normalizes_playback_rates() {
+        assert_eq!(effective_rate(0.5), (0.5, true));
+        assert_eq!(effective_rate(1.0), (1.0, true));
+        assert_eq!(effective_rate(2.0), (2.0, true));
+        assert_eq!(effective_rate(0.0), (1.0, false));
+        assert_eq!(effective_rate(-0.0), (1.0, false));
+        assert_eq!(effective_rate(-1.5), (1.0, false));
+        assert_eq!(effective_rate(f32::NAN), (1.0, false));
+        assert_eq!(effective_rate(f32::INFINITY), (1.0, false));
+        assert_eq!(effective_rate(f32::NEG_INFINITY), (1.0, false));
+    }
+
+    #[test]
+    fn plans_playback_rate_updates() {
+        // Fresh engine starts at 1.0: only non-default rates need COM calls.
+        assert_eq!(
+            rate_update(true, None, 1.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(true, None, 2.0),
+            RateUpdate {
+                apply: Some(2.0),
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(true, Some(2.0), 2.0),
+            RateUpdate {
+                apply: Some(2.0),
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(true, Some(2.0), 1.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+
+        // Unrelated prop updates skip redundant rate calls; valid changes apply.
+        assert_eq!(
+            rate_update(false, Some(2.0), 2.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(1.0), 2.0),
+            RateUpdate {
+                apply: Some(2.0),
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(2.0), 1.0),
+            RateUpdate {
+                apply: Some(1.0),
+                warn: false,
+            }
+        );
+
+        // Invalid rate from non-default resets to 1.0 and warns once.
+        assert_eq!(
+            rate_update(false, Some(2.0), 0.0),
+            RateUpdate {
+                apply: Some(1.0),
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(0.0), 0.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(0.0), -0.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(0.0), -1.0),
+            RateUpdate {
+                apply: None,
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(1.0), 0.0),
+            RateUpdate {
+                apply: None,
+                warn: true,
+            }
+        );
+
+        // Non-finite rates fall back to 1.0 and do not re-warn while unchanged.
+        assert_eq!(
+            rate_update(false, Some(2.0), f32::INFINITY),
+            RateUpdate {
+                apply: Some(1.0),
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(f32::INFINITY), f32::INFINITY),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(true, None, f32::NAN),
+            RateUpdate {
+                apply: None,
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(f32::NAN), f32::NAN),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(f32::NAN), -f32::NAN),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+        assert_eq!(
+            rate_update(false, Some(2.0), f32::NAN),
+            RateUpdate {
+                apply: Some(1.0),
+                warn: true,
+            }
+        );
+        assert_eq!(
+            rate_update(true, Some(0.0), 0.0),
+            RateUpdate {
+                apply: None,
+                warn: false,
+            }
+        );
+    }
+
+    #[test]
+    fn seek_ignores_non_finite_seconds() {
+        with_test_video(|_surface, item| {
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                item.status.ended.set(true);
+                item.seek(value);
+                assert!(item.status.ended.get(), "seek({value}) must return early");
+            }
+        });
+    }
+
+    #[test]
+    fn set_handles_invalid_and_changed_playback_rates() {
+        with_test_video(|surface, item| {
+            let mut props = VideoProps {
+                paused: false,
+                rate: 1.0,
+                ..Default::default()
+            };
+            item.set(surface, &props, None);
+            assert!(item.status.playing.get());
+            assert_eq!(item.props.borrow().as_ref().map(|p| p.rate), Some(1.0));
+
+            for rate in [2.0, 0.0, -1.5, f32::INFINITY, f32::NEG_INFINITY, 1.5] {
+                props.rate = rate;
+                item.set(surface, &props, None);
+                assert!(item.status.playing.get());
+                assert_eq!(item.props.borrow().as_ref().map(|p| p.rate), Some(rate));
+            }
+
+            props.rate = f32::NAN;
+            item.set(surface, &props, None);
+            assert!(
+                item.props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.rate.is_nan())
+            );
+
+            props.volume = 0.5;
+            props.controls = true;
+            item.set(surface, &props, None);
+            assert!(item.status.playing.get());
+            assert!(
+                item.props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.rate.is_nan())
+            );
+        });
     }
 }

@@ -1,7 +1,7 @@
 ---
 title: Web
 description: 用 TSX 或 Rust 和 Native Shell 组件构建 HTML 和 CSS 界面，在浏览器里开发 Web 应用，并发布到任意静态托管服务或 CDN。
-order: 16
+order: 80
 group: platforms
 demo: counter
 ---
@@ -108,6 +108,9 @@ wasm-bindgen = "=0.2.129"
 web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent"] }
 futures-channel = "0.3"
 ```
+
+在应用自己的 crate 里这样固定。发布给其他应用用的 crate（例如 [nshm](./nshm.md)）写 `0.2.129`，不加 `=`：那里的精确版本
+会与应用的锁文件里已有的其他版本冲突，Cargo 随之无法选定版本。
 
 浏览器的回调（收到消息、页面的定时器）会唤醒应用的任务，任务随即运行：
 
@@ -509,7 +512,10 @@ Rust 应用（`nsh.json` 的 `"root"`）按名字创建组件来按需加载一�
 在 Web 上，这个组件的代码以及只有它用到的代码是单独的模块，在第一次创建这个组件时才下载；在此之前它不显示任何内容，下载后带着传给它的
 props 和事件处理函数出现。它和第一个界面共用的代码留在 `nsh.wasm` 里。在其他平台上，`by_name` 和 `c()` 一样创建组件。
 
-这适用于 `nsh/base` 的组件（`RichEditor`、各种选择器），也适用于应用自己的 UI 集合里、由 `#[native_module]` 函数用单独语句注册的组件
+Rust Web 应用也能按需加载 `nsh/base` 的基础控件。例如，按名字创建的 `Button` 在首次使用时才下载。
+只显示文字的应用会排除用不到的控件。`Accordion` 和 `AccordionItem` 等配套控件会一起加载。
+
+这也适用于应用自己的 UI 集合里、由 `#[native_module]` 函数用单独语句注册的组件
 （[只链接应用导入的组件](./rust.md#只链接应用导入的组件)）。应用同时按类型创建的组件留在 `nsh.wasm` 里。应用自己的界面通常是更大的一块，
 因为它按类型创建的组件会随它一起下载：
 

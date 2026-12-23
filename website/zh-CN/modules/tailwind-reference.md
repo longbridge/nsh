@@ -385,7 +385,7 @@ view()
 | `rotate-<deg>`、`rotate-[<angle>]` | `rotate` |
 | `rotate-x-<deg>`、`rotate-y-<deg>`、`rotate-z-<deg>` | 3D 旋转（属于 `transform`，在平移、旋转和缩放之后） |
 | `scale-<pct>`、`scale-x-<pct>`、`scale-y-<pct>`、`scale-[<factor>]` | `scale`：`scale-95` = 0.95，`-scale-x-100` 为水平镜像 |
-| `skew-<deg>`、`skew-x-<deg>`、`skew-y-<deg>` | 斜切，在 `transform` 中（Android 不支持） |
+| `skew-<deg>`、`skew-x-<deg>`、`skew-y-<deg>` | 斜切，在 `transform` 中（Android 上从 Android 10 起） |
 | `perspective-dramatic`（100）、`-near`（300）、`-normal`（500）、`-midrange`（800）、`-distant`（1200）、`perspective-[<length>]`、`perspective-none` | 元素子元素 3D 旋转的透视距离，从元素中心观察（CSS 的 `perspective`：`<View class="perspective-near"><View class="rotate-y-45" /></View>`） |
 | `origin-center`、`-top`、`-top-right`、`-right`、`-bottom-right`、`-bottom`、`-bottom-left`、`-left`、`-top-left`、`origin-[<value>]` | `transformOrigin` |
 | `backface-hidden`、`backface-visible` | `backfaceVisibility` |
@@ -414,6 +414,7 @@ view()
 | Class | 设置 |
 |---|---|
 | `pointer-events-none`、`pointer-events-auto` | `pointerEvents: "none"` / `"auto"`：视图是否接收触摸和指针事件，与 CSS 一样会继承：在 `pointer-events-none` 视图内，`pointer-events-auto` 的视图仍会接收事件 |
+| `pointer-events-box-none` | `pointerEvents: "box-none"`（NSH 扩展，不继承）：让视图本身忽略触摸，子视图照常接收 |
 | `cursor-<name>`、`cursor-[<name>]` | `cursor`：`cursor-pointer`、`cursor-grab`、`cursor-not-allowed` 等（所有 CSS 光标关键字） |
 | `select-none`、`select-text`、`select-auto` | 文字选择（见排版） |
 

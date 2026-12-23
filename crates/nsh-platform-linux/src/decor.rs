@@ -714,7 +714,10 @@ pub(crate) fn draw_background(
 
     let bg = state.background();
     let gradients = effects.map_or(&[][..], |e| &e.background_images[..]);
-    if !bg.is_transparent() || !gradients.is_empty() {
+    // `backgroundClip: "text"`: painted inside the glyphs instead
+    // ([`draw_text_background`]).
+    let clip_text = clips_background_to_text(state);
+    if !clip_text && (!bg.is_transparent() || !gradients.is_empty()) {
         let round = radii.iter().any(|&r| r > 0.0);
         if let Some(shape) = &shape {
             snapshot.push_fill(&shape.path(), gsk::FillRule::Winding);
@@ -756,6 +759,43 @@ pub(crate) fn draw_background(
             }
         }
     }
+}
+
+/// Whether the view's background goes inside its text's glyphs
+/// (`backgroundClip: "text"` on a view with text).
+fn clips_background_to_text(state: &ViewState) -> bool {
+    state.text.is_some()
+        && state
+            .style
+            .effects
+            .as_deref()
+            .is_some_and(|e| e.background_clip_text)
+}
+
+/// The background color and gradients of a `backgroundClip: "text"` view,
+/// inside its glyphs, under the text itself.
+pub(crate) fn draw_text_background(snapshot: &gtk::Snapshot, state: &ViewState) {
+    if !clips_background_to_text(state) {
+        return;
+    }
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    let bg = state.background();
+    let gradients = state
+        .style
+        .effects
+        .as_deref()
+        .map_or(&[][..], |e| &e.background_images[..]);
+    if w <= 0.0 || h <= 0.0 || (bg.is_transparent() && gradients.is_empty()) {
+        return;
+    }
+    crate::text::draw_clipped_background(snapshot, state, |snapshot| {
+        if !bg.is_transparent() {
+            snapshot.append_color(&rgba(bg), &graphene::Rect::new(0.0, 0.0, w, h));
+        }
+        for g in gradients.iter().rev() {
+            draw_gradient(snapshot, g, w, h);
+        }
+    });
 }
 
 /// The border and the outline, over the children (as UIKit draws layer

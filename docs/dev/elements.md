@@ -25,9 +25,10 @@ Every tag is a component in scope (`native-pipeline.md`): the primitives `View`,
 | `<Video>` | AVPlayerLayer / AVPlayerViewController (AVFoundation loaded on first use) | `src` (a URL), `paused`, `muted`, `volume`, `rate`, `repeat`, the `objectFit` style (`object-*`), `controls`, `onLoad` / `onProgress` / `onEnd` / `onBuffer` / `onError`; ref: `seek(seconds)` |
 
 On Android the same elements map to `Box` (ViewGroup), `TextBox`, `ImageBox`, `ScrollBox` (ScrollView), `InputBox` (EditText),
-`StackBox` (pages with a Toolbar, predictive back), `ModalHost` (a Dialog), `WebBox` (android.webkit.WebView) and `VideoBox`
-(MediaPlayer on a TextureView, MediaController); both are `WidgetBox`es. Every host element and `nsh/base` component is typed in
-`.nsh/types/nsh/types.d.ts` and the declarations of the runtime's modules and `nsh/base` (made from the Rust tables: `tooling.md`).
+`StackBox` (pages with a Toolbar, predictive back, a flight layer for a `shared` page's heroes), `ModalHost` (a Dialog),
+`WebBox` (android.webkit.WebView) and `VideoBox` (MediaPlayer on a TextureView, MediaController); both are `WidgetBox`es.
+Every host element and `nsh/base` component is typed in `.nsh/types/nsh/types.d.ts` and the declarations of the runtime's
+modules and `nsh/base` (made from the Rust tables: `tooling.md`).
 
 **Host props are one definition.** A host prop is a variant of `nsh_core::Prop` (or of the enum it nests: `ScrollProp`,
 `NativeProp`, `AccessibilityProp`, ...) with `#[prop(js = "name", ...)]`: `#[derive(HostProps)]` (`nsh_core::js::host`)
@@ -110,9 +111,10 @@ app and for the page's own content, `data:` and `blob:`, which reaches no host) 
 nothing is staged or offered, the transfer is cancelled and the app hears `Failed` with `ERR_ACCESS_DENIED`. Backends
 therefore report the URL of the response actually downloaded, after redirects: the Apple transport (`response.URL`)
 and Linux (`offer_of`, the response's URI) do, and the Apple transport also refuses such a redirect before WebKit
-requests it. Windows reports `ICoreWebView2DownloadOperation::Uri`, not checked to be the URL after redirects, and a
-web view with neither download listener nor `defer_downloads` leaves its downloads to WebView2's own download UI, which
-the core never sees.
+requests it. Windows reports `ICoreWebView2DownloadOperation::Uri`, not checked to be the URL after redirects; a web view with
+neither download listener nor `defer_downloads` still checks that URL against `webview` capabilities, `allowOrigin`,
+`allowNavigation`, and its loaded `file://` folder scope (`allows_default_download`, allowing page-owned `data:` and
+`blob:` content while web views are granted) and cancels and hides WebView2's own download UI when refused.
 
 `DownloadDestination` is an absolute file path with an existing parent; overwrite is opt-in. The core allocates an
 owned private sibling staging directory with a nonexistent leaf, accommodating engines that create their output
@@ -126,9 +128,24 @@ overwrite-capable rename. Android app storage can reject hard links even when th
 
 Automatic output remains under the app's `downloads/<id>/<sanitized filename>`. Pending decisions and arbitrary
 host destinations stay Rust-only; TSX observes `onDownload` with the widened source, terminal state and diagnostics.
-The adapters cover iOS, macOS, Linux and Windows. Android's download transport is a separate follow-up;
-its platform behavior is unchanged here. Browser and native adapter capabilities must be documented as observed,
-rather than inferred from shared method signatures.
+The adapters cover iOS, macOS, Linux, Windows and Android. Browser and native adapter capabilities must be
+documented as observed, rather than inferred from shared method signatures.
+
+Android's WebView hands a download to its `DownloadListener` as a URL, a user agent, a `Content-Disposition` and a MIME
+type, with the response already released, so `WebDownloads.java` offers it as `Request`: on `StartDownload` it makes
+one GET of that URL itself on a thread of its own, with the page's cookies (`CookieManager`, and the response's
+`Set-Cookie` back into it), the WebView's user agent, the referrer Chrome's default policy gives, and
+`Accept-Encoding: identity`, so the file is the bytes as served. It follows redirects only to what the web view may
+show. The listener does not say how the page asked, so the offer has no `method` and a form's POST download is
+fetched with a GET. The offer declares no `bytes`: the listener's length is the WebView's response's, maybe
+compressed, and the core holds a file to a declared size. A `data:` URL is decoded there, and a `blob:` URL, whose
+bytes only the page holds, is offered as `None`. Neither names a file, and the link's `download` attribute does not
+reach the listener: the name is the response's `Content-Disposition` one, else `download` with the type's extension.
+`StartDownload` is answered once the staging file exists; a running download's `CancelDownload` once its writer
+stopped. A transfer still reports its stop after its web view went (the cancel's answer, else `DownloadEnd` failed
+with `ERR_NSH_DOWNLOAD_TEARDOWN`), so the staging is cleaned. Commands reach `WebBox.downloadRequest` as Mounter's
+command 74, and the platform reports through `Native.downloadOffer`, `downloadProgress`, `downloadEnd` and
+`webViewReply`.
 
 WebKit destination callbacks are answered with no destination when a held transfer fails, before releasing the
 callback. A failed cancellation keeps its request registered with the detached cleanup sink: a later stop reply
@@ -161,7 +178,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   classes: the core restyles the view while the platform reports it pressed, hovered or focused, while the focus is on
   it or a view inside it (the content of an overlay is inside the view the overlay is in; `docs/dev/styles.md`), and
   while its accessibility state is selected, checked, mixed,
-  expanded (a `Popover`'s or `Menu`'s trigger while its popup is open), pressed (a toggle button that is on) or busy; a Rust component's touch responder stays pressed from its grant until its
+  expanded (a `Popover`'s or `Menu`'s trigger while its popup is open), pressed (a toggle button that is on) or busy; a Rust or JS touch responder stays pressed from its grant until its
   touches end, wherever they go (CSS's `:active` until the button is released: a resize handle dragged off its band
   keeps its `group-active:` look; `Core::hold_pressed`); later
   states win, `disabled` over all (`docs/dev/styles.md`). Press feedback is the app's: the platforms add no fade or
@@ -207,7 +224,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   scrolling pick hover again without making up mouse moves; touches never hover, and touch and pen moves use the touch
   APIs. The web uses the browser's `pointerenter` / `pointerleave` of mice (`nsh.js` `installMouse`) and the root's
   `pointermove` (`mouseMoved`); iOS a `UIHoverGestureRecognizer` per view (iPad pointers, Mac Catalyst's mouse), Android
-  the view's hover listener (mice, styluses): there each view is tracked by the system, not along a chain. The engine
+  the view's hover listener (mice, styluses): there each view is tracked by the system, not along a chain. Android tells a
+  view the mouse enters before its parents (`ViewGroup.dispatchHoverEvent` sends a group's children the enter first),
+  and the views it enters before those it leaves, so `Mounter` gathers the calls of one dispatch (`hoverBegin` /
+  `hoverEnd`, around the outermost `Box`'s `dispatchHoverEvent`) and sends them as the desktops and the DOM order
+  them: the leaves, innermost first, then the enters, outermost first, then the moves. The engine
   merges moves (`State::mouse_moves`): the latest per view, delivered at most once per `MOUSE_MOVE_INTERVAL` (8 ms) and
   always before the next other event, so a view hears where the mouse went before it hears it leave; mice report up to
   1000 moves a second, and a crosshair needs one per frame.
@@ -228,7 +249,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
   `scroll_event`, macOS `scroll_event` (momentum included; a gesture going on still ends), Windows `input::wheel`
   (`WM_MOUSEWHEEL` notches as lines of 16 points), GPUI `events.rs` (GPUI's `ScrollDelta` unit), the web `nsh.js`
-  `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height). iOS, Android and the terminal raise none.
+  `wheelEvent` (`DOM_DELTA_PAGE` as points of the viewport's height), Android `Mounter.wheel` (a mouse's `ACTION_SCROLL`
+  at the window's root, before a view gets it: notches as lines, `AXIS_VSCROLL` with its sign turned; `Native.wheelTarget`
+  routes it through the shared `WheelLatch`; a touchpad's two-finger scroll is a finger's drag there and raises none).
+  iOS and the terminal raise none.
 - **`onPinch`** (any element; GPUI's `PinchEvent` / `on_pinch`): a touchpad pinched over a view.
   `EventPayload::Pinch` / `PinchEvent { position, page_position, delta, phase, modifiers }`, `delta` the change of scale
   since the last event (a `Percentage`, as GPUI's), `phase` a `PinchPhase` (`"start"`, `"move"`, `"end"`, as touches').
@@ -279,9 +303,14 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   text with an edit menu of its own (Windows, GPUI, the web), shows that menu instead and the app hears nothing.
   JS cannot cancel the system's menu after the fact (the main thread never waits for JS), so the rule is what is
   mounted. iOS: a `UITapGestureRecognizer` for the secondary button per listening view (iPad pointers, Mac
-  Catalyst's mouse). On touchscreens a menu belongs on `onLongPress`; Android raises `onContextMenu` for no input yet.
+  Catalyst's mouse). Android: a mouse's secondary button down (`Mounter.contextClick`, at the surface's and each
+  modal's root before the touch is dispatched), as Android's own views open their context menu; nothing else hears
+  that gesture, a text field (`InputBox`) or a web view (`WebBox`) on the way keeps it for its own menu, and where
+  no view listens it is a touch as before.
+  On touchscreens a menu belongs on `onLongPress`.
   Without a pointer: the keyboard's Menu key and Shift+F10 on the focused view (the web, Linux, `key_focus.rs`, Windows,
-  `keyboard.rs`, where a focused text field without a listener shows its edit menu, and the headless driver's `keyboard.press("shift+f10")` there) and a screen reader's "show menu" action (macOS `AXShowMenu` on a view that
+  `keyboard.rs`, where a focused text field without a listener shows its edit menu, Android, `KeyDispatch.java`, where
+  a key no view takes stays Android's, and the headless driver's `keyboard.press("shift+f10")` there) and a screen reader's "show menu" action (macOS `AXShowMenu` on a view that
   listens, VoiceOver's VO-Shift-M; Windows UI Automation's `ShowContextMenu`) raise it too, walking out from that
   view as a click does.
   The payload's `pointerType` (`PointerType`: `"mouse"`, `"pen"`, `"touch"`, the DOM's) is `null` then, and the
@@ -326,7 +355,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   A stop the keyboard or `focus()` reaches scrolls into view in the scroll views around it, as a focused field does
   (macOS `scroll::reveal` unless a click focused it, Linux on any focus widget, the browser's own `focus()`, the
   headless driver's Tab at once); a list keeps the rows beside the focused one rendered, so Tab walks all its rows
-  ("Kept rows" in `scrolling-and-lists.md`).
+  ("Kept rows" in `scrolling-and-lists.md`). A focus the pointer gives (`ElementRef::focus_in_place`,
+  `Command::FocusInPlace`: a menu item the pointer moves onto) leaves the scroll views where they are, as a click's
+  does: the view is where the pointer is, and scrolling it would put another one under a still pointer.
   (`focusable={true}` on a view that takes no presses made nothing focusable before 2026-10-26; with no release
   recorded, it now means what React Native's `focusable` and the web's `tabIndex={0}` mean.) Windows and GPUI
   move the focus between fields and native components only so far; iOS moves it between inputs; Android moves it
@@ -692,7 +723,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   wake with `app.wake()`. `network()` (`Environment::network`, `Network`: the default route's `NetworkKind`,
   expensive, constrained, iOS's `CellularData`) is the process's route, which each surface reports in its environment:
   iOS and macOS from one shared path monitor (`nsh_platform_apple::network`, iOS adding `CTCellularData`), Android
-  from one default-network callback (`NetworkState.java`), the web from `navigator.onLine` / `navigator.connection`;
+  from one default-network callback (`NetworkState.java`), Windows from `Windows.Networking.Connectivity.NetworkInformation`
+  (`nsh-platform-windows`'s `network.rs`), the web from `navigator.onLine` / `navigator.connection`;
   the other backends leave it `Unknown`, which counts as online. Headless tests change it with
   `app.setNetworkState`. `padding-bottom: env(keyboard-inset-height)` pads a view by the keyboard's height, animated with the keyboard
   natively, for content outside scroll views (message bars). Inputs inside a scroll view are kept clear of the keyboard natively (bottom inset + scroll to the
@@ -728,7 +760,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   shipped (`compatibility.md`). Each platform asks its editor: UIKit `caretRectForPosition:` (the shown caret's,
   even with `caret={false}`, through the input classes' `nshCaretRectForPosition:`), converted to the input's
   container; Android the EditText's `Layout` (`getPrimaryHorizontal`, the line's top and bottom, the total padding
-  and scroll; Java reports `caretX` / `caretY` / `caretWidth` / `caretHeight`, which `Native.eventMap` folds
+  and scroll; Java reports `boundsX` / `boundsY` / `boundsWidth` / `boundsHeight`, which `Native.eventMap` folds
   into `bounds`); AppKit the editing text view's `firstRectForCharacterRange:` (the field editor while a field
   edits), from the screen to the input view; GTK `gtk_text_compute_cursor_extents` and
   `gtk_text_view_get_cursor_locations`; Windows and GPUI their own editors' caret (`caret_rect`); the web a hidden
@@ -771,7 +803,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Linux: the `paste-clipboard` signal (stopped for `"report"`); web: the field's `paste` event (`preventDefault` for
   `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header, each file in WebAssembly memory
   of its own that the engine takes over). `nsh test`'s `app.paste(selector, { text, html, files, uris })` pastes as
-  the user does (files are paths whose bytes are read): headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
+  the user does (files are filesystem paths or `file:` URLs whose bytes are read): headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
   clipboard untouched. `onPaste` is kind 64: `EventMask` has two words.
 - **Edit menu** (internal, for components that draw their own selection: `RichEditor` on touch screens):
   `ElementRef::open_edit_menu(bounds, actions)` on a focused input (`Command::OpenEditMenu`, `bounds` in the root
@@ -820,7 +852,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `"center"` (default), `"end"`; start and end follow the direction above and below); `offset` from the anchor; then
   moved along the side to stay inside the root view's safe area less `margin` (for the main root view's overlays, less
   what the software keyboard covers of its bottom too, placed again as the keyboard moves; or the area the platform
-  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; for any root view,
+  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; GPUI's for a surface embedded
+  in part of its window, the window; for any root view,
   `Core::set_root_overlay_area`: Windows' work area of the window's display, macOS's screen less the menu bar and the
   Dock unless the window is above them, below). An anchored overlay is laid out in
   that area rather than the whole root view, so content wider than it (a paragraph) wraps within it; in a terminal,
@@ -869,7 +902,7 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   terminal grid, which projects every overlay itself): the one thing a platform goes by. Such an overlay stays where it
   is in the tree, its frame in the root view's coordinates, so focus, keys, hit testing and accessibility are its
   window's; only where it is drawn moves (the web's top layer, the desktops' popup windows: `windows.md`, `macos.md`,
-  `linux.md`). A platform that cannot know where its window is (Wayland) gives a room instead
+  `linux.md`; GPUI's deferred layer over its window: `gpui.md`). A platform that cannot know where its window is (Wayland) gives a room instead
   (`Core::set_root_overlay_room(root, size)`): the core lays the overlays out in it, places each on its side of its
   anchor as if nothing were in the way (no flip, no slide), and the platform has the compositor place the popup against
   that anchor and says where it went (`Core::set_overlay_placed(id, origin, placement, size)`); the core takes that origin and
@@ -978,6 +1011,21 @@ next `reload()`, `load()` or new source shows a page again. Android's `WebBox` h
 `onRenderProcessGone` and makes a new WebView for it; the WebKit backends reload the
 same web view.
 
+`injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
+document-created scripts do this themselves. Android's WebView has no such script, so `WebBox` writes it into the
+`html` source as its first `<script>` (after a doctype, which must stay first; `WebBox.withBefore`), as the web
+backend writes it into `srcdoc`, and does not run it again when that document starts, is reloaded or comes back from
+the history (the URL Android reports for it: `about:blank` or its base URL; a link to that URL is a page of its own).
+Every other document gets it from `evaluateJavascript` in `onPageStarted`, which runs after the document's first
+scripts; run there for the `html` document, it landed in the blank document before it and never ran.
+
+A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
+sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key
+events. Android's `WebBox.sendInput` hands the WebView itself a finger's down and up (at `getScale()`, the pixels of a
+CSS pixel) and key events, past the window's dispatch, so the app's own touch and key handling never sees them. A key
+event carries the US key's Linux scan code (`WebKeys`): Chromium names `KeyboardEvent.code` by it and leaves it empty
+for an event without one. What no US key types is committed through the focused field's `InputConnection`.
+
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
 still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android and Windows
@@ -985,6 +1033,13 @@ put `html { overflow: hidden !important; }` in each document (Android from `WebB
 as the document starts and when the prop changes, never by keeping moves from the
 WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
 and trackpad scrolls from the page.
+
+Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
+leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
+views from a drag over a page that scrolls; over one with `scrollable={false}` it keeps them
+out only until the engine hands the drag to the page's viewport (`WebView.overScrollBy`),
+which happens when no inner scroll area, cancelled touch or `touch-action` took it.
+`WebBox` then lets the enclosing scroll view intercept, which cancels the page's touch.
 
 A page's own full-screen request (`element.requestFullscreen()`, a video's full-screen
 button) needs no prop or capability. iOS and macOS turn on `WKPreferences`'

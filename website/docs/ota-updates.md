@@ -1,7 +1,7 @@
 ---
 title: OTA Updates
 description: "Deliver a packaged app's TSX as a signed package, to iOS and Android too, without a new app build: keys, releases from CI, the in-app flow, trial runs and rollback."
-order: 20.7
+order: 30
 group: delivery
 ---
 
@@ -233,6 +233,23 @@ gh release create v1.2.1 dist/com.example.notes-13.nshpkg dist/latest.json dist/
 or next to each other on your host, the package first and the manifest and its signature last, so that no app finds a
 manifest whose package is not there yet. On GitHub, a release marked as a draft or prerelease is not offered.
 
+### Smaller downloads
+
+Pass earlier packages with `--previous-package` and `nsh update-manifest` writes a patch from each to the new package
+beside the manifest (`<package>.from-<build>-<id>.nshpatch`) and lists it in the entry's `deltas`; upload them with the
+package. An app that has one of those packages installed downloads the patch, rebuilds the new package from the one
+it has, checks it against the signed manifest and verifies it as it verifies any download. When the patch does not
+apply, or the app has none of those packages (a fresh install still running the code it was built with), it downloads
+the whole package. A patch that saves little, or between packages too large for a device to patch, is not written.
+
+```sh
+nsh update-manifest --package dist/com.example.notes-13.nshpkg \
+  --previous-package previous/com.example.notes-12.nshpkg --previous-package previous/com.example.notes-11.nshpkg \
+  --notes CHANGES.md --key keys/update.secret -o dist
+```
+
+Apps on older runtimes ignore `deltas` and download the whole package.
+
 ### From GitHub Actions
 
 Raise `version` and `build` in `nsh.json`, commit, and push a tag such as `v1.2.1`:
@@ -416,12 +433,13 @@ most the capabilities the installed app declares.
 
 ### The trial
 
-A package on trial is healthy once it has run 10 seconds past its first frame, or when the user quits the app before
-then. It then becomes `current.nshpkg`, and its build is recorded as accepted. It fails when its code does not load
-(an exception at the top level of a module, for example) or its VM is stopped (a memory or time limit): it is
-deleted, and the next start runs what ran before. A crash or a forced quit during the trial leaves `trying.nshpkg`
-behind, which the next start deletes. An error thrown later, in an event handler for example, is reported as usual and
-does not end the trial.
+A package on trial is healthy once it has run 10 seconds past its first frame with the app's code and its UI thread
+still responding, or when the user quits the app before then. It then becomes `current.nshpkg`, and its build is
+recorded as accepted. It fails when its code does not load (an exception at the top level of a module, for example) or
+its VM is stopped (a memory or time limit): it is deleted, and the next start runs what ran before. A crash or a forced
+quit during the trial leaves `trying.nshpkg` behind, which the next start deletes. So does a UI that stops
+responding: the package never proves healthy, and once the app is ended the next start runs what ran before. An error
+thrown later, in an event handler for example, is reported as usual and does not end the trial.
 
 ### Rollback protection
 

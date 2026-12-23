@@ -1614,6 +1614,30 @@ fn page_lists_sticky_rows_stick_to_the_pages_viewport() {
 }
 
 #[test]
+fn paced_cells_stay_below_a_page_lists_sticky_header() {
+    let mut c = core();
+    // The page is 400 pt tall. All 80 rows fit, but the last ones
+    // exceed the turn's view budget and mount after the header pins.
+    page(&mut c, 0.0, &[80]);
+    for prop in [
+        Prop::EstimatedItemSize(px(5.0)),
+        Prop::StickyIndices(vec![0]),
+    ] {
+        c.apply(Op::SetProp { id: 4, prop }).unwrap();
+    }
+    c.commit();
+    let (mut next_id, mut cells) = (100, rustc_hash::FxHashMap::default());
+    render_lists_binds(&mut c, &mut next_id, &mut cells, 5.0);
+    assert!(c.has_paced_mounts());
+
+    let mut stacked = Vec::new();
+    stack_children(&mut stacked, 4, c.commit().as_ref());
+    let header = cells[&4][bound_slot(&c, 4, 0) as usize];
+    assert_eq!(stacked.len(), 80);
+    assert_eq!(stacked.last(), Some(&header));
+}
+
+#[test]
 fn page_lists_stick_below_an_animated_offset() {
     let mut c = core();
     page(&mut c, 100.0, &[20]);
@@ -2075,6 +2099,41 @@ fn a_page_zooms_from_the_shared_element_on_the_page_below() {
 }
 
 #[test]
+fn releasing_a_page_sends_only_a_changed_pop_animation_before_delete() {
+    for animation in [ScreenAnimation::Default, ScreenAnimation::Fade] {
+        let mut c = core();
+        hero_scene(&mut c);
+        push_hero(&mut c, ScreenAnimation::Default);
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: 5,
+                    prop: Prop::Screen(ScreenProp::Animation(animation)),
+                },
+                // A release can detach the page itself, without a Remove.
+                Op::Release { id: 5 },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let mut page = batch.items.iter().filter(|i| {
+            matches!(
+                i,
+                MountItem::ScreenConfig { id: 5, .. } | MountItem::Delete { id: 5 }
+            )
+        });
+        if animation == ScreenAnimation::Fade {
+            assert!(
+                matches!(page.next(), Some(MountItem::ScreenConfig { config, .. })
+                if config.animation == animation && config.header_height == px(44.0))
+            );
+        }
+        assert!(matches!(page.next(), Some(MountItem::Delete { id: 5 })));
+        assert!(page.next().is_none());
+    }
+}
+
+#[test]
 fn a_hero_page_grows_its_hero_out_of_the_source_below_and_back() {
     let mut c = core();
     hero_scene(&mut c);
@@ -2354,5 +2413,344 @@ fn native_before_matches_brute_force_across_rank_mutations() {
     assert!(
         !c.nodes[parent as usize].has_ranked_children(),
         "ranked_children must clear once no ranked children remain"
+    );
+}
+
+#[test]
+fn first_window_size_overrides_first_normal_window_only() {
+    use crate::{
+        access::{Access, Capabilities},
+        desktop::{DesktopCommand, MainWindowOptions, OpenWindow, WindowKind},
+    };
+
+    let open_window = |c: &mut Core<FakeEngine>,
+                       node: NodeId,
+                       child: Option<NodeId>,
+                       window_id: &str,
+                       kind: WindowKind,
+                       default_size: Option<Size<Points>>,
+                       builtin: bool| {
+        let mut open = OpenWindow::default();
+        open.options.id = window_id.into();
+        open.options.kind = kind;
+        open.options.default_size = default_size;
+        open.options.builtin = builtin;
+        let mut ops = vec![
+            Op::Create {
+                id: node,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: node,
+                before: None,
+            },
+        ];
+        if let Some(child) = child {
+            ops.push(Op::Create {
+                id: child,
+                tag: Tag::View,
+            });
+            ops.push(style_op(child, &[("flex", StyleValue::Number(1.0))]));
+            ops.push(Op::Insert {
+                parent: node,
+                child,
+                before: None,
+            });
+        }
+        ops.push(Op::Command {
+            id: node,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        });
+        apply(c, ops);
+    };
+
+    let opened_size = |batch: &MountBatch, window_id: &str| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Command {
+                command: Command::Desktop(desktop),
+                ..
+            } => match desktop.as_ref() {
+                DesktopCommand::OpenWindow(open) if open.options.id == window_id => {
+                    Some(open.options.default_size)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+
+    // Without an override, a window keeps its own default_size.
+    let mut plain = core();
+    plain.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        ..Default::default()
+    });
+    open_window(
+        &mut plain,
+        2,
+        None,
+        "main",
+        WindowKind::Normal,
+        Some(size_pt(1280.0, 820.0)),
+        false,
+    );
+    let batch = plain.commit().unwrap();
+    assert_eq!(
+        opened_size(&batch, "main"),
+        Some(Some(size_pt(1280.0, 820.0)))
+    );
+
+    // Invalid (non-positive / non-finite) override sizes are ignored.
+    for invalid in [size_pt(0.0, 600.0), size_pt(f32::NAN, 600.0)] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Windows,
+            ..Default::default()
+        });
+        c.__set_first_window_size(invalid);
+        open_window(
+            &mut c,
+            2,
+            None,
+            "main",
+            WindowKind::Normal,
+            Some(size_pt(1280.0, 820.0)),
+            false,
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            opened_size(&batch, "main"),
+            Some(Some(size_pt(1280.0, 820.0)))
+        );
+    }
+
+    // With an override: Popup, builtin, and refused windows keep their size
+    // without consuming the override; the first admitted Normal app window
+    // takes the override over both `<Window defaultSize>` and `nsh.json`'s
+    // `window.defaultSize`, and lays out at that size on its first commit;
+    // a later Normal window keeps its own size.
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        ..Default::default()
+    });
+    c.set_main_window(&MainWindowOptions {
+        default_size: Some(size_pt(1280.0, 820.0)),
+        ..Default::default()
+    });
+    c.__set_first_window_size(size_pt(900.0, 600.0));
+
+    // A refused Normal window does not consume the override.
+    c.set_access(Arc::new(Access {
+        declared: Capabilities::default(),
+        granted: None,
+    }));
+    open_window(
+        &mut c,
+        10,
+        None,
+        "denied",
+        WindowKind::Normal,
+        Some(size_pt(640.0, 480.0)),
+        false,
+    );
+    let denied_batch = c.commit().unwrap();
+    assert_eq!(opened_size(&denied_batch, "denied"), None);
+
+    // Grant windows for the remaining windows.
+    c.set_access(Arc::new(Access::all()));
+    // Non-Normal (Popup) and builtin windows keep their sizes and do not
+    // consume the override.
+    open_window(
+        &mut c,
+        20,
+        None,
+        "splash",
+        WindowKind::Popup,
+        Some(size_pt(400.0, 300.0)),
+        false,
+    );
+    open_window(
+        &mut c,
+        30,
+        None,
+        "updater",
+        WindowKind::Normal,
+        Some(size_pt(500.0, 320.0)),
+        true,
+    );
+    // First admitted Normal app window overrides its explicit default_size.
+    open_window(
+        &mut c,
+        40,
+        Some(41),
+        "main",
+        WindowKind::Normal,
+        Some(size_pt(1280.0, 820.0)),
+        false,
+    );
+    // Second Normal app window keeps its own size.
+    open_window(
+        &mut c,
+        50,
+        Some(51),
+        "aside",
+        WindowKind::Normal,
+        Some(size_pt(420.0, 280.0)),
+        false,
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        opened_size(&batch, "splash"),
+        Some(Some(size_pt(400.0, 300.0)))
+    );
+    assert_eq!(
+        opened_size(&batch, "updater"),
+        Some(Some(size_pt(500.0, 320.0)))
+    );
+    assert_eq!(
+        opened_size(&batch, "main"),
+        Some(Some(size_pt(900.0, 600.0)))
+    );
+    assert_eq!(
+        frame_of(&batch, 41).map(|f| f.size),
+        Some(size_pt(900.0, 600.0)),
+        "first Normal window lays out at the overridden size on commit 1"
+    );
+    assert_eq!(
+        opened_size(&batch, "aside"),
+        Some(Some(size_pt(420.0, 280.0)))
+    );
+    assert_eq!(
+        frame_of(&batch, 51).map(|f| f.size),
+        Some(size_pt(420.0, 280.0))
+    );
+}
+
+#[test]
+fn first_window_size_yields_to_restored_placement_and_still_consumes_override() {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        desktop::{
+            DesktopCommand, OpenWindow, WindowKind, WindowMode, WindowPlacement,
+            window::placement_key,
+        },
+        storage::{StorageBackend, StorageChange},
+    };
+
+    struct SeededStorage(BTreeMap<String, String>);
+
+    impl StorageBackend for SeededStorage {
+        fn load(&self) -> Result<BTreeMap<String, String>, String> {
+            Ok(self.0.clone())
+        }
+
+        fn write(&self, _change: StorageChange) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let kept = WindowPlacement::new(WindowMode::Normal, rect(40.0, 50.0, 700.0, 500.0));
+    let mut entries = BTreeMap::new();
+    entries.insert(placement_key("main"), serde_json::to_string(&kept).unwrap());
+
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        ..Default::default()
+    });
+    c.set_storage(Some(Arc::new(SeededStorage(entries))));
+    c.__set_first_window_size(size_pt(900.0, 600.0));
+
+    let mut main_open = OpenWindow::default();
+    main_open.options.id = "main".into();
+    main_open.options.kind = WindowKind::Normal;
+    main_open.options.default_size = Some(size_pt(1280.0, 820.0));
+    main_open.options.restore_bounds = true;
+
+    let mut aside_open = OpenWindow::default();
+    aside_open.options.id = "aside".into();
+    aside_open.options.kind = WindowKind::Normal;
+    aside_open.options.default_size = Some(size_pt(420.0, 280.0));
+
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("flex", StyleValue::Number(1.0))]),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Command {
+                id: 2,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(
+                    main_open,
+                )))),
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+            Op::Command {
+                id: 4,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(
+                    aside_open,
+                )))),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let find_open = |window_id: &str| {
+        batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    command: Command::Desktop(desktop),
+                    ..
+                } => match desktop.as_ref() {
+                    DesktopCommand::OpenWindow(open) if open.options.id == window_id => Some(open),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected OpenWindow for {window_id}"))
+    };
+
+    let main = find_open("main");
+    assert_eq!(main.placement, Some(kept));
+    assert_eq!(main.options.default_size, Some(size_pt(1280.0, 820.0)));
+    assert_eq!(
+        frame_of(&batch, 3).map(|f| f.size),
+        Some(size_pt(700.0, 500.0)),
+        "restored bounds win over the test viewport override"
+    );
+
+    let aside = find_open("aside");
+    assert_eq!(
+        aside.options.default_size,
+        Some(size_pt(420.0, 280.0)),
+        "restoring the first Normal window still consumes the override"
     );
 }

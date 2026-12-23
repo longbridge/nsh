@@ -144,7 +144,19 @@ pub(crate) fn outset(state: &ViewState) -> f32 {
     let mut o: f32 = 0.0;
     let outline = state.style.outline;
     if outline.is_visible() {
-        o = o.max((outline.offset + outline.width).0);
+        // Positive widths and offsets snap up to at least 1 device pixel (at
+        // most 1 pt at 1x scale); a negative offset smaller in magnitude than
+        // the width can round down by up to 1 pixel relative to it.
+        let w = outline.width.0;
+        let off = outline.offset.0;
+        let reach = if off > 0.0 {
+            off.max(1.0) + w.max(1.0)
+        } else if off < 0.0 {
+            if off + w > 0.0 { off + w + 1.0 } else { 0.0 }
+        } else {
+            w.max(1.0)
+        };
+        o = o.max(reach);
     }
     if let Some(e) = &state.style.effects {
         for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
@@ -173,7 +185,12 @@ pub(crate) fn masked(state: &ViewState) -> bool {
 pub(crate) fn mask_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brush> {
     let g = state.style.effects.as_ref()?.mask_images.first()?;
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    match gradient::paint(cx, g, w, h)? {
+    paint_brush(cx, gradient::paint(cx, g, w, h)?)
+}
+
+/// `paint` as one brush in the view's coordinates.
+fn paint_brush(cx: &DrawCx<'_>, paint: Paint) -> Option<ID2D1Brush> {
+    match paint {
         Paint::Brush(brush) => Some(brush),
         // A conic gradient's bitmap covers the box in its points.
         Paint::Bitmap(baked) => {
@@ -186,13 +203,57 @@ pub(crate) fn mask_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brus
             let image: ID2D1Image = baked.bitmap.cast().ok()?;
             // SAFETY: a COM call on the live context with a live image.
             let brush = unsafe { cx.dc.CreateImageBrush(&image, &props, None) }
-                .map_err(|err| log::debug!("decor: mask brush not made: {err}"))
+                .map_err(|err| log::debug!("decor: gradient brush not made: {err}"))
                 .ok()?;
             // SAFETY: a COM call on a live brush.
             unsafe { brush.SetTransform(&Matrix3x2::translation(baked.x, baked.y)) };
             brush.cast().ok()
         }
     }
+}
+
+/// Whether `state` paints its background inside its text's glyphs
+/// (`backgroundClip: "text"`) instead of its box.
+pub(crate) fn clips_background_to_text(state: &ViewState) -> bool {
+    state.text.is_some()
+        && state
+            .style
+            .effects
+            .as_deref()
+            .is_some_and(|e| e.background_clip_text)
+}
+
+/// The brush a `backgroundClip: "text"` view draws its glyphs with, in its
+/// coordinates: its topmost background gradient, else its background
+/// color. Direct2D fills a glyph run with one brush, so lower gradient
+/// layers do not show. `None` when the view does not clip its background
+/// to its text, or has no background.
+pub(crate) fn text_clip_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brush> {
+    if !clips_background_to_text(state) {
+        return None;
+    }
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    let gradients = state
+        .style
+        .effects
+        .as_deref()
+        .map_or(&[][..], |e| &e.background_images[..]);
+    if let Some(brush) = gradients
+        .iter()
+        .find_map(|g| paint_brush(cx, gradient::paint(cx, g, w, h)?))
+    {
+        return Some(brush);
+    }
+    let bg = state.background();
+    if bg.is_transparent() {
+        return None;
+    }
+    // Its own brush: the pass's solid brush is recolored for decorations
+    // while the glyphs draw. A text view is never faded in place
+    // (`paints_one_shape`), so the color needs no fade.
+    // SAFETY: a COM call on the live context.
+    let brush = unsafe { cx.dc.CreateSolidColorBrush(&color_f(bg), None) }.ok()?;
+    brush.cast().ok()
 }
 
 /// The brush whose alpha fades a scroll view's content at the ends of its
@@ -249,11 +310,16 @@ pub(crate) fn draw_layered(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
             let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
             let area = state.overflow.unwrap_or(rect(0.0, 0.0, w, h));
             let o = layer::filters_outset(filters);
+            let text = if state.clips() || masked(&state) {
+                crate::text::TextOverflow::default()
+            } else {
+                crate::text::paint_overflow(&state)
+            };
             let bounds = world.bounds(
-                area.origin.x.0 - o,
-                area.origin.y.0 - o,
-                area.size.width.0 + 2.0 * o,
-                area.size.height.0 + 2.0 * o,
+                area.origin.x.0 - o - text.left,
+                area.origin.y.0 - o - text.top,
+                area.size.width.0 + 2.0 * o + text.left + text.right,
+                area.size.height.0 + 2.0 * o + text.top + text.bottom,
             );
             if let Some((x, y, bw, bh)) = bounds
                 && let Some((back, bx, by)) = layer::backdrop(cx, x, y, bw, bh)
@@ -411,11 +477,20 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
     let radii = state.radii();
     let effects = state.style.effects.as_deref();
 
-    let bg = state.background();
-    let gradients = effects.map_or(&[][..], |e| &e.background_images[..]);
+    // `backgroundClip: "text"`: the text draws the fills in its glyphs.
+    let clip_text = clips_background_to_text(state);
+    let bg = if clip_text {
+        Color::TRANSPARENT
+    } else {
+        state.background()
+    };
+    let gradients = match effects {
+        Some(e) if !clip_text => &e.background_images[..],
+        _ => &[][..],
+    };
     let fills = usize::from(!bg.is_transparent()) + gradients.len();
     if fills > 0 {
-        let mut shape = BoxShape::new(w, h, radii, under_border(state, radii));
+        let mut shape = BoxShape::new(w, h, radii, under_border(state, radii, cx.scale));
         // Several fills of one rounded shape each cover its edge pixels
         // partly, and stacked they cover them more than once: clipped
         // once, the edge is covered once.
@@ -445,7 +520,7 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
     }
 
     if let Some(e) = effects {
-        let widths = state.style.borders.widths.to_array().map(|w| w.0);
+        let widths = snap_widths(state.style.borders.widths, cx.scale);
         for b in e.box_shadows.iter().rev() {
             if b.inset && b.is_visible() {
                 let spec = ShadowSpec {
@@ -469,7 +544,7 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
 /// edge, and the two partial coverages stacked let the background show
 /// outside the border at the corners. Anything else is filled to the
 /// border box, as CSS's `background-clip: border-box`.
-pub(crate) fn under_border(state: &ViewState, radii: CornerRadii) -> f32 {
+pub(crate) fn under_border(state: &ViewState, radii: CornerRadii, scale: f32) -> f32 {
     if radii.is_zero() {
         return 0.0;
     }
@@ -477,7 +552,7 @@ pub(crate) fn under_border(state: &ViewState, radii: CornerRadii) -> f32 {
     if b.style != BorderStyle::Solid || !b.colors.iter().all(|c| c.0 & 0xff == 0xff) {
         return 0.0;
     }
-    let widths = b.widths.to_array().map(|w| w.0);
+    let widths = snap_widths(b.widths, scale);
     widths
         .iter()
         .copied()
@@ -1078,10 +1153,47 @@ pub(crate) fn draw_border(cx: &mut DrawCx<'_>, state: &ViewState) {
     }
 }
 
+/// A border or outline width (points) snapped to whole device pixels at
+/// `scale`, as browsers paint them (CSS Values 4, "snap as a border width"):
+/// at least one device pixel when positive, otherwise rounded down.
+///
+/// A 1 pt border at 125% or 150% scale becomes one clean row of pixels
+/// instead of one full row and a partly covered second row.
+fn snap_width(width: f32, scale: f32) -> f32 {
+    if !width.is_finite() || width <= 0.0 {
+        return 0.0;
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return width;
+    }
+    // The epsilon keeps a width given as `n / scale` (e.g. `2.0 / 1.5`) at
+    // `n` device pixels despite float rounding.
+    (width * scale + 1e-3).floor().max(1.0) / scale
+}
+
+fn snap_widths(widths: nsh_core::Edges<Points>, scale: f32) -> [f32; 4] {
+    widths.to_array().map(|w| snap_width(w.0, scale))
+}
+
+/// An outline offset (points) snapped to whole device pixels at `scale` with
+/// the same rule as [`snap_width`], preserving sign so an inset outline
+/// (`offset == -width`) stays flush with the box's outer edge.
+fn snap_offset(offset: f32, scale: f32) -> f32 {
+    if offset > 0.0 {
+        snap_width(offset, scale)
+    } else if offset < 0.0 {
+        -snap_width(-offset, scale)
+    } else {
+        0.0
+    }
+}
+
 /// The borders of a `w` x `h` box with `radii`.
 fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerRadii) {
-    let widths = b.widths.to_array().map(|w| w.0);
-    let uniform = b.uniform().map(|(bw, c)| (bw.0, c));
+    let widths = snap_widths(b.widths, cx.scale);
+    let uniform = (widths.iter().all(|&x| x == widths[0])
+        && b.colors.iter().all(|&c| c == b.colors[0]))
+    .then_some((widths[0], b.colors[0]));
 
     if b.style == BorderStyle::Solid {
         if let Some((bw, c)) = uniform {
@@ -1179,7 +1291,8 @@ fn draw_borders(cx: &mut DrawCx<'_>, b: &Borders, w: f32, h: f32, radii: CornerR
 /// The outline: outside the border box by its offset; rounded corners
 /// follow the border radius outwards, square ones stay square.
 fn draw_outline(cx: &mut DrawCx<'_>, o: &Outline, w: f32, h: f32, radii: CornerRadii) {
-    let (width, off) = (o.width.0, o.offset.0);
+    let width = snap_width(o.width.0, cx.scale);
+    let off = snap_offset(o.offset.0, cx.scale);
     let d = off + width;
     let (ow, oh) = (w + 2.0 * d, h + 2.0 * d);
     if ow <= 0.0 || oh <= 0.0 {
@@ -1821,5 +1934,140 @@ mod tests {
         assert_eq!((r.origin.x.0, r.origin.y.0), (0.0, -0.5));
         assert!(r.origin.x.0 + r.size.width.0 >= 10.3 && r.origin.y.0 + r.size.height.0 >= 4.8);
         assert!(close(bake_scale(rect(0.0, 0.0, 8192.0, 10.0), 2.0), 0.5));
+    }
+
+    #[test]
+    fn snap_width_snaps_to_whole_device_pixels() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            assert_eq!(snap_width(0.0, scale), 0.0);
+            assert_eq!(snap_width(-1.0, scale), 0.0);
+            assert_eq!(snap_width(f32::NAN, scale), 0.0);
+        }
+        assert_eq!(snap_width(1.5, 0.0), 1.5);
+        assert_eq!(snap_width(1.5, -1.0), 1.5);
+
+        // (width_pt, scale, expected_device_px)
+        let cases: &[(f32, f32, f32)] = &[
+            // Sub-1pt widths always produce at least 1 device pixel.
+            (0.5, 1.0, 1.0),
+            (0.5, 1.25, 1.0),
+            (0.5, 1.5, 1.0),
+            (0.5, 1.75, 1.0),
+            (0.5, 2.0, 1.0),
+            (0.25, 1.5, 1.0),
+            // 1pt borders snap down to 1 device pixel at 125%/150%/175%.
+            (1.0, 1.0, 1.0),
+            (1.0, 1.25, 1.0),
+            (1.0, 1.5, 1.0),
+            (1.0, 1.75, 1.0),
+            (1.0, 2.0, 2.0),
+            // 1.5pt borders.
+            (1.5, 1.0, 1.0),
+            (1.5, 1.25, 1.0),
+            (1.5, 1.5, 2.0),
+            (1.5, 1.75, 2.0),
+            (1.5, 2.0, 3.0),
+            // 2pt borders.
+            (2.0, 1.0, 2.0),
+            (2.0, 1.25, 2.0),
+            (2.0, 1.5, 3.0),
+            (2.0, 1.75, 3.0),
+            (2.0, 2.0, 4.0),
+            // 3pt borders.
+            (3.0, 1.0, 3.0),
+            (3.0, 1.25, 3.0),
+            (3.0, 1.5, 4.0),
+            (3.0, 1.75, 5.0),
+            (3.0, 2.0, 6.0),
+            // Exact device-pixel multiples given as `n / scale` survive float
+            // rounding without dropping a pixel.
+            (1.0 / 1.25, 1.25, 1.0),
+            (2.0 / 1.5, 1.5, 2.0),
+            (3.0 / 1.75, 1.75, 3.0),
+            (2.0 / 2.625, 2.625, 2.0),
+        ];
+        for &(width, scale, expected_px) in cases {
+            let got = snap_width(width, scale);
+            let got_px = got * scale;
+            assert!(
+                (got_px - expected_px).abs() < 1e-4,
+                "snap_width({width}, {scale}) = {got} pt ({got_px} px), expected {expected_px} px"
+            );
+        }
+    }
+
+    #[test]
+    fn snap_offset_preserves_sign_and_flush_insets() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            assert_eq!(snap_offset(0.0, scale), 0.0);
+            assert_eq!(snap_offset(-0.0, scale), 0.0);
+            assert_eq!(snap_offset(f32::NAN, scale), 0.0);
+            for w in [0.5f32, 1.0, 1.5, 2.0, 3.0] {
+                let sw = snap_width(w, scale);
+                assert_eq!(snap_offset(w, scale), sw);
+                assert_eq!(snap_offset(-w, scale), -sw);
+                // `outline-2 -outline-offset-2` stays flush with the box edge.
+                assert_eq!(snap_offset(-w, scale) + sw, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn outset_covers_snapped_outline_reach() {
+        for (width, offset) in [
+            (0.5, 0.0),
+            (0.5, 0.5),
+            (1.0, 0.0),
+            (1.0, 2.0),
+            (2.0, -2.0),
+            (2.5, -1.5),
+            (3.0, 1.5),
+        ] {
+            let v = NshView::new(1, nsh_core::ViewKind::View);
+            {
+                let mut state = v.state_mut();
+                state.style.outline.width = Points(width);
+                state.style.outline.offset = Points(offset);
+                state.style.outline.color = Color::BLACK;
+            }
+            let o = outset(&v.state());
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let d = (snap_offset(offset, scale) + snap_width(width, scale)).max(0.0);
+                assert!(
+                    o + 1e-4 >= d,
+                    "outset({width}, {offset}) = {o} < snapped reach {d} at scale {scale}"
+                );
+            }
+        }
+        // Flush inset outline needs no outset.
+        let flush = NshView::new(1, nsh_core::ViewKind::View);
+        {
+            let mut state = flush.state_mut();
+            state.style.outline.width = Points(2.0);
+            state.style.outline.offset = Points(-2.0);
+            state.style.outline.color = Color::BLACK;
+        }
+        assert_eq!(outset(&flush.state()), 0.0);
+    }
+
+    #[test]
+    fn under_border_uses_snapped_widths() {
+        let v = NshView::new(1, nsh_core::ViewKind::View);
+        {
+            let mut state = v.state_mut();
+            state.style.borders.widths = nsh_core::Edges::all(Points(1.0));
+            state.style.borders.colors = [Color::BLACK; 4];
+        }
+        let round = CornerRadii::all(Points(8.0));
+        assert_eq!(under_border(&v.state(), CornerRadii::default(), 1.5), 0.0);
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            assert!(close(
+                under_border(&v.state(), round, scale),
+                snap_width(1.0, scale) / 2.0
+            ));
+        }
+        // Translucent border fills to the border box.
+        v.state_mut().style.borders.colors = [Color::rgba(0, 0, 0, 128); 4];
+        assert_eq!(under_border(&v.state(), round, 1.5), 0.0);
     }
 }

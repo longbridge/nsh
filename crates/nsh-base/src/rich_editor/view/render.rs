@@ -64,6 +64,44 @@ pub(crate) fn part<E: Element>(el: E, rv: &Rv, part: Part) -> E {
         })
 }
 
+/// `el`, the box the document's blocks stand in, with the gap the app gave
+/// the content part: that part's box holds this one, not the blocks.
+fn block_gap<E: Element>(el: E, rv: &Rv) -> E {
+    let props = rv.props;
+    el.app_class(move || {
+        props.classes.with(|c| {
+            let gaps: Vec<&str> = c
+                .part(Part::Content)?
+                .split_whitespace()
+                .filter(|class| is_gap_class(class))
+                .collect();
+            (!gaps.is_empty()).then(|| SharedString::from(gaps.join(" ")))
+        })
+    })
+    .inline_style(move || {
+        props.styles.with(|s| {
+            Style::from_decls(
+                s.part(Part::Content)
+                    .into_iter()
+                    .flat_map(|style| style.decls())
+                    .filter(|decl| {
+                        matches!(decl, StyleDecl::Set(StyleKey::Gap | StyleKey::RowGap, _))
+                    })
+                    .cloned(),
+            )
+        })
+    })
+}
+
+/// Whether `class` sets the gap between rows, under any variants (`md:gap-4`).
+fn is_gap_class(class: &str) -> bool {
+    let utility = class.rsplit(':').next().unwrap_or(class);
+    let utility = utility.trim_start_matches('!');
+    utility
+        .strip_prefix("gap-")
+        .is_some_and(|value| !value.starts_with("x-"))
+}
+
 /// `el` with the classes and styles of each part of `list`, in order.
 pub(crate) fn parts<E: Element>(el: E, rv: &Rv, list: &'static [Part]) -> E {
     let props = rv.props;
@@ -92,6 +130,23 @@ fn rect(b: Bounds<Points>) -> View {
         .w(Length::from(b.size.width))
         .h(Length::from(b.size.height))
         .pointer_events(PointerEvents::None)
+}
+
+/// `b` as the absolute placement of a box in the content.
+fn bounds_style(b: Bounds<Points>) -> Style {
+    let at = |key: StyleKey, value: Points| {
+        let value = key.number_value(value.0);
+        (key, value.unwrap_or(PropertyValue::Default))
+    };
+    Style::from_decls(
+        [
+            at(StyleKey::Left, b.origin.x),
+            at(StyleKey::Top, b.origin.y),
+            at(StyleKey::Width, b.size.width),
+            at(StyleKey::Height, b.size.height),
+        ]
+        .map(|(key, value)| StyleDecl::Set(key, value)),
+    )
 }
 
 /// The editor.
@@ -378,7 +433,7 @@ fn content(rv: Rv) -> impl IntoElement {
     // to shrink an overestimated height and discover offscreen blocks
     // without progressively enlarging the editor.
     .child(
-        view()
+        block_gap(view(), &rv)
             .flex_shrink_0()
             .on_layout({
                 let extent = rv.clone();
@@ -397,6 +452,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(table::drop_line(rv.clone()))
     .child(gap_cursor(rv.clone()))
     .child(drop_cursor(rv.clone()))
+    .child(reveal_target(rv.clone()))
     .child(caret(rv.clone()))
     .child(content_layer(rv.clone()))
     .child(bubble_menu(rv))
@@ -432,20 +488,7 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 rv.sel_rev.get();
                 rv.layout_rev.get();
                 rv.doc_rev.get();
-                let b = rv.selection_box().unwrap_or_default();
-                let at = |key: StyleKey, value: Points| {
-                    let value = key.number_value(value.0);
-                    (key, value.unwrap_or(PropertyValue::Default))
-                };
-                Style::from_decls(
-                    [
-                        at(StyleKey::Left, b.origin.x),
-                        at(StyleKey::Top, b.origin.y),
-                        at(StyleKey::Width, b.size.width),
-                        at(StyleKey::Height, b.size.height),
-                    ]
-                    .map(|(key, value)| StyleDecl::Set(key, value)),
-                )
+                bounds_style(rv.selection_box().unwrap_or_default())
             };
             let box_ = view()
                 .element_ref(&anchor)
@@ -2335,7 +2378,10 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                 // caret, select and open the link (`handleClickLink`). An
                 // app's `MarkView` of a mark here renders the piece itself,
                 // above, and owns its hint.
-                let hint = (!crate::terminal::is_terminal())
+                // `link({ hint: false })` leaves the hint to the app.
+                let hinted = crate::rich_editor::extensions::link::link_options(&rv.st.borrow())
+                    .is_none_or(|o| o.hint);
+                let hint = (hinted && !crate::terminal::is_terminal())
                     .then(|| link_destination(&marks))
                     .flatten()
                     .map(|(href, title)| {
@@ -2455,7 +2501,7 @@ fn leaf(
                     }
                     None => false,
                 };
-                selected.set(is_sel);
+                untracked(|| selected.set(is_sel));
             });
         }
         // What its position follows: the document (its block moving) and
@@ -2467,7 +2513,7 @@ fn leaf(
             effect(move || {
                 rv.doc_rev.get();
                 offset.get();
-                moved.update(|m| *m += 1);
+                untracked(|| moved.update(|m| *m += 1));
             });
         }
         cleanup(move || live.set(false));
@@ -2557,14 +2603,15 @@ fn node_view_block(
                 if !untracked(|| view.update(&it.node, &list)) {
                     generation.update(|g| *g += 1);
                 }
-                node.set(it.node.clone());
+                untracked(|| node.set(it.node.clone()));
             }
-            decorations.set(list);
+            untracked(|| decorations.set(list));
         });
     }
     {
         effect(move || {
-            selected.set(active.get().0);
+            let on = active.get().0;
+            untracked(|| selected.set(on));
         });
     }
     {
@@ -2760,6 +2807,19 @@ fn drop_cursor(rv: Rv) -> impl IntoElement {
     })
 }
 
+/// The selection reveal's box in the content, invisible: the core reveals it
+/// in the editor's scroll view and the scroll views around the editor, so
+/// the caret stays in view inside a scroll view around an auto-height editor
+/// (`Rv::scroll_into_view`, which places it).
+fn reveal_target(rv: Rv) -> impl IntoElement {
+    let (anchor, rect) = (rv.reveal_target, rv.reveal_rect);
+    view()
+        .element_ref(&anchor)
+        .absolute()
+        .pointer_events(PointerEvents::None)
+        .inline_style(move || bounds_style(rect.get()))
+}
+
 /// The caret, blinking while the editor has the focus.
 fn caret(rv: Rv) -> impl IntoElement {
     let (blink, focused) = (rv.blink, rv.focused);
@@ -2848,28 +2908,28 @@ fn sink(rv: Rv) -> impl IntoElement {
             rv.layout_rev.get();
             let anchor = sink_anchor(&rv);
             let size = rv.viewport.get();
-            let y = anchor.y - rv.scroll_y.get();
-            Point::new(
-                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
-                y.min(size.height - px(1.0)).max(px(0.0)),
-            )
+            let position = Point::new(anchor.x, anchor.y - rv.scroll_y.get());
+            let at = Point::new(
+                position.x.min(size.width - px(1.0)).max(px(0.0)),
+                position.y.min(size.height - px(1.0)).max(px(0.0)),
+            );
+            (at, anchor + (at - position))
         })
     };
-    // Relative to the sink, which moves with the caret and the scroll: a
-    // scroll moves both alike, so it changes neither the rects nor the
-    // value (the platform places them by the sink's frame).
+    // The sink's origin in the content box changes on scroll only when
+    // clamped. While it follows the caret, reuse the selection rects.
+    let sink_origin = computed(move || at.get().1);
     let text_selection_rects = {
         let rv = rv.clone();
         computed(move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
-            let origin = sink_anchor(&rv);
+            let origin = sink_origin.get();
             let rects: Vec<Bounds<Points>> = rv
                 .accessible_selection_rects()
                 .into_iter()
                 .map(|mut b| {
-                    b.origin.x -= origin.x;
-                    b.origin.y -= origin.y;
+                    b.origin -= origin;
                     b
                 })
                 .collect();
@@ -2937,8 +2997,8 @@ fn sink(rv: Rv) -> impl IntoElement {
         .element_ref(&rv.input)
         .focusable(true)
         .absolute()
-        .left(move || Length::from(at.get().x))
-        .top(move || Length::from(at.get().y))
+        .left(move || Length::from(at.get().0.x))
+        .top(move || Length::from(at.get().0.y))
         .w(px(1.0))
         .h(px(SINK_HEIGHT))
         .pointer_events(PointerEvents::None)

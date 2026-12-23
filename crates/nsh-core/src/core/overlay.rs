@@ -256,7 +256,7 @@ pub(super) struct OverlayState {
 
 impl OverlayState {
     /// A hint the pointer or the focus the keyboard moved shows.
-    fn hint_shown(&self) -> bool {
+    pub(super) fn hint_shown(&self) -> bool {
         self.hinted || self.focus_shown
     }
 
@@ -302,6 +302,12 @@ pub(super) struct Overlays {
     pub(super) grace_from: Option<crate::time::Instant>,
     /// The elements with a `tooltip`, by id: the nodes made for it.
     pub(super) tooltips: FxHashMap<NodeId, CoreTooltip>,
+    /// The anchors of hints the pointer is on now: only an anchor with no
+    /// hovered descendant anchor of its own shows its hint (a container's
+    /// tooltip gives way to its child's, and comes back when the pointer
+    /// leaves the child, or the child stops listening to it:
+    /// [`Core::sync_hovered_anchors`]).
+    pub(super) hovered_anchors: Vec<Key>,
     /// Elements whose tooltip content has not yet been checked for hint
     /// overlay adoption ([`Core::adopt_hint_tooltips`]).
     pub(super) unadopted_tooltips: Vec<NodeId>,
@@ -631,6 +637,9 @@ impl<M: TextEngine> Core<M> {
         self.set_inline(key, false);
         let node = &mut self.nodes[key as usize];
         node.fixed_view = true;
+        self.invalidate_parent_column(key);
+        self.hit_epoch += 1;
+        let node = &mut self.nodes[key as usize];
         node.root = Some(Box::default());
         let layout = node.layout.expect("a view has a layout");
         let style = self.layout.style(layout).clone();
@@ -671,6 +680,9 @@ impl<M: TextEngine> Core<M> {
         self.queue_overlays_in(key, true);
         let node = &mut self.nodes[key as usize];
         node.fixed_view = false;
+        self.invalidate_parent_column(key);
+        self.hit_epoch += 1;
+        let node = &mut self.nodes[key as usize];
         node.root = None;
         if let Some(base) = node.rare().base_layout.as_deref() {
             self.layout.set_style(layout, base.clone());
@@ -1041,6 +1053,7 @@ impl<M: TextEngine> Core<M> {
             || self.overlay_state.hints_dirty;
         if sync_hosts || sync_listeners {
             self.sync_overlay_listeners();
+            self.sync_hovered_anchors();
         }
         // Making a shown overlay's view, and hiding a hint that went out of
         // the view, are part of this pass: the flags they raise again are
@@ -1071,24 +1084,42 @@ impl<M: TextEngine> Core<M> {
             let mut expand = std::mem::take(&mut self.overlay_scratch);
             expand.clear();
             for &k in &queued {
-                if let Some(node) = self.nodes.get(k as usize)
-                    && node.subtree_overlays > u32::from(node.is_overlay())
-                {
-                    for &c in &node.children {
-                        if self.nodes[c as usize].subtree_overlays > 0 {
-                            expand.push(c);
-                        }
+                // A deferred detach leaves released keys in `children` until
+                // the flush. Indexing one panics (`invalid key`).
+                let count = {
+                    let Some(node) = self.nodes.get(k as usize) else {
+                        continue;
+                    };
+                    if node.subtree_overlays <= u32::from(node.is_overlay()) {
+                        continue;
+                    }
+                    node.children.len()
+                };
+                for i in 0..count {
+                    let c = self.nodes[k as usize].children[i];
+                    if self.own_child(k, c) && self.nodes[c as usize].subtree_overlays > 0 {
+                        expand.push(c);
                     }
                 }
             }
             while let Some(k) = expand.pop() {
-                let node = &self.nodes[k as usize];
-                if node.is_overlay() {
+                let (is_overlay, nested, count) = {
+                    let Some(node) = self.nodes.get(k as usize) else {
+                        continue;
+                    };
+                    (
+                        node.is_overlay(),
+                        node.subtree_overlays > u32::from(node.is_overlay()),
+                        node.children.len(),
+                    )
+                };
+                if is_overlay {
                     queued.push(k);
                 }
-                if node.subtree_overlays > u32::from(node.is_overlay()) {
-                    for &c in &node.children {
-                        if self.nodes[c as usize].subtree_overlays > 0 {
+                if nested {
+                    for i in 0..count {
+                        let c = self.nodes[k as usize].children[i];
+                        if self.own_child(k, c) && self.nodes[c as usize].subtree_overlays > 0 {
                             expand.push(c);
                         }
                     }
@@ -1635,16 +1666,27 @@ impl<M: TextEngine> Core<M> {
         // an intervening framed node or text span.
         let anchor_node = &self.nodes[anchor as usize];
         let own = u32::from(anchor_node.is_overlay());
-        if anchor_node.subtree_overlays > own {
+        let anchor_id = anchor_node.id;
+        let walk_hints = anchor_node.subtree_overlays > own;
+        let child_count = anchor_node.children.len();
+        if walk_hints {
+            // Released child keys stay listed until the detach flush.
             let mut stack = Vec::new();
-            for &c in &anchor_node.children {
-                if self.nodes[c as usize].subtree_overlays > 0 {
+            for i in 0..child_count {
+                let c = self.nodes[anchor as usize].children[i];
+                if self.own_child(anchor, c) && self.nodes[c as usize].subtree_overlays > 0 {
                     stack.push(c);
                 }
             }
             while let Some(k) = stack.pop() {
-                let n = &self.nodes[k as usize];
-                if n.is_overlay() {
+                let (is_overlay, walk, count) = {
+                    let Some(n) = self.nodes.get(k as usize) else {
+                        continue;
+                    };
+                    let walk = n.layout.is_none();
+                    (n.is_overlay(), walk, n.children.len())
+                };
+                if is_overlay {
                     if self.overlay(k).is_some_and(|s| {
                         s.config.hint.is_some() && matches!(s.config.anchor, OverlayAnchor::None)
                     }) && (!require_in_view || self.overlay_is_in_view(k))
@@ -1653,9 +1695,10 @@ impl<M: TextEngine> Core<M> {
                     {
                         out.push(k);
                     }
-                } else if n.layout.is_none() && !self.is_text_span(k) {
-                    for &c in &n.children {
-                        if self.nodes[c as usize].subtree_overlays > 0 {
+                } else if walk && !self.is_text_span(k) {
+                    for i in 0..count {
+                        let c = self.nodes[k as usize].children[i];
+                        if self.own_child(k, c) && self.nodes[c as usize].subtree_overlays > 0 {
                             stack.push(c);
                         }
                     }
@@ -1664,7 +1707,7 @@ impl<M: TextEngine> Core<M> {
         }
         // 2. Explicit hints naming `anchor.id` directly or through an alias.
         if !self.overlay_state.explicit_anchors.is_empty() {
-            if let Some(list) = self.overlay_state.explicit_anchors.get(&anchor_node.id) {
+            if let Some(list) = self.overlay_state.explicit_anchors.get(&anchor_id) {
                 for &k in list {
                     if self.overlay(k).is_some_and(|s| s.config.hint.is_some())
                         && (!require_in_view || self.overlay_is_in_view(k))
@@ -1724,31 +1767,161 @@ impl<M: TextEngine> Core<M> {
         let mut hints = Vec::new();
         self.hints_for_anchor(anchor, true, &mut hints);
         let span = self.is_link_span(anchor);
-        for key in hints {
-            match kind {
-                EventKind::MouseEnter => {
-                    if span && let Some(state) = self.overlay_mut(key) {
-                        // Where it goes, unless it shows already.
-                        if !state.hint_shown() {
-                            state.pointer = at;
-                        }
-                    }
-                    self.hint_wait(key)
+        match kind {
+            EventKind::MouseEnter => {
+                // Keys are reused: an anchor no longer showing hints is no longer one.
+                let still: Vec<Key> = self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .copied()
+                    .filter(|&a| !self.hints_of(a).is_empty())
+                    .collect();
+                self.overlay_state.hovered_anchors = still;
+                if !self.overlay_state.hovered_anchors.contains(&anchor) {
+                    self.overlay_state.hovered_anchors.push(anchor);
                 }
-                _ => {
-                    // Moving on from a hint it showed: the next anchor the
-                    // pointer comes to within its grace period shows its
-                    // hint at once.
-                    if self
-                        .overlay(key)
-                        .is_some_and(|s| s.hinted && s.host.is_some())
-                    {
-                        self.overlay_state.grace_from = Some(crate::time::now());
+                // Only the innermost: the hints of the anchors around this one give way.
+                let around: Vec<Key> = self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .copied()
+                    .filter(|&a| a != anchor && self.is_ancestor(a, anchor))
+                    .collect();
+                for a in around {
+                    for key in self.hints_of(a) {
+                        self.unhint_moving_on(key);
                     }
-                    self.unhint(key)
+                }
+                // A child of this anchor with its own hint is already under the pointer: it keeps the word.
+                let inner = self.overlay_state.hovered_anchors.iter().any(|&a| {
+                    a != anchor && self.is_ancestor(anchor, a) && !self.hints_of(a).is_empty()
+                });
+                if !inner {
+                    for key in hints {
+                        if span && let Some(state) = self.overlay_mut(key) {
+                            // Where it goes, unless it shows already.
+                            if !state.hint_shown() {
+                                state.pointer = at;
+                            }
+                        }
+                        self.hint_wait(key)
+                    }
+                }
+            }
+            _ => {
+                // Drop `anchor` and any stale keys before walking ancestry.
+                let still: Vec<Key> = self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .copied()
+                    .filter(|&a| a != anchor && !self.hints_of(a).is_empty())
+                    .collect();
+                self.overlay_state.hovered_anchors = still;
+                for key in hints {
+                    self.unhint_moving_on(key);
+                }
+                // Back on the innermost remaining hovered ancestor around it
+                // (with no other hovered descendant anchor of its own): its
+                // hint waits again.
+                let back = self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .copied()
+                    .find(|&a| {
+                        self.is_ancestor(a, anchor)
+                            && !self
+                                .overlay_state
+                                .hovered_anchors
+                                .iter()
+                                .any(|&d| d != a && self.is_ancestor(a, d))
+                    });
+                if let Some(a) = back {
+                    for key in self.hints_of(a) {
+                        self.hint_wait(key);
+                    }
                 }
             }
         }
+    }
+
+    /// The anchors the hints no longer listen on (their hints went out of
+    /// the view, a view around them hid, or they went) are no longer
+    /// hovered: the platform tells nothing more of them, not even that the
+    /// pointer left. As when it leaves one, the innermost hovered anchors
+    /// left, which the pointer is still on, wait to show their hints again.
+    fn sync_hovered_anchors(&mut self) {
+        if self.overlay_state.hovered_anchors.is_empty() {
+            return;
+        }
+        let hovered = std::mem::take(&mut self.overlay_state.hovered_anchors);
+        let count = hovered.len();
+        let still: Vec<Key> = hovered
+            .into_iter()
+            .filter(|&a| {
+                let listens = self
+                    .overlay_state
+                    .hinting
+                    .binary_search_by(|&(k, _)| k.cmp(&a))
+                    .is_ok();
+                listens && !self.hints_of(a).is_empty()
+            })
+            .collect();
+        self.overlay_state.hovered_anchors = still;
+        if self.overlay_state.hovered_anchors.len() == count {
+            return;
+        }
+        let back: Vec<Key> = self
+            .overlay_state
+            .hovered_anchors
+            .iter()
+            .copied()
+            .filter(|&a| {
+                !self
+                    .overlay_state
+                    .hovered_anchors
+                    .iter()
+                    .any(|&d| d != a && self.is_ancestor(a, d))
+            })
+            .collect();
+        for a in back {
+            for key in self.hints_of(a) {
+                self.hint_wait(key);
+            }
+        }
+        // One shown at once (within the grace period) is placed in this pass.
+        self.sync_queued_overlays();
+    }
+
+    /// The pointer moved on from hint `key`'s anchor (it left it, or came
+    /// to an anchor inside it): the hint hides, and when it showed, the
+    /// next anchor the pointer comes to within its grace period shows its
+    /// hint at once.
+    fn unhint_moving_on(&mut self, key: Key) {
+        if self
+            .overlay(key)
+            .is_some_and(|s| s.hinted && s.host.is_some())
+        {
+            self.overlay_state.grace_from = Some(crate::time::now());
+        }
+        self.unhint(key);
+    }
+
+    /// The hint overlays shown against anchor `anchor`.
+    fn hints_of(&self, anchor: Key) -> Vec<Key> {
+        let mut out = Vec::new();
+        if self
+            .nodes
+            .get(anchor as usize)
+            .and_then(|n| self.key(n.id).ok())
+            == Some(anchor)
+        {
+            self.hints_for_anchor(anchor, false, &mut out);
+        }
+        out
     }
 
     /// The pointer is on hint `key`'s anchor: it shows once the pointer
@@ -2114,17 +2287,20 @@ impl<M: TextEngine> Core<M> {
             return self.key(tooltip.content?).ok();
         }
         let key = self.key(id).ok()?;
-        self.nodes[key as usize]
-            .children
-            .iter()
-            .copied()
-            .find(|&c| {
-                self.nodes[c as usize].is_overlay()
-                    && self.overlay(c).is_some_and(|s| {
-                        // An anchored hint is another element's.
-                        s.config.hint.is_some() && matches!(s.config.anchor, OverlayAnchor::None)
-                    })
-            })
+        let count = self.nodes[key as usize].children.len();
+        (0..count).find_map(|i| {
+            let c = self.nodes[key as usize].children[i];
+            // A released key left by a deferred detach is not a tooltip.
+            if !self.own_child(key, c) {
+                return None;
+            }
+            let overlay = self.nodes[c as usize].is_overlay()
+                && self.overlay(c).is_some_and(|s| {
+                    // An anchored hint is another element's.
+                    s.config.hint.is_some() && matches!(s.config.anchor, OverlayAnchor::None)
+                });
+            overlay.then_some(c)
+        })
     }
 
     /// A hint overlay inside element `id`, above it, for its `tooltip`.
@@ -3206,8 +3382,8 @@ impl<M: TextEngine> Core<M> {
 
     /// The Cell a terminal frames overlay `key`'s box in, outside it, on
     /// each side (none elsewhere): the painter draws a rounded line around
-    /// the first box in it that has a surface, unless the layout kept that
-    /// box's border (a card's) inside it.
+    /// the first box in it that has a surface, unless it is a docked
+    /// summary or the layout kept that box's border (a card's) inside it.
     fn outside_frame(&self, key: Key) -> Size<Points> {
         self.framed_box(key)
             .map_or_else(Size::default, |(ring, _)| ring)
@@ -3217,6 +3393,11 @@ impl<M: TextEngine> Core<M> {
     /// that box's bounds in overlay `key`.
     fn framed_box(&self, key: Key) -> Option<(Size<Points>, Bounds<Points>)> {
         let grid = self.layout.grid()?;
+        let docked = |node: &super::Node| {
+            node.props
+                .as_ref()
+                .is_some_and(|p| p.accessibility.role == crate::AccessibilityRole::Summary)
+        };
         // A popup is its line, at every depth of color: the frame around
         // its box takes a Cell each side, and the app's fill of its panel
         // is the popup itself, which the painter does not paint again.
@@ -3240,6 +3421,9 @@ impl<M: TextEngine> Core<M> {
                 .iter()
                 .any(|&v| v > Points::ZERO);
             if bordered || n.view_style.background_color.0 & 255 != 0 {
+                if docked(n) {
+                    return None;
+                }
                 let kept = layout.is_some_and(|l| l.border.top > 0.0 || l.border.left > 0.0);
                 let ring = if kept { Size::default() } else { ring };
                 let size = layout.map_or_else(Size::default, |l| Size {
@@ -3263,7 +3447,8 @@ impl<M: TextEngine> Core<M> {
                 // No box of the app's: a popup holding a list (a select's,
                 // a menu) is framed around its own box all the same, a
                 // terminal's surface for the list.
-                if !self.holds_list(key, 3) {
+                let n = &self.nodes[key as usize];
+                if docked(n) || !self.holds_list(key, 3) {
                     return None;
                 }
                 // The layout's own line around the list (a popup's panel
@@ -3272,7 +3457,6 @@ impl<M: TextEngine> Core<M> {
                     true => Size::default(),
                     false => ring,
                 };
-                let n = &self.nodes[key as usize];
                 let size = n.layout.map_or_else(Size::default, |l| {
                     let l = self.layout.unrounded_layout(l);
                     Size {
@@ -3377,11 +3561,21 @@ impl<M: TextEngine> Core<M> {
     /// Whether `key` or a view of its own `depth` levels below it (not of
     /// an overlay inside it) is a list of options or a menu.
     fn holds_options(&self, key: Key, depth: usize) -> bool {
-        self.is_options(key)
-            || (depth > 0
-                && self.nodes[key as usize].children.iter().any(|&c| {
-                    !self.nodes[c as usize].is_overlay() && self.holds_options(c, depth - 1)
-                }))
+        if self.is_options(key) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Some(count) = self.nodes.get(key as usize).map(|n| n.children.len()) else {
+            return false;
+        };
+        (0..count).any(|i| {
+            let c = self.nodes[key as usize].children[i];
+            self.own_child(key, c)
+                && !self.nodes[c as usize].is_overlay()
+                && self.holds_options(c, depth - 1)
+        })
     }
 
     /// The native view right before `key` in the app's tree, depth first:
@@ -3511,7 +3705,12 @@ impl<M: TextEngine> Core<M> {
         let own = self.measure(id)?;
         let key = self.key(id).ok()?;
         let mut out: Option<(f32, f32, f32, f32)> = None;
-        for &c in &self.nodes[key as usize].children {
+        let count = self.nodes[key as usize].children.len();
+        for i in 0..count {
+            let c = self.nodes[key as usize].children[i];
+            if !self.own_child(key, c) {
+                continue;
+            }
             let n = &self.nodes[c as usize];
             if n.is_overlay() || n.layout.is_none() {
                 continue;

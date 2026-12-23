@@ -7,6 +7,7 @@ const FOLLOWED = new Set(["tooltip", "dragPreview"]);
 
 export function createDom(invoke, values, reactive, live, wake) {
   const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap(), platformKeys = new WeakMap();
+  const ownedNodes = new Map();
   let touches, measure, hot, platform, base;
   const prototype = Object.create(null);
   for (const name of ["focus", "blur", "clearSelection", "selectAll", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "insertText", "commitComposition", "sendInput", "load", "seek"]) {
@@ -31,16 +32,47 @@ export function createDom(invoke, values, reactive, live, wake) {
   prototype.measure = function () { return measure(this); };
   prototype.measureScrollPosition = function () { return measure(this, "scrollPosition"); };
   const finalizers = new FinalizationRegistry(id => {
-    if (live()) { invoke(307, [id]); values.nodes.delete(id); wake(); }
+    if (live() && !values.closed) { invoke(307, [id]); values.nodes.delete(id); wake(); }
   });
+  values.releaseNode = id => {
+    const target = values.nodes.get(id)?.deref();
+    values.nodes.delete(id);
+    if (target) {
+      finalizers.unregister(target);
+      handlers.delete(target);
+      heldProps.delete(target);
+      owners.delete(target);
+      platformKeys.delete(target);
+    }
+  };
   const node = (id, text = false) => {
     const existing = values.nodes.get(id)?.deref();
     if (existing) return existing;
     const value = Object.create(prototype);
     values.nodeIds.set(value, id);
-    owners.set(value, reactive.getOwner());
+    const owner = reactive.getOwner();
+    owners.set(value, owner);
     values.nodes.set(id, new WeakRef(value));
-    if (id !== 1) finalizers.register(value, id);
+    if (id !== 1) {
+      finalizers.register(value, id, value);
+      if (owner && typeof reactive.cleanup === "function") {
+        // Nodes created under a reactive owner (including a re-running
+        // renderEffect/memo) are marked disposed on cleanup and released once
+        // detached and the outermost call unwinds; caching and re-inserting
+        // such a node across batches is therefore rejected as a released node.
+        const key = values.accessorKey ? values.accessorKey(owner[0], owner[1]) : `${owner[0]}:${owner[1]}`;
+        let list = ownedNodes.get(key);
+        if (!list) {
+          list = [];
+          ownedNodes.set(key, list);
+          reactive.cleanup(() => {
+            ownedNodes.delete(key);
+            if (live() && !values.closed && list.length) invoke(317, [list]);
+          });
+        }
+        list.push(id);
+      }
+    }
     return value;
   };
   values.makeNode = node;
@@ -144,9 +176,12 @@ export function createDom(invoke, values, reactive, live, wake) {
   // As QuickJS's insert (Solid's insertExpression): a returned function gets
   // an effect of its own and each function of an array a memo of its own;
   // tracked by the outer effect, what they read would make the components again.
-  const insert = (parent, value, before = null) => {
+  const insertInto = (parent, value, before = null, clear = false) => {
     let previous = [];
     const show = value => { previous = call(308, [parent, value, previous, before]); };
+    if (clear && typeof reactive.cleanup === "function") {
+      reactive.cleanup(() => { if (live() && previous.length) show(null); });
+    }
     const run = value => {
       if (typeof value === "function") {
         value = value();
@@ -157,6 +192,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     };
     reactive.renderEffect(() => run(value));
   };
+  const insert = (parent, value, before = null) => insertInto(parent, value, before, false);
   const append = (parent, child) => {
     if (values.nodeIds.has(child)) call(302, [parent, child, null]);
     else insert(parent, child);
@@ -205,33 +241,61 @@ export function createDom(invoke, values, reactive, live, wake) {
       return reactive.untracked(() => call(311, [id, items, factory, key]));
     });
   };
-  const merge = (...sources) => new Proxy(Object.create(null), {
-    get(_, name) {
-      for (let i = sources.length - 1; i >= 0; i--) {
-        const source = typeof sources[i] === "function" ? sources[i]() : sources[i];
-        if (source && name in source) return source[name];
-      }
-    },
-    // `"children" in props` (components with a children slot) asks the
-    // sources, not the empty target.
-    has(_, name) {
-      return sources.some(source => {
-        const value = typeof source === "function" ? source() : source;
-        return value != null && name in value;
-      });
-    },
-    ownKeys() { return [...new Set(sources.flatMap(source => Reflect.ownKeys((typeof source === "function" ? source() : source) ?? {})))]; },
-    getOwnPropertyDescriptor(_, name) { return { enumerable: true, configurable: true }; },
-  });
-  // A spread that changes (`{...props()}`) is a function returning the
-  // props: called in the effect, which follows what it reads.
-  const spread = (node, source) => {
+  // The object a spread's source gives: itself, or what a function (a spread
+  // that changes, `{...props()}`) returns. What is no object (`{...undefined}`,
+  // `{...(on && props)}`) gives none.
+  const given = source => {
+    const value = typeof source === "function" ? source() : source;
+    return typeof value === "object" && value !== null ? value : undefined;
+  };
+  // The source whose `name` the merged props have: the last that has one.
+  const sourceOf = (sources, name) => {
+    for (let i = sources.length - 1; i >= 0; i--) {
+      const source = given(sources[i]);
+      if (source !== undefined && name in source) return source;
+    }
+  };
+  // Props read from `sources` on every access. What is assigned to them goes
+  // over what the sources give, which stay as they are: a component's
+  // `ref={props.x}` assigns the element to an `x` no one passed, as to the
+  // copy nsh-js makes (`merge_copy`).
+  const merge = (...sources) => {
+    const assigned = Object.create(null);
+    const props = new Proxy(assigned, {
+      get: (_, name) => sourceOf(sources, name)?.[name],
+      // `"children" in props` (components with a children slot) asks the
+      // sources, not the target.
+      has: (_, name) => sourceOf(sources, name) !== undefined,
+      ownKeys: () => [...new Set(sources.flatMap(source => Reflect.ownKeys(given(source) ?? {})))],
+      getOwnPropertyDescriptor(_, name) {
+        const source = sourceOf(sources, name);
+        const property = source && Object.getOwnPropertyDescriptor(source, name);
+        return property && { ...property, configurable: true };
+      },
+      set(_, name, value, receiver) {
+        const source = sourceOf(sources, name);
+        const property = source && Object.getOwnPropertyDescriptor(source, name);
+        // Its setter takes the value; a getter alone refuses it.
+        if (property && !("value" in property)) return Reflect.set(source, name, value);
+        if (sources.at(-1) !== assigned) sources.push(assigned);
+        // An object made from the props takes the value itself.
+        return Reflect.set(assigned, name, value, receiver === props ? assigned : receiver);
+      },
+    });
+    return props;
+  };
+  // A function's props are read in the effect, which follows what it reads.
+  // `skip` has as keys the attributes written after the spread (the compiler
+  // passes them), which win over it: they are left out, or a run after theirs
+  // would set the spread's values over them.
+  const spread = (node, source, skip = {}) => {
     let keys = [];
     reactive.renderEffect(() => {
-      const props = typeof source === "function" ? source() ?? {} : source;
-      const next = Object.keys(props);
+      const props = given(source) ?? {};
+      const next = Object.keys(props).filter(key => !Object.hasOwn(skip, key));
       for (const key of keys) if (!next.includes(key)) prop(node, key, undefined);
-      for (const key of next) prop(node, key, props[key]);
+      // `children` builds the content, which the element's own children render.
+      for (const key of next) if (key !== "children") prop(node, key, props[key]);
       keys = next;
     });
   };
@@ -245,6 +309,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     // player started (`player.baseURL`), not the realm's document's.
     setBase(value) { base = value; },
     rootProp: (name, value) => prop(root, name, value),
+    rootCommand: name => call(314, [values.nodeIds.get(root), name]),
     listen(node, name, value) {
       let events = handlers.get(node);
       if (!events) handlers.set(node, events = new Map());
@@ -271,7 +336,7 @@ export function createDom(invoke, values, reactive, live, wake) {
         release?.();
       };
       const input = props !== null && (typeof props === "object" || typeof props === "function") ? props : {};
-      reactive.root(release => { stop = release; dispose = unmount; insert(root, component(App, input)); });
+      reactive.root(release => { stop = release; dispose = unmount; insertInto(root, component(App, input), null, true); });
       hot?.rendered(App, unmount);
       return unmount;
     },
@@ -279,7 +344,7 @@ export function createDom(invoke, values, reactive, live, wake) {
       if (name === "onTouch" && touches) return touches.dispatch(payload);
       const target = values.nodes.get(id)?.deref();
       const handler = target && handlers.get(target)?.get(name);
-      if (handler) reactive.batch(() => reactive.runWithOwner(owners.get(target), () => reactive.untracked(() => reactive.protect(() => handler(payload)))));
+      if (handler) reactive.batch(() => reactive.listen(owners.get(target), () => handler(payload)));
     },
     dispose() { const stop = dispose; dispose = null; stop?.(); },
   };

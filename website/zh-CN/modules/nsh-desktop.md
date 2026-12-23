@@ -214,6 +214,7 @@ let Some(doc) = open_window(
 | 外观 | `transparent` | 背景透明：只显示应用的视图。 |
 | | `backdrop` | 内容背后的系统材质：`"none"`、`"window"`、`"sidebar"`、`"popover"` 或 `"hud"`。各平台映射到自己的材质（macOS 的视觉效果材质，Windows 11 22H2 的 Mica 和 Acrylic）；更早的 Windows 和 Linux 上，窗口保留自身的背景。 |
 | | `shadow` | 窗口周围的系统阴影。 |
+| | `capture` | 它出现在屏幕截图和录屏中（`true`，默认）。`false` 让它不出现在截图、录屏和屏幕共享里，适合 HUD 或显示隐私内容的窗口：macOS 上是 `NSWindowSharingNone`，Windows 10 2004 及更高版本上是 `WDA_EXCLUDEFROMCAPTURE`。其他平台和更早的 Windows 上，窗口仍会出现在截图中。在 macOS 27.2 上，窗口改回 `true` 之后再设为 `false` 可能不生效：必须保持私密的窗口，应在打开时就设置 `capture: false`。 |
 | 任务栏 | `progress` | `{ value?, state? }` 或 `null`：任务栏按钮或 Dock 图标上的进度；`value` 从 0 到 1，`state` 为 `"normal"`、`"indeterminate"`、`"paused"` 或 `"error"`。 |
 
 做截图选区时，可以设置 `level: "screenSaver"`，并在 [`capabilities.windows.levels`](../docs/sandbox-and-capabilities.md#windows) 中列出 `"screenSaver"`。
@@ -589,7 +590,7 @@ Application.on("openFiles", ({ paths }) => {
 | --- | --- |
 | `name` | 系统对这种文件的称呼（`"Video"`），必填。 |
 | `extensions` | 扩展名，不带点（`["mp4", "mov"]`）。 |
-| `mimeTypes` | MIME 类型（`["video/mp4"]`）：Linux 按它们列出应用，Android 按它们把应用列入分享面板（可用 `image/*` 这样的通配）。 |
+| `mimeTypes` | MIME 类型（`["video/mp4"]`）：Linux 按它们列出应用，Android 按它们把应用列入分享面板和“打开方式”（可用 `image/*` 这样的通配）。 |
 | `contentTypes` | 统一类型标识符（`["public.movie"]`）：iOS 按它们列出应用。 |
 | `role` | `"viewer"`（默认）或 `"editor"`。 |
 
@@ -603,10 +604,10 @@ Application.on("openFiles", ({ paths }) => {
 | iOS、Mac Catalyst | `Info.plist` 中的 `CFBundleDocumentTypes`（按 `contentTypes`）；系统把文件的副本交给应用 |
 | Windows | 应用每次启动时写在 `HKEY_CURRENT_USER\\Software\\Classes` 下：每种类型一个 ProgID，列在各扩展名的 `OpenWithProgids` 中；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.fileTypeAssociation`）。带文件的第二次启动把文件交给正在运行的应用 |
 | Linux | 桌面条目的 `MimeType`，`Exec … %U`；应用只运行一份，第二次启动把文件交给正在运行的应用 |
-| Android | 分享面板：为 `mimeTypes` 声明 `SEND` 与 `SEND_MULTIPLE` intent filter；只有 `extensions` 的类型不会列出。`AppActivity` 把每个分享来的流复制到应用缓存，再把副本的路径交给应用 |
+| Android | 分享面板和“打开方式”（文件管理器、邮件附件、下载内容）：为 `mimeTypes` 声明 `SEND` 与 `SEND_MULTIPLE` intent filter，以及一个 `content:` URI 的 `VIEW` filter；只有 `extensions` 的类型不会列出。`AppActivity` 把每个分享或打开的流复制到应用缓存，再把副本的路径交给应用 |
 | Web | 不声明；它的包不包含 `fileTypes` |
 
-Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应用分享给它的文件：只接收这些类型的 `content://` 流，最多 16 个文件、
+Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应用分享给它或用它打开的文件：只接收这些类型的 `content://` 流，最多 16 个文件、
 每个 256 MiB（每次分享共 512 MiB）。应用已在运行时，分享会交给现有的 Activity（`singleTask`）。路径指向临时副本，Android 可能清理这些缓存；NSH 收到新分享时也会清理超过一周的副本。
 
 开启 [`singleInstance`](#单实例) 时，第二次启动还会以原样的参数报告 `secondInstance`。
@@ -652,15 +653,67 @@ Application.on("openText", ({ text, subject }) => compose(text, subject));
 Rust 代码 await `nsh_core::prelude` 的 `next_open_text()`，得到带 `text` 和 `subject` 的 `SharedText`。文本是其他应用的输入：
 按纯文本处理，不要当作标记或命令。
 
-### 本地文件
+### FileDialog
 
-`openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`moveToTrash(path)` 把它移到废纸篓（Windows 上为回收站），`pickSavePath(options)` 显示系统的保存对话框，返回用户选择的绝对路径，取消时为 `null`。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path`、`move_to_trash` 和 `pick_save_path`。
+`FileDialog` 显示桌面端原生的打开和保存文件/文件夹对话框（macOS 上的 `NSOpenPanel` / `NSSavePanel`、Windows 上的 `IFileOpenDialog` / `IFileSaveDialog`、Linux 上的 `GtkFileDialog` / XDG FileChooser portal），返回用户选择的本地绝对路径。对话框本身不会读取或创建文件，拿到路径后用 `fs/promises` 读写即可。Rust 代码使用 `file_dialog()`（`nsh_core::prelude::FileDialog`）。
+
+```ts
+const FileDialog: {
+  openFile(options?: OpenFileOptions): Promise<string | null>;
+  openFiles(options?: OpenFileOptions): Promise<string[]>;
+  openFolder(options?: OpenFolderOptions): Promise<string | null>;
+  openFolders(options?: OpenFolderOptions): Promise<string[]>;
+  saveFile(options?: SaveFileOptions): Promise<string | null>;
+};
+
+interface FileFilter {
+  name: string;
+  extensions: string[];
+}
+
+interface OpenFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  filters?: FileFilter[];
+}
+
+interface OpenFolderOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+}
+
+interface SaveFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  fileName?: string;
+  filters?: FileFilter[];
+}
+```
+
+单选对话框（`openFile`、`openFolder`、`saveFile`）在用户取消时返回 `null`；多选对话框（`openFiles`、`openFolders`）取消时返回 `[]`。
+
+本次运行期间，`fs/promises` 会自动获得用户明确选定路径的最小权限（仍受宿主收窄后的权限上限约束）：
+
+- `openFile` / `openFiles`：获得所选文件精确路径的读权限。
+- `openFolder` / `openFolders`：获得所选文件夹及其下全部子路径的读权限；写入仍需 `capabilities.fs.write`。
+- `saveFile`：获得用户明确选定的目标文件精确路径的写权限与读权限（因此无需声明宽泛的 `capabilities.fs.write`，即可直接 `writeFile` 和 `revealPath`）；同级其他文件仍不可访问，所以“先在旁边写 `name.tmp` 再改名”的保存方式会因临时文件被拒绝：直接写入选定的路径，或在需要原子保存时为该文件夹声明 `capabilities.fs.write`。
 
 ```tsx
-import { openPath, pickSavePath, revealPath } from "nsh/desktop";
-import { writeFile } from "fs/promises";
+import { FileDialog, revealPath } from "nsh/desktop";
+import { readdir, writeFile } from "fs/promises";
 
-const path = await pickSavePath({
+const workspace = await FileDialog.openFolder({
+  title: "打开工作区",
+  buttonLabel: "打开",
+});
+if (workspace) {
+  const entries = await readdir(workspace);
+}
+
+const path = await FileDialog.saveFile({
   fileName: "Report.md",
   filters: [{ name: "Markdown", extensions: ["md"] }],
 });
@@ -670,15 +723,13 @@ if (path) {
 }
 ```
 
-`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、粘贴、拖入的文件，否则以 `ERR_ACCESS_DENIED` 拒绝。`pickSavePath` 需要 `"picker": true`。保存对话框不会创建文件，用 `fs/promises` 写入仍需 `capabilities.fs.write` 覆盖该路径。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（用户选择的文件只可读，不算）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。四者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
+当应用声明了 `capabilities` 时，以上五个方法都需要 `"picker": true`（否则以 `ERR_ACCESS_DENIED` reject）；在 iOS、Android 和 Web 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject；`directory` 为相对路径时以 `TypeError` reject；过滤器没有扩展名时以 `RangeError` reject。需要跨平台（含移动端与 Web）选取相册图片或上传附件时，请使用 `nsh` 中的 [`Picker`](./nsh.md#picker)。
 
-| `pickSavePath` 选项 | 说明 |
-| --- | --- |
-| `fileName` | 建议的文件名（`"Untitled.md"`）。 |
-| `filters` | 文件可用的类型分组 `{ name, extensions }`，默认选第一个。 |
-| `title` | 对话框标题。 |
-| `buttonLabel` | 确认按钮的文字（`"Export"`）。 |
-| `directory` | 对话框打开时所在的绝对路径文件夹。 |
+### 本地文件
+
+`openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`moveToTrash(path)` 把它移到废纸篓（Windows 上为回收站）。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path` 和 `move_to_trash`。
+
+`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、保存、粘贴、拖入的路径，否则以 `ERR_ACCESS_DENIED` 拒绝。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（或在 `FileDialog.saveFile` 中选定的路径）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。三者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
 
 ### 单实例
 
@@ -1204,6 +1255,7 @@ interface TrayModule {
 | `title` | 图标旁边的文字，由若干段文字 `{ text, color? }` 组成，每段可以有自己的颜色（CSS 颜色；不设时用菜单栏的文字颜色）：应用想让用户一直看得到的东西，比如价格。macOS 的菜单栏用菜单栏字体显示。Linux 上支持 AppIndicator 标签的面板（GNOME 的 AppIndicator 扩展、Unity、MATE、Budgie）在图标右边显示它的文字，颜色跟随面板；Plasma、Waybar 和 Windows 的通知区只显示图标。 |
 | `titlePlacement` | 文字显示在图标的哪一边：`"right"`（默认）或 `"left"`。仅 macOS 支持；Linux 的面板总是把文字放在图标右边。 |
 | `menu` | 图标的菜单，菜单项与 `Menu` 的相同。右键打开；没有 `onClick` 时左键也打开。 |
+| `onMenuOpen` | 菜单打开前调用。在回调内同步调用 `Tray.set` 可更新本次显示的菜单。要在下次打开时继续更新，记得再次传入回调。系统不会等待 Promise。Linux 面板需支持 `AboutToShow`。 |
 | `onClick` | 左键点击图标时调用（在 Windows 上，图标获得焦点时按 Enter 或空格也会调用），参数是 `{ bounds }`：图标在哪里（见[下文](#在图标旁打开窗口)）。 |
 
 再次调用 `set` 即可修改；放在 `effect` 里时会跟随它读取的 signal 更新。

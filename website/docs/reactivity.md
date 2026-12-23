@@ -1,7 +1,7 @@
 ---
 title: Reactivity
 description: Signals, computed and linked values, effects, resources, loading boundaries, batch, untracked, cleanup and context in TSX and Rust - how NSH updates exactly what changed, and the mistakes to avoid.
-order: 31
+order: 20
 group: ui
 demo: guide-reactivity
 ---

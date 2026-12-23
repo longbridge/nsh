@@ -12,7 +12,6 @@ import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.style.AbsoluteSizeSpan;
-import android.text.style.ForegroundColorSpan;
 import android.text.style.LeadingMarginSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
@@ -68,6 +67,20 @@ final class TextLayouts {
     }
 
     private static final HashMap<String, List<Face>> FAMILIES = new HashMap<>();
+
+    /**
+     * The word that holds the character at UTF-16 offset {@code at} of {@code text}, as the
+     * system's text views find it ({@code BreakIterator}, with its Chinese and Japanese
+     * dictionaries): its start in the high 32 bits and its end in the low ones.
+     */
+    static long wordAt(String text, int at) {
+        java.text.BreakIterator words = java.text.BreakIterator.getWordInstance();
+        words.setText(text);
+        int end = words.following(at);
+        int start = end == java.text.BreakIterator.DONE ? end : words.previous();
+        if (start == java.text.BreakIterator.DONE) return -1;
+        return ((long) start << 32) | end;
+    }
 
     /** Registers a font file; returns an error message, or null. */
     static String registerFont(String family, byte[] data, int minWeight, int maxWeight, boolean italic) {
@@ -733,7 +746,7 @@ final class TextLayouts {
             }
             int f = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
             s.setSpan(new AbsoluteSizeSpan(Math.round(size)), start, end, f);
-            s.setSpan(new ForegroundColorSpan(color), start, end, f);
+            s.setSpan(new RunColor(color), start, end, f);
             s.setSpan(new FontSpan(typeface, spacing, features), start, end, f);
             if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
             runStarts[runs] = start;
@@ -1291,6 +1304,40 @@ final class TextLayouts {
         }
     }
 
+    /** Every run draws opaque, without its shadow ({@link #drawCoverage}). Drawing is on the main thread only. */
+    private static boolean coverage;
+
+    /**
+     * Draws the glyphs of {@code layout} opaque whatever their color (a transparent one too), without shadows or
+     * hidden runs: the shape `backgroundClip: "text"` fills. Not a color filter on the layout's paint: TextLine draws
+     * with a recycled copy of it, and {@code Paint.set} does not copy which filter the native paint has, so
+     * only the first text would get it.
+     */
+    static void drawCoverage(Layout layout, android.graphics.Canvas canvas) {
+        coverage = true;
+        try {
+            layout.draw(canvas);
+        } finally {
+            coverage = false;
+        }
+    }
+
+    /** A run's color, but as {@link #drawCoverage} draws. */
+    private static final class RunColor extends android.text.style.CharacterStyle
+            implements android.text.style.UpdateAppearance {
+        private final int color;
+
+        RunColor(int color) {
+            this.color = color;
+        }
+
+        @Override
+        public void updateDrawState(TextPaint paint) {
+            paint.setColor(coverage ? 0xff000000 : color);
+            if (coverage) paint.clearShadowLayer();
+        }
+    }
+
     /** No attachment copies as anything ({@link #copied}). */
     static final int[] NO_COPIES = new int[0];
     static final String[] NO_COPY_TEXTS = new String[0];
@@ -1454,14 +1501,38 @@ final class TextLayouts {
         }
 
         /**
-         * {@code nsh_core::TextDecoration::underline_top} in px ({@code point}
-         * px a point): the top of a solid underline below the baseline, moved
-         * from {@code fontTop} to below the {@code descender} ink with a gap
-         * of its {@code thickness}, at least a point.
+         * The pieces, in pairs of x, of a solid underline from {@code x1} to {@code x2} that skips ink
+         * ({@code text-decoration-skip-ink: auto}): the first {@code count} values of {@code crossings} are pairs of
+         * x where glyph ink crosses the line, in any order; each is widened by {@code pad} on both sides, and pieces
+         * shorter than {@code min} left between them are dropped.
          */
-        static float underlineTop(float fontTop, float thickness, float descender, float point) {
-            if (descender <= 0) return fontTop;
-            return Math.max(fontTop, descender + Math.max(thickness, point));
+        static float[] skipInk(float x1, float x2, float[] crossings, int count, float pad, float min) {
+            if (count == 0) return x2 - x1 >= min ? new float[] {x1, x2} : new float[0];
+            long[] order = new long[count / 2];
+            for (int i = 0; i < order.length; i++) {
+                // Sorted by left edge: the edge's sortable float bits above, the index below.
+                int bits = Float.floatToIntBits(crossings[i * 2]);
+                order[i] = ((long) (bits ^ ((bits >> 31) & 0x7fffffff)) << 32) | i;
+            }
+            java.util.Arrays.sort(order);
+            float[] out = new float[order.length * 2 + 2];
+            int n = 0;
+            float at = x1;
+            for (long o : order) {
+                int i = (int) o;
+                float left = crossings[i * 2] - pad, right = crossings[i * 2 + 1] + pad;
+                if (left - at >= min) {
+                    out[n++] = at;
+                    out[n++] = Math.min(left, x2);
+                }
+                at = Math.max(at, right);
+                if (at >= x2) break;
+            }
+            if (x2 - at >= min) {
+                out[n++] = at;
+                out[n++] = x2;
+            }
+            return java.util.Arrays.copyOf(out, n);
         }
 
         /**

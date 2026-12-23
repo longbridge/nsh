@@ -1,7 +1,7 @@
 ---
 title: iOS
 description: Run TSX and Rust NSH apps on iOS with UIKit views, in the simulator or on devices, package them as .app and .ipa, and embed them in an existing iOS app with AppView or NativeShell.xcframework's NshAppView.
-order: 11
+order: 30
 group: platforms
 ---
 
@@ -34,8 +34,7 @@ the app. For a TSX app it installs the development host and keeps the app up to 
 terminal. The host is installed as the app, under its `nsh.json` `id`, with its `name` and iOS `icon` on the home
 screen, so its keychain items and data are the app's own
 ([Development hosts](./dev-server-and-debugging.md#nsh-run)). `--device` picks a simulator by name or UDID. The simulator is where to check an app
-as an iPhone shows it; [Mac Catalyst](./getting-started.md#mac-catalyst) (`--target catalyst`) is for
-Catalyst-specific work.
+as an iPhone shows it; [Mac Catalyst](./installation.md#ios-and-mac-catalyst) (`nsh run --target catalyst`, which opens the UIKit backend in a 390×844 Mac window) is for Catalyst-specific work (use `--target macos` for desktop Mac apps).
 
 ## Notifications from other code
 
@@ -320,7 +319,7 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 | `registerFont(_ data: Data) throws` | Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships. Apps name its family in `fontFamily` and do not bundle the file. A font registered before a load is in that app's first frame; one registered while an app runs is used from the next layout. Throws `NshError` when `data` is not a font. |
 | `storageDirectory: URL?` | Where the apps loaded from now on keep their [storage](../modules/nsh.md#storage); `nil`: `Library/Application Support/nsh/<app id>`, by the app's own id. |
 | `cacheOptions: NshCacheOptions` | Where the apps loaded from now on keep their caches, the [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps: `location` `.system` (`Library/Caches/nsh`, each app in `<app id>`), `.directory(URL)` or `.off`; `images` `.default` (256 MB), `.maxSize(megabytes:)` or `.off`. |
-| `loadBundle(at url: URL) throws` | Runs a bundle written by `nsh build`. Assets come from `assets/` next to it; `bundle.js.map` and `capabilities.json` next to it are read too. |
+| `loadBundle(at url: URL) throws` | Runs a bundle written by `nsh build`. Assets come from `assets/` next to it; `bundle.js.map` and `capabilities.json` next to it are read too. When `assets/nsh-updater.json` is there, a newer [signed package](ota-updates.md) the app downloaded runs instead, on trial; one that fails is reported to `onError` and not run again. |
 | `run(_ package: NshPackage)` | Runs a verified signed package (see below). A package runs once. |
 | `loadPackage(at:trust:) async throws -> NshPackage.Info` | Verifies the package at a URL off the main thread, then runs it. Throws why it was refused; the running app stays. |
 | `connectDevServer(_ url: URL) throws` | Development: loads from a `nsh dev` server and reloads on every change. Throws with `NativeShell.xcframework`, which has no development support. |
@@ -430,9 +429,9 @@ replaced or removed (`nil`). Desktop and web apps are not embedded, so they have
 
 One app embedded in several branded host apps takes each host's brand: the host gives the tokens its brand changes,
 as a theme file in the format of `nsh.json`'s `"theme"` (shadcn/ui's `cssVars`, values as CSS writes them). They win
-over the app's tokens of the same names; the app's other tokens stay. Colors the app's theme derives from the
-tokens you override (`"ring": "var(--primary)"`) follow them, and a `var()` in your overrides may name the app's own
-tokens. Give a token its dark-mode value under `dark` (one set only under `light` or `theme` is that color in both
+over the app's tokens of the same names; the app's other tokens stay. Colors and numbers the app's theme derives
+from the tokens you override (`"ring": "var(--primary)"`, `"radius-sm": "calc(var(--radius) - 4px)"`) follow them,
+and a `var()` in your overrides may name the app's own tokens. Give a token its dark-mode value under `dark` (one set only under `light` or `theme` is that color in both
 modes; one set only under `dark` keeps the app's light-mode value):
 
 ```swift
@@ -547,6 +546,7 @@ app.run(package)
 | `addRoot(_ publicKey: String) throws` | Trusts a root public key (base64, the contents of a `.pub` file). Several roots may be trusted. |
 | `updateRevocations(_ json: String) throws` | Applies a revocation list written by `nsh revoke`, signed by a trusted root and newer than the one the store has. |
 | `openPackage(at: URL) async throws -> NshPackage` | Verifies, extracts assets and accepts the package (older builds of that app are refused from then on). |
+| `static var hostProfile: String` | What this build offers packages, as JSON: its runtime version, the Rust nshm it links and its runtime parts, the [host profile](./signed-packages.md#native-code-a-package-needs) `openPackage` checks against. Send it to the service you fetch packages from, so it offers only packages this build runs. |
 | `NshPackage.info` | `id`, `name`, `version`, `build` of the app inside. |
 | `NshError` | The error every throwing call throws; `message` says why. |
 

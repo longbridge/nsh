@@ -1,8 +1,8 @@
 ---
 title: nshm
 description: "nshm (NSH modules): packages of components, modules and classes that any Native Shell app installs with nsh add, as Rust crates or pure TSX; versions, the lock file, the shared installation, platform nshm, and how to write and publish one."
-order: 5.7
-group: start
+order: 20
+group: rust
 ---
 
 # nshm
@@ -179,10 +179,10 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 | Feature | TSX | What it does |
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
-| `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS and the web |
+| `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android, Windows and the web |
 | `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
-| `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS and the web |
+| `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS, Windows and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
 
 ### Camera
@@ -213,9 +213,10 @@ the camera's usage description on iOS (an app sets its own wording with `ios.inf
 ### Location
 
 `Location` reads the device's position once the user allows it: once with `current`, or each time it changes with
-`watch`, shaped as the browser's `navigator.geolocation`. macOS and iOS read it with CoreLocation, the web with the
-browser's `navigator.geolocation`; the system or the browser asks the user the first time the app reads it. Only while
-the app is in use: there is no background location.
+`watch`, shaped as the browser's `navigator.geolocation`. macOS and iOS read it with CoreLocation, Android with the
+system's `LocationManager` (its fused provider from Android 12, with no Google Play services needed), Windows with
+`Windows.Devices.Geolocation.Geolocator`, and the web with the browser's `navigator.geolocation`; the system or the
+browser asks the user the first time the app reads it. Only while the app is in use: there is no background location.
 
 ```sh
 nsh add nsh-extra --features location
@@ -237,26 +238,37 @@ if (await Location.available()) {
 }
 ```
 
-- `available()` resolves `true` on macOS and iOS apps packaged with the feature, and in browsers with
-  `navigator.geolocation`; `false` on Android, Windows, Linux, in a terminal, in headless runs, and in an Apple app
-  run as a bare binary (`nsh run --target macos`), whose missing `Info.plist` the system never asks for.
+- `available()` resolves `true` on macOS, iOS and Android apps built with the feature (`nsh run` included on Android),
+  on Windows, and in browsers with `navigator.geolocation`; `false` on Linux, in a terminal, in headless runs, and in an
+  Apple app run as a bare binary (`nsh run --target macos`), whose missing `Info.plist` the system never asks for.
 - `authorization()` resolves with what the user allows now, without asking: `"notDetermined"`, `"whenInUse"`,
   `"always"`, `"denied"` or `"restricted"`. The web knows only `"whenInUse"` (granted), `"denied"` and
   `"notDetermined"` (it will ask). `requestAuthorization()` asks the user and resolves with the answer; reading asks by
-  itself, so ask first only to choose the moment.
+  itself, so ask first only to choose the moment. On Android the user may allow a precise or an approximate position
+  (Android 12 and later), and either is `"whenInUse"`; after a first refusal Android lets the app ask once more, so
+  `authorization()` reads `"notDetermined"` until the user refuses again, then `"denied"`. On Windows the user
+  controls access in Settings > Privacy & security > Location.
 - `current({ accuracy, timeout })` resolves with a `Position` (`coords.latitude`, `longitude`, `accuracy` in metres,
   `altitude`, `altitudeAccuracy`, `heading`, `speed`, each `null` when the device does not know it, and `timestamp`
-  in milliseconds since the epoch). `accuracy` is `"best"`, `"high"`, `"balanced"` (the default) or `"low"`.
+  in milliseconds since the epoch). `altitude` is above sea level: on Android it is the sea level altitude a fix
+  carries from Android 14 (a fix's own altitude is above the WGS84 ellipsoid instead), and on Windows it is reported
+  when the fix uses the geoid reference system; without one it is `null`. A position read within the last ten seconds comes at once. `accuracy` is `"best"`, `"high"`, `"balanced"` (the default) or `"low"`.
 - `watch(listener, onError?, { accuracy, distanceFilter })` calls `listener` with each new position and returns a
   function that stops it. `onError` gets the failure that ends the watch.
 - A read fails with an `Error` whose `code` is `"EACCES"` (the user does not allow it), `"ETIMEDOUT"` (nothing came
   within `timeout`), `"ERR_POSITION_UNAVAILABLE"` (the device found no position) or
   `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` (no position here); options out of range throw a `RangeError`.
 
-The feature adds `NSLocationWhenInUseUsageDescription` to the app's `Info.plist` on iOS and macOS, and the location
-entitlement of a sandboxed macOS app. Rust code uses `nsh_extra::location`: `available()`, `authorization().await`,
+The feature adds `NSLocationWhenInUseUsageDescription` to the app's `Info.plist` on iOS and macOS, the location
+entitlement of a sandboxed macOS app, and the `ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION` permissions to the
+Android manifest. Unpackaged Windows apps declare nothing. Rust code uses `nsh_extra::location`: `available()`, `authorization().await`,
 `request_authorization().await`, `current(LocationRequest).await`, and `watch(LocationRequest)`, whose `next().await`
 gives each position (dropping it stops it).
+
+A Rust host can supply a `LocationBackend` with `nsh_extra::location::set_backend(Some(backend))` for all apps in the
+process. The backend handles permission prompts and timeouts and reports positions through a `LocationSink`.
+Its `start` method returns a `LocationControl` for each stream. The module stops that stream after the first result
+for `current` or when the app stops or drops a watch. `set_backend(None)` restores the platform service for new reads.
 
 ### Photos
 
@@ -432,7 +444,8 @@ does not say which notification it was, so it has no `id` or `threadId`).
 
 `Share` hands text, a link or local files to the system's share sheet, where the user sends them on: to another app, a
 message, a mail, AirDrop or a saved file. iOS shows `UIActivityViewController`, Android the chooser of
-`Intent.ACTION_SEND`, macOS the share menu (`NSSharingServicePicker`) and a browser `navigator.share`.
+`Intent.ACTION_SEND`, macOS the share menu (`NSSharingServicePicker`), Windows the share sheet
+(`DataTransferManager`) and a browser `navigator.share`.
 
 ```sh
 nsh add nsh-extra --features share
@@ -487,12 +500,15 @@ function ShareButton(props: { trip: string }) {
 ```
 
 - `show` resolves with what the user did: `"shared"` with the `target` the user shared with (an activity type on
-  iOS, an app's package on Android, a service's title on macOS, `null` where the platform does not say), or
+  iOS, an app's package on Android, a service's title on macOS, the chosen app's name or `AppUserModelId` on Windows,
+  `null` where the platform does not say), or
   `"dismissed"` when the user closed the sheet. A dismissal is the user's answer, not a failure. `"shared"` says as
   much as the platform knows: on iOS the target finished sharing (a cancelled mail is `"dismissed"`); on macOS the
   service reported that it finished, or it reported nothing and the user came back to the window the menu opened
   from (after copying or adding to a list, and also with a mail draft still open), while a service that reports a
-  cancel, or reports nothing while the user stays away for ten minutes, is `"dismissed"`; on Android the user chose
+  cancel, or reports nothing while the user stays away for ten minutes, is `"dismissed"`; on Windows the system
+  reported completion, or the user returned to the window (or the window closed) after choosing a target, while
+  cancelling, closing the sheet, or staying away for ten minutes is `"dismissed"`; on Android the user chose
   an app, and Android tells nothing of what the app does next; on the web `navigator.share` resolved.
 - `show` rejects with a `TypeError` for content with none of `text`, `url` and `files` (empty text counts as none),
   or a URL that does not parse, runs code (`javascript:`) or names a local file (`file:`; share it as `files`); a
@@ -501,13 +517,14 @@ function ShareButton(props: { trip: string }) {
   `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where there is no share sheet, or for content the platform does not share (a
   file outside an Android app's own storage, files in a browser, a browser that does not allow sharing here or still
   shows an earlier share's sheet).
-- A `show` while a sheet is open resolves the earlier promise `"dismissed"` at once. On iOS and macOS the new sheet
-  takes the earlier one's place; on Android and the web the earlier sheet stays until the user closes it, and a
+- A `show` while a sheet is open resolves the earlier promise `"dismissed"` at once. On iOS, macOS and Windows the new
+  sheet takes the earlier one's place; on Android and the web the earlier sheet stays until the user closes it, and a
   browser refuses the new share while it is open.
 - On an iPad and on macOS the sheet is a popover: give `anchor` the view that opened it (the share button, in a page,
   a header, a dialog or another window); without one it shows at the middle of the window.
-- `available()` resolves `true` on iOS, Android, macOS (AppKit windows) and in browsers with `navigator.share` whose
-  page allows `web-share`, when the app's capabilities grant it; `false` on Windows, Linux, in GPUI windows, in
+- `available()` resolves `true` on iOS, Android, macOS (AppKit windows), Windows (where the system supports the share
+  sheet) and in browsers with `navigator.share` whose
+  page allows `web-share`, when the app's capabilities grant it; `false` on Linux, in GPUI windows, in
   terminal apps and in headless runs until the test answers, where `show` rejects with
   `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, so the app can offer another way (copying the link, say).
 - An app that declares `"capabilities"` grants `Share` with [`"share": true`](./sandbox-and-capabilities.md#share),
@@ -519,6 +536,7 @@ function ShareButton(props: { trip: string }) {
 | iOS | `UIActivityViewController`; a popover on an iPad | Any file the app reads |
 | Android | The chooser of `ACTION_SEND` (`ACTION_SEND_MULTIPLE` for several files) | Files in the app's own storage (`process.dataDir`, the cache), as `content:` URIs |
 | macOS | The share menu, `NSSharingServicePicker` | Any file the app reads |
+| Windows | The share sheet, `DataTransferManager` | Any file the app reads |
 | Web | `navigator.share`, where the browser has it and the page allows `web-share` | Text and links |
 
 The feature needs no declaration. On iOS the sheet offers saving an image to Photos when the app says why it adds to
@@ -528,6 +546,12 @@ the photo library: `NSPhotoLibraryAddUsageDescription` in `ios.infoPlist`
 Rust code uses `nsh_extra::share`: `show(ShareRequest).await` resolves with a `ShareOutcome` (`action`, a
 `ShareAction`, and `target`) or a `ShareError` (`code`, `message`), and `available().await` tells whether a
 sheet shows here.
+
+A Rust host can supply a `ShareBackend` with `nsh_extra::share::set_backend(Some(backend))` for all apps in the
+process. The module checks the app's grants and content before calling the host. The host returns a
+`ShareFuture` that resolves when the user shares or dismisses the sheet, or the share fails.
+A later share in the same engine dismisses the earlier one and drops its pending future.
+`set_backend(None)` restores the platform sheet.
 
 | TS | Rust |
 |---|---|
@@ -874,6 +898,16 @@ my-gauge.d.ts: GaugeProps.value 0.1.0
 
 Record it after setting the version of a release, and commit it with the crate: a declaration keeps the version it was first recorded with, and a new one takes the crate's version. The record is part of the published crate, so a `Cargo.toml` `include` list names `nsh-api/`. The record describes the crate with all of its features, the API any app can link; `--features` names the ones to describe instead. The program that describes the crate is generated in its `.nsh/`, which stays out of version control as in an app.
 
+Apps read the record of the version they lock. `nsh publish` refuses a package that requires an older version than the
+one that first offered what the package uses (its components and their props, the members of its modules, its classes,
+and the types of what it passes and gets back), and `nsh check` warns when the app's `nsh.json` accepts such a version
+([Signed packages](./signed-packages.md#native-code-a-package-needs)). What the bundle cannot tell, such as props passed
+by a spread, counts as everything, and so do a class and an object a function returns, since the package may use any of
+their members. The record has no version of its own for a member declared inline (it counts as its export's) or for a
+value added to the type of an existing prop or parameter, and it does not describe behavior: the check cannot see
+changes there. An nshm from Git is told apart by its version alone: tag every version (`v0.3.0`) and bump the version
+after a tag, since `nsh publish` and `nsh check` warn when the locked commit is not the tag of its version.
+
 ### Checking it in CI
 
 `nsh compat check`, run in the nshm's crate, fails when a release would break the packages built against the last one:
@@ -926,7 +960,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlist` | Keys of the macOS app's `Info.plist`, as `nsh.json`'s `macos.infoPlist` |
 | `macos.infoPlistStrings` | The text of those keys in other languages, as `ios.infoPlistStrings` |
 | `macos.entitlements` | The macOS app's entitlements |
-| `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`) |
+| `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`), either a string or `{ name, maxSdkVersion?, usesPermissionFlags? }` (for example `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`) |
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
@@ -944,11 +978,7 @@ the app's, set in its `nsh.json`. The version of an Android library two crates c
 the app lists in its own `android.libraries`. When two libraries define a resource of one name, a library the app
 lists wins, then the crate whose name sorts first ([Java code](./packaging.md#java-code)).
 
-The app's own `nsh.json` wins: a key it sets keeps its value, and arrays (such as `UIBackgroundModes`) are joined. When
-two crates set one key to different values (two usage descriptions of the camera), the app chooses by setting the key
-in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist` or `macos.entitlements`; until it does, packaging for that
-platform stops with an error naming both crates. Keys NSH sets itself (the bundle's identifier, version and the like)
-are not the crates'.
+The app's own `nsh.json` wins: a key it sets keeps its value, arrays (such as `UIBackgroundModes`) are joined, and any permission it lists in `android.permissions` keeps its own attributes (overriding crates and AAR libraries, except permissions NSH declares unconditionally for its own built-in features). Across crates and AAR libraries, the wider `maxSdkVersion` wins (leaving it out covers all API levels). When two crates set one key to different values (two usage descriptions of the camera, or different `usesPermissionFlags` for the same Android permission across crates or AAR libraries, including setting `"neverForLocation"` vs leaving it out), the app chooses by setting the key in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist`, `macos.entitlements` or `android.permissions`; until it does, Android builds (both packaging and `nsh run --target android`) or packaging for the affected Apple platform stop with an error naming both sources. Keys NSH sets itself (the bundle's identifier, version and the like) are not the crates'.
 
 A crate translates the keys the crates set in `ios.infoPlist` (`macos.infoPlist` in `macos.infoPlistStrings`), as
 they word them; a translation of a key no crate sets with the app's features (one of a feature that is off) is left out

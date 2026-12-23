@@ -146,6 +146,9 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
   `import()` 加载的 nshm 标为可选：在没有它的宿主上，`import()` 会 reject，由包自己[处理](./nshm.md#使用-nshm)。静态导入
   （`import … from`）的 nshm 是必需的。NSH 自己的 nshm（例如 `nsh-extra`）不列出：它们随
   运行时以运行时的版本发布，最低运行时版本已经覆盖了它们。
+  nshm 附带了 [API 记录](./nshm.md#recording-its-api)时，`nsh publish` 还会把版本和包对它的使用相比对：用到的组件及其
+  props、模块的成员、类，以及它传入和拿到的值的类型。包要求的版本早于首次提供这些内容的版本时，它拒绝签名，并指出用到了什么；更早的版本也够用时
+  会给出提示。默认仍取 bundle 编译时用的版本。没有记录的 nshm 照旧列出，并附一条提示。
 - `parts` 列出 bundle 导入了其模块的部件：`Editor` 对应 `editor`，`DiffView` 对应 `diff`，以及 `rich-editor`、`plot`、
   `term`、`emoji-picker`，`zlib` 和 `crypto` 模块，还有 `nsh-extra` 的每个模块对应的 `extra-<module>`（`Camera` 对应
   `extra-camera`，`Speech` 对应 `extra-speech`）。
@@ -164,6 +167,8 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --min-run
 宿主用宿主描述（host profile）说明自己提供什么：运行时版本、链接的 nshm、具备的运行时部件。Rust 宿主和分发服务用
 `nsh_package::HostProfile::check` 把宿主描述
 与包的需求相比较，它会列出宿主没有满足的每一项。
+自己下载包的宿主应用可以把宿主描述以 JSON 发给提供包的服务，服务就只给出这个构建能运行的包：Rust 宿主序列化
+`host_profile()`，iOS 应用读取 `NshTrust.hostProfile`，Android 应用调用 `NshTrust.getHostProfile()`。
 
 宿主应用缺少包需要的原生代码时，会在运行包的任何代码之前拒绝它，并说明缺了什么：
 
@@ -186,14 +191,16 @@ this host cannot run the package: it needs `acme-ui` 0.4.0 or a compatible newer
 ### 包里有什么
 
 包是单个文件：先是一个 JSON 头（app id、名称、版本、构建号、声明的能力、字节码版本、最低运行时版本、[需要的原生代码](#包需要的原生代码)、签名时间、发布密钥的证书，以及
-一张列出各文件及其 SHA-256 的文件表），然后是各个文件，最后是发布密钥对前面所有内容的 Ed25519 签名。其中的文件包括：
+一张列出各文件及其 SHA-256 的文件表），然后是各个文件（通常经过压缩），最后是发布密钥的 Ed25519 签名。其中的文件包括：
 
 - 应用的 JS 源码（始终包含）；
 - 它的字节码，仅当设备上运行时的字节码版本与之相同时才会使用（否则运行源码，因此包在更新的运行时上仍然可用）；
 - 它的 source map（用 `--source-map file` 或 `none` 发布时除外）；
 - 它导入的资源（图片、字体）。
 
-包的标识（用于吊销）是整个文件的 SHA-256。
+签名覆盖的是包的内容，而不是它的存储方式；用于吊销的包标识也一样：它是文件未压缩时整个包的 SHA-256，`nsh verify`
+会打印出来。未压缩的包（用较低的[最低运行时版本](#哪些运行时能运行包)为旧版运行时构建的，或太小、压缩没有收益的）的标识就是
+文件本身的 SHA-256；压缩过的包则不是，所以吊销时请用 `nsh verify` 打印的值，而不是文件的校验和。
 
 ### 由更新版本的 NSH 签名的包
 

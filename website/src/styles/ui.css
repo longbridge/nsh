@@ -13,7 +13,7 @@
    mapped onto the site's (`@theme inline` below) and the surfaces given
    the gallery's finishes (`examples/nsh-gallery-ui/finishes.json`):
    a raised control, its hover and pressed states, the citrus primary
-   (`light`), sunken fields and tracks, menus.
+   (`accent`), sunken fields and tracks, menus.
 
    The rules are unlayered on purpose: page styles are too, and a control
    inside documentation content (`.doc-content a`) keeps its own look.
@@ -72,10 +72,10 @@
   @apply shadow-(--nsh-gallery-finish-raised-box-shadow);
 }
 @utility finish-primary {
-  border-color: var(--nsh-gallery-finish-light-border-color);
-  background-color: var(--nsh-gallery-finish-light-background-color);
-  background-image: var(--nsh-gallery-finish-light-background-image);
-  @apply shadow-(--nsh-gallery-finish-light-box-shadow);
+  border-color: var(--nsh-gallery-finish-accent-border-color);
+  background-color: var(--nsh-gallery-finish-accent-background-color);
+  background-image: var(--nsh-gallery-finish-accent-background-image);
+  @apply shadow-(--nsh-gallery-finish-accent-box-shadow);
 }
 /* Flat on the surface it sits on: the site's fields are never sunken wells. */
 @utility finish-field {
@@ -90,9 +90,17 @@
   background-image: none;
   @apply shadow-(--nsh-gallery-finish-track-box-shadow);
 }
+/* The selected segment, standing up out of the well. */
+@utility finish-thumb {
+  border-color: var(--nsh-gallery-finish-thumb-border-color);
+  background-color: var(--nsh-gallery-finish-thumb-background-color);
+  background-image: var(--nsh-gallery-finish-thumb-background-image);
+  @apply shadow-(--nsh-gallery-finish-thumb-box-shadow);
+}
 @utility finish-menu {
-  border-color: var(--border);
-  background-color: var(--popover);
+  border-color: var(--nsh-gallery-finish-menu-border-color);
+  background-color: var(--nsh-gallery-finish-frost-background-color);
+  backdrop-filter: var(--nsh-gallery-finish-frost-backdrop-filter);
   @apply shadow-(--nsh-gallery-finish-menu-box-shadow);
 }
 @utility finish-chip {
@@ -117,8 +125,9 @@
 }
 
 [data-slot="button"][data-variant="default"] {
-  @apply finish-primary text-primary-foreground hover:text-primary-foreground active:opacity-90;
-  &:hover { background-image: linear-gradient(rgb(255 255 255 / 10%), rgb(255 255 255 / 10%)), var(--nsh-gallery-finish-light-background-image); }
+  @apply finish-primary active:opacity-90;
+  color: var(--nsh-gallery-on-brand);
+  &:hover { background-image: linear-gradient(rgb(255 255 255 / 10%), rgb(255 255 255 / 10%)), var(--nsh-gallery-finish-accent-background-image); }
 }
 [data-slot="button"][data-variant="secondary"] {
   @apply finish-raised text-secondary-foreground hover:finish-hover active:finish-pressed;
@@ -266,13 +275,13 @@
 :is([aria-pressed="true"], [aria-checked="true"], [aria-selected="true"]) > [data-slot="toggle-count"] { @apply text-muted-foreground; }
 
 /* --------------------------------------------------------------------
-   Tabs, and a segmented ToggleGroup: a flat track, the selected item a
-   flat thumb with a soft shadow. Sizes `default`, `sm`, `xs`. The thumb's
+   Tabs, and a segmented ToggleGroup: a sunk track, the selected item a flat
+   thumb in one crisp edge. Sizes `default`, `sm`, `xs`. The thumb's
    radius is the track's less its 2px padding, so the corners are concentric.
    -------------------------------------------------------------------- */
 
 :is([data-slot="tabs-list"], [data-slot="toggle-group"][data-variant="segmented"]) {
-  @apply inline-flex h-9 w-fit flex-nowrap items-center justify-center gap-0.5 rounded-lg bg-(--nsh-gallery-track) p-0.5 text-muted-foreground;
+  @apply inline-flex h-9 w-fit flex-nowrap items-center justify-center gap-0.5 rounded-lg bg-(--segment-track) p-0.5 text-muted-foreground;
   &[data-size="sm"] { @apply h-8; }
   &[data-size="xs"] { @apply h-7 rounded-[6px]; }
 }
@@ -281,10 +290,7 @@
   font-family: inherit;
   line-height: 1;
   &:is([aria-selected="true"], [aria-checked="true"], [aria-pressed="true"], [data-state="active"], [data-state="on"]) {
-    @apply text-foreground shadow-[0_1px_2px_rgb(0_0_0/10%)];
-    background-color: var(--background);
-    background-image: none;
-    border-color: transparent;
+    @apply finish-thumb text-foreground;
   }
   /* An icon alone is a square. */
   &:has(> svg:only-child) { @apply aspect-square flex-none px-0; }
@@ -297,5 +303,5 @@
    -------------------------------------------------------------------- */
 
 [data-slot="kbd"] {
-  @apply pointer-events-none inline-flex h-5 w-fit min-w-5 items-center justify-center gap-1 rounded-sm bg-(--nsh-gallery-track) px-1 font-mono text-[0.6875rem] font-medium text-muted-foreground select-none;
+  @apply pointer-events-none inline-flex h-5 w-fit min-w-5 items-center justify-center gap-1 rounded-sm bg-(--nsh-gallery-well) px-1 font-mono text-[0.6875rem] font-medium text-muted-foreground select-none;
 }

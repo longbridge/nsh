@@ -58,6 +58,13 @@ pub(crate) struct PlaceholderReplacement {
 /// region without re-reading its items list.
 pub(crate) type ReplacePlaceholders = Rc<dyn Fn(Vec<PlaceholderReplacement>)>;
 
+/// What gets a region's elements for each run of it, with the branch they
+/// are of for a [`when`] (`Some(true)`: `then`'s) and a [`catch_error`]
+/// (`Some(true)`: the view's, `Some(false)`: the fallback's): a run of the
+/// other branch than the one shown is a flip, which the core reconciles as
+/// one (`Core::reconcile_region`). `None` for the other regions.
+pub(crate) type Show = Rc<dyn Fn(Vec<RegionElement>, Option<bool>)>;
+
 /// An element of a region's new run.
 pub(crate) enum RegionElement {
     /// Made in this run, with the owner its bindings belong to: the run's,
@@ -65,8 +72,9 @@ pub(crate) enum RegionElement {
     /// the list of them is made on every update.)
     Made { owner: Owner, element: Box<ElNode> },
     /// The element of this key stays as it is: of a row of an [`each`] that
-    /// was there before.
-    Kept(SharedString),
+    /// was there before, with the row's owner (its placeholder's, the
+    /// region's, while the row is not made yet).
+    Kept { owner: Owner, key: SharedString },
 }
 
 impl RegionElement {
@@ -80,11 +88,12 @@ impl RegionElement {
     /// Whether it can still be applied: the run that made it was not
     /// replaced, nor its row disposed, before the core applied it (a
     /// listener that flips a branch there and back queues both runs; what
-    /// the first made, its props too, went with it).
+    /// the first made, its props too, went with it). A row kept by a run
+    /// and gone in a later one before the core applied either is no longer
+    /// there to keep: the run that made it did not apply it either.
     pub(crate) fn applies(&self) -> bool {
         match self {
-            Self::Made { owner, .. } => owner.is_live(),
-            Self::Kept(_) => true,
+            Self::Made { owner, .. } | Self::Kept { owner, .. } => owner.is_live(),
         }
     }
 }
@@ -108,11 +117,7 @@ impl Region {
     /// wait as placeholders until the core asks for them (it culls scroll
     /// views' content), and materialized rows are sent through `replace` in
     /// place without re-reading `items`.
-    pub(crate) fn bind(
-        &self,
-        show: Rc<dyn Fn(Vec<RegionElement>)>,
-        replace: Option<ReplacePlaceholders>,
-    ) {
+    pub(crate) fn bind(&self, show: Show, replace: Option<ReplacePlaceholders>) {
         match self {
             Region::Dynamic(f) => {
                 let f = f.clone();
@@ -124,7 +129,7 @@ impl Region {
                         .into_iter()
                         .map(|element| RegionElement::made(owner, element))
                         .collect();
-                    show(elements);
+                    show(elements, None);
                 });
             }
             Region::If {
@@ -137,7 +142,8 @@ impl Region {
                 let condition = computed(move || when.get());
                 let (then, otherwise) = (then.clone(), otherwise.clone());
                 super::reactive::render_effect(move || {
-                    let branch = if condition.get() {
+                    let holds = condition.get();
+                    let branch = if holds {
                         Some(&then)
                     } else {
                         otherwise.as_ref()
@@ -148,7 +154,7 @@ impl Region {
                             .into_iter()
                             .map(|element| RegionElement::made(owner, element))
                             .collect();
-                    show(elements);
+                    show(elements, Some(holds));
                 });
             }
             Region::Each(rows) => rows.clone().bind(show, replace),
@@ -157,11 +163,10 @@ impl Region {
                 let failed = signal_with(None::<super::ComponentError>, SignalEquals::Never);
                 super::reactive::render_effect(move || {
                     let error = failed.get();
+                    let shows_view = error.is_none();
                     // The view is under the boundary, the fallback is not
                     // (what fails in it goes to the boundary above).
-                    let boundary = error
-                        .is_none()
-                        .then(|| super::reactive::register_boundary(failed));
+                    let boundary = shows_view.then(|| super::reactive::register_boundary(failed));
                     let owner = run_owner();
                     let elements = untracked(|| {
                         owner.scope(|| {
@@ -177,7 +182,10 @@ impl Region {
                     .into_iter()
                     .map(|element| RegionElement::made(owner, element))
                     .collect();
-                    show(elements);
+                    // Going from the view to the fallback or back is a
+                    // flip, as a `when`'s; a run on the side shown (a reset
+                    // while the view shows) is not.
+                    show(elements, Some(shows_view));
                 });
             }
         }
@@ -239,6 +247,16 @@ pub fn dynamic<E: IntoElements>(f: impl Fn() -> E + 'static) -> AnyElement {
 /// `<ErrorBoundary>`): the failed part goes, and the fallback shows the
 /// error; its [`Reset`] makes the view again. What fails in the fallback
 /// goes to the boundary above.
+///
+/// Going from the view to the fallback, or back on a reset, is matched as
+/// a [`when`]'s flip: a view with a shared element key
+/// ([`super::View::shared_element`], [`super::View::shared_bounds`]), on
+/// either side, is made anew, so the two move as one shared element, and
+/// a view without one takes over the node of the same kind in its place
+/// on the other side, keeping its state. A reset while the view shows
+/// makes it again on the same side, which is no flip: its views are
+/// matched in place by kind, as a [`dynamic`]'s runs are, so a view with
+/// a shared element key is not made anew for it.
 pub fn catch_error<E: IntoElements, F: IntoElements>(
     view: impl Fn() -> E + 'static,
     fallback: impl Fn(super::ComponentError, Reset) -> F + 'static,
@@ -312,8 +330,7 @@ impl Reset {
 }
 
 /// `then`'s elements while a condition holds, else `otherwise`'s (TS: `<If
-/// when={…} else={…}>`), made by [`when`]. A branch is made when the
-/// condition flips to it, and what it made goes when it flips away.
+/// when={…} else={…}>`), made by [`when`], which says what a flip keeps.
 pub struct If {
     when: Reactive<bool>,
     then: Rc<dyn Fn() -> Vec<AnyElement>>,
@@ -330,8 +347,25 @@ impl If {
 
 /// `then`'s elements while `condition` (a value, a signal or a closure)
 /// holds (TS: `<If when={…}>`); [`If::otherwise`] adds what shows while it
-/// does not (TS: `else={…}`). A branch is made when the condition flips to
-/// it, and what it made goes when it flips away.
+/// does not (TS: `else={…}`). A branch's elements are made when the
+/// condition flips to it, and what they hold (listeners, bindings, the
+/// signals and effects made with them) goes when it flips away.
+///
+/// Their nodes are matched with the other branch's as the runs of a
+/// [`dynamic`] are: an element takes over the node of the same kind (tag,
+/// and key) in its place, changing it in place, so the view keeps its state
+/// (a scroll position, the text being typed). A view with a shared element
+/// key ([`super::View::shared_element`], [`super::View::shared_bounds`]),
+/// in either branch, is left out of the matching: the old one leaves and
+/// the new one is made anew, taking no other view's node, so the two move
+/// as one shared element, as TSX's branches, always made anew, do; the
+/// views without one match past it. A view with a shared element key is
+/// made anew at any depth, also inside a view without one that both
+/// branches keep, so the keyed view's own state (a scroll position, the
+/// text being typed) is not kept. This holds while some view shows with a
+/// shared element key or one leaves in the same update; with none, a new
+/// view with a shared element key has nothing to move from and is matched
+/// as a view without one. A component in a branch is always made anew.
 ///
 /// GPUI has no counterpart: its views render again on every change, so a
 /// branch there is decided in each render, with `FluentBuilder::when` /
@@ -399,11 +433,7 @@ where
 /// The rows of an [`Each`], with their type erased.
 pub(crate) trait EachRows {
     /// Binds the rows (see [`Region::bind`]).
-    fn bind(
-        self: Rc<Self>,
-        show: Rc<dyn Fn(Vec<RegionElement>)>,
-        replace: Option<ReplacePlaceholders>,
-    );
+    fn bind(self: Rc<Self>, show: Show, replace: Option<ReplacePlaceholders>);
 }
 
 /// How many rows an [`each`] makes as it is made wherever they are, when its
@@ -522,12 +552,15 @@ fn element_key(id: u64, i: usize) -> SharedString {
     format!("\u{1}{id}.{i}").into()
 }
 
-/// Keeps a row's elements, of the keys `elements`, where they are, in
-/// `out`. Out of line, as [`show_row`]: [`Rows::update`] is made for every
-/// item and key type.
+/// Keeps a row's elements, of the keys `elements` and its owner `owner`,
+/// where they are, in `out`. Out of line, as [`show_row`]: [`Rows::update`]
+/// is made for every item and key type.
 #[inline(never)]
-fn keep_row(out: &mut Vec<RegionElement>, elements: &[SharedString]) {
-    out.extend(elements.iter().cloned().map(RegionElement::Kept));
+fn keep_row(out: &mut Vec<RegionElement>, owner: Owner, elements: &[SharedString]) {
+    out.extend(elements.iter().map(|key| RegionElement::Kept {
+        owner,
+        key: key.clone(),
+    }));
 }
 
 /// Adds the elements a new row `id`, of `owner`, made to `out`; their keys.
@@ -591,11 +624,7 @@ fn follow<V: PartialEq + 'static>(signal: Signal<V>, value: V) {
 }
 
 impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows for Rows<T, K> {
-    fn bind(
-        self: Rc<Self>,
-        show: Rc<dyn Fn(Vec<RegionElement>)>,
-        replace: Option<ReplacePlaceholders>,
-    ) {
+    fn bind(self: Rc<Self>, show: Show, replace: Option<ReplacePlaceholders>) {
         let lazy = replace.is_some();
         self.lazy.set(lazy);
         let asks = lazy.then(|| signal(0u32));
@@ -613,7 +642,7 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows fo
         super::reactive::render_effect(move || {
             let items = items_rows.items.get();
             let out = untracked(|| items_rows.update(items));
-            show(out);
+            show(out, None);
         });
         if let (Some(asks), Some(replace)) = (asks, replace) {
             let ask_rows = self;
@@ -792,7 +821,7 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                             let elements = placeholder_row(
                                 &mut out,
                                 id,
-                                self.owner.get().unwrap_or_else(Owner::current),
+                                self.placeholder_owner(),
                                 &self.asked,
                                 self.asks.get(),
                             );
@@ -838,6 +867,11 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
         out
     }
 
+    /// The owner of the placeholders: the region's.
+    fn placeholder_owner(&self) -> Owner {
+        self.owner.get().unwrap_or_else(Owner::current)
+    }
+
     /// Makes a row of `item` at `index`: its owner, signals and elements.
     fn make(&self, item: T, index: usize) -> (Live<T>, Vec<AnyElement>) {
         let (owner, (item, index, elements)) = create_root(|| {
@@ -865,8 +899,13 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                 row.live = live;
             }
             live => {
+                let owner = match &live {
+                    Live::Made { owner, .. } => *owner,
+                    // Its placeholder stands for it.
+                    Live::Pending(_) | Live::Making { .. } => self.placeholder_owner(),
+                };
                 row.live = live;
-                keep_row(out, &row.elements);
+                keep_row(out, owner, &row.elements);
             }
         }
         row

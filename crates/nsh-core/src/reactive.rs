@@ -166,6 +166,11 @@ pub unsafe trait Host: Copy + 'static {
     /// A flush ran away (an effect keeps changing what it reads): keep the
     /// error to report.
     fn runaway(self);
+    /// Debug builds: where the running code wrote a signal (a JS stack
+    /// frame), for [`warn_write`] when the writer gave none.
+    fn write_site(self) -> Option<String> {
+        None
+    }
 }
 
 /// A context frame set by a provider, and the frame it shadows.
@@ -359,6 +364,13 @@ pub struct Graph<H: Host> {
     /// Debug builds: signals already warned about ([`warn_write`]).
     #[cfg(debug_assertions)]
     warned: rustc_hash::FxHashSet<(u32, u32)>,
+    /// Debug builds: write sites already warned about ([`warn_write`]).
+    #[cfg(debug_assertions)]
+    warned_sites: rustc_hash::FxHashSet<(bool, String)>,
+    /// Debug builds: where effects were made, with their generation
+    /// ([`effect_at`]).
+    #[cfg(debug_assertions)]
+    effect_sites: rustc_hash::FxHashMap<u32, (u32, &'static std::panic::Location<'static>)>,
     /// Whether an event handler's batch ([`handler_batch`]) runs its body
     /// as the outermost round: [`flush`] may run what it queued so far.
     flushable: bool,
@@ -381,6 +393,10 @@ impl<H: Host> Graph<H> {
             bodies: Vec::new(),
             #[cfg(debug_assertions)]
             warned: Default::default(),
+            #[cfg(debug_assertions)]
+            warned_sites: Default::default(),
+            #[cfg(debug_assertions)]
+            effect_sites: Default::default(),
             flushable: false,
             spare: Vec::new(),
             exec: 0,
@@ -1489,7 +1505,7 @@ fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
 /// Solid's `writeSignal`: takes `next` (owned).
 pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     #[cfg(debug_assertions)]
-    warn_write(h, id);
+    warn_write(h, id, None);
     if !changed(h, id, &next) {
         h.free(next);
         return;
@@ -1745,10 +1761,28 @@ pub fn memo<H: Host>(
 /// at once (inside a round too); a user effect after the render effects of
 /// the round, or now outside one.
 pub fn effect<H: Host>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 {
+    effect_at(h, kind, func, value, None)
+}
+
+/// [`effect`], recording in debug builds where it was made (`at`) before
+/// it first runs, for [`warn_write`].
+pub(crate) fn effect_at<H: Host>(
+    h: H,
+    kind: Kind,
+    func: H::Func,
+    value: H::Value,
+    _at: Option<&'static std::panic::Location<'static>>,
+) -> u32 {
     debug_assert!(matches!(kind, Kind::Effect | Kind::UserEffect));
     let graph = g(h);
     let gone = graph.owner == DISPOSED;
     let id = graph.computation(kind, func, value);
+    #[cfg(debug_assertions)]
+    if let Some(at) = _at
+        && let Some(generation) = graph.slot(id).map(|n| n.generation)
+    {
+        graph.effect_sites.insert(id, (generation, at));
+    }
     if gone {
         dispose(h, id);
     } else if kind == Kind::UserEffect && graph.effects.is_some() && graph.runs <= MAX_RUNS {
@@ -1812,7 +1846,11 @@ pub fn component_body<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
 /// date, and only the signal written first is the app's.
 #[cfg(debug_assertions)]
 #[inline(never)]
-fn warn_write<H: Host>(h: H, id: u32) {
+pub(crate) fn warn_write<H: Host>(
+    h: H,
+    id: u32,
+    at: Option<&'static std::panic::Location<'static>>,
+) {
     let graph = g(h);
     let Some(node) = graph.slot(id) else {
         return;
@@ -1832,7 +1870,31 @@ fn warn_write<H: Host>(h: H, id: u32) {
         return;
     }
     let generation = node.generation;
-    if !graph.warned.insert((id, generation)) {
+    if graph.warned.contains(&(id, generation)) {
+        return;
+    }
+    let effect = in_effect
+        .then(|| {
+            let listener = graph.listener;
+            let live = graph.slot(listener).map(|n| n.generation);
+            graph
+                .effect_sites
+                .get(&listener)
+                .filter(|(g, _)| Some(*g) == live)
+                .map(|(_, at)| *at)
+        })
+        .flatten();
+    // The JS stack is read only once a warning is due.
+    let site = match at {
+        Some(at) => Some(at.to_string()),
+        None => h.write_site(),
+    };
+    let graph = g(h);
+    graph.warned.insert((id, generation));
+    // One warning per place: a write in a list's rows reports once.
+    if let Some(site) = &site
+        && !graph.warned_sites.insert((in_effect, site.clone()))
+    {
         return;
     }
     let place = if in_effect {
@@ -1840,9 +1902,11 @@ fn warn_write<H: Host>(h: H, id: u32) {
     } else {
         "a component body"
     };
+    let site = site.map_or(String::new(), |s| format!(" at {s}"));
+    let made = effect.map_or(String::new(), |e| format!(" (effect made at {e})"));
     log::warn!(
-        "a signal was written in {place}: it makes the graph run again from inside a run. \
-         For a value that follows another use `computed` or `linked_signal` (TS: \
+        "a signal was written in {place}{site}{made}: it makes the graph run again from inside a \
+         run. For a value that follows another use `computed` or `linked_signal` (TS: \
          `linkedSignal`); for a reaction to an event write it in the listener \
          (reported in debug builds only)"
     );

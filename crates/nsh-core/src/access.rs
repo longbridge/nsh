@@ -849,9 +849,26 @@ pub fn parse_url(url: &str) -> Option<UrlParts<'_>> {
 
 /// What a refusal of `url` advises: the host to add to
 /// `capabilities.{capability}`, or, for a URL without parts, how to write
-/// it, since adding the URL itself would never grant it.
+/// it, since adding the URL itself would never grant it. A host of another
+/// scheme (`app-assets://app/`) would not either: the hosts are of http(s)
+/// URLs (and of ws(s) ones for the network).
 pub(crate) fn grant_advice(url: &str, capability: &str) -> String {
+    let sockets = capability == "network";
+    let grantable = |scheme: &str| match scheme {
+        "http" | "https" => true,
+        "ws" | "wss" => sockets,
+        _ => false,
+    };
     match parse_url(url) {
+        Some(parts) if !grantable(&parts.scheme) => format!(
+            "capabilities.{capability} grants {} URLs only, not `{}:` ones",
+            if sockets {
+                "http(s) and ws(s)"
+            } else {
+                "http(s)"
+            },
+            parts.scheme
+        ),
         Some(parts) => format!(
             "add `{}` to capabilities.{capability} in nsh.json",
             parts.host
@@ -4760,6 +4777,43 @@ mod tests {
                 .is_some()
         );
         assert_eq!(resolves(), before + 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same on Windows, where the path outside the roots can be a share
+    /// on another machine: the check by text refuses it before the disk or
+    /// the network is asked, and a path inside is resolved once.
+    #[cfg(windows)]
+    #[test]
+    fn paths_outside_the_roots_are_refused_without_disk_work_on_windows() {
+        let root = std::env::temp_dir().join(format!("media-text-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("allowed")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("allowed/a.png"), b"png").unwrap();
+        let allowed = root.join("allowed");
+        let access = Access {
+            declared: Capabilities::from_json(
+                &serde_json::json!({ "fs": { "read": [allowed.to_str().unwrap()] } }),
+            )
+            .unwrap(),
+            granted: None,
+        };
+        let files = MediaFiles::new(&access, None, &TrustedPaths::default(), true);
+        let before = resolves();
+        for outside in [
+            root.join("elsewhere/x.png"),
+            PathBuf::from(r"\\nsh-unreachable.invalid\share\x.png"),
+        ] {
+            assert_eq!(files.readable(&outside), None, "{}", outside.display());
+        }
+        assert_eq!(
+            resolves(),
+            before,
+            "outside the roots, nothing was resolved"
+        );
+        assert!(files.readable(&allowed.join("a.png")).is_some());
+        assert_eq!(resolves(), before + 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

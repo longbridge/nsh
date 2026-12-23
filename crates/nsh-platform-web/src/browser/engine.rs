@@ -58,8 +58,15 @@ impl Host for Runtime {
         self.set_environment(&services.environment);
         Ok(())
     }
-    fn take_ops(&self, out: &mut Vec<Op>) {
-        out.append(&mut self.bindings.ops.borrow_mut());
+    fn take_ops(&self) -> nsh_core::TakenOps {
+        self.dom.flush_releases();
+        let mut taken = nsh_core::TakenOps::default();
+        self.bindings
+            .prop_runs
+            .borrow_mut()
+            .take(0, &mut taken.runs);
+        taken.ops = std::mem::take(&mut *self.bindings.ops.borrow_mut());
+        taken
     }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         self.event(
@@ -158,6 +165,7 @@ impl Host for Runtime {
                 value,
                 inline,
                 func,
+                call,
             } => self.event(
                 "render",
                 (|| {
@@ -176,6 +184,9 @@ impl Host for Runtime {
                     // (JS calls the prop's).
                     if let Some(f) = func.and_then(|f| f.value(&*self.bindings)) {
                         args.push(Value(f.0[0] as u32));
+                        // Whether JS calls it again for each value, as a
+                        // prop's (one given in data).
+                        args.push(Value(if call { 3 } else { 2 }));
                     }
                     Ok(args)
                 })(),
@@ -271,6 +282,14 @@ impl Host for Runtime {
             nsh_core::platform::InputModality::Pointer => "pointer",
         };
         self.event("inputModality", Value::string(name).map(|v| vec![v]));
+    }
+    fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        let name = match appearance {
+            nsh_core::platform::Appearance::System => "system",
+            nsh_core::platform::Appearance::Light => "light",
+            nsh_core::platform::Appearance::Dark => "dark",
+        };
+        self.event("appearance", Value::string(name).map(|v| vec![v]));
     }
     fn set_tokens(&self, tokens: Arc<Tokens>) {
         *self.tokens.borrow_mut() = Some(tokens);

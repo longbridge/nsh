@@ -35,7 +35,7 @@
 //! the rewritten one. Design and measurements: longbridge/nsh-docs
 //! `dev/android.md`, "Fewer views".
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     geometry::{Bounds, Point, Points, Size},
@@ -53,15 +53,28 @@ struct Node {
     /// While flat: the `Overflow` area last mounted for it, sent if it is
     /// promoted.
     overflow: Option<Bounds<Points>>,
+    /// The frame last sent for it while real, in its host's coordinates.
+    sent: Option<Bounds<Points>>,
+}
+
+/// What a batch says of a node ([`Flattener::choose`]).
+#[derive(Debug, Default)]
+struct Mention {
+    /// Created in the batch, as this kind.
+    created: Option<ViewKind>,
+    /// Inserted somewhere already: only the first place decides.
+    inserted: bool,
+    /// First inserted where a flat node can be.
+    fits: bool,
+    /// An item other than those a flat node takes is about it.
+    needs_view: bool,
 }
 
 /// Keeps the logical tree of one root's views and rewrites its batches so
 /// layout-only nodes get no native view (module docs).
 #[derive(Debug, Default)]
 pub struct Flattener {
-    nodes: HashMap<NodeId, Node>,
-    /// The frame last sent for a real view, in its host's coordinates.
-    sent: HashMap<NodeId, Bounds<Points>>,
+    nodes: FxHashMap<NodeId, Node>,
 }
 
 impl Flattener {
@@ -100,7 +113,7 @@ impl Flattener {
         let flat = self.choose(&batch.items);
         // A released subtree's children need not leave their parent's list
         // one by one (quadratic for a large one): the parent goes too.
-        let deleting: HashSet<NodeId> = batch
+        let deleting: FxHashSet<NodeId> = batch
             .items
             .iter()
             .filter_map(|i| match i {
@@ -125,30 +138,30 @@ impl Flattener {
     }
 
     /// The nodes this batch creates that can be flat.
-    fn choose(&self, items: &[MountItem]) -> HashSet<NodeId> {
-        let mut kinds: HashMap<NodeId, ViewKind> = HashMap::new();
-        let mut disqualified: HashSet<NodeId> = HashSet::new();
-        let mut candidates: HashSet<NodeId> = HashSet::new();
-        let mut inserted: HashSet<NodeId> = HashSet::new();
+    fn choose(&self, items: &[MountItem]) -> FxHashSet<NodeId> {
+        let mut mentions: FxHashMap<NodeId, Mention> = FxHashMap::default();
         let mut animating_inserts = false;
         for item in items {
             match item {
                 MountItem::Create { id, kind } => {
-                    kinds.insert(*id, *kind);
+                    mentions.entry(*id).or_default().created = Some(*kind);
                 }
                 MountItem::Insert { parent, child, .. } => {
-                    if !inserted.insert(*child) || !kinds.contains_key(child) {
+                    let mention = mentions.entry(*child).or_default();
+                    if std::mem::replace(&mut mention.inserted, true)
+                        || mention.created != Some(ViewKind::View)
+                        || animating_inserts
+                    {
                         continue;
                     }
-                    let parent_kind = kinds
+                    let parent_kind = mentions
                         .get(parent)
-                        .copied()
+                        .and_then(|m| m.created)
                         .or_else(|| self.nodes.get(parent).map(|n| n.kind));
-                    if kinds[child] == ViewKind::View
-                        && parent_kind == Some(ViewKind::View)
-                        && !animating_inserts
+                    if parent_kind == Some(ViewKind::View)
+                        && let Some(mention) = mentions.get_mut(child)
                     {
-                        candidates.insert(*child);
+                        mention.fits = true;
                     }
                 }
                 MountItem::LayoutAnimation(animation) => {
@@ -161,20 +174,23 @@ impl Flattener {
                 | MountItem::TreeOrder(_) => {}
                 other => {
                     if let Some(id) = subject(other) {
-                        disqualified.insert(id);
+                        mentions.entry(id).or_default().needs_view = true;
                     }
                 }
             }
         }
-        candidates.retain(|id| !disqualified.contains(id));
-        candidates
+        mentions
+            .into_iter()
+            .filter(|(_, m)| m.fits && !m.needs_view)
+            .map(|(id, _)| id)
+            .collect()
     }
 
     fn apply(
         &mut self,
         item: MountItem,
-        flat: &HashSet<NodeId>,
-        deleting: &HashSet<NodeId>,
+        flat: &FxHashSet<NodeId>,
+        deleting: &FxHashSet<NodeId>,
         out: &mut Vec<MountItem>,
     ) {
         match item {
@@ -189,9 +205,9 @@ impl Flattener {
                         children: Vec::new(),
                         frame: None,
                         overflow: None,
+                        sent: None,
                     },
                 );
-                self.sent.remove(&id);
                 if !is_flat {
                     out.push(MountItem::Create { id, kind });
                 }
@@ -214,7 +230,6 @@ impl Flattener {
                 } else {
                     self.detach(id);
                 }
-                self.sent.remove(&id);
                 if let Some(node) = self.nodes.remove(&id) {
                     for child in node.children {
                         if let Some(c) = self.nodes.get_mut(&child) {
@@ -434,10 +449,13 @@ impl Flattener {
             },
             size: frame.size,
         };
-        if !force && self.sent.get(&id) == Some(&placed) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if !force && node.sent == Some(placed) {
             return;
         }
-        self.sent.insert(id, placed);
+        node.sent = Some(placed);
         out.push(MountItem::Frame { id, frame: placed });
     }
 
@@ -514,6 +532,7 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::Remove { id }
         | M::Delete { id }
         | M::Frame { id, .. }
+        | M::FrameContent { id, .. }
         | M::Overflow { id, .. }
         | M::ViewStyle { id, .. }
         | M::Text { id, .. }

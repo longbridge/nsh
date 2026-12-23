@@ -22,6 +22,12 @@
 //! typesets it again. iOS, whose other transitions are Core Animation's,
 //! steps the same [`TextColor`] on a display link of its own.
 //!
+//! A shared element's move (`MountItem::FrameContent`) also says how the
+//! view's children follow the frame while it moves: clipped to it
+//! ([`Live::clips_content`]), and maybe scaled to it
+//! ([`Live::content_scale`]), which the backend applies where it clips and
+//! places the children.
+//!
 //! Appearing / disappearing views and keyframes do not touch the style:
 //! they multiply the opacity ([`Live::opacity`]) and add a transform to the
 //! style's ([`Live::extra`]), which the backend applies in its own matrix
@@ -33,8 +39,8 @@ use std::sync::Arc;
 
 use crate::{
     AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
-    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform,
-    TransformKind, Transition, TransitionProps, ViewStyle,
+    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points,
+    SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
     animation::first_frame_stall,
     geometry::{Percentage, Point, Radians, Size, deg},
 };
@@ -239,7 +245,7 @@ impl Live {
             value: 0.0,
             timing: Timing::layout(&t),
         };
-        self.opacity = 0.0;
+        self.opacity = presence.opacity();
         self.extra = presence.extra();
         self.presence = Some(presence);
     }
@@ -275,7 +281,38 @@ impl Live {
             from,
             to,
             timing: Timing::layout(&t),
+            content: None,
         });
+    }
+
+    /// The frame move just started ([`Live::move_frame`]) is a shared
+    /// element's (`MountItem::FrameContent`): until it ends, the view's
+    /// children are clipped to its moving bounds ([`Live::clips_content`]),
+    /// and with [`SharedResize::Scale`] drawn scaled from `size`, the size
+    /// they are laid out at, to them ([`Live::content_scale`]). Nothing
+    /// without a frame move.
+    pub fn follow_content(&mut self, resize: SharedResize, size: Size<Points>) {
+        if let Some(track) = &mut self.frame {
+            track.content = Some((resize, size));
+        }
+    }
+
+    /// True while a shared element's move clips the view's children to its
+    /// bounds, whatever its `overflow` says ([`Live::follow_content`]).
+    pub fn clips_content(&self) -> bool {
+        self.frame.as_ref().is_some_and(|t| t.content.is_some())
+    }
+
+    /// While a shared element's move scales the view's children
+    /// ([`SharedResize::Scale`]): their scale and where their top left
+    /// corner goes in the view, at its frame size `size` (the current one),
+    /// as [`SharedResize::scale_to`] places them. Applied after their own
+    /// place and transforms, before the view's.
+    pub fn content_scale(&self, size: Size<Points>) -> Option<(f32, Point<Points>)> {
+        match self.frame.as_ref()?.content? {
+            (SharedResize::Scale, content) => SharedResize::scale_to(content, size),
+            _ => None,
+        }
     }
 
     /// Stops a running style transition.
@@ -886,6 +923,9 @@ struct FrameTrack {
     from: Bounds<Points>,
     to: Bounds<Points>,
     timing: Timing,
+    /// A shared element's move: how its content follows the frame, and
+    /// the size it is laid out at ([`Live::follow_content`]).
+    content: Option<(SharedResize, Size<Points>)>,
 }
 
 struct StyleTrack {
@@ -1332,6 +1372,58 @@ mod tests {
             .set("transitionTimingFunction", crate::StyleValue::Str("linear"))
             .unwrap();
         Box::new(style.view)
+    }
+
+    #[test]
+    fn a_shared_move_clips_and_scales_its_content_until_it_settles() {
+        let from = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            size(Points(120.0), Points(80.0)),
+        );
+        let to = Bounds::new(
+            point(Points(200.0), Points(0.0)),
+            size(Points(340.0), Points(400.0)),
+        );
+        let mut live = Live::default();
+        // Without a frame move it does nothing.
+        live.follow_content(SharedResize::Scale, to.size);
+        assert!(!live.clips_content());
+        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, 100.0));
+        assert!(
+            !live.clips_content(),
+            "a plain layout animation does not clip"
+        );
+        live.follow_content(SharedResize::Scale, to.size);
+        assert!(live.clips_content());
+        let (mut frame, mut style) = (from, Box::default());
+        live.step(0.0, &mut frame, &mut style);
+        live.step(50.0, &mut frame, &mut style);
+        // Halfway: 230 × 240, the content (340 × 400) scaled to its width
+        // and centered.
+        assert_eq!(frame.size, size(Points(230.0), Points(240.0)));
+        let (k, at) = live.content_scale(frame.size).unwrap();
+        assert!(close(k, 230.0 / 340.0));
+        assert!(close(at.x.0, 0.0));
+        assert!(close(at.y.0, (240.0 - 400.0 * k) / 2.0));
+        assert!(live.step(100.0, &mut frame, &mut style).finished);
+        assert_eq!(frame, to);
+        assert!(!live.clips_content(), "the content shows as its style says");
+        assert_eq!(live.content_scale(frame.size), None);
+    }
+
+    #[test]
+    fn a_clipping_shared_move_does_not_scale() {
+        let (mut live, from) = glide(100.0);
+        live.follow_content(SharedResize::Clip, from.size);
+        assert!(live.clips_content());
+        assert_eq!(live.content_scale(size(Points(50.0), Points(50.0))), None);
+        // A move without content replaces it.
+        live.move_frame(
+            from,
+            from,
+            LayoutTransition::new(LayoutCurve::Linear, 100.0),
+        );
+        assert!(!live.clips_content());
     }
 
     #[test]
@@ -2251,6 +2343,40 @@ mod tests {
         assert!(close(live.opacity(), 0.5));
         let step = live.step(2000.0, &mut frame, &mut style);
         assert!(step.removed && step.finished && !live.ticking());
+    }
+
+    #[test]
+    fn scale_appear_keeps_full_opacity_before_first_step() {
+        let t = LayoutTransition {
+            property: LayoutProperty::Scale,
+            delay_ms: 100.0,
+            ..LayoutTransition::new(LayoutCurve::Linear, 200.0)
+        };
+        let mut live = Live::default();
+        live.appear(t);
+        assert_eq!(live.opacity(), 1.0);
+        assert_eq!(live.extra().unwrap().scale, 0.01);
+
+        let (mut frame, mut style) = (Bounds::default(), Box::default());
+        live.step(0.0, &mut frame, &mut style);
+        assert_eq!(live.opacity(), 1.0);
+        assert_eq!(live.extra().unwrap().scale, 0.01);
+
+        // During delay, opacity remains 1.0 and scale stays at its start value.
+        live.step(50.0, &mut frame, &mut style);
+        assert_eq!(live.opacity(), 1.0);
+        assert_eq!(live.extra().unwrap().scale, 0.01);
+
+        // Halfway through the 200ms transition (at 100ms + 100ms), scale is 0.5 and opacity stays 1.0.
+        let step = live.step(200.0, &mut frame, &mut style);
+        assert!(!step.finished);
+        assert_eq!(live.opacity(), 1.0);
+        assert!(close(live.extra().unwrap().scale, 0.5));
+
+        let step = live.step(300.0, &mut frame, &mut style);
+        assert!(step.finished);
+        assert_eq!(live.opacity(), 1.0);
+        assert_eq!(live.extra(), None);
     }
 
     #[test]

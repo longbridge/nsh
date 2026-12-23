@@ -62,11 +62,11 @@ use std::{f32::consts::PI, rc::Rc};
 
 use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Points, ScrollBehavior, Size, StickyCell, ViewKind,
-    geometry::point,
+    geometry::{Bounds, point},
     scroll::{
         EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
         indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
-        thumb_scroll, wheel_glide::Glide,
+        thumb_scroll, visible_bar_shift, visible_edges, wheel_glide::Glide,
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
@@ -74,7 +74,7 @@ use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView, NSWindowOr
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
-use objc2_quartz_core::{CAGradientLayer, CALayer};
+use objc2_quartz_core::{CAGradientLayer, CALayer, CATransform3D};
 
 use crate::{
     input::later,
@@ -972,8 +972,16 @@ fn reported(state: &ViewState) -> (f32, f32) {
     )
 }
 
-/// Milliseconds on the display link's clock.
-pub(crate) fn now() -> f64 {
+/// Milliseconds on `surface`'s animation clock ([`Surface::clock`]), the
+/// frames' and the input's.
+pub(crate) fn now(surface: &Surface) -> f64 {
+    surface.now() * 1000.0
+}
+
+/// Milliseconds on `CACurrentMediaTime`'s clock: for what real-time timers
+/// ([`later`]) wait for, which a test's hold of the app's clock does not
+/// stop (an offset's commit to the bounds, the pointer's repick).
+pub(crate) fn real_now() -> f64 {
     objc2_quartz_core::CACurrentMediaTime() * 1000.0
 }
 
@@ -1299,7 +1307,9 @@ const COMMIT_MS: u64 = 140;
 /// input whose pad is hosted above transforms outside this view (it does
 /// not ride this view's layer), and a zoomable view, whose zoom is the
 /// bounds' size. Inputs at rest ride the transform like any other view:
-/// they are drawn whole, so revealing one draws nothing new.
+/// a field AppKit sees as clipped away still has its text drawn (its
+/// `visibleRect` counts it as shown, nsh#7123), so revealing one draws
+/// nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
@@ -1335,7 +1345,7 @@ fn arm_commit(surface: &Rc<Surface>, view: &NshView) {
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        s.live.commit_at = now() + COMMIT_MS as f64;
+        s.live.commit_at = real_now() + COMMIT_MS as f64;
         if std::mem::replace(&mut s.live.commit_armed, true) {
             return;
         }
@@ -1440,6 +1450,16 @@ fn commit_now(view: &NshView) {
     crate::surface::quiet(|| view.commit_bounds(origin.0, origin.1));
 }
 
+/// How long [`commit`] waits before checking again (ms): sleeps straight to
+/// `commit_at` while the deadline is still ahead instead of polling every 32 ms.
+fn commit_retry_ms(t: f64, commit_at: f64) -> u64 {
+    if commit_at - t > 1.0 {
+        (commit_at - t).ceil() as u64
+    } else {
+        32
+    }
+}
+
 /// Moves the scroll offset the layer transform has been showing into the
 /// container's bounds: a single subtree walk updates tracking areas,
 /// cursor rects and accessibility with where things really are.
@@ -1462,26 +1482,23 @@ fn commit(key: u64, id: nsh_core::NodeId) {
     // for the display link to rest — the input ended and nothing draws.
     let idle = phase(&view) == Phase::Idle;
     let link_busy = surface.wants_frames();
-    let due = {
+    let delay = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        let due = commit_due(
-            now(),
-            s.live.commit_at,
-            idle,
-            link_busy,
-            &mut s.live.rested_at,
-        );
+        let t = real_now();
+        let due = commit_due(t, s.live.commit_at, idle, link_busy, &mut s.live.rested_at);
         if due {
             s.live.commit_armed = false;
             s.live.rested_at = None;
+            None
+        } else {
+            Some(commit_retry_ms(t, s.live.commit_at))
         }
-        due
     };
-    if !due {
-        later(32, move || commit(key, id));
+    if let Some(delay) = delay {
+        later(delay, move || commit(key, id));
         return;
     }
     let origin = bounds_origin(&view);
@@ -1499,8 +1516,19 @@ fn moved_to(surface: &Rc<Surface>, view: &NshView, to: Offset) {
 /// Shows `view` at offset `to` (and its zoom) and updates everything that
 /// follows it.
 fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
+    shown_at_with(surface, view, to, true);
+}
+
+fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) {
+    let visible = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.indicator)
+        .then(|| view.visible_bounds());
     let (id, x, y, pulled) = {
         let mut state = view.state_mut();
+        let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
@@ -1514,10 +1542,12 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
                 s.live.spin = 0.0;
             }
         }
-        if s.indicator {
-            s.live.shown = now();
+        if s.indicator && visible.and_then(|v| thumb(s, w, h, v)).is_some() {
+            s.live.shown = now(surface);
             s.live.alpha = 1.0;
             s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+        } else {
+            s.live.alpha = 0.0;
         }
         s.live.report = true;
         let (x, y) = reported(&state);
@@ -1526,10 +1556,12 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
     crate::surface::quiet(|| {
         apply_offset(surface, view);
         pin_sticky(surface, view);
-        update_overlays(view);
+        update_overlays_with(view, visible);
+        update_nested_bars(view);
         update_fade(view);
     });
     crate::input::content_moved(surface, Some(view));
+    crate::selectable_view::invalidate_cache(surface);
     let mut fed = surface.anim.borrow_mut().scrolled(id, x, y);
     if let Some(distance) = pulled {
         fed |= surface.anim.borrow_mut().pulled(id, distance);
@@ -1538,11 +1570,83 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
         // While a batch is applied the surface writes animations after it.
         surface.write_animations();
     }
-    if mapped(view) {
-        ensure_ticking(surface, view);
+    if wake {
+        if mapped(view) {
+            ensure_ticking(surface, view);
+        } else {
+            // No frames come while it is not in a window: report now.
+            report(surface, view);
+        }
+    }
+}
+
+/// What work remains after a non-animated programmatic move whose offset has
+/// already been reported synchronously ([`wake_idle_move`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleWake {
+    None,
+    Hold(u64),
+    Tick,
+}
+
+fn idle_wake_action(
+    phase: &Phase,
+    resampling: bool,
+    spinning: bool,
+    outside_rest: bool,
+    mapped: bool,
+    indicator_visible: bool,
+    since_shown: f64,
+) -> IdleWake {
+    let moving = !matches!(
+        phase,
+        Phase::Idle | Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. }
+    );
+    if moving || resampling || spinning || outside_rest {
+        IdleWake::Tick
+    } else if mapped && indicator_visible {
+        match indicator_hold_left(since_shown) {
+            Some(ms) => IdleWake::Hold(ms),
+            None => IdleWake::Tick,
+        }
     } else {
-        // No frames come while it is not in a window: report now.
-        report(surface, view);
+        IdleWake::None
+    }
+}
+
+/// Schedules only what a non-animated move still needs after [`report`]:
+/// frames for motion, resampling, the refresh spinner, or out-of-rest
+/// clamping; a direct [`wake_after_hold`] timer when the overlay indicator is
+/// showing; otherwise nothing (no `CADisplayLink` wakeup).
+fn wake_idle_move(surface: &Rc<Surface>, view: &NshView) {
+    let action = {
+        let state = view.state();
+        let Some(s) = state.scroll.as_ref() else {
+            return;
+        };
+        if s.live.ticking {
+            return;
+        }
+        let spinning = !s.horizontal
+            && main(s) < 0.0
+            && (s.live.refreshing || s.live.dismissing)
+            && !s.live.deleted
+            && s.behavior.refresh_indicator.is_none();
+        let outside_rest = s.live.phase == Phase::Idle && rest_at(pos(s), limits(&state)).is_some();
+        idle_wake_action(
+            &s.live.phase,
+            s.live.resampled.is_some(),
+            spinning,
+            outside_rest,
+            mapped(view),
+            s.indicator && s.live.alpha > 0.0,
+            now(surface) - s.live.shown,
+        )
+    };
+    match action {
+        IdleWake::None => {}
+        IdleWake::Hold(ms) => wake_after_hold(surface, view, ms),
+        IdleWake::Tick => ensure_ticking(surface, view),
     }
 }
 
@@ -1603,7 +1707,7 @@ fn animate_to(
         Phase::Animate {
             from,
             to,
-            start: now(),
+            start: now(surface),
             duration,
             momentum,
             end,
@@ -1662,7 +1766,7 @@ fn release(surface: &Rc<Surface>, view: &NshView, speed: Offset, snap_velocity: 
         set_phase(
             view,
             Phase::Coast {
-                start: now(),
+                start: now(surface),
                 x,
                 y,
                 momentum,
@@ -1710,12 +1814,12 @@ fn ensure_ticking(surface: &Rc<Surface>, view: &NshView) {
         }
         if left == Tick::Hold {
             // Measure remaining hold from the current monotonic clock, not the
-            // display link timestamp, because `shown` comes from `now()`.
+            // display link timestamp, because `shown` comes from `now(surface)`.
             let wait = view
                 .state_mut()
                 .scroll
                 .as_mut()
-                .map(|s| indicator_hold_left(self::now() - s.live.shown));
+                .map(|s| indicator_hold_left(self::now(surface) - s.live.shown));
             match wait {
                 Some(Some(ms)) => {
                     if let Some(s) = view.state_mut().scroll.as_mut() {
@@ -1779,7 +1883,9 @@ fn wake_after_hold(surface: &Rc<Surface>, view: &NshView, ms: u64) {
                     || matches!(s.live.phase, Phase::Thumb { .. })
                 {
                     HoldWake::Done
-                } else if let Some(rem) = indicator_hold_left(now() - s.live.shown) {
+                } else if let Some(rem) = Surface::with_key(key)
+                    .and_then(|surface| indicator_hold_left(now(&surface) - s.live.shown))
+                {
                     HoldWake::Rearm(rem)
                 } else {
                     HoldWake::Fade
@@ -2022,6 +2128,14 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         _ => {}
     }
     report(surface, view);
+    // Its motion ended in this frame past the end of content that shrank
+    // meanwhile: the next frame takes it back (`Phase::Idle` above).
+    let outside_rest = {
+        let state = view.state();
+        state.scroll.as_deref().is_some_and(|s| {
+            s.live.phase == Phase::Idle && rest_at(pos(s), limits(&state)).is_some()
+        })
+    };
     let (left, overlays) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
@@ -2065,10 +2179,12 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             s.live.spin = spin_angle(now - start);
             overlays = true;
         }
-        (
-            what_is_left(&s.live.phase, resampling, indicator, spinning),
-            overlays,
-        )
+        let left = if outside_rest {
+            Tick::Busy
+        } else {
+            what_is_left(&s.live.phase, resampling, indicator, spinning)
+        };
+        (left, overlays)
     };
     if overlays {
         update_overlays(view);
@@ -2164,13 +2280,18 @@ fn overlay_layer(
     Some(layer)
 }
 
-/// The indicator's frame in a `w` × `h` scroll view and how far it can
-/// travel along its track, or `None` when the content fits.
-fn thumb(s: &ScrollState, w: f32, h: f32) -> Option<(CGRect, f32)> {
+/// The indicator's frame in a `w` × `h` scroll view of which `visible` is
+/// in sight, and how far it can travel along its track. The bar runs
+/// along the visible part's bottom (a horizontal view) or right edge, so
+/// a scroll view taller or wider than the one it is in keeps its bar in
+/// view. `None` when the content fits or nothing of the view is visible.
+fn thumb(s: &ScrollState, w: f32, h: f32, visible: Bounds<Points>) -> Option<(CGRect, f32)> {
     // Zoomed content pans both ways, without a bar (as on the web).
     if s.behavior.zooms() {
         return None;
     }
+    let (right, bottom) = visible_edges(Size::new(Points(w), Points(h)), visible)?;
+    let (right, bottom) = (right.0, bottom.0);
     let inset = s.behavior.content_inset.map(|v| v.0);
     let bar = s.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
     // Along the axis, from where the offset counts (the right of a mirrored
@@ -2209,13 +2330,13 @@ fn thumb(s: &ScrollState, w: f32, h: f32) -> Option<(CGRect, f32)> {
         let x = if s.mirrored { w - start - len } else { start };
         rect(
             x,
-            h - bar.bottom - INDICATOR_THICK - INDICATOR_EDGE,
+            bottom - bar.bottom - INDICATOR_THICK - INDICATOR_EDGE,
             len,
             INDICATOR_THICK,
         )
     } else {
         rect(
-            w - bar.right - INDICATOR_THICK - INDICATOR_EDGE,
+            right - bar.right - INDICATOR_THICK - INDICATOR_EDGE,
             start,
             INDICATOR_THICK,
             len,
@@ -2224,9 +2345,66 @@ fn thumb(s: &ScrollState, w: f32, h: f32) -> Option<(CGRect, f32)> {
     Some((frame, dim - before - after - 2.0 * INDICATOR_MARGIN - len))
 }
 
+/// Nested scroll views place their bars on the part their ancestors leave
+/// in sight: a parent that scrolled or resized moves that part.
+///
+/// Only branches that hold a scroll view are walked (`scroll_count`), as
+/// inputs are tracked, so an editor's rows are not visited on each frame.
+pub(crate) fn update_nested_bars(view: &NshView) {
+    if view.scroll_count() <= u32::from(view.state().scroll.is_some()) {
+        return;
+    }
+    let surface = view.surface();
+    let layered_owner = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.live.commit_armed)
+        .then_some(view);
+    visit_nested_scrolls(view, &mut |child| {
+        update_overlays(child);
+        if let Some(surface) = surface.as_ref() {
+            pin_sticky_with(surface.as_ref(), child, layered_owner);
+        }
+    });
+}
+
+fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
+    for sub in view.container().subviews().iter() {
+        let Some(child) = NshView::from_ns(&sub) else {
+            continue;
+        };
+        let nested = child.scroll_count();
+        if nested == 0 {
+            continue;
+        }
+        let itself = u32::from(child.state().scroll.is_some());
+        if itself != 0 {
+            f(&child);
+        }
+        if nested > itself {
+            visit_nested_scrolls(&child, f);
+        }
+    }
+}
+
 /// Updates the indicator and the refresh spinner of `view` to its offset
 /// and its frame.
 pub(crate) fn update_overlays(view: &NshView) {
+    update_overlays_with(view, None);
+}
+
+fn update_overlays_with(view: &NshView, visible: Option<Bounds<Points>>) {
+    let needs_visible = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.indicator && s.live.alpha > 0.0);
+    let visible = if needs_visible {
+        Some(visible.unwrap_or_else(|| view.visible_bounds()))
+    } else {
+        None
+    };
     let mut state = view.state_mut();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let refresh_listened = state.events.contains(EventKind::Refresh);
@@ -2240,11 +2418,7 @@ pub(crate) fn update_overlays(view: &NshView) {
         }
     }
     // The indicator.
-    let frame = if s.indicator && s.live.alpha > 0.0 {
-        thumb(s, w, h).map(|(frame, _)| frame)
-    } else {
-        None
-    };
+    let frame = visible.and_then(|v| thumb(s, w, h, v).map(|(frame, _)| frame));
     match frame {
         Some(frame) => {
             if s.live.indicator.is_none() {
@@ -2408,7 +2582,11 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let (cells, origin, horizontal, layered, lifted) = {
+    pin_sticky_with(surface, view, None);
+}
+
+fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshView>) {
+    let (cells, origin, horizontal, frame_size, layered, lifted) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
@@ -2429,25 +2607,44 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         let inset = s.behavior.content_inset;
         let origin = point(Points(s.x - inset.left.0), Points(s.y - inset.top.0));
         // The list is shared: this runs on every scroll frame.
-        (Rc::clone(&s.sticky), origin, s.horizontal, layered, lifted)
+        (
+            Rc::clone(&s.sticky),
+            origin,
+            s.horizontal,
+            state.frame.size,
+            layered,
+            lifted,
+        )
     };
+    let bar_shift = if cells.iter().any(|c| c.pinned) {
+        let d = visible_bar_shift(frame_size, view.visible_bounds(), horizontal);
+        (d.x.0, d.y.0)
+    } else {
+        (0.0, 0.0)
+    };
+    let layered_host = layer_owner.or_else(|| layered.then_some(view));
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
     let mut shifted = Vec::new();
     for c in cells.iter() {
-        if c.pinned && lifted.contains(&c.cell) {
-            continue;
-        }
-        let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
-        let shift2 = c.shift(origin, horizontal, Points(extra));
-        let shift = (shift2.x.0, shift2.y.0);
+        let shift = if c.pinned && lifted.contains(&c.cell) {
+            bar_shift
+        } else {
+            let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
+            let shift2 = c.shift(origin, horizontal, Points(extra));
+            if c.pinned {
+                (shift2.x.0 + bar_shift.0, shift2.y.0 + bar_shift.1)
+            } else {
+                (shift2.x.0, shift2.y.0)
+            }
+        };
         with_cell(surface, view, c.cell, |cell| {
             let changed = {
                 let mut cs = cell.state_mut();
                 std::mem::replace(&mut cs.shift, shift) != shift
             };
-            if changed && layered {
+            if changed && layered_host.is_some() {
                 cell.shift_layer();
                 shifted.push(cell.clone());
             } else if changed {
@@ -2456,8 +2653,10 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
         });
     }
     drop(anim);
-    if !shifted.is_empty() {
-        let mut state = view.state_mut();
+    if !shifted.is_empty()
+        && let Some(host) = layered_host
+    {
+        let mut state = host.state_mut();
         if let Some(s) = state.scroll.as_mut() {
             for cell in shifted {
                 if !s.live.shifted.0.contains(&cell) {
@@ -2553,9 +2752,9 @@ pub(crate) fn front_sticky(view: &NshView) {
 /// content alone: the indicator and the refresh spinner are in the overlay
 /// above it, and the built-in bar (a child pinned to the viewport) is
 /// lifted above it while the view fades ([`lift_bars`]), so none of them
-/// fades. The mask is not a sublayer: the `sublayerTransform` that shows a
-/// moving offset leaves it over the viewport, and only the bounds commit
-/// moves it ([`update_fade`]).
+/// fades. The mask is not a sublayer, but Core Animation moves it with
+/// the `sublayerTransform` that shows a moving offset all the same: it is
+/// moved back by that offset on every move ([`update_fade`], [`mask_frame`]).
 #[derive(Default, Clone)]
 pub(crate) struct Fade {
     /// The mask, made once an edge first fades.
@@ -2661,10 +2860,25 @@ pub(crate) fn fade_mask(state: &ViewState) -> Option<Retained<CALayer>> {
     f.mask.clone().map(Retained::into_super)
 }
 
+/// The frame of a fading-edge mask over a container whose bounds are
+/// `bounds` and whose sublayers move by `transform` (the uncommitted part
+/// of the offset, [`NshView::set_layer_scroll`]): Core Animation applies
+/// the sublayer transform to the mask as well, so the mask is put back by
+/// its translation to cover the viewport.
+fn mask_frame(bounds: CGRect, transform: &CATransform3D) -> CGRect {
+    CGRect::new(
+        CGPoint::new(
+            bounds.origin.x - transform.m41,
+            bounds.origin.y - transform.m42,
+        ),
+        bounds.size,
+    )
+}
+
 /// Fades the content of `view` at the edges of its viewport, to its
 /// offset, size, content and `fadingEdgeLength`: the mask's stops change
-/// only when the fades do, and its frame only when the container's bounds
-/// do (the commit of a moving offset, a resize, a zoom); nothing is laid
+/// only when the fades do, and its frame when the container's bounds or
+/// the sublayer transform showing a moving offset do; nothing is laid
 /// out. A view that fades nowhere returns at once, and one whose fades
 /// show nothing (its content fits) has no mask on its container.
 pub(crate) fn update_fade(view: &NshView) {
@@ -2737,12 +2951,13 @@ pub(crate) fn update_fade(view: &NshView) {
             set_fade_stops(&mask, &stops);
         }
         // Over the viewport in the container's own space: its bounds, whose
-        // origin is the committed offset (a moving one is the sublayers'
-        // transform, which leaves the mask be) and whose size is the
-        // viewport's in content points (a zoom scales them).
-        let bounds = container.bounds();
-        if mask.frame() != bounds {
-            mask.setFrame(bounds);
+        // origin is the committed offset and whose size is the viewport's
+        // in content points (a zoom scales them). Core Animation applies
+        // the sublayers' transform (a moving offset) to the mask too, so
+        // the mask sits that far back to stay over the viewport.
+        let frame = mask_frame(container.bounds(), &layer.sublayerTransform());
+        if mask.frame() != frame {
+            mask.setFrame(frame);
         }
         // While a shader draws instead of the children, its mask hides them
         // (`decor::hide_children`); the decoration puts this one back.
@@ -3048,21 +3263,20 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
         s.live.report = true;
         (pos(s), d)
     };
-    if d != Offset::default() {
-        moved_to(surface, view, p + d);
-        let outside = {
-            let state = view.state();
-            state
-                .scroll
-                .as_ref()
-                .is_some_and(|s| s.live.phase == Phase::Idle)
-                && rest_at(p + d, limits(&state)).is_some()
-        };
-        if outside {
-            ensure_ticking(surface, view);
+    let to = p + d;
+    let moved = d != Offset::default() && current(view) != to;
+    let idle = moved && phase(view) == Phase::Idle;
+    if moved {
+        if idle {
+            shown_at_with(surface, view, to, false);
+        } else {
+            shown_at(surface, view, to);
         }
     }
     report(surface, view);
+    if idle {
+        wake_idle_move(surface, view);
+    }
 }
 
 /// Scrolls `view` at rest by `(dx, dy)` along its axis, within its rest
@@ -3260,16 +3474,20 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
     interrupt(surface, view);
     if animated {
         animate_to(surface, view, target, ANIMATION, false, true);
+        report(surface, view);
     } else {
         // A programmatic scroll ends with `onScrollEnd` whether it animates
         // or not, when the offset changed.
         let moved = current(view) != target;
-        moved_to(surface, view, target);
         if moved {
+            shown_at_with(surface, view, target, false);
             emit(surface, view, EventKind::ScrollEnd);
         }
+        report(surface, view);
+        if moved {
+            wake_idle_move(surface, view);
+        }
     }
-    report(surface, view);
 }
 
 // Zooming.
@@ -3354,7 +3572,7 @@ fn zoom_eased(
             from_c,
             to_c,
             at,
-            start: now(),
+            start: now(surface),
             duration: ANIMATION,
         },
     );
@@ -3485,8 +3703,13 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     if s.live.alpha <= 0.0 && overlay_scrollers(view) {
         return false;
     }
+    let visible = view.visible_bounds();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    let Some((frame, _)) = thumb(s, w, h) else {
+    let Some((right, bottom)) = visible_edges(state.frame.size, visible) else {
+        return false;
+    };
+    let (right, bottom) = (right.0, bottom.0);
+    let Some((frame, _)) = thumb(s, w, h, visible) else {
         return false;
     };
     // The edge the indicator runs along, moved in by its inset.
@@ -3497,8 +3720,8 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
             y,
             frame.origin.x as f32,
             frame.size.width as f32,
-            h - bar.bottom,
-            h,
+            bottom - bar.bottom,
+            visible.size.height.0,
         )
     } else {
         (
@@ -3506,8 +3729,8 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
             x,
             frame.origin.y as f32,
             frame.size.height as f32,
-            w - bar.right,
-            w,
+            right - bar.right,
+            visible.size.width.0,
         )
     };
     (edge - grab_band(size)..=edge).contains(&across)
@@ -3536,29 +3759,39 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
     if overlay_scrollers(view) {
         return;
     }
+    let can_show = view
+        .state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.indicator && s.behavior.enabled);
+    if !can_show {
+        return;
+    }
+    let visible = view.visible_bounds();
     {
         let mut state = view.state_mut();
         let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        if !s.indicator || !s.behavior.enabled || thumb(s, w, h).is_none() {
+        if !s.indicator || !s.behavior.enabled || thumb(s, w, h, visible).is_none() {
             return;
         }
-        s.live.shown = now();
+        s.live.shown = now(surface);
         if s.live.alpha == 1.0 {
             return;
         }
         s.live.alpha = 1.0;
         s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
     }
-    update_overlays(view);
+    update_overlays_with(view, Some(visible));
     ensure_ticking(surface, view);
 }
 
 /// The mouse grabbed `view`'s indicator ([`grabs_thumb`]).
 pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
     interrupt(surface, view);
+    let visible = view.visible_bounds();
     {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_ref() else {
@@ -3566,17 +3799,17 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
         };
         let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
         let max = limits(&state).1.along(s.horizontal);
-        let travel = thumb(s, w, h).map_or(0.0, |(_, travel)| travel);
+        let travel = thumb(s, w, h, visible).map_or(0.0, |(_, travel)| travel);
         let start = thumb_place(Points(main(s)), Points(max), Points(travel)).0;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
         s.live.phase = Phase::Thumb { start };
-        s.live.shown = now();
+        s.live.shown = now(surface);
         s.live.alpha = 1.0;
         s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
     }
-    update_overlays(view);
+    update_overlays_with(view, Some(visible));
     emit(surface, view, EventKind::ScrollDragStart);
 }
 
@@ -3589,10 +3822,15 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
         return;
     };
     let pos = {
+        let visible = view.visible_bounds();
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        let Some((_, travel)) = thumb(s, state.frame.size.width.0, state.frame.size.height.0)
-        else {
+        let Some((_, travel)) = thumb(
+            s,
+            state.frame.size.width.0,
+            state.frame.size.height.0,
+            visible,
+        ) else {
             return;
         };
         let lims = limits(&state);
@@ -3618,7 +3856,7 @@ pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
     }
     set_phase(view, Phase::Idle);
     if let Some(s) = view.state_mut().scroll.as_mut() {
-        s.live.shown = now();
+        s.live.shown = now(surface);
     }
     ensure_ticking(surface, view);
     emit(surface, view, EventKind::ScrollDragEnd);
@@ -3679,7 +3917,7 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     set_phase(
         view,
         Phase::Wheel {
-            last: now(),
+            last: now(surface),
             total: 0.0,
             gesture: true,
             raw,
@@ -3718,7 +3956,7 @@ pub(crate) fn wheel(
             (false, 0.0, current(view), None)
         }
     };
-    let at = now();
+    let at = now(surface);
     let (pos, total, raw, smooth) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
@@ -3829,7 +4067,7 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, ti
         set_phase(
             view,
             Phase::AwaitMomentum {
-                since: now(),
+                since: now(surface),
                 lift: time,
                 speed,
             },
@@ -3875,7 +4113,7 @@ pub(crate) fn momentum_begin(surface: &Rc<Surface>, view: &NshView) -> bool {
                 view,
                 Phase::Coast {
                     // A momentum later than that starts it where it shows.
-                    start: (lift + delay).max(now()),
+                    start: (lift + delay).max(now(surface)),
                     x: glide(from.x, speed.x),
                     y: glide(from.y, speed.y),
                     momentum: true,
@@ -3910,7 +4148,7 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
         let Some(s) = &state.scroll else { return };
         (limits(&state), s.behavior.bounces)
     };
-    let t = (now() - start).max(0.0);
+    let t = (now(surface) - start).max(0.0);
     let stop = |m: Motion, min: f32, max: f32| match coast(m, t, min, max, bounces) {
         (_, Some(spring @ Motion::Spring { .. })) => spring,
         (at, _) => Motion::Still(at),
@@ -3935,6 +4173,30 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
     }
     emit(surface, view, EventKind::MomentumEnd);
     emit(surface, view, EventKind::ScrollEnd);
+}
+
+/// Puts `view` into an active momentum coast started `elapsed_ms` ago at
+/// `speed_y` points per millisecond, for deterministic unit tests.
+#[cfg(test)]
+pub(crate) fn test_start_momentum_coast(
+    surface: &Surface,
+    view: &NshView,
+    elapsed_ms: f64,
+    speed_y: f32,
+) {
+    let from = current(view);
+    set_phase(
+        view,
+        Phase::Coast {
+            start: now(surface) - elapsed_ms,
+            x: Motion::Still(from.x),
+            y: Motion::Glide {
+                from: from.y,
+                speed: speed_y,
+            },
+            momentum: true,
+        },
+    );
 }
 
 // The keyboard.
@@ -4396,6 +4658,87 @@ mod tests {
         let mut rested = Some(0.0);
         assert!(!commit_due(5000.0, 4900.0, false, true, &mut rested));
         assert_eq!(rested, None);
+    }
+
+    #[test]
+    fn commit_retry_sleeps_to_commit_at_without_polling() {
+        // Sleeps directly to `commit_at` while the deadline is ahead.
+        assert_eq!(commit_retry_ms(100.0, 240.0), 140);
+        assert_eq!(commit_retry_ms(199.4, 240.0), 41);
+        // Once `commit_at` has passed (waiting for idle or link_busy), rechecks at 32 ms.
+        assert_eq!(commit_retry_ms(240.0, 240.0), 32);
+        assert_eq!(commit_retry_ms(239.5, 240.0), 32);
+
+        // Simulate a 1 s stream updating `commit_at = t + 140` every 50 ms
+        // (20 non-animated `scrollTo` updates) and every 80 ms (13 updates):
+        // sleeping to `commit_at` fires far fewer timers than 32 ms polling.
+        for interval in [50u64, 80u64] {
+            let run = |retry: fn(f64, f64) -> u64| -> usize {
+                let mut next_fire = COMMIT_MS as f64;
+                let mut fires = 0usize;
+                let mut last_move = 0.0;
+                let mut t = 0.0;
+                while t <= 1200.0 {
+                    if t < 1000.0 && (t as u64).is_multiple_of(interval) {
+                        last_move = t;
+                    }
+                    if t >= next_fire {
+                        fires += 1;
+                        let commit_at = last_move + COMMIT_MS as f64;
+                        if commit_at - t <= 1.0 {
+                            break;
+                        }
+                        next_fire = t + retry(t, commit_at) as f64;
+                    }
+                    t += 1.0;
+                }
+                fires
+            };
+            let before = run(|_, _| 32);
+            let after = run(commit_retry_ms);
+            eprintln!("stream {interval}ms: commit timer fires {before} -> {after}");
+            assert!(
+                after * 2 < before,
+                "expected >2x fewer commit timer wakes at {interval}ms interval: {before} -> {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_wake_skips_display_link_when_resting() {
+        // Indicator off or no thumb: neither display link nor hold timer.
+        assert_eq!(
+            idle_wake_action(&Phase::Idle, false, false, false, true, false, 0.0),
+            IdleWake::None
+        );
+        // Unmapped view: no hold timer.
+        assert_eq!(
+            idle_wake_action(&Phase::Idle, false, false, false, false, true, 0.0),
+            IdleWake::None
+        );
+        // Visible indicator in hold window: direct hold timer, no display link.
+        assert_eq!(
+            idle_wake_action(&Phase::Idle, false, false, false, true, true, 0.0),
+            IdleWake::Hold(indicator_hold_left(0.0).unwrap())
+        );
+        // Expired hold: wake display link to fade out.
+        assert_eq!(
+            idle_wake_action(&Phase::Idle, false, false, false, true, true, 900.0),
+            IdleWake::Tick
+        );
+        // Out-of-rest offset (even unmapped), spinner, or resampling still wakes.
+        assert_eq!(
+            idle_wake_action(&Phase::Idle, false, false, true, false, false, 0.0),
+            IdleWake::Tick
+        );
+        assert_eq!(
+            idle_wake_action(&Phase::Idle, false, true, false, true, false, 0.0),
+            IdleWake::Tick
+        );
+        assert_eq!(
+            idle_wake_action(&Phase::Idle, true, false, false, true, false, 0.0),
+            IdleWake::Tick
+        );
     }
 
     /// A keyboard scroll keeps the view busy while it moves; then only its

@@ -1,7 +1,7 @@
 ---
 title: Sandbox and Capabilities
 description: The limits every NSH app runs under (memory, time, nodes), the language hardening of release builds, and capabilities declared in nsh.json and granted by host apps.
-order: 21
+order: 60
 group: delivery
 ---
 
@@ -48,8 +48,8 @@ An embedded app has these limits:
 (including the rendering it causes), bind one list row, run one timer, run one frame's `requestAnimationFrame`
 callbacks, drain the microtask queue. A long-running app never accumulates time toward a limit; only a single call
 that does not return in time is interrupted. Calls nested inside another share the outer call's budget.
-A call is charged the time it runs: its thread's CPU time on Linux, Android, macOS and iOS, monotonic time on
-Windows and the web. Time the system keeps the app frozen or suspended in the background, or waiting for a CPU, is not
+A call is charged the time it runs: its thread's CPU time on Linux, Android, macOS, iOS and Windows, and monotonic
+time on the web. Time the system keeps the app frozen or suspended in the background, or waiting for a CPU, is not
 the call's.
 
 An interrupted call ends with an exception that no `catch` can swallow, and the error is reported with the budget it
@@ -392,7 +392,7 @@ if (host.available()) {
 | Remote image, video source, web view source or `html` | Nothing is shown, and the element's `onError` reports it with `code` `"ERR_ACCESS_DENIED"`. A web view's navigation to a host not granted is cancelled and reported the same way. |
 | Status bar change, canvas image | Nothing changes or is drawn; the refusal is logged. |
 | Clipboard | Every function of `Clipboard` rejects with `ERR_ACCESS_DENIED`, `permission` `"clipboard"` and `resource` `""`; the system clipboard is never touched. |
-| Picker | `pickImages`, `pickFiles` and `pickFolder` show nothing and reject with `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`. |
+| Picker & FileDialog | `Picker.pickImages`, `Picker.pickFiles`, and `nsh/desktop`'s `FileDialog` methods show nothing and reject with `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`. |
 | Share | `Share.available()` resolves `false` and `Share.show` shows nothing and rejects with `ERR_ACCESS_DENIED`, `permission` `"share"` and `resource` `""`. |
 | Speech | `Speech.start` throws `ERR_ACCESS_DENIED`, `permission` `"speech"` and `resource` `""`; the microphone stays off. |
 | Sound | `Sound.load` rejects and `new AudioPlayer` throws `ERR_ACCESS_DENIED`, `permission` `"audio"` and `resource` the source; nothing is read or played. |

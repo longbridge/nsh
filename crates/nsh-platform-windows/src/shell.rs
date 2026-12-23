@@ -70,6 +70,8 @@ pub(crate) struct Attrs {
     pub(crate) transparent: bool,
     pub(crate) backdrop: Backdrop,
     pub(crate) shadow: bool,
+    /// It shows in screen captures and recordings.
+    pub(crate) capture: bool,
     pub(crate) progress: Option<WindowProgress>,
 }
 
@@ -99,6 +101,7 @@ impl Default for Attrs {
             transparent: false,
             backdrop: Backdrop::None,
             shadow: true,
+            capture: true,
             progress: None,
         };
         attrs.merge(&WindowAttributes::for_kind(WindowKind::Normal));
@@ -144,6 +147,7 @@ impl Attrs {
             transparent,
             backdrop,
             shadow,
+            capture,
             progress
         );
         if let Some(pointer) = diff.pointer_events {
@@ -223,7 +227,8 @@ pub(crate) fn styles(kind: WindowKind, attrs: &Attrs, owned: bool) -> (u32, u32)
     };
     if attrs.resizable {
         style |= WS_THICKFRAME.0;
-    } else if attrs.frameless()
+    }
+    if attrs.frameless()
         && attrs.shadow
         && !attrs.transparent
         && matches!(
@@ -235,8 +240,14 @@ pub(crate) fn styles(kind: WindowKind, attrs: &Attrs, owned: bool) -> (u32, u32)
         // corners or border. `WS_CAPTION` (not `WS_THICKFRAME`, which
         // would let Snap resize it) keeps them; `WM_NCCALCSIZE` still
         // makes the whole window client area, and the hit test and
-        // `SC_SIZE` keep it from being resized.
+        // `SC_SIZE` keep it from being resized. Windows also animates
+        // only a captioned window as it is maximized, restored and
+        // minimized: a normal one is an overlapped window then, as one
+        // with a hidden title bar.
         style |= WS_CAPTION.0;
+        if kind == WindowKind::Normal {
+            style &= !WS_POPUP.0;
+        }
     }
     if attrs.minimizable {
         style |= WS_MINIMIZEBOX.0;
@@ -572,6 +583,10 @@ pub(crate) struct Shell {
     /// The material is the zoomed one's ([`set_material`]): square
     /// corners, no border over the screen's edges.
     pub(crate) zoomed_material: Cell<bool>,
+    /// The system backdrop was set while the window was hidden: DWM keeps
+    /// an opaque fallback for it until it is set again on the shown window
+    /// ([`shown`]).
+    pub(crate) backdrop_hidden: Cell<bool>,
 }
 
 impl Shell {
@@ -592,6 +607,7 @@ impl Shell {
             closing: Cell::new(false),
             title_bar: Cell::new(None),
             zoomed_material: Cell::new(false),
+            backdrop_hidden: Cell::new(false),
         }
     }
 
@@ -657,6 +673,29 @@ pub(crate) fn shown(hwnd: HWND) {
     let attrs = shell.attrs();
     if attrs.progress.is_some() {
         set_progress(hwnd, attrs.progress);
+    }
+    if shell.backdrop_hidden.replace(false) && system_backdrop(attrs.backdrop) != Backdrop::None {
+        // A backdrop set (or tinted dark) on the hidden window shows as
+        // DWM's opaque gray fallback: the frame and backdrop set again on
+        // the shown window bring the live material (#6706).
+        crate::window::frame_changed(hwnd);
+        refresh_backdrop(hwnd);
+    }
+}
+
+/// Leaves `hwnd` out of screen captures and recordings (`capture: false`)
+/// or puts it back: `WDA_EXCLUDEFROMCAPTURE`, which Windows 10 2004 and
+/// later have; on earlier versions the call fails and the window still
+/// shows in captures.
+fn set_capture(hwnd: HWND, capture: bool) {
+    let affinity = if capture {
+        WDA_NONE
+    } else {
+        WDA_EXCLUDEFROMCAPTURE
+    };
+    // SAFETY: a plain call on a live top-level window of this process.
+    if let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd, affinity) } {
+        log::debug!("window: `capture: {capture}` is not supported here: {e}");
     }
 }
 
@@ -731,12 +770,7 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
         }
     }
     let backdrop = system_backdrop(after.backdrop);
-    if changed(&|b| {
-        system_backdrop(b.backdrop) != backdrop
-            || b.shadow != after.shadow
-            || b.frameless() != after.frameless()
-    }) && (before.is_some() || backdrop != Backdrop::None || after.frameless())
-    {
+    if material_changed(before.as_ref(), &after) {
         set_material(hwnd, &after);
         // The background a composed window clears to follows its backdrop
         // ([`crate::surface::Surface::transparent`]).
@@ -753,6 +787,9 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
     }
     if changed(&|b| b.closable != after.closable) {
         set_closable(hwnd, after.closable);
+    }
+    if changed(&|b| b.capture != after.capture) && (before.is_some() || !after.capture) {
+        set_capture(hwnd, after.capture);
     }
     if changed(&|b| b.closable != after.closable || b.minimizable != after.minimizable) {
         crate::window::invalidate(hwnd);
@@ -912,6 +949,18 @@ fn bare_when_zoomed(attrs: &Attrs) -> bool {
         || (attrs.hidden_title_bar() && system_backdrop(attrs.backdrop) != Backdrop::None)
 }
 
+/// Whether [`set_material`] runs: at open always, so a window with no
+/// backdrop gets `DWMSBT_NONE` rather than the system's `AUTO`, which
+/// tints a native title bar with the wallpaper (#7085); later only when
+/// the backdrop, shadow or frame changed.
+fn material_changed(before: Option<&Attrs>, after: &Attrs) -> bool {
+    before.is_none_or(|b| {
+        system_backdrop(b.backdrop) != system_backdrop(after.backdrop)
+            || b.shadow != after.shadow
+            || b.frameless() != after.frameless()
+    })
+}
+
 /// The system backdrop (Windows 11 22H2's Mica and Acrylic; nothing
 /// before), the shadow of a frameless window and its corners.
 fn set_material(hwnd: HWND, attrs: &Attrs) {
@@ -956,6 +1005,7 @@ fn set_material(hwnd: HWND, attrs: &Attrs) {
     let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
     if let Some(shell) = crate::window::shell(hwnd) {
         shell.zoomed_material.set(zoomed);
+        mark_hidden_backdrop(&shell, hwnd);
     }
 }
 
@@ -995,6 +1045,7 @@ fn refresh_backdrop(hwnd: HWND) {
     let Some(shell) = crate::window::shell(hwnd) else {
         return;
     };
+    mark_hidden_backdrop(&shell, hwnd);
     for kind in backdrop_refresh(system_backdrop(shell.attrs().backdrop)) {
         // SAFETY: an i32-sized attribute value; fails quietly where the
         // system lacks it.
@@ -1007,6 +1058,22 @@ fn refresh_backdrop(hwnd: HWND) {
             )
         };
     }
+}
+
+/// Notes a system backdrop set on hidden window `hwnd`, for [`shown`].
+fn mark_hidden_backdrop(shell: &Shell, hwnd: HWND) {
+    // SAFETY: a plain query on a live window.
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    shell.backdrop_hidden.set(backdrop_needs_show(
+        system_backdrop(shell.attrs().backdrop),
+        visible,
+    ));
+}
+
+/// Whether a system backdrop `backdrop` set while the window is (or is
+/// not) `visible` has to be set again once it is shown.
+fn backdrop_needs_show(backdrop: Backdrop, visible: bool) -> bool {
+    !visible && backdrop != Backdrop::None
 }
 
 /// The `DWMWA_SYSTEMBACKDROP_TYPE` values that set system backdrop
@@ -1156,6 +1223,10 @@ fn request_attention(hwnd: HWND, critical: bool) {
         uCount: if critical { 0 } else { 3 },
         dwTimeout: 0,
     };
+    // A headless app has no taskbar button to flash.
+    if crate::headless::is_enabled() {
+        return;
+    }
     // SAFETY: a valid structure for a live window.
     let _ = unsafe { FlashWindowEx(&info) };
 }
@@ -1168,6 +1239,30 @@ mod tests {
     };
 
     use super::*;
+
+    /// `capture: false` leaves the window out of screen captures
+    /// (`WDA_EXCLUDEFROMCAPTURE`) and `true` puts it back (#7141).
+    #[test]
+    fn capture_sets_the_display_affinity() {
+        let surface = Surface::new(Default::default());
+        let hwnd = crate::window::create(&surface, "NSH #7141", (240, 160), None, false).unwrap();
+        let affinity = || {
+            let mut value = 0u32;
+            // SAFETY: a plain query on the test's own window.
+            unsafe { GetWindowDisplayAffinity(hwnd, &mut value) }.unwrap();
+            value
+        };
+        let mut diff = WindowAttributes::default();
+        diff.capture = Some(false);
+        apply(&surface, hwnd, &diff);
+        assert!(!crate::window::shell(hwnd).unwrap().attrs().capture);
+        assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE.0);
+        diff.capture = Some(true);
+        apply(&surface, hwnd, &diff);
+        assert_eq!(affinity(), WDA_NONE.0);
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
 
     /// A frameless window that cannot be resized keeps DWM's shadow,
     /// corners and border (#6329): a frame style, yet all client area and
@@ -1293,6 +1388,20 @@ mod tests {
     }
 
     #[test]
+    fn a_frameless_normal_window_keeps_its_caption_for_the_animations() {
+        let mut attrs = Attrs::of_kind(WindowKind::Normal);
+        attrs.frame = WindowFrameStyle::None;
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_eq!(style & WS_CAPTION.0, WS_CAPTION.0);
+        assert_eq!(style & WS_POPUP.0, 0);
+
+        attrs.transparent = true;
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_ne!(style & WS_POPUP.0, 0, "see-through: no caption");
+        assert_eq!(style & WS_CAPTION.0, 0);
+    }
+
+    #[test]
     fn attributes_change_the_styles() {
         let mut attrs = Attrs::of_kind(WindowKind::Normal);
         let mut diff = WindowAttributes::default();
@@ -1370,6 +1479,20 @@ mod tests {
     }
 
     #[test]
+    fn the_material_is_applied_at_open_even_with_no_backdrop() {
+        let attrs = Attrs::of_kind(WindowKind::Normal);
+        assert_eq!(attrs.backdrop, Backdrop::None);
+        assert!(material_changed(None, &attrs), "#7085: DWMSBT_NONE at open");
+        assert!(!material_changed(Some(&attrs), &attrs));
+        let mut mica = attrs;
+        mica.backdrop = Backdrop::Window;
+        assert_eq!(
+            material_changed(Some(&attrs), &mica),
+            system_backdrop(Backdrop::Window) != Backdrop::None
+        );
+    }
+
+    #[test]
     fn a_hidden_title_bar_over_a_backdrop_goes_bare_when_zoomed() {
         let mut attrs = Attrs::of_kind(WindowKind::Normal);
         assert!(!bare_when_zoomed(&attrs), "the system's title bar");
@@ -1396,6 +1519,16 @@ mod tests {
                 [backdrop_type(Backdrop::None), backdrop_type(backdrop)]
             );
         }
+    }
+
+    #[test]
+    fn a_backdrop_set_while_hidden_is_set_again_when_shown() {
+        // #6706: a dark popover opened hidden showed DWM's opaque fallback.
+        for backdrop in [Backdrop::Window, Backdrop::Sidebar, Backdrop::Popover] {
+            assert!(backdrop_needs_show(backdrop, false));
+            assert!(!backdrop_needs_show(backdrop, true));
+        }
+        assert!(!backdrop_needs_show(Backdrop::None, false));
     }
 
     #[test]

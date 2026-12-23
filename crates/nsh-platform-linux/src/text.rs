@@ -85,39 +85,6 @@ fn from_pango(units: i32) -> f32 {
 unsafe extern "C" {
     fn hb_ot_metrics_get_position(font: *mut c_void, tag: u32, position: *mut i32) -> i32;
     fn hb_font_get_scale(font: *mut c_void, x: *mut i32, y: *mut i32);
-    fn hb_font_get_nominal_glyph(font: *mut c_void, unicode: u32, glyph: *mut u32) -> i32;
-    fn hb_font_get_glyph_extents(font: *mut c_void, glyph: u32, extents: *mut [i32; 4]) -> i32;
-}
-
-/// How far the ink of `g j p q y` in `font` at `size` points reaches below
-/// the baseline (0 when it has none of them, as an emoji font).
-fn latin_descender(font: &pango::Font, size: f32) -> f32 {
-    // SAFETY: as in `cap_and_x_height`.
-    let hb = unsafe { pango::ffi::pango_font_get_hb_font(font.to_glib_none().0) } as *mut c_void;
-    if hb.is_null() {
-        return 0.0;
-    }
-    let (mut sx, mut sy) = (0, 0);
-    // SAFETY: `hb` is a valid `hb_font_t`; both out pointers are locals.
-    unsafe { hb_font_get_scale(hb, &mut sx, &mut sy) };
-    if sy == 0 {
-        return 0.0;
-    }
-    let mut deepest = 0;
-    for c in ['g', 'j', 'p', 'q', 'y'] {
-        let mut glyph = 0;
-        // x bearing, y bearing (top, y-up), width, height (negative).
-        let mut extents = [0; 4];
-        // SAFETY: as above; the out pointers are locals.
-        let found = unsafe {
-            hb_font_get_nominal_glyph(hb, c as u32, &mut glyph) != 0
-                && hb_font_get_glyph_extents(hb, glyph, &mut extents) != 0
-        };
-        if found {
-            deepest = deepest.max(-(extents[1] + extents[3]));
-        }
-    }
-    deepest as f32 / sy as f32 * size
 }
 
 /// The cap height and x height (points) of `font` at `size` points, from
@@ -851,6 +818,8 @@ pub(crate) struct FontRendering {
     pub(crate) antialias: pangocairo::cairo::Antialias,
     /// Hinted metrics with whole-pixel glyph positions (in layout too).
     pub(crate) hint_metrics: bool,
+    /// Whether these choices came from `gtk-font-rendering=manual`.
+    pub(crate) manual: bool,
 }
 
 impl Default for FontRendering {
@@ -861,8 +830,53 @@ impl Default for FontRendering {
             hint_style: pangocairo::cairo::HintStyle::Slight,
             antialias: pangocairo::cairo::Antialias::Gray,
             hint_metrics: false,
+            manual: false,
         }
     }
+}
+
+/// Whether OpenType CFF fonts should be drawn unhinted to avoid FreeType's
+/// Adobe CFF stem hinter pushing horizontal strokes outside the unhinted
+/// `ink_rect` used by GTK 4's GPU glyph atlas (#7295). Only applies under
+/// NSH's automatic defaults when metrics are unhinted.
+fn should_unhint_cff_draw(rendering: FontRendering) -> bool {
+    !rendering.manual
+        && !rendering.hint_metrics
+        && rendering.hint_style != pangocairo::cairo::HintStyle::None
+}
+
+/// Returns `true` when an SFNT or TTC header declares OpenType CFF outlines
+/// (`OTTO`). Reads at most 20 bytes.
+fn is_cff_sfnt<R: std::io::Read + std::io::Seek>(mut r: R) -> bool {
+    use std::io::SeekFrom;
+    let mut magic = [0u8; 4];
+    if r.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    if &magic == b"OTTO" {
+        return true;
+    }
+    if &magic != b"ttcf" {
+        return false;
+    }
+    let mut header = [0u8; 12];
+    if r.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let num_fonts = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    if num_fonts == 0 {
+        return false;
+    }
+    let off0 = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    if r.seek(SeekFrom::Start(u64::from(off0))).is_err() {
+        return false;
+    }
+    let mut face_magic = [0u8; 4];
+    r.read_exact(&mut face_magic).is_ok() && &face_magic == b"OTTO"
+}
+
+fn is_cff_font_file(path: &str) -> bool {
+    std::fs::File::open(path).is_ok_and(is_cff_sfnt)
 }
 
 static FONT_RENDERING: Mutex<Option<FontRendering>> = Mutex::new(None);
@@ -896,6 +910,7 @@ fn font_rendering_from(settings: &gtk::Settings) -> FontRendering {
     if !manual {
         return rendering;
     }
+    rendering.manual = true;
     if settings.property::<i32>("gtk-xft-hinting") == 0 {
         rendering.hint_style = HintStyle::None;
     } else if let Some(style) = settings.property::<Option<String>>("gtk-xft-hintstyle") {
@@ -1064,16 +1079,13 @@ impl PangoTextEngine {
         let info = Arc::new(FontInfo {
             desc: desc.into(),
             size,
-            // Below the font's descenders (`TextDecoration::underline_top`).
-            underline: (
-                -nsh_core::TextDecoration::underline_top(
-                    Points(-from_pango(metrics.underline_position())),
-                    Points(from_pango(metrics.underline_thickness())),
-                    Points(latin_descender(font, size)),
-                )
-                .0,
-                from_pango(metrics.underline_thickness()),
-            ),
+            // Where the browser puts it (`TextDecoration::auto_underline`),
+            // its top y up from the baseline: descenders crossing the line
+            // are skipped where it is drawn (`decorate`).
+            underline: {
+                let (top, thickness) = nsh_core::TextDecoration::auto_underline(size, None);
+                (-top, thickness)
+            },
             strikethrough: (
                 from_pango(metrics.strikethrough_position()),
                 from_pango(metrics.strikethrough_thickness()),
@@ -2436,11 +2448,30 @@ fn font_file(data: &[u8]) -> std::io::Result<PathBuf> {
 /// Fonts of the main thread, loaded from GTK's font map.
 struct MainFonts {
     context: pango::Context,
+    /// Unhinted context on the same font map for drawing OpenType CFF fonts
+    /// under automatic unhinted metrics ([`should_unhint_cff_draw`]).
+    unhinted_context: Option<pango::Context>,
     fonts: FxHashMap<Arc<str>, Option<pango::Font>>,
     /// A context per font file, see [`single_file_font_map`].
     files_contexts: FxHashMap<Box<str>, Option<pango::Context>>,
+    /// Cached CFF header checks keyed by font file path.
+    cff_files: FxHashMap<Box<str>, bool>,
     /// How many of [`FONT_FILES`] were added to the font map.
     files: usize,
+}
+
+impl MainFonts {
+    fn is_cff(&mut self, path: &str) -> bool {
+        if let Some(&cached) = self.cff_files.get(path) {
+            return cached;
+        }
+        let cff = is_cff_font_file(path);
+        if self.cff_files.len() >= 256 {
+            self.cff_files.clear();
+        }
+        self.cff_files.insert(path.into(), cff);
+        cff
+    }
 }
 
 thread_local! {
@@ -2458,11 +2489,27 @@ fn should_use_single_file_map(expected_file: &str, resolved_file: Option<&str>) 
 /// The main thread's font for a description the engine laid text out with.
 fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
     MAIN_FONTS.with_borrow_mut(|fonts| {
-        let fonts = fonts.get_or_insert_with(|| MainFonts {
-            context: context(&pangocairo::FontMap::default(), font_rendering(), true),
-            fonts: FxHashMap::default(),
-            files_contexts: FxHashMap::default(),
-            files: 0,
+        let fonts = fonts.get_or_insert_with(|| {
+            let rendering = font_rendering();
+            let map = pangocairo::FontMap::default();
+            let unhinted_context = should_unhint_cff_draw(rendering).then(|| {
+                context(
+                    &map,
+                    FontRendering {
+                        hint_style: pangocairo::cairo::HintStyle::None,
+                        ..rendering
+                    },
+                    true,
+                )
+            });
+            MainFonts {
+                context: context(&map, rendering, true),
+                unhinted_context,
+                fonts: FxHashMap::default(),
+                files_contexts: FxHashMap::default(),
+                cff_files: FxHashMap::default(),
+                files: 0,
+            }
         });
         if let Some(font) = fonts.fonts.get(desc) {
             return font.clone();
@@ -2476,6 +2523,9 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
             }
             fonts.files = files.len();
             fonts.context.changed();
+            if let Some(unhinted) = &fonts.unhinted_context {
+                unhinted.changed();
+            }
         }
         drop(files);
         let (description, file) = desc.split_once('\n').unwrap_or((desc, ""));
@@ -2484,19 +2534,42 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
             .context
             .font_map()
             .and_then(|map| map.load_font(&fonts.context, &description));
-        let font = if should_use_single_file_map(
-            file,
-            default_font.as_ref().and_then(font_file_of).as_deref(),
-        ) {
+        let resolved_file = default_font.as_ref().and_then(font_file_of);
+        let use_single_file = should_use_single_file_map(file, resolved_file.as_deref());
+        let effective_file = if use_single_file {
+            file
+        } else {
+            resolved_file.as_deref().unwrap_or("")
+        };
+        let use_unhinted = fonts.unhinted_context.is_some()
+            && !effective_file.is_empty()
+            && fonts.is_cff(effective_file);
+        let font = if use_single_file {
             if fonts.files_contexts.len() >= 64 {
                 fonts.files_contexts.clear();
             }
+            let rendering = font_rendering();
+            let effective_rendering = if use_unhinted {
+                FontRendering {
+                    hint_style: pangocairo::cairo::HintStyle::None,
+                    ..rendering
+                }
+            } else {
+                rendering
+            };
             let file_context = fonts.files_contexts.entry(file.into()).or_insert_with(|| {
-                single_file_font_map(file).map(|map| context(&map, font_rendering(), true))
+                single_file_font_map(file).map(|map| context(&map, effective_rendering, true))
             });
             file_context
                 .as_ref()
                 .and_then(|c| c.font_map()?.load_font(c, &description))
+                .or(default_font)
+        } else if use_unhinted {
+            fonts
+                .unhinted_context
+                .as_ref()
+                .and_then(|c| c.font_map()?.load_font(c, &description))
+                .filter(|f| font_file_of(f).as_deref() == Some(effective_file))
                 .or(default_font)
         } else {
             default_font
@@ -2522,6 +2595,9 @@ pub(crate) struct DrawnText {
     pub(crate) layout: TextLayout,
     /// The render node, built on first draw.
     node: OnceCell<Option<gsk::RenderNode>>,
+    /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`,
+    /// built on first draw.
+    mask: OnceCell<Option<gsk::RenderNode>>,
     /// Selection geometry reused across redraws, including selectable views.
     selection_rects: RefCell<Vec<Bounds<Points>>>,
     /// The selection of selectable text, kept across new content.
@@ -2559,6 +2635,7 @@ pub(crate) fn set(
         content,
         layout: layout.clone(),
         node: OnceCell::new(),
+        mask: OnceCell::new(),
         selection_rects: RefCell::new(Vec::new()),
         selection,
     });
@@ -2577,10 +2654,12 @@ pub(crate) fn selectable(state: &ViewState) -> bool {
 
 /// Draws a text view's text.
 /// How far below the bottom of its frame a text's underlines may reach
-/// (points; 0 without underlines): an underline is moved below the
-/// descenders, under the line's own descent, and its view widens the clip
-/// and damage of its content by this much, as a browser draws decorations
-/// outside the box (`overflow: hidden` still cuts them).
+/// (points; 0 without underlines), at most: a font's underline, an
+/// `underlineOffset` or a thick `decorationThickness` can pass the line's
+/// descent, and its view widens the clip and damage of its content by
+/// this much, as a browser draws decorations outside the box
+/// (`overflow: hidden` still cuts them). Counted from the baseline, more
+/// than it can pass the frame by.
 pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
     let Some(drawn) = &state.text else { return 0.0 };
     let underlined = || {
@@ -2610,6 +2689,35 @@ pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
         let offset = s.style.underline_offset.map_or(font, |o| o.0);
         most.max(offset.max(0.0) + thickness)
     })
+}
+
+/// Paints the view's background (`paint`) inside its text's glyphs only,
+/// as CSS `background-clip: text` does.
+pub(crate) fn draw_clipped_background(
+    snapshot: &gtk::Snapshot,
+    state: &ViewState,
+    paint: impl FnOnce(&gtk::Snapshot),
+) {
+    let Some(drawn) = &state.text else { return };
+    let mask = drawn.mask.get_or_init(|| {
+        let layout = drawn.layout.downcast::<LinuxLayout>()?;
+        // The glyphs' coverage, whatever their color: the usual
+        // `color: transparent` would leave nothing of them.
+        let mut text = (*drawn.text).clone();
+        text.shadow = None;
+        for span in &mut text.spans {
+            span.style.color = nsh_core::Color(0x000000ff);
+        }
+        build(&text, layout, drawn.content)
+    });
+    if let Some(mask) = mask {
+        // The mask first, then what it masks.
+        snapshot.push_mask(gsk::MaskMode::Alpha);
+        snapshot.append_node(mask);
+        snapshot.pop();
+        paint(snapshot);
+        snapshot.pop();
+    }
 }
 
 pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
@@ -2796,6 +2904,12 @@ fn build(
                     x,
                     width,
                     baseline,
+                    ink: Some(UnderInk {
+                        font: font.clone(),
+                        size: run.font.size,
+                        glyphs,
+                        x,
+                    }),
                 });
             }
             x += width;
@@ -2852,6 +2966,114 @@ struct DecorationPiece<'a> {
     x: f32,
     width: f32,
     baseline: f32,
+    /// The glyphs drawn over its underline, which a solid one skips.
+    ink: Option<UnderInk<'a>>,
+}
+
+/// Glyphs an underline runs under: a stretch of a run in `font` (the main
+/// thread's, as drawn), left to right from `x`.
+struct UnderInk<'a> {
+    font: pango::Font,
+    /// Em size (points), for the clearance.
+    size: f32,
+    glyphs: &'a [Glyph],
+    x: f32,
+}
+
+/// Font, glyph, band top and bottom (bits).
+type InkKey = (pango::Font, u32, u32, u32);
+
+thread_local! {
+    /// Where each glyph's ink crosses an underline band, from its origin:
+    /// outlines are only taken once per glyph, not every frame. Bounded:
+    /// animated font sizes make new fonts every frame.
+    static INK: RefCell<FxHashMap<InkKey, Option<(f32, f32)>>> =
+        RefCell::new(FxHashMap::default());
+    /// A context to take glyph outlines on (never drawn).
+    static OUTLINES: Option<pangocairo::cairo::Context> =
+        pangocairo::cairo::ImageSurface::create(pangocairo::cairo::Format::A8, 1, 1)
+            .ok()
+            .and_then(|surface| pangocairo::cairo::Context::new(&surface).ok());
+}
+
+impl UnderInk<'_> {
+    /// Where the glyphs' ink crosses a line `top` below the baseline and
+    /// `thickness` thick, widened by the clearance (`nsh_core::SkipInk`):
+    /// the gaps to leave in it, in no order.
+    fn gaps(&self, top: f32, thickness: f32) -> Vec<(f32, f32)> {
+        let band = nsh_core::SkipInk::band(top, thickness, self.size);
+        let mut gaps = Vec::new();
+        let mut pen = self.x;
+        for g in self.glyphs {
+            let origin = pen + from_pango(g.x_offset);
+            pen += from_pango(g.width);
+            if g.id & GLYPH_UNKNOWN_FLAG != 0 || g.id == GLYPH_EMPTY {
+                // Hex boxes and invisible characters: no descenders.
+                continue;
+            }
+            // CJK glyphs are drawn over (`SkipInk::draws_over`).
+            if nsh_core::SkipInk::draws_over(from_pango(g.width), self.size) {
+                continue;
+            }
+            let key = (
+                self.font.clone(),
+                g.id,
+                band.top.to_bits(),
+                band.bottom.to_bits(),
+            );
+            let span = INK.with_borrow_mut(|cache| {
+                if let Some(&span) = cache.get(&key) {
+                    return span;
+                }
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+                let span = glyph_band(&self.font, g.id, &band);
+                cache.insert(key, span);
+                span
+            });
+            band.push(&mut gaps, span.map(|(l, r)| (origin + l, origin + r)));
+        }
+        gaps
+    }
+}
+
+/// The left and right edges (from its origin) of where `glyph`'s outline
+/// in `font` crosses `band`: cairo's outline, flattened to lines, each
+/// line's stretch inside the band (`SkipInk::segment`). A bitmap glyph
+/// (color emoji) has no outline and crosses nothing; a glyph's vertical
+/// offset (rare: marks) is not followed.
+fn glyph_band(font: &pango::Font, glyph: u32, band: &nsh_core::SkipInk) -> Option<(f32, f32)> {
+    use pangocairo::{cairo::PathSegment, prelude::PangoCairoFontExt};
+    let scaled = font.dynamic_cast_ref::<pangocairo::Font>()?.scaled_font()?;
+    OUTLINES.with(|cr| {
+        let cr = cr.as_ref()?;
+        cr.new_path();
+        cr.set_scaled_font(&scaled);
+        cr.glyph_path(&[pangocairo::cairo::Glyph::new(glyph.into(), 0.0, 0.0)]);
+        let path = cr.copy_path_flat().ok()?;
+        cr.new_path();
+        let mut span: Option<(f32, f32)> = None;
+        let (mut start, mut at) = ((0.0, 0.0), (0.0, 0.0));
+        for segment in path.iter() {
+            let to = match segment {
+                PathSegment::MoveTo((x, y)) => {
+                    start = (x as f32, y as f32);
+                    at = start;
+                    continue;
+                }
+                PathSegment::LineTo((x, y)) => (x as f32, y as f32),
+                PathSegment::ClosePath => start,
+                // Flattened paths have no curves.
+                PathSegment::CurveTo(..) => continue,
+            };
+            if let Some((l, r)) = band.segment(at.0, at.1, to.0, to.1) {
+                span = Some(span.map_or((l, r), |(a, b)| (a.min(l), b.max(r))));
+            }
+            at = to;
+        }
+        span
+    })
 }
 
 /// Draws the underline / strikethrough of `piece`, part of a line `extent`
@@ -2860,6 +3082,11 @@ struct DecorationPiece<'a> {
 /// Thicknesses, gaps and offsets are whole device pixels (at least one):
 /// a font's sub-pixel underline would otherwise blur the two lines of
 /// `double` into one, and dots and waves into a smudge.
+///
+/// A solid underline sits where the browser puts it and breaks where the
+/// ink of the glyphs drawn over it crosses it, as CoreText and browsers
+/// draw one (`text-decoration-skip-ink: auto`): the descenders of
+/// `g j p q y` stand in a gap instead of running through the line.
 fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32, f32)) {
     let &DecorationPiece {
         style,
@@ -2877,13 +3104,21 @@ fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32,
     let px = device_pixel();
     let pixels = |v: f32| (v / px).round().max(1.0) * px;
     let color = crate::decor::rgba(style.decoration_color.unwrap_or(style.color));
-    let line = |top: f32, thickness: f32| {
+    let line = |top: f32, thickness: f32, ink: Option<&UnderInk<'_>>| {
         let thickness = pixels(style.decoration_thickness.map_or(thickness, |t| t.0));
+        // The line's top below the baseline before rounding: the same on
+        // every line, so each glyph's ink is measured once.
+        let below = top - baseline;
         let top = (top / px).round() * px;
         let mid = top + thickness / 2.0;
         match style.decoration_style {
             DecorationStyle::Solid => {
-                snapshot.append_color(&color, &graphene::Rect::new(x, top, width, thickness));
+                let mut gaps = ink
+                    .map(|ink| ink.gaps(below, thickness))
+                    .unwrap_or_default();
+                for (l, r) in nsh_core::SkipInk::pieces(x, x + width, &mut gaps) {
+                    snapshot.append_color(&color, &graphene::Rect::new(l, top, r - l, thickness));
+                }
             }
             DecorationStyle::Double => {
                 // Two lines of the thickness, as far apart (as CSS),
@@ -2944,12 +3179,19 @@ fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32,
     if d.underline {
         let top = match style.underline_offset {
             Some(offset) => baseline + offset.0,
-            None => baseline - underline.0,
+            // A thickness of its own moves the browser's position
+            // (`TextDecoration::auto_underline`).
+            None => match style.decoration_thickness {
+                Some(t) => {
+                    baseline + nsh_core::TextDecoration::auto_underline(font.size, Some(t.0)).0
+                }
+                None => baseline - underline.0,
+            },
         };
-        line(top, underline.1);
+        line(top, underline.1, piece.ink.as_ref());
     }
     if d.line_through {
-        line(baseline - font.strikethrough.0, font.strikethrough.1);
+        line(baseline - font.strikethrough.0, font.strikethrough.1, None);
     }
 }
 
@@ -3213,6 +3455,27 @@ impl Selection {
         });
         root.add_controller(legacy.clone());
         self.outside.replace(Some((root, legacy.upcast())));
+    }
+}
+
+/// A JS responder at `responder` took the pointer: selectable text around
+/// it (a code block's scroll bar in a `TextView`) stops its drag and selects
+/// nothing, as the control drags instead.
+pub(crate) fn responder_granted(responder: &NshView) {
+    let mut current = Some(responder.clone());
+    while let Some(view) = current {
+        if let Some(s) = view_selection(&view) {
+            // Not dragging first: the reset's `drag-end` must not copy the
+            // partial selection to the primary selection.
+            s.dragging.set(false);
+            if let Some(drag) = s.controllers[1].downcast_ref::<gtk::Gesture>() {
+                drag.reset();
+            }
+            if s.range.get().is_some() {
+                select(&view, None);
+            }
+        }
+        current = view.parent_view();
     }
 }
 
@@ -4547,6 +4810,91 @@ mod tests {
         });
     }
 
+    /// `backgroundClip: "text"` paints the gradient inside the glyphs of a
+    /// transparent text, and nothing of the box around them.
+    #[test]
+    fn background_clip_text_fills_only_the_glyphs() {
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            let window = gtk::Window::new();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.surface().is_some()));
+            let view = NshView::new(1, nsh_core::ViewKind::Text);
+            window.set_child(Some(&view));
+            let style = ResolvedTextStyle {
+                font_size: Points(40.0),
+                color: nsh_core::Color(0),
+                ..ResolvedTextStyle::default()
+            };
+            let t = text(&[("MW", style)]);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            // Room around the text, which must stay clear.
+            let content = Bounds::new(nsh_core::geometry::point(Points(10.0), Points(10.0)), size);
+            set(&view, &Arc::new(t), &layout, content);
+            let (w, h) = (size.width.0 + 20.0, size.height.0 + 20.0);
+            let draw = |clip: bool| {
+                let mut s = nsh_core::Style::default();
+                s.set(
+                    "backgroundImage",
+                    nsh_core::StyleValue::Str("linear-gradient(#00ff00, #00ff00)"),
+                )
+                .unwrap();
+                if clip {
+                    s.set("backgroundClip", nsh_core::StyleValue::Str("text"))
+                        .unwrap();
+                }
+                {
+                    let mut state = view.state_mut();
+                    *state.style = s.view;
+                    state.frame = crate::gtk_test::frame(0.0, 0.0, w, h);
+                }
+                let snapshot = gtk::Snapshot::new();
+                view.draw(&snapshot);
+                let renderer = gsk::CairoRenderer::new().upcast::<gsk::Renderer>();
+                renderer.realize(window.surface().as_ref()).unwrap();
+                let bounds = gtk::graphene::Rect::new(0.0, 0.0, w.ceil(), h.ceil());
+                let texture = renderer.render_texture(snapshot.to_node().unwrap(), Some(&bounds));
+                renderer.unrealize();
+                let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
+                downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                let (bytes, stride) = downloader.download_bytes();
+                (
+                    bytes.to_vec(),
+                    stride,
+                    texture.width() as usize,
+                    texture.height() as usize,
+                )
+            };
+            // Unclipped, the gradient fills the whole box.
+            let (box_bytes, ..) = draw(false);
+            assert_eq!(&box_bytes[..4], &[0, 255, 0, 255]);
+            let (bytes, stride, tw, th) = draw(true);
+            let px = |x: usize, y: usize| &bytes[y * stride + x * 4..][..4];
+            // The box's corner, outside every glyph, is untouched.
+            assert_eq!(px(0, 0), &[0, 0, 0, 0]);
+            assert_eq!(px(tw - 1, th - 1), &[0, 0, 0, 0]);
+            let mut green = 0;
+            for y in 0..th {
+                for x in 0..tw {
+                    let [r, g, b, a] = <[u8; 4]>::try_from(px(x, y)).unwrap();
+                    // Only the gradient's color shows, at the glyphs' coverage.
+                    assert_eq!((r, b), (0, 0), "at {x},{y}");
+                    assert_eq!(g, a, "at {x},{y}");
+                    if a == 255 {
+                        green += 1;
+                    }
+                }
+            }
+            // Solid glyph insides take the gradient's color.
+            assert!(green > 50, "{green} glyph pixels");
+            // And far from all of the box.
+            assert!(green < tw * th / 2, "{green} of {}", tw * th);
+            window.destroy();
+        });
+    }
+
     /// Nothing of a hidden run is drawn: not its color emoji, its
     /// decorations or its shadow.
     #[test]
@@ -5386,6 +5734,7 @@ mod font_rendering_tests {
         let manual = FontRendering {
             hint_style: HintStyle::Full,
             hint_metrics: true,
+            manual: true,
             ..default
         };
         let layout = font_options(manual, false).unwrap();
@@ -5394,5 +5743,90 @@ mod font_rendering_tests {
         let font_map = pangocairo::FontMap::new();
         assert!(context(&font_map, manual, false).is_round_glyph_positions());
         assert!(!context(&font_map, default, false).is_round_glyph_positions());
+    }
+
+    #[test]
+    fn cff_unhinted_draw_gates_on_automatic_unhinted_metrics() {
+        let default = FontRendering::default();
+        assert!(should_unhint_cff_draw(default));
+        assert!(!should_unhint_cff_draw(FontRendering {
+            hint_metrics: true,
+            ..default
+        }));
+        assert!(!should_unhint_cff_draw(FontRendering {
+            hint_style: HintStyle::None,
+            ..default
+        }));
+        assert!(!should_unhint_cff_draw(FontRendering {
+            manual: true,
+            ..default
+        }));
+    }
+
+    #[test]
+    fn is_cff_sfnt_detects_otf_and_ttc_headers() {
+        use std::io::Cursor;
+
+        assert!(is_cff_sfnt(Cursor::new(b"OTTO\x00\x01\x00\x00")));
+        assert!(!is_cff_sfnt(Cursor::new(b"\x00\x01\x00\x00\x00\x0c")));
+        assert!(!is_cff_sfnt(Cursor::new(b"true\x00\x01\x00\x00")));
+        assert!(!is_cff_sfnt(Cursor::new(b"")));
+        assert!(!is_cff_sfnt(Cursor::new(b"OT")));
+
+        let make_ttc = |num_fonts: u32, face_magic: &[u8; 4]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"ttcf");
+            buf.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+            buf.extend_from_slice(&num_fonts.to_be_bytes());
+            buf.extend_from_slice(&16_u32.to_be_bytes());
+            buf.extend_from_slice(face_magic);
+            buf
+        };
+        assert!(is_cff_sfnt(Cursor::new(make_ttc(1, b"OTTO"))));
+        assert!(!is_cff_sfnt(Cursor::new(make_ttc(1, b"\x00\x01\x00\x00"))));
+        assert!(!is_cff_sfnt(Cursor::new(make_ttc(0, b"OTTO"))));
+        assert!(!is_cff_sfnt(Cursor::new(b"ttcf\x00\x01\x00\x00")));
+    }
+
+    #[test]
+    fn main_font_uses_unhinted_context_only_for_cff_faces() {
+        use pangocairo::prelude::PangoCairoFontExt;
+
+        let default = FontRendering::default();
+        assert!(should_unhint_cff_draw(default));
+        let map = pangocairo::FontMap::default();
+        let probe_ctx = context(&map, default, true);
+        let hint_style_of = |font: &pango::Font| {
+            let cairo_font = font
+                .clone()
+                .downcast::<pangocairo::Font>()
+                .expect("pangocairo font");
+            cairo_font
+                .scaled_font()
+                .unwrap()
+                .font_options()
+                .unwrap()
+                .hint_style()
+        };
+
+        let cff_desc = pango::FontDescription::from_string("Noto Sans CJK SC 13px");
+        if let Some(cff_probe) = map.load_font(&probe_ctx, &cff_desc)
+            && let Some(path) = font_file_of(&cff_probe)
+            && is_cff_font_file(&path)
+        {
+            let loaded = main_font(&Arc::<str>::from(format!("Noto Sans CJK SC 13px\n{path}")))
+                .expect("Noto Sans CJK SC loaded");
+            assert_eq!(hint_style_of(&loaded), HintStyle::None);
+        }
+
+        let ttf_desc = pango::FontDescription::from_string("DejaVu Sans 13px");
+        if let Some(ttf_probe) = map.load_font(&probe_ctx, &ttf_desc)
+            && let Some(path) = font_file_of(&ttf_probe)
+            && !is_cff_font_file(&path)
+        {
+            let loaded = main_font(&Arc::<str>::from(format!("DejaVu Sans 13px\n{path}")))
+                .expect("DejaVu Sans loaded");
+            assert_eq!(hint_style_of(&loaded), HintStyle::Slight);
+        }
     }
 }

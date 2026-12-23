@@ -8,6 +8,41 @@ API", "Use precise domain words" and "Callback and event wording" in `gpui-kit/w
 (cited below as *guides*). The table at the end lists the renames decided so far; until they land, the code still has
 the old names.
 
+## The shape comes first
+
+A good name does not save a shape with too many concepts. Before naming anything new, and in every review of a pull
+request that adds public API (TSX or Rust), check these in order (decided by the user, 2026-12-17). The same list
+applies in GPUI Kit.
+
+1. **Can it not be added?** When existing API does it at small cost, show the code instead. When a default can change
+   and nobody reasonably wants the old behavior, change the behavior instead of adding a switch. When something must
+   be added, extend what exists: a field on an existing event, then a new event, a new prop, a new type, a new
+   component, in that order.
+2. **Fewest concepts.** One need introduces at most one new name. A new type, a new prop and several values for one
+   need is over-design: go back to the need. A one-bit behavior never gets a mode enum (`xxxMode`, `xxxBehavior`,
+   `xxxStrategy`); an enum is for three or more values that will grow. "A string union, not a boolean" (*Shapes
+   that can grow*) only keeps a mode from becoming a negated boolean; it never makes a mode the right shape.
+3. **The sibling's vocabulary.** Use the words the component already has: a tree that reports `onAction` has no
+   "activation", and NSH says *press*, not click or tap. Look up how sibling components in NSH (TSX and Rust) and
+   GPUI Kit answer the same question and answer it the same way; consistency beats a local optimum.
+4. **One sentence.** The first sentence of its documentation says completely what it does. Needing "except" or "but
+   when" means the shape is wrong. Calling it takes a line or two whose effect a reader can guess without the docs.
+5. **References.** Name two or three mature projects' equivalents (AppKit / SwiftUI, React component libraries, GPUI
+   Kit, VS Code, ...) and why this shape follows or differs from them; with none, say why. `RichEditor` follows
+   ProseMirror and `Editor` Monaco (`rich-editor.md`, `editor.md`).
+
+The pull request's `## Public API` section answers these for each new item: its new names, the words it reuses, its
+one-sentence description, the sibling components it matches and its references. An issue may accept a use case; the
+shape is still judged here, and "it matches the shape proposed in the issue", passing tests or a green CI do not pass
+it. A shape problem is a blocking finding.
+
+Example: single-press opening in `Tree` was first proposed as `activationMode: TreeActivationMode`
+(`"doublePress" | "singlePress"`): a type, a prop and two values for one bit, a new word, and exceptions for folders,
+keys and double presses. It became `onItemPress({ id, clicks })`, one event that says the same as `DataTable`'s
+`onRowPress({ row, clicks })`: every press on an enabled row, with its click count; the app opens on a single press
+(`clicks < 2`) and keeps `onAction` for the double press. References: AppKit's `NSOutlineView` `action` /
+`doubleAction`, Ant Design's `Tree` `onClick`.
+
 ## Features as well as names
 
 GPUI Kit's components are long proven in its apps, so a component of `nsh-base` takes its features from there too,
@@ -153,12 +188,16 @@ go elsewhere under these rules rather than into them.
   `img`, `video` and `iframe`), any other address is a `url` (`ImageAsset.url`, `WebViewNavigation.url`); never
   `source` or `{ uri }` wrappers. `onFileDrop({ uris })` keeps its name (decided by the user, 2026-10-21). Inline content has its own prop (`html`,
   with `baseUrl`, as `srcdoc`).
-- **Picked folders**: picking a folder is a function of its own, `Picker.pickFolder` (as the web's
-  `showDirectoryPicker` beside `showOpenFilePicker`, and `OpenDialog::folders()` beside `files()`), not an option of
-  `pickFiles`: a mode is never a boolean (`folder: true`), and `multiple` and `filters` mean nothing for one folder.
-  Rust keeps one call, `pick_files(FilePickRequest::folder(limit))`. A file's path in the folder is `relativePath`
-  (`PickedFile`, Rust `relative_path`): the DOM's `File.webkitRelativePath` without the vendor prefix, with the same
-  value (from the folder's own name, `/`-separated; `""` when no folder was picked).
+- **File dialogs**: native local-path dialogs live on `nsh/desktop` as `FileDialog` (Rust `nsh_core::prelude::file_dialog()` /
+  `FileDialog`), modeled on `rfd::AsyncFileDialog` and GTK 4's `GtkFileDialog`: `openFile`, `openFiles`, `openFolder`,
+  `openFolders`, and `saveFile` (Rust `open_file`, `open_files`, `open_folder`, `open_folders`, `save_file`). Splitting
+  single vs multiple and file vs folder vs save keeps every method's options exact (no `filters` on folder dialogs, no
+  `multiple` on save dialogs) and every return type unambiguous (`string | null` for single, `string[]` for multiple;
+  Rust `Option<PathBuf>` / `Vec<PathBuf>`). Each dialog grants `fs/promises` the matching run-scoped access (read for
+  opened files and opened folder subtrees; write and read for the exact saved file path). `Picker` (`nsh`) stays purely
+  cross-platform for `File`-based picks (`pickImages`, `pickFiles`) across all six targets and never reads a folder's
+  contents; Rust's `FilePickRequest` has no folder mode either. `OpenDialog` / `SaveDialog` are only the requests
+  `FileDialog` sends the platform (no builders), so Rust has one dialog vocabulary.
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
   `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`, `setFontScale`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).
@@ -250,9 +289,20 @@ component module like GPUI Kit's `gpui_component::table::ColumnFixed`, and follo
 `ColumnFixed::None` represents the unfixed state that GPUI Kit stores as `Option::None`.
 Left-fixed columns lead the order and right-fixed columns close it.
 
+`DataTable.scrollOffset()` follows `Editor` and `DiffView`. `scrollToOffset` follows
+`List` and takes a point for the two axes, with the same optional animation flag as
+`scrollToRow` and `scrollToColumn`. `onScroll` uses the existing scroll event fields;
+visible row and column ranges alone cannot report motion within a cell.
+
 `DataTable`'s column `hidden` is NSH's addition: GPUI Kit's `gpui_component::table::ColumnFixed` and
 gpui-component's `TableDelegate` have no column visibility. It names the state, as `StatusBar`'s `hidden` does,
 rather than a `visible` flag, and defaults false.
+
+`DataTableColumn.renderCell` (Rust `render_cell: Option<Renderer<DataTableCell>>`) draws one column's cells, over
+the table's `renderCell`, which stays the fallback. It reuses the table's name, argument and callback, so moving a
+renderer onto a column changes no call site. GPUI Kit's `TableDelegate::render_td(row_ix, col_ix)` is the table-wide
+form NSH's `renderCell` already matches; MUI Data Grid's `GridColDef.renderCell` and AG Grid's `colDef.cellRenderer`
+are the per-column form. A column without either keeps the native text path.
 
 `panActivation`'s `direction` and `edge` have no counterpart in `gpui-kit` or react-native-gesture-handler (which
 says a direction with a one-sided `activeOffsetX` range). `edge` and its `left` / `right` / `top` / `bottom` are
@@ -272,7 +322,8 @@ release (item 3 of the API review); where code differs from one, the rule wins a
   `DockArea.addPanel(panel, placement?, size?)`, `DataTable.scrollToRow` / `scrollToColumn(…, animated?)`,
   `Editor.revealPosition(position, center)`, a range's start and end such as `DataTable.dump(start?, end?)`;
   decided per method by the user, 2026-10-28, so they are not "fixed" on reading this rule).
-- A mode is a string union, which gains values; never a boolean that later needs a third state.
+- A mode is a string union, which gains values; never a boolean that later needs a third state. This decides how a
+  mode is spelled once one is needed, not whether to add one (*The shape comes first*).
 - A value has one type: `version: string`, never `string | number`.
 - What a function returns is an object, never a tuple (beside `split`'s, Solid's) or a bare value that may need a second field
   (`AlertDialog.show` resolves `{ action }`, an animation `{ finished }`). A yes / no question returns a boolean
@@ -794,6 +845,7 @@ and `Input`'s React Native names follow the rules as well.
 | (no right-to-left layout in GPUI: Right always expands) | in a right-to-left layout Left and Right trade places: Left expands a collapsed folder, then moves to its first enabled child; Right collapses an expanded folder, else moves to the parent; Up / Down, Home / End keep theirs | WAI-ARIA APG tree view (in right-to-left languages Left and Right trade meanings); `keys.rs` (`directed`) | An addition, as `Tabs`': the rows run from the right there, so the keys follow what the user sees. The direction is the surface's, read as it changes |
 | A press on a row (left button down) selects it and toggles a folder; disabled rows take none | the same, on a press (`onPress`: a tap, a click, a screen reader's activation) | `tree.rs:441-445`, `:470-484` | |
 | (none: `Confirm` only toggles a folder, and the app's row listens to clicks itself) | (new) `onAction({ id })`: Return on a selected leaf (Return still toggles a folder), or a double press (a double click, a double tap: `PressEvent.clicks` 2) on any enabled item, after the press's own events; disabled items and a disabled tree never report it | `tree.rs:378-439`, `:441-445`; WAI-ARIA APG tree view (Enter "performs the default action" of an end node); `DataTable`'s `onRowPress` `clicks` | The selection follows the arrows, so an app opening files in `onSelectedChange` opens one per key press; `gpui-base`'s rows are the app's elements, which hear their own clicks, NSH's rows are the tree's, so the tree reports the default action. Folders keep `gpui-base`'s Return (toggle); a triple press acts once |
+| (none: the app's row hears its own clicks) | (new) `onItemPress({ id, clicks })` (`TreeItemPress`): each press of an enabled row, after the selection and expansion it makes and before a double press's `onAction`; `clicks` is `PressEvent`'s (0 for a screen reader's activation); the keys never report it | `DataTable`'s `onRowPress` `clicks`; AppKit `NSOutlineView` `action` / `doubleAction`; Ant Design `Tree` `onClick` | A sidebar that opens a file on a single press (`#6459`) needs every press, the selected row's too, which `onSelectedChange` does not report. As `DataTable`, the tree reports the press and its clicks and the app decides, instead of a mode prop for when `onAction` fires |
 | `TreeState::focus`, `reveal_item(id, strategy)`, `scroll_to_item(ix, strategy)` | the ref's `focus()` and `revealItem(id)` (`TreeApi`): the items above it expanded (reported), its row scrolled to the nearer edge once it shows | `tree.rs:267-289` | No `ScrollStrategy`: the row comes to the nearer edge only when it is not wholly in view, as `Select` reveals its highlight; no index-based scroll, as ids are the tree's identity |
 | `set_items` (resets the selection) | a new `items` keeps `selected` and `expanded` (the app's ids) | `tree.rs:221-226` | The state is the app's ids, which outlive the items; one that no item has any more selects or expands nothing |
 | `Role::Tree` on the element, `Role::TreeItem` with `aria_label`, `aria_selected`, `aria_expanded` (folders) on each row | the same, with `accessibilityLevel` (depth + 1) and `disabled`; `accessibilityLabel` names the tree; the selected row takes the screen reader's focus as keys move it | `tree.rs:460-469`, `:545-549`; WAI-ARIA `aria-level` | The level is ARIA's tree item property, which NSH carries (`accessibilityLevel`) |
@@ -815,7 +867,7 @@ and `Input`'s React Native names follow the rules as well.
 | `Plot::id` (opts in to hover) + `Plot::interactive` (default true) | `interactive` (default true) | `plot/mod.rs:140`, `:149` | Every element has its identity; `interactive={false}` is a sparkline's: no hover tracking or parts |
 | `tooltip_state(cursor)` → `TooltipState { index, cross_line, dots }` | `onHoverChange({ index })`; the parts `crossLineClass` / `crossLineStyle`, `dotClass` / `dotStyle` (one per mark) | `plot/mod.rs:179`, `hover.rs:19` | The styled layer's tooltip overlay in gpui-base draws them; NSH has no styled layer, so they are parts the app styles, positioned natively |
 | `TooltipState::dots`, one per series, each painted in its series' color (`gpui-component`'s `Dot::fill(color(i))`, as `Line::dot_fill` / `dot_stroke` paint a line's own dots) | a mark's `hoverDot` part: `hoverDotClass` / `hoverDotStyle` on `Line` and `Area`, each replacing the plot's `dotClass` / `dotStyle` (the default of the marks that set none) for that mark's dot; `hidden` shows none | `hover.rs:25`; `shape/line.rs:103-114`; `gpui-component` `chart/area_chart.rs:575-581`, `plot/tooltip.rs:191` `Dot` | Each series' dot differs (its color), so the mark styles it, where its stroke is set. Not `Line`'s `dotClass`: those are the dots on every point (`dot`), sized for a line at rest, and an `Area` has none; the hover's dot is a part of its own (`hoverDot`), the plot's `dot` part its default. The class and the style replace the plot's separately (a mark's color over the plot's size and ring); a class list is not merged, as Tailwind gives two `bg-*` of one list no order |
-| `Plot::tooltip` | `tooltipContent` (a slot) | `plot/mod.rs:215` | Every view has a `tooltip` prop (the platform's tooltip text), so the slot takes the next name |
+| `Plot::tooltip` | `tooltipContent` (a slot) | `plot/mod.rs:215` | Every view has a `tooltip` prop (its hint, an element), so the slot takes the next name |
 | `Plot::tooltip(state, cursor, bounds)` placing the box (`gpui-component`'s `Tooltip::new(cursor, within)`: beside the cursor, flipped toward the middle near each edge; `Tooltip::gap`) | `tooltipPlacement: "top" \| "pointer"` (`TooltipPlacement`, default `"top"`: at the top, centered on the cross line) and `tooltipOffset` (points, default 0); `"top"` kept between the plot's left and right edges (its offset from the top the app's, a tag under the plot too), `"pointer"` inside the plot | `plot/mod.rs:205-224`; `gpui-component` `plot/tooltip.rs:290-294`, `:585-605`; `positioner.rs:145` `Positioner::offset` | `placement` and `offset` are the positioner's words (`Popover`, `Tooltip`); the values are where the tooltip goes, not a side (`Placement`'s `"top"` is the plot's top edge here, `"pointer"` the cursor's place). Placed natively: the layout puts it on its side of a point, the animator moves the point with the cross line's glide and clamps it from the plot's and the tooltip's sizes, so no JS runs as the pointer moves |
 | `PlotMotion { pointer, enter, exit, appear }` (`with_pointer`, ...), installed in the theme (`PlotTheme::with_motion`) | `motion: { pointer?: Spring, enter?: Timing, exit?: Timing, appear?: Timing, update?: Timing }` on `Plot`, the timings of `nsh/animated` | `plot/mod.rs:45-105`, `theme.rs:95-117` | The same four, none by default (gpui-base's zero durations); reduced motion completes them at once. A prop rather than a theme value: `nsh-base`'s theme holds design tokens and no motion, `ToastStack` takes its motion as a prop the same way, and a chart and a sparkline on one page can differ (a theme default can come later, the prop overriding it). Not `createMotion`: that plays presets and keyframes on one view's opacity and transform; a plot moves its clip and its hover's parts, so it takes timings |
 | (none: `gpui-base` redraws a new shape at once) | `motion.update?: Timing`: a pie's and an arc's radii and angles move to the app's new ones | d3's update transitions, between `enter` and `exit` | Switching a donut and a pie, resizing a ring, or a gauge's new value should not jump; replaying `appear` for it draws the chart again from nothing. The plot's size changing moves nothing, only the app's radii and angles |
@@ -824,6 +876,7 @@ and `Input`'s React Native names follow the rules as well.
 | `Plot::appear_generation` (`None`: no appear; a `u64`), `PlotAppear::progress`; `gpui-component`'s charts' `appear_key(impl Hash)` | `appearGeneration: number \| string` (`AppearKey`); the marks clip to the appear's progress from the leading edge | `plot/mod.rs:167`, `appear.rs`; `gpui-component`'s `reveal_mask` (`line_chart.rs:465`), `chart/mod.rs:80` `set_key` | Lines and areas clip; bars grow (below). In TSX the plot is the chart too, so its generation takes what `appear_key` hashes: a string (a symbol, a period, a list row's key) as well as a number |
 | `PlotAppearScope::new(id, child)`: the plots under it that finished appearing, by global element id with the generation that finished, while the scope is painted; a new generation replays, one taken away mid-appear draws in again, the innermost scope wins | `PlotAppearScope`, a component around the list: `id?: number \| string` (a new one forgets, its plots drawing in afresh) and its children; a plot under it whose `appearGeneration` finished there shows whole at once and starts no animation; a plot that finishes a new generation drops its last one, as the kit keeps one per id | `appear.rs:8-11`, `:84`, `:92-135`, `:217-257` | NSH's elements have no global ids, and a list makes a row's plot anew each time the row comes back, so the plot is remembered by its generation, which the app makes its row's (the row's key, with the period); the memory lives with the scope (its owner), a context its plots read when made. `id` is optional (a scope without one remembers for as long as it lives): GPUI needs an id for element state, NSH's component holds its own. The scope is a view, as every component's host is, laid out by the app's `class` / `style`, where the kit's hands on its child's layout |
 | The keyboard moving the hover (none in `gpui-base`'s plot) | an interactive plot is a stop of the keyboard focus (`focusable`, taking no presses); while it has it, Left / Right move the hover to the row before / after (with none hovered, from the last / first; on a reversed x scale the other way round, so each moves toward its side of the screen), Home / End to the first / last, Escape clears it; over a pie, its slices in the rows' order; screen readers' `increment` / `decrement` step to the next / previous row; `onHoverChange` and the hover's parts as for the pointer | `plot/keys.rs`; `Slider`'s keys (`keys.rs` `bind_while`) | `gpui-base`'s plot has no keyboard (`plot/` reads no keys) and WAI-ARIA has no chart pattern, so the keys are a slider's (Left / Right / Home / End) and a listbox's Escape, nothing more. The surface's bindings are window-wide, so the plot binds its keys only while it has the focus, and Escape only while a row is hovered, so it goes on to a dialog or a page otherwise. No prop: `interactive` says whether it takes the focus, and the app's `focus:` classes / `focusStyle` draw the ring |
+| A finger scrubbing the plot (none in `gpui-base`'s plot, which has no touch input) | off the desktops (`is_desktop()` false), a drag along the x axis that starts on an interactive plot takes the touches (`TouchClaim::on_pan(PanActivation::horizontal(10, 10))`) and moves the hover as the pointer does, `onHoverChange` and the hover's parts included; lifting it (or a scroll view taking it) clears the hover. A vertical swipe fails the pan and still scrolls. Decided when the plot is made: a non-interactive plot (a sparkline) gates no pan, and on the desktops nothing changes, the mouse's drags leaving the hover where it was and staying the outer views'. The marks' layers let touches through (`PointerEvents::BoxNone`), so a finger lands on the plot and its location is the plot's, as the pointer's is | `plot/mod.rs` (`hover_at`, `hover_end`, `layer`); `Slider`'s track | A finger never hovers, so the pointer's hover alone left phones with no way to read a point (#6980). Phone charts (iOS Stocks, Apple Health) follow the finger and end the readout on lift; the horizontal pan gate is the one `TouchClaim::on_pan` documents for a chart in a vertical scroll view. No prop: `interactive` covers it |
 | `shape::Pie` and `shape::Arc`, generators a chart implementing `Plot` paints with (`Pie::arcs(data)` → `ArcData`, `Arc::paint_cached`; `gpui-component`'s `PieChart`) | `Pie`, a mark of a `Plot` (the plot's rows, hover and motion), drawing a slice per row; `Arc`, a mark drawing one sector between two angles | `shape/pie.rs:8`, `shape/arc.rs:15`, `:49`; `gpui-component` `chart/pie_chart.rs:45`, `:309` | As for `Line`: in TSX the chart is a tree, and `PieChart` is a `Plot` (its `id`, `interactive`, `appear_generation`, `tooltip_state`), so a pie is a mark inside one; `Arc` is the arc a slice is drawn with, for a gauge's track and value |
 | `Pie::value(Fn(&T) -> Option<f32>)` (none by default: no slices) | `value`: a key of the rows or the app's function; the plot's `y` without | `shape/pie.rs:18`, `:32` | As `Line`'s `y` (`RowAccessor`) |
 | `Pie::start_angle` / `end_angle` / `pad_angle`, `ArcData::start_angle` / `end_angle` (radians, 0 at 12 o'clock, clockwise) | `startAngle`, `endAngle` (default `2 * Math.PI`), `padAngle`: `Radians`, numbers in TS | `shape/pie.rs:19-21`, `:41-56`; `shape/arc.rs:19-21` | The same angles, typed |
@@ -905,7 +958,7 @@ and `Input`'s React Native names follow the rules as well.
 | (none) | The pointer finds a leaf, or a group in its band or padding; the four arrows step to the leaf beside on the screen, Home / End to the first and the last; `motion.update` moves nodes known by their `id` | | A treemap has no order along an axis, so the keys step on the screen, as a heatmap's |
 | **Select** (`nsh/base`) | | | |
 | `Select` (a root around the app's trigger and popup: `open`, `on_open_change`, `on_confirm`, `on_dismiss`, `accessibility_value`) | `Select` with a `trigger` slot and `items: SelectItem[]` data | `gpui-base` `select.rs`; `gpui-component` `Select` (a `SearchableVec` of items); `nsh/mobile`'s `TabBar` `items` | The list is virtualized (thousands of items make only the rows in view), so its rows are data the select renders, not children; `renderItem` / `renderGroup` draw them (as `DataTable`'s `renderCell`). `renderItem` gets a `SelectEntry`, what the item is (`value`, `title`, `disabled`, `group`, `index`), never its state (`Tree`'s `TreeEntry`): the row's `focus:` / `selected:` / `disabled:` are its classes, so a move of the highlight or a choice calls no `renderItem`. The confirmed and dismissed acts are `onChange` and `onCancel`; the trigger's accessibility value is the chosen item's title, which the select knows. Above: the state machine is `nsh-base`'s |
-| `SearchableListItem::title`, `value` | `SelectItem { value, title, disabled?, group? }` | `gpui-component` `SearchableListItem`, `SelectItem::value` | `title` is what the row shows, search and typeahead match and the trigger's value for screen readers; `disabled` as a menu item's |
+| `SearchableListItem::title`, `value`; `CommandItem::keywords` | `SelectItem { value, title, keywords?, disabled?, group? }` | `gpui-component` `SearchableListItem`, `SelectItem::value`; NSH `CommandItem::keywords` | `title` is what the row shows, search and typeahead match and the trigger's value for screen readers; `keywords` adds extra search terms matched case-insensitively (typeahead stays title-only, as in `Command`); `disabled` as a menu item's |
 | `SearchableGroup { title, items }` | `SelectItem.group` (adjacent items of one group are a section) | `gpui-component` `SearchableGroup` | Flattened as data, so the items stay one array; `SelectGroup { title }` is what `renderGroup` gets |
 | `Select::value`, `on_change` | `value: string \| null`, `defaultValue`, `onChange(value: string \| null)` | "Value state" above | Left out, the select keeps its own value; `null` is nothing chosen, controlled (`SelectValue::Controlled(None)` in Rust: the props tell `undefined` from `null`). `onChange` reports a change only: choosing the chosen item closes the list without it (`gpui-component` confirms the same value again; `on_change` observes changes, *guides*) |
 | `Select::open`, `on_open_change` | `open`, `defaultOpen`, `onOpenChange(open, reason)`, `onOpen`, `onClose`, `onCancel` | `Menu`'s (popups, below) | The keys that open it from the trigger (Down, Up, Return, Space) are presses of the trigger: reason `"triggerPress"`; a choice is `"select"` |
@@ -1006,12 +1059,17 @@ and `Input`'s React Native names follow the rules as well.
 | `placeholder` (`t!("DatePicker.placeholder")`), `appearance`, `Sizable::with_size`, the calendar icon (`IconName::Calendar`) | the app's `trigger` | `time/date_picker.rs:617`, `:641`, `:556`, `:779` | The trigger is the app's element: its text, look, size and icon |
 | (none: `gpui-component`'s popup holds only the presets, the calendar and the time) | slots `header` and `footer`, the popup's (or sheet's) first and last children | `gpui-component` `Command::header` / `footer`, `Combobox::footer`; NSH `Command`'s `header` / `footer`, `Combobox`'s `footer`; shadcn/ui `DialogHeader` / `DialogFooter`, `SheetHeader` / `SheetFooter` | NSH addition for pickers that commit on Apply (typed start and end fields above, Cancel / Apply below) without rebuilding the popup; the slots' elements are the app's, styled by their own classes, so they take no part of their own. `headerClass` stays the calendar's header (`Calendar`'s part, passed on since v0.4.0): a released name is not moved, and the slot needs no class |
 | `DatePickerState::select_date` closing the popup on a complete date (no option) | no prop: a pick asks to close with `onOpenChange({ open: false, reason: "select" })`, after `onChange`; an app that controls `open` and does not follow it keeps the popup open | shadcn/ui's date picker (a controlled `Popover` the app closes in the calendar's `onSelect`); `gpui-component`'s `DatePicker` has no such option | Not added: the controlled `open` and its reasons already let the app keep the popup open for Apply, so a `closeOnSelect` flag would be a second way to say it. The selected day pressed again (with a time, on the desktops) asks with `"select"` too |
+| **Editor ref methods** (`nsh/base`) | | | |
+| Monaco `revealLine` | `scrollToLine(line)` (Rust `scroll_to_line`) | Scrolls a zero-based buffer line into view | Unfolds the folds that hide the line |
+| Monaco `revealRangeAtTop` / `revealLineNearTop` | `revealLineAtTop(line)` (Rust `reveal_line_at_top`) | Places a buffer line at the top | Lines start at 0 as in `scrollToLine`. The editor holds the line at the top while layout settles. A hidden line resolves to the start of its fold. |
+| **Editor's completion** (`nsh/base`) | | | |
+| Monaco and LSP `CompletionItem.additionalTextEdits` | `EditorCompletionItem.additionalTextEdits?: (EditorEdit)[] \| null` | `Editor.edit` | The same optional field as Monaco and LSP. It reuses the editor's `{ range, text }` for replacements in one undo step. `onCompletionAccept` runs after insertion. |
 | **Editor's decorations** (`nsh/base`) | | | |
 | `GutterDecoration`, `GutterDecorationCollection`, `EditorState::create_gutter_decorations_collection` | `EditorDecoration.gutter: EditorGutterMark { placement?, class?, style? }` | `input/editor/decorations.rs` (#3704); Monaco `IModelDecorationOptions` | Not followed: a mark of the decorations the app already passes, as Monaco puts both on one decoration, so a range has one place and the editor one list. "Mark": it is a part of a decoration, not one. A collection's `set` / `append` / `clear` / `dispose` are the prop's new value |
 | An empty range as a line boundary (`GutterDecoration` keeps empty ranges) | `placement: "lines" \| "before"` (default `lines`: an empty range covers its line) | `input/editor/decorations.rs` | Not followed: on one decoration an empty range already means its line (`lineClass`, breakpoints); the boundary is asked for, never inferred from the range |
 | `GutterDecoration::with_color`, `with_folded_color` | the mark's `class` / `style`; on a folded row the same look | `input/editor/decorations.rs` | No look of NSH's own; a folded look can come later as optional `foldedClass` / `foldedStyle` |
 | `OverviewRulerDecoration`, `OverviewRulerLane { Left, Center, Right, Full }` | `EditorDecoration.overviewRuler: EditorOverviewRulerMark { lane?, class?, style? }`, `EditorOverviewRulerLane` (`"left"`, `"center"`, `"right"`, `"full"`, default `center`) | `input/editor/decorations.rs`; Monaco `OverviewRulerLane` | As the gutter's. The lanes are shares of the ruler's width |
-| `HighlightStyle` (color, background, weight, style, underline, strikethrough; no font) | `EditorDecoration.fontFamily` (string), `fontSize` (points) | Monaco `IModelDecorationOptions.fontFamily` / `fontSize` | Monaco's names, as GPUI Kit has none; fields rather than classes, as the editor's own `fontFamily` / `fontSize` are props: the editor measures the text in them. A row grows with its largest size in proportion to `lineHeight` instead of taking Monaco's separate `lineHeight` option |
+| `HighlightStyle` (color, background, weight, style, underline, strikethrough; no font) | `EditorDecoration.fontFamily` (string), `fontSize` (points), `fontWeight` (`"normal" \| "bold" \| number \| \`${number}\`` / `FontWeight`) | Monaco `IModelDecorationOptions.fontFamily` / `fontSize` | Monaco's names, as GPUI Kit has none; fields rather than classes, as the editor's own `fontFamily` / `fontSize` are props: the editor measures the text in them (`fontWeight` is added alongside them because bold weights widen proportional glyphs and would otherwise drift carets, selections and clicks). A row grows with its largest size in proportion to `lineHeight` instead of taking Monaco's separate `lineHeight` option |
 | `EditorState::gutter_decorations_width` | `gutterDecorationsWidth` (points, default 3) | `input/editor/mod.rs` | The strip's width lays out the line numbers, so it is a prop |
 | The overview ruler's width (the theme's scroll bar width) | the `overviewRuler` part's width (14 points by default) | `input/base/element.rs` | NSH has no scroll bar theme: the part's classes set it, and the lanes follow |
 | `StatusColors::created` / `modified` / `deleted` (`gpui-component`) | (none) | `component/src/highlighter/registry.rs` | A styled library's colors; the app's `bg-*` |
@@ -1038,7 +1096,7 @@ and `Input`'s React Native names follow the rules as well.
 | `onOpenChange({ open, reason })` of the popups | | `Popover::on_open_change`, `DialogChangeReason` | `OpenChangeReason`: `"triggerPress"`, `"pressOutside"`, `"backdropPress"`, `"cancel"`, `"select"`, `"hover"`, `"focus"`, `"longPress"`, `"contextMenu"`; every request of the user, controlled or not |
 | `popupStartingClass` / `popupStartingStyle`, `popupEndingClass` / `popupEndingStyle` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`, `Combobox`, `DatePicker`); `startingClass` / `startingStyle`, `endingClass` / `endingStyle` (`Tooltip`) | | none in gpui-kit (its popups vanish at once, `gpui-kit` `component/src/popover.rs`); Base UI's `data-starting-style` / `data-ending-style`; `Toast`'s `startingClass` / `endingClass` | A state's look of the part it styles: `<part>` + Toast's state names (`Tooltip` is its own bubble, so no part); classes and styles, as every part; the popup stays mounted through its ending look's transitions |
 | `popupMacos` / `popupWindows` (`Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`, `Combobox`, `DatePicker`) | | none in gpui-kit (its popups take a `Styled` refinement only); WinUI's flyouts and AppKit's menus draw their system material themselves (#6124) | `<part>` + the view prop's platform name (`macos`, `windows`): a view's `MacOSProps` / `WindowsProps` for the part the base builds, which `popupStyle` cannot carry (backdrops are view props, not styles); no starting or ending versions, no `popupIos` |
-| `onPosition({ placement, bounds, available })` of `Popover`, `HoverCard`, `Menu`, `ContextMenu` | | the core `Overlay`'s `onPosition` | The overlay's report, forwarded with its payload's names |
+| `onPosition({ placement, bounds, available })` of `Popover`, `HoverCard`, `Menu`, `ContextMenu`, `Select`, `Combobox` | | the core `Overlay`'s `onPosition` | The overlay's report, forwarded with its payload's names |
 | `onOpen`, `onClose`, `onCancel` of the popups | | `DialogTrigger::on_open`, `Dialog::on_close`, `Dialog::on_cancel` | One set with `Dialog`'s (`Popover`, `Menu`, `ContextMenu`, `Sheet`; `Tooltip` and `HoverCard` without `onCancel`): `onOpen` / `onClose` once it is all there / gone, whoever changed `open`; `onCancel` for each attempt of the user to close it (Escape or back, a press outside or on the backdrop), whether or not its `closeOn<Trigger>` let it close |
 | `gpui-base`'s `TooltipDefaults::grace_period` (300 ms, for the whole app) | none: `Tooltip` has a fixed 300 ms grace period (the core's `HINT_GRACE_PERIOD`): the pointer coming to a trigger this soon after it left a trigger whose tooltip it showed, or while that one is still up, shows it at once, without `delay`; a tooltip whose `delay` never ends still waits | `base/src/tooltip.rs:58-107`, `:264-283`; `gpui-component` `tooltip.rs:333-339` (a press `hide`s, with none); Radix `TooltipProvider`'s `skipDelayDuration`, Base UI `Tooltip.Provider`'s `timeout` | `gpui-base`'s default, as a behaviour rather than a prop: no app has needed another period, so no public surface is added for it. Not followed: the tooltip does not stay through the period after the pointer left (`gpui-base`'s one overlay per window lingers to switch to the next trigger): each trigger has a tooltip of its own, which hides as the pointer leaves, as Radix's do, while the next shows at once. A press on a trigger ends the period, as `gpui-component`'s press does |
 | **Avatar** (new) | | | |
@@ -1055,14 +1113,45 @@ and `Input`'s React Native names follow the rules as well.
 
 ## Page transitions
 
-`"shared"` is one more value of a page's `animation`, rather than a prop of its own: how a page comes and goes has
-one name. It takes no key, as the views say which they are with `sharedElement`. `onTransitionStart` is UIKit's
+`"shared"` is one more value of a page's `animation`, rather than a prop of its own: how a page comes and goes has one
+name. It takes no key, as the views say which they are with `sharedElement`. `onTransitionStart` is UIKit's
 `navigationController(_:willShow:animated:)`, the first hook a push or a pop reaches. `onTransitionEnd` and
 `onGestureCancel` are the completion of the transition coordinator's `animateAlongsideTransition(_:completion:)`,
-which tells them apart by its context's `isCancelled`, as the iOS backend does. `didShow` does not fire for a swipe
-the user cancels, so it cannot end the transition. React Navigation's `transitionStart`, `transitionEnd` and
-`gestureCancel` are a second reference. The events are on the page, with `closing` as their payload names it;
-`onDismiss` keeps meaning the route is gone.
+which tells them apart by its context's `isCancelled`, as the iOS backend does. A pop the user completes also reaches
+`didShow` before that completion, and the page is reported dismissed from there: the backend sends the end by then, so
+a page hears `onTransitionEnd` before `onDismiss`, as on the desktops. React Navigation's `transitionStart`,
+`transitionEnd` and `gestureCancel` are a second reference. The events are on the page, with `closing` as their
+payload names it; `onDismiss` keeps meaning the route is gone.
+
+`sharedScope` (`View::shared_scope`, `NavPage::shared_scope`) names the scope of the shared element keys: it keeps
+NSH's `shared*` prefix (`sharedElement`, `sharedBounds`, `sharedTransition`) and takes "scope" from Compose's
+`SharedTransitionScope`. SwiftUI's `namespace` and Framer Motion's `LayoutGroup` have no precedent in NSH, and "group"
+already means radio groups and accessibility groups here. It is a name, not a place in the tree, so a pushed page
+refers to a group on the page below by setting the same scope, as SwiftUI's zoom transition pairs `sourceID` with
+its namespace; the nearest scope wins rather than joining the scopes around it (Framer's `inherit`), so the page
+does not have to repeat the path to the group.
+
+## Shared element resize
+
+`sharedResize` (`View::shared_resize`, `SharedResize`) follows the `shared` prefix of `sharedElement`,
+`sharedBounds` and `sharedTransition`, so the options of a shared move sit together; "resize" is the word of
+Compose's `SharedTransitionScope.ResizeMode`, the closest counterpart. `"layout"` (the default) lays the content out
+at both ends and moves each view in it from one layout to the other. NSH's own vocabulary names it: it is a layout
+animation of the content (`LayoutAnimation`, `animateLayout`), and Framer Motion calls the same effect `layout`.
+Compose's `RemeasureToBounds` is the nearest mode but lays the content out again on every frame, which NSH does not
+do (layout is not per frame), so its name would promise text reflowing mid-move; SwiftUI's
+`matchedGeometryEffect` has no option and always does what `"layout"` does (it resizes the view's frame and lets its
+layout follow), which is why it is the default. `"scale"` is Compose's `ScaleToBounds(ContentScale.FillWidth,
+Center)`, Compose's default scale, and the web's View Transitions, which scale snapshots. `"clip"` has no Compose
+value: the content keeps the layout of its end and the moving frame clips it. Compose's other `ContentScale` and
+`Alignment` choices are left out until an app needs them; the enum is non-exhaustive so they can come as new values.
+
+## Shader frame rate
+
+`Shader.frameRate` (Rust `ShaderView::frame_rate`) caps how often a time-driven shader redraws, in frames per second.
+It uses the same name and unit as animation timing options and the same upper limit as `animationFrameRate`.
+Like MetalKit's `preferredFramesPerSecond` and Android's `Surface.setFrameRate`, it takes one rate in Hz.
+The shader skips submissions locally so other views keep their own timing.
 
 ## Test drag timing
 
@@ -1079,8 +1168,8 @@ languages. This is a test-driver extension without a corresponding GPUI control 
 already follow: Playwright's `pauseAt(time)` jumps to `time` and pauses there; NSH's `pause()` takes no time and
 pauses where the clock stands (a test that wants a jump first calls `fastForward` or `runFor`). As there, a frame the
 app asks for while paused waits for the next explicit move. Rust's `Headless::pause_clock` / `resume_clock`. On
-Windows the agent takes both, its surface timing its animations by the held clock; the other native agents reject
-both for now. A test-driver extension without a corresponding GPUI control API.
+Windows, Linux and macOS the agent takes both, its surface timing its animations by the held clock; the other native
+agents reject both for now. A test-driver extension without a corresponding GPUI control API.
 
 ## Test stub response parts
 
@@ -1102,6 +1191,22 @@ the touches' `identifier`, so a test matches `e.touches[i].identifier` without a
 view's top left corner, as `PressOptions.position`, where WebDriver's element origin is its center. A `move` jumps
 in its tick (no `duration`): a test that wants a path gives one move per tick. Rust's `Headless::touch` takes
 `nsh_testing::TouchPointer` / `TouchAction`. A test-driver extension without a corresponding GPUI control API.
+
+## Test text content
+
+`app.texts(selector?)` reads the text on screen, and with a selector the text of each view that matches, one string
+per match as `count` counts them: Playwright's `locator.allInnerTexts()` without a locator object, which NSH's tests do
+not have. The selector is an optional argument of the existing noun, as in `app.accessibility(selector?)`, not a new
+name: the per-selector queries are nouns (`value`, `count`), and no sibling has an `…Of` suffix. Without a selector
+it reads what it always did. With one, each string keeps `texts()`'s sense, the visible text (`innerText`, not
+`textContent`): what `texts()` lists of the view and the views inside it, joined with nothing between, hidden views
+and runs and what is clipped away left out, untrimmed, labels aside, an input's value aside (that is `value`'s).
+Unlike `innerText` it puts no line breaks between views and collapses no spaces: each piece is as `texts()` reads it,
+so a test compares what it would find in `texts()`.
+`TestStep::Texts` takes the optional `selector` (left out of the wire without one, `{"step":"texts"}` as before).
+Rust's `Screen::texts` keeps its released signature; `Screen::match_texts(selector)` is the crate's path for a
+selector, as `Headless::press_with` is `press`'s for a point. A test-driver extension without a corresponding GPUI
+control API.
 
 ## Test press position
 

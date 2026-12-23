@@ -1,8 +1,8 @@
 ---
 title: Building with Rust
 description: "When a Native Shell app adds Rust to its TSX through nshm, and when it is written entirely in Rust, with no QuickJS on any platform; how Rust apps are built, themed and tested, and how they take TSX screens."
-order: 5.8
-group: start
+order: 10
+group: rust
 ---
 
 # Building with Rust
@@ -218,36 +218,30 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 ```
 
 On the desktops, Rust code shows the system's file dialogs and hands local paths to
-the system, each answer awaited in a task: `pick_paths` with an `OpenDialog`
-(`OpenDialog::files()`, `::folders()` or `::files_and_folders()`), `pick_save_path`
-with a `SaveDialog`, `open_path` (the file's default app), `reveal_path` (the item
+the system, each answer awaited in a task: `file_dialog()`
+with `.open_file()`, `.open_files()`, `.open_folder()`, `.open_folders()` and
+`.save_file()`, plus `open_path` (the file's default app), `reveal_path` (the item
 selected in Finder, File Explorer or the file manager) and `move_to_trash` (where the
-item went, when macOS says). The dialogs answer `Ok(None)` when the user cancels and
-an error when they cannot show (on Linux without a file chooser portal, and on iOS,
-Android and the web, where `open_path`, `reveal_path` and `move_to_trash` answer
-an error too). Every request that fails answers its error, never `false`.
+item went, when macOS says). Single-path dialogs answer `Ok(None)` and multi-path
+dialogs answer `Ok(vec![])` when the user cancels, and an error when they cannot show
+(on Linux without a file chooser portal, or on platforms without file dialogs). Every
+request that fails answers its error, never `false`.
 
 ```rust
-use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 fn open_notes() {
-    let picked = pick_paths(
-        OpenDialog::files()
-            .multiple(true)
-            .filter(FileFilter::new("Markdown", ["md", "markdown"]))
-            .button_label("Open"),
-    );
+    let picked = file_dialog()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .button_label("Open")
+        .open_files();
     spawn(async move {
         match picked.await {
-            Ok(Some(paths)) => {
+            Ok(paths) => {
                 for path in paths {
                     let _ = reveal_path(path).await;
                 }
             }
-            Ok(None) => {} // Cancelled.
             Err(error) => log::warn!("no file dialog: {error}"),
         }
     });
@@ -649,9 +643,9 @@ values of the light appearance, `dark` those of the dark one, and `theme` those 
   `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, `/` and the comparison
   functions `min()`, `max()` and `clamp()` (such as `calc(var(--radius) - 4px)` or `max(var(--radius) - 8px, 0px)`,
   which stops at zero). A `font-*` name is a font, but for `font-weight-*`, a number as in Tailwind 4
-  (`"font-weight-medium": "500"`). Fonts are font family lists:
-  the first family that is not a generic one is used, and a generic first family (`system-ui`, `sans-serif`) is the
-  system font.
+  (`"font-weight-medium": "500"`). Fonts are CSS font family fallback lists:
+  the full list is preserved as in `fontFamily`, and a list that names only generic sans/serif families
+  (`system-ui`, `sans-serif`, `serif`) uses the system font.
 - **Your own tokens.** Any other name is a token of the app, as a variable in Tailwind's `@theme` is: `"up"` above is
   `theme().color("up")` in Rust, `bg-up` / `text-up/70` in classes and `token("up")` in TSX
   ([Theme tokens](./tailwind.md#theme-tokens)). A number such as `"radius-card": "14px"` is `theme().number("radius-card")`

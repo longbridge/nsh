@@ -93,6 +93,7 @@ impl ScrollHost for Host<'_> {
         self.view.queue_allocate();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
         let scrolled =
             self.surface
                 .anim
@@ -120,6 +121,7 @@ impl ScrollHost for Host<'_> {
         self.view.queue_allocate();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
     }
 
     fn redraw(&self) {
@@ -213,18 +215,37 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
+    let bar_shift = {
+        let state = view.state();
+        let Some(s) = &state.scroll else { return };
+        if s.sticky.is_empty() {
+            return;
+        }
+        if s.sticky.iter().any(|c| c.pinned) {
+            let frame_size = state.frame.size;
+            let horizontal = s.horizontal;
+            drop(state);
+            shared::visible_bar_shift(frame_size, view.visible_bounds(), horizontal)
+        } else {
+            Point::default()
+        }
+    };
     let state = view.state();
     let Some(s) = &state.scroll else { return };
-    if s.sticky.is_empty() {
-        return;
-    }
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
     let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
-    for (cell, shift) in s.sticky_shifts_with(value) {
+    let origin = s.origin();
+    for c in &s.sticky {
+        let extra = c.offset.map_or(0.0, &value);
+        let mut shift = c.shift(origin, s.horizontal, Points(extra));
+        if c.pinned {
+            shift.x += bar_shift.x;
+            shift.y += bar_shift.y;
+        }
         let shift = (shift.x.0, shift.y.0);
-        with_cell(surface, view, cell, |cell| {
+        with_cell(surface, view, c.cell, |cell| {
             let mut cs = cell.state_mut();
             if cs.shift != shift {
                 cs.shift = shift;
@@ -232,6 +253,38 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
                 cell.moved();
             }
         });
+    }
+}
+
+/// Nested built-in bars follow a parent that scrolled or resized: only
+/// branches holding a scroll view (`scroll_count`) are walked.
+fn pin_descendant_bars(surface: &Surface, view: &NshView) {
+    if view.scroll_count() <= u32::from(view.state().scroll.is_some()) {
+        return;
+    }
+    visit_nested_scrolls(view, &mut |child| {
+        pin_sticky(surface, child);
+    });
+}
+
+fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
+    let mut child = view.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        let Ok(view) = widget.downcast::<NshView>() else {
+            continue;
+        };
+        let nested = view.scroll_count();
+        if nested == 0 {
+            continue;
+        }
+        let itself = u32::from(view.state().scroll.is_some());
+        if itself != 0 {
+            f(&view);
+        }
+        if nested > itself {
+            visit_nested_scrolls(&view, f);
+        }
     }
 }
 
@@ -333,6 +386,11 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
 /// The scroll view's frame changed size (nothing for other views).
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     shared::resized(&Host::new(surface, view));
+    // Nested bars sit on the visible part of a taller view: a clipping
+    // ancestor that changed size moves that part.
+    if view.state().clips() {
+        pin_descendant_bars(surface, view);
+    }
 }
 
 /// `ScrollBy`.
@@ -447,10 +505,13 @@ pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) 
 /// indicator, faded out or not: on the desktop it is a scroll bar.
 pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     let state = view.state();
-    state
-        .scroll
-        .as_ref()
-        .is_some_and(|s| s.grabs_thumb(state.frame.size, point(Points(x), Points(y))))
+    state.scroll.as_ref().is_some_and(|s| {
+        s.grabs_thumb_within(
+            state.frame.size,
+            view.visible_bounds(),
+            point(Points(x), Points(y)),
+        )
+    })
 }
 
 /// Reveal the indicator when the pointer reaches its draggable thumb.
@@ -564,8 +625,9 @@ pub(crate) fn push_fade(
 }
 
 /// Draws a scroll view's indicator, over its content (inside its clip),
-/// and the refresh spinner.
-pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, state: &ViewState) {
+/// and the refresh spinner. The indicator runs along what the views
+/// around `view` leave in sight of it ([`NshView::visible_bounds`]).
+pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState) {
     let Some(s) = &state.scroll else { return };
     let size = state.frame.size;
     if let Some((center, progress)) =
@@ -584,7 +646,7 @@ pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, state: &ViewState) {
     if !s.indicator || s.live.alpha <= 0.0 {
         return;
     }
-    let Some((thumb, _)) = s.thumb(size) else {
+    let Some((thumb, _)) = s.thumb_within(size, view.visible_bounds()) else {
         return;
     };
     let rect = graphene::Rect::new(
@@ -694,8 +756,8 @@ fn key_move(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<(bool, KeyMov
         Key::Right | Key::KP_Right => (true, KeyMove::Points(KEY_LINE)),
         Key::Page_Up | Key::KP_Page_Up => (false, KeyMove::Pages(-1.0)),
         Key::Page_Down | Key::KP_Page_Down => (false, KeyMove::Pages(1.0)),
-        Key::space if shift => (false, KeyMove::Pages(-1.0)),
-        Key::space => (false, KeyMove::Pages(1.0)),
+        Key::space | Key::KP_Space if shift => (false, KeyMove::Pages(-1.0)),
+        Key::space | Key::KP_Space => (false, KeyMove::Pages(1.0)),
         Key::Home | Key::KP_Home => (false, KeyMove::Start),
         Key::End | Key::KP_End => (false, KeyMove::End),
         _ => return None,
@@ -746,10 +808,25 @@ pub(crate) fn watch_keys(surface: &Rc<Surface>, window: &gtk::Window, root: &Nsh
     window.connect_focus_widget_notify(move |window| {
         if let (Some(surface), Some(root), Some(focus)) =
             (weak.upgrade(), on.upgrade(), GtkWindowExt::focus(window))
+            && !IN_PLACE.get()
         {
             reveal(&surface, &root, &focus);
         }
     });
+}
+
+thread_local! {
+    /// A focus moving without scrolling its widget into view ([`in_place`]).
+    static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `focus`, which moves the focus, leaving the scroll views where they
+/// are (`Command::FocusInPlace`, the pointer's focus: the view is where the
+/// pointer is). The window tells its new focus widget while `focus` runs.
+pub(crate) fn in_place(focus: impl FnOnce()) {
+    let before = IN_PLACE.replace(true);
+    focus();
+    IN_PLACE.set(before);
 }
 
 /// Scrolls the scroll views around the newly focused `focus` (animated)
@@ -951,6 +1028,17 @@ mod tests {
             );
             assert!(pinned_to_viewport(&view.state(), 6), "the built-in bar");
         });
+    }
+
+    #[test]
+    fn keypad_space_scrolls_like_space() {
+        use gdk::{Key, ModifierType as M};
+        for modifiers in [M::empty(), M::SHIFT_MASK, M::CONTROL_MASK] {
+            assert_eq!(
+                key_move(Key::KP_Space, modifiers),
+                key_move(Key::space, modifiers)
+            );
+        }
     }
 
     #[test]

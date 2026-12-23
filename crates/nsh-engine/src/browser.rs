@@ -84,7 +84,7 @@ pub trait Host {
     /// Attach the core before the browser imports the entry module.
     fn initialize(&self, services: Services) -> Result<(), String>;
     /// Take operations queued by completed JavaScript calls.
-    fn take_ops(&self, out: &mut Vec<Op>);
+    fn take_ops(&self) -> nsh_core::TakenOps;
     /// Deliver a native input event.
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload);
     /// Deliver typed Rust results, component events and render requests.
@@ -115,6 +115,10 @@ pub trait Host {
     /// (`inputModality()`). A host without that accessor ignores it.
     fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
         let _ = modality;
+    }
+    /// Update the appearance the app asked for (`set_color_scheme` in Rust).
+    fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        let _ = appearance;
     }
     /// Update design tokens.
     fn set_tokens(&self, tokens: Arc<Tokens>);
@@ -163,7 +167,7 @@ pub trait Host {
     fn stop(&self, reason: String);
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static NEXT: RefCell<Option<Rc<dyn Host>>> = RefCell::new(None);
 }
 
@@ -319,8 +323,8 @@ impl Script {
     pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.0.animations_finished(finished);
     }
-    pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
-        self.0.take_ops(out);
+    pub(crate) fn take_ops(&self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
+        crate::append_taken(out, runs, self.0.take_ops());
     }
     pub(crate) fn run_posted(&self) {
         self.0.run_posted();
@@ -360,6 +364,9 @@ impl Script {
     pub(crate) fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
         self.0.set_input_modality(modality);
     }
+    pub(crate) fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        self.0.set_appearance(appearance);
+    }
     pub(crate) fn set_tokens(&self, value: Arc<Tokens>) {
         self.0.set_tokens(value);
     }
@@ -384,6 +391,9 @@ impl Script {
     }
     pub(crate) fn heap_usage(&self) -> (u64, u64) {
         (0, 0)
+    }
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        0
     }
     pub(crate) fn fatal(&self) -> Option<String> {
         self.0.fatal()

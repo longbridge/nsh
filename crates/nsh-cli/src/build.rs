@@ -96,7 +96,7 @@ pub(crate) fn rust_root() -> Built {
         source_map: None,
         chunks: Vec::new(),
         entry_imports: Vec::new(),
-        assets: crate_assets().collect(),
+        assets: sort_assets(crate_assets()),
         asset_root: None,
         watch_files: Vec::new(),
         capabilities: None,
@@ -153,6 +153,19 @@ pub(crate) fn crate_assets() -> impl Iterator<Item = Asset> {
     assets.into_iter()
 }
 
+/// The files the UI sets' crates ship for `target`
+/// (`Registry::assets`, `Registry::assets_for`).
+pub(crate) fn crate_assets_for(target: nsh_core::platform::Os) -> Vec<Asset> {
+    rust_root().assets_for(Some(target)).cloned().collect()
+}
+
+fn sort_assets(assets: impl IntoIterator<Item = Asset>) -> Vec<Asset> {
+    let mut assets: Vec<Asset> = assets.into_iter().collect();
+    assets.sort_by(|a, b| a.path.cmp(&b.path));
+    assets.dedup_by(|a, b| a.path == b.path && a.targets == b.targets);
+    assets
+}
+
 /// The native modules of `natives` that are UI sets (`nsh/base`, an
 /// app's own): what a host must serve besides nsh's own modules, which
 /// every host has.
@@ -167,22 +180,20 @@ fn imported_sets(natives: &[String]) -> Vec<String> {
 /// The app's assets: `imported` (relative to the app's directory `root`,
 /// the bundle's `asset_root`) and the UI sets' ([`crate_assets`]).
 fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
-    let mut assets: Vec<Asset> = imported
-        .iter()
-        .map(|rel| Asset {
-            path: rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
-            source: root.join(rel),
-            targets: Vec::new(),
-        })
-        .chain(crate_assets())
-        .collect();
-    assets.sort_by(|a, b| a.path.cmp(&b.path));
-    assets.dedup_by(|a, b| a.path == b.path);
-    assets
+    sort_assets(
+        imported
+            .iter()
+            .map(|rel| Asset {
+                path: rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                source: root.join(rel),
+                targets: Vec::new(),
+            })
+            .chain(crate_assets()),
+    )
 }
 
 impl Built {
@@ -195,8 +206,11 @@ impl Built {
         &self,
         target: Option<nsh_core::platform::Os>,
     ) -> impl Iterator<Item = &Asset> {
+        let mut seen = std::collections::HashSet::new();
         self.assets.iter().filter(move |asset| {
-            asset.targets.is_empty() || target.is_none_or(|target| asset.targets.contains(&target))
+            (asset.targets.is_empty()
+                || target.is_none_or(|target| asset.targets.contains(&target)))
+                && seen.insert(asset.path.as_str())
         })
     }
 
@@ -312,6 +326,24 @@ pub(crate) fn compile_release(
     config: &crate::package::AppConfig,
 ) -> Result<Built, BuildError> {
     compile_with(entry, true, false, false, strip, app_info(entry, config))
+}
+
+/// What the app of `entry` uses of the native modules
+/// (`nsh_bundler::Bundle::native_use`), from a release bundle that is not
+/// compiled to bytecode: `nsh check` reads it.
+pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildError> {
+    let bundle = nsh_bundler::bundle(&BundleOptions {
+        entry: entry.to_path_buf(),
+        minify: false,
+        development: false,
+        split: false,
+        ui_sets: crate::ui_sets().to_vec(),
+        app: AppInfo::default(),
+        asset_root_from: None,
+        validate_output: false,
+        extension: None,
+    })?;
+    Ok(bundle.native_use)
 }
 
 /// The identity a package of `config`'s app carries (after `--id`,
@@ -831,5 +863,52 @@ mount(() => <Text>{String(typeof load)}</Text>);
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn target_specific_registrations_for_the_same_path_do_not_shadow_each_other() {
+        use nsh_core::platform::Os;
+        let asset = |path: &str, src: &str, targets: &[Os]| super::Asset {
+            path: path.to_owned(),
+            source: PathBuf::from(src),
+            targets: targets.to_vec(),
+        };
+        let built = super::Built {
+            assets: super::sort_assets([
+                asset("@pkg/data.bin", "web.bin", &[Os::Web]),
+                asset("@pkg/data.bin", "apple.bin", &[Os::Ios, Os::MacOs]),
+                asset("@pkg/data.bin", "apple-dup.bin", &[Os::Ios]),
+                asset("@pkg/shared.txt", "shared.txt", &[]),
+            ]),
+            ..super::rust_root()
+        };
+        let pick = |os| {
+            built
+                .assets_for(Some(os))
+                .map(|a| (a.path.as_str(), a.source.to_str().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pick(Os::Web),
+            [
+                ("@pkg/data.bin", "web.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::Ios),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::MacOs),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(pick(Os::Linux), [("@pkg/shared.txt", "shared.txt")]);
     }
 }

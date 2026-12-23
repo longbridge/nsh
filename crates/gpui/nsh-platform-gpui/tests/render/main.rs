@@ -413,6 +413,76 @@ const EXPECTED: &[((f32, f32), [u8; 3], &str)] = &[
     ((23.0, 103.0), WHITE, "outside the card's round corner"),
 ];
 
+/// Rings and solid shadows (no blur) on white. An outer shadow is cut
+/// out of its view, as CSS cuts it out of the border box: a view with no
+/// background, or a translucent one, does not show it. Top row: a ring
+/// around a view with no background, and a solid shadow moved by 10.25
+/// each way (its edges under the view cross the centers of pixels, where a
+/// sliver of them would show); bottom row: rings around an opaque view, a
+/// half-transparent one, and a view turned by 45°.
+const SOLID_SHADOWS_APP: &str = r##"
+import { mount, View } from "nsh";
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <View class="ring-6 ring-[#ff0000]" style={{ position: "absolute", left: 20, top: 20, width: 60, height: 40, borderRadius: 8 }} />
+      <View style={{ position: "absolute", left: 100, top: 20, width: 60, height: 40, boxShadow: "10.25px 10.25px 0 0 #ff0000" }} />
+      <View style={{ position: "absolute", left: 20, top: 100, width: 60, height: 40, backgroundColor: "#0000ff", boxShadow: "0 0 0 6px #ff0000" }} />
+      <View style={{ position: "absolute", left: 100, top: 100, width: 60, height: 40, backgroundColor: "#0000ff80", boxShadow: "0 0 0 6px #ff0000" }} />
+      <View style={{ position: "absolute", left: 190, top: 105, width: 30, height: 30, boxShadow: "0 0 0 6px #ff0000", transform: [{ rotate: "45deg" }] }} />
+    </View>
+  );
+}
+mount(App);
+"##;
+
+/// Half-transparent blue over white.
+const LIGHT_BLUE: [u8; 3] = [127, 127, 255];
+
+const SOLID_SHADOWS: &[((f32, f32), [u8; 3], &str)] = &[
+    (
+        (50.0, 40.0),
+        WHITE,
+        "inside a ringed view with no background",
+    ),
+    ((50.0, 23.0), WHITE, "just inside that view's top edge"),
+    ((50.0, 17.0), RED, "the ring above that view"),
+    (
+        (135.0, 45.0),
+        WHITE,
+        "where a view with no background covers its moved shadow",
+    ),
+    (
+        (110.25, 30.0),
+        WHITE,
+        "the moved shadow's edge under the view",
+    ),
+    (
+        (165.0, 65.0),
+        RED,
+        "the moved shadow past the view's corner",
+    ),
+    ((50.0, 120.0), BLUE, "a ringed view's opaque background"),
+    ((50.0, 97.0), RED, "the ring above the opaque view"),
+    (
+        (130.0, 120.0),
+        LIGHT_BLUE,
+        "a ringed view's half-transparent background over white",
+    ),
+    (
+        (130.0, 97.0),
+        RED,
+        "the ring above the half-transparent view",
+    ),
+    ((205.0, 120.0), WHITE, "inside a turned ringed view"),
+    (
+        (205.0, 94.5),
+        RED,
+        "the ring at the turned view's top corner",
+    ),
+];
+
 /// A scroll view 200 × 160 at (20, 10) over 200 × 160 of content, the
 /// photo 100 × 80 at its top left, zoomed to 2× around its middle: the
 /// viewport shows the content from (50, 40), the photo's right half at
@@ -518,6 +588,14 @@ fn main() {
     println!("render: dashed lines start and end with whole dashes: ok");
     zero_width_spans(&mut cx, output.as_deref());
     println!("render: text after a zero-width character keeps its color: ok");
+    shows(
+        &mut cx,
+        SOLID_SHADOWS_APP,
+        SOLID_SHADOWS,
+        "solid-shadows",
+        output.as_deref(),
+    );
+    println!("render: rings and solid shadows stay outside their views: ok");
     shows(
         &mut cx,
         &zoom_app(false, false),

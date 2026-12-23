@@ -81,11 +81,16 @@ pub(crate) fn app_config(
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, &described).unwrap();
     EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }
+        app: nsh_engine::App::Js({
+            let app = unsafe { Bundle::bytecode(bytecode) }
                 .with_capabilities_json(capabilities)
-                .unwrap(),
-        ),
+                .unwrap();
+            // Stacks and warnings name the app's lines, as in `nsh dev`.
+            match bundle.source_map {
+                Some(map) => app.with_source_map(map),
+                None => app,
+            }
+        }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -253,6 +258,65 @@ pub(crate) fn shows(batch: &MountBatch, wanted: &str) -> bool {
     text_ids(batch, wanted).is_some()
 }
 
+#[test]
+fn editor_prop_changes_do_not_write_signals_in_effects() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+console.log("editor props app starts");
+const value = signal("one");
+mount(() => (
+  <View>
+    <Editor value={value()} highlighting={false} folding={false}
+      search={{ query: "two" }}
+      onSearchChange={({ result }) => console.log("editor matches", result.count)} />
+    <Text>{() => value() === "two" ? "Replaced" : "Ready"}</Text>
+  </View>
+));
+setTimeout(() => value.set("two"), 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "Replaced"));
+    assert!(batches.iter().any(|b| shows(b, "Replaced")));
+    assert!(!crate::logs::lines_containing("editor matches 1").is_empty());
+    // Only this engine's lines: the capture is shared by the whole binary.
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "editor props app starts",
+        "a signal was written in",
+    );
+    assert!(warned.is_empty(), "{warned:?}");
+}
+
+#[test]
+fn editor_fold_calls_follow_handler_order() {
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor, type EditorRef } from "nsh/base";
+
+const shown = signal("waiting");
+const value = signal("old");
+let editor!: EditorRef;
+const describe = (ranges) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
+mount(() => (
+  <View>
+    <Editor ref={editor} value={value()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+setTimeout(async () => {
+    value.set("fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n");
+    editor.setFolds([{ startLine: 5, endLine: 6 }]);
+    const first = editor.folds();
+    editor.foldLevel(2);
+    shown.set(describe(await first) + " | " + describe(await editor.folds()));
+}, 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "5-6 | 1-2 5-6"));
+    assert!(batches.iter().any(|b| shows(b, "5-6 | 1-2 5-6")));
+}
+
 /// `key` as pressed in the window the table's bindings belong to (a
 /// binding made in the app root is app-wide).
 fn find_in_any(
@@ -417,6 +481,241 @@ fn a_component_hears_after_the_apps_answer_to_its_event() {
     );
 }
 
+const BATCHED_PICK: &str = r#"import { effect, mount, signal, untracked, Text, View } from "nsh";
+import { Pick } from "test/ui";
+
+function App() {
+  const a = signal(0);
+  const b = signal(0);
+  const runs = signal(0);
+  effect(() => {
+    a();
+    b();
+    untracked(() => runs.update((n) => n + 1));
+  });
+  const write = () => {
+    a.update((n) => n + 1);
+    b.update((n) => n + 1);
+  };
+  return (
+    <View>
+      <Pick value={1} onChange={write} />
+      <Text>{`runs ${runs()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+const PAIR_UPDATE: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  n.set(1);
+  // A call of the pair's methods comes after the props of the update: it
+  // sees what their effect wrote.
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={n()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// The props one element update changes from JS are set together, so an
+/// effect reading two of them runs once for the update and never sees one
+/// new and one old; a call of the component's methods after them still
+/// sees what the effect wrote.
+#[test]
+fn a_components_props_from_one_update_apply_in_one_batch() {
+    let (_engine, rx) = start(PAIR_UPDATE);
+    let batches = until(&rx, |b| shows(b, "method"));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"pair (0,0)(1,1)".to_owned()),
+        "the effect ran once for the update: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("(1,0)") || t.contains("(0,1)")),
+        "the effect saw a mix of old and new: {texts:?}"
+    );
+    assert!(
+        texts.contains(&"method (0,0)(1,1)".to_owned()),
+        "the method came after the effect: {texts:?}"
+    );
+}
+
+const PAIR_TWO_WRITES: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  await Promise.resolve();
+  n.set(1);
+  n.set(2);
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={0} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// Two writes of one prop, one after the other, each reach the component:
+/// the props set together are different ones.
+#[test]
+fn two_writes_of_one_prop_each_reach_the_component() {
+    let (_engine, rx) = start(PAIR_TWO_WRITES);
+    let batches = until(&rx, |b| shows(b, "method"));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"method (0,0)(1,0)(2,0)".to_owned()),
+        "the effect saw 1 and then 2: {texts:?}"
+    );
+}
+
+const PAIR_TWO_UPDATES: &str = r#"import { batch, mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const m = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  await Promise.resolve();
+  m.set(1);
+  batch(() => {
+    n.set(2);
+    m.set(2);
+  });
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={m()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// The props of two element updates are two batches, though the second
+/// update starts with a prop the first did not set: the component never
+/// sees the new `a` with the `b` of the update before.
+#[test]
+fn the_props_of_two_updates_are_never_one_batch() {
+    let (_engine, rx) = start(PAIR_TWO_UPDATES);
+    let batches = until(&rx, |b| shows(b, "method"));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"method (0,0)(0,1)(2,2)".to_owned()),
+        "the effect saw the second update whole: {texts:?}"
+    );
+}
+
+/// A Rust component's event handler runs in one handler batch, as a
+/// view's listener does: the effect that reads both signals it writes
+/// runs once after it, not once per write (#6525).
+#[test]
+fn a_components_event_handler_runs_in_one_batch() {
+    let (engine, rx) = start(BATCHED_PICK);
+    let first = until(&rx, |b| shows(b, "runs 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let after = until(&rx, |b| shows(b, "runs 2") || shows(b, "runs 3"));
+    assert!(
+        after.iter().any(|b| shows(b, "runs 2")),
+        "the effect ran after the handler"
+    );
+    // Anything the press still sends.
+    let rest = until(&rx, |b| shows(b, "runs 3"));
+    assert!(
+        !after.iter().chain(&rest).any(|b| shows(b, "runs 3")),
+        "the effect ran once for both writes"
+    );
+}
+
+const THROWING_PICK: &str = r#"import { mount } from "nsh";
+import { Pick } from "test/ui";
+
+mount(() => <Pick value={1} onChange={() => { throw new Error("pick-threw-6525"); }} />);
+"#;
+
+/// What a Rust component's event handler throws is reported as the app's
+/// uncaught exception, with its message.
+#[test]
+fn a_components_event_handler_error_is_reported() {
+    crate::logs::capture();
+    let (engine, rx) = start(THROWING_PICK);
+    let first = until(&rx, |b| shows(b, "pick 1"));
+    let pick = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the pick");
+    engine
+        .control()
+        .dispatch_event(pick, EventKind::Press, EventPayload::None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while crate::logs::lines_containing("pick-threw-6525").is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let logged = crate::logs::lines_containing("pick-threw-6525");
+    assert!(
+        logged.iter().any(|l| l.contains("uncaught exception")),
+        "{logged:?}"
+    );
+}
+
 const LAZY_SHEET: &str = r#"import { mount, signal, untracked, Text } from "nsh";
 import { Sheet } from "test/ui";
 
@@ -464,7 +763,11 @@ fn a_sheet_makes_its_content_when_it_opens() {
 /// The status bar configs the app sends, until there are `count`.
 fn status_bars(rx: &Receiver<MountBatch>, count: usize) -> Vec<(StatusBarStyle, bool)> {
     let mut configs = Vec::new();
-    until(rx, |batch| {
+    while configs.len() < count {
+        // Longer than `until` waits: a busy machine makes a batch late.
+        let Ok(batch) = rx.recv_timeout(Duration::from_secs(10)) else {
+            break;
+        };
         for item in &batch.items {
             if let MountItem::Command {
                 id: ROOT_ID,
@@ -474,8 +777,7 @@ fn status_bars(rx: &Receiver<MountBatch>, count: usize) -> Vec<(StatusBarStyle, 
                 configs.push((c.style, c.hidden));
             }
         }
-        configs.len() >= count
-    });
+    }
     configs
 }
 
@@ -2062,98 +2364,192 @@ fn picked_files_past_the_apps_limit_reach_js_unread() {
     assert_eq!(asked.expect("a pick").max_size, Some(4));
 }
 
-const FOLDER_PICKER: &str = r#"import { mount, signal, Text } from "nsh";
-import { Picker } from "nsh";
+const FILE_DIALOG_APP: &str = r#"import { mount, signal, Text } from "nsh";
+import { FileDialog } from "nsh/desktop";
+import { readdir, readFile, writeFile } from "fs/promises";
 
 const shown = signal("");
 setTimeout(async () => {
-  const refused = await Picker.pickFolder({ limit: 0 }).catch((e) => e.name);
-  const over = await Picker.pickFolder({ limit: 2 }).then(() => "answered", (e) => e.name);
-  const files = await Picker.pickFolder({ limit: 3 }).catch((e) => e.code);
-  shown.set(
-    `${refused} ${over} ` +
-      (typeof files === "string"
-        ? files
-        : files.map((f) => `${f.relativePath}:${f.name}:${f.file === null ? "none" : f.file.size}`).join(" ")),
-  );
+  const out: string[] = [];
+  const before = await readdir(globalThis.FOLDER).then(() => "read", (e) => e.code);
+  out.push(`before:${before}`);
+  const cancelled = await FileDialog.openFolder();
+  out.push(`cancelled:${cancelled}`);
+  const empty = await FileDialog.openFolder();
+  out.push(`empty:${empty ? (await readdir(empty)).length : "null"}`);
+  const folder = await FileDialog.openFolder();
+  const names = folder ? await readdir(folder) : [];
+  const deep = folder ? await readFile(`${folder}/sub/deep.txt`, "utf8") : "";
+  out.push(`big:${names.length}:${deep}`);
+  const outside = await readFile(`${folder}/../secret.txt`, "utf8").then(() => "read", (e) => e.code);
+  out.push(`outside:${outside}`);
+  const pickedFiles = await FileDialog.openFiles();
+  const fileContents = await Promise.all(pickedFiles.map((p) => readFile(p, "utf8")));
+  out.push(`files:${fileContents.join(",")}`);
+  const savedCancelled = await FileDialog.saveFile({ fileName: "Export.md" });
+  out.push(`saveCancel:${savedCancelled}`);
+  const savePath = await FileDialog.saveFile({ fileName: "Export.md" });
+  if (savePath) {
+    await writeFile(savePath, "saved-content");
+    const roundTrip = await readFile(savePath, "utf8");
+    out.push(`saved:${roundTrip}`);
+    const siblingWrite = await writeFile(`${savePath}.other`, "no").then(() => "wrote", (e) => e.code);
+    out.push(`sibling:${siblingWrite}`);
+  }
+  const refused = await FileDialog.openFile({ filters: [{ name: "None", extensions: [] }] }).catch((e) => e.name);
+  const relative = await FileDialog.openFolder({ directory: "docs" }).catch((e) => e.name);
+  out.push(`${refused} ${relative}`);
+  shown.set(out.join(" "));
 }, 0);
 
 mount(() => <Text>{shown()}</Text>);
 "#;
 
-const FOLDER_PICKED: &str = "RangeError RangeError skills/README.md:README.md:5 skills/review/SKILL.md:SKILL.md:5 skills/review/refs.md:refs.md:5";
-
-/// `Picker.pickFolder` on a desktop: one folder asked for, its files
-/// reaching JS with their paths in it; one more than `limit` is asked for,
-/// and a folder holding more than `limit` rejects instead of answering a
-/// part of it.
+/// `FileDialog` on a desktop: `openFolder` returns `null` when cancelled,
+/// grants read access below a picked folder (empty or large) while keeping
+/// siblings out of reach; `openFiles` grants exact file reads; `saveFile`
+/// grants exact write + read access to the chosen destination path while
+/// keeping sibling writes out of reach.
 #[test]
-fn picked_folders_reach_js_with_their_relative_paths() {
-    let (engine, rx) = start_in(
-        FOLDER_PICKER,
+fn file_dialog_grants_picked_and_saved_paths() {
+    let dir = std::env::temp_dir().join(format!("nsh-file-dialog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let empty = dir.join("empty");
+    let big = dir.join("big");
+    let save_dir = dir.join("export");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(big.join("sub")).unwrap();
+    std::fs::create_dir_all(&save_dir).unwrap();
+    for i in 0..500 {
+        std::fs::write(big.join(format!("f{i}.txt")), "x").unwrap();
+    }
+    std::fs::write(big.join("sub/deep.txt"), "deep").unwrap();
+    std::fs::write(dir.join("secret.txt"), "no").unwrap();
+    let note_a = dir.join("a.txt");
+    let note_b = dir.join("b.txt");
+    std::fs::write(&note_a, "alpha").unwrap();
+    std::fs::write(&note_b, "beta").unwrap();
+    let save_target = save_dir.join("Export.md");
+    let app = FILE_DIALOG_APP.replace(
+        "globalThis.FOLDER",
+        &format!("{:?}", big.display().to_string()),
+    );
+    let (engine, rx) = start_with(
+        &app,
         Environment {
-            os: nsh_engine::Os::MacOs,
+            os: nsh_engine::Os::Linux,
+            file_requests: true,
             ..Environment::default()
         },
+        Some(r#"{ "picker": true }"#),
+        None,
     );
     let control = engine.control();
-    let mut asked = Vec::new();
+    let mut answers = vec![
+        vec![],
+        vec![empty.clone()],
+        vec![big.clone()],
+        vec![note_a.clone(), note_b.clone()],
+        vec![],
+        vec![save_target.clone()],
+    ]
+    .into_iter();
+    let mut open_requests = Vec::new();
+    let mut save_requests = 0usize;
+    let wanted = "before:ERR_ACCESS_DENIED cancelled:null empty:0 big:501:deep outside:ERR_ACCESS_DENIED files:alpha,beta saveCancel:null saved:saved-content sibling:ERR_ACCESS_DENIED RangeError TypeError";
     let batches = until(&rx, |batch| {
         for item in &batch.items {
             if let MountItem::Command {
                 id: ROOT_ID,
-                command: Command::PickFiles { id, request },
+                command: Command::FileRequest { id, request },
             } = item
             {
-                asked.push((request.folder, request.multiple(), request.limit));
-                let file = |path: &str| {
-                    let mut file = nsh_core::picker::PickedFile::default();
-                    file.name = path.rsplit('/').next().unwrap().into();
-                    file.relative_path = path.into();
-                    file.data = nsh_core::ImageData::new(b"skill".to_vec());
-                    file
-                };
-                let files = vec![
-                    file("skills/README.md"),
-                    file("skills/review/SKILL.md"),
-                    file("skills/review/refs.md"),
-                ];
+                match request.as_ref() {
+                    nsh_core::file_dialog::FileRequest::OpenDialog(dialog) => {
+                        open_requests.push((dialog.kind, dialog.multiple));
+                    }
+                    nsh_core::file_dialog::FileRequest::SaveDialog(_) => {
+                        save_requests += 1;
+                    }
+                    _ => {}
+                }
                 control.dispatch_event(
                     ROOT_ID,
-                    EventKind::Pick,
-                    EventPayload::Picked { id: *id, files },
+                    EventKind::FileRequest,
+                    EventPayload::file_answer(*id, answers.next().unwrap_or_default()),
                 );
             }
         }
-        shows(batch, FOLDER_PICKED)
+        shows(batch, wanted)
     });
-    assert!(
-        batches.iter().any(|b| shows(b, FOLDER_PICKED)),
-        "{batches:?}"
+    assert!(batches.iter().any(|b| shows(b, wanted)), "{batches:?}");
+    assert_eq!(
+        open_requests,
+        [
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
+            (nsh_core::file_dialog::OpenDialogKind::Files, true),
+        ]
     );
-    assert_eq!(asked, [(true, false, 3), (true, false, 4)]);
+    assert_eq!(save_requests, 2);
+    assert_eq!(
+        std::fs::read_to_string(&save_target).unwrap(),
+        "saved-content"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// iOS and Android pick no folder: `pickFolder` rejects at once, and no
-/// picker is shown.
+/// `FileDialog` is desktop-only: iOS, Android and the web reject every
+/// method at once without asking the platform.
 #[test]
-fn picked_folders_are_unavailable_on_mobile() {
-    let (_engine, rx) = start(FOLDER_PICKER);
-    let unavailable = "RangeError Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
-    let batches = until(&rx, |batch| {
-        assert!(
-            !batch.items.iter().any(|item| matches!(
-                item,
-                MountItem::Command {
-                    command: Command::PickFiles { .. },
-                    ..
-                }
-            )),
-            "no picker shown"
+fn file_dialog_is_desktop_only() {
+    const APP: &str = r#"import { mount, signal, Text } from "nsh";
+import { FileDialog } from "nsh/desktop";
+const shown = signal("");
+setTimeout(async () => {
+  const results = await Promise.all([
+    FileDialog.openFile().then(() => "ok", (e) => e.code),
+    FileDialog.openFiles().then(() => "ok", (e) => e.code),
+    FileDialog.openFolder().then(() => "ok", (e) => e.code),
+    FileDialog.openFolders().then(() => "ok", (e) => e.code),
+    FileDialog.saveFile().then(() => "ok", (e) => e.code),
+  ]);
+  shown.set(results.join(" "));
+}, 0);
+mount(() => <Text>{shown()}</Text>);
+"#;
+    let wanted = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+    for os in [
+        nsh_engine::Os::Ios,
+        nsh_engine::Os::Android,
+        nsh_engine::Os::Web,
+    ] {
+        let (_engine, rx) = start_in(
+            APP,
+            Environment {
+                os,
+                file_requests: os != nsh_engine::Os::Web,
+                ..Environment::default()
+            },
         );
-        shows(batch, unavailable)
-    });
-    assert!(batches.iter().any(|b| shows(b, unavailable)), "{batches:?}");
+        let batches = until(&rx, |batch| {
+            for item in &batch.items {
+                if let MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::FileRequest { .. },
+                } = item
+                {
+                    panic!("{os:?}: FileDialog must not send FileRequest off desktops");
+                }
+            }
+            shows(batch, wanted)
+        });
+        assert!(
+            batches.iter().any(|b| shows(b, wanted)),
+            "{os:?} {batches:?}"
+        );
+    }
 }
 
 const PASTE_LIMIT: &str = r#"import { mount, signal, Text, View } from "nsh";
@@ -2434,11 +2830,20 @@ type Route = { name: string };
 const nav = createNavStack<Route>([{ name: "home" }]);
 const home = signal<"auto" | "dark">("dark");
 const open = signal(false);
-setTimeout(() => nav.push({ name: "detail" }), 30);
-setTimeout(() => home.set("auto"), 50);
-setTimeout(() => open.set(true), 70);
-setTimeout(() => open.set(false), 100);
-setTimeout(() => nav.pop(), 130);
+// Each step waits for the one before it: timers of their own come due
+// together on a busy machine and run in one turn.
+const steps = [
+  () => nav.push({ name: "detail" }),
+  () => home.set("auto"),
+  () => open.set(true),
+  () => open.set(false),
+  () => nav.pop(),
+];
+const next = () => {
+  steps.shift()?.();
+  if (steps.length) setTimeout(next, 30);
+};
+setTimeout(next, 30);
 
 mount(() => (
   <View style={{ flex: 1 }}>
@@ -2463,8 +2868,10 @@ const STATUS_BAR_DEFAULT: &str = r##"import { signal, mount, View } from "nsh";
 import { Dialog } from "nsh/base";
 
 const open = signal(false);
-setTimeout(() => open.set(true), 30);
-setTimeout(() => open.set(false), 60);
+setTimeout(() => {
+  open.set(true);
+  setTimeout(() => open.set(false), 30);
+}, 30);
 
 mount(() => (
   <View>
@@ -2688,6 +3095,52 @@ fn the_accent_color_is_the_shade_of_the_appearance_shown() {
     assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
 }
 
+const RUST_APPEARANCE: &str = r#"import { accentColor, colorScheme, mount, Text, View } from "nsh";
+import { ThemeToggle } from "test/ui";
+
+mount(() => (
+  <View>
+    <ThemeToggle />
+    <Text>{`js ${colorScheme()} ${accentColor()}`}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn rust_set_color_scheme_updates_js_color_scheme_and_accent() {
+    let accent = Environment {
+        color_scheme: nsh_core::platform::ColorScheme::Dark,
+        accent_color: Some(nsh_core::element::AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+        ..Environment::default()
+    };
+    let (engine, rx) = start_with(RUST_APPEARANCE, accent, None, None);
+    let first = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    let toggle = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("ThemeToggle button");
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_light = until(&rx, |b| shows(b, "js light #005FB8"));
+    assert!(
+        after_light.iter().any(|b| shows(b, "js light #005FB8")),
+        "{after_light:?}"
+    );
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_dark = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    assert!(
+        after_dark.iter().any(|b| shows(b, "js dark #60CDFF")),
+        "{after_dark:?}"
+    );
+}
+
 const FONT_SCALE: &str = r#"import { colorScheme, fontScale, mount, setFontScale, signal, Text, View } from "nsh";
 
 const refused = [0, -1, NaN, Infinity, 1e300, "large", null].map((scale) => {
@@ -2806,7 +3259,7 @@ fn token_reads_the_apps_theme_in_the_appearance_shown() {
         } else {
             "#00ff00ff"
         };
-        let wanted = format!("up {up} radius 8 font Inter primary true");
+        let wanted = format!("up {up} radius 8 font Inter, sans-serif primary true");
         let batches = until(&rx, |b| shows(b, &wanted));
         assert!(batches.iter().any(|b| shows(b, &wanted)), "{batches:?}");
     };
@@ -3238,6 +3691,13 @@ const add = (entry) => log.set([...log(), entry]);
 const where = ({ bounds }) =>
   bounds === null ? "null" : `${bounds.origin.x},${bounds.origin.y} ${bounds.size.width}x${bounds.size.height}`;
 Tray.set({
+  menu: [{ label: "Loading" }],
+  onMenuOpen: (...args) => {
+    if (args.length !== 0) throw new Error("expected no arguments");
+    Tray.set(mail);
+  },
+});
+const mail = {
   tooltip: "Mail",
   menu: [{ label: "Open", onSelect: (...args) => add(`open ${args.length}`) }],
   onClick: (event) => {
@@ -3250,7 +3710,7 @@ Tray.set({
       });
     }
   },
-});
+};
 
 mount(() => <Window id="main"><Text>{log().join(" | ") || "none"}</Text></Window>);
 "#;
@@ -3321,9 +3781,22 @@ fn tray_clicks_report_the_icons_bounds() {
     );
 
     let set = trays(&wait("none"));
-    let [Some(first)] = &set[..] else {
+    let [Some(initial)] = &set[..] else {
         panic!("one tray: {set:?}");
     };
+    assert_ne!(initial.menu_open, 0);
+    // The popup continuation must see the tray installed by the hook,
+    // even when that is the only command and no view changed.
+    let (tx, ready) = std::sync::mpsc::channel();
+    assert!(control.prepare_tray_menu(initial.menu_open, move || tx.send(()).unwrap()));
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let updated = trays(&rx.try_iter().collect::<Vec<_>>());
+    let [Some(first)] = &updated[..] else {
+        panic!("updated tray before popup: {updated:?}");
+    };
+    assert_eq!(first.menu_open, 0);
     assert_ne!(first.click, 0);
     click(first.click, Some(frame));
     wait("1200,0 30x24");
@@ -14113,4 +14586,28 @@ fn base_popups_take_platform_view_props_from_tsx() {
         (None, None),
         "none given, none taken"
     );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn signal_writes_in_effects_name_the_app_source_line() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { effect, mount, signal, Text } from "nsh";
+console.log("effect write site app starts");
+const source = signal("one");
+const copy = signal("");
+effect(() => copy.set(source()));
+mount(() => <Text>{() => copy() === "two" ? "Copied" : "Ready"}</Text>);
+setTimeout(() => source.set("two"), 0);
+"#,
+    );
+    until(&rx, |b| shows(b, "Copied"));
+    let warned = crate::logs::lines_containing_on_thread_of(
+        "effect write site app starts",
+        "a signal was written in",
+    );
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    // The bundle's location is mapped back to the app's file and line.
+    assert!(warned[0].contains(".tsx:5:"), "{warned:?}");
 }

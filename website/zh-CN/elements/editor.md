@@ -115,7 +115,7 @@ fn native(registry: &mut Registry) {
 - **撤销** 以一整段输入为单位：一个单词、一次删除、一个命令。移动或点击开始新的一步。
 - **折叠。** 后面跟着缩进更深的行的那一行，可以用行号栏中的标记把这些行折叠起来：`⌄` 折叠，`›` 和行后的 `⋯` 展开。光标移入折叠处时，折叠会打开（[折叠](#folding)）。
 - **点击。** 使用指针时，单击放置光标，双击选中一个单词，三击选中一行，Shift 点击扩展选区，拖动按点击所选的单位选择。Alt+Shift 拖动（Option+Shift；Linux 上也可用 Control+Alt）选择一个矩形块：每行一个选区，列的范围相同，在较短的行末尾之后也保持这些列。在触摸屏上，轻点放置光标，双击或长按选中手指下的单词，选区两端的手柄随手指拖动移动各自的一端（手柄周围的文本仍可用手指滚动）。
-- **剪贴板。** 没有选区时复制和剪切取光标所在的整行，粘贴时这些行会作为整行插入到光标所在行的上方。
+- **剪贴板。** 没有选区时复制和剪切取光标所在的整行，粘贴时这些行会作为整行插入到光标所在行的上方。`onPaste` 在插入文本之前报告每次粘贴的内容（`{ text, html, files, tooLarge, uris }`，与 [`Input`](./input.md) 相同）。设置 `pasteBehavior="report"` 可阻止默认插入，由应用处理粘贴内容并通过 `insert(...)` 自行插入。在原生平台上，送达 `onPaste` 的本地 `file:` URL 会按精确路径获得只读的 `fs/promises` 访问权限。
 
 `readOnly` 保持文本不变，同时仍可选择、搜索和复制。
 
@@ -281,7 +281,7 @@ const range = (line: number, start: number, end: number) => ({ start: { line, co
 
 ### 字体
 
-装饰的 `fontFamily` 和 `fontSize` 设置其文本的字体，于是基于 `Editor` 的 Markdown 笔记应用可以让行内代码和代码块用等宽字体、让标题更大。编辑器用这个字体测量文本：光标、选区、点击和软换行都随之而定。一行的高度取其中最大的文本所需：编辑器的 `lineHeight` 按字号等比放大（13 点、行高 20 点的编辑器中，26 点的标题占 40 点的一行），且不低于 `lineHeight`。带字体的装饰重叠时，最内层装饰的字体族和字号胜出，两者各自取（内层的 `fontFamily` 保留外层的 `fontSize`）。字体请在这里设置，不要用 `class` 或 `style`，编辑器不会按它们测量。在终端中文本保持在其单元格中。
+装饰的 `fontFamily`、`fontSize` 和 `fontWeight` 设置其文本的字体，于是基于 `Editor` 的 Markdown 笔记应用可以让行内代码和代码块用等宽字体、让标题更大更粗。编辑器用这个字体测量文本：光标、选区、点击和软换行都随之而定。一行的高度取其中最大的文本所需：编辑器的 `lineHeight` 按字号等比放大（13 点、行高 20 点的编辑器中，26 点的标题占 40 点的一行），且不低于 `lineHeight`。带字体的装饰重叠时，最内层装饰的字体族、字号和字重胜出，三者各自取（内层的 `fontFamily` 保留外层的 `fontSize` 和 `fontWeight`）。字体和字重请在这里设置，不要用 `class` 或 `style`，编辑器不会按它们测量（比例字体下把加粗写在 `class` 里会让字形画得比测宽更宽，导致光标和选区偏移）。在终端中文本保持在其单元格中。
 
 ```tsx
 <Editor
@@ -291,7 +291,7 @@ const range = (line: number, start: number, end: number) => ({ start: { line, co
   fontSize={15}
   lineHeight={24}
   decorations={[
-    { range: range(0, 0, 14), fontSize: 22, class: "font-semibold" },
+    { range: range(0, 0, 14), fontSize: 22, fontWeight: 600 },
     { range: range(2, 8, 20), fontFamily: "Menlo", class: "bg-zinc-500/10" },
   ]}
   class="flex-1"
@@ -343,7 +343,7 @@ const kinds: Record<string, EditorToken> = { keyword: "keyword", function: "titl
 
 ### 标签
 
-装饰的 `label` 在其范围的位置显示一段文字：写成 `⏰ 2026-11-25 09:00` 的日期显示为「明天 09:00」标签，链接的源文本显示为它的标题。`labelClass` 和 `labelStyle` 设置标签框的样式（背景、圆角、内边距），标签框位于行内、与文本居中对齐，宽度按它排版的结果。标签文字使用其所在位置由装饰的 `fontFamily` / `fontSize` 设置的字体（标题中的日期与标题同样大小），除非 `labelClass` 另行设置。当编辑器有焦点、且有光标或选区接触到这个范围（在范围内或在它的任一端）时，改为显示范围的原文，光标像在其他文本中一样在其中移动和编辑；光标离开后，标签重新出现。文本仍属于文档：复制、撤销、搜索和屏幕阅读器读到的都是原文。在空范围（`start == end`）上，标签以行内虚拟文本的形式插入而不隐藏任何原文（如参数提示、行尾诊断），光标接触到它时仍保持显示。非空范围必须位于同一行内；与前面一个替换标签重叠的范围显示原文，落在生效替换标签内部的空范围标签也会跳过显示。
+装饰的 `label` 在其范围的位置显示一段文字：写成 `⏰ 2026-11-25 09:00` 的日期显示为「明天 09:00」标签，链接的源文本显示为它的标题。`labelClass` 和 `labelStyle` 设置标签框的样式（背景、圆角、内边距），标签框位于行内、与文本居中对齐，宽度按它排版的结果。标签文字使用其所在位置由装饰的 `fontFamily` / `fontSize` / `fontWeight` 设置的字体（标题中的日期与标题同样大小和字重），除非 `labelClass` 另行设置。当编辑器有焦点、且有光标或选区接触到这个范围（在范围内或在它的任一端）时，改为显示范围的原文，光标像在其他文本中一样在其中移动和编辑；光标离开后，标签重新出现。文本仍属于文档：复制、撤销、搜索和屏幕阅读器读到的都是原文。在空范围（`start == end`）上，标签以行内虚拟文本的形式插入而不隐藏任何原文（如参数提示、行尾诊断），光标接触到它时仍保持显示。非空范围必须位于同一行内；与前面一个替换标签重叠的范围显示原文，落在生效替换标签内部的空范围标签也会跳过显示。
 
 ```tsx
 <Editor
@@ -439,6 +439,8 @@ const folded = new Map<string, EditorFoldRange[]>();
 <Button onPress={() => editor.foldLevel(2)}><Text>折叠方法</Text></Button>
 ```
 
+在设置 `value` 后立即调用 `setFolds(ranges)`，即可在新文本的首帧恢复折叠。传入空数组可清除折叠。调用 `revealLineAtTop(line)` 可恢复顶部行。
+
 <a id="breakpoints-and-context-menus"></a>
 
 ## 断点和上下文菜单
@@ -479,10 +481,11 @@ const breakpoints = signal<number[]>([]);
 设置 `completion` 后，编辑器向应用请求建议，并把它们显示为正在输入的单词下方的列表（靠近窗口底部时显示在上方）：
 
 - 在单词末尾输入字母、数字或 `_` 时，以 `onCompletionRequest(event)` 请求，触发方式为 `"typing"`：`event` 包含它的 `id`、光标的 `offset` 和 `position`、`query`（目前输入的单词）以及查询开始处的偏移 `queryStart`。`completionTriggerCharacters` 中的每一项（`["."]`、`["::", "<"]`）在输入后以空查询请求，触发方式为 `"character"`（并带有 `character`）；`showCompletions()` 或 `run("showCompletions")` 在光标处请求，触发方式为 `"invoked"`。
-- 应用以 `presentCompletions(event.id, items)` 回应。每一项是语言服务器 `CompletionItem` 的形状：`label`，以及可选的 `kind`（`"function"`、`"variable"`、`"class"`……）、`detail`、`documentation`、`insertText`、`filterText`、`sortText` 和 `range`。显示的是对最新请求的回应；更早的回应，或光标已离开的单词的回应，会被搁置。
+- 应用以 `presentCompletions(event.id, items)` 回应。每一项是语言服务器 `CompletionItem` 的形状：`label`，以及可选的 `kind`（`"function"`、`"variable"`、`"class"`……）、`detail`、`documentation`、`insertText`、`filterText`、`sortText`、`range` 和 `additionalTextEdits`。显示的是对最新请求的回应；更早的回应，或光标已离开的单词的回应，会被搁置。
 - 继续输入时列表就地过滤：查询按顺序、不区分大小写地匹配每一项的 `filterText`（否则是它的标签），以查询开头的项在前，其次是最紧凑的匹配，再按 `sortText` 排序。匹配的字母会突出显示。传入 `incomplete: true`（`presentCompletions(id, items, true)`）时，编辑器随着继续输入再次请求。
 - 上下方向键（以及 Control+P / Control+N）在列表中移动，Page Up 和 Page Down 按页移动，Enter 和 Tab 接受，Escape 关闭。指针标记一项，点击（触摸屏上轻点）接受它。选中项的 `documentation` 显示在列表旁边。
-- 接受时，用该项的 `insertText`（否则是它的标签）替换它的 `range`（否则是查询），作为撤销一次撤回的一步，在光标处以及前面文本相同的其他每个光标处进行，并报告 `onCompletionAccept({ item })`。
+- 接受时，用该项的 `insertText`（默认用标签）替换 `range`（默认为查询范围）。编辑器也会替换其他光标前相同的文本，然后报告 `onCompletionAccept({ item })`。
+- 要在补全时一并导入符号，可在补全项的 `additionalTextEdits` 中传入一组与 `edit` 相同的 `{ range, text }`。坐标以发出请求时的文档为准。即使有多个光标，额外编辑也只执行一次。撤销一次即可恢复原文和选区。所有范围都须有效、互不重叠且起点不同。否则编辑器会关闭列表，保留原文，也不会触发 `onCompletionAccept`。继续输入时，列表会就地过滤。编辑器会随输入调整额外编辑的位置。如果输入改动了额外编辑要替换的内容，编辑器会取消整个补全操作。
 - 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
 - 光标离开单词、输入空格或其他标点、编辑器失去焦点，以及光标滚出视野时，列表关闭。
 
@@ -515,6 +518,7 @@ let editor!: EditorRef;
 - `onHoverEnd()`：鼠标离开了单词或编辑器，或者它下面的文本改变或滚动了。
 - `onTextPress(event)`：一个字符被点击，在编辑器放好光标之后：`{ position, offset, range, pagePosition, modifiers, clicks }`。
 - `caretBounds()` 和 `rangeBounds(range)`：光标和一个范围的位置 `{ bounds, pageBounds }`（在编辑器中和在根视图中）：应用的弹出层在那里打开。
+- `offsetAt(point)`：文本中最接近 `point` 的字符偏移（根视图坐标，同 `onTextPress` 的 `pagePosition`）：不点击也能放好光标——离该点最近的字符边界，文本左侧的空白取所在行行首，行末之后取行尾。它跟随编辑器周围的滚动与移动；编辑器布局之前为 `null`。
 
 ```tsx
 const hover = signal<EditorHoverEvent | null>(null);
@@ -574,6 +578,16 @@ let editor!: EditorRef;
 ## 尺寸与滚动
 
 设置 `minRows` 和 / 或 `maxRows` 时，编辑器随文本增高：它和文本的行一样高，至少 `minRows` 行，到 `maxRows` 行起文本滚动，就像消息输入框或笔记本的单元格。否则由应用决定它的尺寸，`scrollBeyondLastLine` 让文本滚动到最后一行之后：最多一屏（`true`，默认）、完全不（`false`）或若干行。光标移动时，它上下各保留 `cursorSurroundingLines` 行在视野内。拖动选择越过编辑器的边缘时会继续滚动，指针越远滚得越快。
+
+`revealLineAtTop(line)` 将指定行（从 0 开始）放在顶部。若该行被折叠隐藏，则显示折叠的首行。滚动位置受内容范围限制。布局调整期间，该行会保持在顶部，直到文本改变，或读者或应用滚动编辑器。
+
+```tsx
+function openFile(file: { text: string; folds?: EditorFoldRange[]; line?: number }) {
+  value.set(file.text);
+  editor.setFolds(file.folds ?? []);
+  editor.revealLineAtTop(file.line ?? 0);
+}
+```
 
 编辑器放在圆角容器里，或上面浮着栏时，`scrollbarInset` 让滚动条与编辑器各边保持这段距离，和[滚动视图](./scroll.md)的一样；文本仍从下面滚过。竖向滚动条和概览标尺按它的上、下、右边让开，横向滚动条（未开 `softWrap` 时）按它的左、右、下边让开。
 
@@ -638,9 +652,11 @@ const scrolled = signal(false);
 | `folds()` | `Promise<EditorFoldRange[]>`：已折叠的范围，包括嵌套的。 |
 | `setFolds(folds)` | 恰好折叠 `folds`。 |
 | `scrollToLine(line)` | 把第 `line` 行滚动到视野中，并展开隐藏它的折叠。 |
+| `revealLineAtTop(line)` | 把第 `line` 行滚动到顶部。 |
 | `canUndo()`、`canRedo()` | `Promise<boolean>`：是否有可以撤销或重做的编辑。 |
 | `caretBounds()` | `Promise<EditorBounds \| null>`：主光标的框 `{ bounds, pageBounds }`，在编辑器中（已计入它的滚动）和在根视图中；编辑器布局之前为 `null`。 |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`：`range` 的框，它覆盖的每一行一个。 |
+| `offsetAt(point)` | `Promise<number \| null>`：文本中最接近 `point`（根视图坐标，同 `onTextPress` 的 `pagePosition`）的 UTF-16 偏移：离该点最近的字符边界，文本左侧的空白取所在行行首，行末之后取行尾；编辑器布局之前为 `null`。 |
 | `scrollOffset()`、`setScrollOffset(offset)` | `Promise<Point>`：文本滚动了多远；把它滚动到 `{ x, y }`。 |
 | `visibleRange()` | `Promise<EditorRange>`：视口显示的文本，从第一行的开头到最后一行的结尾。 |
 | `selectedText()` | `Promise<string>`：主选区的文本。 |
@@ -809,6 +825,7 @@ let editor!: EditorRef;
 | `completion` | `.completion(..)` | `boolean` | `false` | 编辑器请求建议并把它们显示为列表（[补全](#补全)）。 |
 | `completionTriggerCharacters` | `.completion_trigger_characters(..)` | `string[]` | `[]` | 输入时还会请求补全的字符。 |
 | `inlineCompletionDelay` | `.inline_completion_delay(..)` | `number` | `300` | 停止输入多少毫秒后请求行内补全。 |
+| `pasteBehavior` | `.paste_behavior(PasteBehavior::Report)` | `"insert" \| "report"` | `"insert"` | 粘贴做什么：`"insert"` 在触发 `onPaste` 后插入粘贴的文本，`"report"` 不插入任何内容，由应用处理 `onPaste` 报告的内容。图片和文件从不插入。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | | 编辑器的盒子。 |
 
 <a id="events"></a>
@@ -834,6 +851,7 @@ let editor!: EditorRef;
 | `onDefinitionRequest` | `.on_definition_request(\|event: &EditorDefinitionRequest\| ..)` | 编辑器请求一个定义：`{ id, position, offset, range, trigger }`（[跳转到定义](#跳转到定义与代码操作)）。 |
 | `onCodeActionRequest` | `.on_code_action_request(\|event: &EditorCodeActionRequest\| ..)` | 用户请求代码操作：`{ range, position, bounds? }`。 |
 | `onScroll` | `.on_scroll(\|e: &EditorEvent\| ..)` | 文本滚动了，或者内容或视口的尺寸变了：`{ offset, contentSize, size }`，与 `Scroll` 的相同（Rust 中为 `EditorEvent::Scroll(offset, content_size, size)`）。编辑器完成布局时触发一次，之后其中任何一项变化时再触发（[尺寸与滚动](#size-and-scrolling)）。 |
+| `onPaste` | `.on_paste(\|e: &PasteEvent\| ..)` | 用户粘贴了内容：`{ text, html, files, tooLarge, uris }`，与 [`Input`](./input.md) 的 `onPaste` 相同（图片作为 `File` 在 `files` 中，本地文件为 `file:` URL）。在插入文本的 `onChange` 之前触发。 |
 
 <a id="accessibility"></a>
 

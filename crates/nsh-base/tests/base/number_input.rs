@@ -219,7 +219,22 @@ fn other_keyboards_digits_signs_and_decimal_comma_read_as_ascii() {
     app.clear("label:Quantity").unwrap();
     app.type_text("label:Quantity", "3,25").unwrap();
     app.wait_for("text:Value 3.25").unwrap();
-    assert_eq!(field(&app), "3.25");
+    // The field keeps the comma the user typed (#6777).
+    assert_eq!(field(&app), "3,25");
+}
+
+#[test]
+fn a_typed_decimal_comma_stays_through_steps() {
+    let mut app = start(controlled(None));
+    app.type_text("label:Quantity", "2,5").unwrap();
+    app.wait_for("text:Value 2.5").unwrap();
+    assert_eq!(field(&app), "2,5");
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 3.5").unwrap();
+    assert_eq!(field(&app), "3,5");
+    app.press_key("tab").unwrap();
+    app.idle(std::time::Duration::from_millis(50)).unwrap();
+    assert_eq!(field(&app), "3,5");
 }
 
 #[test]
@@ -692,11 +707,27 @@ fn readonly_blur_and_submit_keep_out_of_range_value_without_change() {
         assert!(app.shows("Value 50"), "uncontrolled={uncontrolled}");
         assert!(app.shows("Changes []"), "uncontrolled={uncontrolled}");
 
-        // Focus then Enter: submits the unchanged value without clamping or Change.
+        // Focus then Enter: a read-only field ignores Return and keeps its focus.
         app.press("text:Focus").unwrap();
         app.wait_for("text:Events [focus, blur, focus]").unwrap();
         app.press_key("enter").unwrap();
-        app.wait_for("text:Events [focus, blur, focus, submit 50, blur]")
+        app.idle(Duration::from_millis(50)).unwrap();
+        assert!(
+            app.shows("Events [focus, blur, focus]"),
+            "uncontrolled={uncontrolled}"
+        );
+
+        // A submit the platform still reports passes the unchanged value on, without
+        // clamping or Change.
+        app.engine().control().dispatch_event(
+            field_id,
+            EventKind::SubmitEditing,
+            EventPayload::Text {
+                text: "50".into(),
+                count: 0,
+            },
+        );
+        app.wait_for("text:Events [focus, blur, focus, submit 50]")
             .unwrap();
         assert_eq!(field(&app), "50", "uncontrolled={uncontrolled}");
         assert!(app.shows("Value 50"), "uncontrolled={uncontrolled}");

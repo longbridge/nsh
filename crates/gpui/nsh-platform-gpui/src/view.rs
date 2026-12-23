@@ -211,13 +211,23 @@ impl ViewState {
         r
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// Its transform (static entries, overridden by animated ones) around
@@ -308,9 +318,20 @@ impl ViewState {
         if z != 1.0 {
             local = local.scale(z, z);
         }
-        match child.transform() {
+        let m = match child.transform() {
             Some(t) => Mat4::mul(&t, &local),
             None => local,
+        };
+        self.scale_content(m)
+    }
+
+    /// `m`, a child's transform into its coordinates, then the scale a
+    /// shared element's move draws its children at ([`Self::content_scale`]):
+    /// drawing and hit testing both go through it.
+    pub(crate) fn scale_content(&self, m: Mat4) -> Mat4 {
+        match self.content_scale() {
+            Some((k, at)) => m.then(&Mat4::new().translate(at.x.0, at.y.0).scale(k, k)),
+            None => m,
         }
     }
 }
@@ -324,6 +345,9 @@ struct Node {
     children: RefCell<Vec<NshView>>,
     /// Set on a surface's root only.
     invalidate: RefCell<Option<Invalidate>>,
+    /// Scroll views in this subtree, including this view. Nested bars
+    /// follow a parent that scrolled without walking the other children.
+    scrolls: Cell<u32>,
 }
 
 thread_local! {
@@ -378,6 +402,7 @@ impl NshView {
             parent: RefCell::new(Weak::new()),
             children: RefCell::new(Vec::new()),
             invalidate: RefCell::new(None),
+            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
         }))
     }
 
@@ -553,6 +578,7 @@ impl NshView {
             .unwrap_or(children.len());
         children.insert(at, self.clone());
         drop(children);
+        parent.track_scrolls(self.scroll_count(), true);
         parent.changed();
     }
 
@@ -562,7 +588,9 @@ impl NshView {
         let parent = self.0.parent.replace(Weak::new()).upgrade();
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);
-            NshView(parent).changed();
+            let parent = NshView(parent);
+            parent.track_scrolls(self.scroll_count(), false);
+            parent.changed();
         }
     }
 
@@ -579,14 +607,17 @@ impl NshView {
             return;
         }
         let mut removed = FxHashSet::with_capacity_and_hasher(children.len(), Default::default());
+        let mut removed_scrolls = 0u32;
         for child in children {
             if child.parent_view().as_ref() == Some(self) && removed.insert(child.ptr_id()) {
+                removed_scrolls += child.scroll_count();
                 child.0.parent.replace(Weak::new());
             }
         }
         if removed.is_empty() {
             return;
         }
+        self.track_scrolls(removed_scrolls, false);
         self.0
             .children
             .borrow_mut()
@@ -597,8 +628,34 @@ impl NshView {
     /// Drops parent and child links on a detached view in $O(1)$ (used by
     /// `Mounter::clear`).
     pub(crate) fn clear_detached_links(&self) {
+        bump_a11y_epoch();
         self.0.parent.replace(Weak::new());
         self.0.children.borrow_mut().clear();
+        self.0
+            .scrolls
+            .set(u32::from(self.kind() == ViewKind::Scroll));
+    }
+
+    fn track_scrolls(&self, count: u32, attached: bool) {
+        if count == 0 {
+            return;
+        }
+        let mut cur = Some(self.0.clone());
+        while let Some(node) = cur {
+            let current = node.scrolls.get();
+            debug_assert!(attached || current >= count);
+            node.scrolls.set(if attached {
+                current + count
+            } else {
+                current.saturating_sub(count)
+            });
+            cur = node.parent.borrow().upgrade();
+        }
+    }
+
+    /// Scroll views in this subtree, including this view.
+    pub(crate) fn scroll_count(&self) -> u32 {
+        self.0.scrolls.get()
     }
 
     /// Hosts `item` at `rect` (or moves it there).
@@ -724,13 +781,19 @@ mod tests {
         kept.insert_before(&parent, None);
         invalidations.set(0);
 
+        let epoch_before = a11y_epoch();
         parent.unparent_children(&kids);
+        assert_ne!(a11y_epoch(), epoch_before);
 
         assert_eq!(parent.child_views(), vec![kept]);
         for child in &kids {
             assert!(child.parent_view().is_none());
         }
         assert_eq!(invalidations.get(), 1);
+
+        let epoch_before_clear = a11y_epoch();
+        parent.clear_detached_links();
+        assert_ne!(a11y_epoch(), epoch_before_clear);
     }
 
     #[test]
@@ -778,5 +841,147 @@ mod tests {
             "GPUI bulk unparent (N={n}, depth=8): before={before:?}, after={after:?}, speedup={:.1}x",
             before.as_secs_f64() / after.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn scroll_count_tracks_attach_reparent_detach_and_bulk_unparent() {
+        let root = NshView::new(0, ViewKind::View);
+        let outer = NshView::new(1, ViewKind::Scroll);
+        let branch = NshView::new(2, ViewKind::View);
+        let inner = NshView::new(3, ViewKind::Scroll);
+        let sibling = NshView::new(4, ViewKind::Scroll);
+        let leaf = NshView::new(5, ViewKind::View);
+
+        assert_eq!(root.scroll_count(), 0);
+        assert_eq!(outer.scroll_count(), 1);
+        assert_eq!(inner.scroll_count(), 1);
+
+        inner.insert_before(&branch, None);
+        leaf.insert_before(&branch, None);
+        assert_eq!(branch.scroll_count(), 1);
+
+        outer.insert_before(&root, None);
+        branch.insert_before(&outer, None);
+        sibling.insert_before(&outer, None);
+        assert_eq!(outer.scroll_count(), 3);
+        assert_eq!(root.scroll_count(), 3);
+
+        // Reparent a subtree carrying a nested scroll view.
+        let other = NshView::new(6, ViewKind::View);
+        other.insert_before(&root, None);
+        branch.insert_before(&other, None);
+        assert_eq!(outer.scroll_count(), 2);
+        assert_eq!(other.scroll_count(), 1);
+        assert_eq!(root.scroll_count(), 3);
+
+        // Bulk unparent decrements ancestors once.
+        outer.unparent_children(std::slice::from_ref(&sibling));
+        assert_eq!(outer.scroll_count(), 1);
+        assert_eq!(root.scroll_count(), 2);
+
+        // Bulk unparent multiple children with nested scroll views.
+        let extra1 = NshView::new(7, ViewKind::Scroll);
+        let extra2 = NshView::new(8, ViewKind::Scroll);
+        extra1.insert_before(&outer, None);
+        extra2.insert_before(&outer, None);
+        assert_eq!(outer.scroll_count(), 3);
+        outer.unparent_children(&[extra1, extra2]);
+        assert_eq!(outer.scroll_count(), 1);
+
+        // Detaching a subtree clears ancestor counts; clear_detached_links
+        // resets a detached node's count back to itself.
+        branch.unparent();
+        assert_eq!(other.scroll_count(), 0);
+        assert_eq!(branch.scroll_count(), 1);
+        branch.clear_detached_links();
+        assert_eq!(branch.scroll_count(), 0);
+        inner.clear_detached_links();
+        assert_eq!(inner.scroll_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_gpui_nested_scroll_walk() {
+        fn walk_all(view: &NshView, hits: &mut usize) {
+            for child in view.child_views() {
+                if child.state().scroll.is_some() {
+                    *hits += 1;
+                }
+                walk_all(&child, hits);
+            }
+        }
+        fn walk_pruned(view: &NshView, hits: &mut usize) {
+            if view.scroll_count() <= u32::from(view.state().scroll.is_some()) {
+                return;
+            }
+            view.with_children(|children| {
+                for child in children {
+                    let nested = child.scroll_count();
+                    if nested == 0 {
+                        continue;
+                    }
+                    let itself = u32::from(child.state().scroll.is_some());
+                    if itself != 0 {
+                        *hits += 1;
+                    }
+                    if nested > itself {
+                        walk_pruned(child, hits);
+                    }
+                }
+            });
+        }
+
+        const ROWS: u32 = 10_000;
+        const FRAMES: usize = 200;
+
+        // 1. Long list (10k rows, no nested scroll).
+        let list = NshView::new(0, ViewKind::Scroll);
+        for i in 0..ROWS {
+            let row = NshView::new(10 + i * 2, ViewKind::View);
+            let label = NshView::new(11 + i * 2, ViewKind::Text);
+            label.insert_before(&row, None);
+            row.insert_before(&list, None);
+        }
+
+        // 2. Long Editor (vertical scroll containing a gutter of 10k line
+        //    numbers and a horizontal scroll holding 10k code lines).
+        let editor = NshView::new(1, ViewKind::Scroll);
+        let row_wrap = NshView::new(2, ViewKind::View);
+        row_wrap.insert_before(&editor, None);
+        let gutter = NshView::new(3, ViewKind::View);
+        gutter.insert_before(&row_wrap, None);
+        let horiz = NshView::new(4, ViewKind::Scroll);
+        horiz.insert_before(&row_wrap, None);
+        for i in 0..ROWS {
+            let num = NshView::new(100_000 + i, ViewKind::Text);
+            num.insert_before(&gutter, None);
+            let line = NshView::new(200_000 + i, ViewKind::Text);
+            line.insert_before(&horiz, None);
+        }
+
+        for (name, root, expected) in [("list_10k", &list, 0), ("editor_10k", &editor, 1)] {
+            let mut hits_before = 0usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..FRAMES {
+                walk_all(root, &mut hits_before);
+            }
+            let before = t0.elapsed();
+            assert_eq!(hits_before, expected * FRAMES);
+
+            let mut hits_after = 0usize;
+            let t1 = std::time::Instant::now();
+            for _ in 0..FRAMES {
+                walk_pruned(root, &mut hits_after);
+            }
+            let after = t1.elapsed();
+            assert_eq!(hits_after, expected * FRAMES);
+
+            println!(
+                "GPUI {name} ({FRAMES} frames): before={:.2} µs/frame, after={:.3} µs/frame, speedup={:.1}x",
+                before.as_secs_f64() * 1e6 / FRAMES as f64,
+                after.as_secs_f64() * 1e6 / FRAMES as f64,
+                before.as_secs_f64() / after.as_secs_f64().max(1e-12)
+            );
+        }
     }
 }

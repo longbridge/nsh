@@ -603,16 +603,7 @@ fn log_line(s: &PerfSnapshot, phases: &[Stat; 3]) -> String {
         s.process
             .memory
             .map_or_else(|| "-".to_owned(), |m| format!("{:.1} MB", m as f64 / 1e6)),
-        s.memory.map_or_else(
-            || "heap - objects - nodes - ids -".to_owned(),
-            |m| format!(
-                "heap {:.1} MB objects {} nodes {} ids {}",
-                m.js_heap as f64 / 1e6,
-                m.js_objects,
-                m.nodes,
-                m.node_ids
-            ),
-        ),
+        nsh_engine::perf::memory_fields(s.memory.as_ref()),
         s.gc.count,
         ms(s.gc.longest),
         s.gc.auto,
@@ -781,7 +772,9 @@ mod tests {
         assert!(readings(&snapshot).contains("HEAP 85 MB  640.0k obj  NODES 6.1k/2.1M\n"));
         let line = log_line(&snapshot, &Default::default());
         assert!(
-            line.ends_with("heap 85.0 MB objects 640000 nodes 6100 ids 2097152 gc 0/0.0 auto 0/0.0"),
+            line.ends_with(
+                "heap 85.0 MB objects 640000 nodes 6100 ids 2097152 gc 0/0.0 auto 0/0.0"
+            ),
             "{line}"
         );
     }

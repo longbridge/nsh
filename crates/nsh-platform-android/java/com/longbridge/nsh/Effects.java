@@ -28,6 +28,8 @@ final class Effects {
     Decor.Gradient[] gradients = new Decor.Gradient[0];
     /** `maskImage`, top layer first. */
     Decor.Gradient[] masks = new Decor.Gradient[0];
+    /** `backgroundClip: "text"` (`Decor.clipText`). */
+    boolean clipText;
     Filters filters, backdrop;
     int blend;
     float outlineWidth, outlineOffset;
@@ -142,6 +144,7 @@ final class Effects {
         }
         e.gradients = gradients(b, density);
         e.masks = gradients(b, density);
+        e.clipText = b.getInt() != 0;
         e.filters = filters(b, density);
         e.backdrop = filters(b, density);
         e.blend = b.getInt();

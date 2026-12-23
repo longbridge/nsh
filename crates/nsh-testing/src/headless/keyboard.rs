@@ -115,9 +115,10 @@ impl Headless {
     /// The step `keyboard.type(<text>)`: presses a key that types `text`
     /// on the layout in use with no modifiers (a French layout's `é`, a
     /// Russian layout's `ж`, Shift+A's `A`), which no keystroke names. A
-    /// binding of typed characters takes it (`on_key_char`) while no text
-    /// input edits, as the platforms deliver the text a key types; with
-    /// none, the key does nothing here.
+    /// binding of typed characters takes it (`on_key_char`), as the
+    /// platforms deliver the text a key types: while a text input edits,
+    /// only one that fires in text does. With none, the text input with
+    /// the focus types it; else the key does nothing here.
     pub fn press_char(&mut self, text: &str) -> Result<(), String> {
         self.step(format!("keyboard.type({text})"));
         self.input_with(nsh_core::platform::InputModality::Keyboard);
@@ -126,12 +127,24 @@ impl Headless {
             .as_ref()
             .and_then(|w| w.focused())
             .unwrap_or(ROOT_ID);
-        let mut focus = KeyFocus::default();
-        focus.editing = self
+        let input = self
             .screen
             .focused()
-            .is_some_and(|view| self.screen.in_focus_scope(view));
-        self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+            .filter(|&view| self.screen.in_focus_scope(view));
+        let composing = input
+            .and_then(|id| self.screen.input(id))
+            .is_some_and(|i| i.composition.is_some());
+        if !composing {
+            let mut focus = KeyFocus::default();
+            focus.editing = input.is_some();
+            let taken =
+                self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+            if !taken && let Some(id) = input {
+                for c in text.chars() {
+                    self.key(id, c);
+                }
+            }
+        }
         self.done()
     }
 
@@ -194,52 +207,26 @@ impl Headless {
         if !stroke.modifiers.holds_shortcut() {
             self.input_with(nsh_core::platform::InputModality::Keyboard);
         }
-        // A text input the newest modal over its window covers (the app
-        // left the focus under a dialog where the platform does not move it
-        // into the modal) edits nothing: the modal's window has the keys,
-        // as on Android, whose dialog is a window of its own, so Escape
-        // reaches the dialog instead of the input under it.
-        let input = self
-            .screen
-            .focused()
-            .filter(|&view| self.screen.in_focus_scope(view));
+        let (input, control, window, focus) = self.keymap_focus();
         let editing = input.is_some();
-        // The control with the keyboard focus, which Return and Space press
-        // (a stop that takes no presses, a `focusable` chart, hears its keys
-        // through the keymap only). Only one in the newest modal over its
-        // window counts, as on macOS: a focus the app left under a dialog
-        // leaves the keys to the bindings (Linux and the web never let it
-        // go there).
-        let control = self.screen.key_focus().filter(|&view| {
-            !editing
-                && self.screen.hears(view, EventKind::Press)
-                && self.screen.in_focus_scope(view)
-        });
-        // The window the key is pressed in: the focused one, as the
-        // desktops match their bindings.
-        let window = self
-            .windows
-            .as_ref()
-            .and_then(|w| w.focused())
-            .unwrap_or(ROOT_ID);
+        let composing = input
+            .and_then(|id| self.screen.input(id))
+            .is_some_and(|i| i.composition.is_some());
         // The app's shortcuts take the key first, as the platforms' keymaps
         // do: those of the focused window and those of no window, as the
         // desktops match them. Return and Space on a focused control fire
         // only the focus' own bindings. A binding that passes the key
         // through leaves it to the view and the defaults below.
-        // A focus the newest modal covers (a popup gave it back to its
-        // trigger under a dialog) has no keys of its own, as on macOS.
-        let mut focus = KeyFocus::default();
-        focus.editing = editing;
-        focus.control = control.is_some();
-        focus.covered = self
-            .screen
-            .focused()
-            .or(self.screen.key_focus())
-            .is_some_and(|view| !self.screen.in_focus_scope(view));
-        let found = match self.screen.keymap() {
-            Some(keymap) => keymap.find_with(window, stroke, focus, repeat),
-            None => KeyMatch::None,
+        // While an input method is composing in the focused input, every key
+        // belongs to the input method, as on macOS and Windows: bindings do
+        // not fire until the composition ends.
+        let found = if composing {
+            KeyMatch::None
+        } else {
+            match self.screen.keymap() {
+                Some(keymap) => keymap.find_with(window, stroke, focus, repeat),
+                None => KeyMatch::None,
+            }
         };
         if let Some(id) = found.fired() {
             self.engine.control().dispatch_event(
@@ -251,7 +238,8 @@ impl Headless {
         // A key no binding took types its character on the US layout
         // (Shift's too) for a binding of typed characters, as the platforms
         // give the layout's.
-        if found == KeyMatch::None
+        if !composing
+            && found == KeyMatch::None
             && let nsh_core::keymap::Key::Char(c) = stroke.key
         {
             let typed = if stroke.modifiers.shift {
@@ -384,14 +372,16 @@ impl Headless {
                 }
                 // Shift+F10 asks the focused view for its context menu
                 // where the platform reads the key on a view: the web,
-                // Linux and Windows (macOS has no such key; Windows also
-                // opens it on the Menu key, which a keystroke cannot name
-                // here). The nearest view around it listening
+                // Linux, Windows and Android (macOS has no such key; they
+                // also open it on the Menu key, which a keystroke cannot
+                // name here). The nearest view around it listening
                 // hears `onContextMenu`, with no pointer, at its
                 // bottom-start corner; a focused input keeps the key for
                 // its own edit menu.
-                if matches!(self.environment.os, Os::Web | Os::Linux | Os::Windows)
-                    && nsh_core::input::opens_context_menu(false, Some(stroke.key), m)
+                if matches!(
+                    self.environment.os,
+                    Os::Web | Os::Linux | Os::Windows | Os::Android
+                ) && nsh_core::input::opens_context_menu(false, Some(stroke.key), m)
                 {
                     if self.screen.focused().is_none()
                         && let Some(from) = self.screen.key_focus()
@@ -441,7 +431,7 @@ impl Headless {
             }
         }
         if go_back {
-            self.back()?;
+            self.back_step()?;
         }
         // The release follows what the key did, as a platform sends it, to
         // the view focused now (a default may have moved it) with the
@@ -451,6 +441,119 @@ impl Headless {
             self.send_release(&stroke);
         }
         Ok(go_back)
+    }
+
+    /// Resolves the focused text input, focused pressable control, focused
+    /// window, and [`KeyFocus`] state used for keymap matching.
+    fn keymap_focus(&self) -> (Option<NodeId>, Option<NodeId>, NodeId, KeyFocus) {
+        // A text input the newest modal over its window covers (the app
+        // left the focus under a dialog where the platform does not move it
+        // into the modal) edits nothing: the modal's window has the keys,
+        // as on Android, whose dialog is a window of its own, so Escape
+        // reaches the dialog instead of the input under it.
+        let input = self
+            .screen
+            .focused()
+            .filter(|&view| self.screen.in_focus_scope(view));
+        let editing = input.is_some();
+        // The control with the keyboard focus, which Return and Space press
+        // (a stop that takes no presses, a `focusable` chart, hears its keys
+        // through the keymap only). Only one in the newest modal over its
+        // window counts, as on macOS: a focus the app left under a dialog
+        // leaves the keys to the bindings (Linux and the web never let it
+        // go there).
+        let control = self.screen.key_focus().filter(|&view| {
+            !editing
+                && self.screen.hears(view, EventKind::Press)
+                && self.screen.in_focus_scope(view)
+        });
+        // The window the key is pressed in: the focused one, as the
+        // desktops match their bindings.
+        let window = self
+            .windows
+            .as_ref()
+            .and_then(|w| w.focused())
+            .unwrap_or(ROOT_ID);
+        // A focus the newest modal covers (a popup gave it back to its
+        // trigger under a dialog) has no keys of its own, as on macOS.
+        let mut focus = KeyFocus::default();
+        focus.editing = editing;
+        focus.control = control.is_some();
+        focus.covered = self
+            .screen
+            .focused()
+            .or(self.screen.key_focus())
+            .is_some_and(|view| !self.screen.in_focus_scope(view));
+        (input, control, window, focus)
+    }
+
+    /// Handles Escape-driven dismissal for [`Self::back`] on desktop OSes
+    /// (`macOS`, `Windows`, `Linux`), matching native desktop hosts and TUI
+    /// (which synthesize Escape so open overlays and `closeOnEscape` windows
+    /// dismiss before stacks, modals, or `BackHandler`). Excluded on `Web`,
+    /// where the real host runs `history.back()` rather than Escape.
+    ///
+    /// Returns `true` when something consumed the back action; otherwise
+    /// returns `false` so [`Self::back`] falls through to [`Self::go_back`]
+    /// or rejects with `ERR_NSH_TEST_NO_BACK`.
+    pub(super) fn desktop_escape_back(&mut self) -> bool {
+        let (input, _control, window, focus) = self.keymap_focus();
+        let escape = Keystroke {
+            modifiers: keymap::Modifiers::default(),
+            key: keymap::Key::Escape,
+        };
+        let found = match self.screen.keymap() {
+            Some(keymap) => keymap.find_with(window, escape, focus, false),
+            None => KeyMatch::None,
+        };
+        if let Some(id) = found.fired() {
+            self.engine.control().dispatch_event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(f64::from(id))),
+            );
+        }
+        if found.consumed() {
+            return true;
+        }
+        // Native desktop hosts synthesize a second Escape when the first only
+        // blurred a focused text field. Mirror that only when a non-editing
+        // Escape binding would actually consume it, so a rejected `app.back()`
+        // leaves no focus side effect behind.
+        if let Some(field) = input
+            && self
+                .screen
+                .input(field)
+                .is_some_and(|i| i.composition.is_none())
+            && !self
+                .screen
+                .newest_modal()
+                .is_some_and(|modal| self.screen.within(field, modal))
+        {
+            let mut blurred = focus;
+            blurred.editing = false;
+            let after_blur = match self.screen.keymap() {
+                Some(keymap) => keymap.find_with(window, escape, blurred, false),
+                None => KeyMatch::None,
+            };
+            if after_blur.consumed() {
+                self.key_press(field, "Escape");
+                self.move_focus(None);
+                if let Some(id) = after_blur.fired() {
+                    self.engine.control().dispatch_event(
+                        ROOT_ID,
+                        EventKind::KeyCommand,
+                        EventPayload::Value(PayloadValue::Number(f64::from(id))),
+                    );
+                }
+                return true;
+            }
+        }
+        if self.windows.as_mut().is_some_and(|w| w.escape()) {
+            self.report_windows();
+            return true;
+        }
+        false
     }
 
     /// The release of `stroke`, as a platform sends it, to the view focused
@@ -743,13 +846,15 @@ impl Headless {
             };
             let id = *id;
             match command {
-                Command::Focus
+                Command::Focus | Command::FocusInPlace
                     if self.screen.input(id).is_some() && !self.screen.in_disabled_view(id) =>
                 {
                     to = None;
                     key = None;
                 }
-                Command::Focus if id != ROOT_ID && self.screen.accepts_key_focus(id) => {
+                Command::Focus | Command::FocusInPlace
+                    if id != ROOT_ID && self.screen.accepts_key_focus(id) =>
+                {
                     to = Some(Some(id));
                     key = Some(id);
                 }
@@ -879,6 +984,9 @@ impl Headless {
 
     /// Backspace in input `id`: its last character goes.
     fn backspace(&mut self, id: nsh_core::NodeId) {
+        if self.screen.input(id).is_none_or(|i| !i.config.editable) {
+            return;
+        }
         self.key_press(id, "Backspace");
         let Some(input) = self.screen.input_mut(id) else {
             return;

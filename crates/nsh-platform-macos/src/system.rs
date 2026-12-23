@@ -432,10 +432,12 @@ fn install(mtm: MainThreadMarker) {
     let screens = RcBlock::new(|_: NonNull<NSNotification>| screens_changed());
     // Another app came in front (or this one hid): the keys held are no
     // longer held, and their releases may never come. No release is made
-    // up for them.
+    // up for them. Retained pointer ownership and hover also end so later
+    // commits do not repick stale coordinates while another app is in front.
     let resigned = RcBlock::new(|_: NonNull<NSNotification>| {
         for surface in surfaces() {
             crate::keyboard::deactivated(&surface);
+            crate::input::app_deactivated(&surface);
         }
     });
     // SAFETY: as above.
@@ -691,6 +693,8 @@ fn update(surface: &Surface) -> Lifecycle {
     env.lifecycle = lifecycle(surface.mtm, surface.testing());
     env.window_state = crate::window_state::read(surface);
     env.network = nsh_platform_apple::network::network(surface.mtm);
+    // Chinese and Japanese words for double clicks (once per process).
+    nsh_platform_apple::words::install();
     surface.set_environment(env);
     if env.lifecycle != Lifecycle::Background {
         TRIMMED.with(|t| t.set(false));
@@ -808,7 +812,7 @@ fn follow_background(surface: &Surface) {
         surface.background.set(None);
         return;
     };
-    if surface.main_window.transparent() {
+    if surface.main_window.shows_through() {
         return;
     }
     crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));

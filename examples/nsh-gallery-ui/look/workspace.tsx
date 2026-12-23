@@ -68,7 +68,7 @@ export function DockTab(props: { title: string; active: boolean; testID?: string
       </Text>
       {props.children}
       <If when={props.active}>
-        <View style={{ pointerEvents: "none" }} class="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-brand" />
+        <View style={{ pointerEvents: "none" }} class="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-foreground" />
       </If>
     </View>
   );

@@ -10,11 +10,13 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 ## The pieces
 
 - **`nsh-gpu`** is what an app's crate depends on: the `GpuRenderer` trait (`prepare`, `set_prop`,
-  `set_animated_number` / `set_animated_color`, `animating`, `render`), `GpuContext` (device, queue, cloneable
-  `GpuWaker` via `waker()`), `GpuFrame` (device, queue, target view, format, pixel size, scale, time, encoder, `emit`,
+  `set_animated_number` / `set_animated_color`, `animating`, `render`), `GpuContext` (device, queue, original
+  adapter and instance, cloneable `GpuWaker` via `waker()`), `GpuFrame` (device, queue, target view, format, pixel size, scale, time, encoder, `emit`,
   `on_gpu_done`), and the registration: `GpuRegistry::gpu_renderer(name, make)` on a UI
   set's `Registry` (from its `#[native_module]` function), `GpuViewExt::renderer(make)` on a Rust `gpu_view()`. It
-  re-exports `wgpu` so the app's code and NSH's runtime use one version.
+  re-exports `wgpu` so the app's code and NSH's runtime use one version. Native and WebGPU runtimes lend
+  the same adapter and instance that created the shared device to each renderer in `prepare`. A context
+  built with `GpuContext::new(device, queue)` alone returns `None` from `adapter()` and `instance()`.
 - **The core** never names wgpu. A renderer's factory is a `GpuSource` (`Arc<dyn Any + Send + Sync>`, equal by
   identity). `Tag::GpuView` / `Kind::GpuView` is a container view (background, border, children) with native
   component state: `Prop::Component(name)` resolves the name in the engine's merged registry
@@ -26,8 +28,9 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   props, children, the renderer's props (`spec.props`, plain or animated values) and its events (`spec.events` as
   `on<Name>`). Its declaration is generated with the module's.
 - **The runtime** (`nsh_engine::gpu::GpuViews`, feature `shader`; `gpu_off.rs` without it) is one per surface. The first
-  view starts a render thread that opens the device (high-performance adapter, the shaders' backend order and Android
-  `VulkanGuard`, all of the
+  view starts a render thread that opens the device (the default adapter on Windows Direct3D 12 so it matches the
+  window's Direct3D 11 device for shared textures, otherwise a high-performance adapter; the shaders' backend order and
+  Android `VulkanGuard`, all of the
   adapter's features except the experimental ones, its limits; no backend validation layer, in debug builds too: Direct3D
   12's is process-wide and would take the shaders' device away) and owns the renderers. The main thread sends it
   commands (source, props, animated values, size, visibility) and, on its frame clock, asks for the frames due

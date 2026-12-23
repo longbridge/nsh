@@ -30,7 +30,7 @@ use std::rc::Rc;
 
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
-    AttributedText, Bounds, LayoutAnimation, Points, ViewKind, ViewStyle,
+    AttributedText, Bounds, LayoutAnimation, Points, SharedResize, Size, ViewKind, ViewStyle,
     transition::{self, Extra},
 };
 
@@ -82,14 +82,30 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
     let live = s.live.get_or_insert_with(Box::default);
     f(live);
     if live.ticking() {
-        // The tick drops it once idle.
+        // A transition can join an already capped keyframe animation.
+        surface.uncap();
     } else if live.idle() {
         s.live = None;
     } else {
         live.set_ticking(true);
         drop(s);
         let view = view.clone();
-        surface.on_frame(move |surface, now| tick(surface, &view, now * 1000.0));
+        // Whether any tick of this run changed hit-test geometry (frame,
+        // transform or clip-path), so settling schedules one coalesced repick.
+        let mut geometry_moved = false;
+        surface.on_frame(move |surface, now| {
+            let next = tick(surface, &view, now * 1000.0, &mut geometry_moved);
+            if !matches!(next, Next::Done)
+                && let Some(hz) = view
+                    .state()
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.frame_rate())
+            {
+                surface.cap_frame(hz);
+            }
+            next
+        });
     }
 }
 
@@ -190,6 +206,18 @@ pub(crate) fn frame_changed(
     animate(surface, view, |live| live.move_frame(old, to, t));
 }
 
+/// The frame move [`frame_changed`] just started is a shared element's
+/// (`MountItem::FrameContent`): while it runs, the view's children are
+/// clipped to its moving frame (`ViewState::clips`), and with
+/// [`SharedResize::Scale`] drawn scaled to it
+/// ([`Live::content_scale`]). Nothing when the frame did not animate.
+pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Points>) {
+    if let Some(live) = view.state_mut().live.as_deref_mut() {
+        live.follow_content(resize, size);
+    }
+    view.changed();
+}
+
 /// `view`'s style changed from `old` (the new one is in its state).
 pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle) {
     let reduce = reduce_motion(surface);
@@ -247,7 +275,7 @@ fn ancestor_dying(view: &NshView) -> bool {
 /// One frame of `view`'s animations at `now` (ms): what it has left, its
 /// next end in seconds; done once nothing is left to animate (the frame
 /// client is dropped).
-fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
+fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bool) -> Next {
     if !view.attached() {
         if view.has_motion_cache() {
             crate::render::drop_motion_cache(surface.key(), view);
@@ -275,15 +303,22 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
 
-    let (step, deadline, pure_move) = {
+    let (step, deadline, pure_move, geom_changed, repick) = {
         let mut s = view.state_mut();
         let s = &mut *s;
+        if s.live.is_none() {
+            return Next::Done;
+        }
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
+        let had_frame = live.frame_target().is_some();
         if inherited {
             live.leave_with_ancestor();
         }
+        let old_frame = s.frame;
+        let old_transform = s.transform();
+        let old_clip = s.style.clip_path().copied();
         let was_pure = live.pure_translation(&s.style).is_some();
         // Finishing clears `ticking`: being done drops the frame client.
         let step = if surface.display_frame() {
@@ -292,13 +327,29 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
             live.step(now, &mut s.frame, &mut s.style)
         };
         let still_pure = live.idle() || live.pure_translation(&s.style).is_some();
+        let frame_settled = had_frame && live.frame_target().is_none();
         let deadline = live.deadline(now);
         if !live.idle() {
             s.live = Some(live);
         }
+        let geom_changed = step.removed || s.frame != old_frame || s.transform() != old_transform;
+        if s.frame != old_frame
+            || s.transform() != old_transform
+            || s.style.clip_path().copied() != old_clip
+        {
+            *geometry_moved = true;
+        }
+        let repick = (step.finished || frame_settled) && *geometry_moved;
+        if repick {
+            *geometry_moved = false;
+        }
         let pure_move = was_pure && still_pure && !step.resized && !step.removed;
-        (step, deadline, pure_move)
+        (step, deadline, pure_move, geom_changed, repick)
     };
+
+    if geom_changed {
+        crate::selectable_view::invalidate_cache(surface.key());
+    }
 
     if step.removed {
         if view.has_motion_cache() {
@@ -331,6 +382,12 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         // the one it had when the layout animation started (#2517).
         crate::native::resized(view);
     }
+    if repick {
+        // Re-evaluate hover and cursor once animated geometry lands, so views
+        // that slid under (or out from under) a stationary pointer update
+        // without mid-animation hit testing.
+        crate::input::content_moved(surface, None);
+    }
     match deadline {
         _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),
@@ -341,7 +398,8 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
 
 #[cfg(test)]
 pub(crate) fn step_for_test(surface: &Rc<Surface>, view: &NshView, now: f64) {
-    let _ = tick(surface, view, now);
+    let mut geometry_moved = false;
+    let _ = tick(surface, view, now, &mut geometry_moved);
 }
 
 #[cfg(test)]

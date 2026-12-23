@@ -1,7 +1,7 @@
 ---
 title: Web
 description: Build web apps in TSX or Rust with Native Shell components rendered as HTML and CSS, develop in the browser, and publish to any static host or CDN.
-order: 16
+order: 80
 group: platforms
 demo: counter
 ---
@@ -98,6 +98,10 @@ wasm-bindgen = "=0.2.129"
 web-sys = { version = "0.3", features = ["WebSocket", "MessageEvent"] }
 futures-channel = "0.3"
 ```
+
+Pin it this way in the app's own crate. A crate published for other apps, such as an [nshm](./nshm.md), asks for
+`0.2.129` without the `=`: an exact version there conflicts with any other version the app's lock already holds, and
+Cargo then fails to select a version.
 
 The browser's callbacks (a message arriving, a timer of the page's) wake the app's tasks, which run at once:
 
@@ -581,7 +585,11 @@ downloaded the first time the component is made; until then it shows nothing, an
 handlers it was given. What it shares with the first screen stays in `nsh.wasm`. On the other platforms `by_name`
 makes the component as `c()` does.
 
-This works for the components of `nsh/base` (`RichEditor`, the pickers) and for those of the app's own UI set that
+A Rust web app can load even the basic `nsh/base` controls this way. For example, making `Button` by name
+loads its code on first use. A text-only app leaves out the unused controls. Related controls such as
+`Accordion` and `AccordionItem` load together.
+
+This also works for components of the app's own UI set that
 its `#[native_module]` function registers in a statement of their own ([Only the components the app imports](./rust.md#only-the-components-the-app-imports)).
 A component the app also makes by type stays in `nsh.wasm`. A screen of the app's own is usually the larger part, as
 it brings what it makes by type with it:

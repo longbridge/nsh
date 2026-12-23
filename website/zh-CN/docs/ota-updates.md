@@ -1,7 +1,7 @@
 ---
 title: OTA 更新
 description: "把打包应用的 TSX 作为签名包下发，iOS 和 Android 也适用，无需构建新应用：密钥、从 CI 发布、应用内流程、试运行与回滚。"
-order: 20.7
+order: 30
 group: delivery
 ---
 
@@ -179,6 +179,18 @@ gh release create v1.2.1 dist/com.example.notes-13.nshpkg dist/latest.json dist/
 
 或放到自己服务器的同一目录：先传包，最后传清单和签名，这样应用不会找到一份包还没上传的清单。GitHub 上标记为 draft 或 prerelease 的版本不会被推送。
 
+### 更小的下载
+
+用 `--previous-package` 传入更早的包，`nsh update-manifest` 会在清单旁为每个旧包写出到新包的补丁（`<包>.from-<构建号>-<标识>.nshpatch`），并列在 `"package"` 的 `deltas` 中；和包一起上传即可。已装有其中某个包的应用会下载补丁，用已有的包还原出新包，按签名清单核对后，再像任何下载一样校验。补丁无法应用，或应用没有这些包（新安装、仍在运行构建时自带代码的应用）时，自动下载整个包。节省很少的补丁，以及大到设备不会打补丁的包之间的补丁，不会写出。
+
+```sh
+nsh update-manifest --package dist/com.example.notes-13.nshpkg \
+  --previous-package previous/com.example.notes-12.nshpkg --previous-package previous/com.example.notes-11.nshpkg \
+  --notes CHANGES.md --key keys/update.secret -o dist
+```
+
+旧版运行时的应用会忽略 `deltas`，照旧下载整个包。
+
 ### 从 GitHub Actions 发布
 
 调高 `nsh.json` 中的 `version` 和 `build`，提交，再推送一个 `v1.2.1` 这样的 tag：
@@ -351,7 +363,7 @@ const shell = shellInfo(); // { version, build, nshVersion, packages }：已安�
 
 ### 试运行
 
-试运行中的包从第一帧起运行 10 秒，或用户在此之前退出应用，就算运行正常。它随后成为 `current.nshpkg`，其构建号被记录为已接受。如果它的代码加载失败（例如模块顶层抛出异常），或它的 VM 被停止（超出内存或时间限制），就算失败：包被删除，下次启动运行之前的版本。试运行期间崩溃或被强制结束会留下 `trying.nshpkg`，下次启动时被删除。之后才抛出的错误（例如在事件处理函数中）照常报告，不会结束试运行。
+试运行中的包从第一帧起运行 10 秒，且应用代码和界面线程仍有响应，或用户在此之前退出应用，就算运行正常。它随后成为 `current.nshpkg`，其构建号被记录为已接受。如果它的代码加载失败（例如模块顶层抛出异常），或它的 VM 被停止（超出内存或时间限制），就算失败：包被删除，下次启动运行之前的版本。试运行期间崩溃或被强制结束会留下 `trying.nshpkg`，下次启动时被删除。界面失去响应时也一样：包不会被证明运行正常，应用结束后，下次启动运行之前的版本。之后才抛出的错误（例如在事件处理函数中）照常报告，不会结束试运行。
 
 ### 回滚保护
 

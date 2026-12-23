@@ -2094,7 +2094,8 @@ enum CharKind {
     /// Spaces and tabs: a run is one unit.
     Space,
     /// A line break, punctuation, an emoji, a CJK ideograph or kana: each
-    /// is a unit of its own.
+    /// is a unit of its own (CJK: unless the platform's segmenter finds a
+    /// word, `crate::words`).
     Single,
 }
 
@@ -2115,17 +2116,10 @@ impl CharKind {
 }
 
 /// Characters of scripts written without spaces between words (CJK
-/// ideographs, kana): each one is a word.
+/// ideographs, kana): each one is a word, unless the platform's segmenter
+/// finds a longer one (`crate::words`).
 fn is_spaceless_script(c: char) -> bool {
-    matches!(c,
-        '\u{3040}'..='\u{30FF}'     // Hiragana, Katakana
-        | '\u{31F0}'..='\u{31FF}'   // Katakana phonetic extensions
-        | '\u{3400}'..='\u{4DBF}'   // CJK extension A
-        | '\u{4E00}'..='\u{9FFF}'   // CJK unified ideographs
-        | '\u{F900}'..='\u{FAFF}'   // CJK compatibility ideographs
-        | '\u{FF66}'..='\u{FF9F}'   // Half-width Katakana
-        | '\u{20000}'..='\u{3FFFF}' // CJK extensions B and on
-    )
+    crate::words::is_spaceless(c)
 }
 
 /// Combining marks that belong to the word before them (accents written
@@ -2174,6 +2168,14 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
         let end = chars[last].0 + chars[last].1.len_utf16() as u32;
         return chars[first].0..end;
     }
+    // Chinese or Japanese: the platform's dictionary word there, if any.
+    if is_spaceless_script(chars[index].1) {
+        let at = text.char_indices().nth(index).map_or(0, |(i, _)| i);
+        if let Some(word) = crate::words::spaceless_word_at(text, at) {
+            let start = utf16_len(&text[..word.start]);
+            return start..start + utf16_len(&text[word]);
+        }
+    }
     let kind = CharKind::of(chars[index].1);
     let (mut first, mut last) = (index, index);
     if kind != CharKind::Single {
@@ -2184,8 +2186,16 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
             last += 1;
         }
     }
-    let end = chars[last].0 + chars[last].1.len_utf16() as u32;
-    chars[first].0..end
+    let (start, end) = (
+        chars[first].0,
+        chars[last].0 + chars[last].1.len_utf16() as u32,
+    );
+    // A word never ends inside a cluster: an emoji with a skin tone, a flag
+    // or a joined family is one emoji, not its parts.
+    let stops = caret_stops(text);
+    let before = stops.partition_point(|&s| s <= start) - 1;
+    let after = stops.partition_point(|&s| s < end);
+    stops[before]..stops.get(after).copied().unwrap_or(end)
 }
 
 /// Punctuation that joins the words on both sides of it into one: a
@@ -3051,6 +3061,35 @@ mod tests {
         assert_eq!(word(20), "");
         assert_eq!(word(24), "end");
         assert_eq!(word_range("", 0, false), 0..0);
+    }
+
+    #[test]
+    fn a_word_takes_a_whole_emoji_cluster() {
+        // A skin tone, a joined family, a flag and an emoji presentation
+        // are each one emoji: a double click takes all of it.
+        for emoji in [
+            "👍🏽",
+            "👨\u{200D}👩\u{200D}👧",
+            "🇺🇸",
+            "❤\u{FE0F}",
+            "#\u{FE0F}\u{20E3}",
+        ] {
+            let text = format!("a {emoji} b");
+            let len = utf16_len(emoji);
+            for skip in 0..len {
+                assert_eq!(
+                    word_range(&text, 2 + skip, false),
+                    2..2 + len,
+                    "{emoji:?} at {skip}"
+                );
+            }
+            // The end of the line takes the emoji before it whole.
+            let text = format!("a {emoji}");
+            assert_eq!(word_range(&text, 2 + len, false), 2..2 + len, "{emoji:?}");
+        }
+        // Two flags side by side stay two.
+        assert_eq!(word_range("🇺🇸🇬🇧", 0, false), 0..4);
+        assert_eq!(word_range("🇺🇸🇬🇧", 4, false), 4..8);
     }
 
     /// The word `word_range` finds at each `at` of `text` (the first

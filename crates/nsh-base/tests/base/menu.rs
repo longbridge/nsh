@@ -480,7 +480,8 @@ fn FileMenu() -> impl IntoElement {
 }
 
 /// A search field over the File menu: the field edits while the pointer
-/// opens the menu. The text says the item chosen last.
+/// opens the menu, whose trigger takes no focus from it (`focusable(false)`,
+/// as a toolbar's button on macOS). The text says the item chosen last.
 #[component]
 fn FieldAndMenu() -> impl IntoElement {
     let chose = signal("none");
@@ -500,6 +501,7 @@ fn FieldAndMenu() -> impl IntoElement {
                 .trigger(
                     view()
                         .test_id("file")
+                        .focusable(false)
                         .w(px(80.0))
                         .h(px(30.0))
                         .child(text("File")),
@@ -525,17 +527,35 @@ fn a_menu_the_pointer_opens_over_an_editing_field_takes_the_arrows() {
         app.app.screen().input_text("id:search").unwrap(),
         Some("ab")
     );
-    // Letters still go to the field while the menu is open; Home goes in.
+    // Home goes in too.
     app.app.press("id:file").unwrap();
     app.app.wait_for("Open").unwrap();
-    app.app.type_text("id:search", "c").unwrap();
+    app.app.press_key("home").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
+#[test]
+fn a_menu_the_pointer_opens_over_an_editing_field_takes_the_letters() {
+    let mut app = start_with(nsh_testing::windowed_root::<FieldAndMenu>());
+    app.app.type_text("id:search", "ab").unwrap();
+    // While the menu is closed the field types what the keys type.
+    app.app.press_char("c").unwrap();
     assert_eq!(
         app.app.screen().input_text("id:search").unwrap(),
         Some("abc")
     );
-    app.app.press_key("home").unwrap();
+    // Open, a letter moves the focus to the item it starts, as the arrows
+    // enter the menu: the field keeps its text.
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.press_char("s").unwrap();
     app.app.press_key("enter").unwrap();
-    app.app.wait_for("text:chose:Open").unwrap();
+    app.app.wait_for("text:chose:Save").unwrap();
+    assert_eq!(
+        app.app.screen().input_text("id:search").unwrap(),
+        Some("abc")
+    );
 }
 
 /// A menu with a filter field of its own above its items.
@@ -1214,6 +1234,39 @@ fn the_arrow_keys_move_between_enabled_items_and_wrap_around() {
             app.app.wait_for(&format!("text:chose:{chosen}")).unwrap();
         }
     }
+}
+
+/// A context menu whose trigger the app focuses.
+#[component]
+fn FocusedMenu() -> impl IntoElement {
+    let doc = element_ref();
+    view()
+        .pt(px(100.0))
+        .child(
+            view()
+                .test_id("focus")
+                .size(px(40.0))
+                .on_press(move |_: &()| doc.focus()),
+        )
+        .child(
+            context_menu()
+                .trigger(
+                    view()
+                        .element_ref(&doc)
+                        .focusable(true)
+                        .size(px(40.0))
+                        .child(text("Document")),
+                )
+                .child(menu_item().child(text("Rename"))),
+        )
+}
+
+#[test]
+fn shift_f10_opens_a_context_menu_on_android() {
+    let mut app = start_on(nsh_testing::windowed_root::<FocusedMenu>(), Os::Android);
+    app.app.press("id:focus").unwrap();
+    app.app.press_key("shift+f10").unwrap();
+    app.app.wait_for("Rename").unwrap();
 }
 
 #[test]

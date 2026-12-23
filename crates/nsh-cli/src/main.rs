@@ -16,6 +16,7 @@ mod dev;
 mod dev_port;
 mod entry;
 mod extension;
+mod headless;
 mod icon_resize;
 mod init;
 mod ios_device;
@@ -27,6 +28,7 @@ mod msix;
 mod native_features;
 mod nsh_lock;
 mod nshm;
+mod nshm_api;
 mod package;
 mod platforms;
 mod play;
@@ -37,7 +39,6 @@ mod requires;
 mod run;
 mod runner_link;
 mod runtime;
-mod runtime_nshm;
 mod rust_app;
 mod self_update;
 mod sign;
@@ -136,6 +137,10 @@ struct Cli {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     verbose: bool,
+    /// Build with no network: every Cargo runs offline, taking the app's
+    /// crates from what `nsh vendor` wrote (else Cargo's caches).
+    #[arg(long, global = true)]
+    offline: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -187,17 +192,46 @@ enum Command {
     /// open it and take the steps standard input gives
     /// (`await app.press("Add")`).
     Test {
-        /// A test file, a directory whose test files to run (default: the
-        /// current one), or an app's entry.
-        #[arg(default_value = ".")]
-        path: PathBuf,
-        /// The entry of the app `path` is part of (set from it).
+        /// Test files, directories whose test files to run (default: the
+        /// current one), or a single app entry.
+        #[arg(value_name = "PATH", default_value = ".")]
+        paths: Vec<PathBuf>,
+        /// The entry of the app `paths` are part of (set from them).
         #[arg(skip)]
         entry: PathBuf,
-        /// Run only the tests whose name contains this (`cargo test`'s
-        /// too).
+        /// Run only the tests whose name contains this substring
+        /// (repeatable; multiple filters match any; `cargo test`'s too).
+        #[arg(long, value_name = "PATTERN")]
+        filter: Vec<String>,
+        /// Rerun only the test files and test cases that failed in the
+        /// previous run (saved in `.nsh/test/last-failed.json`).
         #[arg(long)]
-        filter: Option<String>,
+        only_failed: bool,
+        /// Stop running remaining tests and files once N failures occur
+        /// (default: 1 when passed without a value). Put PATHs before `--bail`
+        /// when omitting N (or pass `--bail=N` or `--`).
+        #[arg(
+            long,
+            value_name = "N",
+            num_args = 0..=1,
+            default_missing_value = "1",
+            value_parser = clap::value_parser!(std::num::NonZeroUsize),
+        )]
+        bail: Option<std::num::NonZeroUsize>,
+        /// Retry failed tests up to N additional times (default: 0), cleanly
+        /// re-running `beforeEach`/`afterEach` and opening fresh apps on each
+        /// attempt.
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        retry: u32,
+        /// Run only test files affected by Git changes since BASE (staged,
+        /// unstaged, committed since BASE, and untracked files). Defaults to
+        /// HEAD; if the working tree is clean, falls back to the merge-base
+        /// with origin/main (then main, origin/master, master). Falls back to
+        /// running all tests when shared config, manifests, Rust sources, or
+        /// deleted non-test files change. Put PATH before `--changed` when
+        /// omitting BASE (or pass `--changed=BASE`).
+        #[arg(long, value_name = "BASE", num_args = 0..=1)]
+        changed: Option<Option<String>>,
         /// Build and run in release mode: minify and strip debug info from the
         /// app bundles under test, run the crates' Rust tests with
         /// `cargo test --release`, and build an app with Rust crates' headless
@@ -214,10 +248,15 @@ enum Command {
         trace: bool,
         /// Log the performance monitor's readings of the apps the tests
         /// open, once a second: frame rate, frame and commit costs, CPU,
-        /// memory (`--target linux`, `macos`, `windows` or `ios`; shown with
-        /// `-v`).
+        /// memory (`--target linux`, `macos`, `windows`, `ios` or `android`;
+        /// shown with `-v`).
         #[arg(long)]
         fps: bool,
+        /// Output format for test results: `default` (terminal on stderr) or
+        /// `json` (single versioned JSON document on stdout; conflicts with
+        /// `--trace`).
+        #[arg(long, value_enum, default_value_t)]
+        reporter: test::Reporter,
         /// Also write the results to this file as a JUnit XML report, the
         /// format CI services read.
         #[arg(long, value_name = "FILE")]
@@ -282,6 +321,17 @@ enum Command {
         /// except on a display nobody types on, such as Xvfb).
         #[arg(long)]
         foreground: bool,
+        /// With `--target`: nothing of the apps shows on this machine's
+        /// screen, and nothing the run started is left running after it.
+        /// The hosts and their rendering are the platform's own, pictures
+        /// included. On macOS, Windows and GPUI the windows stay off the
+        /// screen; on Linux they open on a virtual display (Xvfb); on iOS
+        /// and Android the apps run in a simulator or emulator of NSH's own
+        /// without a window, like the one `--device` names, else the newest.
+        /// Runs without `--target`, and on `web` and `tui`, never show
+        /// anything.
+        #[arg(long, conflicts_with_all = ["foreground", "attach"])]
+        headless: bool,
         /// Drive the app of a development session that runs already (`nsh
         /// run`, `nsh dev`) in the window it shows, as it is, instead of
         /// opening one: the session on this port, else the one running on
@@ -399,8 +449,8 @@ enum Command {
         trace: bool,
         /// Show the performance monitor over the app: frame rate, frame and
         /// commit costs, CPU, GPU, memory (`--target macos` and `linux`; on
-        /// `macos`, `linux`, `windows` and `ios` the host also logs its
-        /// readings once a second, shown with `-v`). On `tui`, show FPS/idle,
+        /// `macos`, `linux`, `windows`, `ios` and `android` the host also logs
+        /// its readings once a second, shown with `-v`). On `tui`, show FPS/idle,
         /// frame p95, apply/draw/flush times, bytes and changed Cells; C-h p
         /// toggles the line.
         #[arg(long)]
@@ -446,6 +496,13 @@ enum Command {
         /// (TSX entries).
         #[arg(long)]
         background: bool,
+        /// Nothing of the app shows on this machine's screen: it runs as
+        /// `nsh test --target <platform> --headless` runs its apps, for an
+        /// agent or a script that drives it (`nsh test --attach`). With
+        /// `--target macos`, `linux`, `windows`, `gpui`, `ios` or `android`
+        /// and a TSX entry.
+        #[arg(long)]
+        headless: bool,
         /// Code signing identity for the macOS host (`--target macos`), as
         /// `nsh package --sign` takes it, e.g. "Apple Development: …": the
         /// host's signature then stays the same across rebuilds, so what
@@ -520,6 +577,14 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         features: Vec<String>,
     },
+    /// Download the crates the app's Rust builds take from crates.io and
+    /// Git into `<app>/.nsh/vendor`, so later builds work with no network
+    /// (`--offline`), as `cargo vendor` does.
+    Vendor {
+        /// The app's directory.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
     /// Build, for `nsh run` on this machine, the app whose Rust is
     /// installed nshm only (what `nsh add` and `nsh upgrade` start in the
     /// background).
@@ -543,7 +608,8 @@ enum Command {
     /// nshm (such as nsh-extra) that this nsh has outgrown is first raised
     /// to this nsh's version, as that is the only one to take; so are the
     /// app's own crates' requirements on nsh's crates (`nsh-core = "0.8"`
-    /// becomes `"0.9"` with nsh 0.9) when no nshm are named.
+    /// becomes `"0.9"` with nsh 0.9) when no nshm are named, and their Git
+    /// dependencies on nsh are moved to the revision this nsh was built from.
     Update {
         /// The nshm to update, by package name (default: all).
         names: Vec<String>,
@@ -594,6 +660,11 @@ enum Command {
         /// that version download instead of the whole archive.
         #[arg(long)]
         previous: Vec<PathBuf>,
+        /// An earlier signed package of the app (repeatable, with
+        /// `--package`): writes a patch from it beside the manifest, which
+        /// apps that have that package download instead of the whole one.
+        #[arg(long, requires = "package")]
+        previous_package: Vec<PathBuf>,
         /// Prefix of the archives' URLs (default: next to the manifest).
         /// On GitHub, the release's own `releases/download/<tag>`, so a
         /// newer release cannot move them.
@@ -849,7 +920,7 @@ struct PackageArgs {
     /// Build number.
     #[arg(long)]
     build: Option<u32>,
-    /// App icon: an SVG or a square PNG, ideally 1024×1024.
+    /// App icon: an SVG, a square PNG (ideally 1024×1024), or an Icon Composer .icon on iOS and macOS.
     #[arg(long)]
     icon: Option<PathBuf>,
     /// Code signing identity for iOS devices or macOS packages, e.g.
@@ -1027,6 +1098,7 @@ impl Command {
             | Command::Compat { .. }
             | Command::Add { .. }
             | Command::Prebuild { .. }
+            | Command::Vendor { .. }
             | Command::Remove { .. }
             | Command::UpdateManifest { .. }
             | Command::Certify { .. }
@@ -1039,6 +1111,8 @@ impl Command {
 
 /// Runs the command line; errors are printed.
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    raise_open_file_limit();
     // `--target` naming a platform outside NSH: its executable runs the
     // command (`platforms.rs`).
     let args: Vec<_> = std::env::args_os().collect();
@@ -1065,7 +1139,21 @@ fn main() -> ExitCode {
     if json_check {
         check::collect();
     }
-    let result = run(cli.command);
+    let mut command = cli.command;
+    if cli.offline {
+        let entry = command
+            .entry_mut()
+            .map(|e| e.clone())
+            .unwrap_or_else(|| ".".into());
+        let entry = entry::resolve(&entry).unwrap_or(entry);
+        if let Err(e) = rust_app::go_offline(&nsh_bundler::app_dir::app_dir_of(&entry)) {
+            ui::report(&e);
+            return ExitCode::FAILURE;
+        }
+    }
+    let result = run(command);
+    // What a thread still holds (a test that timed out) is not dropped.
+    headless::stop_all();
     if json_check {
         ui::exit_if_stopped();
         return check::finish(&result);
@@ -1081,6 +1169,66 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Raises the soft limit on open files to the hard one, as far as the
+/// system lets one process go. Bundling opens an app's modules in parallel
+/// (thousands of them behind an icon package's barrel file), and the soft
+/// limit a shell hands down can be as low as 256 (on macOS, for anything
+/// started from a GUI terminal): with enough files open at once the bundle
+/// fails with "Too many open files". The processes the command starts
+/// inherit the raised limit. Where it cannot be raised, the command runs
+/// with the limit it was given.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` only writes the limits into `limit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let target = match max_files_per_process() {
+        Some(max) => limit.rlim_max.min(max),
+        None => limit.rlim_max,
+    };
+    if target > limit.rlim_cur {
+        limit.rlim_cur = target;
+        // SAFETY: `limit` is a valid `rlimit` whose soft limit is at most
+        // its hard one.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+}
+
+/// What one process may open on macOS (`kern.maxfilesperproc`): its hard
+/// limit is unlimited by default, and `setrlimit` refuses a soft limit above
+/// this.
+#[cfg(target_os = "macos")]
+fn max_files_per_process() -> Option<libc::rlim_t> {
+    let mut max: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated, and `max` and `size` describe a
+    // buffer of one `c_int`, the type of this value.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut max).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    libc::rlim_t::try_from(max).ok().filter(|&max| max > 0)
+}
+
+/// Elsewhere the hard limit is what one process may open.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn max_files_per_process() -> Option<libc::rlim_t> {
+    None
 }
 
 /// Warns when the executable is older than the checkout it was built from:
@@ -1279,9 +1427,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         return sign::resign(entry, key, cert, out.clone()).map(|()| ExitCode::SUCCESS);
     }
     let mut types = true;
-    // The app a test's path is part of.
+    // The app a test's paths are part of.
     if let Command::Test {
-        path,
+        paths,
         entry,
         coverage,
         release,
@@ -1300,8 +1448,13 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
                 anyhow::bail!("--coverage cannot be used with {flag}");
             }
         }
-        *path = dunce::canonicalize(&*path).with_context(|| format!("{}", path.display()))?;
-        *entry = test::app_entry(path)?;
+        if paths.is_empty() {
+            paths.push(PathBuf::from("."));
+        }
+        for path in paths.iter_mut() {
+            *path = dunce::canonicalize(&*path).with_context(|| format!("{}", path.display()))?;
+        }
+        *entry = test::app_entry_for_paths(paths)?;
     }
     if let Some(entry) = command.entry_mut() {
         *entry = entry::resolve(entry)?;
@@ -1375,7 +1528,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         }
         check::warn_locales(entry);
         check::warn_fs_roots(entry);
-        check::warn_classes(entry);
+        check::warn_jsx(entry);
     }
     if let Some(entry) = command.entry_mut()
         && rust_app::is_root(entry)
@@ -1419,25 +1572,6 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         Command::Package(args) => args.target.asset_target(),
         _ => None,
     };
-    // A TSX app whose Rust nshm the development host serves runs on it
-    // as is, with no Rust to build, and packages for macOS on Apple
-    // silicon by relinking the prebuilt runner that has them as parts
-    // (`runtime_nshm`).
-    let on_host = match &command {
-        Command::Run { .. } | Command::Dev { .. } => {
-            target == Some(nsh_core::platform::Os::MacOs) && runtime_nshm::available()
-        }
-        Command::Package(args) => {
-            args.target == package::PackageTarget::Macos
-                && args.arch.is_none_or(|a| a == package::Arch::Arm64)
-                && runtime_nshm::runner_serves().is_some()
-        }
-        _ => false,
-    };
-    let served = match command.entry_mut() {
-        Some(entry) if on_host => runtime_nshm::app_nshm(entry, target)?,
-        _ => None,
-    };
     // An extension's native modules are its host's: the crates of the app
     // `--app` names describe them.
     let host = match &command {
@@ -1448,13 +1582,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         } => Some(entry::resolve(dir).with_context(|| format!("--app {}", dir.display()))?),
         _ => None,
     };
-    let app = match (served, command.entry_mut()) {
-        (Some(sets), _) => {
-            set_app_sets(sets, Vec::new());
-            None
-        }
-        (None, Some(entry)) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
-        (None, None) => None,
+    let app = match command.entry_mut() {
+        Some(entry) => rust_app::of(host.as_deref().unwrap_or(entry), unify, target)?,
+        None => None,
     };
     // `.nsh/types` declare the app's modules as every target has them: a
     // command that leaves some out keeps the ones written before.
@@ -1558,15 +1688,23 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         }
         Command::Check {
             entry, tsc, args, ..
-        } => check::check(&entry, tsc.as_deref(), &args),
+        } => {
+            check::warn_nshm_api(&entry)?;
+            check::check(&entry, tsc.as_deref(), &args)
+        }
         Command::Test {
-            path,
+            paths,
             entry,
             filter,
+            only_failed,
+            bail,
+            retry,
+            changed,
             release,
             coverage,
             trace,
             fps,
+            reporter,
             junit,
             jobs,
             target,
@@ -1577,17 +1715,23 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             profile,
             display,
             foreground,
+            headless,
             attach,
         } => {
             ios_device::set_signing(sign, profile);
             return test::test(
-                &path,
+                &paths,
                 &entry,
                 filter,
+                only_failed,
+                bail,
+                retry,
+                changed,
                 release,
                 coverage,
                 trace,
                 fps,
+                reporter,
                 junit.as_deref(),
                 jobs,
                 target,
@@ -1596,6 +1740,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 device.as_deref(),
                 display.map(|n| n as usize),
                 foreground,
+                headless,
                 attach,
             );
         }
@@ -1706,6 +1851,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             size,
             display,
             background,
+            headless,
             points_per_cell,
             sign,
             profile,
@@ -1742,6 +1888,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                     size: size.as_deref(),
                     display: display.map(|n| n as usize),
                     background,
+                    headless,
                 },
             )
         }
@@ -1758,6 +1905,13 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             nshm::Added::parse(source, path, tag, rev, features)?,
         ),
         Command::Prebuild { dir } => rust_app::prebuild_shared(&dir),
+        Command::Vendor { dir } => match rust_app::of(&entry::resolve(&dir)?, false, None)? {
+            Some(app) => app.vendor().map(drop),
+            None => {
+                ui::done("the app has no Rust crates: nothing to vendor");
+                Ok(())
+            }
+        },
         Command::Remove { names } => nshm::remove(&std::env::current_dir()?, &names),
         Command::Update { names } => nshm::update(&std::env::current_dir()?, &names),
         Command::Component { action } => match action {
@@ -1783,6 +1937,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             notes,
             links,
             previous,
+            previous_package,
             base_url,
             out,
         } => updater::manifest(updater::ManifestOptions {
@@ -1793,6 +1948,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             notes: &notes,
             links: &links,
             previous: &previous,
+            previous_packages: &previous_package,
             base_url: base_url.as_deref(),
             out: &out,
         }),
@@ -2338,6 +2494,193 @@ mod command_tests {
     }
 
     #[test]
+    fn test_accepts_changed_flag() {
+        let bare = Cli::try_parse_from(["nsh", "test", "--changed"]).unwrap();
+        assert!(matches!(
+            bare.command,
+            Command::Test {
+                changed: Some(None),
+                ..
+            }
+        ));
+        let with_base = Cli::try_parse_from(["nsh", "test", "--changed", "origin/main"]).unwrap();
+        assert!(matches!(
+            with_base.command,
+            Command::Test {
+                changed: Some(Some(ref base)),
+                ..
+            } if base == "origin/main"
+        ));
+        let with_path_and_base =
+            Cli::try_parse_from(["nsh", "test", "examples/gallery", "--changed=HEAD~1"]).unwrap();
+        assert!(matches!(
+            with_path_and_base.command,
+            Command::Test {
+                ref paths,
+                changed: Some(Some(ref base)),
+                ..
+            } if paths == &[std::path::PathBuf::from("examples/gallery")] && base == "HEAD~1"
+        ));
+    }
+
+    #[test]
+    fn test_accepts_multi_path_filter_bail_retry_and_only_failed() {
+        use std::path::PathBuf;
+
+        let default = Cli::try_parse_from(["nsh", "test"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::Test {
+                ref paths,
+                ref filter,
+                only_failed: false,
+                bail: None,
+                retry: 0,
+                ..
+            } if paths == &[PathBuf::from(".")] && filter.is_empty()
+        ));
+
+        let multi =
+            Cli::try_parse_from(["nsh", "test", "a.test.tsx", "b.test.ts", "tests"]).unwrap();
+        assert!(matches!(
+            multi.command,
+            Command::Test { ref paths, .. }
+                if paths == &[
+                    PathBuf::from("a.test.tsx"),
+                    PathBuf::from("b.test.ts"),
+                    PathBuf::from("tests"),
+                ]
+        ));
+
+        let filters = Cli::try_parse_from([
+            "nsh",
+            "test",
+            "--filter",
+            "cart",
+            "--filter",
+            "/^checkout/i",
+            "a.test.ts",
+            "b.test.ts",
+        ])
+        .unwrap();
+        assert!(matches!(
+            filters.command,
+            Command::Test {
+                ref paths,
+                ref filter,
+                ..
+            } if filter == &["cart", "/^checkout/i"]
+                && paths == &[PathBuf::from("a.test.ts"), PathBuf::from("b.test.ts")]
+        ));
+
+        let bare_bail = Cli::try_parse_from(["nsh", "test", "--bail"]).unwrap();
+        assert!(matches!(
+            bare_bail.command,
+            Command::Test { bail: Some(n), .. } if n.get() == 1
+        ));
+
+        let bail_n_with_paths =
+            Cli::try_parse_from(["nsh", "test", "--bail", "3", "a.test.ts", "b.test.ts"]).unwrap();
+        assert!(matches!(
+            bail_n_with_paths.command,
+            Command::Test {
+                ref paths,
+                bail: Some(n),
+                ..
+            } if n.get() == 3
+                && paths == &[PathBuf::from("a.test.ts"), PathBuf::from("b.test.ts")]
+        ));
+
+        let bail_eq = Cli::try_parse_from(["nsh", "test", "--bail=2", "a.test.ts"]).unwrap();
+        assert!(matches!(
+            bail_eq.command,
+            Command::Test {
+                ref paths,
+                bail: Some(n),
+                ..
+            } if n.get() == 2 && paths == &[PathBuf::from("a.test.ts")]
+        ));
+
+        let paths_then_bail =
+            Cli::try_parse_from(["nsh", "test", "a.test.ts", "b.test.ts", "--bail"]).unwrap();
+        assert!(matches!(
+            paths_then_bail.command,
+            Command::Test {
+                ref paths,
+                bail: Some(n),
+                ..
+            } if n.get() == 1
+                && paths == &[PathBuf::from("a.test.ts"), PathBuf::from("b.test.ts")]
+        ));
+
+        let bail_double_dash =
+            Cli::try_parse_from(["nsh", "test", "--bail", "--", "a.test.ts"]).unwrap();
+        assert!(matches!(
+            bail_double_dash.command,
+            Command::Test {
+                ref paths,
+                bail: Some(n),
+                ..
+            } if n.get() == 1 && paths == &[PathBuf::from("a.test.ts")]
+        ));
+
+        assert!(Cli::try_parse_from(["nsh", "test", "--bail", "0"]).is_err());
+
+        let combined = Cli::try_parse_from([
+            "nsh",
+            "test",
+            "tests/a.test.ts",
+            "tests/b.test.ts",
+            "--filter",
+            "adds",
+            "--filter",
+            "removes",
+            "--only-failed",
+            "--retry",
+            "2",
+            "--bail=2",
+            "--changed=origin/main",
+        ])
+        .unwrap();
+        assert!(matches!(
+            combined.command,
+            Command::Test {
+                ref paths,
+                ref filter,
+                only_failed: true,
+                bail: Some(n),
+                retry: 2,
+                changed: Some(Some(ref base)),
+                ..
+            } if paths == &[PathBuf::from("tests/a.test.ts"), PathBuf::from("tests/b.test.ts")]
+                && filter == &["adds", "removes"]
+                && n.get() == 2
+                && base == "origin/main"
+        ));
+    }
+
+    #[test]
+    fn test_accepts_reporter_flag() {
+        let default = Cli::try_parse_from(["nsh", "test"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::Test {
+                reporter: crate::test::Reporter::Default,
+                ..
+            }
+        ));
+        let json = Cli::try_parse_from(["nsh", "test", "--reporter", "json"]).unwrap();
+        assert!(matches!(
+            json.command,
+            Command::Test {
+                reporter: crate::test::Reporter::Json,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["nsh", "test", "--reporter", "unknown"]).is_err());
+    }
+
+    #[test]
     fn test_accepts_release_flag() {
         let default = Cli::try_parse_from(["nsh", "test"]).unwrap();
         assert!(matches!(
@@ -2424,24 +2767,24 @@ mod command_tests {
     }
 
     #[test]
-    fn the_tests_own_binary_sits_in_the_checkouts_target() {
-        // A path in the checkout's `target`, as the executable's is when
-        // cargo built it there (`CARGO_TARGET_DIR` elsewhere included, the
-        // walk is over the path given, not where this test runs from).
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let exe = manifest
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("target/debug/nsh-under-test.exe");
-        let dir = checkout_of(&exe).expect("the checkout is the manifest's grandparent");
-        assert!(
-            dir.join("Cargo.toml").is_file(),
-            "{} is the checkout",
-            dir.display()
-        );
-        assert!(dir.join("crates/nsh-cli").is_dir());
+    fn checkout_discovery_distinguishes_vendored_sources_from_a_git_checkout() {
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("nsh-checkout-{}", std::process::id()));
+        let tree = root.join("vendor/nsh");
+        let exe = tree.join("target/debug/nsh-under-test.exe");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(tree.join("crates/nsh-cli")).unwrap();
+        assert_eq!(checkout_of(&exe), None);
+
+        let git = tree.join(".git");
+        fs::write(&git, "gitdir: ../../.git/worktrees/nsh").unwrap();
+        assert_eq!(checkout_of(&exe), Some(tree.as_path()));
+        fs::remove_file(&git).unwrap();
+        fs::create_dir(git).unwrap();
+        assert_eq!(checkout_of(&exe), Some(tree.as_path()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

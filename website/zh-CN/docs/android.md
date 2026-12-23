@@ -1,7 +1,7 @@
 ---
 title: Android
 description: 在 Android 上用 Android 视图运行 TSX 和 Rust 编写的 NSH 应用（模拟器或真机），打包成 .apk，并通过 nsh.aar 和 NshView 嵌入现有 Android 应用。
-order: 12
+order: 40
 group: platforms
 ---
 
@@ -13,7 +13,7 @@ Android 上，`os()` 是 `Os::Android`（TSX 中 `platform.os` 是 `"android"`�
 
 ## 环境要求
 
-- **Android SDK**（包括 `platforms;android-35`、build tools 和 `platform-tools`）和 **JDK**，可在 macOS、Windows 或 Linux
+- **Android SDK**（包括 `platforms;android-36`、build tools 和 `platform-tools`）和 **JDK**，可在 macOS、Windows 或 Linux
   上使用。见[安装](./installation.md#android)。
 - 一个模拟器，或通过 `adb` 连接的设备。
 
@@ -26,7 +26,9 @@ nsh run --target android               # Rust 应用
 nsh run App.tsx --target android       # TSX 应用
 ```
 
-先启动模拟器或连接设备（`adb devices` 会列出它们）。NSH 使用 `--device <serial>` 或 `ANDROID_SERIAL` 指定的那台，否则使用第一台；
+先启动模拟器或连接设备（`adb devices` 会列出它们）。应用的视图只在亮着且已解锁的屏幕上绘制，所以 `nsh run`、`nsh test` 和
+`nsh package --run` 会点亮熄灭的屏幕，并关掉不需要凭据的锁屏；设了 PIN、图案或密码的锁屏需要你自己解锁（`nsh test` 会立即停下并说明，
+`nsh run` 给出警告）。NSH 使用 `--device <serial>` 或 `ANDROID_SERIAL` 指定的那台，否则使用第一台；
 连着多台时会提示用的是哪一台。对 Rust 应用，`nsh` 用你的 crate 构建应用的 `libnsh.so`，
 安装 APK 并启动它；修改 crate 的 Rust 代码会重新构建并安装。对 TSX 应用，`nsh` 会安装一个开发宿主 APK（只在运行时变化时重新构建），并通过
 `adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络；你保存时应用会更新，日志显示在终端中。宿主以应用的包名
@@ -226,7 +228,7 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | `registerFont(byte[] data)` | 注册宿主自带的字体文件（TrueType、OpenType、WOFF 或 WOFF2）。应用在 `fontFamily` 里写它的字体族名，不必把文件打进 bundle。加载前注册的字体在该应用的第一帧就可用；应用运行中注册的，从下一次排版开始使用。`data` 不是字体时抛出 `IllegalArgumentException`。同一文件再注册一次不会重复加入。 |
 | `setStorageDirectory(File dir)` | 接下来加载的应用保存其[存储](../modules/nsh.md#storage)的目录；`null`：应用私有目录内的 `files/nsh/<app id>`，按应用自己的 id。 |
 | `setCacheOptions(NshCacheOptions options)` | 接下来加载的应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小。用 `NshCacheOptions.builder()` 构建：`location(File)`、`systemLocation()`（默认：缓存目录中的 `nsh`，每个应用在 `<app id>`）或 `noDiskCache()`；`imagesMaxMegabytes(int)`（默认 256）或 `imagesOff()`。 |
-| `loadAssetBundle(String dir)` | 运行 APK assets 中的 `dir/bundle.nshc`；应用资源取自 `dir/assets/`。无法读取时返回 `false`（也会报告给错误监听器）。 |
+| `loadAssetBundle(String dir)` | 运行 APK assets 中的 `dir/bundle.nshc`；应用资源取自 `dir/assets/`。无法读取时返回 `false`（也会报告给错误监听器）。若有 `dir/assets/nsh-updater.json`，则改为运行应用已下载的更新的[签名包](ota-updates.md)，先试运行；失败的包会报给错误监听器，之后不再运行。 |
 | `loadBundleFile(File file)` | 运行一个 `bundle.js` 文件；资源取自同目录下的 `assets/`。拒绝 `.nshc` 文件。 |
 | `runPackage(NshPackage pkg)` | 运行一个已验证的签名包，替换正在运行的应用。一个包只能运行一次。 |
 | `registerComponent(String name, NshComponent.Factory factory)` | 注册一个[原生组件](./native-components.md)。 |
@@ -334,7 +336,7 @@ nsh.watchScroll("page", new NshView.ScrollWatcher() {
 
 ## 主题覆盖
 
-嵌入在多个品牌宿主应用中的同一个应用会采用各个宿主的品牌：宿主给出其品牌要改的 token，格式与 `nsh.json` 的 `"theme"` 相同的主题文件（shadcn/ui 的 `cssVars`，值按 CSS 的写法）。它们覆盖应用的同名 token，应用的其他 token 保持不变。应用主题中由被覆盖的 token 派生的颜色（`"ring": "var(--primary)"`）会随覆盖变化，覆盖中的 `var()` 也可以引用应用自己的 token。在 `dark` 下给出 token 的深色模式值（只在 `light` 或 `theme` 下设置的 token 在两种模式下都是这个颜色；只在 `dark` 下设置的 token 保留应用的浅色模式值）：
+嵌入在多个品牌宿主应用中的同一个应用会采用各个宿主的品牌：宿主给出其品牌要改的 token，格式与 `nsh.json` 的 `"theme"` 相同的主题文件（shadcn/ui 的 `cssVars`，值按 CSS 的写法）。它们覆盖应用的同名 token，应用的其他 token 保持不变。应用主题中由被覆盖的 token 派生的颜色和数值（`"ring": "var(--primary)"`、`"radius-sm": "calc(var(--radius) - 4px)"`）会随覆盖变化，覆盖中的 `var()` 也可以引用应用自己的 token。在 `dark` 下给出 token 的深色模式值（只在 `light` 或 `theme` 下设置的 token 在两种模式下都是这个颜色；只在 `dark` 下设置的 token 保留应用的浅色模式值）：
 
 ```java
 nsh.setThemeOverrides("{ \"cssVars\": {"
@@ -511,6 +513,7 @@ executor.execute(() -> {
 | `boolean addRoot(String publicKey)` | 信任一个根公钥（base64，即 `.pub` 文件的内容）。密钥无效时返回 `false`。 |
 | `boolean updateRevocations(String json)` | 应用 `nsh revoke` 生成的吊销列表；该列表须由受信任的根签名，且比信任库现有的更新。 |
 | `NshPackage openPackage(File file) throws NshPackage.RefusedException` | 验证包、解压资源并接受该包（此后该应用更旧的构建都会被拒绝）。大包耗时较长：请在 UI 线程之外调用。 |
+| `static String getHostProfile()` | 这个构建能为包提供什么，以 JSON 表示：运行时版本、链接的 Rust nshm 和运行时部件，即 `openPackage` 检查时依据的[宿主描述](./signed-packages.md#包需要的原生代码)。把它发给提供包的服务，服务就只给出这个构建能运行的包。可在任意线程调用。 |
 | `NshPackage` | `appId`、`appName`、`version`、`build`；如果不运行它，调用 `close()`。 |
 
 密钥、证书和吊销机制的工作方式见[签名包](./signed-packages.md)。

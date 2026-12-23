@@ -35,11 +35,11 @@ use sha2::{Digest as _, Sha256};
 ))]
 pub mod install;
 
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "macos",
-    windows
-))]
+/// Internal Android APK validation, digest-verified staging, and stale-file
+/// pruning used by `nsh-core`.
+#[doc(hidden)]
+pub mod apk;
+
 pub mod delta;
 
 /// The name of the manifest, next to the release's assets.
@@ -468,11 +468,49 @@ impl Config {
     /// What the manifest offers this machine (`platform`: [`platform`]), if
     /// it is newer than the running version. Fails on a bad signature, a
     /// manifest for another app, or a URL that is not HTTPS.
+    ///
+    /// On Android, passing `"android"` (what [`platform`] returns) checks
+    /// `android-<arch>` first and falls back to `"android"`; passing an
+    /// explicit `android-<arch>` also falls back to `"android"`.
     pub fn check(
         &self,
         manifest: &[u8],
         signature: Option<&[u8]>,
         platform: &str,
+    ) -> Result<Option<Available>, Error> {
+        let android_arch = if cfg!(target_os = "android") && platform == "android" {
+            Some(std::env::consts::ARCH)
+        } else {
+            None
+        };
+        self.check_with_android_arch(manifest, signature, platform, android_arch)
+    }
+
+    /// Internal Android check used by `nsh-core`: direct-APK builds pass
+    /// `Some(arch)` (checking `android-<arch>` then `"android"`), whereas
+    /// Play Store / `.aab` builds pass `None` (checking only `"android"` and
+    /// accepting only store links without `sha256`).
+    #[doc(hidden)]
+    pub fn check_android(
+        &self,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        arch: Option<&str>,
+    ) -> Result<Option<Available>, Error> {
+        match arch {
+            Some(arch) => self.check_with_android_arch(manifest, signature, "android", Some(arch)),
+            None => Ok(self
+                .check_with_android_arch(manifest, signature, "android", None)?
+                .filter(|available| available.sha256.is_none())),
+        }
+    }
+
+    fn check_with_android_arch(
+        &self,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        platform: &str,
+        android_arch: Option<&str>,
     ) -> Result<Option<Available>, Error> {
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
@@ -487,7 +525,19 @@ impl Config {
         if version <= current {
             return Ok(None);
         }
-        let Some(asset) = parsed.platforms.get(platform) else {
+        let asset = if let Some(arch) = android_arch {
+            parsed
+                .platforms
+                .get(&format!("android-{arch}"))
+                .or_else(|| parsed.platforms.get("android"))
+        } else {
+            parsed.platforms.get(platform).or_else(|| {
+                platform
+                    .strip_prefix("android-")
+                    .and_then(|_| parsed.platforms.get("android"))
+            })
+        };
+        let Some(asset) = asset else {
             return Ok(None);
         };
         let url = resolve(&self.manifest_url(), &asset.url);
@@ -616,6 +666,11 @@ impl Config {
         let check = |url: &str| self.check_feed_url(url, allow_http);
         check(&url).map_err(Error::Manifest)?;
         let localized_notes = self.localized_notes(parsed.localized_notes, check)?;
+        let mut deltas = package.deltas;
+        for delta in &mut deltas {
+            delta.url = resolve(&self.manifest_url(), &delta.url);
+            check(&delta.url).map_err(Error::Manifest)?;
+        }
         Ok(Some(AvailablePackage {
             version: package.version,
             build: package.build,
@@ -624,6 +679,7 @@ impl Config {
             url,
             sha256: package.sha256,
             size: package.size,
+            deltas,
         }))
     }
 
@@ -722,9 +778,9 @@ pub struct Manifest {
     /// which ignore this.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub localized_notes: BTreeMap<String, NotesFile>,
-    /// By [`platform`]: `linux-x86_64`, `macos-aarch64`, `android`, `ios`.
-    /// Empty in a release that only has a package (still written: older
-    /// runtimes require it).
+    /// By [`platform`]: `linux-x86_64`, `macos-aarch64`, `android-aarch64`
+    /// (or universal/store `android`), `ios`. Empty in a release that only
+    /// has a package (still written: older runtimes require it).
     #[serde(default)]
     pub platforms: BTreeMap<String, Asset>,
     /// A signed package of the app's code, for every platform: apps that
@@ -745,7 +801,9 @@ pub struct PackageAsset {
     pub build: u64,
     /// Where it is, absolute or relative to the manifest.
     pub url: String,
-    /// The package's SHA-256, in hex.
+    /// The SHA-256 (hex) of the file as downloaded, which checks the
+    /// download; not the package's identity (`nsh_package::identity`), which
+    /// revocation lists name.
     pub sha256: String,
     /// The package's size in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -761,6 +819,11 @@ pub struct PackageAsset {
     /// says. Omitted when empty; an entry without it needs none.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub parts: BTreeSet<String>,
+    /// Patches from earlier packages to this one ([`delta`]): a device
+    /// that has the package a patch's `base` names downloads the patch
+    /// instead of this file. Omitted when empty; older runtimes ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltas: Vec<Delta>,
 }
 
 impl PackageAsset {
@@ -794,6 +857,11 @@ pub struct AvailablePackage {
     pub sha256: String,
     /// Its size in bytes.
     pub size: Option<u64>,
+    /// The manifest's patches to it from earlier packages, their URLs
+    /// absolute: the downloader takes the one whose `base` is the identity
+    /// of a package it has ([`delta::package_identity`]), else the whole
+    /// package.
+    pub deltas: Vec<Delta>,
 }
 
 /// One language's notes in a [`Manifest`]: a text file beside it.
@@ -862,18 +930,22 @@ pub struct Asset {
     pub deltas: Vec<Delta>,
 }
 
-/// A zstd patch from the app of one version to the app of the
-/// [`Manifest`]'s ([`delta`]). The app rebuilds its installed files as
-/// [`delta::base`] does, checks them against `base`, applies the patch and
-/// checks the result against `result`; on any difference it downloads the
-/// archive instead.
+/// A zstd patch from an earlier release to the [`Manifest`]'s ([`delta`]),
+/// in a platform's [`Asset::deltas`] or the package's
+/// [`PackageAsset::deltas`]. The client rebuilds the patch's reference
+/// from what it has installed, checks it against `base`, applies the patch
+/// and checks the result against `result`; on any difference it downloads
+/// the whole archive or package instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Delta {
-    /// The version it patches.
+    /// The version it patches (the app's, or the package's version
+    /// string).
     pub from: String,
-    /// The SHA-256 of that version's files, as [`delta::base`] writes them.
+    /// The SHA-256 of the reference: of that version's files as
+    /// [`delta::base`] writes them for an app, the identity of the earlier
+    /// package for a package ([`delta::package_identity`]).
     pub base: String,
     /// Where the patch is, absolute or relative to the manifest.
     pub url: String,
@@ -881,7 +953,8 @@ pub struct Delta {
     pub sha256: String,
     /// The patch's size in bytes.
     pub size: u64,
-    /// The SHA-256 of what the patch makes: a `.tar` of the new app.
+    /// The SHA-256 of what the patch makes: a `.tar` of the new app, or
+    /// the raw encoding of the new package (its identity).
     pub result: String,
 }
 
@@ -906,9 +979,11 @@ pub struct Available {
     pub delta: Option<Delta>,
 }
 
-/// This machine's key in [`Manifest::platforms`]: `<os>-<arch>` on the
-/// desktop; `android`, `ios` or `harmonyos`, which update through a store or
-/// a page (HarmonyOS's Rust target counts as Linux: `target_env = "ohos"`).
+/// This machine's key in [`Manifest::platforms`]: `<os>-<arch>` on desktop;
+/// `ios`, `android`, or `harmonyos` (HarmonyOS's Rust target counts as
+/// Linux: `target_env = "ohos"`). On Android, [`Config::check`] automatically
+/// tries `android-<arch>` (such as `android-aarch64`) before falling back to
+/// `"android"`.
 pub fn platform() -> String {
     let os = if cfg!(target_env = "ohos") {
         "harmonyos"
@@ -917,7 +992,7 @@ pub fn platform() -> String {
     };
     let arch = std::env::consts::ARCH;
     match os {
-        "android" | "ios" | "harmonyos" => os.to_owned(),
+        "ios" | "android" | "harmonyos" => os.to_owned(),
         _ => format!("{os}-{arch}"),
     }
 }
@@ -959,21 +1034,19 @@ fn decode32(text: &str, what: &str) -> Result<[u8; 32], Error> {
 
 /// HTTPS only, or plain HTTP to this machine (a local test).
 fn check_url(url: &str) -> Result<(), String> {
-    let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|prefix| {
-            url.strip_prefix(prefix).is_some_and(|rest| {
-                // A `:` is a port only when digits end the authority: in
-                // `http://localhost:80@evil.dev` it starts the user info.
-                rest.is_empty()
-                    || rest.starts_with('/')
-                    || rest.strip_prefix(':').is_some_and(|port| {
-                        let end = port.find(['/', '?', '#']).unwrap_or(port.len());
-                        port[..end].bytes().all(|b| b.is_ascii_digit())
-                    })
-            })
-        });
-    if url.starts_with("https://") || loopback {
+    let Some((scheme, authority)) = authority(url) else {
+        return Err(format!("{url:?} is not an https:// URL"));
+    };
+    if authority.contains('@') {
+        return Err(format!(
+            "{url:?} carries a user name or password (update requests carry no credentials)"
+        ));
+    }
+    let Some((host, _)) = host_port(&authority) else {
+        return Err(format!("{url:?} is not an https:// URL"));
+    };
+    let loopback = scheme == "http" && matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    if scheme == "https" || loopback {
         Ok(())
     } else {
         Err(format!("{url:?} is not an https:// URL"))
@@ -993,19 +1066,60 @@ fn authority(url: &str) -> Option<(String, String)> {
     Some((scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
 }
 
-/// The origin (`http://host:port`) of a plain-HTTP `url` without user
-/// info; `None` for any other URL.
-fn http_origin(url: &str) -> Option<String> {
-    match authority(url)? {
-        (scheme, authority) if scheme == "http" && !authority.contains('@') => {
-            Some(format!("http://{authority}"))
+/// Splits an authority without user info into `(host, port)`. An empty port
+/// (`host:`) counts as none; a non-numeric or out-of-range port is rejected.
+fn host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let inner = &authority[1..close];
+        if inner.is_empty() || inner.contains('[') {
+            return None;
         }
-        _ => None,
+        let host = &authority[..=close];
+        let tail = &authority[close + 1..];
+        if tail.is_empty() {
+            (host, None)
+        } else {
+            (host, Some(tail.strip_prefix(':')?))
+        }
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if host.is_empty() || host.contains(['[', ']']) {
+            return None;
+        }
+        (host, Some(port))
+    } else {
+        if authority.contains(['[', ']']) {
+            return None;
+        }
+        (authority, None)
+    };
+    let port = match port {
+        None | Some("") => None,
+        Some(digits) if digits.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(digits.parse::<u16>().ok()?)
+        }
+        Some(_) => return None,
+    };
+    Some((host, port))
+}
+
+/// The origin (`http://host` or `http://host:port`) of a plain-HTTP `url`
+/// without user info, with the default HTTP port (`:80`) and empty ports
+/// omitted; `None` for any other URL.
+fn http_origin(url: &str) -> Option<String> {
+    let (scheme, authority) = authority(url)?;
+    if scheme != "http" || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = host_port(&authority)?;
+    match port {
+        None | Some(80) => Some(format!("http://{host}")),
+        Some(port) => Some(format!("http://{host}:{port}")),
     }
 }
 
 /// `url` as an absolute URL, relative ones next to `base` (an absolute path
-/// on `base`'s origin).
+/// on `base`'s origin, or a protocol-relative `//…` URL with `base`'s scheme).
 fn resolve(base: &str, url: &str) -> String {
     // Only a scheme before `://` makes a URL absolute, not one in its query.
     if url.split_once("://").is_some_and(|(scheme, _)| {
@@ -1018,13 +1132,18 @@ fn resolve(base: &str, url: &str) -> String {
     }
     let path_end = base.find(['?', '#']).unwrap_or(base.len());
     let base = &base[..path_end];
+    if url.starts_with("//")
+        && let Some((scheme, _)) = base.split_once("://")
+        && !scheme.is_empty()
+    {
+        return format!("{scheme}:{url}");
+    }
     if let Some((_, rest)) = base.split_once("://")
         && !rest.contains('/')
     {
         return format!("{base}/{}", url.trim_start_matches('/'));
     }
     if url.starts_with('/')
-        && !url.starts_with("//")
         && let Some((scheme, rest)) = base.split_once("://")
     {
         let origin_end = rest.find('/').unwrap_or(rest.len());
@@ -1301,6 +1420,14 @@ mod tests {
             "http://localhost:80@evil.dev/latest.json",
             "http://127.0.0.1:x@evil.dev/a.tar.gz",
             "http://[::1]:80@evil.dev/",
+            "HTTP://LOCALHOST:80@evil.dev/latest.json",
+            "http://user@localhost/a",
+            "https://user@host/a.tar.gz",
+            "HTTPS://user:pass@cdn.example.com/a",
+            "https:///a",
+            "http://[::1]evil.dev/a",
+            "http://localhost:bad/a",
+            "http://localhost:+80/a",
         ] {
             assert!(check_url(url).is_err(), "{url}");
         }
@@ -1309,6 +1436,20 @@ mod tests {
             "http://localhost:8080/latest.json",
             "http://127.0.0.1/a",
             "http://[::1]:3000/a",
+            "HTTPS://cdn.example.com/a",
+            "Https://CDN.Example.COM:8443/a?b=1#c",
+            "https://cdn.example.com/pkg@1.2.3/app.tar.gz",
+            "http://LOCALHOST:8080/a",
+            "HTTP://LocalHost/latest.json",
+            "HTTP://127.0.0.1:8080/a",
+            "HTTP://[::1]:3000/a",
+            "http://localhost?feed=1",
+            "http://localhost#top",
+            "http://127.0.0.1?feed=1",
+            "http://[::1]?feed=1",
+            "http://[::1]#frag",
+            "http://localhost:8080?feed=1",
+            "http://localhost:/a",
         ] {
             assert!(check_url(url).is_ok(), "{url}");
         }
@@ -1892,6 +2033,57 @@ mod tests {
     }
 
     #[test]
+    fn a_package_offers_its_patches_by_the_package_they_start_from() {
+        let delta = |build: u64| {
+            serde_json::json!({ "from": format!("1.2.{build}"), "base": format!("{build:02}"),
+                                "url": format!("app.nshpkg.from-{build}.nshpatch"),
+                                "sha256": "bb", "size": 3, "result": "cc" })
+        };
+        let manifest = |deltas: Option<serde_json::Value>| {
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&package_manifest(5, "0.1.0")).unwrap();
+            if let Some(deltas) = deltas {
+                json["package"]["deltas"] = deltas;
+            }
+            serde_json::to_vec(&json).unwrap()
+        };
+        let check = |bytes: Vec<u8>| {
+            takes_packages()
+                .check_package(&bytes, None, 3, &runtime_only())
+                .unwrap()
+                .unwrap()
+        };
+        let available = check(manifest(Some(serde_json::json!([delta(3), delta(4)]))));
+        // Every patch is offered: the client knows which package it has.
+        assert_eq!(available.deltas.len(), 2);
+        assert_eq!(available.deltas[1].base, "04");
+        assert_eq!(available.deltas[1].from, "1.2.4");
+        assert_eq!(
+            available.deltas[0].url,
+            "https://github.com/owner/repo/releases/latest/download/app.nshpkg.from-3.nshpatch"
+        );
+        // Older manifests have none, and none is written then.
+        assert!(check(manifest(None)).deltas.is_empty());
+        let entry: Manifest = serde_json::from_slice(&manifest(None)).unwrap();
+        let json = serde_json::to_value(entry.package.unwrap()).unwrap();
+        assert!(json.get("deltas").is_none());
+        let entry: Manifest =
+            serde_json::from_slice(&manifest(Some(serde_json::json!([delta(4)])))).unwrap();
+        let json = serde_json::to_value(entry.package.unwrap()).unwrap();
+        assert_eq!(json["deltas"][0]["base"], "04");
+        // A patch's URL is checked as the package's.
+        let insecure = manifest(Some(serde_json::json!([{
+            "from": "1.2.4", "base": "04", "url": "http://x.dev/p.nshpatch",
+            "sha256": "bb", "size": 3, "result": "cc",
+        }])));
+        assert!(
+            takes_packages()
+                .check_package(&insecure, None, 3, &runtime_only())
+                .is_err()
+        );
+    }
+
+    #[test]
     fn package_manifests_are_checked_as_others() {
         let signed = Config {
             public_key: Some(public()),
@@ -2258,16 +2450,91 @@ mod tests {
         );
         assert!(check(package_at(5, "HTTP://10.0.0.2:8080/p/app-5.nshpkg", None)).is_ok());
         assert!(check(package_at(5, "https://cdn.example/app-5.nshpkg", None)).is_ok());
+        let proto_rel = check(package_at(5, "//10.0.0.2:8080/p/app-5.nshpkg", None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(proto_rel.url, "http://10.0.0.2:8080/p/app-5.nshpkg");
         for elsewhere in [
             "http://10.0.0.3:8080/app-5.nshpkg",
             "http://10.0.0.2/app-5.nshpkg",
             "http://10.0.0.2:8080@evil.dev/app-5.nshpkg",
+            "//evil.dev/app-5.nshpkg",
+            "//user@10.0.0.2:8080/app-5.nshpkg",
+            "//localhost:80@evil.dev/app-5.nshpkg",
         ] {
             assert!(
                 check(package_at(5, elsewhere, None)).is_err(),
                 "{elsewhere}"
             );
         }
+        // Pathless plain-HTTP feed also rejects cross-origin protocol-relative assets.
+        let pathless = runtime_feeds(true)
+            .package_feed("http://10.0.0.2:8080")
+            .unwrap();
+        let off_origin = package_at(5, "//evil.dev/app-5.nshpkg", None);
+        let signature = signed(&off_origin);
+        assert!(
+            pathless
+                .check_package(&off_origin, Some(signature.as_bytes()), 3, &runtime_only())
+                .is_err()
+        );
+        // Default HTTP port (:80) and empty port (:) normalize to the same origin.
+        let default_port_feed = runtime_feeds(true)
+            .package_feed("http://10.0.0.2/latest.json")
+            .unwrap();
+        for same_origin in [
+            "http://10.0.0.2:80/app-5.nshpkg",
+            "http://10.0.0.2:080/app-5.nshpkg",
+            "http://10.0.0.2:/app-5.nshpkg",
+            "HTTP://10.0.0.2:80/app-5.nshpkg",
+            "//10.0.0.2:80/app-5.nshpkg",
+        ] {
+            let manifest = package_at(5, same_origin, None);
+            let signature = signed(&manifest);
+            assert!(
+                default_port_feed
+                    .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
+                    .is_ok(),
+                "{same_origin}"
+            );
+        }
+        for other_port in [
+            "http://10.0.0.2:8080/app-5.nshpkg",
+            "http://10.0.0.2:+80/app-5.nshpkg",
+        ] {
+            let manifest = package_at(5, other_port, None);
+            let signature = signed(&manifest);
+            assert!(
+                default_port_feed
+                    .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
+                    .is_err(),
+                "{other_port}"
+            );
+        }
+        let explicit_80_feed = runtime_feeds(true)
+            .package_feed("http://10.0.0.2:80/latest.json")
+            .unwrap();
+        for same_origin in [
+            "http://10.0.0.2/app-5.nshpkg",
+            "http://10.0.0.2:/app-5.nshpkg",
+        ] {
+            let manifest = package_at(5, same_origin, None);
+            let signature = signed(&manifest);
+            assert!(
+                explicit_80_feed
+                    .check_package(&manifest, Some(signature.as_bytes()), 3, &runtime_only())
+                    .is_ok(),
+                "{same_origin}"
+            );
+        }
+        assert_eq!(
+            http_origin("http://[::1]:80/a"),
+            http_origin("http://[::1]/a")
+        );
+        assert_eq!(
+            http_origin("http://[::1]:/a"),
+            http_origin("http://[::1]/a")
+        );
         assert!(check(package_at(5, "a.nshpkg", Some("http://evil.dev/ja.md"))).is_err());
         // An HTTPS feed gets no plain-HTTP downloads from the opt-in.
         let secure = runtime_feeds(true)
@@ -2343,6 +2610,47 @@ mod tests {
             resolve(base, "app.tar?from=https://mirror.example.com/a"),
             "https://example.com/app/app.tar?from=https://mirror.example.com/a"
         );
+        // Protocol-relative URLs inherit the manifest's scheme for both
+        // path-bearing and pathless bases.
+        assert_eq!(
+            resolve(base, "//cdn.example.com/app.tar"),
+            "https://cdn.example.com/app.tar"
+        );
+        assert_eq!(
+            resolve("https://example.com", "//cdn.example.com/app.tar"),
+            "https://cdn.example.com/app.tar"
+        );
+        assert_eq!(
+            resolve("https://example.com?feed=1", "//cdn.example.com/app.tar"),
+            "https://cdn.example.com/app.tar"
+        );
+        assert_eq!(
+            resolve("http://10.0.0.2/app/latest.json", "//evil.dev/a.nshpkg"),
+            "http://evil.dev/a.nshpkg"
+        );
+        assert_eq!(
+            resolve("http://10.0.0.2", "//evil.dev/a.nshpkg"),
+            "http://evil.dev/a.nshpkg"
+        );
+        assert_eq!(
+            resolve(
+                base,
+                "//cdn.example.com/a.tar?from=https://mirror.example.com/a"
+            ),
+            "https://cdn.example.com/a.tar?from=https://mirror.example.com/a"
+        );
+        // Protocol-relative URLs with user info or empty host are still rejected.
+        assert!(check_url(&resolve(base, "//user@host/a.tar.gz")).is_err());
+        assert!(check_url(&resolve(base, "///evil.dev/a.tar.gz")).is_err());
+        assert!(
+            config()
+                .check(
+                    &manifest("2.0.0", "//user@host/a.tar.gz"),
+                    None,
+                    "linux-x86_64"
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -2362,5 +2670,98 @@ mod tests {
         let mut short = Download::new(&sha256(b"arc"), Some(7));
         short.update(b"arc").unwrap();
         assert!(short.finish().is_err());
+    }
+
+    #[test]
+    fn android_selects_abi_specific_entry_before_universal_or_store_fallback() {
+        let per_abi_and_universal = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+                "android": { "url": "app-2.0.0-android.apk", "sha256": "bb", "size": 20 },
+            },
+        }))
+        .unwrap();
+        let arm64 = config()
+            .check(&per_abi_and_universal, None, "android-aarch64")
+            .unwrap()
+            .unwrap();
+        assert!(arm64.url.ends_with("/app-2.0.0-android-aarch64.apk"));
+        assert_eq!(arm64.sha256.as_deref(), Some("aa"));
+
+        // An ABI without a dedicated entry falls back to universal `"android"`.
+        let arm32 = config()
+            .check(&per_abi_and_universal, None, "android-arm")
+            .unwrap()
+            .unwrap();
+        assert!(arm32.url.ends_with("/app-2.0.0-android.apk"));
+        assert_eq!(arm32.sha256.as_deref(), Some("bb"));
+
+        // Store-link manifests (`--link android=https://...`, no sha256) remain compatible.
+        let store_link = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android": { "url": "https://play.google.com/store/apps/details?id=com.example.app" },
+            },
+        }))
+        .unwrap();
+        let linked = config()
+            .check(&store_link, None, "android-aarch64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            linked.url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        assert!(linked.sha256.is_none());
+
+        // Without a universal `"android"` entry, a mismatched ABI is never offered.
+        let arm64_only = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+            },
+        }))
+        .unwrap();
+        assert!(
+            config()
+                .check(&arm64_only, None, "android-x86_64")
+                .unwrap()
+                .is_none()
+        );
+
+        // `check_android` mirrors Android runtime behavior: direct-APK builds
+        // pass `Some(arch)` and try `android-<arch>` before `"android"`, while
+        // store builds pass `None` and accept only store links under `"android"`.
+        let mixed = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+                "android": { "url": "https://play.google.com/store/apps/details?id=com.example.app" },
+            },
+        }))
+        .unwrap();
+        let direct = config()
+            .check_android(&mixed, None, Some("aarch64"))
+            .unwrap()
+            .unwrap();
+        assert!(direct.url.ends_with("/app-2.0.0-android-aarch64.apk"));
+        assert_eq!(direct.sha256.as_deref(), Some("aa"));
+        let store = config().check_android(&mixed, None, None).unwrap().unwrap();
+        assert_eq!(
+            store.url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        assert!(store.sha256.is_none());
+        assert!(
+            config()
+                .check_android(&per_abi_and_universal, None, None)
+                .unwrap()
+                .is_none()
+        );
     }
 }

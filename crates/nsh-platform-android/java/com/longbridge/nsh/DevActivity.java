@@ -157,7 +157,6 @@ public final class DevActivity extends Activity {
     }
 
     /** Draw behind the system bars: the app gets them as `safeArea()`. */
-    @SuppressWarnings("deprecation")
     static void edgeToEdge(Activity activity) {
         WindowSetup.apply(activity);
         systemBars(activity);
@@ -170,8 +169,22 @@ public final class DevActivity extends Activity {
         systemBars(activity, night == android.content.res.Configuration.UI_MODE_NIGHT_YES);
     }
 
+    /**
+     * A color window background as dark as the {@code dark} content: the system reads it, not the app's
+     * appearance, to force light navigation bars (dark buttons) on Android 15+ ({@link ScreenTheme#windowBackground}).
+     */
+    static void windowBackground(Activity activity, boolean dark) {
+        if (activity == null) return;
+        android.view.Window window = activity.getWindow();
+        // Only a color background forces the bars; a launch screen color that already matches stays.
+        android.graphics.drawable.Drawable background = window.getDecorView().getBackground();
+        if (!(background instanceof android.graphics.drawable.ColorDrawable)) return;
+        int color = ((android.graphics.drawable.ColorDrawable) background).getColor();
+        int wanted = ScreenTheme.windowBackground(color, dark);
+        if (wanted != color) window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(wanted));
+    }
+
     /** Light system bar icons over {@code dark} content, dark ones over light. */
-    @SuppressWarnings("deprecation")
     static void systemBars(Activity activity, boolean dark) {
         if (activity == null) return;
         // Creates the decor view, which owns the insets controller.
@@ -183,13 +196,10 @@ public final class DevActivity extends Activity {
                     | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
             c.setSystemBarsAppearance(dark ? 0 : light, light);
         } else {
-            android.view.View decor = activity.getWindow().getDecorView();
-            int flags = decor.getSystemUiVisibility();
             // Both bars, as above: the navigation bar's buttons are drawn
             // over the app (edge to edge), so they follow its mode too.
-            int light = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                    | android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            decor.setSystemUiVisibility(dark ? flags & ~light : flags | light);
+            int light = LegacySystemBars.LIGHT_BARS;
+            LegacySystemBars.setLightBars(activity.getWindow().getDecorView(), dark ? 0 : light, light);
         }
     }
 }

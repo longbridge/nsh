@@ -162,6 +162,11 @@ minimum runtime still applies).
   `import()` is marked optional: on a host without it, the `import()` rejects and the package
   [handles that](./nshm.md#using-an-nshm). One it imports statically (`import … from`) is required. NSH's own nshm, such as `nsh-extra`, are not: they are released with the runtime at its
   version, which the minimum runtime already covers.
+  When an nshm ships an [API record](./nshm.md#recording-its-api), `nsh publish` also checks the version against what
+  the package uses of it: the components and their props, the members of its modules, its classes and the types of what
+  it passes and gets back. It refuses to sign a package that requires a version older than the one that first offered
+  all of them, naming what it uses, and notes when an older version would do. The default stays the version the bundle
+  was compiled against. An nshm without a record is listed as before, with a note.
 - `parts` lists the parts whose modules the bundle imports: `editor` for an `Editor`, `diff` for a `DiffView`,
   `rich-editor`, `plot`, `term`, `emoji-picker`, the `zlib` and `crypto` modules, and `extra-<module>` for each module
   of `nsh-extra` (`extra-camera` for `Camera`, `extra-speech` for `Speech`).
@@ -180,6 +185,9 @@ It prints them after the package:
 A host describes what it offers as a host profile: its runtime version, the nshm it links and the runtime parts it
 has. Rust hosts and distribution services compare a profile with a package's
 requirements through `nsh_package::HostProfile::check`, which names every requirement the host does not meet.
+A host app that fetches its packages itself can send its profile, as JSON, to the service it fetches them from, so
+the service offers only packages that build runs: Rust hosts serialize `host_profile()`, iOS apps read
+`NshTrust.hostProfile` and Android apps `NshTrust.getHostProfile()`.
 
 A host app refuses a package whose native code it does not have, before any of its code runs, and says what is
 missing:
@@ -207,7 +215,7 @@ what it needs or not.
 A package is one file: a JSON header (app id, name, version, build, the declared capabilities, the bytecode version,
 the minimum runtime, the [native code it needs](#native-code-a-package-needs), the signing time, the release key's
 certificate and a table of files with their SHA-256), then
-the files, then the release key's Ed25519 signature over everything before it. The files are:
+the files, usually compressed, then the release key's Ed25519 signature. The files are:
 
 - the app's JS source (always),
 - its bytecode, used only when the device's runtime has the same bytecode version (otherwise the source runs, so a
@@ -215,7 +223,10 @@ the files, then the release key's Ed25519 signature over everything before it. T
 - its source map (unless it was published with `--source-map file` or `none`),
 - the assets it imports (images, fonts).
 
-The package's identity, used for revocation, is the SHA-256 of the whole file.
+The signature covers the package's content, not how it is stored, and so does its identity, used for revocation:
+the SHA-256 of the package with its files uncompressed. `nsh verify` prints it. A package that is not compressed (one
+built for older runtimes with a lower [minimum runtime](#which-runtimes-run-a-package), or too small to gain from it) has the SHA-256 of its file as identity; a
+compressed one does not, so revoke packages by what `nsh verify` prints, not by a checksum of the file.
 
 ### Packages from newer versions of NSH
 

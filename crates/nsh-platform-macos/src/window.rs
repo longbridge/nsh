@@ -66,7 +66,7 @@ use objc2_app_kit::{
     NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSStatusWindowLevel, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_graphics::kCGDesktopIconWindowLevel;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -382,8 +382,7 @@ pub(crate) struct Held {
     resizable: Cell<bool>,
     minimizable: Cell<bool>,
     closable: Cell<bool>,
-    /// The window shows through (`transparent`, or a `backdrop`): nothing
-    /// is painted behind the root.
+    /// Whether the app asked for a transparent window (`transparent`).
     transparent: Cell<bool>,
     /// Its backdrop under the root.
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
@@ -439,9 +438,15 @@ impl Held {
         // `serial` stays: a queued reply may belong to the old app.
     }
 
-    /// Whether nothing is painted behind the root.
-    pub(crate) fn transparent(&self) -> bool {
-        self.transparent.get()
+    /// Whether a backdrop view sits under the root.
+    pub(crate) fn has_backdrop(&self) -> bool {
+        self.backdrop.borrow().is_some()
+    }
+
+    /// Whether nothing is painted behind the root on its container layer
+    /// (`transparent`, or a `backdrop` view sits there instead).
+    pub(crate) fn shows_through(&self) -> bool {
+        self.transparent.get() || self.has_backdrop()
     }
 }
 
@@ -915,6 +920,14 @@ fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
         .map(|(id, _)| *id)
 }
 
+pub(crate) fn awaiting_first_frame(surface: &Surface, window: &NSWindow) -> bool {
+    surface
+        .windows
+        .borrow()
+        .values()
+        .any(|w| &*w.window == window && matches!(w.showing.get(), Showing::Waiting(_)))
+}
+
 /// The window of root view `root` as a root node id.
 fn window_id(surface: &Surface, root: &NshView) -> NodeId {
     if root.ns() == surface.root.ns() {
@@ -1020,7 +1033,7 @@ fn apply(
         let content_size =
             was_deferred.then(|| window.contentRectForFrameRect(window.frame()).size);
         let hidden = held.title_bar.style.get() == TitleBarStyle::Hidden;
-        window.setStyleMask(style_mask(&StyleInputs {
+        let mask = style_mask(&StyleInputs {
             kind,
             frame: held.frame.get(),
             title_bar_hidden: hidden,
@@ -1028,7 +1041,9 @@ fn apply(
             minimizable: held.minimizable.get(),
             closable: held.closable.get(),
             activate: held.activate.get(),
-        }));
+        });
+        // Only AppKit may change FullScreen, during a full screen transition.
+        window.setStyleMask(mask | (window.styleMask() & NSWindowStyleMask::FullScreen));
         if let Some(size) = content_size {
             window.setContentSize(size);
         }
@@ -1110,6 +1125,9 @@ fn apply(
     if let Some(shadow) = a.shadow {
         window.setHasShadow(shadow);
     }
+    if let Some(capture) = a.capture {
+        window.setSharingType(sharing_type(capture));
+    }
     if a.transparent.is_some() || a.backdrop.is_some() {
         let transparent = a.transparent.unwrap_or(held.transparent.get());
         let backdrop = match a.backdrop {
@@ -1124,6 +1142,17 @@ fn apply(
     }
     if let Some(progress) = a.progress {
         dock::set(surface.key(), id, progress);
+    }
+}
+
+/// The sharing type of a window that does (`capture`) or does not show in
+/// screen captures and recordings: `.none` leaves it out of what other
+/// processes read of the screen (screenshots, recordings, screen sharing).
+fn sharing_type(capture: bool) -> NSWindowSharingType {
+    if capture {
+        NSWindowSharingType::ReadOnly
+    } else {
+        NSWindowSharingType::None
     }
 }
 
@@ -1273,6 +1302,46 @@ fn backdrop_of(material: NSVisualEffectMaterial) -> Backdrop {
     }
 }
 
+/// What a window's `transparent` and `backdrop` attributes ask of its
+/// `NSWindow` and the root container's layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowLook {
+    /// `NSWindow.isOpaque`: false only when the window itself is
+    /// `transparent`. `NSVisualEffectView` with `BehindWindow` blends
+    /// through an opaque window on its own, whereas clearing the window
+    /// for a backdrop makes a standard title bar transparent behind the
+    /// traffic lights and title.
+    window_opaque: bool,
+    /// Clear `NSWindow.backgroundColor` to `clearColor` (else keep or
+    /// restore an opaque window background).
+    clear_window_background: bool,
+    /// Paint `surface.background` on the root container's layer behind the
+    /// root (skipped when transparent or covered by a backdrop view).
+    paint_container_background: bool,
+}
+
+fn window_look(transparent: bool, backdrop: Backdrop) -> WindowLook {
+    let has_backdrop = backdrop != Backdrop::None;
+    WindowLook {
+        window_opaque: !transparent,
+        clear_window_background: transparent,
+        paint_container_background: !transparent && !has_backdrop,
+    }
+}
+
+/// Keeps `color` only when it is fully opaque: an embedded surface's
+/// transparent fallback (`rgba(0, 0, 0, 0)`) must never clear an opaque
+/// `NSWindow`'s background color.
+fn opaque_surface_color(color: Option<nsh_core::Color>) -> Option<nsh_core::Color> {
+    color.filter(|c| c.0 & 0xff == 0xff)
+}
+
+/// The opaque `NSWindow` background color for `surface`: its opaque surface
+/// background when it has one, else AppKit's standard window background.
+fn window_background(color: Option<nsh_core::Color>) -> Retained<NSColor> {
+    opaque_surface_color(color).map_or_else(NSColor::windowBackgroundColor, ns_color)
+}
+
 /// The window's background: transparent and its backdrop.
 fn set_look(
     surface: &Surface,
@@ -1282,9 +1351,10 @@ fn set_look(
     transparent: bool,
     backdrop: Backdrop,
 ) {
-    let see_through = transparent || backdrop != Backdrop::None;
-    held.transparent.set(see_through);
-    window.setOpaque(!see_through);
+    let look = window_look(transparent, backdrop);
+    let was_opaque = window.isOpaque();
+    held.transparent.set(transparent);
+    window.setOpaque(look.window_opaque);
     // The root's container: the view the root and the backdrop are in.
     let root = if id == ROOT_ID {
         Some(surface.root.clone())
@@ -1296,16 +1366,17 @@ fn set_look(
             .and_then(|w| w.get(&id).map(|w| w.view.clone()))
     };
     let container = root.as_ref().and_then(|r| crate::view::superview(r.ns()));
-    if see_through {
+    if look.clear_window_background {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
-        if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
-            crate::surface::quiet(|| layer.setBackgroundColor(None));
-        }
-    } else if let Some(color) = surface.background.get() {
-        window.setBackgroundColor(Some(&ns_color(color)));
-        if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
-            crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
-        }
+    } else {
+        window.setBackgroundColor(Some(&window_background(surface.background.get())));
+    }
+    if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
+        let cg = look
+            .paint_container_background
+            .then(|| opaque_surface_color(surface.background.get()).map(crate::text::cg_color))
+            .flatten();
+        crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
     }
     let mut effect = held.backdrop.borrow_mut();
     match (material(backdrop), container) {
@@ -1341,6 +1412,9 @@ fn set_look(
                 view.removeFromSuperview();
             }
         }
+    }
+    if was_opaque != look.window_opaque && window.isVisible() {
+        window.invalidateShadow();
     }
 }
 
@@ -2529,6 +2603,18 @@ fn main_close_press(surface: &Surface, reason: CloseReason) -> bool {
     if held.pending_close.get().is_some() {
         return false;
     }
+    // The engine thread is gone, so it cannot emit Quit or answer a confirm.
+    // Close on the main thread anyway: a last window must end the process
+    // here, including when close would only have hidden a live engine.
+    if !surface.engine_running() {
+        let key = surface.key();
+        held.pending_close.set(Some((held.serial.get(), true)));
+        DispatchQueue::main().exec_async(move || {
+            let _ = crate::app::close_main_window(key);
+            crate::app::engine_thread_lost();
+        });
+        return false;
+    }
     if crate::app::ask_main_window_quit(surface.key(), held.close_on_press.get()) {
         return false;
     }
@@ -2831,14 +2917,17 @@ pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&objc2_app_ki
 /// root, as the main window does behind its root, but for those that show
 /// through.
 pub(crate) fn set_background(surface: &Surface, color: nsh_core::Color) {
-    let ns = ns_color(color);
+    let ns = window_background(Some(color));
+    let cg = opaque_surface_color(Some(color)).map(crate::text::cg_color);
     let Ok(windows) = surface.windows.try_borrow() else {
         return;
     };
     for w in windows.values().filter(|w| !w.held.transparent.get()) {
         w.window.setBackgroundColor(Some(&ns));
-        if let Some(layer) = w.container.layer() {
-            crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
+        if !w.held.has_backdrop()
+            && let Some(layer) = w.container.layer()
+        {
+            crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
         }
     }
 }
@@ -2977,7 +3066,6 @@ define_class!(
             let Some(surface) = Surface::with_key(key) else {
                 return;
             };
-            crate::input::window_deactivated(&surface, id);
             let Some(blur) = pending_blur(&surface, id) else {
                 return;
             };
@@ -3288,6 +3376,66 @@ mod tests {
             assert_eq!(backdrop_of(material(backdrop).unwrap()), backdrop);
         }
         assert_eq!(material(Backdrop::None), None);
+    }
+
+    #[test]
+    fn window_look_keeps_backdrop_windows_opaque_and_clears_only_the_container() {
+        assert_eq!(
+            window_look(false, Backdrop::None),
+            WindowLook {
+                window_opaque: true,
+                clear_window_background: false,
+                paint_container_background: true,
+            }
+        );
+        for backdrop in [
+            Backdrop::Window,
+            Backdrop::Sidebar,
+            Backdrop::Popover,
+            Backdrop::Hud,
+        ] {
+            assert_eq!(
+                window_look(false, backdrop),
+                WindowLook {
+                    window_opaque: true,
+                    clear_window_background: false,
+                    paint_container_background: false,
+                },
+                "{backdrop:?} without transparent"
+            );
+            assert_eq!(
+                window_look(true, backdrop),
+                WindowLook {
+                    window_opaque: false,
+                    clear_window_background: true,
+                    paint_container_background: false,
+                },
+                "{backdrop:?} with transparent"
+            );
+        }
+        assert_eq!(
+            window_look(true, Backdrop::None),
+            WindowLook {
+                window_opaque: false,
+                clear_window_background: true,
+                paint_container_background: false,
+            }
+        );
+    }
+
+    #[test]
+    fn opaque_surface_color_rejects_transparent_fallbacks() {
+        assert_eq!(opaque_surface_color(None), None);
+        assert_eq!(
+            opaque_surface_color(Some(nsh_core::Color::rgba(0, 0, 0, 0))),
+            None
+        );
+        assert_eq!(
+            opaque_surface_color(Some(nsh_core::Color::rgba(255, 255, 255, 128))),
+            None
+        );
+        let solid = nsh_core::Color::rgba(10, 10, 10, 255);
+        assert_eq!(opaque_surface_color(Some(solid)), Some(solid));
     }
 
     #[test]

@@ -216,7 +216,8 @@ pub struct DiffLineRange {
 
 /// The app's content under a line of a [`DiffView`] (a review comment, a
 /// thread), drawn by `renderAnnotation` across the line's side, as tall as
-/// it lays out. It shows while its line does.
+/// it lays out. It is made the first time its line comes in view or near it,
+/// and stays made while its line shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]
 #[non_exhaustive]
 pub struct DiffAnnotation {
@@ -315,6 +316,98 @@ impl DiffDecoration {
     /// Sets the inline style of the rows of the lines it covers.
     pub fn line_style(mut self, style: impl Into<Style>) -> DiffDecoration {
         self.line_style = Some(style.into());
+        self
+    }
+}
+
+/// Lines of one side of a [`DiffView`] in its viewport, one after another
+/// (`visibleRange()`): `start` to `end`, both included.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]
+#[non_exhaustive]
+pub struct DiffVisibleLines {
+    /// With a `patch`, the file they are in: its `path`, as `files()`
+    /// gives it. They then count in that file's lines (their line numbers
+    /// less one), as a [`DiffDecoration`]'s range does. None for two
+    /// texts.
+    #[prop(skip_none)]
+    pub path: Option<SharedString>,
+    /// The first line, from 0.
+    pub start: u32,
+    /// The last line (`start` or after).
+    pub end: u32,
+}
+
+/// The lines of each side a [`DiffView`] shows in its viewport
+/// (`visibleRange()`, `onVisibleRangeChange`), the lines of rows partly
+/// shown included: what an app decorating only the lines in view
+/// decorates. Each side's lines are runs of consecutive lines, in the
+/// order of their rows: collapsed lines, a patch's hunk header or file
+/// header between rows start a new run, so a run never covers lines that
+/// do not show. Before the view is laid out, both are empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]
+#[non_exhaustive]
+pub struct DiffVisibleRange {
+    /// The old text's lines in view.
+    pub old: Vec<DiffVisibleLines>,
+    /// The new text's lines in view.
+    pub new: Vec<DiffVisibleLines>,
+}
+
+/// How [`DiffViewApi::reveal_line`] finds a line and where it puts it.
+///
+/// ```
+/// # use nsh_base::DiffRevealOptions;
+/// # use nsh_core::ScrollAlignment;
+/// let options = DiffRevealOptions::default()
+///     .path("src/main.rs")
+///     .vertical(ScrollAlignment::Center);
+/// ```
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+#[prop(exact)]
+pub struct DiffRevealOptions {
+    /// With a `patch`, the file the line is in: its `path`, as `files()`
+    /// gives it. The line then counts in that file's lines (its line
+    /// number less one), as a [`DiffDecoration`]'s range does. A patch
+    /// shows only its hunks' lines: another line is not revealed, nor is
+    /// any without a path. With two texts the path is not read.
+    #[prop(skip_none)]
+    pub path: Option<SharedString>,
+    /// Where the line goes in the viewport (default `"nearest"`: nowhere
+    /// new while it is in full view, else at the edge it is past).
+    #[prop(default = ScrollAlignment::Nearest)]
+    pub vertical: ScrollAlignment,
+    /// Animate the scroll (default true), as `goToHunk`'s.
+    #[prop(default = true)]
+    pub animated: bool,
+}
+
+impl Default for DiffRevealOptions {
+    fn default() -> Self {
+        DiffRevealOptions {
+            path: None,
+            vertical: ScrollAlignment::Nearest,
+            animated: true,
+        }
+    }
+}
+
+impl DiffRevealOptions {
+    /// Sets the file of a patch the line is in.
+    pub fn path(mut self, path: impl Into<SharedString>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    /// Sets where the line goes in the viewport.
+    pub fn vertical(mut self, alignment: ScrollAlignment) -> Self {
+        self.vertical = alignment;
+        self
+    }
+
+    /// Sets whether the scroll animates.
+    pub fn animated(mut self, animated: bool) -> Self {
+        self.animated = animated;
         self
     }
 }
@@ -517,6 +610,14 @@ pub enum DiffViewEvent {
     /// out). An overview ruler redraws its marks from it.
     #[args(hunk_bounds)]
     HunkBoundsChange(Vec<DiffHunkBounds>),
+    /// The lines in the viewport (`visibleRange()`'s) changed: the rows
+    /// scrolled, the viewport resized, or the rows changed (other texts,
+    /// layout or wrapping, a file or separator expanded or collapsed, an
+    /// annotation laid out), when they differ from those reported last
+    /// (first once the view is laid out). A scroll within the same rows
+    /// reports nothing.
+    #[args(visible_range)]
+    VisibleRangeChange(DiffVisibleRange),
 }
 
 /// The methods of a [`DiffView`]'s ref.
@@ -540,6 +641,21 @@ impl DiffViewApi {
     /// the first layout, once the view has a size.
     pub fn go_to_hunk(&self, index: u32) {
         self.dv.go_to_hunk(index as usize);
+    }
+
+    /// Scrolls line `line` (from 0, as a [`DiffDecoration`]'s range counts
+    /// it) of `side` into view, placed as `options.vertical` says (default:
+    /// only when it is not in full view, at the nearer edge). Collapsed
+    /// unchanged lines around it expand from the separator's nearer end
+    /// (the first separator's up, the last's down) until it shows with
+    /// `contextLines` lines past it, and a collapsed file of a patch
+    /// expands (`onFileToggle`). In a patch the line counts in the file at
+    /// `options.path`. A line past the side's last, or one the patch does
+    /// not show, does nothing. Before the first layout, it scrolls once
+    /// the view has a size.
+    pub fn reveal_line(&self, side: DiffSide, line: u32, options: Option<DiffRevealOptions>) {
+        self.dv
+            .reveal_line(side, line as usize, options.unwrap_or_default());
     }
 
     /// Puts change `index`'s old lines back in the new text, and reports
@@ -655,6 +771,13 @@ impl DiffViewApi {
     /// of a collapsed file have none.
     pub fn hunk_bounds(&self) -> Vec<DiffHunkBounds> {
         self.dv.hunk_bounds()
+    }
+
+    /// The lines of each side in the viewport, the lines of rows partly
+    /// shown included (`onVisibleRangeChange` reports them as they
+    /// change).
+    pub fn visible_range(&self) -> DiffVisibleRange {
+        self.dv.visible_range()
     }
 
     /// How far the rows are scrolled down (`x` is always 0: each side

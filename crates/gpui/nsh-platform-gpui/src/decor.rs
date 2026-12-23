@@ -12,11 +12,13 @@
 //! Axis-aligned views use GPUI's primitives as they are: shadows are its
 //! blurred rounded-box shadows (`paint_drop_shadows`,
 //! `paint_inset_shadows`), the background and a border in one color are
-//! quads (per-side widths, per-corner radii, dashes). Everything a quad
-//! cannot draw is filled as paths of polygons ([`shape`]): borders whose
-//! sides differ in color (each side's part of the ring, split along the
-//! corners' diagonals as CSS splits them), dotted lines (round dots), and
-//! every decoration of a rotated, skewed or projected view, so that it
+//! quads (per-side widths, per-corner radii, dashes); a solid outer shadow
+//! (no blur, as a ring) a quad too, cut out of the box as CSS cuts outer
+//! shadows out of the border box ([`solid_outer_shadow`]). Everything a
+//! quad cannot draw is filled as paths of polygons ([`shape`]): borders
+//! whose sides differ in color (each side's part of the ring, split along
+//! the corners' diagonals as CSS splits them), dotted lines (round dots),
+//! and every decoration of a rotated, skewed or projected view, so that it
 //! turns with the view. A path cannot be blurred: a rotated view's shadow
 //! is a stack of translucent outlines growing over the blur's width.
 //!
@@ -25,8 +27,8 @@
 //! of the view's filled descendants (and images), drawn under all of them
 //! ([`draw_content_shadow`]), and of the glyphs of its texts, painted in
 //! the shadow's color around their places (a blur faked by copies);
-//! borders cast none. Shadows are not cut out of a translucent fill (GPUI
-//! draws them whole).
+//! borders cast none. A blurred outer shadow is not cut out of a
+//! translucent fill (GPUI draws it whole).
 //!
 //! Color filters (brightness, contrast, grayscale, hue-rotate, invert,
 //! opacity, saturate, sepia) are color matrices applied to every color the
@@ -229,9 +231,21 @@ fn with_alpha(c: Color, a: f32) -> Color {
 }
 
 /// Draws an outer shadow of the `w` x `h` box with `radii` (current
-/// coordinates).
-fn outer_shadow(cx: &mut DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &ShadowSpec) {
+/// coordinates); `cut`: a solid one is cut out of the box
+/// ([`solid_outer_shadow`]).
+fn outer_shadow(
+    cx: &mut DrawCx<'_>,
+    w: f32,
+    h: f32,
+    radii: [f32; 4],
+    spec: &ShadowSpec,
+    cut: bool,
+) {
     if spec.color.is_transparent() || cx.culled() {
+        return;
+    }
+    if spec.sigma <= 0.0 {
+        solid_outer_shadow(cx, w, h, radii, spec, cut);
         return;
     }
     if cx.axis_aligned() {
@@ -265,6 +279,57 @@ fn outer_shadow(cx: &mut DrawCx<'_>, w: f32, h: f32, radii: [f32; 4], spec: &Sha
         );
         cx.fill_contours(&[shape], color);
     }
+}
+
+/// Draws a solid outer shadow (no blur) of the `w` x `h` box with `radii`:
+/// the box moved and grown by the spread, its rounded corners growing with
+/// it. With `cut`, the box is cut out of it, as CSS cuts box shadows out of
+/// the border box, so that a background that does not cover the box (none,
+/// a translucent one) does not show it; a ring around the box is then a
+/// border as wide as the spread. Drawn whole under a background that
+/// covers the box, it leaves no seam along the background's edge.
+fn solid_outer_shadow(
+    cx: &mut DrawCx<'_>,
+    w: f32,
+    h: f32,
+    radii: [f32; 4],
+    spec: &ShadowSpec,
+    cut: bool,
+) {
+    let s = spec.spread;
+    let (sw, sh) = (w + 2.0 * s, h + 2.0 * s);
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+    let shape = rect(spec.dx - s, spec.dy - s, sw, sh);
+    let shape_radii = radii.map(|r| grown(r, s));
+    if !cut {
+        cx.fill_rect(shape, shape_radii, spec.color);
+        return;
+    }
+    if cx.axis_aligned() && spec.dx == 0.0 && spec.dy == 0.0 && s > 0.0 {
+        let k = cx.transform_scale();
+        let bounds = cx.rect(-s, -s, sw, sh);
+        let c = corners(shape_radii, k);
+        if fits(bounds, c) {
+            let color = cx.color(spec.color);
+            let quad = border_quad(bounds, c, edges([s; 4], k), color, gpui::BorderStyle::Solid);
+            cx.paint_quad(quad);
+            return;
+        }
+    }
+    let px_per = pixels(cx);
+    let outline = rounded(shape, circular(shape_radii), px_per);
+    // The part of the shape over the box is a hole: the shape cut to the
+    // box, turned the other way, so that along the edges they share their
+    // partial coverages cancel (turning the same way, they add up to a
+    // sliver).
+    let mut hole = clip_convex(
+        &outline,
+        &rounded(rect(0.0, 0.0, w, h), circular(radii), px_per),
+    );
+    hole.reverse();
+    cx.fill_contours(&[outline, hole], spec.color);
 }
 
 /// Draws an inset shadow of the `w` x `h` box with `radii` and border
@@ -384,7 +449,8 @@ fn cast(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, spec: &ShadowSpec, opa
             color: faded(spec.color, opacity),
             ..*spec
         };
-        outer_shadow(cx, w, h, state.radii(), &s);
+        // Whole under the content, as CSS draws a drop shadow.
+        outer_shadow(cx, w, h, state.radii(), &s, false);
     }
     if state.text.is_some() {
         cx.set_transform(world);
@@ -421,6 +487,10 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
     }
     let radii = state.radii();
     let effects = state.style.effects.as_deref();
+    let background = state.background();
+    // Where the background does not cover the box, solid outer shadows are
+    // cut out of it.
+    let cut = cx.color(background).a < 1.0;
 
     if let Some(e) = effects {
         // CSS lists the top layer first.
@@ -433,18 +503,22 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState) {
                     sigma: b.blur.0.max(0.0) / 2.0,
                     color: b.color,
                 };
-                outer_shadow(cx, w, h, radii, &spec);
+                outer_shadow(cx, w, h, radii, &spec, cut);
             }
         }
     }
 
-    let background = state.background();
-    if !background.is_transparent() {
+    // `backgroundClip: "text"` fills the glyphs, not the box: the text
+    // draws in its fallback color (`text::clip_fill`).
+    let clip_text = effects.is_some_and(|e| e.background_clip_text);
+    if !clip_text && !background.is_transparent() {
         cx.fill_rect(rect(0.0, 0.0, w, h), radii, background);
     }
     if let Some(e) = effects {
-        for g in e.background_images.iter().rev() {
-            gradient::draw(cx, g, w, h, radii);
+        if !clip_text {
+            for g in e.background_images.iter().rev() {
+                gradient::draw(cx, g, w, h, radii);
+            }
         }
         let widths = state.style.borders.widths.to_array().map(|w| w.0);
         for b in e.box_shadows.iter().rev() {

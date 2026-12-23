@@ -2494,7 +2494,7 @@ pub(crate) mod tests {
         ))
         .map_err(|e| e.message)?;
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         host.apply_posts(&mut ops);
         Ok(ops
             .into_iter()
@@ -2534,6 +2534,39 @@ pub(crate) mod tests {
                 .get()
                 .as_string()
         })
+    }
+
+    #[test]
+    fn retained_rows_refresh_non_column_fields() {
+        use nsh_core::element::{Ret, Runtime, signal};
+
+        let host = host();
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        host.eval_source(
+            "globalThis.retainedRows = [{n: 1, label: 'same', meta: {id: 2}, enabled: false}];",
+        )
+        .unwrap();
+        let rows = signal(retained_test_rows(&host));
+
+        host.eval_source(
+            "globalThis.retainedRows = [{n: 1, label: 'same', meta: {id: 3}, enabled: true}];",
+        )
+        .unwrap();
+        rows.set(retained_test_rows(&host));
+        host.eval_source("delete globalThis.retainedRows;").unwrap();
+        host.collect_garbage();
+        let row = rows.get().row(0).unwrap();
+        host.with_raw(|cx| {
+            let call = super::host_outside_calls(cx);
+            let value = row.into_js(&call).unwrap();
+            let meta = value.get().field("meta").unwrap();
+            assert_eq!(meta.get().field("id").unwrap().get().as_number(), Some(3.0));
+            assert_eq!(
+                value.get().field("enabled").unwrap().get().as_bool(),
+                Some(true)
+            );
+        });
     }
 
     #[test]
@@ -3049,7 +3082,7 @@ pub(crate) mod tests {
              t = null;",
         );
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let sent = ops
             .iter()
             .filter(|op| matches!(op, nsh_core::Op::Rust(_)))
@@ -3074,7 +3107,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let call = ops
             .iter()
             .find_map(|op| match op {
@@ -3120,7 +3153,7 @@ pub(crate) mod tests {
         .unwrap();
         // The op holding the post's place goes without being applied.
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(ops.iter().any(|op| matches!(
             op,
             nsh_core::Op::Rust(nsh_core::element::RustOp {
@@ -3155,7 +3188,7 @@ pub(crate) mod tests {
         assert!(host.warned("Meter.level: expected an integer that fits u32, got 1.5"));
         // The other props are set; the bad one is not sent.
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(ops.iter().any(|op| matches!(
             op,
             nsh_core::Op::SetProp { prop: nsh_core::Prop::TestId(Some(id)), .. } if &**id == "meter"
@@ -3268,9 +3301,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         host.run_jobs();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let calls: Vec<u32> = ops
             .iter()
             .filter_map(|op| match op {

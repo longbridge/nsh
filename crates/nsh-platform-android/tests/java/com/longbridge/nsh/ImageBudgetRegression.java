@@ -2,10 +2,15 @@ package com.longbridge.nsh;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
+import android.widget.FrameLayout;
 import java.io.ByteArrayOutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -19,6 +24,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /** Exercises the Java loader and real bitmap views on Android: the Rust process budget, and decodes beside stalled downloads. */
 public final class ImageBudgetRegression extends Instrumentation {
+    /** A real window for visibility changes during a fade. */
+    public static final class Page extends Activity {}
+
     private static native void setLimit(int bytes);
     private static native long used();
     private static native void cacheDrawing(int bytes);
@@ -83,7 +91,10 @@ public final class ImageBudgetRegression extends Instrumentation {
         require(reloaded != second, "evicted image decodes again");
 
         // At a zero limit, both sides of a cross-fade may temporarily exceed the budget.
-        onUi(() -> views[0].setImage(reloaded, 0));
+        onUi(() -> {
+            views[0].onVisibilityAggregated(true);
+            views[0].setImage(reloaded, 0);
+        });
         setLimit(0);
         load(loader, a, views[0]);
         require(used() == 2L * cost, "both sides of the fade are leased");
@@ -92,6 +103,13 @@ public final class ImageBudgetRegression extends Instrumentation {
         require(used() == cost, "the old bitmap is released when the fade finishes");
         onUi(() -> views[0].setImage(null, 0));
         require(used() == 0, "oversize entry leaves with its last view");
+        Activity page = startActivitySync(new Intent(getTargetContext(), Page.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            checkHiddenFades(page, loader, first, reloaded, b, cost);
+        } finally {
+            onUi(page::finish);
+        }
 
         setLimit(2 * cost);
         Images.Image warm = load(loader, a);
@@ -113,6 +131,54 @@ public final class ImageBudgetRegression extends Instrumentation {
         checkStalledDownloads(png);
         checkPixelFrames();
         return cost;
+    }
+
+    /** A covered page gets no draw to finish a fade. Its source may arrive before or after it goes out of sight. */
+    private void checkHiddenFades(Activity page, Images loader, Images.Image placeholder, Images.Image source,
+            String uri, int cost) throws Exception {
+        final int fade = 50;
+        Handler main = new Handler(Looper.getMainLooper());
+        CountDownLatch ended = new CountDownLatch(1);
+        ImageBox[] views = new ImageBox[2];
+        onUi(() -> {
+            FrameLayout parent = new FrameLayout(page);
+            page.setContentView(parent);
+            views[0] = new ImageBox(page, 1, null, null);
+            parent.addView(views[0], 16, 16);
+            require(views[0].isShown(), "the first image starts visible");
+            views[0].setImage(placeholder, 0);
+            views[0].setImage(source, fade);
+            parent.setVisibility(View.INVISIBLE);
+            // A new child under an already hidden parent may receive no visibility callback.
+            views[1] = new ImageBox(page, 2, null, null);
+            parent.addView(views[1], 16, 16);
+            require(views[1].isAttachedToWindow() && !views[1].isShown(), "the second image starts hidden");
+            views[1].setImage(placeholder, 0);
+            views[1].setImage(source, fade);
+            main.postDelayed(ended::countDown, fade);
+        });
+        require(ended.await(10, TimeUnit.SECONDS), "hidden fades timed out");
+        require(used() == cost, "hidden views release the placeholder without a draw and share the source");
+
+        CountDownLatch replaced = new CountDownLatch(1);
+        onUi(() -> {
+            require(lookup(loader, uri) == source, "the source stays leased at a zero budget");
+            views[1].setVisibility(View.INVISIBLE);
+            ((View) views[0].getParent()).setVisibility(View.VISIBLE);
+            views[0].layout(0, 0, 16, 16);
+            Bitmap rendered = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888);
+            views[0].draw(new Canvas(rendered));
+            require(rendered.getPixel(8, 8) == Color.RED, "returning to the page shows the source");
+            views[0].setImage(null, 0);
+            // Replace the hidden fade before its deadline. That deadline belongs to the old fade alone.
+            views[1].setImage(placeholder, fade);
+            views[1].setImage(source, 60_000);
+            main.postDelayed(replaced::countDown, fade);
+        });
+        require(replaced.await(10, TimeUnit.SECONDS), "replaced fade timed out");
+        require(used() == 2L * cost, "the old deadline must not release the new fade's placeholder");
+        onUi(() -> views[1].setImage(null, 0));
+        require(used() == 0, "unmounting during the hidden fade releases both images");
     }
 
     /**
@@ -250,9 +316,9 @@ public final class ImageBudgetRegression extends Instrumentation {
         }
     }
 
-    /** IMAGE {@code id}: the pixel buffer at objects[0], cover, no placeholder, blur 0, the default fade. */
+    /** IMAGE {@code id}: the pixel buffer at objects[0], cover, no placeholder, blur 0, the default fade and smooth rendering. */
     private static byte[] pixelImage(int id) {
-        return words(8, id, 0, 0, -1, 0, Float.floatToIntBits(-1), 0, 0, 0, 0, 1);
+        return words(8, id, 0, 0, -1, 0, Float.floatToIntBits(-1), 0, 0, 0, 0, 1, 0);
     }
 
     /** The colour {@code image} draws at its centre, laid out at 8 × 8. */

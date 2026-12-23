@@ -890,11 +890,20 @@ pub(crate) fn accessibility_described_by<I: HostInput>(
     ))
 }
 
-/// `tooltip`: an element (a node JS made), or nothing.
-pub(crate) fn tooltip<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
-    let content = input
-        .node()
-        .map_or(TooltipContent::None, TooltipContent::Node);
+/// `tooltip`: an element (a node JS made), or nothing. Any other value
+/// shows nothing; a truthy one (text, a number) also warns, as the type
+/// (`JSX.Element`) lets text through. Falsy values stay quiet: they are
+/// what `cond && <Tooltip>…</Tooltip>` gives while `cond` is falsy.
+pub(crate) fn tooltip<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    let content = match input.node() {
+        Some(node) => TooltipContent::Node(node),
+        None => {
+            if input.truthy() {
+                cx.warn("`tooltip` takes an element: text goes in a `Tooltip` of `nsh/base`");
+            }
+            TooltipContent::None
+        }
+    };
     Some(Prop::Tooltip(content))
 }
 

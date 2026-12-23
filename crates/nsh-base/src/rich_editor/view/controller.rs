@@ -54,8 +54,8 @@ use crate::{
         transform::{Mapping, drop_point},
     },
     sink_text::{
-        SinkEdit, common_prefix, composed_beyond, deleted_text, exact_deletion, is_replacement,
-        sink_edit, utf16_to_byte,
+        SinkEdit, backspace_len, common_prefix, composed_beyond, deleted_text, exact_deletion,
+        is_replacement, replayed_backspaces, sink_edit, utf16_to_byte,
     },
 };
 
@@ -528,6 +528,16 @@ pub(crate) struct Rv {
     pub(crate) input: ElementRef,
     pub(crate) scroll: ElementRef,
     pub(crate) content: ElementRef,
+    /// The box the selection reveal brings into view, in the content box:
+    /// what the core reveals in the editor's scroll view and the scroll
+    /// views around it (`Rv::scroll_into_view`).
+    pub(crate) reveal_target: ElementRef,
+    /// Where `reveal_target` stands: the rect the last selection reveal
+    /// brought into view. Set by the reveal itself, not derived from the
+    /// layout: an edit renders the changed block anew before its text is
+    /// measured, and a box read from the geometry then would stand at the
+    /// content's origin when the core reveals it.
+    pub(crate) reveal_rect: Signal<Bounds<Points>>,
     pub(crate) scroll_y: Signal<Points>,
     /// `scroll_y` outside the reactive graph, for the page queries JS
     /// asks (`pageCoordsAtPos`, `posAtPageCoords`).
@@ -649,6 +659,8 @@ impl Rv {
             input: element_ref(),
             scroll: element_ref(),
             content: element_ref(),
+            reveal_target: element_ref(),
+            reveal_rect: signal(Bounds::default()),
             scroll_y: signal(px(0.0)),
             scrolled: Rc::default(),
             viewport: signal(Size::default()),
@@ -828,6 +840,42 @@ impl Rv {
             if wait.target.is_some() && wait.measuring_slots == 0 {
                 rv.schedule_scroll(false);
             }
+        });
+        // The viewport getting shorter (the software keyboard lifted over
+        // the page, a window resized) can leave the caret below what shows:
+        // bring it back into view, as a multiline `Input` does when its box
+        // shrinks. Only when the caret was in view before the shrink —
+        // someone reading elsewhere is not pulled back to the caret.
+        let rv = self.clone();
+        let last_viewport_height = Rc::new(Cell::new(Points::ZERO));
+        effect(move || {
+            let height = rv.viewport.get().height;
+            let before = last_viewport_height.replace(height);
+            if height <= Points::ZERO || height >= before || before <= Points::ZERO {
+                return;
+            }
+            if !rv.focused.get_untracked() {
+                return;
+            }
+            let state = rv.st.borrow().clone();
+            let top = rv.scroll_y.get_untracked();
+            let margin = rv.props.scroll_margin.get_untracked();
+            let Some(caret) = rv.scroll_target_rect(&state) else {
+                return;
+            };
+            if reveal_offset(
+                top,
+                before,
+                caret.origin.y,
+                caret.size.height,
+                margin.top,
+                margin.bottom,
+            )
+            .is_some()
+            {
+                return;
+            }
+            rv.request_scroll(ScrollTarget::Selection);
         });
         let rv = self.clone();
         effect(move || {
@@ -1411,11 +1459,15 @@ impl Rv {
             // against the text it held, the value set or, when it dropped
             // that, one of the texts it may still hold.
             let exact = sink.deletion.take().and_then(|range| {
-                exact_deletion(&set, set_caret, range, text).or_else(|| {
+                // What each Backspace replayed is judged in: the sink can
+                // start inside a cluster of it.
+                let document = self.text_before_caret();
+                let document = document.as_deref();
+                exact_deletion(&set, set_caret, range, text, document).or_else(|| {
                     emptied
                         .iter()
                         .rev()
-                        .find_map(|old| exact_deletion(old, old.len(), range, text))
+                        .find_map(|old| exact_deletion(old, old.len(), range, text, document))
                 })
             });
             // A replacement the platform said it makes (a correction), which
@@ -1462,7 +1514,15 @@ impl Rv {
                     }
                     None => (set, set_caret),
                 };
-                let edit = sink_edit(&base, caret, text);
+                let mut edit = sink_edit(&base, caret, text);
+                // As the editor's Backspace deletes, so the keys replayed
+                // take what the platform took: of a Tamil letter with its
+                // vowel sign, the sign or both. Counted in the text before
+                // the caret, which the sink can start inside a cluster of.
+                if edit.backspaces > 0 {
+                    let document = self.text_before_caret();
+                    edit.backspaces = replayed_backspaces(&base, caret, &edit, document.as_deref());
+                }
                 // What a replacement replaces (autocorrect, a picked
                 // suggestion), to find in the document.
                 let replaced = (edit.backspaces + edit.deletes > 0 && !edit.inserted.is_empty())
@@ -1872,25 +1932,31 @@ impl Rv {
         if !sink_holds_context() {
             return String::new();
         }
-        let state = self.session.state();
-        let selection = state.selection();
-        if selection.as_text().is_none() || !selection.empty() {
-            return String::new();
-        }
-        let head = selection.head();
-        let Ok(at) = state.doc().resolve(head) else {
+        let Some(before) = self.text_before_caret() else {
             return String::new();
         };
-        if !at.parent().inline_content() {
-            return String::new();
-        }
-        let line = inline_text(at.parent());
-        let before = utf16_slice(&line, 0, head - at.start(at.depth));
         let mut cut = before.len().saturating_sub(sink_context_limit());
         while !before.is_char_boundary(cut) {
             cut += 1;
         }
         before[cut..].to_owned()
+    }
+
+    /// The caret's textblock's text before it. `None` for a range, a node
+    /// selection or a gap cursor.
+    fn text_before_caret(&self) -> Option<String> {
+        let state = self.session.state();
+        let selection = state.selection();
+        if selection.as_text().is_none() || !selection.empty() {
+            return None;
+        }
+        let head = selection.head();
+        let at = state.doc().resolve(head).ok()?;
+        if !at.parent().inline_content() {
+            return None;
+        }
+        let line = inline_text(at.parent());
+        Some(utf16_slice(&line, 0, head - at.start(at.depth)).to_owned())
     }
 
     /// An input method's composition started, changed or ended: its text
@@ -2185,6 +2251,9 @@ impl Rv {
     /// to the platform's editing (ProseMirror leaves them to the
     /// browser's): the grapheme before or after the caret, the word with
     /// Control (Option on Apple's), the rest of the line with Command.
+    /// Backspace takes the code point before the caret alone from a cluster
+    /// of a script whose keyboards build it key by key
+    /// ([`backspace_code_point`]).
     fn delete_by_key(&self, event: &KeyEvent) -> bool {
         let dir = match event.key.as_str() {
             "Backspace" => -1,
@@ -2212,6 +2281,10 @@ impl Rv {
                 .map(|(pos, _)| pos)
         } else if (apple && event.alt) || (!apple && event.ctrl) {
             self.word_step(&doc, head, dir)
+        } else if dir < 0
+            && let Some(len) = backspace_code_point(&inline_text(at.parent()), head - start)
+        {
+            Some(head - len)
         } else {
             self.char_step(&doc, sel, dir).map(|s| s.head())
         };
@@ -4368,7 +4441,7 @@ impl Rv {
         self.clear_scroll_pending();
     }
 
-    fn scroll_target_rect(&self, state: &EditorState) -> Option<Bounds<Points>> {
+    pub(crate) fn scroll_target_rect(&self, state: &EditorState) -> Option<Bounds<Points>> {
         use crate::rich_editor::state::SelectionKind;
         let sel = state.selection();
         match sel.kind() {
@@ -4436,18 +4509,29 @@ impl Rv {
         self.scroll_selected_cell(&state, caret);
         let top = self.scroll_y.get_untracked();
         let margin = self.props.scroll_margin.get_untracked();
-        let Some(y) = reveal_offset(
+        if let Some(y) = reveal_offset(
             top,
             height,
             caret.origin.y,
             caret.size.height,
             margin.top,
             margin.bottom,
-        ) else {
-            return;
-        };
-        self.scroll
-            .scroll_to(Point::new(px(0.0), y.max(px(0.0))), false);
+        ) {
+            self.scroll
+                .scroll_to(Point::new(px(0.0), y.max(px(0.0))), false);
+        }
+        // An editor without a height scrolls nothing of its own, and the
+        // scroll views around it can clip the caret too. Reveal the same
+        // box in them as well, nearest edge first and without animation,
+        // as the scroll above. The box moves there in this commit, before
+        // the core turns the reveal into scrolls.
+        self.reveal_rect.set(caret);
+        self.reveal_target.reveal(
+            RevealOptions::default()
+                .vertical(ScrollAlignment::Nearest)
+                .horizontal(ScrollAlignment::Nearest)
+                .animated(false),
+        );
     }
 }
 
@@ -5306,6 +5390,17 @@ fn prev_boundary(text: &str, off: usize) -> Option<usize> {
     boundaries(text).into_iter().rev().find(|b| *b < off)
 }
 
+/// The UTF-16 length of what Backspace takes before `off` (UTF-16) in
+/// `text` when that is a code point of a cluster rather than the cluster
+/// ([`backspace_len`]). `None` for a cluster that goes whole, which
+/// [`Rv::char_step`] finds.
+fn backspace_code_point(text: &str, off: usize) -> Option<usize> {
+    let before = utf16_slice(text, 0, off);
+    let cluster = before.graphemes(true).next_back()?;
+    let taken = &before[before.len() - backspace_len(before)..];
+    (taken.len() < cluster.len()).then(|| utf16_len(taken))
+}
+
 /// The words of `text` (UTF-16 ranges).
 fn word_bounds(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -5320,6 +5415,28 @@ fn word_bounds(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// The platform's dictionary word (UTF-16 range) at UTF-16 offset `off` of
+/// `text` when the character there (the one before, at the end) is Chinese
+/// or Japanese; `nsh_core::words`.
+fn spaceless_word_at(text: &str, off: usize) -> Option<(usize, usize)> {
+    let mut units = 0;
+    let mut probe = None;
+    for (i, c) in text.char_indices() {
+        if units >= off {
+            probe = Some(i);
+            break;
+        }
+        units += c.len_utf16();
+    }
+    let probe = match probe {
+        Some(i) => i,
+        None => text.char_indices().next_back()?.0,
+    };
+    let word = nsh_core::words::spaceless_word_at(text, probe)?;
+    let a = utf16_len(&text[..word.start]);
+    Some((a, a + utf16_len(&text[word])))
+}
+
 /// The word at `pos` (document positions), for a double press.
 pub(crate) fn word_at(doc: &Node, pos: usize) -> Option<(usize, usize)> {
     let p = doc.resolve(pos).ok()?;
@@ -5330,6 +5447,9 @@ pub(crate) fn word_at(doc: &Node, pos: usize) -> Option<(usize, usize)> {
     let text = inline_text(p.parent());
     let off = pos - start;
     let end = utf16_len(&text);
+    if let Some((a, b)) = spaceless_word_at(&text, off) {
+        return Some((start + a, start + b));
+    }
     let mut at = 0;
     for w in text.split_word_bounds() {
         let len = w.encode_utf16().count();

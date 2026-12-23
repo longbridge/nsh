@@ -148,13 +148,14 @@ fn fruit_select() -> impl IntoElement {
 
 `Select` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust. In Rust, `select()` makes one
 with a setter per prop (`.items(..)`, `.value(..)`, `.item_style(..)`) and a listener per event (`.on_change(..)`);
-`SelectItem::new(value, title)` makes an item, with `.disabled(..)` and `.group(..)`.
+`SelectItem::new(value, title)` makes an item, with `.keywords(..)`, `.disabled(..)` and `.group(..)`.
 
 ## Items
 
 `items` is the list as data: each item has a `value` (unique among the items: what choosing it sets), a `title` (what
-its row shows, what search and typeahead match and what screen readers say), and optionally `disabled` and a `group`.
-Adjacent items of one `group` form a section under a header with that title:
+its row shows, what search and typeahead match and what screen readers say), and optionally `keywords` (more words
+search matches, such as synonyms or an English name beside a translated title), `disabled` and a `group`. Adjacent items
+of one `group` form a section under a header with that title:
 
 ```tsx
 <Select
@@ -230,9 +231,9 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 
 ## Search
 
-`searchable` puts a search field above the items: typing filters them by title, ignoring case, and a section with no
-match goes with its header. The highlight moves to the first match, the keys keep moving it while the field has the
-keyboard, and Return chooses it. `empty` is what the list shows while nothing matches:
+`searchable` puts a search field above the items: typing filters them by title and `keywords`, ignoring case, and a
+section with no match goes with its header. The highlight moves to the first match, the keys keep moving it while the
+field has the keyboard, and Return chooses it. `empty` is what the list shows while nothing matches:
 
 ```tsx
 <Select
@@ -321,7 +322,7 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `open` | `.open(..)` | `boolean` | none | Open, owned by the app. |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | Open at first, without `open`. |
 | `placeholder` | `.placeholder(..)` | `string` | none | What the trigger says while no item is chosen: shown by a terminal's trigger without `trigger`, and heard by screen readers as its value. |
-| `searchable` | `.searchable(..)` | `boolean` | `false` | A search field above the items filters them by title. |
+| `searchable` | `.searchable(..)` | `boolean` | `false` | A search field above the items filters them by title and `keywords`. |
 | `searchPlaceholder` | `.search_placeholder(..)` | `string` | none | The search field's placeholder. |
 | `searchAccessibilityLabel` | `.search_accessibility_label(..)` | `string` | none | What screen readers call the search field: what it searches. |
 | `searchTestID` | `.search_test_id(..)` | `string` | none | The id UI tests find the search field by (`id:` in `nsh/test`), as `testID` names the select's own view. |
@@ -364,6 +365,7 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `onOpenChange` | `.on_open_change(\|e\| ..)` | The list opened or closed, with why. Set `open` to follow it. |
 | `onOpen` | `.on_open(\|\| ..)` | The list is shown; as a sheet, once it came in. |
 | `onClose` | `.on_close(\|\| ..)` | The list is gone; as a sheet, once it went. Also when the app closed it. |
+| `onPosition` | `.on_position(\|e\| ..)` | As a popup: the popup was placed: `placement` (the side it went on), `bounds` (its frame), `available` (the room on that side). |
 | `onCancel` | `.on_cancel(\|\| ..)` | The user closed the list without choosing (Escape or back, a press outside or on the backdrop). |
 
 They come in this order: `onChange` for a choice, or `onCancel` for a close without one, then `onOpenChange`, then
@@ -375,7 +377,7 @@ They come in this order: `onChange` for a choice, or `onCancel` for a close with
 
 | Type | Members | Description |
 |---|---|---|
-| `SelectItem` | `value: string`, `title: string`, `disabled?: boolean`, `group?: string` | An item of `items`. |
+| `SelectItem` | `value: string`, `title: string`, `keywords?: string[]`, `disabled?: boolean`, `group?: string` | An item of `items`. |
 | `SelectEntry` | `value`, `title`, `disabled`, `group?` (the item's), `index: number` | What `renderItem` gets: the item and its index among the `items`, never its state (the row's `focus:`, `selected:` and `disabled:`). |
 | `SelectGroup` | `title: string` | What `renderGroup` gets: the section's `group`. |
 

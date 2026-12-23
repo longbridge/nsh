@@ -46,18 +46,14 @@ pub(crate) struct TargetIvars {
     /// A press of the current touch became a long press: it is no tap that
     /// dismisses the keyboard.
     held: std::cell::Cell<bool>,
-    /// The touch on a scroll view whose `keyboardShouldPersistTaps` is
-    /// "never", where it went down in the window and when: if it is a tap,
-    /// it only dismisses the keyboard.
-    tap_start: std::cell::RefCell<Option<(Retained<UITouch>, CGPoint, f64)>>,
+    /// The touch on a scroll view that ends the focused input's editing if
+    /// it is a tap ([`KeyboardTap`]).
+    tap_start: std::cell::RefCell<Option<KeyboardTap>>,
     /// The surface's feedback generators.
     haptics: crate::haptics::Haptics,
     /// The words VoiceOver speaks for states with no trait, in the language
     /// of the app's text (`Command::TextLocale`).
     state_words: std::cell::Cell<&'static crate::state_words::StateWords>,
-    /// The file drop listeners a drag of files is over (entered, not yet
-    /// left or dropped on): each hears `onFileDragLeave` once.
-    file_drags: std::cell::RefCell<Vec<NodeId>>,
 }
 
 define_class!(
@@ -127,19 +123,16 @@ define_class!(
         #[unsafe(method(dropInteraction:canHandleSession:))]
         fn drop_can_handle(&self, interaction: &AnyObject, session: &AnyObject) -> bool {
             drop_listener(interaction)
-                .is_some_and(|(_, events)| crate::file_drop::offer(session, events).is_some())
+                .is_some_and(|view| crate::file_drop::offer(session, view.events()).is_some())
         }
 
         #[unsafe(method(dropInteraction:sessionDidEnter:))]
         fn drop_entered(&self, interaction: &AnyObject, session: &AnyObject) {
-            let Some((id, events)) = drop_listener(interaction) else { return };
-            if crate::file_drop::offer(session, events) != Some(crate::file_drop::Offer::Files) {
-                return;
-            }
-            let mut drags = self.ivars().file_drags.borrow_mut();
-            if !drags.contains(&id) {
-                drags.push(id);
-                drop(drags);
+            let Some(view) = drop_listener(interaction) else { return };
+            if crate::file_drop::offer(session, view.events()) == Some(crate::file_drop::Offer::Files)
+                && view.file_drag_entered(session)
+            {
+                let id = view.id();
                 self.with_mounter(move |m| m.file_drag(id, true));
             }
         }
@@ -151,35 +144,34 @@ define_class!(
             session: &AnyObject,
         ) -> Option<Retained<AnyObject>> {
             let offered = drop_listener(interaction)
-                .is_some_and(|(_, events)| crate::file_drop::offer(session, events).is_some());
+                .is_some_and(|view| crate::file_drop::offer(session, view.events()).is_some());
             crate::file_drop::proposal(offered)
         }
 
         #[unsafe(method(dropInteraction:sessionDidExit:))]
-        fn drop_exited(&self, interaction: &AnyObject, _session: &AnyObject) {
-            if let Some((id, _)) = drop_listener(interaction) {
-                self.file_drag_left(id);
+        fn drop_exited(&self, interaction: &AnyObject, session: &AnyObject) {
+            if let Some(view) = drop_listener(interaction) {
+                self.file_drag_left(&view, session);
             }
         }
 
         #[unsafe(method(dropInteraction:sessionDidEnd:))]
-        fn drop_ended(&self, interaction: &AnyObject, _session: &AnyObject) {
-            if let Some((id, _)) = drop_listener(interaction) {
-                self.file_drag_left(id);
+        fn drop_ended(&self, interaction: &AnyObject, session: &AnyObject) {
+            if let Some(view) = drop_listener(interaction) {
+                self.file_drag_left(&view, session);
             }
         }
 
         #[unsafe(method(dropInteraction:performDrop:))]
         fn drop_performed(&self, interaction: &AnyObject, session: &AnyObject) {
-            let Some((id, events)) = drop_listener(interaction) else { return };
-            let offer = crate::file_drop::offer(session, events);
+            let Some(view) = drop_listener(interaction) else { return };
+            let id = view.id();
+            let offer = crate::file_drop::offer(session, view.events());
             let Some(in_window) = crate::file_drop::location(interaction, session) else {
                 // The view is gone: no drop, but a drag that entered it left.
-                self.file_drag_left(id);
+                self.file_drag_left(&view, session);
                 return;
             };
-            // A file drop's leave follows the drop, once its files are read.
-            self.ivars().file_drags.borrow_mut().retain(|&d| d != id);
             let shared = self.ivars().mounter.clone();
             let on_main = move |f: Box<dyn FnOnce(&mut crate::mount::Mounter) + Send>| {
                 DispatchQueue::main().exec_async(move || {
@@ -191,8 +183,9 @@ define_class!(
             };
             match offer {
                 Some(crate::file_drop::Offer::Files) => {
+                    let pending = view.commit_file_drop(session);
                     crate::file_drop::read(session, move |uris| {
-                        on_main(Box::new(move |m| m.files_dropped(id, in_window, uris)));
+                        on_main(Box::new(move |m| m.files_dropped(id, pending, in_window, uris)));
                     });
                 }
                 Some(crate::file_drop::Offer::Text) => {
@@ -200,7 +193,7 @@ define_class!(
                         on_main(Box::new(move |m| m.text_dropped(id, in_window, text, html)));
                     });
                 }
-                None => {}
+                None => self.file_drag_left(&view, session),
             }
         }
 
@@ -291,8 +284,15 @@ define_class!(
         }
 
         #[unsafe(method(dismissKeyboard:))]
-        fn dismiss_keyboard(&self, _recognizer: &UITapGestureRecognizer) {
-            self.with_mounter(|m| m.dismiss_keyboard());
+        fn dismiss_keyboard(&self, recognizer: &UITapGestureRecognizer) {
+            if recognizer.cancelsTouchesInView() {
+                return self.with_mounter(|m| m.dismiss_keyboard());
+            }
+            // The tap acted too, and may have moved the focus already.
+            let input = self.ivars().tap_start.borrow().as_ref().map(|t| t.input);
+            if let Some(input) = input {
+                self.with_mounter(move |m| m.end_editing(input));
+            }
         }
 
         #[unsafe(method(tick:))]
@@ -446,6 +446,11 @@ define_class!(
             {
                 return true.into();
             }
+            // A tap that ends the editing with no software keyboard up acts
+            // on what is under it too; a drag still wins over it.
+            if a.isKindOfClass(UITapGestureRecognizer::class()) && !a.cancelsTouchesInView() {
+                return (!crate::selectable_view::is_scroll_pan(b)).into();
+            }
             let transform = |r: &UIGestureRecognizer| {
                 r.isKindOfClass(UIPanGestureRecognizer::class())
                     || r.isKindOfClass(UIPinchGestureRecognizer::class())
@@ -491,6 +496,7 @@ define_class!(
         #[unsafe(method(gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:))]
         fn required_to_fail_by(&self, recognizer: &UIGestureRecognizer, other: &UIGestureRecognizer) -> bool {
             recognizer.isKindOfClass(UITapGestureRecognizer::class())
+                && recognizer.cancelsTouchesInView()
                 && other.isKindOfClass(UITapGestureRecognizer::class())
                 && match (recognizer.view(), other.view()) {
                     (Some(scroll), Some(inside)) => {
@@ -501,7 +507,10 @@ define_class!(
         }
 
         /// The keyboard tap of scroll views only sees taps that dismiss the
-        /// keyboard (`keyboardShouldPersistTaps`).
+        /// keyboard, or with none on screen (a hardware keyboard, Mac
+        /// Catalyst) end the editing (`keyboardShouldPersistTaps`). Only a
+        /// software keyboard's dismissal takes the tap from the views under
+        /// it.
         #[unsafe(method(gestureRecognizer:shouldReceiveTouch:))]
         fn should_receive_touch(&self, recognizer: &UIGestureRecognizer, touch: &UITouch) -> bool {
             if recognizer.isKindOfClass(UIPanGestureRecognizer::class())
@@ -522,11 +531,21 @@ define_class!(
             }
             self.ivars().held.set(false);
             let dismisses = self.tap_dismisses_keyboard(touch);
+            let typing = self.typing();
+            recognizer.setCancelsTouchesInView(typing);
             let never = touch
                 .view()
                 .is_some_and(|v| self.keyboard_tap(&v) == Some(KeyboardTaps::Never));
-            *self.ivars().tap_start.borrow_mut() = (dismisses && never)
-                .then(|| (touch.retain(), touch.locationInView(None), touch.timestamp()));
+            *self.ivars().tap_start.borrow_mut() = self
+                .focused()
+                .filter(|_| dismisses && (never || !typing))
+                .map(|input| KeyboardTap {
+                    touch: touch.retain(),
+                    start: touch.locationInView(None),
+                    since: touch.timestamp(),
+                    input,
+                    only_dismisses: typing,
+                });
             dismisses
         }
     }
@@ -688,6 +707,21 @@ pub(crate) fn keyboard_tap_recognizer(
     tap
 }
 
+/// A touch on a scroll view that, if it is a tap, ends the focused input's
+/// editing (`keyboardShouldPersistTaps`).
+struct KeyboardTap {
+    touch: Retained<UITouch>,
+    /// Where it went down, in the window.
+    start: CGPoint,
+    /// When it went down.
+    since: f64,
+    /// The input that was being edited.
+    input: NodeId,
+    /// The software keyboard is up: the tap only dismisses it, and reaches
+    /// nothing under it.
+    only_dismisses: bool,
+}
+
 /// Whether `view` is (in) a text input.
 fn on_input(view: &UIView) -> bool {
     let mut current = Some(view.retain());
@@ -747,7 +781,6 @@ impl EventTarget {
             tap_start: Default::default(),
             haptics: Default::default(),
             state_words: std::cell::Cell::new(crate::state_words::DEFAULT),
-            file_drags: Default::default(),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -953,14 +986,15 @@ impl EventTarget {
             .tap_start
             .borrow()
             .as_ref()
-            .is_some_and(|(t, _, _)| std::ptr::eq::<UITouch>(&**t, touch));
+            .is_some_and(|t| t.only_dismisses && std::ptr::eq::<UITouch>(&*t.touch, touch));
         same && self.still_tap(touch.locationInView(None), touch.timestamp())
     }
 
     /// Whether the touch `tap_start` holds, at `at` (in the window) at
     /// `time`, is still a tap: quick, not held, and it moved nothing.
     fn still_tap(&self, at: CGPoint, time: f64) -> bool {
-        let Some((_, start, since)) = self.ivars().tap_start.borrow().clone() else {
+        let tap = self.ivars().tap_start.borrow();
+        let Some(KeyboardTap { start, since, .. }) = tap.as_ref() else {
             return false;
         };
         !self.ivars().held.get()
@@ -1130,9 +1164,26 @@ impl EventTarget {
         }
     }
 
+    /// Whether the software keyboard is up for the focused input.
+    fn typing(&self) -> bool {
+        match self.ivars().mounter.get(self.mtm()).try_borrow() {
+            Ok(m) => m.as_ref().is_some_and(|m| m.typing()),
+            Err(_) => false,
+        }
+    }
+
+    /// The input being edited.
+    fn focused(&self) -> Option<NodeId> {
+        match self.ivars().mounter.get(self.mtm()).try_borrow() {
+            Ok(m) => m.as_ref().and_then(|m| m.focused()),
+            Err(_) => None,
+        }
+    }
+
     /// Whether a tap dismisses the keyboard (when it ends without
-    /// scrolling), as `keyboardShouldPersistTaps` says: "never" on anything
-    /// but an input, "handled" when nothing under it handles taps.
+    /// scrolling), or ends the editing when none is up, as
+    /// `keyboardShouldPersistTaps` says: "never" on anything but an input,
+    /// "handled" when nothing under it handles taps.
     fn tap_dismisses_keyboard(&self, touch: &UITouch) -> bool {
         let Some(view) = touch.view() else {
             return false;
@@ -1148,7 +1199,7 @@ impl EventTarget {
     /// only dismisses it (`keyboardShouldPersistTaps` "never"), a long
     /// press still goes through.
     pub(crate) fn tap_only(&self, view: &UIView) -> bool {
-        self.keyboard_tap(view) == Some(KeyboardTaps::Never) && !on_input(view)
+        self.typing() && self.keyboard_tap(view) == Some(KeyboardTaps::Never) && !on_input(view)
     }
 
     /// The host stopped `scroll`'s glide ([`crate::ScrollHandle::stop_scrolling`]):
@@ -1185,12 +1236,9 @@ impl EventTarget {
         );
     }
 
-    /// A drag of files left listener `id`, if it was over it.
-    fn file_drag_left(&self, id: NodeId) {
-        let mut drags = self.ivars().file_drags.borrow_mut();
-        if let Some(at) = drags.iter().position(|&d| d == id) {
-            drags.remove(at);
-            drop(drags);
+    fn file_drag_left(&self, view: &crate::native_view::NshView, session: &AnyObject) {
+        if view.take_file_drag(session).is_some() {
+            let id = view.id();
             self.with_mounter(move |m| m.file_drag(id, false));
         }
     }
@@ -1222,12 +1270,8 @@ impl EventTarget {
     }
 }
 
-/// The drop listener whose view has `interaction` (its tag is the node's
-/// id), with the events it listens to.
-fn drop_listener(interaction: &AnyObject) -> Option<(NodeId, nsh_core::EventMask)> {
+fn drop_listener(interaction: &AnyObject) -> Option<Retained<crate::native_view::NshView>> {
     // SAFETY: UIInteraction's `view` (weak: nil once the view is gone).
     let view: Option<Retained<UIView>> = unsafe { msg_send![interaction, view] };
-    let view = view?;
-    let events = view.downcast_ref::<crate::native_view::NshView>()?.events();
-    Some((view.tag() as NodeId, events))
+    view?.downcast().ok()
 }

@@ -1,7 +1,7 @@
 ---
 title: macOS
 description: Run TSX and Rust NSH apps on macOS in AppKit windows, package them as .app bundles, embed them in a Mac app with AppView, and what differs on macOS.
-order: 13
+order: 50
 group: platforms
 ---
 
@@ -365,7 +365,7 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 [Device and environment](./device-and-environment.md).
 
 Input is a desktop's: the mouse, the trackpad (scrolling, a flick's glide, stretching past the edges and springing back, all as in AppKit's scroll views; pinch and rotation) and the keyboard.
-A view with a `grabbing` pressed style shows the closed hand as soon as the mouse button is held, even before the pointer moves.
+A pressed view that switches to `cursor: "grabbing"`, with a pressed style or from its own press handler, shows the closed hand as soon as the mouse button is held, even before the pointer moves, and keeps it until the button is released, wherever the pointer goes.
 A native pan whose view switches to `cursor: "grabbing"` when the pan starts (from `onPanStart`) shows the closed hand
 until the button is released, wherever the pointer goes; the release shows the cursor of what is underneath.
 During a drag handled by a JS responder, a view under the pointer with `cursor: "grabbing"` can show the

@@ -40,7 +40,6 @@ final class SystemUi {
      * The status bar while {@code window} is on top: the activity's, or an
      * open dialog's own window (which the bar follows while it is up).
      */
-    @SuppressWarnings("deprecation")
     static void statusBar(Window window, int style, boolean hidden, boolean night) {
         if (window == null) return;
         boolean darkIcons = style == 2 || (style == 0 && !night);
@@ -56,11 +55,7 @@ final class SystemUi {
                 c.show(WindowInsets.Type.statusBars());
             }
         } else {
-            View decor = window.getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            flags = darkIcons ? flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            flags = hidden ? flags | View.SYSTEM_UI_FLAG_FULLSCREEN : flags & ~View.SYSTEM_UI_FLAG_FULLSCREEN;
-            decor.setSystemUiVisibility(flags);
+            LegacySystemBars.statusBar(window.getDecorView(), darkIcons, hidden);
         }
     }
 
@@ -69,7 +64,6 @@ final class SystemUi {
      * ({@code element.requestFullscreen()} in a web view); a swipe from the edge shows them for a moment, as in a
      * browser's full screen. Returns what {@link #restoreBars} puts back (null: nothing was changed).
      */
-    @SuppressWarnings("deprecation")
     static int[] hideBars(View root) {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = root.getWindowInsetsController();
@@ -88,14 +82,10 @@ final class SystemUi {
             c.hide(bars);
             return before;
         }
-        int flags = root.getSystemUiVisibility();
-        root.setSystemUiVisibility(flags | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-        return new int[] {flags};
+        return new int[] {LegacySystemBars.hideBars(root)};
     }
 
     /** Shows the bars {@link #hideBars} hid on {@code root}'s window again, as they were. */
-    @SuppressWarnings("deprecation")
     static void restoreBars(View root, int[] before) {
         if (before == null) return;
         if (Build.VERSION.SDK_INT >= 30) {
@@ -105,7 +95,7 @@ final class SystemUi {
             if (before[1] != 0) c.show(before[1]);
             return;
         }
-        root.setSystemUiVisibility(before[0]);
+        LegacySystemBars.restoreBars(root, before[0]);
     }
 
     /**
@@ -246,14 +236,37 @@ final class SystemUi {
             for (int k = 0; k < Math.min(texts.length, 3); k++) {
                 android.widget.Button button = shown.getButton(which[k]);
                 int color = styles[texts.length - 1 - k] == 2 && destructive != 0 ? destructive : buttonColor;
-                if (button != null && color != 0) button.setTextColor(color);
+                // All flat when any is in the app's colors, so the bar is all of one kind.
+                if (button != null && (buttonColor != 0 || destructive != 0)) appButton(button, color);
             }
         } else {
             // The sheet's cancel button.
             android.widget.Button button = shown.getButton(AlertDialog.BUTTON_NEGATIVE);
-            if (button != null && buttonColor != 0) button.setTextColor(buttonColor);
+            if (button != null && buttonColor != 0) appButton(button, buttonColor);
         }
         if (field != null) followTextField(shown, field, styles, required);
+    }
+
+    /**
+     * Draws an alert's {@code button} with the app's text {@code color} on a borderless background, so the text is on
+     * the alert's surface, the color it was chosen for: some device themes fill or outline the buttons in the user's
+     * accent color (a Motorola's pill), where the app's color may not be readable. A {@code color} of 0 keeps the
+     * theme's text color.
+     */
+    private static void appButton(android.widget.Button button, int color) {
+        if (color != 0) button.setTextColor(color);
+        android.util.TypedValue value = new android.util.TypedValue();
+        if (!button.getContext().getTheme().resolveAttribute(android.R.attr.selectableItemBackground, value, true)
+                || value.resourceId == 0) return;
+        // The padding is the style's: a borderless background has none of its own to put in its place.
+        int start = button.getPaddingStart(), top = button.getPaddingTop();
+        int end = button.getPaddingEnd(), bottom = button.getPaddingBottom();
+        button.setBackgroundTintList(null);
+        button.setBackgroundResource(value.resourceId);
+        button.setPaddingRelative(start, top, end, bottom);
+        // A filled button's style lifts it while pressed: a borderless one stays flat.
+        button.setStateListAnimator(null);
+        button.setElevation(0);
     }
 
     /**

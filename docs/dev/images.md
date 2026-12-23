@@ -4,7 +4,12 @@
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
   `BitmapFactory` power-of-two sampling, same coalescing; downloads and file and asset reads run on threads of their own
   apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
-  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. Android's reusable bitmaps are entries of the process
+  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. An image whose
+  view is laid out larger than it was decoded for (a thumbnail that opens, a Markdown image whose box grows once its size
+  is known) decodes again (iOS `Mounter::queue_sharper_image`, Android `Mounter.sharpenImage`): the one shown stays until
+  then, and the app gets no load events for it. On Android an animated image is a new drawable and plays from its first
+  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Android's
+  reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
   baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
@@ -14,7 +19,12 @@
   size and the blur radius. `blurRadius` is a stack blur on the decoding thread (`blur.rs`, `Blur.java`: the same algorithm, in
   pixels). `placeholder` loads after the image request and shows until the image arrives; the image then fades in over
   `fadeDuration` (iOS: `CATransition`; Android: alpha over the placeholder; default 0 on iOS and 300ms on Android, as in React
-  Native). Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
+  Native). Android's `ImageBox` normally releases the placeholder bitmap and its shader on the last draw of
+  a fade. A covered page or a background window can miss that draw. If the view becomes hidden during a fade,
+  or its source arrives while hidden, a one-shot callback releases the placeholder at the same deadline. The
+  view starts hidden until Android reports it visible, since a child added under a covered page may get
+  no initial callback. The source keeps its lease so a back gesture can draw it immediately, even offline.
+  Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
   divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
   On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
   holds the last frame so removing the animation leaves it visible. Android
@@ -107,7 +117,7 @@
   the image and the `objectPosition` style (`ObjectPosition`, CSS's `object-position`, parsed by
   `css::object_position`; `object-top`, ... set it) places it, both computed by one function, `ResizeMode::fit`
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
-  `scale-down`, on every platform). The
+  `scale-down`, on every platform). iOS and Android decode a `Center` image at its own size, not its view's. The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
   sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
   `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's
@@ -247,15 +257,9 @@
   `<input type=file>` without a canvas. The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose
   renames serve images); a file larger than the request reads (at most `MAX_PICKED_FILE_BYTES`, 512 MiB, since its
   bytes must all fit in memory) answers with its name and size only (`PickedStatus::TooLarge`).
-- **Picked folders** (`Picker.pickFolder`, `FilePickRequest::folder`): the same `Command::PickFiles`, `folder` set. The
-  desktops show `OpenDialog::folders()` (`FilePickRequest::dialog`) and `read_picked_files` walks the folder
-  (`folder_files`: depth first, each folder's entries in name order, links to folders not followed, at most the limit
-  plus one to tell a cut) and sets each file's `relative_path` from the folder's own name, `/`-separated as the web's
-  `webkitRelativePath`; GPUI asks `prompt_for_paths` for directories. Web: the input with `webkitdirectory`, each
-  file's `webkitRelativePath` sent after it (`nsh_picked_relative_path`). iOS and Android pick no folder here: the
-  core answers a folder pick with no files there (no command sent), and `pickFolder` rejects with
-  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` in the call, before the core. Both platforms' open dialogs can pick folders as
-  app-owned copies (`pick_paths`); reading those copies for `pickFolder` is not wired.
+- **Folders** are not picked here: `Picker` and `FilePickRequest` never read a folder's contents. Apps ask for a
+  folder's path with `FileDialog.openFolder` (`nsh/desktop`; Rust `FileDialog::open_folder`) and list it with
+  `fs/promises` under the run-scoped grant (`file_dialog.rs`, `runtime/fs.rs`). The web has no folder pick.
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the
@@ -277,9 +281,10 @@
   (`logo@3x.png` probes nothing and ships alone; an SVG, drawn for the screen at any ratio, ships no variants). The ones
   found join `Bundle::assets`, so the dev server, `out/assets`, every package, `.nshpkg` and the web package's asset map
   carry them, and the module gains `scales` (1 first) only when there is one: an app without variants bundles byte for
-  byte as before. Width and height still come from the imported file; a variant that cannot be read fails the build as
-  the imported file does, and one whose pixels are off that size times its scale by a pixel or more is warned about on
-  `nsh::build`.
+  byte as before. Width and height still come from the imported file (with EXIF orientation applied for JPEG, PNG and
+  WebP, and `irot` for HEIC, so rotated bitmaps lay out upright and match their variants); a variant that cannot be read
+  fails the build as the imported file does, and one whose pixels are off that size times its scale by a pixel or more
+  is warned about on `nsh::build`.
   Rust's `asset!` does the same for a crate image (`nsh-macros` `assets.rs`): `ImageAsset::scales` lists the siblings it
   finds (`assets!()` already ships the whole directory) and `include_bytes!`s them, so a changed variant rebuilds the
   crate. It reads each variant's size: one that cannot be read, or whose pixels are off, fails the build (a proc macro

@@ -158,7 +158,10 @@ The editor works as code editors do:
   the word under the finger, and handles at the ends of that selection move each end as a finger drags them (the
   text around them still scrolls).
 - **Clipboard.** Copy and cut with no selection take the whole lines of the carets, and those paste back as whole
-  lines above the caret's line.
+  lines above the caret's line. `onPaste` reports every user paste (`{ text, html, files, tooLarge, uris }`, matching
+  [`Input`](./input.md)) before any text is inserted. Set `pasteBehavior="report"` to inspect or rewrite pasted content
+  and insert it yourself with `insert(...)`. On native platforms, local `file:` URLs delivered to `onPaste` gain
+  read-only `fs/promises` access at those exact paths.
 
 `readOnly` keeps the text as it is while it is still selected, searched and copied.
 
@@ -341,13 +344,13 @@ const range = (line: number, start: number, end: number) => ({ start: { line, co
 
 ### Fonts
 
-A decoration's `fontFamily` and `fontSize` set the font of its text, so a Markdown notes app built on `Editor` shows
-inline code and code blocks in a monospaced font and its headings larger. The editor measures the text in that font:
+A decoration's `fontFamily`, `fontSize` and `fontWeight` set the font of its text, so a Markdown notes app built on `Editor` shows
+inline code and code blocks in a monospaced font and its headings larger and bolder. The editor measures the text in that font:
 carets, selections, presses and soft wrap follow it. A row is as tall as its largest text needs, the editor's
 `lineHeight` grown in proportion to the size (a 26 point heading in a 13 point editor with 20 point rows takes a row of
-40), and never shorter than `lineHeight`. Where decorations with fonts overlap, the innermost one's family and size
-win, each on its own (an inner `fontFamily` keeps an outer `fontSize`). Set the font here rather than with `class` or
-`style`, which the editor does not measure. In a terminal the text keeps its Cells.
+40), and never shorter than `lineHeight`. Where decorations with fonts overlap, the innermost one's family, size and weight
+win, each on its own (an inner `fontFamily` keeps an outer `fontSize` and `fontWeight`). Set the font and weight here rather than with `class` or
+`style`, which the editor does not measure (a bold weight in `class` makes proportional glyphs draw wider than their measured advance, shifting carets and selections). In a terminal the text keeps its Cells.
 
 ```tsx
 <Editor
@@ -357,7 +360,7 @@ win, each on its own (an inner `fontFamily` keeps an outer `fontSize`). Set the 
   fontSize={15}
   lineHeight={24}
   decorations={[
-    { range: range(0, 0, 14), fontSize: 22, class: "font-semibold" },
+    { range: range(0, 0, 14), fontSize: 22, fontWeight: 600 },
     { range: range(2, 8, 20), fontFamily: "Menlo", class: "bg-zinc-500/10" },
   ]}
   class="flex-1"
@@ -421,7 +424,7 @@ const kinds: Record<string, EditorToken> = { keyword: "keyword", function: "titl
 A decoration's `label` shows a text in place of its range's: a date written as `⏰ 2026-11-25 09:00` shown as a
 "Tomorrow 09:00" chip, a link's source shown as its title. `labelClass` and `labelStyle` style the label's box (a
 background, rounded corners, padding), which sits in the row centered on the text and as wide as it is laid out. Its
-text is in the font a decoration's `fontFamily` / `fontSize` sets around it (a date in a heading is the heading's size),
+text is in the font a decoration's `fontFamily` / `fontSize` / `fontWeight` sets around it (a date in a heading is the heading's size and weight),
 unless `labelClass` sets another. While
 the editor has the focus and a caret or a selection touches the range (inside it or at either end), the range's text
 shows instead, so the caret moves through it and edits it as any text; when the caret leaves, the label comes back.
@@ -542,6 +545,9 @@ const folded = new Map<string, EditorFoldRange[]>();
 <Button onPress={() => editor.foldLevel(2)}><Text>Fold the methods</Text></Button>
 ```
 
+Call `setFolds(ranges)` right after setting `value` to restore folds in the new text’s first frame.
+Pass an empty array to clear the folds. Call `revealLineAtTop(line)` to restore the top line.
+
 ## Breakpoints and context menus
 
 A press on a line number reports `onLineNumberPress({ line })`, the place for a breakpoint the app draws as a decoration.
@@ -592,7 +598,7 @@ it near the bottom of the window):
   trigger `"invoked"`.
 - The app answers with `presentCompletions(event.id, items)`. Each item is a language server's `CompletionItem` shape:
   `label`, and optionally `kind` (`"function"`, `"variable"`, `"class"`, ...), `detail`, `documentation`,
-  `insertText`, `filterText`, `sortText` and `range`. The answer to the latest request shows; an earlier one, or one
+  `insertText`, `filterText`, `sortText`, `range` and `additionalTextEdits`. The answer to the latest request shows; an earlier one, or one
   for a word the caret has left, is set aside.
 - Typing on filters the list in place: the query matches each item's `filterText` (else its label) as letters in
   order, in any case, words starting with the query first, then the closest matches, then by `sortText`. The matched
@@ -604,6 +610,12 @@ it near the bottom of the window):
 - Accepting replaces the item's `range` (else the query) with its `insertText` (else its label), as one step undo
   takes back, at the caret and at every other caret with the same text before it, and reports
   `onCompletionAccept({ item })`.
+- To add an import with a completion, put the replacements in `additionalTextEdits`. Each entry has the same
+  `{ range, text }` shape as `edit`. Use positions in the document at request time. The editor applies the extra
+  edits once across all carets. One Undo restores the original text and selections. All ranges must be valid,
+  disjoint and start at different positions. Otherwise the editor dismisses the item without changing the text
+  or firing `onCompletionAccept`. Typing filters these items in place. The editor shifts the ranges to follow what
+  you type and cancels acceptance if you edit inside an extra replacement.
 - An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
   `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
   `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its
@@ -649,6 +661,10 @@ let editor!: EditorRef;
   pagePosition, modifiers, clicks }`.
 - `caretBounds()` and `rangeBounds(range)`: where the caret and a range are, `{ bounds, pageBounds }` (in the editor
   and in the root view): a popup of the app's opens there.
+- `offsetAt(point)`: the offset in the text nearest `point`, in the root view's coordinates (as
+  `onTextPress`'s `pagePosition`): a caret placement without a press — the boundary nearest the
+  point, the start of its row left of the text, the end past a line's end. It follows scrolling
+  and moving the views around the editor; `null` before the editor is laid out.
 
 ```tsx
 const hover = signal<EditorHoverEvent | null>(null);
@@ -719,6 +735,18 @@ of them, and from `maxRows` on its text scrolls, as a message box or a cell of a
 app sizes it, and `scrollBeyondLastLine` lets the text scroll on past its last line: up to a screen (`true`, the
 default), not at all (`false`) or a number of rows. As the caret moves, `cursorSurroundingLines` rows stay in view
 around it. Dragging a selection past the editor's edges scrolls on, faster the farther out the pointer goes.
+
+`revealLineAtTop(line)` puts the zero-based line at the top. A hidden line puts the first line of its fold at the
+top. The editor clamps the position to the scroll range. The line stays at the top as layout settles, until the text
+changes or the reader or app scrolls.
+
+```tsx
+function openFile(file: { text: string; folds?: EditorFoldRange[]; line?: number }) {
+  value.set(file.text);
+  editor.setFolds(file.folds ?? []);
+  editor.revealLineAtTop(file.line ?? 0);
+}
+```
 
 In a container with rounded corners, or under bars floating over the editor, `scrollbarInset` keeps the scroll bars
 that far from the editor's edges, as a [scroll view's](./scroll.md) does; the text still scrolls under them. The
@@ -795,9 +823,11 @@ last one called wins, and `setScrollOffset` drops a waiting one.
 | `folds()` | `Promise<EditorFoldRange[]>`: the folded ranges, nested ones included. |
 | `setFolds(folds)` | Folds exactly `folds`. |
 | `scrollToLine(line)` | Scrolls line `line` into view, unfolding what hides it. |
+| `revealLineAtTop(line)` | Places line `line` at the top. |
 | `canUndo()`, `canRedo()` | `Promise<boolean>`: whether there is an edit to take back, or to do again. |
 | `caretBounds()` | `Promise<EditorBounds \| null>`: the primary caret's box, `{ bounds, pageBounds }`, in the editor (its scrolling applied) and in the root view; `null` before the editor is laid out. |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`: the boxes of `range`, one per row it covers. |
+| `offsetAt(point)` | `Promise<number \| null>`: the UTF-16 offset in the text nearest `point`, in the root view's coordinates (as `onTextPress`'s `pagePosition`): the boundary nearest the point, the start of its row left of the text, the end past a line's end; `null` before the editor is laid out. |
 | `scrollOffset()`, `setScrollOffset(offset)` | `Promise<Point>`: how far the text is scrolled; scrolls it to `{ x, y }`. |
 | `visibleRange()` | `Promise<EditorRange>`: the text the viewport shows, from its first row's start to its last row's end. |
 | `selectedText()` | `Promise<string>`: the primary selection's text. |
@@ -963,6 +993,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `completion` | `.completion(..)` | `boolean` | `false` | The editor asks for suggestions and shows them as a list ([Completion](#completion)). |
 | `completionTriggerCharacters` | `.completion_trigger_characters(..)` | `string[]` | `[]` | What else asks for completions as it is typed. |
 | `inlineCompletionDelay` | `.inline_completion_delay(..)` | `number` | `300` | Milliseconds typing pauses before an inline completion is asked for. |
+| `pasteBehavior` | `.paste_behavior(PasteBehavior::Report)` | `"insert" \| "report"` | `"insert"` | What a paste does: `"insert"` inserts the pasted text after reporting `onPaste`; `"report"` inserts nothing, so the app handles what `onPaste` reports. Images and files are never inserted. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | | The editor's box. |
 
 ## Events
@@ -986,6 +1017,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `onDefinitionRequest` | `.on_definition_request(\|event: &EditorDefinitionRequest\| ..)` | The editor asks for a definition: `{ id, position, offset, range, trigger }` ([Go to definition](#go-to-definition-and-code-actions)). |
 | `onCodeActionRequest` | `.on_code_action_request(\|event: &EditorCodeActionRequest\| ..)` | The user asked for code actions: `{ range, position, bounds? }`. |
 | `onScroll` | `.on_scroll(\|e: &EditorEvent\| ..)` | The text scrolled, or it or the viewport changed size: `{ offset, contentSize, size }`, as a `Scroll`'s (`EditorEvent::Scroll(offset, content_size, size)` in Rust). It fires once the editor is laid out and again when one of them changes ([Size and scrolling](#size-and-scrolling)). |
+| `onPaste` | `.on_paste(\|e: &PasteEvent\| ..)` | The user pasted: `{ text, html, files, tooLarge, uris }`, the same payload as [`Input`](./input.md)'s `onPaste` (`files` as `File`s, local files' `file:` URLs). Fires before the `onChange` of any text inserted. |
 
 ## Accessibility
 

@@ -100,6 +100,8 @@ frame id:label 10 10 180 17
 covers [nsh] gpuView
 # core-shader
 tap id:case-core-shader
+# frameRate affects drawing only. The shader and its children keep
+# their layout, and errors from the mounted source still reach the app.
 expect Over the shader
 frame id:shader 0 64 200 100
 frame id:label 10 10 180 17
@@ -336,6 +338,27 @@ expect Called: end
 # An alignment it does not know is a TypeError, at the call.
 tap id:unknown
 expect Unknown alignment: TypeError
+# core-shared-resize
+tap id:case-core-shared-resize
+expect Card
+frame id:photo-small 0 0 40 30
+frame id:card-small 40 0 60 40
+frame id:note-small 100 0 30 30
+frame id:note-fill 5 5 20 20
+# Opened: the moves land on the new views' own frames, whichever way
+# their content follows them.
+tap id:toggle
+expect Card detail
+frame id:photo-large 0 0 200 150
+frame id:card-large 200 0 120 200
+frame id:note-large 320 0 80 80
+frame id:note-fill 10 10 60 60
+tap id:toggle
+expect Open
+frame id:photo-small 0 0 40 30
+frame id:card-small 40 0 60 40
+frame id:note-small 100 0 30 30
+frame id:note-fill 5 5 20 20
 # core-resource
 tap id:case-core-resource
 # Resources without a source: a value at once, an initial value while the

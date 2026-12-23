@@ -10,12 +10,29 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 #[cfg(windows)]
 use crate::shader_frame::SharedTexture;
 use crate::shader_frame::{Frame, PixelFormat};
+
+/// Starts tracking whether `device` was lost (destroyed, or its driver gone):
+/// the flag is set by wgpu's device-lost callback, from any thread.
+///
+/// wgpu hands a lost device's errors to that callback alone (error scopes and
+/// the uncaptured-error handler never see them), so whoever must not call into
+/// wgpu with a lost device, like a surface that cannot be told apart from an
+/// unconfigured one, reads this flag.
+pub(crate) fn track_device_loss(device: &wgpu::Device) -> Arc<AtomicBool> {
+    let lost = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&lost);
+    device.set_device_lost_callback(move |reason, msg| {
+        flag.store(true, Ordering::Release);
+        log::warn!("GPU device lost ({reason:?}): {msg}");
+    });
+    lost
+}
 
 /// Bytes to write into buffers just before a frame's commands run: a
 /// shader's built-ins and uniforms. They go with the frame, so they are
@@ -186,6 +203,8 @@ pub(crate) enum Destination {
 #[cfg(target_os = "android")]
 struct Window {
     surface: wgpu::Surface<'static>,
+    /// The device that renders to it was lost ([`track_device_loss`]).
+    lost: Arc<AtomicBool>,
     /// Its configuration, once made for the current size (`None`: to make,
     /// or none could be: [`FrameTarget::configure_window`]).
     config: Option<wgpu::SurfaceConfiguration>,
@@ -277,6 +296,7 @@ impl FrameTarget {
     pub(crate) unsafe fn show_on_window(
         &mut self,
         instance: &wgpu::Instance,
+        lost: Arc<AtomicBool>,
         window: std::ptr::NonNull<std::ffi::c_void>,
     ) -> bool {
         use wgpu::rwh::{
@@ -292,6 +312,7 @@ impl FrameTarget {
             Ok(surface) => {
                 self.window = Some(Window {
                     surface,
+                    lost,
                     config: None,
                     current: None,
                     presented: false,
@@ -331,6 +352,11 @@ impl FrameTarget {
         let Some(window) = &mut self.window else {
             return;
         };
+        if window.lost.load(Ordering::Acquire) {
+            log::debug!("shaders: the device was lost; reading frames back");
+            self.window = None;
+            return;
+        }
         if window
             .config
             .as_ref()
@@ -355,7 +381,9 @@ impl FrameTarget {
         // the frames were on their way) refuses its configuration. That is
         // no app error, and a surface that was never configured must not be
         // asked for a texture (wgpu panics then): the window goes, and frames
-        // wait for the next one.
+        // wait for the next one. A lost device refuses it too, but wgpu
+        // reports that to the device-lost callback only, so no scope sees it
+        // (and the surface stays unconfigured): the flag is read as well.
         let scopes = [
             wgpu::ErrorFilter::OutOfMemory,
             wgpu::ErrorFilter::Internal,
@@ -372,13 +400,26 @@ impl FrameTarget {
             self.window = None;
             return;
         }
+        if window.lost.load(Ordering::Acquire) {
+            log::debug!("shaders: the device was lost configuring the view's window");
+            self.window = None;
+            return;
+        }
         window.config = Some(config);
     }
 
     /// The texture of its window's next frame; `None` when none is free
-    /// (skipped) or the window must be configured again.
+    /// (skipped) or the window must be configured again. A device lost since
+    /// the window was configured drops it: wgpu panics, instead of returning
+    /// an error, when a texture is asked of a surface its lost device left
+    /// unconfigured.
     fn acquire(&mut self) -> Option<Destination> {
         let window = self.window.as_mut()?;
+        if window.lost.load(Ordering::Acquire) {
+            log::debug!("shaders: the device was lost; reading frames back");
+            self.window = None;
+            return None;
+        }
         window.config.as_ref()?;
         let texture = match window.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
@@ -681,6 +722,22 @@ impl FrameTarget {
             .or_else(|| self.previous.as_ref().and_then(|s| s.shown()))
     }
 
+    /// Shows the frame just submitted into `destination` at once (the
+    /// render thread shows it itself): `Some` with its surface when it went
+    /// to one; a read-back frame is collected as before.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn present(
+        &mut self,
+        destination: Destination,
+    ) -> Option<objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>> {
+        let Destination::Surface(i) = destination else {
+            return None;
+        };
+        let surface = self.surfaces.as_mut()?.present(i);
+        self.previous = None;
+        Some(surface)
+    }
+
     /// The texture of the frame shown on a surface (or the one of the size
     /// before, while the new size has none).
     #[cfg(any(target_vendor = "apple", windows))]
@@ -818,6 +875,26 @@ pub(crate) mod tests {
             ..Default::default()
         });
         encoder
+    }
+
+    #[test]
+    fn a_destroyed_device_is_tracked_as_lost() {
+        let Some((device, _queue)) = Renderer::metal_device_for_test() else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let lost = track_device_loss(&device);
+        assert!(!lost.load(Ordering::Acquire));
+        device.destroy();
+        let start = std::time::Instant::now();
+        while !lost.load(Ordering::Acquire) {
+            let _ = device.poll(wgpu::PollType::Poll);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the device-lost callback never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

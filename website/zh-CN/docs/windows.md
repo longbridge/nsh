@@ -1,7 +1,7 @@
 ---
 title: Windows
 description: 在 Windows 上用 Direct2D 绘制的 Win32 窗口运行 TSX 和 Rust 编写的 NSH 应用、打包应用、用 AppView 嵌入 Win32 应用，以及 Windows 上的差异。
-order: 14
+order: 60
 group: platforms
 ---
 
@@ -217,10 +217,9 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 - **视频**：只能播放已安装解码器支持的格式；开启 `controls` 时控制栏始终显示。
 - **`mixBlendMode` 和 `backdropFilter`** 会绘制，但在带 `filter` 或 3D 变换的视图内部不生效。
 - **`borderCurve: "continuous"`** 让视图的背景、边框、阴影和裁剪都使用平滑圆角。WebView2 等独立原生表面仍使用圆弧。
-- **文本**：头部和中间省略号只用于单行（多行时改为尾部省略号）；彩色 emoji 只支持 COLR 字体；小型大写字母只在字体提供时可用。
+- **文本**：彩色 emoji 只支持 COLR 字体；小型大写字母只在字体提供时可用。
 - **文本输入**：键盘类型和自动填充不适用（没有软键盘）；Tab 在文本框之间切换。右键打开编辑菜单（撤销、剪切、复制、粘贴、删除、
   全选），可选中的文本右键也有菜单（复制、全选）。
-- **无障碍**（UI Automation）：提示对话框和 toast 不会暴露出来。
 - **输入辅助视图**和**状态栏**（桌面上没有对应物）。
 
 ## 另见

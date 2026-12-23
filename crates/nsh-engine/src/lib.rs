@@ -152,18 +152,48 @@ const IDLE_GC_QUIET: Duration = Duration::from_millis(300);
 /// The longest time between idle collections, quiet or not.
 const IDLE_GC_LONGEST: Duration = Duration::from_secs(5);
 
-/// The longest time between idle collections while display frames come
-/// one after another (an animation, a frame callback every frame): a
-/// collection there costs frames, one per [frame budget] it takes, so it
-/// waits for the frames to stop (then [`IDLE_GC_QUIET`]) up to this long.
+/// The longest time between idle collections while the engine answers one
+/// display frame after another ([`Message::paces_frames`]: an animation, a
+/// frame callback every frame, a scroll or a drag): a collection there
+/// costs frames, one per [frame budget] it takes, so it waits for them to
+/// stop (then [`IDLE_GC_QUIET`]) up to this long.
 /// Detached subtrees keep their views until then.
 ///
 /// [frame budget]: nsh_core::time::FRAME
 const IDLE_GC_LONGEST_ANIMATING: Duration = Duration::from_secs(30);
 
+/// How much the JS heap must grow after an idle collection before one runs
+/// between display frames: a collection there walks the whole heap (about
+/// 12 ms for 300k objects), and a heap that has not grown holds no garbage
+/// worth that frame, since acyclic garbage is already freed by reference
+/// counting. The larger of this and an eighth of the heap.
+const IDLE_GC_ANIMATING_GROWTH: u64 = 1 << 20;
+
+/// The longest an animation that never stops may put off an idle
+/// collection whose heap has not grown: cycles holding detached native
+/// views weigh little in the JS heap.
+const IDLE_GC_ANIMATING_CEILING: Duration = Duration::from_secs(300);
+
 /// How long after a display frame frames still count as continuous: a few
 /// frames at 60 Hz, so a frame skipped under load does not end it.
 const ANIMATING_GAP: Duration = Duration::from_millis(100);
+
+/// Appends what a host handed over to the engine's op queue and its runs,
+/// which move to where the ops now are.
+#[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+pub(crate) fn append_taken(
+    out: &mut Vec<Op>,
+    runs: &mut Vec<std::ops::Range<usize>>,
+    taken: nsh_core::TakenOps,
+) {
+    let base = out.len();
+    runs.extend(taken.runs.into_iter().map(|r| base + r.start..base + r.end));
+    if out.is_empty() {
+        *out = taken.ops;
+    } else {
+        out.extend(taken.ops);
+    }
+}
 
 /// How long the loop goes on taking messages already queued before it turns
 /// ([`drive`]): what arrived together is coalesced into one turn, but a
@@ -450,15 +480,20 @@ pub struct UnloadedExtension {
 }
 
 /// How long an app on [`Bundle::trial`] runs past its first frame without
-/// a fatal error to be healthy.
+/// a fatal error, its engine and the platform's main thread still running,
+/// to be healthy.
 pub const TRIAL_PERIOD: Duration = Duration::from_secs(10);
 
 /// A run on trial ([`Bundle::trial`]): the engine tells it once whether
 /// the app is healthy or failed (later calls are its to ignore). A crash
-/// of the process tells it nothing.
+/// of the process tells it nothing, nor does an engine or a main thread
+/// that hangs.
 pub trait Trial: Send + Sync + std::fmt::Debug + 'static {
     /// The app ran [`TRIAL_PERIOD`] past its first frame, or its engine
-    /// stopped after the first frame, without a fatal error.
+    /// stopped after the first frame, without a fatal error. Past the
+    /// period, the engine queues a task for the platform's main thread and
+    /// calls it once that task has run, so both still run work. It is
+    /// called on the engine thread.
     fn healthy(&self);
     /// The app did not start, or its VM was stopped ([`AppError::is_fatal`]).
     fn failed(&self, error: &AppError);
@@ -895,7 +930,7 @@ pub struct LoadedPackage {
 
 /// Verifies the package `bytes` with `trust` for a host that offers `host`
 /// (its [`host_profile()`]), writes its assets under `assets_root`
-/// (`<root>/<app id>/<package hash>/`, once per package) and records its
+/// (`<root>/<app id>/<package identity>/`, once per package) and records its
 /// build (older builds of the app are refused from now on):
 /// [`verify_package`], then [`accept_package`]. A package whose
 /// requirements `host` does not meet is refused before anything is written
@@ -946,7 +981,7 @@ pub(crate) fn runs_on(
 }
 
 /// Writes the assets of `package`, already verified, under `assets_root`
-/// (`<root>/<app id>/<package hash>/`, once per package): the second half
+/// (`<root>/<app id>/<package identity>/`, once per package): the second half
 /// of [`verify_package`], for callers that check the verified header first
 /// (`updates::open`) and so verify once.
 #[cfg(feature = "js-core")]
@@ -1145,6 +1180,15 @@ pub trait MountSink: Send + 'static {
     fn load_chunk(&self, _id: &str) -> bool {
         false
     }
+
+    /// The asset directories of the extensions the app installed while it
+    /// runs (`Extensions.install`) are now `dirs`, all of them. A platform
+    /// reading `asset:/` images or media itself looks `ext/<id>/…` up there
+    /// before anywhere else, and forgets what it read of them. Called on the
+    /// engine thread before the commit of the turn, so the views an
+    /// extension adds find its files.
+    #[doc(hidden)]
+    fn installed_extension_assets(&self, _dirs: &[std::path::PathBuf]) {}
 }
 
 /// Receives what happens to a request started by [`Network::fetch`], in
@@ -1277,6 +1321,20 @@ impl UpdaterOverNetwork {
         }))
     }
 }
+
+// `nsh-core/updater` without `nsh-engine/updater` leaves the override of
+// `UpdaterHost::host_profile` below out, so `checkForPackage` would check a
+// package against the default profile (no runtime parts) while the launcher
+// runs it against `host_profile(ui_sets)` (#6671). Platforms turn on both.
+#[cfg(all(
+    feature = "js-core",
+    not(feature = "updater"),
+    not(target_arch = "wasm32")
+))]
+const _: () = assert!(
+    !nsh_core::runtime::UPDATER,
+    "nsh-core's `updater` feature is on without nsh-engine's: enable `nsh-engine/updater` too"
+);
 
 impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     fn config(&self) -> Option<Vec<u8>> {
@@ -1604,6 +1662,119 @@ pub trait Assets: Send + Sync + 'static {
     }
 }
 
+/// Maps extension ids to their extracted asset base directories
+/// (`<updates>/extensions/<id>/assets/<sha256>`) for runtime-installed
+/// extensions.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+pub(crate) type ExtensionAssetDirs =
+    Arc<std::sync::RwLock<std::collections::BTreeMap<String, std::path::PathBuf>>>;
+
+/// Updates the dynamic asset base directory for extension `id`, returning its
+/// previous value (if any) so activation failures can restore it cleanly.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+pub(crate) fn set_extension_asset_dir(
+    dirs: &ExtensionAssetDirs,
+    id: &str,
+    dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let mut map = dirs.write().unwrap_or_else(|e| e.into_inner());
+    match dir {
+        Some(path) => map.insert(id.to_owned(), path),
+        None => map.remove(id),
+    }
+}
+
+/// Overlays runtime-installed extension asset directories onto the host's
+/// `Assets` so `asset:/ext/<id>/…` reads work immediately after
+/// `Extensions.install` without restarting the app.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+struct DynamicAssets {
+    inner: Option<Arc<dyn Assets>>,
+    extension_dirs: ExtensionAssetDirs,
+}
+
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+impl DynamicAssets {
+    fn new(inner: Option<Arc<dyn Assets>>, extension_dirs: ExtensionAssetDirs) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            extension_dirs,
+        })
+    }
+}
+
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+impl Assets for DynamicAssets {
+    fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+        let stripped_query = uri.split(['?', '#']).next().unwrap_or(uri);
+        let rel = stripped_query
+            .strip_prefix("asset:/")
+            .unwrap_or(stripped_query)
+            .trim_start_matches('/');
+        let asset_url = format!("asset:/{rel}");
+        if let Some(rest) = rel.strip_prefix("ext/")
+            && let Some((id, _)) = rest.split_once('/')
+            && nsh_core::js::extension_of_chunk(&nsh_core::js::extension_chunk(id)) == Some(id)
+            && nsh_core::access::is_inside_assets(&asset_url)
+        {
+            let base = self
+                .extension_dirs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .cloned();
+            if let Some(base) = base {
+                return updates::read_confined_asset(&base, rel).map_err(|e| format!("{uri}: {e}"));
+            }
+        }
+        match &self.inner {
+            Some(inner) => inner.read(uri),
+            None => Err(format!("asset not found: {uri}")),
+        }
+    }
+
+    fn url(&self, uri: &str) -> Option<String> {
+        self.inner.as_ref()?.url(uri)
+    }
+
+    fn base(&self) -> Option<nsh_core::image::loader::AssetBase> {
+        let inner = self.inner.as_ref().and_then(|a| a.base());
+        let extras: Vec<std::path::PathBuf> = self
+            .extension_dirs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        if extras.is_empty() {
+            return inner;
+        }
+        // Put runtime-installed extension asset roots ahead of launch-time
+        // directories so an upgraded extension's new assets win over an older
+        // launch-time copy until trial acceptance cleans it up.
+        let mut dirs = extras;
+        match inner {
+            Some(nsh_core::image::AssetBase::Http(url)) => {
+                return Some(nsh_core::image::AssetBase::Http(url));
+            }
+            Some(nsh_core::image::AssetBase::Directory(dir)) => {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+            Some(nsh_core::image::AssetBase::Directories(inner_dirs)) => {
+                for dir in inner_dirs {
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
+            }
+            None => {}
+        }
+        Some(nsh_core::image::AssetBase::Directories(dirs))
+    }
+}
+
 /// Engine settings.
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -1837,6 +2008,13 @@ fn system_paths(
     paths
 }
 
+/// Content size override for the first `WindowKind::Normal` app window,
+/// carried on [`EngineConfig::context`] by
+/// [`EngineConfig::__set_first_window_size`] so adding it does not change
+/// [`EngineConfig`]'s struct fields.
+#[derive(Clone, Copy)]
+struct FirstWindowSize(Size<Points>);
+
 impl EngineConfig {
     /// `app` on a phone-sized surface (390 × 844 points, iOS's header
     /// heights) with nothing else: no network, assets, data directory or
@@ -1874,6 +2052,28 @@ impl EngineConfig {
             windows: None,
             login_item: None,
         }
+    }
+
+    /// Overrides the content size of the first `WindowKind::Normal` app
+    /// window opened by this engine (unless it restores kept bounds), so
+    /// `nsh test --target` honors `open(entry, { width, height })` over
+    /// `<Window defaultSize>` and `nsh.json`'s `window.defaultSize`.
+    /// Test-harness plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __set_first_window_size(&mut self, size: Size<Points>) {
+        self.context = self.context.clone().with(FirstWindowSize(size));
+    }
+
+    /// Runs `hook` on the engine thread after a panic is caught, before
+    /// the thread returns. The hook hops to the host's thread and must not
+    /// join this thread. Without one the thread still ends and the process
+    /// stays up. Platform plumbing, not app API: an embedded view does not
+    /// install one, so a host process is not quit out from under it.
+    #[doc(hidden)]
+    pub fn __on_engine_panic(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        self.context = self.context.clone().with(OnEnginePanic {
+            hook: std::sync::Arc::new(hook),
+        });
     }
 
     /// Where a runner opens the main window of an app with nsh.json
@@ -1987,6 +2187,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
+    TrayMenu(u32, Box<dyn FnOnce() + Send>),
     Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
@@ -2007,6 +2208,42 @@ enum Message {
     /// The platform found no GPU to draw shader views with
     /// ([`EngineControl::shaders_unavailable`]).
     ShadersUnavailable,
+    /// The platform's main thread ran the task the trial's end queued
+    /// ([`Driver::trial_ends`]): the app is healthy, told on the engine
+    /// thread so the trial's files stay off the main thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    TrialHealthy(Arc<dyn Trial>),
+    /// A runtime `Extensions.install` request from JS.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionInstall(u64, nsh_js::runtime_extensions::Source),
+    /// Off-thread verification/staging result for a runtime `Extensions.install`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionInstallDone(
+        u64,
+        Box<Result<updates::RuntimeExtensionInstall, (String, Option<&'static str>)>>,
+    ),
+    /// A hot-installed extension's `activate(api)` completed cleanly: start
+    /// its `TRIAL_PERIOD` timer.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionActivated(String),
+    /// A failed runtime upgrade preserved or restored the previous working
+    /// generation: restore its state and refresh asset roots.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionRestored(String),
+    /// Dynamic extension assets changed on rollback: refresh `image_context`
+    /// and `system_asset_base`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionAssetsChanged,
+    /// A runtime `Extensions.uninstall` request from JS (after any disposer ran).
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionUninstall(u64, String),
+    /// Off-thread removal result for a runtime `Extensions.uninstall`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionUninstallDone(u64, String, Result<(), (String, Option<&'static str>)>),
+    /// A hot-installed extension survived its `TRIAL_PERIOD` with the main
+    /// thread answering: accept its build and mark it `Running`.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    ExtensionTrialHealthy(String, Arc<updates::ExtensionTrial>),
     ShaderPipelineRefused(NodeId, u64),
     ShaderFirstFrame(NodeId, u64),
     /// The displays (desktops).
@@ -2034,6 +2271,9 @@ enum Message {
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
+    /// The platform moved the heroes of page `id` back into their sources
+    /// itself ([`EngineControl::heroes_returned`]).
+    HeroesReturned(NodeId),
     /// A display frame, stamped with when it began ([`EngineControl::frame`]).
     Frame(Instant),
     States(NodeId, u16),
@@ -2097,6 +2337,35 @@ enum Message {
     /// Sent by a dropped [`Engine`] (there is none in WebAssembly).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Shutdown,
+}
+
+impl Message {
+    /// Whether the platform sends this once a display frame while something
+    /// moves, for the engine to answer within that frame: a frame it asked
+    /// for, a scroll, a zoom, a window being resized, a gesture or a mouse
+    /// moving over a view that listens. A collection between two of them
+    /// drops frames ([`IDLE_GC_LONGEST_ANIMATING`]).
+    fn paces_frames(&self) -> bool {
+        matches!(
+            self,
+            Message::Frame(_)
+                | Message::Scroll(..)
+                | Message::InputScroll(..)
+                | Message::Zoom(..)
+                | Message::Resize(_)
+                | Message::RootSize(..)
+                | Message::Event(
+                    _,
+                    EventKind::Touch
+                        | EventKind::MouseMove
+                        | EventKind::Wheel
+                        | EventKind::Pinch
+                        | EventKind::BackProgress
+                        | EventKind::FloatingCursor,
+                    ..
+                )
+        )
+    }
 }
 
 /// A development update that replaces the app's changed modules in place,
@@ -2213,6 +2482,13 @@ impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
         self.enqueue_event(id, event, payload, None);
+    }
+
+    /// Deliver the tray hook as a menu event, then let the platform show
+    /// the menu on the main thread after this turn's mount batch.
+    #[doc(hidden)]
+    pub fn prepare_tray_menu(&self, id: u32, ready: impl FnOnce() + Send + 'static) -> bool {
+        self.tx.send(Message::TrayMenu(id, Box::new(ready))).is_ok()
     }
 
     /// Retain the originating menu until the script has handled its selection.
@@ -2438,6 +2714,24 @@ impl EngineControl {
         let _ = self.tx.send(Message::ScreenHeader(id, height));
     }
 
+    /// The platform popped page `id` itself (the user's back gesture or a
+    /// back button): when the app takes the page out, the core moves none of
+    /// its heroes back into their sources (`ScreenConfig::hero_links`); a
+    /// hero the platform did not move leaves with the page, and its source
+    /// stays. For the page the pop shows leaving (the one popped, or the top
+    /// one of several), called when the platform ran its hero transition for
+    /// it, however many heroes that moved; not when it ran none (no support,
+    /// no links, refused), so the core moves the sources back from that page
+    /// itself. A pop taking several pages also calls it, always, for each
+    /// page with links under the top one: those pages never showed. Called
+    /// only once the platform's pop has completed, before each page's
+    /// `Dismiss` event and on the same queue, so it arrives first; never when
+    /// a back gesture starts or is cancelled.
+    #[doc(hidden)]
+    pub fn heroes_returned(&self, id: NodeId) {
+        let _ = self.tx.send(Message::HeroesReturned(id));
+    }
+
     /// Applies a development update in place. When it cannot be applied,
     /// [`MountSink::hot_update_failed`] asks the platform to reload.
     pub fn hot_update(&self, update: HotUpdate) {
@@ -2610,11 +2904,28 @@ impl EngineControl {
     }
 }
 
+/// Runs on the engine thread after a panic is caught, before the thread
+/// returns. Installed by a platform backend
+/// ([`EngineConfig::__on_engine_panic`]). Not a public type.
+#[derive(Clone)]
+struct OnEnginePanic {
+    hook: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl OnEnginePanic {
+    fn call(&self) {
+        (self.hook)();
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// A running engine. Dropping it stops the thread.
 pub struct Engine {
     control: EngineControl,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The engine thread panicked. Set before the panic hook runs, so a
+    /// host can see the thread is gone before `is_finished`.
+    panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Serializes shutdown with the embedding app's sends.
     host: HostChannel,
     /// Interrupts running JS when the engine stops.
@@ -2672,20 +2983,39 @@ impl Engine {
         let engine_quit_listeners = quit_listeners.clone();
         let host = config.host.clone();
         let engine_downloads = downloads.clone();
+        // Taken before `config` moves onto the thread. The hook runs after a
+        // panic is caught, so it must not be read from the thread-local
+        // context `run` drops while unwinding.
+        let on_lost = config.context.get::<OnEnginePanic>();
+        let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_panicked = panicked.clone();
         let thread = std::thread::Builder::new()
             .name("nsh-engine".into())
             .stack_size(ENGINE_STACK_SIZE)
             .spawn(move || {
-                run(
-                    config,
-                    make_text_engine,
-                    sink,
-                    (engine_tx, rx),
-                    engine_stop,
-                    engine_quit_listeners,
-                    engine_downloads,
-                    resources,
-                )
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(
+                        config,
+                        make_text_engine,
+                        sink,
+                        (engine_tx, rx),
+                        engine_stop,
+                        engine_quit_listeners,
+                        engine_downloads,
+                        resources,
+                    )
+                }))
+                .is_err();
+                if !panicked {
+                    return;
+                }
+                // The panic hook already logged it. The thread ends here, so
+                // the host can join it; a Dock click must not be delivered to
+                // a thread that no longer reads its queue.
+                thread_panicked.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(hook) = on_lost {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.call()));
+                }
             })?;
         Ok(Engine {
             control: EngineControl {
@@ -2694,6 +3024,7 @@ impl Engine {
                 downloads,
             },
             thread: Some(thread),
+            panicked,
             host,
             stop,
             quit_listeners,
@@ -2720,6 +3051,17 @@ impl Engine {
     /// A handle for sending input from other threads.
     pub fn control(&self) -> EngineControl {
         self.control.clone()
+    }
+
+    /// The engine thread is still reading input. False after it panics, and
+    /// after it has returned. Platform plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __reading_input(&self) -> bool {
+        !self.panicked.load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
     }
 }
 
@@ -2831,27 +3173,11 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     if let Some(trial) = &driver.trial {
         trial.healthy();
     }
-    with_autorelease_pool(|| drop(driver));
-}
-
-/// Tells `trial` the app is healthy [`TRIAL_PERIOD`] after its first frame
-/// (it ignores this after a fatal error).
-fn start_trial(trial: Arc<dyn Trial>) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let spawned = std::thread::Builder::new()
-            .name("nsh-trial".into())
-            .spawn(move || {
-                std::thread::sleep(TRIAL_PERIOD);
-                trial.healthy();
-            });
-        if let Err(err) = spawned {
-            log::error!("cannot time the app's trial: {err}");
-        }
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    for trial in driver.active_extension_trials.values() {
+        trial.healthy();
     }
-    // WebAssembly runs no packaged apps' updates.
-    #[cfg(target_arch = "wasm32")]
-    drop(trial);
+    with_autorelease_pool(|| drop(driver));
 }
 
 /// Runs the engine's loop until it stops.
@@ -2976,7 +3302,8 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// pump ends with work its bound left. The host then calls `pump` soon,
     /// instead of only at the deadline it returned or at the next input.
     /// What a pump wakes itself (a task waking another, a reply it hands
-    /// over) it runs without calling `wake`.
+    /// over) it runs without calling `wake`. If work is already queued,
+    /// this calls `wake` synchronously before returning.
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         let tx = self.control.tx.clone();
         let pumping = self.pumping.clone();
@@ -2992,7 +3319,10 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         self.driver.state.core.set_task_notify(notify.clone());
         self.driver.state.net.notify.set(notify.clone());
         self.driver.posts.set_notify(notify);
-        self.wake = Some(wake);
+        self.wake = Some(wake.clone());
+        if !self.rx.is_empty() {
+            wake();
+        }
     }
 
     /// Serves `ui_sets` (a superset of the config's, after a UI set or
@@ -3169,14 +3499,19 @@ struct Driver<M: TextEngine + 'static> {
     /// once; its views stay as they were and no JS runs any more.
     stopped: bool,
     last_gc: Instant,
+    /// Bytes the JS heap held right after the last idle collection.
+    heap_after_gc: u64,
+    /// When the last idle collection ran (`last_gc` also moves when one is
+    /// put off).
+    collected_at: Instant,
     /// When the performance monitor last read what the app holds
     /// ([`PERF_MEMORY_INTERVAL`]).
     last_memory: Instant,
     /// When a message or a due timer last gave the engine work
     /// ([`IDLE_GC_QUIET`]).
     last_active: Instant,
-    /// When the platform's last display frame ran on the engine
-    /// ([`IDLE_GC_LONGEST_ANIMATING`]).
+    /// When the engine last took a message of a display frame
+    /// ([`Message::paces_frames`], [`IDLE_GC_LONGEST_ANIMATING`]).
     last_display_frame: Option<Instant>,
     /// The queue of the JS calls Rust posts: its notify wakes the engine,
     /// as the core's task notify does ([`LocalEngine::set_wake`]).
@@ -3195,16 +3530,55 @@ struct Driver<M: TextEngine + 'static> {
     /// The engine's attachment to the embedding app's channel: its events
     /// come here while the engine runs.
     host_attachment: host_channel::HostAttachment,
-    /// [`Bundle::trial`], told the app is healthy when the engine stops
-    /// after its first frame. Only the native engine thread ([`run`]) stops
-    /// that way; WebAssembly has no such stop.
+    /// [`Bundle::trial`], told the app is healthy by the main thread once
+    /// [`TRIAL_PERIOD`] passed ([`Driver::trial_ends`]), or when the engine
+    /// stops after its first frame. Only the native engine thread ([`run`])
+    /// stops that way; WebAssembly runs no trial.
     #[cfg(not(target_arch = "wasm32"))]
     trial: Option<Arc<dyn Trial>>,
+    /// When the trial's period ends, on the engine's clock: [`TRIAL_PERIOD`]
+    /// after the first frame. `None` once the main thread was asked, or
+    /// without a trial.
+    #[cfg(not(target_arch = "wasm32"))]
+    trial_ends: Option<Instant>,
+    /// The engine's own queue, which the main thread answers the trial's
+    /// end on ([`Message::TrialHealthy`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    trial_tx: Sender<Message>,
+    /// Context needed to verify and stage runtime `Extensions.install` and
+    /// `Extensions.uninstall` requests off-thread.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    extension_runtime: Option<RuntimeExtensionContext>,
+    /// Shared asset overlay for runtime-installed extensions.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    dynamic_assets: Option<Arc<DynamicAssets>>,
+    /// Core image loader context kept so dynamic extension asset updates can
+    /// refresh `asset_base` without rebuilding the engine.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    image_context: nsh_core::image::loader::Context,
+    /// Deadlines for runtime-installed extensions currently on trial.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    extension_trial_ends: Vec<(Instant, String, Arc<updates::ExtensionTrial>)>,
+    /// Active runtime-installed extension trials whose `activate` succeeded
+    /// and that should be accepted on clean shutdown if not yet promoted.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    active_extension_trials: std::collections::HashMap<String, Arc<updates::ExtensionTrial>>,
     /// Tells the dropping [`Engine`] whether the app has quit listeners.
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     /// The quit listeners run ([`Driver::quit`]): frames are not submitted
     /// any more.
     quitting: bool,
+}
+
+/// Immutable host configuration bound at startup for verifying, staging, and
+/// removing extensions at run time. Never falls back to replaceable package
+/// assets.
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+struct RuntimeExtensionContext {
+    host: Option<updates::ExtensionHost>,
+    updates_dir: Option<std::path::PathBuf>,
+    extensions: ExtensionStates,
 }
 
 /// Resources opened once at engine launch and shared between [`Engine`] (the
@@ -3253,6 +3627,8 @@ impl<M: TextEngine + 'static> Driver<M> {
     ) -> Option<Self> {
         config.pinned.apply(&mut config.environment);
         drawn_shaders(&mut config.environment, false);
+        // WebAssembly runs no packaged apps' updates.
+        #[cfg(not(target_arch = "wasm32"))]
         let trial = match &config.app {
             App::Js(bundle) => bundle.trial.clone(),
             App::Rust(_) => None,
@@ -3262,6 +3638,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let host_bridge = config.host.bridge(tx.clone());
         let host_tx = tx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let trial_tx = tx.clone();
         let text_engine = Rc::new(text_engine);
         let access = resources.access;
         // The app is laid out in its own points: the platform's divided by
@@ -3322,10 +3700,27 @@ impl<M: TextEngine + 'static> Driver<M> {
         // reads files (where it has a file system: the desktops).
         let media_files = resources.media_files;
         core.set_media_files(media_files.clone());
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        let extension_assets: ExtensionAssetDirs = Default::default();
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        let (dynamic_assets, effective_assets): (
+            Option<Arc<DynamicAssets>>,
+            Option<Arc<dyn Assets>>,
+        ) = match &config.app {
+            App::Js(_) => {
+                let dyn_assets =
+                    DynamicAssets::new(config.assets.clone(), extension_assets.clone());
+                let as_trait: Arc<dyn Assets> = dyn_assets.clone();
+                (Some(dyn_assets), Some(as_trait))
+            }
+            App::Rust(_) => (None, config.assets.clone()),
+        };
+        #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+        let effective_assets = config.assets.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        core.set_image_context(nsh_core::image::loader::Context {
-            asset_base: config.assets.as_ref().and_then(|a| a.base()),
-            read_asset: config.assets.clone().map(|assets| {
+        let image_context = nsh_core::image::loader::Context {
+            asset_base: effective_assets.as_ref().and_then(|a| a.base()),
+            read_asset: effective_assets.clone().map(|assets| {
                 Arc::new(move |uri: &str| assets.read(uri)) as nsh_core::image::loader::ReadAsset
             }),
             access: access.clone(),
@@ -3334,7 +3729,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             disk: resources.image_cache,
             // The platform's, if it set one ([`nsh_core::image::loader::set_transport`]).
             transport: None,
-        });
+        };
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        core.set_image_context(image_context.clone());
+        #[cfg(all(not(feature = "js-core"), not(target_arch = "wasm32")))]
+        core.set_image_context(image_context);
         core.set_storage(app_storage(&config));
         core.set_data_dir(data_dir(&config));
         // What a Rust app's `prompt_for_update` checks with; a JS app's VM
@@ -3370,6 +3769,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         // attributes.
         if let Some(window) = config.app.main_window() {
             core.set_main_window(window);
+        }
+        if let Some(first) = config.context.get::<FirstWindowSize>() {
+            core.__set_first_window_size(first.0);
         }
         // WebAssembly has no threads for a runtime: tasks' timers are
         // `nsh_core::time`'s there, fired by the driver. Defer creating the
@@ -3482,16 +3884,19 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
         }
         let js_tokens = core.tokens().clone();
+        let js_appearance = core.appearance();
         let state = State {
             core,
             late_fonts,
             published_content_height: None,
             js_tokens,
+            js_appearance,
             frame_requested: false,
             leftover_turns: 0,
             frame_turn: false,
             frames_seen: false,
             ops: Vec::new(),
+            op_runs: Vec::new(),
             binds: Vec::new(),
             events: Vec::new(),
             trace: config.trace,
@@ -3538,7 +3943,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 abandoned: Vec::new(),
                 access: access.clone(),
                 hops: 0,
-                assets: config.assets.clone(),
+                assets: effective_assets.clone(),
                 #[cfg(not(target_arch = "wasm32"))]
                 runtime: config.runtime.clone(),
             },
@@ -3552,9 +3957,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             state,
             script: None,
             sink: sink.clone(),
-            assets: config.assets.clone(),
+            assets: effective_assets.clone(),
             stopped: false,
             last_gc: Instant::now(),
+            heap_after_gc: 0,
+            collected_at: Instant::now(),
             last_memory: Instant::now(),
             last_active: Instant::now(),
             last_display_frame: None,
@@ -3565,7 +3972,21 @@ impl<M: TextEngine + 'static> Driver<M> {
             clock_held: None,
             host_attachment: config.host.attach(host_tx, rx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
-            trial: trial.clone(),
+            trial,
+            #[cfg(not(target_arch = "wasm32"))]
+            trial_ends: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            trial_tx,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            extension_runtime: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            dynamic_assets,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            image_context,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            extension_trial_ends: Vec::new(),
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            active_extension_trials: std::collections::HashMap::new(),
             quit_listeners: Arc::default(),
             quitting: false,
         };
@@ -3574,6 +3995,36 @@ impl<M: TextEngine + 'static> Driver<M> {
                 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
                 let system = {
                     let extensions = extension_states(bundle);
+                    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                    let (extension_runtime, extension_assets_changed) = {
+                        let profile = host_profile(&config.ui_sets);
+                        driver.extension_runtime = Some(RuntimeExtensionContext {
+                            host: updates::read_extension_host(bundle, &profile),
+                            updates_dir: data_dir(&config).map(|d| d.join(updates::DIR)),
+                            extensions: extensions.clone(),
+                        });
+                        let runtime_tx = system_tx.clone();
+                        let runtime_handler: Rc<dyn Fn(nsh_js::runtime_extensions::Event)> =
+                            Rc::new(move |event| {
+                                use nsh_js::runtime_extensions::Event;
+                                let msg = match event {
+                                    Event::Install { request_id, source } => {
+                                        Message::ExtensionInstall(request_id, source)
+                                    }
+                                    Event::Uninstall { request_id, id } => {
+                                        Message::ExtensionUninstall(request_id, id)
+                                    }
+                                    Event::Activated(id) => Message::ExtensionActivated(id),
+                                    Event::Restored(id) => Message::ExtensionRestored(id),
+                                };
+                                let _ = runtime_tx.send(msg);
+                            });
+                        let assets_tx = system_tx.clone();
+                        let assets_changed: Rc<dyn Fn()> = Rc::new(move || {
+                            let _ = assets_tx.send(Message::ExtensionAssetsChanged);
+                        });
+                        (Some(runtime_handler), Some(assets_changed))
+                    };
                     script::SystemConfig {
                         access: (*access).clone(),
                         websocket: config.websocket.clone(),
@@ -3587,12 +4038,18 @@ impl<M: TextEngine + 'static> Driver<M> {
                             &config.ui_sets,
                         ),
                         extensions,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_assets,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_runtime,
+                        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                        extension_assets_changed,
                         app_url: app_url.clone(),
                         media_session: media_session.clone(),
                         data_dir: data_dir(&config),
                         // Nowhere on the web, where no file runs.
                         #[cfg(not(target_arch = "wasm32"))]
-                        asset_base: config.assets.as_ref().and_then(|a| a.base()),
+                        asset_base: effective_assets.as_ref().and_then(|a| a.base()),
                         #[cfg(target_arch = "wasm32")]
                         asset_base: None,
                         paths: resources
@@ -3647,10 +4104,26 @@ impl<M: TextEngine + 'static> Driver<M> {
             .into_iter()
             .chain(std::iter::from_fn(|| rx.try_recv().ok()));
         for message in pending {
-            if let Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) = message {
-                moves.push(message);
-            } else if !handle(script, state, message) {
-                return None;
+            match message {
+                Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
+                    moves.push(message);
+                }
+                #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+                Message::ExtensionInstall(..)
+                | Message::ExtensionInstallDone(..)
+                | Message::ExtensionActivated(..)
+                | Message::ExtensionRestored(..)
+                | Message::ExtensionAssetsChanged
+                | Message::ExtensionUninstall(..)
+                | Message::ExtensionUninstallDone(..)
+                | Message::ExtensionTrialHealthy(..) => {
+                    moves.push(message);
+                }
+                other => {
+                    if !handle(script, state, other) {
+                        return None;
+                    }
+                }
             }
         }
         // Workers may finish while the first bundle evaluates. Deliver their
@@ -3673,8 +4146,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             );
         }
         state.run_on_main_thread(&**sink);
-        if let Some(trial) = trial {
-            start_trial(trial);
+        #[cfg(not(target_arch = "wasm32"))]
+        if driver.trial.is_some() {
+            driver.trial_ends = Some(nsh_core::time::now() + TRIAL_PERIOD);
         }
         // A resize that came while the app started is in the first frame:
         // reported as a turn reports it, or a platform waiting for the
@@ -3700,10 +4174,29 @@ impl<M: TextEngine + 'static> Driver<M> {
         let due = if self.clock.is_manual() {
             None
         } else {
-            [self.due(), self.state.text_kept_until]
-                .into_iter()
-                .flatten()
-                .min()
+            // So does the trial's end: on a manual clock, the turn that
+            // ends a move of it sees it.
+            #[cfg(not(target_arch = "wasm32"))]
+            let trial_ends = self.trial_ends;
+            #[cfg(target_arch = "wasm32")]
+            let trial_ends = None;
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            let ext_trial_ends = self
+                .extension_trial_ends
+                .iter()
+                .map(|(ends, _, _)| *ends)
+                .min();
+            #[cfg(not(all(feature = "js-core", not(target_arch = "wasm32"))))]
+            let ext_trial_ends = None;
+            [
+                self.due(),
+                self.state.text_kept_until,
+                trial_ends,
+                ext_trial_ends,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         };
         [due, gc_deadline, self.state.perf_stats_at]
             .into_iter()
@@ -3770,10 +4263,178 @@ impl<M: TextEngine + 'static> Driver<M> {
         .min()
     }
 
+    /// Syncs the core image loader and JS system asset base with the current
+    /// runtime-installed extension asset directories and invalidates cached
+    /// decoded images so upgraded or removed assets take effect immediately.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn refresh_extension_asset_base(&mut self) {
+        let Some(dynamic) = &self.dynamic_assets else {
+            return;
+        };
+        nsh_core::image::loader::loader().clear();
+        let installed: Vec<_> = dynamic
+            .extension_dirs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        self.sink.installed_extension_assets(&installed);
+        let base = dynamic.base();
+        self.image_context.asset_base = base.clone();
+        self.state
+            .core
+            .set_image_context(self.image_context.clone());
+        if let Some(script) = &self.script {
+            script.set_system_asset_base(base);
+        }
+    }
+
+    /// Verifies and stages a runtime `Extensions.install` request off the
+    /// engine thread.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn start_extension_install(
+        &mut self,
+        request_id: u64,
+        source: nsh_js::runtime_extensions::Source,
+    ) {
+        let Some(ctx) = self.extension_runtime.clone() else {
+            if let Some(script) = &self.script {
+                script.install_extension_done(
+                    request_id,
+                    Err((
+                        "this host runs no extensions".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        let Some(host) = ctx.host.clone() else {
+            if let Some(script) = &self.script {
+                script.install_extension_done(
+                    request_id,
+                    Err((
+                        "the app has no valid host extension configuration".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        let Some(updates_dir) = ctx.updates_dir.clone() else {
+            if let Some(script) = &self.script {
+                script.install_extension_done(
+                    request_id,
+                    Err((
+                        "the app has no data directory for extensions".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        let running_builds: std::collections::HashMap<String, u64> = ctx
+            .extensions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|info| {
+                matches!(
+                    info.state,
+                    nsh_core::runtime::ExtensionState::Running
+                        | nsh_core::runtime::ExtensionState::Trial
+                )
+            })
+            .map(|info| (info.id.clone(), info.build))
+            .collect();
+        let tx = self.trial_tx.clone();
+        let notify = self.state.net.notify.clone();
+        let runtime = self.state.net.runtime.get_or_insert_with(shared_runtime);
+        drop(runtime.spawn_blocking(move || {
+            let outcome =
+                updates::install_extension_runtime(source, &updates_dir, &host, &running_builds)
+                    .map_err(|msg| {
+                        if msg == "the app runs no extensions"
+                            || msg == "the app trusts no extension roots"
+                        {
+                            (msg, Some(nsh_core::element::codes::UNAVAILABLE))
+                        } else {
+                            (msg, None)
+                        }
+                    });
+            let _ = tx.send(Message::ExtensionInstallDone(request_id, Box::new(outcome)));
+            notify.wake();
+        }));
+    }
+
+    /// Cancels active trials and removes an extension's on-disk files off the
+    /// engine thread while preserving trust-store rollback floors. Runtime
+    /// registry and asset state are cleared only after disk removal succeeds.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    fn start_extension_uninstall(&mut self, request_id: u64, id: String) {
+        let Some(ctx) = self.extension_runtime.clone() else {
+            if let Some(script) = &self.script {
+                script.uninstall_extension_done(
+                    request_id,
+                    &id,
+                    Err((
+                        "this host runs no extensions".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        if ctx.host.is_none() {
+            if let Some(script) = &self.script {
+                script.uninstall_extension_done(
+                    request_id,
+                    &id,
+                    Err((
+                        "the app has no valid host extension configuration".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        }
+        let Some(updates_dir) = ctx.updates_dir.clone() else {
+            if let Some(script) = &self.script {
+                script.uninstall_extension_done(
+                    request_id,
+                    &id,
+                    Err((
+                        "the app has no data directory for extensions".into(),
+                        Some(nsh_core::element::codes::UNAVAILABLE),
+                    )),
+                );
+            }
+            return;
+        };
+        if let Some(trial) = self.active_extension_trials.remove(&id) {
+            trial.cancel();
+        }
+        self.extension_trial_ends
+            .retain(|(_, existing, _)| existing != &id);
+        if let Some(script) = &self.script {
+            script.cancel_extension_trials(&id);
+        }
+        let tx = self.trial_tx.clone();
+        let notify = self.state.net.notify.clone();
+        let runtime = self.state.net.runtime.get_or_insert_with(shared_runtime);
+        drop(runtime.spawn_blocking(move || {
+            let result =
+                updates::uninstall_extension_runtime(&id, &updates_dir).map_err(|msg| (msg, None));
+            let _ = tx.send(Message::ExtensionUninstallDone(request_id, id, result));
+            notify.wake();
+        }));
+    }
+
     /// Handles one message; false on shutdown.
     fn handle(&mut self, message: Message, rx: &Receiver<Message>) -> bool {
         self.last_active = Instant::now();
-        if matches!(message, Message::Frame(_)) {
+        if message.paces_frames() {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
@@ -3843,6 +4504,90 @@ impl<M: TextEngine + 'static> Driver<M> {
                 let running = self.advance(by, rx, self.frames_on_the_way());
                 done();
                 running
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionInstall(request_id, source) => {
+                self.start_extension_install(request_id, source);
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionInstallDone(request_id, result) => {
+                if let Some(script) = &self.script {
+                    let assets_changed = script.install_extension_done(request_id, *result);
+                    if assets_changed {
+                        self.refresh_extension_asset_base();
+                    }
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionActivated(id) => {
+                if let Some(script) = &self.script
+                    && let Some(trial) = script.on_extension_activated(&id)
+                {
+                    let ends = nsh_core::time::now() + TRIAL_PERIOD;
+                    self.extension_trial_ends
+                        .retain(|(_, existing, _)| existing != &id);
+                    self.extension_trial_ends
+                        .push((ends, id.clone(), trial.clone()));
+                    if let Some(old) = self.active_extension_trials.insert(id, trial) {
+                        old.cancel();
+                    }
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionRestored(id) => {
+                if let Some(script) = &self.script {
+                    script.on_extension_restored(&id);
+                    self.refresh_extension_asset_base();
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionAssetsChanged => {
+                self.refresh_extension_asset_base();
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionUninstall(request_id, id) => {
+                self.start_extension_uninstall(request_id, id);
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionUninstallDone(request_id, id, result) => {
+                let assets_changed = result.is_ok()
+                    && self
+                        .script
+                        .as_ref()
+                        .is_some_and(|script| script.finalize_extension_uninstall(&id));
+                if assets_changed {
+                    self.refresh_extension_asset_base();
+                }
+                if let Some(script) = &self.script {
+                    script.uninstall_extension_done(request_id, &id, result);
+                }
+                true
+            }
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            Message::ExtensionTrialHealthy(id, trial) => {
+                let same = self
+                    .active_extension_trials
+                    .get(&id)
+                    .is_some_and(|active| Arc::ptr_eq(active, &trial));
+                if same {
+                    let promoted = trial.try_accept();
+                    self.active_extension_trials.remove(&id);
+                    if let Some(script) = &self.script {
+                        let state = if promoted {
+                            nsh_core::runtime::ExtensionState::Running
+                        } else {
+                            nsh_core::runtime::ExtensionState::Failed
+                        };
+                        script.mark_extension_state(&id, state);
+                    }
+                }
+                true
             }
             Message::HoldClock(held, done) => {
                 // (Nothing holds the system's clock.)
@@ -4073,16 +4818,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
             }
         }
-        if state
+        if let Some(mut env) = state
             .window_state
-            .settles
-            .is_some_and(|due| due <= nsh_core::time::now())
-            && let Some(mut env) = state.window_state.reported
+            .settle(state.environment, nsh_core::time::now())
         {
             // Held back since before the platform may have found no GPU.
             drawn_shaders(&mut env, state.shaders_unavailable);
-            state.window_state.settles = None;
-            state.window_state.shown = env.window_state;
             apply_environment(script, state, env);
         }
         let turn_start = state.trace.then(Instant::now);
@@ -4118,6 +4859,40 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
             );
+        }
+        // The trial's period is over: the main thread answers after this
+        // turn's batch, and the answer tells the trial the app is healthy
+        // here. An engine or a main thread that hangs never answers, so the
+        // package stays on trial and the next launch goes back, as after a
+        // crash.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .trial_ends
+            .is_some_and(|ends| ends <= nsh_core::time::now())
+        {
+            self.trial_ends = None;
+            if let Some(trial) = self.trial.clone() {
+                let tx = self.trial_tx.clone();
+                state.core.queue_main_thread_task(move || {
+                    let _ = tx.send(Message::TrialHealthy(trial));
+                });
+            }
+        }
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        if !self.extension_trial_ends.is_empty() {
+            let now = nsh_core::time::now();
+            let mut remaining = Vec::with_capacity(self.extension_trial_ends.len());
+            for (ends, id, trial) in self.extension_trial_ends.drain(..) {
+                if ends <= now {
+                    let tx = self.trial_tx.clone();
+                    state.core.queue_main_thread_task(move || {
+                        let _ = tx.send(Message::ExtensionTrialHealthy(id, trial));
+                    });
+                } else {
+                    remaining.push((ends, id, trial));
+                }
+            }
+            self.extension_trial_ends = remaining;
         }
         state.run_on_main_thread(&**sink);
         self.after_submit();
@@ -4213,14 +4988,18 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// or [`IDLE_GC_LONGEST_ANIMATING`] while display frames come one after
     /// another.
     fn gc_longest(&self) -> Duration {
-        let animating = self
-            .last_display_frame
-            .is_some_and(|at| at.elapsed() < ANIMATING_GAP);
-        if animating {
+        if self.animating() {
             IDLE_GC_LONGEST_ANIMATING
         } else {
             IDLE_GC_LONGEST
         }
+    }
+
+    /// Whether the engine answers one display frame after another
+    /// ([`Message::paces_frames`]).
+    fn animating(&self) -> bool {
+        self.last_display_frame
+            .is_some_and(|at| at.elapsed() < ANIMATING_GAP)
     }
 
     /// Whether the longest wait since the last idle collection is over, so
@@ -4240,8 +5019,21 @@ impl<M: TextEngine + 'static> Driver<M> {
         if !self.state.nodes_changed_since_gc || Instant::now() < self.next_gc() {
             return;
         }
+        // Between display frames, only when there is garbage to free: the
+        // pause costs frames whatever it frees. Otherwise the next quiet
+        // moment (the frames stopping) collects.
+        if self.animating() && self.collected_at.elapsed() < IDLE_GC_ANIMATING_CEILING {
+            let floor = self.heap_after_gc;
+            let growth = IDLE_GC_ANIMATING_GROWTH.max(floor / 8);
+            if script.heap_bytes() <= floor + growth {
+                self.last_gc = Instant::now();
+                return;
+            }
+        }
         let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
         script.collect_garbage();
+        self.heap_after_gc = script.heap_bytes();
+        self.collected_at = Instant::now();
         if let Some(start) = start {
             let pause = start.elapsed();
             if self.state.trace {
@@ -4390,6 +5182,9 @@ struct State<M: TextEngine> {
     /// The design tokens JS has (`token()`): the core's when they were
     /// last sent.
     js_tokens: Arc<nsh_core::element::Tokens>,
+    /// The appearance override JS has (`colorScheme()`): the core's when it
+    /// was last sent.
+    js_appearance: nsh_core::platform::Appearance,
     /// What the environment keeps whatever the platform reports
     /// ([`EngineConfig::pinned`]).
     pinned: EnvironmentPins,
@@ -4416,6 +5211,9 @@ struct State<M: TextEngine> {
     /// every turn, or it would wait for good.
     frames_seen: bool,
     ops: Vec<Op>,
+    /// Where in `ops` each run of one component's props, which one element
+    /// update wrote together, begins and ends (sorted, not overlapping).
+    op_runs: Vec<std::ops::Range<usize>>,
     /// List render requests not yet sent to JS.
     binds: Vec<ListBind>,
     /// Events raised by the core (e.g. `onLoadMore`, `onLayout`).
@@ -4607,6 +5405,14 @@ struct Inflight {
     reading: bool,
 }
 
+impl Drop for Net {
+    fn drop(&mut self) {
+        for (_, inflight) in self.inflight.drain() {
+            inflight.task.cancel();
+        }
+    }
+}
+
 impl Net {
     /// Whether no request waits for the network.
     fn idle(&self) -> bool {
@@ -4676,6 +5482,12 @@ impl Net {
         }
     }
 
+    fn track(&mut self, who: Requester, inflight: Inflight) {
+        if let Some(previous) = self.inflight.insert(who, inflight) {
+            previous.task.cancel();
+        }
+    }
+
     /// Makes `who`'s request, if the app may (else why not). Bundled files
     /// are the app's own: their requests need no capability.
     fn request(&mut self, who: Requester, mut request: HttpRequest) -> Result<(), access::Refused> {
@@ -4719,7 +5531,7 @@ impl Net {
             notify.wake();
         });
         let task = network.fetch(request, events);
-        self.inflight.insert(
+        self.track(
             id,
             Inflight {
                 task,
@@ -4740,7 +5552,7 @@ impl Net {
         let file = asset_file(&request.url).to_owned();
         self.hops += 1;
         let hop = self.hops;
-        self.inflight.insert(
+        self.track(
             who,
             Inflight {
                 task: Box::new(AssetTask),
@@ -5298,12 +6110,12 @@ impl<M: TextEngine> State<M> {
                 // left to bind from the items it has: it applies those ops
                 // first, and the overscan waits for the next round, or a
                 // cell would be bound to an item that is gone.
-                script.take_ops(&mut self.ops);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
                 let unapplied = !self.ops.is_empty();
                 for bind in binds {
                     script.bind_list(bind.list, &bind.binds);
                 }
-                script.take_ops(&mut self.ops);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
                 let mut binds = Vec::new();
                 while frame && !unapplied && paced.left() && self.core.has_paced_list_binds() {
                     let start = Instant::now();
@@ -5313,7 +6125,7 @@ impl<M: TextEngine> State<M> {
                         paced.cells += bind.binds.len();
                         script.bind_list(bind.list, &bind.binds);
                     }
-                    script.take_ops(&mut self.ops);
+                    script.take_ops(&mut self.ops, &mut self.op_runs);
                     paced.ops += self.ops.len() - ops;
                     paced.time += start.elapsed();
                 }
@@ -5330,7 +6142,7 @@ impl<M: TextEngine> State<M> {
             // order with Rust components' events and calls' results.
             self.deliver_events(script);
             if let Some(script) = script {
-                script.take_ops(&mut self.ops);
+                script.take_ops(&mut self.ops, &mut self.op_runs);
             }
             if let Some(js_start) = js_start {
                 js += js_start.elapsed();
@@ -5339,10 +6151,19 @@ impl<M: TextEngine> State<M> {
             let apply_start = start.is_some().then(Instant::now);
             // A stop drops the rest of the ops, releasing what they hold
             // for Rust classes.
-            let mut ops = self.ops.drain(..);
+            let total = self.ops.len();
+            let mut ops = self.ops.drain(..).peekable();
+            let mut runs = self.op_runs.drain(..).peekable();
+            let mut run_end = 0;
             while let Some(op) = ops.next() {
                 self.nodes_changed_since_gc |= changes_nodes(&op);
-                match self.core.apply(op) {
+                // How many ops after this one belong to its run of props.
+                let at = total - ops.len() - 1;
+                while let Some(run) = runs.next_if(|run| run.start <= at) {
+                    run_end = run.end;
+                }
+                let joinable = run_end.saturating_sub(at + 1);
+                match self.core.apply_run(op, &mut ops, joinable) {
                     Ok(()) => {}
                     Err(err) if err.is_fatal() => {
                         self.core.discard_ops(ops.by_ref());
@@ -5364,6 +6185,7 @@ impl<M: TextEngine> State<M> {
                 }
             }
             drop(ops);
+            drop(runs);
             release_spare_ops(&mut self.ops);
             if let Some(apply_start) = apply_start {
                 apply += apply_start.elapsed();
@@ -5401,6 +6223,17 @@ impl<M: TextEngine> State<M> {
                 }
                 _ => false,
             };
+            // An appearance set from Rust (`set_color_scheme`) reaches what
+            // reads `colorScheme()` or `accentColor()` in JS, whose ops come
+            // in another round.
+            let reappearance = match script {
+                Some(script) if self.core.appearance() != self.js_appearance => {
+                    self.js_appearance = self.core.appearance();
+                    script.set_appearance(self.js_appearance);
+                    true
+                }
+                _ => false,
+            };
             // A language or a text size the app asked for reaches the core
             // and JS, whose views follow it in another round.
             let reapplied = self
@@ -5421,6 +6254,7 @@ impl<M: TextEngine> State<M> {
                 && self.events.is_empty()
                 && !posted
                 && !retheme
+                && !reappearance
                 && !reapplied
                 && !more_paced
                 && !urls
@@ -5601,8 +6435,11 @@ const WINDOW_SETTLE: Duration = Duration::from_millis(150);
 struct WindowStateReport {
     /// What the app reads.
     shown: Option<nsh_core::desktop::WindowState>,
-    /// The platform's latest environment while a move settles.
-    reported: Option<Environment>,
+    /// The platform's latest window state while a move or resize settles.
+    /// Stores only `window_state` rather than a full [`Environment`] snapshot
+    /// so settling cannot overwrite newer `Environment` fields (`window`,
+    /// `lifecycle`, `title_bar`, etc.) that arrived during [`WINDOW_SETTLE`].
+    reported: Option<Option<nsh_core::desktop::WindowState>>,
     /// When it has settled.
     settles: Option<Instant>,
 }
@@ -5619,11 +6456,11 @@ impl WindowStateReport {
         if moving {
             // The window moved again (not some other part of the
             // environment): it settles from now.
-            let moved = self.reported.map(|r| r.window_state) != Some(next);
+            let moved = self.reported != Some(next);
             if moved || self.settles.is_none() {
                 self.settles = Some(now + WINDOW_SETTLE);
             }
-            self.reported = Some(env);
+            self.reported = Some(next);
             env.window_state = self.shown;
         } else {
             self.reported = None;
@@ -5631,6 +6468,21 @@ impl WindowStateReport {
             self.shown = next;
         }
         env
+    }
+
+    /// Applies the held-back window state onto `current` once [`WINDOW_SETTLE`]
+    /// has elapsed without another move, preserving any newer fields on `current`.
+    fn settle(&mut self, mut current: Environment, now: Instant) -> Option<Environment> {
+        if self.settles.is_some_and(|due| due <= now)
+            && let Some(window_state) = self.reported.take()
+        {
+            self.settles = None;
+            self.shown = window_state;
+            current.window_state = window_state;
+            Some(current)
+        } else {
+            None
+        }
     }
 }
 
@@ -5931,6 +6783,13 @@ fn handle<M: TextEngine>(
     let ui_scale = state.core.ui_scale();
     to_app_points(&mut message, ui_scale, &mut state.screen);
     match message {
+        Message::TrayMenu(id, ready) => {
+            let payload = EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]);
+            let event = Message::Event(nsh_core::ROOT_ID, EventKind::Menu, payload, None);
+            let running = handle(script, state, event);
+            state.core.queue_main_thread_task(ready);
+            return running;
+        }
         Message::Event(id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners
@@ -6162,6 +7021,7 @@ fn handle<M: TextEngine>(
             press_outside(script, &mut state.core, pressed);
         }
         Message::ScreenHeader(id, height) => state.core.set_screen_header(id, height),
+        Message::HeroesReturned(id) => state.core.heroes_returned(id),
         Message::Frame(at) => {
             state.frame_requested = false;
             state.frame_turn = true;
@@ -6273,6 +7133,19 @@ fn handle<M: TextEngine>(
         // sent before it started for after the first frame.
         Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
             unreachable!("the driver moves the clock")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Message::TrialHealthy(trial) => trial.healthy(),
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        Message::ExtensionInstall(..)
+        | Message::ExtensionInstallDone(..)
+        | Message::ExtensionActivated(..)
+        | Message::ExtensionRestored(..)
+        | Message::ExtensionAssetsChanged
+        | Message::ExtensionUninstall(..)
+        | Message::ExtensionUninstallDone(..)
+        | Message::ExtensionTrialHealthy(..) => {
+            unreachable!("handled by Driver::handle")
         }
         Message::Shutdown => return false,
     }
@@ -6642,6 +7515,84 @@ mod tests {
     }
 
     #[test]
+    fn window_state_settle_does_not_revert_newer_environment_window() {
+        use std::time::Duration;
+
+        use nsh_core::{
+            desktop::{DisplayId, WindowMode, WindowPlacement, WindowState},
+            geometry::{Bounds, Edges, Point},
+        };
+
+        let mut report = super::WindowStateReport::default();
+        let t0 = super::Instant::now();
+        let make_state = |w: f32, h: f32| {
+            let bounds = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(w), Points(h)),
+            );
+            let mut st = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+            st.mode = WindowMode::Normal;
+            st.minimized = false;
+            st.visible = true;
+            st.focused = true;
+            st.content_bounds = bounds;
+            st.display = Some(DisplayId(1));
+            st.scale_factor = 1.0;
+            st
+        };
+
+        let env0 = super::Environment {
+            window: Size::new(Points(1200.0), Points(800.0)),
+            window_state: Some(make_state(1200.0, 800.0)),
+            ..Default::default()
+        };
+        let applied0 = report.report(env0, t0);
+        assert_eq!(applied0.window_state, env0.window_state);
+        assert!(report.settles.is_none());
+
+        let env1 = super::Environment {
+            window: Size::new(Points(1000.0), Points(700.0)),
+            window_state: Some(make_state(1000.0, 700.0)),
+            ..env0
+        };
+        let t1 = t0 + Duration::from_millis(10);
+        let applied1 = report.report(env1, t1);
+        assert!(report.settles.is_some());
+        assert_eq!(applied1.window, Size::new(Points(1000.0), Points(700.0)));
+        assert_eq!(applied1.window_state, env0.window_state);
+
+        let mut current = applied1;
+        current.window = Size::new(Points(820.0), Points(560.0));
+        current.lifecycle = super::Lifecycle::Inactive;
+        current.title_bar = Edges {
+            top: Points(36.0),
+            left: Points(0.0),
+            right: Points(120.0),
+            bottom: Points(0.0),
+        };
+
+        // Before WINDOW_SETTLE elapses, nothing settles yet.
+        assert!(
+            report
+                .settle(current, t0 + Duration::from_millis(50))
+                .is_none()
+        );
+        assert!(report.settles.is_some());
+
+        // Once WINDOW_SETTLE elapses, window_state updates onto current without
+        // reverting newer fields on current.
+        let settled = report
+            .settle(current, t1 + super::WINDOW_SETTLE)
+            .expect("pending window state settles once deadline elapses");
+        assert_eq!(settled.window, Size::new(Points(820.0), Points(560.0)));
+        assert_eq!(settled.lifecycle, super::Lifecycle::Inactive);
+        assert_eq!(settled.title_bar, current.title_bar);
+        assert_eq!(settled.window_state, env1.window_state);
+        assert_eq!(report.shown, env1.window_state);
+        assert!(report.settles.is_none());
+    }
+
+    #[test]
     fn pinned_values_hold_whatever_the_platform_reports() {
         let pins = super::EnvironmentPins {
             locale: nsh_core::platform::Locale::parse("de-DE"),
@@ -6950,6 +7901,31 @@ mod updater_range_tests {
     use nsh_core::runtime::UpdaterHost as _;
 
     use super::*;
+
+    /// `checkForPackage` checks a package against the profile the launcher
+    /// runs it against: the runtime parts of the app's UI sets and
+    /// standard modules, not the default (runtime only) profile (#6671).
+    #[cfg(all(feature = "js-core", feature = "updater", not(target_arch = "wasm32")))]
+    #[test]
+    fn checks_packages_against_the_launchers_host_profile() {
+        let (net, _) = host_with(|_| Vec::new());
+        let bundle = Bundle {
+            updater_config: Some(Arc::from(&b"{}"[..])),
+            ..Default::default()
+        };
+        let sets = [nsh_base::registry()];
+        let updater =
+            UpdaterOverNetwork::host(Some(net), None, &bundle, ExtensionStates::default(), &sets)
+                .expect("an updater with a network and a configuration");
+        let checked = updater.host_profile();
+        assert_eq!(checked, host_profile(&sets));
+        for part in ["diff", "zlib"] {
+            assert!(
+                checked.parts.contains(part),
+                "the check-time profile lacks `{part}`"
+            );
+        }
+    }
 
     #[test]
     fn parses_content_range_headers() {
@@ -8621,5 +9597,88 @@ mount(App);
             engine.driver.state.resize_burst_ends.is_some(),
             "the resize armed a burst of its own"
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod engine_thread_lost_tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use nsh_core::{
+        ApproxTextEngine, AttributedText, MountBatch, Points, Size, TextEngine, TextLayout,
+        prelude::*,
+    };
+
+    use super::{App, Engine, EngineConfig, MountSink, Root};
+
+    /// Panics the first time text is prepared, which the first frame does.
+    struct PanickingText {
+        inner: ApproxTextEngine,
+    }
+
+    impl TextEngine for PanickingText {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            let _ = text;
+            panic!("the engine thread");
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            self.inner.measure(prepared, max_width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            self.inner.layout(prepared, size)
+        }
+    }
+
+    struct NopSink;
+
+    impl MountSink for NopSink {
+        fn submit(&self, batch: MountBatch) {
+            let _ = batch;
+        }
+    }
+
+    #[component]
+    fn Label() -> impl IntoElement {
+        view().child(text("hi"))
+    }
+
+    /// A panic ends the engine thread instead of leaving it dead under a
+    /// process that still answers the Dock. The hook runs, and dropping the
+    /// engine joins the thread.
+    #[test]
+    fn a_panic_on_the_engine_thread_ends_it_and_runs_the_hook() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let mut config = EngineConfig::new(App::Rust(Root::of::<Label>()));
+        config.__on_engine_panic(move || flag.store(true, Ordering::SeqCst));
+        let engine = Engine::start(
+            config,
+            || PanickingText {
+                inner: ApproxTextEngine,
+            },
+            NopSink,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ran.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ran.load(Ordering::SeqCst), "the panic hook did not run");
+        assert!(
+            !engine.__reading_input(),
+            "the engine thread is still reading"
+        );
+        drop(engine);
     }
 }

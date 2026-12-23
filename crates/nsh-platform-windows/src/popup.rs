@@ -404,6 +404,14 @@ pub(crate) fn exposed(surface: &Surface, id: NodeId) -> Option<Exposed> {
     })
 }
 
+/// The overlay node ids of open popups exposed as UI Automation roots.
+pub(crate) fn exposed_ids(surface: &Surface) -> Vec<NodeId> {
+    surface.popups.list.try_borrow().map_or_else(
+        |_| Vec::new(),
+        |list| list.iter().map(|p| p.view.id()).collect(),
+    )
+}
+
 /// The overlay whose open popup draws `view` (it, or a view around it),
 /// if one does.
 pub(crate) fn overlay_of(surface: &Surface, view: &NshView) -> Option<NshView> {

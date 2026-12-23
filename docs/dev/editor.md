@@ -69,7 +69,9 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 - **The text is controlled or the editor's own.** `value` replaces the text as one undoable edit that changes only
   what differs (the common prefix and suffix stay, so carets and folds away from the change stay put); the value
   `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
-  editor.
+  editor. After setting `value`, restore the view with the ref’s `setFolds` and `revealLineAtTop` in the same turn.
+  Every ref call first takes a pending `value`, so the folds and the line apply to the new text before the editor
+  sends the frame; the change events of that new text can fire inside the ref call.
 - **The language** (`language.rs`, static data) is found by name, alias, extension or file name, case-insensitive
   (`"rust"`, `"rs"`, `"main.rs"`, `"tsx"`, `"Dockerfile"`), among the engine's registered languages first
   (`languages.rs`, see "Highlighting"); anything else is plain text. It decides the comment
@@ -93,7 +95,7 @@ graphemes, never inside one. A replacing decoration's label is one unit that nev
 around an object replacement character (U+FFFC), except between ASCII neighbours, where the ASCII rule keeps it with
 the code beside it. A line's continuation rows start at its indentation unless that is over half the width. A folded line
 shows as one row and the
-lines it hides as none. An edit lays out only the lines it touched. A decoration's `fontFamily` / `fontSize` measure
+lines it hides as none. An edit lays out only the lines it touched. A decoration's `fontFamily`, `fontSize` and `fontWeight` measure
 its text in that font (as drawn, grown by `fontScale`), and a row is as tall as its largest text needs, never shorter
 than `lineHeight`; every place that turns rows into points (carets, selections, presses, the rows made, scrolling,
 `minRows` / `maxRows`, the overview ruler) asks the display map for a row's top and height rather than multiplying
@@ -126,6 +128,18 @@ the text scrolls. Moving the caret keeps `cursorSurroundingLines` rows around it
 of the viewport; never more than half of what the caret's row leaves). `scrollbarInset` is a scroll view's, measured
 from the editor's edges: the vertical scroll view takes it as it is; the horizontal one its sides along its bar and
 the bottom, the left less where the text area starts past the gutter (`layout::text_bar_inset`).
+
+`revealLineAtTop` puts a line at the top in the frame that shows the text. `scrollToLine` scrolls
+the nearest way (a scroll down leaves the line at the bottom), and the line's y is not the app's to know, for wrapping
+and blocks change it until the layout settles. The scroll the editor still owes is one slot (`Ed::owed`: a reveal asked
+for before the first layout, or the line at the top), so the last request wins: a reveal overwrites the line, a
+reveal made once laid out and `setScrollOffset` clear it. A new text also clears it and leaves the scroll offset where
+it is. The ref applies a pending `value` before a method runs. The line holds the buffer version from the request and
+the y it last scrolled to. At each layout that reaches `reveal_pending`, `Ed::place_top` scrolls to the line’s
+`State::top_line_y` (the first row’s text past the blocks above it, clamped to the content). The editor releases the
+held line when the buffer’s version changes, an interactive fold command changes the folds, or a scroll event moves
+the offset at least half a point from the held position. This tolerance covers device-pixel rounding of programmatic
+offsets. A text that ends before the line could be at the top shows its last rows.
 
 A drag that selects (`drag_to`) never jumps to the caret: while the pointer is near or past the viewport's top or
 bottom edge (from 16 points inside), or past the text area's left or right edge without soft wrap, a 16 ms
@@ -166,8 +180,11 @@ typed text. The row keeps its tokens and decorations, and the composed span take
 Marks drawn over the row after the caret (selections, matches, brackets, whitespace, diagnostics, links) move aside by
 the composed text's width in that font, and the
 placeholder hides while a composition shows in an empty editor. The sink is emptied when the caret moves (unless a composition is under way) and once it holds 256 bytes.
-A paste reaches the sink as a paste event (`PasteBehavior::Report`) and goes through `Editing::paste`; text copied
-from carets (whole lines) pastes back as whole lines.
+A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
+forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
+access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when
+`pasteBehavior` is `Insert` (default); `Report` inserts nothing. Text copied from carets (whole lines) pastes back as
+whole lines.
 
 ### Keys
 
@@ -238,6 +255,16 @@ variables, `$0` and the escapes `\$`, `\}`, `\\`; a nested placeholder, a choice
 text (a variable without one nothing). The first stop is selected, Tab and Shift+Tab walk the stops by number (all
 the placeholders of a number selected and edited together), `$0` or else the text's end is last, and Tab past it,
 Escape, the focus going or an edit outside the placeholders ends the walk (`SnippetSession`).
+
+`additionalTextEdits` uses the same `EditorEdit` values as the ref's `edit`. Typing filters these items
+locally too. The session keeps a shared snapshot of the request text and the changes since it. A provisional
+list keeps its own snapshot until the new answer arrives. On acceptance the editor checks the chosen item's
+UTF-16 positions against that snapshot and maps the ranges through the changes at all carets. A change through
+an extra edit, an invalid range, an overlap or a shared start cancels the whole acceptance, including
+`onCompletionAccept`. The editor applies the extra edits once alongside
+the primary and matching secondary replacements in `replace_in_one_step`. Snippet stops account for the byte length
+of earlier replacements after line ending normalization.
+
 The list is an overlay (`<Overlay>`, which never takes the focus) anchored to a 1 point view at the query's start on
 the caret's row, in the rows' box, so the core places it below (above without room) and follows the scrolling; it
 makes only the rows in view of its own scroll view (ten at most show), sized to the widest label and detail in the
@@ -309,7 +336,8 @@ tokens yet (pasted, or jumped to) show plain until the job or the guess brings t
 gpui-component's highlighters leave a long document's new text until their background parse. An edit shifts the tokens of the lines it
 touches with the text (`LineEdit`): typed text takes the color of the token it extends and the rest of the line keeps
 its colors until the highlighter gives the line new ones, so colors do not flicker. Lines not highlighted again keep
-the tokens they had. On WebAssembly there are no threads: jobs run in place, 4 ms per frame. `highlighting={false}`
+the tokens they had. Laying the same text out again (a font, the tab size, folds, wrapping) keeps every token, and
+highlights the lines it brought into view. On WebAssembly there are no threads: jobs run in place, 4 ms per frame. `highlighting={false}`
 drops the highlighter (and never loads the syntaxes for it) while the language keeps deciding comments, brackets and
 indentation.
 
@@ -378,8 +406,8 @@ Kit draws it: the spans are cut at its bounds and carry the most serious severit
 engine draws the line; an empty range marks the character after it (the one before it at a line's end), and on an
 empty line a short line a space wide is drawn under the row (`diagnostic_rects`). A decoration's `class` / `style` style its text (the spans are cut at its
 bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text (a range ending at a line's start, after the
-break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` the font
-the text is measured and drawn in (the innermost decoration's family and size, each on its own; fields rather than
+break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` / `fontWeight` the font
+the text is measured and drawn in (the innermost decoration's family, size and weight, each on its own; fields rather than
 classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations in two
 buckets (`app_highlight::near`): the short ones (at most `SHORT_LIMIT`, 256 bytes) by two binary searches over the
 marks (sorted by start), those starting from 256 bytes before the row up to its end, and the few long ones before
@@ -480,7 +508,8 @@ folds at nesting level `n`, `foldAll` every fold (nested ones too), `foldSelecti
 crossing a folded one's end is refused). Folding moves carets inside the fold to the end of its first line; a caret
 moving into a fold (a move, a search match, `scrollToLine`) unfolds every fold hiding it. The folds are reported with
 `onFoldChange` after each change and read and set with `folds()` / `setFolds()`, as the selections are: the editor owns
-them, the app restores them. `folding={false}` removes the markers and the folds.
+them and the app restores them with `setFolds()` after setting `value`. `folding={false}` removes the markers
+and the folds.
 
 ## Parts and their defaults
 

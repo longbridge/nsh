@@ -7,11 +7,6 @@
   "start": "快速开始",
   "gallery": "示例",
   "try": "在线试用",
-  "heroStats": [
-    "FPS",
-    "首帧",
-    "平台"
-  ],
   "numbersTitle": "TSX 写的客户端，和 Rust 站在一起",
   "numbersLead": "在 NSH 里，只有你的应用代码是 JS。响应式图、渲染器、布局和所有模块都是 Rust，TSX 和 Rust 应用共享同一套原生执行管线。",
   "stats": [

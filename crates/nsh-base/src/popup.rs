@@ -13,7 +13,8 @@
 //! pointer, with cascading submenus, and a press outside closes a popup and
 //! goes on to what is under it; on phones and tablets a menu is a sheet at
 //! the bottom of the screen whose submenus replace its items (a tablet in a
-//! regular width shows the desktops' popup: `menu.rs`'s `as_sheet`), and a
+//! regular width and a foldable iPhone's inner screen show the desktops'
+//! popup: `menu.rs`'s `as_sheet`), and a
 //! press outside a popup only closes it (a transparent backdrop takes it).
 //! A menu and a dropdown take the app's `presentation`
 //! ([`crate::MenuPresentation`]) over that: a host's convention may want
@@ -903,7 +904,12 @@ pub(crate) struct Presence {
     /// component puts it (its trigger, unless what closed it took the
     /// focus elsewhere: [`ElementRef::focus_back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
+    /// As a popup: the popup was placed (`Overlay::on_position`).
+    pub(crate) position: Option<OnPosition>,
 }
+
+/// What a popup is told when it is placed (`Overlay::on_position`).
+pub(crate) type OnPosition = Rc<dyn Fn(&OverlayPosition)>;
 
 /// Whether a dropdown is a sheet at the bottom of the screen for
 /// `presentation`: by default on every touch screen (phones and tablets
@@ -1005,6 +1011,7 @@ fn presented(
 ) -> AnyElement {
     let open = presence.open.clone();
     let motion = SheetMotion::new(move || sheet && open(), || Placement::Bottom);
+    let is_open = presence.open.clone();
     // The popup waits for the trigger's first layout: open at first
     // (`defaultOpen`), it would be made before the trigger is (a slot is
     // filled after the first render) and placed against nothing.
@@ -1084,6 +1091,7 @@ fn presented(
         };
         if sheet {
             let dismiss = presence.dismiss.clone();
+            let is_open = is_open.clone();
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&motion.fade)
@@ -1106,11 +1114,15 @@ fn presented(
                 .bind_translate_y(&motion.y)
                 .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
                 .on_cancel(cancel)
+                // On its way out, Escape and back go to what is under it,
+                // as with a popup's (`PopupPresence::part`).
+                .closing(move || !is_open())
                 .children(content);
             return vec![backdrop.into_element(), panel.into_element()];
         }
         let room = signal(None::<Points>);
         let dismiss = presence.dismiss.clone();
+        let placed = presence.position.clone();
         // A terminal's trigger is only as wide as its value: a list there
         // is at least that wide, so its rows keep what is beside their
         // titles (the chosen item's mark).
@@ -1134,8 +1146,17 @@ fn presented(
                 Points::ZERO
             }
         };
+        // A list as wide as the trigger, unless the app's popup style
+        // sets a width (`gpui-component`'s `menu_width`, or `auto()` for
+        // its widest option); a calendar at least that wide. Set before
+        // the part takes the app's style, which then wins (#7287).
+        let sized = overlay()
+            .when(fit, |p| p.min_w(move || Length::from(least())))
+            .when(!fit, |p| {
+                p.w(move || Length::from(width.get().unwrap_or_default()))
+            });
         let popup = popup
-            .part(overlay())
+            .part(sized)
             // The trigger itself: in a TSX app the app's element, whose
             // box is what shows (not the slot's view, which a column
             // stretches).
@@ -1144,13 +1165,6 @@ fn presented(
             .align(frame.align)
             .offset(frame.offset)
             .margin(frame.margin)
-            // A list as wide as the trigger, unless the app's popup style
-            // sets a width (`gpui-component`'s `menu_width`); a calendar
-            // at least that wide.
-            .when(fit, |p| p.min_w(move || Length::from(least())))
-            .when(!fit, |p| {
-                p.w(move || Length::from(width.get().unwrap_or_default()))
-            })
             // A view inside over the trigger (a select's selected item);
             // on a side of it while there is none.
             .when_some(cover, |p, cover| {
@@ -1162,7 +1176,12 @@ fn presented(
             // virtualize against (unbounded, a list of thousands would
             // make every row).
             .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
-            .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
+            .on_position(move |p: &OverlayPosition| {
+                room.set(Some(p.available.height));
+                if let Some(placed) = &placed {
+                    placed(p);
+                }
+            })
             .on_press_outside(move |_: &Point<Points>| dismiss(OpenChangeReason::PressOutside))
             .on_cancel(cancel)
             .children(content);

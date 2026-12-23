@@ -9,10 +9,13 @@
 //!
 //! Where the text is in the root view: the editor measures its box and the
 //! rows' box (`ElementRef::measure`) when they are laid out, and each
-//! pointer event over the rows tells where they are exactly then. The
-//! offset of the rows in the editor moves only with the editor's own
-//! scrolling, which it knows; so a box of the text is placed with what was
-//! last seen and the scrolling since.
+//! pointer event over the rows tells where they are exactly then. Its box
+//! in the root view is also watched (`watch_measure`): scrolling or moving
+//! a view around the editor changes the editor's place without changing
+//! its frame in its parent, and without any pointer event reaching a hit
+//! layer that lets them through. The offset of the rows in the editor
+//! moves only with the editor's own scrolling, which it knows; so a box of
+//! the text is placed with what was last seen and the scrolling since.
 
 use std::{
     cell::{Cell, RefCell},
@@ -22,6 +25,7 @@ use std::{
 };
 
 use nsh_core::{
+    element::watch_measure,
     keymap::Modifiers,
     prelude::*,
     time::{Instant, now},
@@ -151,6 +155,9 @@ pub(crate) struct Hooks {
     /// The rows' box.
     pub(crate) rows: ElementRef,
     place: Rc<RefCell<Option<Place>>>,
+    /// The editor's outer view's top left in the root view, as the
+    /// measure watch last saw it.
+    outer_page: Rc<Cell<Option<Point<Points>>>>,
     /// Changes when `place` is measured again.
     placed: Signal<u64>,
     hover: Rc<RefCell<Hover>>,
@@ -162,6 +169,7 @@ impl Hooks {
             outer: element_ref(),
             rows: element_ref(),
             place: Rc::default(),
+            outer_page: Rc::new(Cell::new(None)),
             placed: signal(0),
             hover: Rc::default(),
         }
@@ -371,7 +379,7 @@ impl Ed {
         effect(move || {
             ed.props.soft_wrap.get();
             if !first.replace(false) {
-                ed.scroll_x.set(px(0.0));
+                untracked(|| ed.scroll_x.set(px(0.0)));
             }
         });
         let ed = self.clone();
@@ -391,6 +399,27 @@ impl Ed {
             gutter.get();
             ed.measure_place();
         });
+        // The editor can move in its root view without a layout of its own
+        // (an ancestor scroll view or an animated view around it), and its
+        // own hit layer may let pointer events through: keep the origin
+        // from the watch, in the batch that moves it.
+        let ed = self.clone();
+        watch_measure(
+            move || ed.hooks.outer.node(),
+            move |m: &Measurement, _: Size<Points>| {
+                ed.outer_measured(m.page);
+            },
+        );
+    }
+
+    /// The editor's outer view's top left in the root view: the last
+    /// `place` written keeps this origin, and one measured earlier does
+    /// not overwrite it when it answers after a later layout.
+    fn outer_measured(&self, page: Point<Points>) {
+        self.hooks.outer_page.set(Some(page));
+        if let Some(place) = self.hooks.place.borrow_mut().as_mut() {
+            place.page = page;
+        }
     }
 
     /// Measures where the editor and its rows are (after a layout).
@@ -433,8 +462,11 @@ impl Ed {
                 // The text does not scroll sideways.
                 scroll.x = px(0.0);
             }
+            // A measurement can answer after a later layout moved the
+            // editor in its root view: the watch has the newest origin.
+            let page = ed.hooks.outer_page.get().unwrap_or(outer.page);
             *ed.hooks.place.borrow_mut() = Some(Place {
-                page: outer.page,
+                page,
                 rows: rows_in_editor,
                 scroll,
             });
@@ -653,7 +685,7 @@ impl Ed {
 
     pub(crate) fn set_scroll_offset(&self, offset: Point<Points>) {
         // The last scroll asked for wins over a reveal still waiting.
-        self.drop_pending_reveal();
+        self.drop_owed();
         let y = offset.y.max(px(0.0));
         self.scroll_y.set(y);
         self.vscroll.scroll_to(Point::new(px(0.0), y), false);
@@ -685,6 +717,13 @@ impl Ed {
     pub(crate) fn offset_to_position(&self, offset: u32) -> EditorPosition {
         let st = self.st.borrow();
         st.position(byte_offset(&st.buffer, offset))
+    }
+
+    pub(crate) fn offset_at(&self, page: Point<Points>) -> Option<u32> {
+        let place = (*self.hooks.place.borrow())?;
+        let local = page - place.page - place.rows_at(self.scroll_offset());
+        let st = self.st.borrow();
+        Some(utf16_offset(&st.buffer, st.offset_at(local)))
     }
 
     pub(crate) fn position_to_offset(&self, position: EditorPosition) -> u32 {
@@ -733,6 +772,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =

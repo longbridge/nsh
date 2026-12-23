@@ -336,7 +336,8 @@ fn effects(e: &Effects, s: f32) -> Effects {
 fn view_style(style: &mut ViewStyle, s: f32, ratio: f32) {
     style.border_radius *= s;
     style.corner_radius = style.corner_radius.map(|r| r.map(|r| r * s));
-    style.borders.widths = style.borders.widths.map(|w| line(*w, s, ratio));
+    // Already snapped in app points at the effective pixel ratio.
+    style.borders.widths = style.borders.widths.map(|w| *w * s);
     style.transform = transform(&style.transform, s);
     style.elevation *= s;
     style.transform_origin.x = definite(style.transform_origin.x, s);
@@ -435,6 +436,10 @@ fn command(command: &mut Command, s: f32) {
             *x *= s;
             *y *= s;
         }
+        Command::ScrollBy { x, y } => {
+            *x *= s;
+            *y *= s;
+        }
         Command::ScrollToIndex { view_offset, .. } => *view_offset *= s,
         Command::ZoomTo { center, .. } => *center = center.map(|c| c * s),
         Command::OpenEditMenu { bounds, .. } => *bounds *= s,
@@ -457,6 +462,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
     match item {
         M::Frame { frame: f, .. } => *f = frame(*f, s, ratio),
         M::Overflow { extent, .. } => *extent = extent.map(|e| e * s),
+        M::FrameContent { size, .. } => *size *= s,
         M::ViewStyle { style, .. } => view_style(style, s, ratio),
         M::Text { text, content, .. } => {
             // The layout was typeset at the scale (`UiScaled`).

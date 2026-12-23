@@ -41,7 +41,7 @@ const previews = app.previews.filter((name) => !html.includes(`${media}/${name}`
       <h1>{app.name}</h1>
       <p class="showcase-detail__author">{app.author}</p>
       <p class="showcase-detail__description">{app.description}</p>
-      <p class="showcase-detail__meta">{app.platforms.join(' / ')}{app.stars !== null && ` · ★ ${app.stars.toLocaleString('en')} GitHub Stars`}</p>
+      <p class="showcase-detail__meta">{app.platforms.join(' / ')}{app.stars !== null && ` ★ ${app.stars.toLocaleString('en')} GitHub Stars`}</p>
       <nav aria-label={zh ? '应用链接' : 'App links'}>
         {app.website && <Button variant="secondary" size="sm" href={app.website} target="_blank" rel="noopener noreferrer">{zh ? '官网' : 'Website'}<Fragment set:html={external} /></Button>}
         {app.source && <Button variant="secondary" size="sm" href={app.source} target="_blank" rel="noopener noreferrer">{zh ? '源码' : 'Source'}<Fragment set:html={external} /></Button>}

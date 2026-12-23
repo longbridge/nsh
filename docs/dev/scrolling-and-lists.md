@@ -11,7 +11,14 @@
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
   lines moves nothing on screen, through a window's drag and when text that waited catches up (`docs/dev/text.md`).
   Lists keep their rows themselves.
-- **Content extent** (`scroll_extent` in `core/mod.rs`): a scroll view's content size is its content's own extent along
+- **A component keeps what its scroll view shows** (`ElementRef::scroll_by`, `Command::ScrollBy`, doc-hidden): a
+  component that moves what is above the rows the user sees (a row above the top one changes its size) asks the same
+  relative scroll. The core resolves it in `commit.rs` through `ask_outer` (the asks of a commit sum, one
+  `MountItem::ScrollBy`), so no platform sees the command and a drag, a glide or an animation going on moves along;
+  a `ScrollTo` ends them. The scrolls of one commit reach the platform in the order they were asked: a `ScrollTo` sends
+  what was asked before it first, so a relative scroll then an absolute one ends at the absolute one, and an animated
+  `ScrollTo` after a relative one starts from the moved offset.
+- **Content extent** (`scroll_extent` in `core/text_measure.rs`): a scroll view's content size is its content's own extent along
   its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
@@ -79,9 +86,17 @@
 - **Zooming** (`<Scroll>`, not lists): `maximumZoomScale` above `minimumZoomScale` makes the content zoomable; `zoomScale`
   zooms when it changes, `bouncesZoom`, `zoomable`, `centerContent` (content smaller than the viewport is centered);
   ref `zoomTo({ scale, x, y, animated })` (content point `x`, `y` in the middle); `onScroll` reports `zoomScale` and the zoomed
-  content size. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales (`viewForZoomingInScrollView:`), its
-  bounds the unzoomed content size, so the core's frames stay valid; texts and canvases are drawn again at the zoomed
-  resolution when a zoom ends. Android has no zooming scroll view: `ScrollBox` switches to its `ZScroll`, which scales the
+  content size. A first `zoomScale` is a zoom command, and the platforms zoom only a view their behavior item made
+  zoomable: a scroll view made after layout (culled until then, such as a pager's page) sends its behavior with its
+  creation, before the commands of that round. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
+  (`viewForZoomingInScrollView:`), its bounds the unzoomed content size, so the core's frames stay valid; when a zoom
+  ends, texts and canvases are drawn again at the zoomed resolution and inline images decoded again at their zoomed
+  size. A zoom command sets the scale and then the offset (in a `UIView` animation when animated), not `zoomToRect`:
+  along an axis where the zoomed content fits the viewport the offset rests at the start, where the zoom view's position
+  centers it, while `zoomToRect` pins it to the content's end less the viewport, which moved centered content off its
+  place by the margin again. UIKit reports the end of a zoom only after a pinch or its own zoom animation, so a zoom
+  command ends its zoom itself, once the scale is set or when its animation ends. Android has no zooming scroll view:
+  `ScrollBox` switches to its `ZScroll`, which scales the
   content around its top left and scrolls both ways itself (ScaleGestureDetector around the focal point, panning with any
   number of fingers, OverScroller flings, rubber bands past the edges and the zoom limits). Pinches start only after
   Android's minimum span (about 27 mm between the fingers). In a pager, as UIKit's nesting does: a `ZScroll` with

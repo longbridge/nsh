@@ -385,7 +385,7 @@ Shadows, rings and inset shadows combine into one `boxShadow` list, as in CSS. A
 | `rotate-<deg>`, `rotate-[<angle>]` | `rotate` |
 | `rotate-x-<deg>`, `rotate-y-<deg>`, `rotate-z-<deg>` | 3D rotation (in `transform`, after the translation, the rotation and the scale) |
 | `scale-<pct>`, `scale-x-<pct>`, `scale-y-<pct>`, `scale-[<factor>]` | `scale`: `scale-95` = 0.95, `-scale-x-100` mirrors |
-| `skew-<deg>`, `skew-x-<deg>`, `skew-y-<deg>` | skew, in `transform` (not on Android) |
+| `skew-<deg>`, `skew-x-<deg>`, `skew-y-<deg>` | skew, in `transform` (on Android, from Android 10) |
 | `perspective-dramatic` (100), `-near` (300), `-normal` (500), `-midrange` (800), `-distant` (1200), `perspective-[<length>]`, `perspective-none` | depth for the 3D rotations of the element's children, seen from its center (CSS's `perspective`: `<View class="perspective-near"><View class="rotate-y-45" /></View>`) |
 | `origin-center`, `-top`, `-top-right`, `-right`, `-bottom-right`, `-bottom`, `-bottom-left`, `-left`, `-top-left`, `origin-[<value>]` | `transformOrigin` |
 | `backface-hidden`, `backface-visible` | `backfaceVisibility` |
@@ -414,6 +414,7 @@ Transitions run on the UI thread when a value changes, including when a variant 
 | Class | Sets |
 |---|---|
 | `pointer-events-none`, `pointer-events-auto` | `pointerEvents: "none"` / `"auto"`: whether the view is a target for touches and the pointer, inherited as in CSS: inside a `pointer-events-none` view, a `pointer-events-auto` one is a target again |
+| `pointer-events-box-none` | `pointerEvents: "box-none"` (NSH extension, not inherited): skips the view itself while keeping its children as targets |
 | `cursor-<name>`, `cursor-[<name>]` | `cursor`: `cursor-pointer`, `cursor-grab`, `cursor-not-allowed`, ... (every CSS cursor keyword) |
 | `select-none`, `select-text`, `select-auto` | text selection (see Typography) |
 

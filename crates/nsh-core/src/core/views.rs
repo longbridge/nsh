@@ -52,10 +52,12 @@ pub(super) enum Patch {
         id: NodeId,
         style: StyleRefinement,
     },
-    /// A region's new elements.
+    /// A region's new elements; for a `when` or a `catch_error`, the
+    /// branch they are of.
     Region {
         region: u32,
         elements: Vec<RegionElement>,
+        branch: Option<bool>,
     },
     /// Materialized rows of an `each` replacing their placeholders in place.
     Placeholders {
@@ -135,6 +137,9 @@ pub(super) struct RegionState {
     /// The slot whose fill it is part of, in content of the nested
     /// component `parent`.
     fill: Option<&'static str>,
+    /// The branch of a `when` or a `catch_error` its elements are of, as
+    /// applied.
+    branch: Option<bool>,
 }
 
 impl RegionState {
@@ -427,6 +432,7 @@ impl<M: TextEngine> Core<M> {
                     .filling
                     .filter(|&(nested, _)| nested == parent)
                     .map(|(_, name)| name),
+                branch: None,
             },
         );
         // Lazy only where culling makes the rows as they come near: a
@@ -447,10 +453,11 @@ impl<M: TextEngine> Core<M> {
         });
         let patches = self.components.patches.clone();
         region.bind(
-            Rc::new(move |elements| {
+            Rc::new(move |elements, branch| {
                 patches.borrow_mut().push(Patch::Region {
                     region: id,
                     elements,
+                    branch,
                 });
             }),
             replace,
@@ -607,7 +614,11 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         match patch {
-            Patch::Region { region, elements } => self.reconcile_region(region, elements),
+            Patch::Region {
+                region,
+                elements,
+                branch,
+            } => self.reconcile_region(region, elements, branch),
             Patch::Placeholders {
                 region,
                 replacements,
@@ -751,8 +762,10 @@ impl<M: TextEngine> Core<M> {
                 let old_style = std::mem::replace(&mut node.style, style.clone());
                 let old_classes = node.classes.clone();
                 let class = node.attrs.class.clone();
+                self.restyling_bound = true;
                 let classes =
                     self.apply_el_styles(id, &style, &old_style, old_classes, class.as_ref(), user);
+                self.restyling_bound = false;
                 if let Some(node) = self
                     .components
                     .instances
@@ -768,8 +781,16 @@ impl<M: TextEngine> Core<M> {
     /// Region `region`'s new elements, matched with the old ones as an
     /// element's children are (kept rows stay as they are; each element is
     /// applied under its owner), then put in place among the parent's other
-    /// children, before the region's anchor.
-    fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>) {
+    /// children, before the region's anchor. `branch`: the branch of a
+    /// `when` or a `catch_error` they are of; another than the one shown is
+    /// a flip, across which a view showing with a shared element key is not
+    /// taken over ([`Self::match_child`]).
+    fn reconcile_region(
+        &mut self,
+        region: u32,
+        elements: Vec<RegionElement>,
+        branch: Option<bool>,
+    ) {
         let Some(state) = self.components.regions.remove(&region) else {
             return;
         };
@@ -792,7 +813,7 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .zip(&state.children)
             .take_while(|(element, previous)| {
-                matches!(element, RegionElement::Kept(key) if previous.key.as_ref() == Some(key))
+                matches!(element, RegionElement::Kept { key, .. } if previous.key.as_ref() == Some(key))
             })
             .count();
         let mut children = state.children;
@@ -807,17 +828,33 @@ impl<M: TextEngine> Core<M> {
                 .filter(RegionElement::applies)
                 .map(|element| match element {
                     RegionElement::Made { owner, element } => NewChild::Made(Some(owner), *element),
-                    RegionElement::Kept(key) => NewChild::Kept(key),
+                    RegionElement::Kept { key, .. } => NewChild::Kept(key),
                 })
                 .collect();
-            if stay == 0 {
+            // A `when` (or a `catch_error`) flipping, while a shared
+            // element's move can have an end: some view shows with a key,
+            // or one was taken out in this commit. The old end may already
+            // be gone when the flip is matched (a card in another region
+            // released first, as a list's card opens as a detail); its new
+            // end, made anew, still pairs with it, so it must take over no
+            // other view either. Otherwise no old view carries a key and a
+            // new keyed one has nothing to move from: they all match as
+            // before.
+            let flip = branch.is_some()
+                && state.branch.is_some()
+                && branch != state.branch
+                && self.has_shared_ends();
+            let flipping = std::mem::replace(&mut self.components.flipping, flip);
+            let matched = if stay == 0 {
                 self.match_children(parent, children, new, host, &mut inst)
             } else {
                 let old = children.split_off(stay);
                 let (rest, placeholder) = self.match_children(parent, old, new, host, &mut inst);
                 children.extend(rest);
                 (children, placeholder.map(|at| at + stay))
-            }
+            };
+            self.components.flipping = flipping;
+            matched
         };
         #[cfg(test)]
         {
@@ -845,7 +882,8 @@ impl<M: TextEngine> Core<M> {
         // regions, the JS children, what fills a slot.
         self.set_region_anchors(&out, &inst, state.anchor);
         if let Some(at) = placeholder {
-            inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, state.anchor));
+            let at_place = place(self.anchor_after(&out[at + 1..], &inst, state.anchor));
+            self.place_children(&mut out, at, &mut inst, at_place);
         }
         self.place_filled(&mut out, &mut inst, state.anchor, place);
         // In place: from the last, each before the next, from the anchor.
@@ -875,6 +913,7 @@ impl<M: TextEngine> Core<M> {
                 parent_offset: state.parent_offset,
                 placeholder_index: None,
                 fill: state.fill,
+                branch,
             },
         );
         // Part of what fills a nested component's slot: it goes where the
@@ -1104,7 +1143,8 @@ impl<M: TextEngine> Core<M> {
             };
             self.set_region_anchors(&out, &inst, tail_anchor);
             if let Some(at) = placeholder_at {
-                inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
+                let at_place = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
+                self.place_children(&mut out, at, &mut inst, at_place);
             }
             self.place_filled(&mut out, &mut inst, tail_anchor, place);
             let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
@@ -1340,19 +1380,21 @@ pub(super) fn region_placeholder(region: u32) -> Expanded {
 /// nothing and release them all, and the later run would make every node
 /// again (a scroll view in a `dynamic` read twice in one turn went back to
 /// its start, #6188). One that still holds something applicable (an
-/// `each` row made then and kept by the later run) is applied as before.
+/// `each` row made then and kept by the later run) is applied as before;
+/// rows it made or kept that a later run dropped are not.
 fn superseded_region_patches(patches: &[Patch]) -> rustc_hash::FxHashSet<usize> {
     let mut later = rustc_hash::FxHashSet::default();
     let mut skip = rustc_hash::FxHashSet::default();
     for (i, patch) in patches.iter().enumerate().rev() {
-        let Patch::Region { region, elements } = patch else {
+        let Patch::Region {
+            region, elements, ..
+        } = patch
+        else {
             continue;
         };
         if !later.insert(*region)
             && !elements.is_empty()
-            && elements
-                .iter()
-                .all(|element| matches!(element, RegionElement::Made { .. }) && !element.applies())
+            && elements.iter().all(|element| !element.applies())
         {
             skip.insert(i);
         }

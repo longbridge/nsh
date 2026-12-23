@@ -28,7 +28,7 @@ use nsh_core::{
     Bounds, EdgeInsets, EventMask, Filter, NodeId, PointerEvents, Points, TransformKind, ViewKind,
     ViewProps, ViewStyle,
     animation::AnimValues,
-    geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
+    geometry::{AbsoluteLength, DefiniteLength, Point, REM_SIZE, point, size},
 };
 use rustc_hash::FxHashMap;
 
@@ -291,19 +291,29 @@ impl ViewState {
                 -m,
                 -m,
                 self.frame.size.width.0 + 2.0 * m,
-                // Underlines moved below the descenders reach under it.
+                // Underlines below the line's descent reach under it.
                 self.frame.size.height.0 + 2.0 * m + crate::text::underline_overflow(self),
             ),
         );
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// True if GTK's own widget overflow clip (`gtk::Overflow::Hidden`)
@@ -596,7 +606,40 @@ fn surface_scale(widget: &impl IsA<gtk::Widget>) -> f32 {
     widget
         .native()
         .and_then(|n| n.surface())
-        .map_or(widget.scale_factor() as f64, |s| s.scale()) as f32
+        .map_or_else(|| widget.scale_factor() as f64, |s| s.scale()) as f32
+}
+
+thread_local! {
+    /// The surface scale of the view whose snapshot or allocation is
+    /// running, which its child views (on the same surface) reuse instead
+    /// of each walking up to their native again: that walk is O(depth) a
+    /// view, and was about a quarter of NSH's own snapshot time (T-15722).
+    static SCALE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// The scale of `widget`'s surface: the one its parent view is drawing or
+/// placing at, else looked up. A root looks it up, as a root of another
+/// window may be drawn while one window's views are.
+fn inherited_scale(widget: &NshView, root: bool) -> f32 {
+    match SCALE.get() {
+        Some(scale) if !root => scale,
+        _ => surface_scale(widget),
+    }
+}
+
+/// Keeps a scale for child views until dropped.
+struct ScaleScope(Option<f32>);
+
+impl ScaleScope {
+    fn enter(scale: f32) -> Self {
+        Self(SCALE.replace(Some(scale)))
+    }
+}
+
+impl Drop for ScaleScope {
+    fn drop(&mut self) {
+        SCALE.set(self.0);
+    }
 }
 
 /// How far text may paint outside its node's bounds (points): GSK bounds a
@@ -663,6 +706,13 @@ mod imp {
         /// Last integer size given to `size_allocate`, to detect direct GTK
         /// resizes that invalidate culled descendants.
         pub(crate) last_size: Cell<(i32, i32)>,
+        /// Scroll views in this subtree, including this view. Nested bars
+        /// follow a parent that scrolled without walking the other children.
+        pub(crate) scrolls: Cell<u32>,
+        /// Last `NshView` parent counted in `scrolls`, so `"parent"`
+        /// notifications keep ancestor counts in sync on attach, reparent and
+        /// detach.
+        pub(crate) tracked_parent: glib::WeakRef<super::NshView>,
         /// Cached screen-order children for `AccessibleImpl` traversal.
         pub(crate) reading_order: RefCell<Option<ReadingOrderCache>>,
     }
@@ -676,6 +726,8 @@ mod imp {
                 reader_focus: Default::default(),
                 culled_descendants: RefCell::new(Vec::new()),
                 last_size: Cell::new((0, 0)),
+                scrolls: Cell::new(0),
+                tracked_parent: glib::WeakRef::new(),
                 reading_order: RefCell::new(None),
             }
         }
@@ -810,7 +862,7 @@ mod imp {
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
             if !clip {
-                // Underlines moved below the descenders may reach under it.
+                // Underlines below the line's descent may reach under it.
                 let below = crate::text::underline_overflow(&state);
                 snapshot.push_clip(&graphene::Rect::new(
                     0.0,
@@ -821,9 +873,10 @@ mod imp {
             }
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
+            crate::decor::draw_text_background(snapshot, &state);
             crate::text::draw(snapshot, &state);
             // The surface's own scale, fractional ones included.
-            let scale = surface_scale(&*obj) as f64;
+            let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);
             if state.canvas.is_some() {
                 crate::canvas::draw(snapshot, &obj, &state, scale);
@@ -868,17 +921,31 @@ mod imp {
             } else {
                 set_clip_current(None)
             };
+            // A shared element's move scales its children
+            // ([`ViewState::content_scale`]), over their places.
+            let scale = state.content_scale();
             drop(state);
+            if let Some((k, at)) = scale {
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(at.x.0, at.y.0));
+                snapshot.scale(k, k);
+            }
             // An effect's children are its shader's content.
             if !effect || !crate::shader::draw_effect(snapshot, &obj) {
+                // Scaled, the children are not culled against the clip,
+                // which is in unscaled coordinates (as for a zoom).
+                let _unclipped = scale.is_some().then(|| set_clip_current(None));
                 obj.snapshot_children(snapshot);
+            }
+            if scale.is_some() {
+                snapshot.restore();
             }
             drop(clip_guard);
             let state = self.state.borrow();
             // What a picture of what is behind a view leaves out (above it).
             let above = crate::shader::past();
             if !above {
-                crate::scroll::draw_indicator(snapshot, &state);
+                crate::scroll::draw_indicator(snapshot, &obj, &state);
             }
             if let (Some(piecewise), Some(inner)) = (&piecewise, &inner) {
                 if let Some(node) = inner.clone().to_node() {
@@ -913,6 +980,7 @@ mod imp {
         fn notify(&self, pspec: &glib::ParamSpec) {
             if pspec.name() == "parent" {
                 bump_reading_order_epoch();
+                self.obj().sync_parent_scrolls();
             }
             self.parent_notify(pspec);
         }
@@ -980,7 +1048,8 @@ mod imp {
             .then_some(state.frame.size.width.0);
             let natives: Vec<Native> = state.natives.clone();
             drop(state);
-            let scale = surface_scale(&*self.obj());
+            let scale = inherited_scale(&self.obj(), self.resized.borrow().is_some());
+            let _inherit = ScaleScope::enter(scale);
             let mut child = self.obj().first_child();
             while let Some(widget) = child {
                 child = widget.next_sibling();
@@ -1050,6 +1119,7 @@ mod imp {
                 crate::window::root_drawing(&self.obj());
             }
             let started = (root && crate::fps::measuring()).then(nsh_core::time::Instant::now);
+            let _inherit = ScaleScope::enter(inherited_scale(&self.obj(), root));
             self.draw(snapshot);
             if let Some(started) = started {
                 crate::fps::snapshotted(started.elapsed());
@@ -1087,6 +1157,7 @@ impl NshView {
             .with_borrow_mut(|spare| spare.views.pop())
             .unwrap_or_else(Self::blank);
         *view.imp().state.borrow_mut() = ViewState::new(id, kind);
+        view.imp().scrolls.set(u32::from(kind == ViewKind::Scroll));
         view.sync_overflow();
         view
     }
@@ -1438,6 +1509,123 @@ impl NshView {
         self.parent().and_then(|p| p.downcast::<NshView>().ok())
     }
 
+    fn sync_parent_scrolls(&self) {
+        let new_parent = self.parent_view();
+        let old_parent = self.imp().tracked_parent.upgrade();
+        if old_parent == new_parent {
+            return;
+        }
+        let count = self.imp().scrolls.get();
+        if let Some(old) = old_parent {
+            old.track_scrolls(count, false);
+        }
+        if let Some(new) = &new_parent {
+            new.track_scrolls(count, true);
+        }
+        self.imp().tracked_parent.set(new_parent.as_ref());
+    }
+
+    fn track_scrolls(&self, count: u32, attached: bool) {
+        if count == 0 {
+            return;
+        }
+        let mut cur = Some(self.clone());
+        while let Some(view) = cur {
+            let scrolls = &view.imp().scrolls;
+            let current = scrolls.get();
+            debug_assert!(attached || current >= count);
+            scrolls.set(if attached {
+                current + count
+            } else {
+                current.saturating_sub(count)
+            });
+            cur = view.parent_view();
+        }
+    }
+
+    /// Scroll views in this subtree, including this view.
+    pub(crate) fn scroll_count(&self) -> u32 {
+        self.imp().scrolls.get()
+    }
+
+    /// The part of this view (its coordinates, an axis-aligned box) that
+    /// the views clipping around it leave in sight: where a scroll view
+    /// taller or wider than the scroll view it is in draws its indicator
+    /// ([`ScrollState::thumb_within`]), so its bar stays in view. Its own
+    /// bounds when nothing clips it.
+    ///
+    /// Computed from live `ViewState` transforms (matching `size_allocate`)
+    /// so it reflects the current scroll offset before GTK runs allocation.
+    pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
+        let frame_size = self.state().frame.size;
+        let full = Bounds::new(Point::default(), frame_size);
+        let (mut left, mut top) = (0.0f32, 0.0f32);
+        let (mut right, mut bottom) = (frame_size.width.0, frame_size.height.0);
+        // Maps `self`'s coordinates into `view`'s.
+        let mut to_ancestor = gsk::Transform::new();
+        let mut view = self.clone();
+        while let Some(parent) = view.parent_view() {
+            let local = child_to_parent(&parent, &view);
+            to_ancestor = local.transform(Some(&to_ancestor));
+            let clip = {
+                let p = parent.state();
+                p.clips().then_some(p.frame.size)
+            };
+            if let Some(clip) = clip {
+                let is_2d = matches!(
+                    to_ancestor.category(),
+                    gsk::TransformCategory::Identity
+                        | gsk::TransformCategory::_2dTranslate
+                        | gsk::TransformCategory::_2dAffine
+                        | gsk::TransformCategory::_2d
+                );
+                if is_2d {
+                    let Ok(inv) = to_ancestor.clone().invert() else {
+                        return full;
+                    };
+                    let r = inv.transform_bounds(&graphene::Rect::new(
+                        0.0,
+                        0.0,
+                        clip.width.0,
+                        clip.height.0,
+                    ));
+                    left = left.max(r.x());
+                    top = top.max(r.y());
+                    right = right.min(r.x() + r.width());
+                    bottom = bottom.min(r.y() + r.height());
+                } else {
+                    let mut min = (f32::MAX, f32::MAX);
+                    let mut max = (f32::MIN, f32::MIN);
+                    for (cx, cy) in [
+                        (0.0, 0.0),
+                        (clip.width.0, 0.0),
+                        (0.0, clip.height.0),
+                        (clip.width.0, clip.height.0),
+                    ] {
+                        let Some(p) = parent.compute_point(self, &graphene::Point::new(cx, cy))
+                        else {
+                            return full;
+                        };
+                        min = (min.0.min(p.x()), min.1.min(p.y()));
+                        max = (max.0.max(p.x()), max.1.max(p.y()));
+                    }
+                    left = left.max(min.0);
+                    top = top.max(min.1);
+                    right = right.min(max.0);
+                    bottom = bottom.min(max.1);
+                }
+            }
+            view = parent;
+        }
+        Bounds::new(
+            point(Points(left), Points(top)),
+            size(
+                Points((right - left).max(0.0)),
+                Points((bottom - top).max(0.0)),
+            ),
+        )
+    }
+
     /// Its child views, bottom to top.
     pub(crate) fn child_views(&self) -> Vec<NshView> {
         let mut out = Vec::new();
@@ -1492,6 +1680,55 @@ impl NshView {
     /// Calls `f` with the size GTK gives the view on every allocation.
     pub(crate) fn on_resize(&self, f: impl Fn(f32, f32) + 'static) {
         *self.imp().resized.borrow_mut() = Some(Box::new(f));
+    }
+}
+
+/// Live child-to-parent transform matching `size_allocate`, without
+/// depending on GTK having run allocation for the current scroll frame.
+fn child_to_parent(parent: &NshView, child: &NshView) -> gsk::Transform {
+    let ps = parent.state();
+    let zoom_place = ps.scroll.as_ref().and_then(|s| {
+        (s.zooms() || s.zoom != 1.0).then(|| {
+            let o = s.origin();
+            let room = s.centered(ps.frame.size);
+            (s.zoom, (o.x.0, o.y.0), (room.x.0, room.y.0))
+        })
+    });
+    let (sx, sy) = match &ps.scroll {
+        Some(s) if zoom_place.is_none() => {
+            let inset = s.behavior.content_inset.map(|v| v.0);
+            (s.x.0 - inset.left, s.y.0 - inset.top)
+        }
+        _ => (0.0, 0.0),
+    };
+    let mirror = (zoom_place.is_none() && ps.scroll.as_ref().is_some_and(|s| s.mirrored))
+        .then_some(ps.frame.size.width.0);
+    drop(ps);
+    let cs = child.state();
+    let f = cs.frame;
+    let (x, y, zoom) = match zoom_place {
+        Some((zoom, (ox, oy), (rx, ry))) => (
+            (f.origin.x.0 + cs.shift.0) * zoom - ox + rx,
+            (f.origin.y.0 + cs.shift.1) * zoom - oy + ry,
+            zoom,
+        ),
+        None => {
+            let mut x = f.origin.x.0 - sx + cs.shift.0;
+            if let Some(w) = mirror {
+                x = w - x - f.size.width.0;
+            }
+            (x, f.origin.y.0 - sy + cs.shift.1, 1.0)
+        }
+    };
+    let own = cs.transform();
+    drop(cs);
+    let mut t = gsk::Transform::new().translate(&graphene::Point::new(x, y));
+    if zoom != 1.0 {
+        t = t.scale(zoom, zoom);
+    }
+    match own {
+        Some(own) => t.transform(Some(&own)),
+        None => t,
     }
 }
 

@@ -167,7 +167,7 @@ pub(crate) fn has_listeners(host: crate::NodeId) -> bool {
     graph().data.listened.contains(&host)
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The graph entered on this thread ([`Runtime::enter`]).
     #[allow(
         clippy::missing_const_for_thread_local,
@@ -844,6 +844,23 @@ fn finish_signal_update(handle: Handle, value: Rc<dyn Any>) {
     }
 }
 
+/// Writes back the value [`Signal::update`] took out of its signal when the
+/// update returns, and when it unwinds: a panic in the update must not leave
+/// the signal empty for every later read. What the update changed before
+/// panicking stays and notifies.
+struct UpdateGuard<T: 'static> {
+    handle: Handle,
+    value: Option<Rc<T>>,
+}
+
+impl<T: 'static> Drop for UpdateGuard<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            finish_signal_update(self.handle, value);
+        }
+    }
+}
+
 impl<T: 'static> Signal<T> {
     /// The value (a clone), subscribing the running computation.
     #[track_caller]
@@ -893,15 +910,20 @@ impl<T: 'static> Signal<T> {
     #[track_caller]
     pub fn set(&self, value: T) {
         self.handle.expect("a signal");
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id, Some(std::panic::Location::caller()));
         write_signal(self.handle, value);
     }
 
     /// Writes `value`; false (and nothing written) once the signal's owner
     /// was disposed.
+    #[track_caller]
     pub fn try_set(&self, value: T) -> bool {
         if !self.handle.live() {
             return false;
         }
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id, Some(std::panic::Location::caller()));
         write_signal(self.handle, value)
     }
 
@@ -913,12 +935,19 @@ impl<T: 'static> Signal<T> {
     where
         T: Clone,
     {
+        #[cfg(debug_assertions)]
+        r::warn_write(Rust, self.handle.id, Some(std::panic::Location::caller()));
         let taken = take_signal_value(self.handle);
-        let mut shared = taken
+        let shared = taken
             .and_then(|v| v.downcast::<T>().ok())
             .expect("a signal holds its type");
-        f(Rc::make_mut(&mut shared));
-        finish_signal_update(self.handle, shared);
+        let mut update = UpdateGuard {
+            handle: self.handle,
+            value: Some(shared),
+        };
+        if let Some(value) = &mut update.value {
+            f(Rc::make_mut(value));
+        }
     }
 
     /// Its node.
@@ -1135,6 +1164,7 @@ impl<T: Clone + PartialEq + 'static> LinkedSignal<T> {
     }
 
     /// Sets the value until the function's sources change.
+    #[track_caller]
     pub fn set(&self, value: T) {
         let run = self.source.with_untracked(|(run, _)| *run);
         self.local.replace(Some((run, value)));
@@ -1142,6 +1172,7 @@ impl<T: Clone + PartialEq + 'static> LinkedSignal<T> {
     }
 
     /// Changes the value in place, until the function's sources change.
+    #[track_caller]
     pub fn update(&self, f: impl FnOnce(&mut T)) {
         let mut value = self.get_untracked();
         f(&mut value);
@@ -1152,12 +1183,13 @@ impl<T: Clone + PartialEq + 'static> LinkedSignal<T> {
 /// Runs `f` now and again whenever what it read changes, after the
 /// bindings of the change are updated (TS: `effect(fn)`). Owned by the
 /// current owner.
+#[track_caller]
 pub fn effect(f: impl Fn() + 'static) {
     let func: Func = Rc::new(move |_| {
         f();
         None
     });
-    make_effect(Kind::UserEffect, func);
+    make_effect(Kind::UserEffect, func, Some(std::panic::Location::caller()));
 }
 
 /// A binding: runs `f` now and again whenever what it read changes, before
@@ -1167,12 +1199,12 @@ pub(crate) fn render_effect(f: impl Fn() + 'static) {
         f();
         None
     });
-    make_effect(Kind::Effect, func);
+    make_effect(Kind::Effect, func, None);
 }
 
 #[inline(never)]
-fn make_effect(kind: Kind, func: Func) {
-    r::effect(Rust, kind, func, None);
+fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<'static>>) {
+    r::effect_at(Rust, kind, func, None, at);
 }
 
 /// Runs `f` before the current owner runs again or is disposed (TS:

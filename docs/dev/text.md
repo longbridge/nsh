@@ -108,8 +108,9 @@
   Taffy's fallback for a box without a baseline: texts of different sizes in a row then sit off each other's baseline
   by the difference of what is below their baselines. Only a text
   aligned by baseline is asked (`layout_tree::Aligned`, from its `align-self` or its container's `align-items`), and
-  only when it is laid out, not measured (Taffy's baseline pass lays its items out); a text measured by an estimate has
-  none.
+  only when it is laid out, not measured (Taffy's baseline pass lays its items out); a deferred single-style text
+  estimates its baseline from a cached one-character sample in `MeasureCache::lines` and still verifies its real
+  baseline once materialized.
 - CoreText (macOS and iOS) measures a text by typesetting it in a box as wide as the constraint and reading CoreText's
   suggested size from that frame's lines (`Prepared::frame_size`). Laying it out in a box that frame holds (as wide,
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
@@ -221,7 +222,9 @@
   (`TextView::in_selectable_view`). Resigning first responder clears, so a surface shows one selection. Android
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
-  as an end moves) and a floating `ActionMode` (Copy, Select all, Share).
+  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). The box around the highlight places that
+  toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
+  each frame, so scrolling and layout report it again.
 - **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
   view's selection is in (`{ key, offset }`). Backends report each end as its text's node and the offset in it
   (`SelectionModel::ends`, `selection::end_fields`) and keep the rows of the ends rendered (`KeptRows`). The engine
@@ -308,10 +311,13 @@
   box (the line then as tall as its shifted boxes reach, as CSS's line box), and moves its background with it. Android
   gives the run a `TextLayouts.Shift` span: `TextPaint.baselineShift` moves the glyphs, and as the last
   `LineHeightSpan` of the paragraph it grows each line it is on to hold the run's font where it moved it; `TextBox`
-  moves its background and decorations. Pango (Linux), DirectWrite (Windows), GPUI and the terminal draw shifted runs
-  on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote references and
-  `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub` from the app's
-  part classes.
+  moves its background and decorations. DirectWrite (Windows) shifts each run's baseline in `WinLayout`, splits runs
+  across differing shifts (keeping default shaping without `SetTypography`, so kerning stays identical across
+  paragraphs), grows the line by the shifted font's extent (without shifting half-leading on fixed `lineHeight`), and
+  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux), GPUI and the terminal draw
+  shifted runs on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote
+  references and `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub`
+  from the app's part classes.
 - **Hidden spans**: `visibility: "hidden"` on a nested `<Text>` (`.invisible()`) marks its runs, and those of the
   spans inside it, `ResolvedTextStyle::hidden`. The core resolves them in `collect_text`: their characters stay in the
   text and lay out as visible ones (`hidden` is not part of `layout_eq`, so toggling it draws again without measuring,

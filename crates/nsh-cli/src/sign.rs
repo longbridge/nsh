@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use nsh_package::{
     App, Certificate, Contents, PublicKey, Revocations, SecretKey, TrustStore, build, certify,
-    revoke, verify_signature,
+    identity, revoke, verify_signature,
 };
 
 fn read_secret(path: &Path) -> anyhow::Result<SecretKey> {
@@ -215,6 +215,7 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
     let linked = crate::requires::linked(&nsh_bundler::app_dir::app_dir_of(&entry))?;
     let needs = crate::requires::needs(built.native_use.as_ref(), &linked);
     needs.warn();
+    crate::nshm_api::check_requires(built.native_use.as_ref(), &linked, &needs.requires)?;
     let mut assets = Vec::with_capacity(built.assets.len());
     for asset in &built.assets {
         let bytes = fs::read(&asset.source).with_context(|| format!("read {}", asset.path))?;
@@ -409,11 +410,12 @@ pub(crate) fn verify(
         let header = verify_signature(&bytes)?;
         let app = header.app();
         println!(
-            "signature valid: {}{} {} (build {}), for runtime {} or newer; the certificate was not checked (pass --root)",
+            "signature valid: {}{} {} (build {}), sha256 {}, for runtime {} or newer; the certificate was not checked (pass --root)",
             app.id,
             header.extension().map(extension_text).unwrap_or_default(),
             app.version,
             app.build,
+            identity(&bytes)?,
             header.min_runtime()
         );
         return Ok(());

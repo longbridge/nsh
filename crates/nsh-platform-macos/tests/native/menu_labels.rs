@@ -16,8 +16,8 @@ use nsh_platform_macos as platform;
 use platform::{
     objc2::{MainThreadMarker, MainThreadOnly, sel},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSMenu, NSView, NSWindow,
-        NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEventModifierFlags, NSMenu, NSView,
+        NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -68,7 +68,7 @@ fn OtherMenus() -> impl IntoElement {
     view().flex_1()
 }
 
-fn shows(view: &NSView, text: &str) -> bool {
+pub(super) fn shows(view: &NSView, text: &str) -> bool {
     view.accessibilityValue()
         .and_then(
             |value: platform::objc2::rc::Retained<platform::objc2::runtime::AnyObject>| {
@@ -76,7 +76,13 @@ fn shows(view: &NSView, text: &str) -> bool {
             },
         )
         .is_some_and(|value| value.to_string() == text)
-        || view.subviews().iter().any(|child| shows(&child, text))
+        // Plain text can be layer-backed and absent from `subviews()`.
+        || view
+            .accessibilityChildren()
+            .iter()
+            .flat_map(|children| children.iter())
+            .filter_map(|child| child.downcast::<NSView>().ok())
+            .any(|child| shows(&child, text))
 }
 
 /// The title of the item of `menu`'s submenus whose action is `action`.
@@ -87,6 +93,27 @@ fn title_of(menu: &NSMenu, action: platform::objc2::runtime::Sel) -> Option<Stri
         }
         item.submenu().and_then(|sub| title_of(&sub, action))
     })
+}
+
+/// The key equivalent and its modifiers of the item of `menu`'s submenus
+/// whose action is `action`.
+fn key_of(
+    menu: &NSMenu,
+    action: platform::objc2::runtime::Sel,
+) -> Option<(String, NSEventModifierFlags)> {
+    menu.itemArray().iter().find_map(|item| {
+        if item.action() == Some(action) {
+            return Some((
+                item.keyEquivalent().to_string(),
+                item.keyEquivalentModifierMask(),
+            ));
+        }
+        item.submenu().and_then(|sub| key_of(&sub, action))
+    })
+}
+
+fn command() -> NSEventModifierFlags {
+    NSEventModifierFlags::Command
 }
 
 fn titles(mtm: MainThreadMarker) -> (Option<String>, Option<String>) {
@@ -136,6 +163,23 @@ pub(super) fn run() {
     until("the app's menu", || {
         titles(mtm) == (Some("Copy".into()), Some("Paste".into()))
     });
+    // The items NSH adds (the app menu's Quit, the Window menu) list and
+    // answer their standard keys, as the app's own role items do (#6446).
+    let menu = app.mainMenu().expect("the app's menu bar");
+    assert_eq!(key_of(&menu, sel!(copy:)), Some(("c".into(), command())));
+    assert_eq!(key_of(&menu, sel!(paste:)), Some(("v".into(), command())));
+    assert_eq!(
+        key_of(&menu, sel!(terminate:)),
+        Some(("q".into(), command()))
+    );
+    assert_eq!(
+        key_of(&menu, sel!(performClose:)),
+        Some(("w".into(), command()))
+    );
+    assert_eq!(
+        key_of(&menu, sel!(performMiniaturize:)),
+        Some(("m".into(), command()))
+    );
     // The app menu holds the Services menu AppKit fills, as every AppKit
     // app's does.
     let services = app.servicesMenu().expect("the app's Services menu");

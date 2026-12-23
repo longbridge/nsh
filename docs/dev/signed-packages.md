@@ -15,7 +15,13 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   (package, certificate, revocation list), so one can never pass for another.
 - **Package** (`.nshpkg`, format in `nsh-package/src/lib.rs`): a JSON header (app id / name / version / build,
   declared capabilities, bytecode version, minimum runtime, signing time, the certificate, a file table with SHA-256s)
-  then the files (source, bytecode, source map, assets), then the release key's signature over everything before it.
+  then the files (source, bytecode, source map, assets), then the release key's signature. The signature and the
+  package's identity (`VerifiedPackage::sha256`, receipts, revocation; `nsh_package::identity`) cover its content,
+  not how it is stored: format 2 may store the files' bytes compressed (zstd) as a transport encoding, and the
+  signature and identity are those of the raw encoding, so a compressed package and its raw form verify alike, are
+  revoked alike and share their extracted assets. `nsh_package::compress` / `decompress` convert a package either way
+  without signing it again. `build` writes format 2, compressed, unless the minimum runtime predates format 2: then
+  format 1 (raw), which every runtime reads; runtimes read both.
   The source is always included; the bytecode is only used when its version is the runtime's `BYTECODE_VERSION`.
   `nsh publish` compiles it with `nsh_js::Strip::Source`: the line tables stay (about +20% bytecode), so stacks read
   `bundle.js:L:C` and the package's map (or `nsh symbolicate` with the map kept out of it, `--source-map file`) maps
@@ -38,18 +44,27 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   specifiers the bundle imports (`NativeUse`, all chunks) to the Rust nshm the app links that registers them (its
   `module` or a path under it): those of `nsh.lock`, at the locked version, and those the app's crates link through
   their `Cargo.toml` alone, at the version their set records (`requires::linked`, from the crate each set of the
-  describe program's output carries, as a host reports it), or at most the prebuilt runner's for an nshm that
-  runner serves (`runtime_nshm::runner_links`, `nsh-icon`); an extension uses its host app's, both kinds
+  describe program's output carries, as a host reports it); an extension uses its host app's, both kinds
   (`requires::linked` of the `--app` directory), and without it `nsh publish` warns when the extension imports modules
   other than NSH's. Optional when the bundle reaches the
   nshm only through a literal `import()` (`NativeUse::static_imports` does not have it): that rejects where the nshm
   is not linked, while a static import, in any chunk, fails the load. NSH's own nshm (`rust_app::OWN_NSHM`) are never in `requires`: their version is
   the runtime's, which `minRuntime` and its lowering cover. `parts` is
   `native_features::imported_parts`: the `HOST_PARTS` whose gates the bundle links by named imports (`nsh/base`'s parts
-  one by one) and `extra-<module>` for the `nsh-extra` exports it imports (`runtime_nshm::EXTRA_EXPORTS`), never a
+  one by one) and `extra-<module>` for the `nsh-extra` exports it imports (`native_features::EXTRA_EXPORTS`), never a
   global (a missing global fails the call, not the load). Only what the imports tell is listed, as listing more would
   refuse hosts that run the package: a computed `import()`, or `nsh/base` or `nsh-extra` taken whole, adds nothing and
   `nsh publish` warns (`Needs::uncovered`).
+- **Checking them against API records** (`nsh-cli` `nshm_api.rs`): an nshm that ships an API record
+  (`nsh compat record`, docs/dev/compatibility.md "Rust nshm") says which version first offered each name. The bundle's
+  `NativeUse` also tells the props passed to each component and the members read off each export; each use is looked up in the
+  declarations the record ships, by the declaration generator's names, in the record of the copy the app builds against
+  (the locked install, a path nshm's directory, or the crate Cargo resolved). The types a use takes or returns count
+  whole, as does a class, so objects that escape through them are covered. `nsh publish` fails when a requirement is
+  below the newest of those versions and notes when it could be lower; it never lowers `requires` itself. `nsh check`
+  warns (`nsh-nshm-requirement`) when `nsh.json` accepts a lower version. Both warn of a Git nshm locked at a commit
+  other than its version's tag (`nsh-nshm-untagged`). Whatever cannot be told counts as every name, and an nshm without
+  a record changes nothing but a note.
 - **A host's profile** (`nsh_engine::host_profile`, `crates/nsh-engine/src/host_profile.rs`): built from the UI sets a
   host serves, so every platform that runs signed packages (not web) and every embedder gets it the same way. Linked
   nshm come from the crate each `#[native_module]` set records (`Registry::defining_crate`: package name and version
@@ -78,7 +93,8 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   their root), a platform signs the package again with the key production apps trust. Only the header's
   `certificate` and `createdAt` and the signature change: the header is rewritten as JSON, not through `Header`,
   which drops the fields this runtime does not know (dropping one `critical` names would lift its restriction on
-  runtimes that know it), the files' bytes are copied, and the minimum runtime stays the building CLI's (it may be
+  runtimes that know it), the files' bytes are copied as stored (a compressed package stays compressed), and the
+  minimum runtime stays the building CLI's (it may be
   newer than the re-signing one), as do `requires` and `parts`. The input must be intact (its own certificate's key
   signed it, the file table tiles the data, every hash matches); its certificate is not checked against a root. The new certificate must cover the
   app and the time, as for `build`. Signing again vouches for the package's bytecode, which is trusted input: a
@@ -113,7 +129,9 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   `NshTrust(stateDir)` / `addRoot` / `updateRevocations` / `openPackage(file) throws NshPackage.RefusedException`
   (any thread) and `NshView.runPackage(pkg)`; GPUI (Rust) `nsh_platform_gpui::verify_package` /
   `load_package` with `host_profile()` (off the main thread),
-  `AppView::run_package(&package)` (the package's assets become the view's asset base) and `accept_package`. A refused package throws; the running app stays. To try a package on a simulator / emulator: `nsh-ios-host --package <file> --root <root.pub>`, or
+  `AppView::run_package(&package)` (the package's assets become the view's asset base) and `accept_package`. Swift's
+  and Java's static `NshTrust.hostProfile` / `getHostProfile()` give the profile `openPackage` checks against as
+  JSON, for the service such an app fetches packages from. A refused package throws; the running app stays. To try a package on a simulator / emulator: `nsh-ios-host --package <file> --root <root.pub>`, or
   `DevActivity` with the `package` (path on the device) and `root` (base64) extras; their trust state persists in
   the temporary / cache directory, so older builds are refused there too.
 - **OTA updates of packaged apps' own code** (`nsh_engine::updates`, `docs/dev/updater.md` "OTA updates"): a packaged

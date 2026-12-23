@@ -665,14 +665,14 @@ final class Decor extends Drawable {
             else backdrop.draw(canvas);
             canvas.restore();
         }
-        if (Color.alpha(fill) > 0) {
+        if (Color.alpha(fill) > 0 && !clipText) {
             Paint p = paint();
             p.setStyle(Paint.Style.FILL);
             p.setColor(fill);
             if (rounded()) canvas.drawPath(shape(b, 0, path()), p);
             else canvas.drawRect(b, p);
         }
-        drawGradients(canvas, b);
+        if (!clipText) drawGradients(canvas, b);
         drawInsetShadows(canvas, b);
         if (!bordersAbove) drawBorders(canvas);
         drawOutline(canvas, b);
@@ -1235,6 +1235,41 @@ final class Decor extends Drawable {
      * Core Animation's layer border). */
     boolean bordersAbove;
 
+    /**
+     * `backgroundClip: "text"`: the fill and gradients are not drawn on the box but over the text's
+     * glyphs ({@link #drawClippedBackground}, from {@code TextBox.onDraw}).
+     */
+    boolean clipText;
+
+    /** Whether {@link #drawClippedBackground} has anything to paint into the glyphs. */
+    boolean clipsBackgroundToText() {
+        return clipText && (Color.alpha(fill) > 0 || gradients.length > 0);
+    }
+
+    private static Paint srcIn;
+
+    /**
+     * The fill and gradients over the box, kept only where the layer below already drew (the glyphs), in a layer of
+     * their own: they blend among themselves first, and glyphs reaching past the box are cleared there.
+     */
+    void drawClippedBackground(Canvas canvas) {
+        if (srcIn == null) {
+            srcIn = new Paint();
+            srcIn.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN));
+        }
+        Rect b = getBounds();
+        int saved = canvas.saveLayer(null, srcIn);
+        if (Color.alpha(fill) > 0) {
+            Paint p = paint();
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(fill);
+            if (rounded()) canvas.drawPath(shape(b, 0, path()), p);
+            else canvas.drawRect(b, p);
+        }
+        drawGradients(canvas, b);
+        canvas.restoreToCount(saved);
+    }
+
     void drawBorders(Canvas canvas) {
         if (!hasBorder()) return;
         Rect b = getBounds();
@@ -1260,6 +1295,23 @@ final class Decor extends Drawable {
             }
             p.setPathEffect(null);
             p.setStrokeCap(Paint.Cap.BUTT);
+            return;
+        }
+        // Square solid sides of one color are bands along the edges: filled as
+        // rectangles, which Skia draws as such. The ring below is a path it
+        // triangulates again on every frame: a list's rows with a bottom
+        // border (a separator) cost one each.
+        if (!rounded() && borderStyle == 0 && bandsFit(b)) {
+            int color = 0;
+            for (int i = 0; i < 4; i++) if (borderWidths[i] > 0) color = borderColors[i];
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(color);
+            float t = borderWidths[0], r = borderWidths[1], bo = borderWidths[2], l = borderWidths[3];
+            // Opaque bands overlap at the corners, so no antialiased seam shows where they meet.
+            if (t > 0) canvas.drawRect(b.left, b.top, b.right, b.top + t, p);
+            if (bo > 0) canvas.drawRect(b.left, b.bottom - bo, b.right, b.bottom, p);
+            if (l > 0) canvas.drawRect(b.left, b.top, b.left + l, b.bottom, p);
+            if (r > 0) canvas.drawRect(b.right - r, b.top, b.right, b.bottom, p);
             return;
         }
         // Sides differ: fill the ring between the outer and inner edges, each
@@ -1316,6 +1368,23 @@ final class Decor extends Drawable {
             }
             if (clip != null) canvas.restore();
         }
+    }
+
+    /**
+     * Whether the sides with a width all have one color and fit in {@code b} without meeting: their bands
+     * then cover the ring exactly, with no join between colors to cut diagonally. Bands of a translucent
+     * color would show where they overlap, so it takes one side.
+     */
+    private boolean bandsFit(Rect b) {
+        int color = 0, sides = 0;
+        for (int i = 0; i < 4; i++) {
+            if (borderWidths[i] <= 0) continue;
+            if (sides > 0 && borderColors[i] != color) return false;
+            color = borderColors[i];
+            sides++;
+        }
+        if (sides == 0 || sides > 1 && Color.alpha(color) != 255) return false;
+        return borderWidths[0] + borderWidths[2] <= b.height() && borderWidths[1] + borderWidths[3] <= b.width();
     }
 
     private float[] partIn;
@@ -1440,16 +1509,20 @@ final class Decor extends Drawable {
     float originX = 0.5f, originY = 0.5f;
     boolean originXFraction = true, originYFraction = true;
     boolean backfaceHidden;
+    /** {@link Skew#of}, and the view it is of. */
+    float skew;
+    View skewed;
 
     /** Sets the pivot of `view`'s transform to the origin (after a resize too). */
     void applyPivot(View view) {
         boolean center = originXFraction && originYFraction && originX == 0.5f && originY == 0.5f;
         if (center) {
             if (Build.VERSION.SDK_INT >= 28 && view.isPivotSet()) view.resetPivot();
-            return;
+        } else {
+            view.setPivotX(originXFraction ? originX * view.getWidth() : originX);
+            view.setPivotY(originYFraction ? originY * view.getHeight() : originY);
         }
-        view.setPivotX(originXFraction ? originX * view.getWidth() : originX);
-        view.setPivotY(originYFraction ? originY * view.getHeight() : originY);
+        Skew.moved(view);
     }
 
     /** `visibility: hidden`. */

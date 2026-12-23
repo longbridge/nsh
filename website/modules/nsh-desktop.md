@@ -214,6 +214,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Look | `transparent` | Its background is transparent: the app's views are all it shows. |
 | | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11 22H2's Mica and Acrylic); on earlier Windows and on Linux, the window keeps its own background. |
 | | `shadow` | The system's shadow around it. |
+| | `capture` | It shows in screen captures and recordings (`true`, the default). `false` leaves it out of screenshots, recordings and screen sharing, for a HUD or a window with private content: macOS's `NSWindowSharingNone`, Windows 10 2004 and later's `WDA_EXCLUDEFROMCAPTURE`. Elsewhere, and on earlier Windows, the window still shows in captures. On macOS 27.2, once a window has been set back to `true`, a later `false` may not take effect: open a window that must stay private with `capture: false`. |
 | Taskbar | `progress` | `{ value?, state? }` or `null`: progress on its taskbar button or the Dock's icon; `value` from 0 to 1, `state` `"normal"`, `"indeterminate"`, `"paused"` or `"error"`. |
 
 For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in
@@ -615,7 +616,7 @@ Application.on("openFiles", ({ paths }) => {
 | --- | --- |
 | `name` | What the system calls the kind of file (`"Video"`). Required. |
 | `extensions` | The extensions, without the dot (`["mp4", "mov"]`). |
-| `mimeTypes` | The MIME types (`["video/mp4"]`): Linux lists the app for them, and Android lists it in the share sheet (wildcards such as `image/*` work there). |
+| `mimeTypes` | The MIME types (`["video/mp4"]`): Linux lists the app for them, and Android lists it in the share sheet and Open with (wildcards such as `image/*` work there). |
 | `contentTypes` | Uniform Type Identifiers (`["public.movie"]`): iOS lists the app for them. |
 | `role` | `"viewer"` (the default) or `"editor"`. |
 
@@ -629,12 +630,12 @@ NSH takes opened files only for an app that declares file types.
 | iOS, Mac Catalyst | `CFBundleDocumentTypes` in `Info.plist` (by `contentTypes`); the system hands the app a copy of the file |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.fileTypeAssociation`). A second launch with files hands them to the running app |
 | Linux | `MimeType` of the desktop entry, with `Exec … %U`; the app runs once and a second launch hands its files to the running app |
-| Android | The share sheet: `SEND` and `SEND_MULTIPLE` intent filters for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared stream into the app's cache and hands the app the copy's path |
+| Android | The share sheet and Open with (a file manager, a mail app's attachments, Downloads): `SEND` and `SEND_MULTIPLE` intent filters and a `VIEW` filter of `content:` URIs for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared or opened stream into the app's cache and hands the app the copy's path |
 | Web | Not declared; `fileTypes` is left out of its packages |
 
-On Android the app receives the files other apps share to it (Share, Send to), when a type names `mimeTypes`: only
-`content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per share), and a running app
-keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
+On Android the app receives the files other apps share to it (Share, Send to) or open with it (Open with), when a type
+names `mimeTypes`: only `content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per
+share), and a running app keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
 NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
@@ -682,19 +683,76 @@ Application.on("openText", ({ text, subject }) => compose(text, subject));
 Rust code awaits `next_open_text()` of `nsh_core::prelude`, whose `SharedText` has `text` and `subject`. The text is
 another app's input: keep it as text, never as markup or a command.
 
-### Local files
+### FileDialog
 
-`openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
-manager (Finder, File Explorer, the desktop's file manager), `moveToTrash(path)` moves it to the trash (the Recycle Bin
-on Windows), and `pickSavePath(options)` shows the system's save dialog and resolves with the absolute path the user
-chose, or `null` when they cancelled. They are imported from `nsh/desktop`; Rust code awaits `open_path`,
-`reveal_path`, `move_to_trash` and `pick_save_path` of `nsh_core::prelude`, which they call.
+`FileDialog` shows the desktop's native open and save file and folder dialogs (`NSOpenPanel` / `NSSavePanel` on macOS,
+`IFileOpenDialog` / `IFileSaveDialog` on Windows, `GtkFileDialog` / XDG FileChooser portal on Linux) and resolves with
+the local absolute path(s) the user chose. Nothing is read or created by the dialog itself; use `fs/promises` on the
+returned path(s). Rust code uses `file_dialog()` (`nsh_core::prelude::FileDialog`).
+
+```ts
+const FileDialog: {
+  openFile(options?: OpenFileOptions): Promise<string | null>;
+  openFiles(options?: OpenFileOptions): Promise<string[]>;
+  openFolder(options?: OpenFolderOptions): Promise<string | null>;
+  openFolders(options?: OpenFolderOptions): Promise<string[]>;
+  saveFile(options?: SaveFileOptions): Promise<string | null>;
+};
+
+interface FileFilter {
+  name: string;
+  extensions: string[];
+}
+
+interface OpenFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  filters?: FileFilter[];
+}
+
+interface OpenFolderOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+}
+
+interface SaveFileOptions {
+  title?: string;
+  buttonLabel?: string;
+  directory?: string;
+  fileName?: string;
+  filters?: FileFilter[];
+}
+```
+
+Single-selection dialogs (`openFile`, `openFolder`, `saveFile`) resolve with `null` when the user cancels;
+multi-selection dialogs (`openFiles`, `openFolders`) resolve with `[]`.
+
+For the rest of the run, `fs/promises` automatically receives minimal access to what the user explicitly chose
+(still bounded by any narrower host grant):
+
+- `openFile` / `openFiles`: read access to the exact chosen file path(s).
+- `openFolder` / `openFolders`: read access to the chosen folder(s) and everything below them; writing still needs
+  `capabilities.fs.write`.
+- `saveFile`: write and read access to the exact chosen destination file path (so `writeFile` and `revealPath` work
+  without declaring broad `capabilities.fs.write`). Sibling paths stay out of reach, so the "write `name.tmp` next to
+  it, then rename" pattern is refused for the temporary file: write the chosen path directly, or declare
+  `capabilities.fs.write` for the folder when the app needs atomic saves.
 
 ```tsx
-import { openPath, pickSavePath, revealPath } from "nsh/desktop";
-import { writeFile } from "fs/promises";
+import { FileDialog, revealPath } from "nsh/desktop";
+import { readdir, writeFile } from "fs/promises";
 
-const path = await pickSavePath({
+const workspace = await FileDialog.openFolder({
+  title: "Open Workspace",
+  buttonLabel: "Open",
+});
+if (workspace) {
+  const entries = await readdir(workspace);
+}
+
+const path = await FileDialog.saveFile({
   fileName: "Report.md",
   filters: [{ name: "Markdown", extensions: ["md"] }],
 });
@@ -704,23 +762,25 @@ if (path) {
 }
 ```
 
-`openPath` and `revealPath` take an absolute path that `capabilities.fs.read` grants, or a file the user picked, pasted
-or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `pickSavePath` needs `"picker": true`. The save dialog does
-not create the file, and writing it with `fs/promises` still needs `capabilities.fs.write` to cover it. `openUrl` opens
+All five methods require `"picker": true` when the app declares capabilities (`ERR_ACCESS_DENIED` otherwise), reject
+with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web, reject with a `TypeError` for a relative
+`directory`, and reject with a `RangeError` for a filter without extensions. For cross-platform photo and attachment
+picking (including mobile and web), use [`Picker`](./nsh.md#picker) in `nsh`.
+
+### Local files
+
+`openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
+manager (Finder, File Explorer, the desktop's file manager) and `moveToTrash(path)` moves it to the trash (the Recycle
+Bin on Windows). They are imported from `nsh/desktop`; Rust code awaits `open_path`, `reveal_path` and
+`move_to_trash` of `nsh_core::prelude`, which they call.
+
+`openPath` and `revealPath` take an absolute path that `capabilities.fs.read` grants, or a path the user picked, saved,
+pasted or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `openUrl` opens
 no `file:` URLs; `openPath` is their way. Opening a program, a script or an app bundle runs it, as a double-click in
 the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
-so it needs `capabilities.fs.write` to cover the absolute path (a file the user picked is read-only, and does not
-count). It resolves with where the item went when the system says (macOS) and `null` otherwise; a link is moved
-itself, not what it points to. All four reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the
-web.
-
-| Option of `pickSavePath` | Description |
-| --- | --- |
-| `fileName` | The file name suggested (`"Untitled.md"`). |
-| `filters` | `{ name, extensions }` groups the file may have, the first chosen. |
-| `title` | The dialog's title. |
-| `buttonLabel` | The label of the button that confirms (`"Export"`). |
-| `directory` | The absolute folder the dialog starts in. |
+so it needs `capabilities.fs.write` to cover the absolute path (or a path chosen in `FileDialog.saveFile`). It resolves
+with where the item went when the system says (macOS) and `null` otherwise; a link is moved itself, not what it points
+to. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
 
 ### Single instance
 
@@ -1257,6 +1317,7 @@ interface TrayModule {
 | `title` | Text beside the icon, as runs `{ text, color? }`, each in its own color (a CSS color; without one, the menu bar's text color): what the app keeps in sight, such as a price. macOS's menu bar shows it in the menu bar's font. Linux's panels that show AppIndicator labels (GNOME's AppIndicator extension, Unity, MATE, Budgie) show its text right of the icon, in the panel's color; Plasma, Waybar and Windows' notification area show the icon alone. |
 | `titlePlacement` | Which side of the icon the title shows on: `"right"` (the default) or `"left"`. macOS only; Linux's panels always draw the title right of the icon. |
 | `menu` | Its menu, made of the same items as `Menu`'s. A secondary click opens it, and so does a primary one when there is no `onClick`. |
+| `onMenuOpen` | Runs just before the menu opens. Call `Tray.set` synchronously to update this opening, including the handler again for future openings. Promises are not awaited. On Linux the panel must send `AboutToShow`. |
 | `onClick` | Called when the icon is clicked with the primary button (on Windows, Enter or Space on the icon too), with `{ bounds }`: where the icon is ([below](#a-window-at-the-icon)). |
 
 Call `set` again to change it; inside an `effect` it follows the signals it reads.

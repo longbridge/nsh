@@ -69,6 +69,16 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     boolean clip;
+    /** Whether its style clips its children ({@link #clip} also does while a shared element's move runs). */
+    private boolean styleClip;
+    /**
+     * A shared element's move its children follow ({@link #follow}), or null: they clip to its moving
+     * bounds, and with {@link #followScale} are drawn scaled from {@link #followWidth} by
+     * {@link #followHeight} (px, the size they are laid out at) to its current size.
+     */
+    private android.animation.Animator followMove;
+    private boolean followScale;
+    private float followWidth, followHeight;
     /** 0 auto, 1 none, 2 box-none, 3 box-only. */
     int pointerEvents;
     /** Opacity factor while pressed, or NaN. */
@@ -496,7 +506,20 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 return false;
             }
         }
-        if (child != shaderTexture && child != gpuTexture) return super.drawChild(canvas, child, drawingTime);
+        if (child != shaderTexture && child != gpuTexture && child != content) {
+            Box owner = scaling();
+            if (owner == null) return super.drawChild(canvas, child, drawingTime);
+            // A shared element's move scales the children it laid out at their size to its current one,
+            // inside the clip, computed per frame as the frame moves.
+            float k = owner.getWidth() / owner.followWidth;
+            canvas.save();
+            canvas.translate(0, (owner.getHeight() - owner.followHeight * k) / 2);
+            canvas.scale(k, k);
+            boolean more = super.drawChild(canvas, child, drawingTime);
+            canvas.restore();
+            return more;
+        }
+        if (child == content) return super.drawChild(canvas, child, drawingTime);
         Rect bounds = shaderBounds();
         bounds.set(0, 0, getWidth(), getHeight());
         canvas.save();
@@ -687,7 +710,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (!drawsInside(child)) return false;
         if (clip && content == null) return true;
         float w = getWidth(), h = getHeight();
-        android.graphics.Matrix m = child.getMatrix();
+        android.graphics.Matrix m = Skew.matrix(child);
         if (m.isIdentity()) {
             return child.getLeft() >= 0 && child.getTop() >= 0 && child.getRight() <= w && child.getBottom() <= h;
         }
@@ -943,13 +966,22 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /**
      * A transition starts (`SHADER_TRANSITION`), before the rest of its batch:
      * what shows now becomes its `from`, and its progress runs over `ms`.
+     * `reverse`: the value went back to the one the running transition
+     * left, which turns around from where it is (its `from` kept).
      */
-    void startTransition(float ms) {
+    void startTransition(float ms, boolean reverse) {
         long handle = mounter.handle();
         boolean transition = shaderRole == TRANSITION || shaderRole == SCREEN_TRANSITION;
         if (!shader || !transition || handle == 0 || !Pictures.supported()) return;
         if (shown().getWidth() <= 0 || shown().getHeight() <= 0) return;
-        if (!picture(FROM, true, null) || !Native.shaderTransition(handle, id, ms)) {
+        if (reverse && transitioning() && Native.shaderTransition(handle, id, ms, true)) {
+            stale = true;
+            shown().invalidate();
+            mounter.host.requestFrames();
+            watch();
+            return;
+        }
+        if (!picture(FROM, true, null) || !Native.shaderTransition(handle, id, ms, false)) {
             // No run (no GPU): the children show as they are, not the
             // picture of what showed.
             if (!transitioning()) fromBitmap = null;
@@ -1019,6 +1051,41 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Draws the surface's frame for a screen shader; false where the surface shows as it is. */
     boolean drawScreen(Canvas canvas) {
         return drawFrame(canvas);
+    }
+
+    /** Its style clips its children ({@code overflow: hidden}) or not. */
+    void setStyleClip(boolean clips) {
+        styleClip = clips;
+        clip = clips || followMove != null;
+        updateClip();
+    }
+
+    /**
+     * Its children follow its frame's move {@code move} (`MountItem::FrameContent`): clipped to its
+     * bounds whatever its {@code overflow}, and with {@code scale} drawn scaled from {@code width} by
+     * {@code height} (px) to its current size, filling its width, centered. Null: they go back to
+     * its own {@code overflow} and size.
+     */
+    void follow(android.animation.Animator move, boolean scale, float width, float height) {
+        if (move == null && followMove == null) return;
+        followMove = move;
+        followScale = move != null && scale && width > 0;
+        followWidth = width;
+        followHeight = height;
+        clip = styleClip || move != null;
+        updateClip();
+        if (content != null) content.invalidate();
+    }
+
+    /** The move {@code move} ended: unless a later one took over, its children stop following it. */
+    void followEnded(android.animation.Animator move) {
+        if (followMove == move) follow(null, false, 0, 0);
+    }
+
+    /** The box whose children a shared element's move scales ({@link #follow}): the one it wraps for a wrapper. */
+    private Box scaling() {
+        Box owner = contentWrapper && getParent() instanceof Box ? (Box) getParent() : this;
+        return owner.followScale ? owner : null;
     }
 
     /** Applies clipping after a style change. */
@@ -1091,7 +1158,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // corner's through a layer, and the WebView's Vulkan functor aborts when a frame
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
             // 17). A box holding one clips to the path instead, which draws its children once.
-            if (decor.continuous && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && outside(shape, inset)) {
+            // Nor while a shared element's move scales the children: the pieces take their unscaled bounds.
+            if (decor.continuous && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
+                    && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
             }
@@ -1261,7 +1330,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         android.graphics.RectF r = LEAF;
         r.set(0, 0, target.getWidth(), target.getHeight());
         for (View v = target; v != this; ) {
-            android.graphics.Matrix m = v.getMatrix();
+            android.graphics.Matrix m = Skew.matrix(v);
             if (!m.isIdentity()) m.mapRect(r);
             if (!(v.getParent() instanceof View)) return false;
             View parent = (View) v.getParent();
@@ -1337,7 +1406,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private static boolean childDrawsIn(ViewGroup group, View child, float rx0, float ry0, float rx1, float ry1) {
         int sx = group.getScrollX(), sy = group.getScrollY();
         if (child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0f) return false;
-        if (!child.getMatrix().isIdentity()
+        if (!Skew.matrix(child).isIdentity()
                 || Effects.layered(child)
                 || child.getElevation() > 0f
                 || child.getTranslationZ() > 0f
@@ -1577,9 +1646,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     @Override
     protected boolean dispatchHoverEvent(MotionEvent e) {
-        boolean handled = dispatchHoverRouted(e);
-        sendHeldHoverEnter();
-        return handled;
+        // The views' calls go to the engine in the desktops' order once the outermost box is done.
+        mounter.hoverBegin();
+        try {
+            boolean handled = dispatchHoverRouted(e);
+            sendHeldHoverEnter();
+            return handled;
+        } finally {
+            mounter.hoverEnd();
+        }
     }
 
     private boolean dispatchHoverRouted(MotionEvent e) {
@@ -1686,7 +1761,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // to its children, never to the box itself.
             float x = e.getX(), y = e.getY();
             boolean outside = x < 0 || y < 0 || x >= getWidth() || y >= getHeight();
-            if (outside || hasOverflowingChild()) {
+            if (outside || hasOverflowingChild() || hasSkewedChild()) {
                 View target = pointerEvents == 3 ? null : overflowChild(x, y, outside);
                 if (target != null && dispatchTo(target, e)) {
                     overflowTarget = target;
@@ -1711,10 +1786,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         }
         if (action == MotionEvent.ACTION_DOWN) {
             downCover = coverAt(e.getX(), e.getY());
+            offering = true;
             try {
                 return super.dispatchTouchEvent(e);
             } finally {
                 downCover = null;
+                offering = false;
             }
         }
         return super.dispatchTouchEvent(e);
@@ -1723,11 +1800,17 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     // While a DOWN is dispatched to the children: the topmost child at its point that takes touches there
     // ({@link #coverAt}), which the children under it leave it to.
     private View downCover;
+    // While ViewGroup offers a DOWN to the children.
+    private boolean offering;
 
-    /** Whether {@code v} is under the sibling box that the DOWN being dispatched landed on. */
+    /**
+     * Whether {@code v} is not where the DOWN being dispatched landed: under the sibling box it landed on, or skewed,
+     * which ViewGroup does not know ({@link #overflowChild} gives it those that land where it shows).
+     */
     static boolean covered(View v) {
         ViewParent parent = v.getParent();
         if (!(parent instanceof Box)) return false;
+        if (((Box) parent).offering && Skew.of(v) != 0) return true;
         View cover = ((Box) parent).downCover;
         return cover != null && cover != v;
     }
@@ -1748,7 +1831,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         for (View c : order) {
             if (c.getVisibility() != VISIBLE) continue;
             float[] pt = {x + getScrollX() - c.getLeft(), y + getScrollY() - c.getTop()};
-            android.graphics.Matrix m = c.getMatrix();
+            android.graphics.Matrix m = Skew.matrix(c);
             if (!m.isIdentity()) {
                 android.graphics.Matrix inverse = new android.graphics.Matrix();
                 if (m.invert(inverse)) inverse.mapPoints(pt);
@@ -1777,6 +1860,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         return handled;
     }
 
+    /** Whether a child is skewed: ViewGroup looks for it where it would be without. */
+    private boolean hasSkewedChild() {
+        ViewGroup group = container();
+        for (int i = group.getChildCount() - 1; i >= 0; i--) {
+            if (Skew.of(group.getChildAt(i)) != 0) return true;
+        }
+        return false;
+    }
+
     private boolean hasOverflowingChild() {
         ViewGroup group = container();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
@@ -1796,7 +1888,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         }
         pt[0] += group.getScrollX() - c.getLeft();
         pt[1] += group.getScrollY() - c.getTop();
-        android.graphics.Matrix m = c.getMatrix();
+        android.graphics.Matrix m = Skew.matrix(c);
         if (!m.isIdentity()) {
             android.graphics.Matrix inverse = new android.graphics.Matrix();
             if (m.invert(inverse)) inverse.mapPoints(pt);
@@ -1820,7 +1912,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             Decor clipped = Decor.of(c);
             if (clipped != null && clipped.clipsOut(c, pt[0], pt[1])) continue;
             if (pt[0] >= 0 && pt[1] >= 0 && pt[0] < c.getWidth() && pt[1] < c.getHeight()) {
-                return inBounds ? c : null;
+                return inBounds || Skew.of(c) != 0 ? c : null;
             }
             if (c instanceof Box) {
                 Box b = (Box) c;
@@ -1841,7 +1933,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             dy -= group.getTop();
         }
         local.offsetLocation(dx, dy);
-        android.graphics.Matrix m = c.getMatrix();
+        android.graphics.Matrix m = Skew.matrix(c);
         if (!m.isIdentity()) {
             android.graphics.Matrix inverse = new android.graphics.Matrix();
             if (m.invert(inverse)) local.transform(inverse);
@@ -1884,7 +1976,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private static boolean takes(View c, float x, float y) {
         if (!(c instanceof Node)) return true;
         float[] pt = {x - c.getLeft(), y - c.getTop()};
-        android.graphics.Matrix m = c.getMatrix();
+        android.graphics.Matrix m = Skew.matrix(c);
         if (!m.isIdentity()) {
             android.graphics.Matrix inverse = new android.graphics.Matrix();
             if (m.invert(inverse)) inverse.mapPoints(pt);
@@ -2286,7 +2378,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         android.graphics.Matrix m = new android.graphics.Matrix();
         for (View v = this; v != target; ) {
             View p = (View) v.getParent();
-            if (!v.getMatrix().isIdentity()) m.postConcat(v.getMatrix());
+            m.postConcat(Skew.matrix(v));
             m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
             v = p;
         }
@@ -2347,7 +2439,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             android.graphics.Matrix m = new android.graphics.Matrix();
             for (View v = view; v != to; ) {
                 View p = (View) v.getParent();
-                if (!v.getMatrix().isIdentity()) m.postConcat(v.getMatrix());
+                m.postConcat(Skew.matrix(v));
                 m.postTranslate(v.getLeft() - p.getScrollX(), v.getTop() - p.getScrollY());
                 v = p;
             }

@@ -2,25 +2,27 @@
 //! text in UTF-16 units, as RichEdit counts them, so that screen readers
 //! read the character, word and line at the caret and the selection.
 //!
-//! Lines are the text's own (split at line breaks), not the field's
-//! wrapped rows; a secure field exposes no text.
+//! Navigation uses logical lines. Geometry follows RichEdit's displayed
+//! rows, including soft wraps. A secure field exposes no text.
 
 use std::{cell::Cell, sync::Arc};
 
 use windows::{
     Win32::{
-        Foundation::E_OUTOFMEMORY,
+        Foundation::{E_INVALIDARG, E_OUTOFMEMORY},
         System::{
             Com::SAFEARRAY,
-            Ole::{SafeArrayCreateVector, SafeArrayPutElement},
-            Variant::{VARIANT, VT_R8},
+            Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement},
+            Variant::{VARENUM, VARIANT, VT_R8, VT_UNKNOWN},
         },
         UI::Accessibility::*,
     },
-    core::{AsImpl, BOOL, BSTR, Error, Interface, Ref, Result, implement},
+    core::{BOOL, BSTR, Error, Interface, Ref, Result, implement},
 };
 
 use super::{Target, Var, none, not_supported, simple, target};
+
+mod geometry;
 
 /// The field's cached text (UTF-16) and clamped selection.
 fn content(t: &Target) -> (Arc<[u16]>, (u32, u32)) {
@@ -45,13 +47,28 @@ fn is_start(unit: TextUnit, w: &[u16], i: usize) -> bool {
     }
 }
 
+// A field has one page. Jump straight to its edges for document-sized
+// units, even when the caret is in the middle of a long input.
+fn whole(unit: TextUnit) -> bool {
+    !matches!(
+        unit,
+        TextUnit_Character | TextUnit_Word | TextUnit_Line | TextUnit_Paragraph
+    )
+}
+
 fn next_start(unit: TextUnit, w: &[u16], i: usize) -> usize {
+    if whole(unit) {
+        return w.len();
+    }
     (i + 1..=w.len())
         .find(|&j| is_start(unit, w, j))
         .unwrap_or(w.len())
 }
 
 fn prev_start(unit: TextUnit, w: &[u16], i: usize) -> usize {
+    if whole(unit) {
+        return 0;
+    }
     (0..i.min(w.len()))
         .rev()
         .find(|&j| is_start(unit, w, j))
@@ -120,31 +137,33 @@ fn range(key: u64, id: nsh_core::NodeId, start: u32, end: u32) -> ITextRangeProv
 
 /// A SAFEARRAY of `ranges`, which UIA frees.
 fn ranges(ranges: &[ITextRangeProvider]) -> Result<*mut SAFEARRAY> {
-    // SAFETY: a new array, filled with live interface pointers (AddRef'd).
-    unsafe {
-        let array = SafeArrayCreateVector(
-            windows::Win32::System::Variant::VT_UNKNOWN,
-            0,
-            ranges.len() as u32,
-        );
-        if array.is_null() {
-            return Err(Error::from_hresult(E_OUTOFMEMORY));
-        }
+    array(VT_UNKNOWN, ranges.len(), |array| {
         for (i, r) in ranges.iter().enumerate() {
-            SafeArrayPutElement(array, &(i as i32), r.as_raw())?;
+            // SAFETY: live interface pointers, AddRef'd by the VT_UNKNOWN array.
+            unsafe { SafeArrayPutElement(array, &(i as i32), r.as_raw())? };
         }
-        Ok(array)
-    }
+        Ok(())
+    })
 }
 
-fn empty_array(vt: windows::Win32::System::Variant::VARENUM) -> Result<*mut SAFEARRAY> {
-    // SAFETY: an empty array.
-    let array = unsafe { SafeArrayCreateVector(vt, 0, 0) };
+/// Transfer ownership to UIA only once every element was copied.
+fn array(
+    vt: VARENUM,
+    count: usize,
+    fill: impl FnOnce(*mut SAFEARRAY) -> Result<()>,
+) -> Result<*mut SAFEARRAY> {
+    let count = i32::try_from(count).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+    // SAFETY: one dimension, indexed from zero.
+    let array = unsafe { SafeArrayCreateVector(vt, 0, count as u32) };
     if array.is_null() {
-        Err(Error::from_hresult(E_OUTOFMEMORY))
-    } else {
-        Ok(array)
+        return Err(Error::from_hresult(E_OUTOFMEMORY));
     }
+    if let Err(err) = fill(array) {
+        // SAFETY: the array and any references already stored still belong to us.
+        let _ = unsafe { SafeArrayDestroy(array) };
+        return Err(err);
+    }
+    Ok(array)
 }
 
 impl ITextProvider_Impl for Text_Impl {
@@ -155,17 +174,35 @@ impl ITextProvider_Impl for Text_Impl {
     }
 
     fn GetVisibleRanges(&self) -> Result<*mut SAFEARRAY> {
-        ranges(&[self.DocumentRange()?])
+        let t = target(self.key, self.id)?;
+        // The keyboard sink's own text does not represent the editor's rows.
+        if crate::access::is_editor_sink(&t.view.state()) {
+            return ranges(&[self.DocumentRange()?]);
+        }
+        let (w, _) = content(&t);
+        let visible = geometry::visible(&t, &w);
+        if visible.is_empty() {
+            return ranges(&[range(self.key, self.id, 0, 0)]);
+        }
+        let providers: Vec<_> = visible
+            .into_iter()
+            .map(|span| range(self.key, self.id, span.start, span.end))
+            .collect();
+        ranges(&providers)
     }
 
     fn RangeFromChild(&self, _child: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
         Err(not_supported())
     }
 
-    fn RangeFromPoint(&self, _point: &UiaPoint) -> Result<ITextRangeProvider> {
+    fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(E_INVALIDARG.into());
+        }
         let t = target(self.key, self.id)?;
-        let (_, (a, _)) = content(&t);
-        Ok(range(self.key, self.id, a, a))
+        let (w, (caret, _)) = content(&t);
+        let at = geometry::at_point(&t, &w, point).unwrap_or(caret);
+        Ok(range(self.key, self.id, at, at))
     }
 
     fn DocumentRange(&self) -> Result<ITextRangeProvider> {
@@ -179,15 +216,6 @@ impl ITextProvider_Impl for Text_Impl {
     }
 }
 
-/// Our own range behind `r` (UIA hands back the ranges it got from us).
-fn ours(r: Ref<ITextRangeProvider>) -> Result<(u32, u32)> {
-    let r = r.ok()?;
-    // SAFETY: UIA passes server-side providers back unwrapped: every range
-    // it has from this provider is a `Range`.
-    let r: &Range = unsafe { r.as_impl() };
-    Ok((r.start.get(), r.end.get()))
-}
-
 fn endpoint(e: TextPatternRangeEndpoint, (s, end): (u32, u32)) -> u32 {
     if e == TextPatternRangeEndpoint_Start {
         s
@@ -197,6 +225,12 @@ fn endpoint(e: TextPatternRangeEndpoint, (s, end): (u32, u32)) -> u32 {
 }
 
 impl Range_Impl {
+    /// Offsets are local to one input. Node ids can repeat on another surface.
+    fn same_input(&self, other: Ref<ITextRangeProvider>) -> Result<Option<(u32, u32)>> {
+        let r = other.ok()?.cast_object_ref::<Range>()?;
+        Ok((r.key == self.key && r.id == self.id).then(|| (r.start.get(), r.end.get())))
+    }
+
     fn text(&self) -> Result<(Target, Arc<[u16]>)> {
         let t = target(self.key, self.id)?;
         let (w, _) = content(&t);
@@ -211,13 +245,6 @@ impl Range_Impl {
         self.start.set(start as u32);
         self.end.set(end.max(start) as u32);
     }
-
-    fn whole(unit: TextUnit) -> bool {
-        !matches!(
-            unit,
-            TextUnit_Character | TextUnit_Word | TextUnit_Line | TextUnit_Paragraph
-        )
-    }
 }
 
 impl ITextRangeProvider_Impl for Range_Impl {
@@ -226,7 +253,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn Compare(&self, other: Ref<ITextRangeProvider>) -> Result<BOOL> {
-        Ok((ours(other)? == (self.start.get(), self.end.get())).into())
+        Ok((self.same_input(other)? == Some((self.start.get(), self.end.get()))).into())
     }
 
     fn CompareEndpoints(
@@ -236,18 +263,14 @@ impl ITextRangeProvider_Impl for Range_Impl {
         oe: TextPatternRangeEndpoint,
     ) -> Result<i32> {
         let a = endpoint(e, (self.start.get(), self.end.get())) as i64;
-        let b = endpoint(oe, ours(other)?) as i64;
+        let b = endpoint(oe, self.same_input(other)?.ok_or(E_INVALIDARG)?) as i64;
         Ok((a - b).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
     }
 
     fn ExpandToEnclosingUnit(&self, unit: TextUnit) -> Result<()> {
         let (_, w) = self.text()?;
-        if Self::whole(unit) {
-            self.set(0, w.len());
-        } else {
-            let (s, e) = enclosing(unit, &w, self.start.get() as usize);
-            self.set(s, e);
-        }
+        let (s, e) = enclosing(unit, &w, self.start.get() as usize);
+        self.set(s, e);
         Ok(())
     }
 
@@ -323,7 +346,15 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
-        empty_array(VT_R8)
+        let (t, w) = self.text()?;
+        let values = geometry::rectangles(&t, &w, self.start.get()..self.end.get());
+        array(VT_R8, values.len(), |array| {
+            for (i, value) in values.iter().enumerate() {
+                // SAFETY: one f64 per VT_R8 element, copied by SafeArrayPutElement.
+                unsafe { SafeArrayPutElement(array, &(i as i32), (value as *const f64).cast())? };
+            }
+            Ok(())
+        })
     }
 
     fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
@@ -333,9 +364,17 @@ impl ITextRangeProvider_Impl for Range_Impl {
 
     fn GetText(&self, max: i32) -> Result<BSTR> {
         let (_, w) = self.text()?;
-        let (s, mut e) = (self.start.get() as usize, self.end.get() as usize);
+        let (mut s, mut e) = (self.start.get() as usize, self.end.get() as usize);
         if max >= 0 {
-            e = e.min(s + max as usize);
+            e = e.min(s.saturating_add(max as usize));
+        }
+        // The limit can split a surrogate pair, and an edit can leave either
+        // endpoint inside one. Trim only the returned slice, never the range.
+        if s < e && !is_start(TextUnit_Character, &w, s) {
+            s += 1;
+        }
+        if s < e && !is_start(TextUnit_Character, &w, e) {
+            e -= 1;
         }
         Ok(BSTR::from_wide(&w[s..e]))
     }
@@ -346,12 +385,9 @@ impl ITextRangeProvider_Impl for Range_Impl {
             return Ok(0);
         }
         let degenerate = self.start.get() == self.end.get();
-        if Self::whole(unit) {
-            return Ok(0);
-        }
-        let (start, _) = enclosing(unit, &w, self.start.get() as usize);
-        let from = if count > 0 || degenerate {
-            self.start.get() as usize
+        let start = self.start.get() as usize;
+        let from = if !degenerate && count < 0 {
+            enclosing(unit, &w, start).0
         } else {
             start
         };
@@ -371,6 +407,10 @@ impl ITextRangeProvider_Impl for Range_Impl {
         } else {
             move_by(unit, &w, from, count)
         };
+        // A failed Move must leave even a partial unit unchanged.
+        if moved == 0 {
+            return Ok(0);
+        }
         if degenerate {
             self.set(at, at);
         } else {
@@ -388,17 +428,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
     ) -> Result<i32> {
         let (_, w) = self.text()?;
         let at = endpoint(e, (self.start.get(), self.end.get())) as usize;
-        let (to, moved) = if Self::whole(unit) {
-            if count > 0 && at < w.len() {
-                (w.len(), 1)
-            } else if count < 0 && at > 0 {
-                (0, -1)
-            } else {
-                (at, 0)
-            }
-        } else {
-            move_by(unit, &w, at, count)
-        };
+        let (to, moved) = move_by(unit, &w, at, count);
         self.place(e, to as u32);
         Ok(moved)
     }
@@ -409,7 +439,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
         other: Ref<ITextRangeProvider>,
         oe: TextPatternRangeEndpoint,
     ) -> Result<()> {
-        let to = endpoint(oe, ours(other)?);
+        let to = endpoint(oe, self.same_input(other)?.ok_or(E_INVALIDARG)?);
         self.place(e, to);
         Ok(())
     }
@@ -433,7 +463,7 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
-        empty_array(windows::Win32::System::Variant::VT_UNKNOWN)
+        ranges(&[])
     }
 }
 
@@ -456,11 +486,127 @@ impl Range_Impl {
 }
 
 #[cfg(test)]
+mod geometry_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn range_endpoints_belong_to_one_input() {
+        let start = TextPatternRangeEndpoint_Start;
+        let end = TextPatternRangeEndpoint_End;
+        let selection = range(1, 2, 1, 4);
+        // SAFETY: all the ranges are live COM objects on this thread.
+        unsafe {
+            let original = selection.Clone().unwrap();
+            for other in [range(1, 3, 1, 4), range(2, 2, 1, 4)] {
+                assert!(!selection.Compare(&other).unwrap().as_bool());
+                assert_eq!(
+                    selection
+                        .CompareEndpoints(start, &other, end)
+                        .unwrap_err()
+                        .code(),
+                    E_INVALIDARG
+                );
+                assert_eq!(
+                    selection
+                        .MoveEndpointByRange(start, &other, end)
+                        .unwrap_err()
+                        .code(),
+                    E_INVALIDARG
+                );
+                assert!(selection.Compare(&original).unwrap().as_bool());
+            }
+            assert!(selection.CompareEndpoints(start, &original, end).unwrap() < 0);
+            selection
+                .MoveEndpointByRange(start, &original, end)
+                .unwrap();
+            assert!(selection.Compare(&range(1, 2, 4, 4)).unwrap().as_bool());
+        }
+    }
+
+    pub(super) fn mounted_input(
+        text: &str,
+    ) -> (std::rc::Rc<crate::surface::Surface>, nsh_core::NodeId) {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::surface::Surface;
+
+        let surface = Surface::new(Default::default());
+        let id = 2;
+        for item in [
+            MountItem::Create {
+                id,
+                kind: ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(&surface, &item);
+        }
+        crate::text_input::value(&surface.view(id).unwrap(), text, 0);
+        (surface, id)
+    }
+
+    #[test]
+    fn get_text_keeps_surrogate_pairs_intact() {
+        let (surface, id) = mounted_input("xa😀b");
+        let span = range(surface.key(), id, 1, 5);
+        let emoji = range(surface.key(), id, 2, 4);
+        // SAFETY: calls on live ranges of this thread's mounted input.
+        unsafe {
+            for (limit, expected) in [(0, ""), (1, "a"), (2, "a"), (3, "a😀"), (-1, "a😀b")] {
+                assert_eq!(&span.GetText(limit).unwrap()[..], w(expected));
+            }
+            assert!(emoji.GetText(1).unwrap().is_empty());
+            assert_eq!(&emoji.GetText(2).unwrap()[..], w("😀"));
+
+            // An edit can leave both old endpoints inside surrogate pairs.
+            crate::text_input::value(&surface.view(id).unwrap(), "x😀😀b", 0);
+            assert!(emoji.GetText(-1).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn move_at_document_boundaries() {
+        let (surface, id) = mounted_input("first last");
+        let selection = range(surface.key(), id, 1, 3);
+        let caret = range(surface.key(), id, 3, 3);
+        // SAFETY: calls on live ranges of this thread's mounted input.
+        unsafe {
+            assert_eq!(selection.Move(TextUnit_Word, -1).unwrap(), 0);
+            assert_eq!(selection.GetText(-1).unwrap().to_string(), "ir");
+            assert_eq!(selection.Move(TextUnit_Word, 4).unwrap(), 1);
+            assert_eq!(selection.GetText(-1).unwrap().to_string(), "last");
+            assert_eq!(selection.Move(TextUnit_Document, -1).unwrap(), 0);
+            assert_eq!(selection.GetText(-1).unwrap().to_string(), "last");
+            let partial = range(surface.key(), id, 7, 9);
+            assert_eq!(partial.Move(TextUnit_Word, -1).unwrap(), -1);
+            assert_eq!(partial.GetText(-1).unwrap().to_string(), "first ");
+
+            let end = range(surface.key(), id, 10, 10);
+            assert_eq!(caret.Move(TextUnit_Document, 1).unwrap(), 1);
+            assert!(caret.Compare(&end).unwrap().as_bool());
+            assert_eq!(caret.Move(TextUnit_Document, 1).unwrap(), 0);
+            assert_eq!(caret.Move(TextUnit_Page, -2).unwrap(), -1);
+            let start = range(surface.key(), id, 0, 0);
+            assert!(caret.Compare(&start).unwrap().as_bool());
+            caret.ExpandToEnclosingUnit(TextUnit_Document).unwrap();
+            assert_eq!(caret.GetText(-1).unwrap().to_string(), "first last");
+            let moved = caret
+                .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Document, -1)
+                .unwrap();
+            assert_eq!(moved, -1);
+            assert!(caret.Compare(&start).unwrap().as_bool());
+        }
     }
 
     #[test]

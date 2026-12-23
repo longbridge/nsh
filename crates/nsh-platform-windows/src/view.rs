@@ -73,6 +73,11 @@ pub(crate) trait Hosted {
         x >= 0.0 && y >= 0.0 && x < size.0 && y < size.1
     }
 
+    /// Offer non-primary mouse presses before the view handles them.
+    fn accepts_aux_buttons(&self) -> bool {
+        false
+    }
+
     /// A pointer event while the item has the pointer (it was pressed on
     /// it, or it is under the pointer). True when handled.
     fn pointer(&self, event: &ItemPointer) -> bool {
@@ -177,6 +182,13 @@ pub(crate) trait Hosted {
     /// while out of sight): off-screen culling, partial-damage skipping, and
     /// [`crate::render::drawn_area`] can treat it like ordinary view content.
     fn clips_to_bounds(&self) -> bool {
+        false
+    }
+
+    /// True for surface-level system or dev overlays hosted on a root view
+    /// (alerts, dev error/reload overlays) that stay interactive even if the
+    /// host view sets `pointerEvents: "box-only"`.
+    fn bypasses_box_only(&self) -> bool {
         false
     }
 }
@@ -315,13 +327,23 @@ impl ViewState {
         self.style.radii().fit(self.frame.size)
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// Its transform (static entries, overridden by animated ones) around
@@ -401,10 +423,11 @@ impl ViewState {
     pub(crate) fn child_place(&self, frame: Bounds<Points>, shift: (f32, f32)) -> Mat4 {
         let (x, y) = self.child_origin(frame, shift);
         let place = Mat4::new().translate(x, y);
-        match self.child_scale() {
+        let place = match self.child_scale() {
             1.0 => place,
             z => place.scale(z, z),
-        }
+        };
+        self.scale_content(place)
     }
 
     /// The transform from `child`'s coordinates to this view's: its place
@@ -414,6 +437,16 @@ impl ViewState {
         match child.transform() {
             Some(t) => Mat4::mul(&t, &place),
             None => place,
+        }
+    }
+
+    /// `m`, a child's place in its coordinates, then the scale a shared
+    /// element's move draws its children at ([`Self::content_scale`]):
+    /// drawing and hit testing both go through [`Self::child_place`].
+    pub(crate) fn scale_content(&self, m: Mat4) -> Mat4 {
+        match self.content_scale() {
+            Some((k, at)) => m.then(&Mat4::new().translate(at.x.0, at.y.0).scale(k, k)),
+            None => m,
         }
     }
 }
@@ -473,6 +506,9 @@ struct Node {
     /// Fast-path flag: true only while this node has an entry in the
     /// thread-local motion cache.
     has_motion_cache: Cell<bool>,
+    /// Scroll views in this subtree, including this view. Nested bars
+    /// follow a parent that scrolled without walking the other children.
+    scrolls: Cell<u32>,
 }
 
 thread_local! {
@@ -589,6 +625,7 @@ impl NshView {
             cached_painted: Cell::new(None),
             anim_translating: Cell::new(0),
             has_motion_cache: Cell::new(false),
+            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
         }))
     }
 
@@ -1094,6 +1131,7 @@ impl NshView {
             let prev_parent = self.0.parent.replace(Weak::new()).upgrade();
             if let Some(prev_parent) = prev_parent {
                 prev_parent.children.borrow_mut().retain(|c| c != self);
+                NshView(prev_parent).track_scrolls(self.scroll_count(), false);
             }
             self.forget_painted();
             self.0.queued_in.set(None);
@@ -1109,6 +1147,7 @@ impl NshView {
             .unwrap_or(children.len());
         children.insert(at, self.clone());
         drop(children);
+        parent.track_scrolls(self.scroll_count(), true);
         // Its records count in its new parent's.
         if self.0.painted_below.get() {
             parent.mark_painted_below();
@@ -1200,6 +1239,7 @@ impl NshView {
         let parent = self.0.parent.replace(Weak::new()).upgrade();
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);
+            NshView(parent).track_scrolls(self.scroll_count(), false);
         }
     }
 
@@ -1227,6 +1267,7 @@ impl NshView {
         if attached.is_empty() {
             return;
         }
+        bump_state_stamp();
         let mut old_painted = None;
         let mut has_natives = false;
         for child in &attached {
@@ -1263,7 +1304,9 @@ impl NshView {
         }
         let invalidate = node.invalidate.borrow().clone();
         let old_root_id = invalidate.is_some().then(|| node.state.borrow().id);
+        let mut removed_scrolls = 0u32;
         for child in &attached {
+            removed_scrolls += child.scroll_count();
             child.0.changes.set(stamp);
             child.0.content_changes.set(stamp);
             child.forget_painted();
@@ -1276,6 +1319,7 @@ impl NshView {
             crate::render::clear_subtree_motion_caches(child);
             child.0.parent.replace(Weak::new());
         }
+        self.track_scrolls(removed_scrolls, false);
         if let Some(f) = invalidate {
             if has_natives {
                 f(InvalidateTarget::All);
@@ -1295,11 +1339,37 @@ impl NshView {
     /// Drops parent/child links and motion caches on a view that is already
     /// detached from any live root (used by `Mounter::clear` in $O(1)$ per view).
     pub(crate) fn clear_detached_links(&self) {
+        bump_state_stamp();
         if self.has_motion_cache() {
             crate::render::drop_view_motion_cache(self);
         }
         self.0.parent.replace(Weak::new());
         self.0.children.borrow_mut().clear();
+        self.0
+            .scrolls
+            .set(u32::from(self.kind() == ViewKind::Scroll));
+    }
+
+    fn track_scrolls(&self, count: u32, attached: bool) {
+        if count == 0 {
+            return;
+        }
+        let mut cur = Some(self.0.clone());
+        while let Some(node) = cur {
+            let current = node.scrolls.get();
+            debug_assert!(attached || current >= count);
+            node.scrolls.set(if attached {
+                current + count
+            } else {
+                current.saturating_sub(count)
+            });
+            cur = node.parent.borrow().upgrade();
+        }
+    }
+
+    /// Scroll views in this subtree, including this view.
+    pub(crate) fn scroll_count(&self) -> u32 {
+        self.0.scrolls.get()
     }
 
     fn subtree_has_natives(&self) -> bool {
@@ -1328,6 +1398,27 @@ impl NshView {
         self.changed();
     }
 
+    /// Moves `item` to the end of `self`'s hosted items (topmost in draw
+    /// order and first in hit testing) without clearing its placement.
+    #[cfg(feature = "dev")]
+    pub(crate) fn raise_native(&self, item: &Rc<dyn Hosted>) {
+        let moved = {
+            let mut s = self.state_mut();
+            let last = s.natives.len().saturating_sub(1);
+            match s.natives.iter().position(|n| Rc::ptr_eq(&n.item, item)) {
+                Some(i) if i < last => {
+                    let native = s.natives.remove(i);
+                    s.natives.push(native);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if moved {
+            self.changed();
+        }
+    }
+
     /// Stops hosting `item`.
     pub(crate) fn remove_native(&self, item: &Rc<dyn Hosted>) {
         self.state_mut()
@@ -1335,6 +1426,25 @@ impl NshView {
             .retain(|n| !Rc::ptr_eq(&n.item, item));
         item.placed(None);
         self.changed();
+    }
+
+    /// True when this view or any of its ancestors is hidden (`style.hidden`)
+    /// or concealed (for example a screen below the top of a stack).
+    #[cfg(feature = "dev")]
+    pub(crate) fn is_hidden(&self) -> bool {
+        let mut view = self.clone();
+        loop {
+            {
+                let s = view.state();
+                if s.style.hidden || s.concealed {
+                    return true;
+                }
+            }
+            match view.parent_view() {
+                Some(p) => view = p,
+                None => return false,
+            }
+        }
     }
 
     /// The transform from this view's coordinates to its root's (the
@@ -1350,6 +1460,28 @@ impl NshView {
                 return self.attached_root(&view).then_some(m);
             };
             let local = parent.state().child_matrix(&s);
+            drop(s);
+            m = Mat4::mul(&m, &local);
+            view = parent;
+        }
+    }
+
+    /// The layout transform from this view's coordinates to its root's (the
+    /// window's content, points), including frames, scroll offsets, sticky
+    /// shifts, RTL mirroring, and zoom, but excluding CSS and animated
+    /// transforms; `None` when it is not attached.
+    #[cfg(feature = "dev")]
+    pub(crate) fn to_root_layout(&self) -> Option<Mat4> {
+        let mut m = Mat4::new();
+        let mut view = self.clone();
+        loop {
+            let parent = view.parent_view();
+            let s = view.state();
+            let Some(parent) = parent else {
+                drop(s);
+                return self.attached_root(&view).then_some(m);
+            };
+            let local = parent.state().child_place(s.frame, s.shift);
             drop(s);
             m = Mat4::mul(&m, &local);
             view = parent;
@@ -1397,6 +1529,9 @@ impl NshView {
         let mut m = Mat4::new();
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
+            if view.state().props.beyond_root {
+                break;
+            }
             {
                 let s = view.state();
                 let local = parent.state().child_matrix(&s);
@@ -1472,7 +1607,9 @@ mod tests {
         kept.insert_before(&parent, None);
         detached_rects.borrow_mut().clear();
 
+        let stamp_before = state_stamp();
         parent.unparent_children(&kids);
+        assert_ne!(state_stamp(), stamp_before);
 
         assert_eq!(parent.child_views(), vec![kept.clone()]);
         for child in &kids {
@@ -1485,5 +1622,9 @@ mod tests {
         assert_eq!(rects[0].top, 0.0);
         assert_eq!(rects[0].right, 100.0);
         assert_eq!(rects[0].bottom, 20.0);
+
+        let stamp_before_clear = state_stamp();
+        parent.clear_detached_links();
+        assert_ne!(state_stamp(), stamp_before_clear);
     }
 }

@@ -776,6 +776,13 @@ pub(crate) fn passes_key(
     nsh_core::keyboard::input_passes_key(stroke, multiline, composing)
 }
 
+/// Whether an input method is composing text in the focused field.
+pub(crate) fn composing(surface: &Surface) -> bool {
+    focused(surface)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| input.composing())
+}
+
 /// The field that has the keyboard focus.
 pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     let view = FOCUS.with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))?;
@@ -2370,7 +2377,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         _ if multiline && (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT) => {
             let page = vk == VK_PRIOR || vk == VK_NEXT;
             let down = vk == VK_DOWN || vk == VK_NEXT;
-            let to = vertical(&input, down, page);
+            let to = vertical(&input, down, page, m.shift);
             moved(&|model| model.move_to(to, m.shift))
         }
         _ if vk == VK_BACK || vk == VK_DELETE => {
@@ -2601,12 +2608,12 @@ fn line_edge(input: &InputState, end: bool) -> usize {
 
 /// Where Up / Down (a line) or Page Up / Down (a box) takes the caret,
 /// keeping its x.
-fn vertical(input: &InputState, down: bool, page: bool) -> usize {
+fn vertical(input: &InputState, down: bool, page: bool, extend: bool) -> usize {
     let Some(layout) = input.layout() else {
         return 0;
     };
     let secure = input.secure();
-    let pos = input.model.borrow().display_caret(secure);
+    let pos = vertical_origin(&input.model.borrow(), down, extend, secure);
     let (x, y, h) = layout.caret(pos);
     let goal = *input.goal_x.get().get_or_insert(x);
     input.goal_x.set(Some(goal));
@@ -2625,6 +2632,17 @@ fn vertical(input: &InputState, down: bool, page: bool) -> usize {
     }
     let at = layout.hit(goal, target);
     model.text_at(at, secure)
+}
+
+/// Where an Up / Down that does not extend leaves from: a selection's start
+/// (up) or end (down), as text views do; otherwise the caret. In shown
+/// UTF-16 units.
+fn vertical_origin(model: &Model, down: bool, extend: bool, secure: bool) -> u32 {
+    if extend || !model.has_selection() {
+        return model.display_caret(secure);
+    }
+    let (start, end) = model.selection();
+    model.to_display(if down { end } else { start }, secure)
 }
 
 // --- The caret's blinking ----------------------------------------------------
@@ -2727,6 +2745,23 @@ mod blink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Up from a selection leaves from its start, Down from its end, and
+    /// Shift+Up / Down from the caret, which they extend.
+    #[test]
+    fn up_and_down_leave_a_selection_from_its_start_and_end() {
+        let mut m = Model::default();
+        m.set_text("abcd\nabcd\nabcd");
+        m.select(12, 7);
+        assert_eq!(vertical_origin(&m, false, false, false), 7);
+        assert_eq!(vertical_origin(&m, true, false, false), 12);
+        assert_eq!(vertical_origin(&m, false, true, false), 7);
+        m.select(7, 12);
+        assert_eq!(vertical_origin(&m, false, false, false), 7);
+        assert_eq!(vertical_origin(&m, true, true, false), 12);
+        m.select(3, 3);
+        assert_eq!(vertical_origin(&m, false, false, false), 3);
+    }
 
     #[test]
     fn pasted_images_keep_the_format_the_clipboard_gave() {

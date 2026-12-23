@@ -1,6 +1,6 @@
 import { type JSX, platform, signal, Text, View } from "nsh";
 import { Input, Popover } from "nsh/base";
-import { alpha, Caption, Card, colors, DemoPage, EmojiPanel, Icon, PopIn, popupSurface, radius, Sheet } from "../ui";
+import { alpha, Caption, Card, colors, DemoPage, EmojiPanel, Icon, PopIn, popupSurface, radius, Sheet, Tip } from "../ui";
 
 /** A pointer and a keyboard: the picker pops over its button; a phone opens it in a sheet. */
 const pointer = platform.desktop;
@@ -52,7 +52,7 @@ function SmileButton(props: { open: boolean; onPress?: () => void; label: string
     <View
       role="button"
       accessibilityLabel={props.label}
-      tooltip={pointer ? props.label : undefined}
+      tooltip={pointer ? <Tip label={props.label} /> : undefined}
       onPress={props.onPress}
       class="items-center justify-center hover:bg-hover active:scale-95 transition duration-100 motion-reduce:transition-none"
       style={{ width: pointer ? 32 : 40, height: pointer ? 32 : 40, borderRadius: radius.control, backgroundColor: props.open ? alpha(colors.text, 0.08) : undefined }}
@@ -140,12 +140,12 @@ function Reactions() {
                 class="flex-row items-center gap-1 rounded-full border px-2 active:opacity-70"
                 style={{
                   height: 26,
-                  borderColor: r().mine ? alpha(colors.accent, 0.45) : colors.border,
-                  backgroundColor: r().mine ? alpha(colors.accent, 0.12) : colors.surface,
+                  borderColor: r().mine ? alpha(colors.text, 0.4) : colors.border,
+                  backgroundColor: r().mine ? alpha(colors.text, 0.08) : colors.surface,
                 }}
               >
                 <Text style={{ fontSize: 14 }}>{r().emoji}</Text>
-                <Text style={{ fontSize: 12, fontWeight: "600", color: r().mine ? colors.accent : colors.muted, fontVariant: ["tabular-nums"] }}>{r().count}</Text>
+                <Text style={{ fontSize: 12, fontWeight: "600", color: r().mine ? colors.text : colors.muted, fontVariant: ["tabular-nums"] }}>{r().count}</Text>
               </View>
             )}
           </Each>

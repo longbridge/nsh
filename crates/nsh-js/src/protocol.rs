@@ -1443,19 +1443,15 @@ fn decode_composite(
                 nsh_core::js::animation::keyframes_composite(input, node)
             })?
         }
-        // A motion's `play`: its channels' nodes (by `MotionChannel::ALL`) and
-        // the motion; `reduced` lands it at its end without moving.
+        // A motion's `play`: the tracks select the channels to materialize.
         "motion" => {
-            let list: Array = o.get("nodes")?;
-            let mut nodes = [0 as nsh_core::animation::NodeId; 9];
-            let len = take_len(&list, &mut r.budget)? as usize;
-            for (i, node) in nodes.iter_mut().enumerate().take(len) {
-                *node = list.get::<f64>(i)? as _;
-            }
+            let channels: Array = o.get("channels")?;
+            take_len(&channels, &mut r.budget)?;
             let motion = decode_host(o.get("motion")?, &mut r.budget, |input| {
                 nsh_core::js::animation::motion_spec(input)
             })?
             .ok_or_else(|| Exception::throw_type(r.cx, "motion: unknown motion"))?;
+            let nodes = crate::animated::motion_nodes(channels, &motion)?;
             motion.composite(
                 &nodes,
                 o.get::<_, Option<bool>>("reduced")?.unwrap_or(false),

@@ -9,13 +9,16 @@
 //! The device is not this Mac: it reaches the dev server over the local
 //! network, at this Mac's LAN address ([`crate::dev::lan_ips`]), so the
 //! server listens on every interface for a device. iOS asks once, per app,
-//! whether the host may use the local network.
+//! whether the host may use the local network. Without a LAN address, a
+//! device connected by USB reaches it over the cable, at this Mac's end of
+//! the device's CoreDevice tunnel ([`dev_server_url`]).
 //!
 //! The host stays installed on the device afterwards (as the simulator's
 //! does); the next run installs over it.
 
 use std::{
     fmt::Write as _,
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
@@ -269,15 +272,119 @@ fn child_env(config: &crate::package::AppConfig) -> Vec<(String, std::ffi::OsStr
         .collect()
 }
 
-/// The URL of the dev server listening on `port` on every interface, as
-/// the device reaches it: at this Mac's LAN address.
-pub(crate) fn dev_server_url(port: u16) -> anyhow::Result<String> {
-    let Some(ip) = crate::dev::lan_ips().into_iter().next() else {
+/// The URL of the dev server `server`, listening on every interface, as
+/// `device` reaches it: at this Mac's LAN address; without one, over the
+/// USB cable, at this Mac's end of the device's CoreDevice tunnel, which
+/// the server then listens on too (#6639).
+pub(crate) fn dev_server_url(
+    device: &Device,
+    server: &nsh_dev::DevServer,
+) -> anyhow::Result<String> {
+    let port = server.local_addr().port();
+    let lan = crate::dev::lan_ips();
+    let tunnel = if lan.is_empty() {
+        device.tunnel().and_then(|ip| tunnel_peer(ip, &utun_ips()))
+    } else {
+        None
+    };
+    let Some(ip) = server_ip(&lan, tunnel) else {
         bail!(
-            "a device reaches the dev server over the local network, and this Mac has no LAN address: connect it to the device's Wi-Fi or Ethernet network"
+            "a device reaches the dev server over the local network or a USB cable, and this Mac has no LAN address and no USB tunnel to {}: connect it to the device's Wi-Fi or Ethernet network, or connect the device by USB",
+            device.name
         );
     };
-    Ok(format!("ws://{ip}:{port}{}", nsh_dev::protocol::WS_PATH))
+    if let std::net::IpAddr::V6(ip) = ip {
+        server.listen_also((ip, port).into()).with_context(|| {
+            format!("listen on [{ip}]:{port}, the USB tunnel to {}", device.name)
+        })?;
+        ui::note(format!(
+            "this Mac has no LAN address: {} reaches the dev server over USB at [{ip}]:{port}",
+            device.name
+        ));
+    }
+    Ok(format!(
+        "ws://{}{}",
+        std::net::SocketAddr::from((ip, port)),
+        nsh_dev::protocol::WS_PATH
+    ))
+}
+
+/// Where the device reaches the dev server: the first LAN address, else
+/// this Mac's end of the USB tunnel.
+fn server_ip(lan: &[Ipv4Addr], tunnel: Option<Ipv6Addr>) -> Option<std::net::IpAddr> {
+    lan.first()
+        .copied()
+        .map(Into::into)
+        .or(tunnel.map(Into::into))
+}
+
+impl Device {
+    /// The device's address on its CoreDevice tunnel, while it is
+    /// connected by USB (`devicectl device info details`).
+    fn tunnel(&self) -> Option<Ipv6Addr> {
+        let json = devicectl(&["device", "info", "details", "--device", &self.id], &[]).ok()?;
+        wired_tunnel(json.pointer("/result/connectionProperties")?)
+    }
+}
+
+/// The device's tunnel address in its `connectionProperties`, when the
+/// tunnel is up over a cable (`transportType` `wired`, not
+/// `localNetwork`).
+fn wired_tunnel(properties: &serde_json::Value) -> Option<Ipv6Addr> {
+    let field = |name| properties.get(name).and_then(serde_json::Value::as_str);
+    if field("transportType")? != "wired" || field("tunnelState")? != "connected" {
+        return None;
+    }
+    field("tunnelIPAddress")?.parse().ok()
+}
+
+/// This Mac's end of the tunnel to `device`: its address on a `utun`
+/// interface in the device address's /64 (CoreDevice gives the device
+/// `…::1` and this Mac `…::2`).
+fn tunnel_peer(device: Ipv6Addr, local: &[Ipv6Addr]) -> Option<Ipv6Addr> {
+    let prefix = |ip: &Ipv6Addr| u128::from(*ip) >> 64;
+    local
+        .iter()
+        .copied()
+        .find(|ip| *ip != device && prefix(ip) == prefix(&device))
+}
+
+/// The IPv6 addresses of this Mac's `utun` interfaces, where CoreDevice
+/// (and VPNs) put their tunnels.
+#[cfg(unix)]
+fn utun_ips() -> Vec<Ipv6Addr> {
+    let mut ips = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills a linked list that we walk read-only and free
+    // with freeifaddrs.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return ips;
+        }
+        let mut cur = list;
+        while let Some(ifa) = cur.as_ref() {
+            cur = ifa.ifa_next;
+            if ifa.ifa_addr.is_null() || i32::from((*ifa.ifa_addr).sa_family) != libc::AF_INET6 {
+                continue;
+            }
+            if !std::ffi::CStr::from_ptr(ifa.ifa_name)
+                .to_bytes()
+                .starts_with(b"utun")
+            {
+                continue;
+            }
+            let addr = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+            ips.push(Ipv6Addr::from(addr.sin6_addr.s6_addr));
+        }
+        libc::freeifaddrs(list);
+    }
+    ips
+}
+
+/// Devices are run from a Mac.
+#[cfg(not(unix))]
+fn utun_ips() -> Vec<Ipv6Addr> {
+    Vec::new()
 }
 
 /// The provisioning profiles `--profile` names, each for iOS.
@@ -344,6 +451,7 @@ pub(crate) fn package(
                 .join("_CodeSignature"),
         );
     }
+    let assets = crate::build::crate_assets_for(nsh_core::platform::Os::Ios);
     let app = crate::run::package_ios_with(
         work,
         "ios-device",
@@ -353,6 +461,7 @@ pub(crate) fn package(
         &meta,
         false,
         &keys,
+        &assets,
         |app, extensions, _| {
             let step = ui::Step::start("signing the development host for the device");
             crate::app_extensions::sign_device(extensions, identity, &profiles, &dir)?;
@@ -515,6 +624,65 @@ mod tests {
             bundle_id(&two, "com.longbridge.nsh.host"),
             "com.longbridge.nsh.host"
         );
+    }
+
+    #[test]
+    fn a_lan_address_is_preferred_to_the_usb_tunnel() {
+        let lan = [Ipv4Addr::new(192, 168, 1, 20)];
+        let tunnel: Ipv6Addr = "fdda:5892:dbbc::2".parse().unwrap();
+        assert_eq!(server_ip(&lan, Some(tunnel)), Some(lan[0].into()));
+        assert_eq!(server_ip(&[], Some(tunnel)), Some(tunnel.into()));
+        assert_eq!(server_ip(&[], None), None);
+    }
+
+    #[test]
+    fn a_wired_connected_tunnel_is_used() {
+        let properties = |transport, state| {
+            serde_json::json!({
+                "transportType": transport,
+                "tunnelState": state,
+                "tunnelIPAddress": "fdda:5892:dbbc::1"
+            })
+        };
+        assert_eq!(
+            wired_tunnel(&properties("wired", "connected")),
+            Some("fdda:5892:dbbc::1".parse().unwrap())
+        );
+        // Over Wi-Fi the device is on the LAN; a tunnel that is down
+        // carries nothing.
+        assert_eq!(wired_tunnel(&properties("localNetwork", "connected")), None);
+        assert_eq!(wired_tunnel(&properties("wired", "disconnected")), None);
+        assert_eq!(
+            wired_tunnel(&serde_json::json!({ "transportType": "wired" })),
+            None
+        );
+        assert_eq!(
+            wired_tunnel(&serde_json::json!({
+                "transportType": "wired",
+                "tunnelState": "connected",
+                "tunnelIPAddress": "not an address"
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn this_macs_end_of_the_tunnel_shares_the_devices_prefix() {
+        let device: Ipv6Addr = "fdda:5892:dbbc::1".parse().unwrap();
+        let local: Vec<Ipv6Addr> = [
+            "fe80::1",
+            "fd00:1234::2",
+            "fdda:5892:dbbc::1",
+            "fdda:5892:dbbc::2",
+        ]
+        .iter()
+        .map(|ip| ip.parse().unwrap())
+        .collect();
+        assert_eq!(
+            tunnel_peer(device, &local),
+            Some("fdda:5892:dbbc::2".parse().unwrap())
+        );
+        assert_eq!(tunnel_peer(device, &local[..3]), None);
     }
 
     #[test]

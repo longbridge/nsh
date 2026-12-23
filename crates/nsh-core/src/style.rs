@@ -205,6 +205,31 @@ pub enum FamilyName<'a> {
     Named(&'a str),
 }
 
+/// A family of a `fontFamily` list: a bare generic name is a keyword in any
+/// case (`Monospace`), as CSS keywords are and as [`css_font_families`]
+/// writes it; a quoted one always names a family.
+fn family_name(name: &str, quoted: bool) -> FamilyName<'_> {
+    const GENERIC: [(&str, FamilyName<'static>); 10] = [
+        ("system-ui", FamilyName::System),
+        ("sans-serif", FamilyName::System),
+        ("ui-sans-serif", FamilyName::System),
+        ("-apple-system", FamilyName::System),
+        ("BlinkMacSystemFont", FamilyName::System),
+        ("serif", FamilyName::Serif),
+        ("ui-serif", FamilyName::Serif),
+        ("monospace", FamilyName::Monospace),
+        ("ui-monospace", FamilyName::Monospace),
+        ("ui-rounded", FamilyName::Rounded),
+    ];
+    if quoted {
+        return FamilyName::Named(name);
+    }
+    GENERIC
+        .iter()
+        .find(|(keyword, _)| keyword.eq_ignore_ascii_case(name))
+        .map_or(FamilyName::Named(name), |(_, family)| *family)
+}
+
 /// Scans a quoted `fontFamily` item after its opening `quote`: returns the
 /// unescaped, trimmed family name (borrowing when no `\` escape appears) and
 /// the slice after the closing quote (or `""` if unclosed).
@@ -288,15 +313,7 @@ pub fn font_families(value: &str) -> impl Iterator<Item = FamilyName<'_>> {
                 if family.is_empty() {
                     continue;
                 }
-                return Some(match family {
-                    name if quoted => FamilyName::Named(name),
-                    "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                    | "BlinkMacSystemFont" => FamilyName::System,
-                    "serif" | "ui-serif" => FamilyName::Serif,
-                    "monospace" | "ui-monospace" => FamilyName::Monospace,
-                    "ui-rounded" => FamilyName::Rounded,
-                    name => FamilyName::Named(name),
-                });
+                return Some(family_name(family, quoted));
             }
         },
     )
@@ -333,15 +350,7 @@ pub fn for_each_font_family(value: &str, mut resolve: impl FnMut(FamilyName<'_>)
             (name, false)
         };
         if !family.is_empty() {
-            resolve(match family {
-                name if quoted => FamilyName::Named(name),
-                "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                | "BlinkMacSystemFont" => FamilyName::System,
-                "serif" | "ui-serif" => FamilyName::Serif,
-                "monospace" | "ui-monospace" => FamilyName::Monospace,
-                "ui-rounded" => FamilyName::Rounded,
-                name => FamilyName::Named(name),
-            });
+            resolve(family_name(family, quoted));
         }
     }
 }
@@ -473,28 +482,129 @@ impl TextDecoration {
         !self.underline && !self.line_through
     }
 
-    /// How far below the baseline the top edge of a solid underline goes
-    /// when no `underlineOffset` is set: the font's own position
-    /// (`font_top`, the top edge below the baseline), moved down when the
-    /// Latin descenders of the font (`descender`, how far the ink of
-    /// `g j p q y` reaches below the baseline, 0 for a font without them)
-    /// would reach it, leaving a gap of the line's `thickness`, at least a
-    /// point. The line stays whole: it is not broken around the glyphs.
+    /// Where a solid underline goes in text of `size` when no
+    /// `underlineOffset` is set, as the browser draws it
+    /// (`text-underline-position: auto`, WebKit's rule): its thickness is
+    /// `thickness`, or a sixteenth of the size without one
+    /// (`text-decoration-thickness: auto`), and its top edge
+    /// `max(1, ceil(thickness / 2))` points below the baseline. Returns
+    /// that top (y down) and the thickness.
     ///
-    /// Fonts put their underline 7–16% of the em below the baseline while
-    /// their descenders reach 18–23% (SF, Helvetica, Arial, Segoe UI,
-    /// PingFang, Roboto), so drawn there, `g` and `y` cross the line.
-    /// Browsers and Apple's text views break the line around them
-    /// (skip-ink); NSH moves it below them, as CSS's
-    /// `text-underline-position: under` and Pango's low underline do.
+    /// Not the font's own `underlinePosition`, which AppKit uses: fonts
+    /// put it 0.07–0.16 em down, about 0.08 em lower than browsers at
+    /// 48 pt, and a CJK fallback font's lower one would move the line of a
+    /// mixed run. Descenders that cross the line break it ([`SkipInk`]).
     /// Every backend that draws underlines itself follows this; apps do
     /// not call it.
     #[doc(hidden)]
-    pub fn underline_top(font_top: Points, thickness: Points, descender: Points) -> Points {
-        if descender <= Points::ZERO {
-            return font_top;
+    pub fn auto_underline(size: f32, thickness: Option<f32>) -> (f32, f32) {
+        let thickness = thickness
+            .filter(|t| *t > 0.0)
+            .unwrap_or(size.max(0.0) / 16.0);
+        ((thickness / 2.0).ceil().max(1.0), thickness)
+    }
+}
+
+/// How a solid underline skips the ink of the glyphs it runs under, as
+/// browsers (`text-decoration-skip-ink: auto`) and CoreText draw it: the
+/// line stays where it is ([`TextDecoration::auto_underline`] or
+/// `underlineOffset`), and breaks where a glyph's outline crosses it, so the descenders of
+/// `g j p q y` are drawn over a gap instead of through the line.
+///
+/// A backend collects, for each glyph, where its outline crosses the band
+/// [`SkipInk::band`] around the line ([`SkipInk::segment`] per outline
+/// segment), widens each crossing by [`SkipInk::pad`], and draws the
+/// pieces of the line [`SkipInk::pieces`] leaves. Apps do not call it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkipInk {
+    /// Top of the band glyph outlines are tested against, y down from the
+    /// baseline.
+    pub top: f32,
+    /// Bottom of the band.
+    pub bottom: f32,
+    /// How far each crossing is widened on both sides.
+    pub pad: f32,
+}
+
+impl SkipInk {
+    /// Clearance between the line and the ink it skips, in ems of the
+    /// glyphs' font (Chrome and CoreText leave about this much).
+    pub const PAD_EM: f32 = 0.08;
+
+    /// The band for a line whose top edge is `top` below the baseline
+    /// (y down) and `thickness` thick, in a font of `size`: the line
+    /// itself, as Blink tests glyphs against it. Growing it upward would
+    /// catch the bowls of `o e s c` and the bottoms of CJK ideographs that
+    /// dip just under the baseline and break ordinary words; the clearance
+    /// only widens each crossing sideways.
+    pub fn band(top: f32, thickness: f32, size: f32) -> Self {
+        Self {
+            top,
+            bottom: top + thickness,
+            pad: size * Self::PAD_EM,
         }
-        font_top.max(descender + thickness.max(Points(1.0)))
+    }
+
+    /// Where the outline segment `(x0, y0)..(x1, y1)` (y down from the
+    /// baseline) lies inside the band: its left and right x, if any part
+    /// of it does. The crossing of a closed outline with the band spans
+    /// from the least to the greatest of these over its segments.
+    pub fn segment(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<(f32, f32)> {
+        let (lo, hi) = (y0.min(y1), y0.max(y1));
+        if hi < self.top || lo > self.bottom {
+            return None;
+        }
+        if hi - lo <= f32::EPSILON {
+            return Some((x0.min(x1), x0.max(x1)));
+        }
+        let at = |y: f32| x0 + (x1 - x0) * (y - y0) / (y1 - y0);
+        let (a, b) = (at(lo.max(self.top)), at(hi.min(self.bottom)));
+        Some((a.min(b), a.max(b)))
+    }
+
+    /// Whether the line is drawn across a glyph `advance` wide in a font
+    /// of `size` instead of breaking around it: a full-em glyph (CJK
+    /// ideographs, kana, hangul, full-width forms), as WebKit draws
+    /// ideographic scripts over (their bottoms sit on the line by design,
+    /// breaking it would cut under every character). Latin glyphs that
+    /// wide (`M`, `W`) have no descenders to skip.
+    pub fn draws_over(advance: f32, size: f32) -> bool {
+        size > 0.0 && advance >= size * 0.9
+    }
+
+    /// Adds the crossing `span` of one glyph (its own left and right x)
+    /// to `gaps`, widened by the clearance.
+    pub fn push(&self, gaps: &mut Vec<(f32, f32)>, span: Option<(f32, f32)>) {
+        if let Some((l, r)) = span {
+            gaps.push((l - self.pad, r + self.pad));
+        }
+    }
+
+    /// What is left of the line `left..right` outside `gaps` (in any
+    /// order, may overlap): its pieces, left to right. Pieces shorter than
+    /// half a point are dropped, as browsers drop slivers between close
+    /// descenders.
+    pub fn pieces(left: f32, right: f32, gaps: &mut [(f32, f32)]) -> Vec<(f32, f32)> {
+        gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out = Vec::new();
+        let mut at = left;
+        for &(l, r) in gaps.iter() {
+            if r <= at {
+                continue;
+            }
+            if l >= right {
+                break;
+            }
+            if l - at >= 0.5 {
+                out.push((at, l));
+            }
+            at = at.max(r);
+        }
+        if right - at >= 0.5 {
+            out.push((at, right));
+        }
+        out
     }
 }
 
@@ -1033,7 +1143,7 @@ impl TransformOrigin {
             if let Some(pct) = p.strip_suffix('%') {
                 return pct.trim().parse::<f32>().ok().map(|v| fraction(v / 100.0));
             }
-            p.strip_suffix("px")
+            css::strip_unit(p, "px")
                 .unwrap_or(p)
                 .parse::<f32>()
                 .ok()
@@ -1063,7 +1173,7 @@ impl TransformOrigin {
             }
         }
         let z = match parts.get(2) {
-            Some(p) => px(p.strip_suffix("px").unwrap_or(p).parse::<f32>().ok()?),
+            Some(p) => px(css::strip_unit(p, "px").unwrap_or(p).parse::<f32>().ok()?),
             None => Points::ZERO,
         };
         Some(Self {
@@ -2409,6 +2519,7 @@ style_keys! {
     ZIndex = "zIndex": Layout "number" "Order among siblings (stable); also the native stacking order.",
     BoxShadow = "boxShadow": View "string | BoxShadowLayer[]" "CSS `box-shadow`: offsets, blur, spread and color, several separated by commas, `inset` for inner shadows; or its layers (`[{ x: 0, y: 6, blur: 18, color: \"#0000004d\" }]`), which take numbers, not strings. A layer without a color is the text color (CSS's `currentColor`).",
     BackgroundImage = "backgroundImage": View "string" "CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas.",
+    BackgroundClip = "backgroundClip": View "\"border-box\" | \"text\"" "Where `backgroundImage` and `backgroundColor` are drawn: `\"border-box\"` (the default) fills the view, `\"text\"` fills only the glyphs of its text, so with `color: \"transparent\"` a gradient becomes the text's color.",
     Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
@@ -3510,9 +3621,9 @@ fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
         StyleValue::Null => Ok(0.0),
         StyleValue::Str(s) => {
             let s = s.trim();
-            let ms = if let Some(n) = s.strip_suffix("ms") {
+            let ms = if let Some(n) = css::strip_unit(s, "ms") {
                 css::number(n)
-            } else if let Some(n) = s.strip_suffix('s') {
+            } else if let Some(n) = css::strip_unit(s, "s") {
                 css::number(n).map(|n| n * 1000.0)
             } else {
                 css::number(s)
@@ -3533,22 +3644,26 @@ fn timing_function(v: StyleValue<'_>) -> Result<[f32; 4], StyleError> {
         "ease-in" => [0.42, 0.0, 1.0, 1.0],
         "ease-out" => [0.0, 0.0, 0.58, 1.0],
         "ease-in-out" => [0.42, 0.0, 0.58, 1.0],
-        s => {
-            let args = s
-                .strip_prefix("cubic-bezier(")
-                .and_then(|a| a.strip_suffix(')'))
-                .ok_or(StyleError::InvalidValue)?;
-            let n: Vec<f32> = args
-                .split(',')
-                .map(css::number)
-                .collect::<Option<_>>()
-                .ok_or(StyleError::InvalidValue)?;
-            let [a, b, c, d] = n.as_slice() else {
-                return Err(StyleError::InvalidValue);
-            };
-            [*a, *b, *c, *d]
-        }
+        s => cubic_bezier_function(s).ok_or(StyleError::InvalidValue)?,
     })
+}
+
+/// A CSS `cubic-bezier(x1, y1, x2, y2)` timing function. Per CSS Easing
+/// Functions Level 1, `x1` and `x2` must be in `0..=1`; `y1` and `y2` may
+/// overshoot outside `0..=1`.
+pub(crate) fn cubic_bezier_function(s: &str) -> Option<[f32; 4]> {
+    let args = s.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
+    let mut parts = args.split(',').map(css::number);
+    let [x1, y1, x2, y2] = [
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+    ];
+    if parts.next().is_some() {
+        return None;
+    }
+    ((0.0..=1.0).contains(&x1) && (0.0..=1.0).contains(&x2)).then_some([x1, y1, x2, y2])
 }
 
 /// `spring(stiffness, damping)` or `spring(stiffness, damping, mass)`, NSH's
@@ -3979,6 +4094,11 @@ impl StyleKey {
                 Some("hidden") => true,
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
+            K::BackgroundClip => PropertyValue::Bool(match keyword(value)? {
+                None | Some("border-box") => false,
+                Some("text") => true,
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
             K::Visibility => PropertyValue::Bool(match keyword(value)? {
                 None | Some("visible") => false,
                 Some("hidden") | Some("collapse") => true,
@@ -4344,14 +4464,18 @@ fn line_height(value: StyleValue<'_>) -> Result<LineHeight, StyleError> {
     Ok(match value {
         StyleValue::Null | StyleValue::Str("normal") => LineHeight::Normal,
         StyleValue::Number(n) => LineHeight::Points(px(n)),
-        StyleValue::Str(s) if s.ends_with("px") || s.ends_with("pt") || s.ends_with("rem") => {
+        StyleValue::Str(s)
+            if ["px", "pt", "rem"]
+                .iter()
+                .any(|unit| css::strip_unit(s, unit).is_some()) =>
+        {
             LineHeight::Points(px(css::length(s).ok_or(StyleError::InvalidValue)?))
         }
-        StyleValue::Str(s) if s.ends_with('%') || s.ends_with("em") => {
+        StyleValue::Str(s) if s.ends_with('%') || css::strip_unit(s, "em").is_some() => {
             let n = if let Some(n) = s.strip_suffix('%') {
                 css::number(n).map(|n| n / 100.0)
             } else {
-                css::number(s.strip_suffix("em").unwrap_or(s))
+                css::number(css::strip_unit(s, "em").unwrap_or(s))
             }
             .filter(|n| *n >= 0.0)
             .ok_or(StyleError::InvalidValue)?;
@@ -5013,6 +5137,10 @@ impl Style {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.background_images = list);
             }
+            (K::BackgroundClip, V::Bool(v)) => {
+                let v = *v;
+                self.edit_effects(|e| e.background_clip_text = v);
+            }
             (K::MaskImage, V::Gradients(list)) => {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.mask_images = list);
@@ -5153,20 +5281,51 @@ impl Style {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn an_underline_sits_below_the_descenders() {
-        use super::{Points, TextDecoration};
-        let top = |font_top, thickness, descender| {
-            TextDecoration::underline_top(Points(font_top), Points(thickness), Points(descender)).0
+    fn an_underline_sits_where_the_browser_puts_it() {
+        use super::TextDecoration;
+        // WebKit at 16/24/48 pt: a 1/1.5/3 pt line, its top 1/1/2 pt
+        // below the baseline.
+        assert_eq!(TextDecoration::auto_underline(16.0, None), (1.0, 1.0));
+        assert_eq!(TextDecoration::auto_underline(24.0, None), (1.0, 1.5));
+        assert_eq!(TextDecoration::auto_underline(48.0, None), (2.0, 3.0));
+        // A thickness of its own keeps the gap at half of it, at least 1.
+        assert_eq!(TextDecoration::auto_underline(16.0, Some(4.0)), (2.0, 4.0));
+        assert_eq!(TextDecoration::auto_underline(16.0, Some(0.0)), (1.0, 1.0));
+    }
+
+    #[test]
+    fn an_underline_breaks_where_glyphs_cross_it() {
+        use super::SkipInk;
+        // A 1 pt line 1.5 pt below the baseline at 10 pt: the band is the
+        // line itself, so ink that only dips under the baseline is kept.
+        let band = SkipInk::band(1.5, 1.0, 10.0);
+        assert!((band.top - 1.5).abs() < 1e-5 && (band.bottom - 2.5).abs() < 1e-5);
+        assert_eq!(band.segment(0.0, 0.0, 3.0, 1.2), None);
+        // A segment above the band (an `o`'s bowl) does not cross it; a
+        // descender's stem does, at its x; a slanted tail across the band
+        // spans the x it has inside it.
+        assert_eq!(band.segment(0.0, -5.0, 3.0, 0.5), None);
+        assert_eq!(band.segment(2.0, -5.0, 2.0, 3.0), Some((2.0, 2.0)));
+        let (l, r) = band.segment(0.0, 0.0, 4.0, 4.0).unwrap();
+        assert!((l - 1.5).abs() < 1e-5 && (r - 2.5).abs() < 1e-5);
+        // The line keeps what is outside the widened crossings, and drops
+        // a sliver between two close descenders.
+        let mut gaps = Vec::new();
+        band.push(&mut gaps, Some((5.0, 6.0)));
+        band.push(&mut gaps, Some((2.0, 3.0)));
+        band.push(&mut gaps, Some((7.0, 7.5)));
+        // A full-em glyph (CJK) is drawn over; a Latin one is skipped.
+        assert!(SkipInk::draws_over(16.0, 16.0) && !SkipInk::draws_over(9.0, 16.0));
+        let near = |a: &[(f32, f32)], b: &[(f32, f32)]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| (x.0 - y.0).abs() < 1e-4 && (x.1 - y.1).abs() < 1e-4)
         };
-        // SF at 14 pt: its underline (top 1.7 pt below the baseline) is
-        // above the bottom of `g` (2.5 pt): moved a thickness (0.8, at
-        // least a point) under it.
-        assert_eq!(top(1.7, 0.8, 2.5), 3.5);
-        assert_eq!(top(1.7, 1.5, 2.5), 4.0);
-        // A font whose underline is already clear of its descenders, or
-        // one without them (emoji), keeps its own.
-        assert_eq!(top(5.0, 1.0, 2.5), 5.0);
-        assert_eq!(top(1.7, 1.0, 0.0), 1.7);
+        assert!(near(&gaps[..1], &[(4.2, 6.8)]));
+        let pieces = SkipInk::pieces(0.0, 10.0, &mut gaps);
+        assert!(near(&pieces, &[(0.0, 1.2), (8.3, 10.0)]), "{pieces:?}");
+        assert_eq!(SkipInk::pieces(0.0, 10.0, &mut []), vec![(0.0, 10.0)]);
     }
 
     #[test]
@@ -5346,6 +5505,14 @@ mod tests {
     }
 
     #[test]
+    fn durations_read_their_unit_in_any_case() {
+        use super::{StyleValue, duration};
+        assert_eq!(duration(StyleValue::Str("150ms")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("150MS")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("0.2S")), Ok(200.0));
+    }
+
+    #[test]
     fn font_family_lists_name_their_families_in_order() {
         use super::{FamilyName, font_families};
         let list: Vec<_> =
@@ -5370,6 +5537,33 @@ mod tests {
             [FamilyName::Rounded]
         );
         assert_eq!(font_families(" , ").count(), 0);
+    }
+
+    #[test]
+    fn generic_families_are_keywords_in_any_case() {
+        use super::{FamilyName, css_font_families, font_families, for_each_font_family};
+        let value = "Monospace, SANS-SERIF, Serif, UI-Rounded, 'Monospace'";
+        let expected = [
+            FamilyName::Monospace,
+            FamilyName::System,
+            FamilyName::Serif,
+            FamilyName::Rounded,
+            FamilyName::Named("Monospace"),
+        ];
+        assert_eq!(font_families(value).collect::<Vec<_>>(), expected);
+        let mut resolved = Vec::new();
+        for_each_font_family(value, |family| {
+            resolved.push(match family {
+                FamilyName::Named(name) => format!("named {name}"),
+                generic => format!("{generic:?}"),
+            })
+        });
+        assert_eq!(
+            resolved,
+            ["Monospace", "System", "Serif", "Rounded", "named Monospace"]
+        );
+        // The web runtime already writes them as keywords.
+        assert_eq!(css_font_families("Monospace"), "Monospace");
     }
 
     #[test]
@@ -5596,6 +5790,11 @@ mod tests {
         assert_eq!(s.text.line_height_em, Some(1.5));
         s.set("lineHeight", StyleValue::Str("20px")).unwrap();
         assert_eq!(s.text.line_height, Some(px(20.0)));
+        // Units are ASCII case-insensitive.
+        s.set("lineHeight", StyleValue::Str("24PX")).unwrap();
+        assert_eq!(s.text.line_height, Some(px(24.0)));
+        s.set("lineHeight", StyleValue::Str("1.25EM")).unwrap();
+        assert_eq!(s.text.line_height_em, Some(1.25));
         s.set("lineHeight", StyleValue::Null).unwrap();
         assert_eq!(
             (
@@ -5913,6 +6112,8 @@ mod tests {
             p("0 0").offset(size(px(100.0), px(50.0))),
             (point(px(-50.0), px(-25.0)), Points::ZERO)
         );
+        assert_eq!(p("10PX 0").x, DefiniteLength::from(px(10.0)));
+        assert_eq!(p("right 5 3Px").z, px(3.0));
         assert!(TransformOrigin::parse("sideways").is_none());
     }
 
@@ -6442,6 +6643,45 @@ mod tests {
     }
 
     #[test]
+    fn cubic_bezier_validates_x_control_points_in_unit_range() {
+        use StyleValue::Str;
+        let mut s = Style::default();
+        s.set("animationName", Str("spin")).unwrap();
+        // Boundary x1/x2 values (0 and 1) and overshooting y1/y2 values are valid.
+        for (input, expected) in [
+            ("cubic-bezier(0, 0, 1, 1)", [0.0, 0.0, 1.0, 1.0]),
+            ("cubic-bezier(0, -0.5, 1, 1.5)", [0.0, -0.5, 1.0, 1.5]),
+            (
+                "cubic-bezier(0.3, 1.25, 0.6, -0.25)",
+                [0.3, 1.25, 0.6, -0.25],
+            ),
+            ("cubic-bezier(1, 0, 0, 1)", [1.0, 0.0, 0.0, 1.0]),
+        ] {
+            s.set("transitionTimingFunction", Str(input)).unwrap();
+            assert_eq!(s.view.transition.unwrap().easing, expected, "{input}");
+            s.set("animationTimingFunction", Str(input)).unwrap();
+            assert_eq!(s.view.animation.unwrap().easing, expected, "{input}");
+        }
+        // Per CSS Easing Functions Level 1 §2.2.1, x1 and x2 must lie in [0, 1],
+        // and all control points must be finite numbers.
+        for bad in [
+            "cubic-bezier(-0.1, 0, 0.5, 1)",
+            "cubic-bezier(1.5, 0, 0.5, 1)",
+            "cubic-bezier(0.5, 0, -0.1, 1)",
+            "cubic-bezier(0.5, 0, 1.5, 1)",
+            "cubic-bezier(-0.5, 0, 1.5, 1)",
+            "cubic-bezier(NaN, 0, 0.5, 1)",
+            "cubic-bezier(0.5, 0, inf, 1)",
+            "cubic-bezier(0.5, NaN, 0.5, 1)",
+            "cubic-bezier(0.5, 0, 0.5, -inf)",
+        ] {
+            for key in ["transitionTimingFunction", "animationTimingFunction"] {
+                assert!(s.set(key, Str(bad)).is_err(), "{key}: {bad}");
+            }
+        }
+    }
+
+    #[test]
     fn corner_radii_override_the_shorthand_in_any_order() {
         let mut s = Style::default();
         s.set("borderTopLeftRadius", StyleValue::Number(4.0))
@@ -6748,6 +6988,30 @@ mod tests {
             s.set("fontStyle", StyleValue::Str("oblique")),
             Err(StyleError::InvalidValue)
         );
+    }
+
+    #[test]
+    fn background_clip_text_parses() {
+        let mut s = Style::default();
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        assert!(s.view.effects.as_ref().unwrap().background_clip_text);
+        s.set("backgroundClip", StyleValue::Str("border-box"))
+            .unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        s.set("backgroundClip", StyleValue::Null).unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
+        assert!(s.set("backgroundClip", StyleValue::Str("padding")).is_err());
     }
 
     #[test]

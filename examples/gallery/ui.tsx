@@ -80,7 +80,7 @@ export function PageHeader(props: {
           accessibilityLabel="Back"
           hitSlop={6}
           class="hover:bg-hover active:bg-accent"
-          style={{ height: 28, flexDirection: "row", alignItems: "center", gap: 2, paddingLeft: 4, paddingRight: 8, borderRadius: radius.control }}
+          style={{ height: 28, flexDirection: "row", alignItems: "center", gap: 2, paddingStart: 4, paddingEnd: 8, borderRadius: radius.control }}
         >
           <Icon name="back" size={18} tint={tint()} />
           <Text style={{ fontSize: 13, fontWeight: "500", color: tint() }}>Back</Text>
@@ -271,7 +271,7 @@ export function Banner() {
             for (let y = cell / 2; y < height; y += cell) {
               for (let x = cell / 2; x < width; x += cell) {
                 // Strongest at the top right, gone before the copy.
-                const d = Math.hypot((width - x) / (width * 0.75), y / (height * 1.3));
+                const d = Math.hypot((width - x) / (width * 0.75), y / (height * 0.6));
                 const k = 1 - d;
                 if (k <= 0) continue;
                 const n = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
@@ -307,13 +307,14 @@ export function Logo(props: { size: number }) {
  * phone's bar shows it there) and what it shows as the lead.
  */
 function DemoHead() {
+  const shown = computed(() => shownDemo(desktop()));
   return (
-    <If when={shownDemo()}>
+    <If when={shown()}>
       <View style={{ gap: terminal ? 0 : 4 }}>
         <If when={desktop()}>
-          <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>{shownDemo()!.name}</Text>
+          <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>{shown()!.name}</Text>
         </If>
-        <Text style={{ fontSize: desktop() ? 13 : 15, lineHeight: desktop() ? 18 : 21, color: colors.muted }}>{shownDemo()!.detail}</Text>
+        <Text style={{ fontSize: desktop() ? 13 : 15, lineHeight: desktop() ? 18 : 21, color: colors.muted }}>{shown()!.detail}</Text>
       </View>
     </If>
   );

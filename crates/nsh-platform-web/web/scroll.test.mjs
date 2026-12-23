@@ -130,6 +130,112 @@ test('scrollbarInset keeps the bar clear of bars floating over the view', () => 
   assert.equal(player.barEdge(h), 180);
 });
 
+test('a nested horizontal bar sits on the visible part of its view', () => {
+  const outer = {
+    clientWidth: 300, clientHeight: 200,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 300, bottom: 200 }),
+  };
+  const inner = {
+    _horizontal: true, clientWidth: 300, clientHeight: 1000,
+    parentElement: outer,
+    getBoundingClientRect: () => ({ left: 0, top: -80, right: 300, bottom: 920 }),
+  };
+  const style = { overflow: 'auto', overflowX: 'auto', overflowY: 'auto', zoom: '' };
+  const previous = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => style;
+  try {
+    assert.deepEqual(player.barVisible(inner), { top: 80, left: 0, bottom: 280, right: 300 });
+    assert.equal(player.barEdge(inner), 280);
+  } finally {
+    if (previous) globalThis.getComputedStyle = previous;
+    else delete globalThis.getComputedStyle;
+  }
+});
+
+test('unnested scroll skips layout reads and nested scroll batches reads before writes without querySelectorAll', () => {
+  const p = Object.create(Player.prototype);
+  p.idiom = 'desktop';
+  p.scrolls = new Set();
+  p.schedule = () => {};
+  p.fadeEdges = () => {};
+  p.wasm = { nsh_scroll: () => {} };
+  const root = { _id: 0, _clips: false, parentElement: null };
+  p.root = root;
+
+  // Unnested scroll view: zero getBoundingClientRect / getComputedStyle / querySelectorAll.
+  let styleReads = 0;
+  const previous = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => { styleReads++; return { overflow: 'visible', zoom: '' }; };
+  try {
+    const plainWrap = { _id: 1, _clips: false, parentElement: root };
+    const topScroll = {
+      _id: 2, _kind: 'scroll', _clips: true, _indicator: true, _applied: 0,
+      parentElement: plainWrap, isConnected: true,
+      clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 1000,
+      scrollLeft: 0, scrollTop: 40,
+      getBoundingClientRect() { throw new Error('unnested scroll must not read layout'); },
+      querySelectorAll() { throw new Error('scroll must not call querySelectorAll'); },
+    };
+    p.scrolls.add(topScroll);
+    assert.equal(p.barVisible(topScroll), null);
+    assert.equal(p.barEdge(topScroll), 300);
+    assert.equal(styleReads, 0);
+
+    // Nested scroll inside outer: reads happen before any DOM style writes,
+    // and NSH _clips avoids getComputedStyle altogether.
+    const ops = [];
+    const outerThumb = { style: { display: '', set cssText(v) { ops.push(['write', 'outer', v]); } } };
+    const innerThumb = { style: { display: '', set cssText(v) { ops.push(['write', 'inner', v]); } } };
+    const builtInCell = { style: { set translate(v) { ops.push(['write', 'builtin', v]); }, get translate() { return ''; } } };
+    const inner = {
+      _id: 3, _kind: 'scroll', _clips: true, _horizontal: true, _indicator: true, _hasPinned: true,
+      isConnected: true, currentCSSZoom: 1,
+      clientWidth: 300, clientHeight: 1000, scrollWidth: 900, scrollHeight: 1000,
+      scrollLeft: 0, scrollTop: 0,
+      _bar: { firstChild: innerThumb },
+      children: [{ _pinned: true, _anchor: { firstElementChild: builtInCell } }],
+      getBoundingClientRect() {
+        ops.push(['read', 'inner']);
+        return { left: 0, top: -80, right: 300, bottom: 920 };
+      },
+    };
+    const outer = {
+      _id: 4, _kind: 'scroll', _clips: true, _indicator: true, _applied: 0,
+      parentElement: root, isConnected: true, currentCSSZoom: 1,
+      clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 1000,
+      scrollLeft: 0, scrollTop: 80,
+      _bar: { firstChild: outerThumb },
+      contains: (node) => node === inner,
+      getBoundingClientRect() {
+        ops.push(['read', 'outer']);
+        return { left: 0, top: 0, right: 300, bottom: 200 };
+      },
+      querySelectorAll() { throw new Error('nested scroll must not call querySelectorAll'); },
+    };
+    inner.parentElement = outer;
+    p.scrolls.add(outer);
+    p.scrolls.add(inner);
+
+    p.scrolled(outer);
+    clearTimeout(outer._barTimer);
+    assert.equal(styleReads, 0);
+    const firstWrite = ops.findIndex(([kind]) => kind === 'write');
+    const lastRead = ops.findLastIndex(([kind]) => kind === 'read');
+    assert.ok(firstWrite > lastRead && lastRead >= 0, `expected all reads before writes: ${JSON.stringify(ops)}`);
+    assert.ok(ops.some(([k, t, v]) => k === 'write' && t === 'builtin' && v === '0px -720px'));
+
+    // Completely scrolled out of sight: barEdge is null and built-in bar does not shift.
+    inner.getBoundingClientRect = () => ({ left: 0, top: 300, right: 300, bottom: 1300 });
+    const hidden = p.barVisible(inner);
+    assert.equal(p.barEdge(inner, hidden), null);
+    assert.deepEqual(p.builtInBarShift(inner, hidden), [0, 0]);
+    assert.equal(p.barHit(inner, { clientX: 20, clientY: 195 }), false);
+  } finally {
+    if (previous) globalThis.getComputedStyle = previous;
+    else delete globalThis.getComputedStyle;
+  }
+});
+
 // Sticky list cells: the few DOM operations their tracks use.
 class Node {
   constructor(props) {
@@ -200,7 +306,13 @@ globalThis.getSelection = () => ({ rangeCount: 0 });
 function list(horizontal = false) {
   const p = Object.create(Player.prototype);
   p.views = new Map();
-  const el = new Node({ _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node(), className: 'nsh-v nsh-scroll' });
+  const el = new Node({
+    _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node(), className: 'nsh-v nsh-scroll',
+    clientWidth: 300, clientHeight: 200,
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight };
+    },
+  });
   el.append(el._spacer);
   p.views.set(0, el);
   for (const [id, at] of [[1, 0], [3, 40], [5, 500]]) {
@@ -530,6 +642,9 @@ function scroller() {
   const el = new Node({
     _id: 1, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: p.root,
     clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 5000, scrollLeft: 0, scrollTop: 0,
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight };
+    },
     scrollTo({ left, top }) {
       this.scrollLeft = Math.min(Math.max(left, 0), this.scrollWidth - this.clientWidth);
       this.scrollTop = Math.min(Math.max(top, 0), this.scrollHeight - this.clientHeight);

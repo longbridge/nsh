@@ -22,7 +22,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -75,8 +75,9 @@ pub(crate) const WM_NSH_TICK: u32 = WM_APP + 2;
 const WM_NSH_CALL: u32 = WM_APP + 3;
 /// A context menu to show ([`crate::chrome::show_popup`]).
 pub(crate) const WM_NSH_MENU: u32 = WM_APP + 4;
-/// The embedding app's root window was shown, hidden, minimized or
-/// restored ([`observe_root`]).
+/// The embedding app's root window was moved, shown, hidden, minimized or
+/// restored ([`observe_root`]); `wparam` is non-zero when its position
+/// changed (`SWP_NOMOVE` unset).
 const WM_NSH_ROOT: u32 = WM_APP + 5;
 /// The system tray's notifications ([`crate::tray`]).
 pub(crate) const WM_NSH_TRAY: u32 = WM_APP + 6;
@@ -936,6 +937,26 @@ pub(crate) fn dpi(hwnd: HWND) -> u32 {
 }
 
 /// Tells the surface the window's client size and scale.
+pub(crate) fn sync_size_now(surface: &Rc<Surface>, hwnd: HWND) {
+    sync_size(surface, hwnd);
+}
+
+/// Whether `hwnd`'s live non-empty client pixel size differs from
+/// `surface.pixel_size()`, meaning `WM_SIZE` will immediately follow
+/// `WM_WINDOWPOSCHANGED` and report `window_state` after `sync_size`.
+fn client_size_differs(surface: &Surface, hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: plain query with a local out value.
+    unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() && {
+        let px = (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        );
+        px != (0, 0) && px != surface.pixel_size()
+    }
+}
+
+/// Tells the surface the window's client size and scale.
 fn sync_size(surface: &Rc<Surface>, hwnd: HWND) {
     let mut rect = RECT::default();
     // SAFETY: plain call with a local out value.
@@ -1043,6 +1064,17 @@ pub(crate) fn is_paintable(hwnd: HWND) -> bool {
     }
 }
 
+/// True when `hwnd` is a layered window currently passing pointer input
+/// through to windows beneath it (`WS_EX_LAYERED | WS_EX_TRANSPARENT`).
+pub(crate) fn is_transparent_to_mouse(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain style query on a window handle.
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+    ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) == (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)
+}
+
 /// A UI thread that runs closures posted from other threads: its
 /// message-only dispatcher window. Capture it on the UI thread where the
 /// work starts and carry it to wherever the work finishes.
@@ -1107,8 +1139,9 @@ unsafe extern "system" fn dispatch_proc(
 /// Keeps the window out of DWM's composition (cloaked) while its first
 /// background is prepared. A window shown without this is composited and
 /// animated with its default light client surface before the app paints.
+/// A headless app's windows stay so ([`crate::headless`]).
 pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
-    let value: i32 = cloaked.into();
+    let value: i32 = (cloaked || crate::headless::is_enabled()).into();
     // SAFETY: a BOOL-sized attribute value.
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -1145,18 +1178,26 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) -> bool {
         .is_ok();
         let changed = set && (!known || (current != 0) != dark);
         if changed && known && IsWindowVisible(hwnd).as_bool() {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            frame_changed(hwnd);
         }
         changed
     }
+}
+
+/// Has DWM redraw the frame of `hwnd` (`SWP_FRAMECHANGED`).
+pub(crate) fn frame_changed(hwnd: HWND) {
+    // SAFETY: a plain call on a live window.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
 }
 
 /// Runs the message loop until the last top-level window closes.
@@ -1257,6 +1298,21 @@ fn hi(l: isize) -> i32 {
     ((l >> 16) & 0xFFFF) as i16 as i32
 }
 
+/// Whether a `WM_WINDOWPOSCHANGED`'s `WINDOWPOS` flags indicate the window's
+/// position changed (`SWP_NOMOVE` unset).
+pub(crate) fn window_pos_moved(flags: SET_WINDOW_POS_FLAGS) -> bool {
+    !flags.contains(SWP_NOMOVE)
+}
+
+/// Whether `lparam` of a `WM_WINDOWPOSCHANGED` message carries a `WINDOWPOS`
+/// whose position changed (`SWP_NOMOVE` unset).
+pub(crate) fn lparam_window_moved(lparam: LPARAM) -> bool {
+    // SAFETY: `WM_WINDOWPOSCHANGED`'s `lparam` is either null or points to a
+    // valid `WINDOWPOS` for the duration of this message.
+    unsafe { (lparam.0 as *const WINDOWPOS).as_ref() }
+        .is_some_and(|pos| window_pos_moved(pos.flags))
+}
+
 /// Has the embedding app's root window tell `child`, an embedded surface's
 /// window, what the app's state follows: `WM_ACTIVATEAPP`,
 /// `WM_POWERBROADCAST` (the system woke) and the session's end
@@ -1308,7 +1364,8 @@ unsafe extern "system" fn root_proc(
                 SendMessageW(child, msg, Some(wparam), Some(lparam));
             }
             WM_WINDOWPOSCHANGED => {
-                SendMessageW(child, WM_NSH_ROOT, None, None);
+                let moved = lparam_window_moved(lparam);
+                SendMessageW(child, WM_NSH_ROOT, Some(WPARAM(usize::from(moved))), None);
             }
             WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
                 SendMessageW(child, WM_NSH_ROOT_PRESS, None, None);
@@ -1462,6 +1519,8 @@ fn users_pointer(msg: u32) -> bool {
             | WM_XBUTTONUP
             | WM_MOUSEWHEEL
             | WM_MOUSEHWHEEL
+            | WM_POINTERENTER
+            | WM_POINTERLEAVE
             | WM_POINTERDOWN
             | WM_POINTERUPDATE
             | WM_POINTERUP
@@ -1730,6 +1789,11 @@ fn handle(
         }
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_SIZE => {
+            // Any held title-bar drag press or uncaptured mouse button cannot
+            // survive a maximize/restore or external resize; clear them so
+            // subsequent clicks never stall behind stale state.
+            crate::chrome::press_lost(surface, hwnd);
+            clear_uncaptured_buttons(surface, hwnd, data);
             let minimized = wparam.0 == SIZE_MINIMIZED as usize;
             let paintable = !minimized && is_paintable(hwnd);
             // Filled first: the frame below waits for the layout, and DWM
@@ -1740,6 +1804,9 @@ fn handle(
                 fill_background(surface, hwnd);
             }
             sync_size(surface, hwnd);
+            if data.top_level && data.window.is_none() {
+                crate::window_state::report_main(surface);
+            }
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
             if minimized {
@@ -1776,6 +1843,9 @@ fn handle(
             crate::window_state::displays_changed(surface);
         }
         WM_MOUSEMOVE => {
+            if from_touch() {
+                return Some(LRESULT(0));
+            }
             if crate::chrome::press_moved(surface, hwnd, lparam) {
                 return Some(LRESULT(0));
             }
@@ -1805,13 +1875,45 @@ fn handle(
             surface.retry_timer_fired();
             return Some(LRESULT(0));
         }
+        WM_PARENTNOTIFY
+            if !surface.testing()
+                && matches!(
+                    wparam.0 as u32 & 0xffff,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                ) =>
+        {
+            // Windows notifies each ancestor in its own client pixels.
+            // Leave the original click to the child.
+            let at = POINT {
+                x: lo(lparam.0),
+                y: hi(lparam.0),
+            };
+            if let Some(id) = crate::native::component_at(surface, hwnd, at)
+                && !agent_holds(wparam.0 as u32 & 0xffff)
+            {
+                let (x, y) = point(lparam);
+                crate::input::press_on_native(surface, id, x, y);
+            }
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
         | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
                 return Some(LRESULT(0));
             }
+            // A click on the performance monitor's panel is the monitor's.
+            if msg == WM_LBUTTONDOWN && data.buttons.get() == 0 {
+                let (x, y) = point(lparam);
+                if surface.press_fps_panel(data.window, x, y) {
+                    return Some(LRESULT(0));
+                }
+            }
             let button = button_of(msg, wparam);
             if data.buttons.get() == 0 {
+                // Receiving a client button press proves no modal size/move
+                // loop or title-bar drag press is active; clear any stale
+                // state so the release is never swallowed.
+                data.shell.sizing.set(false);
+                crate::chrome::press_lost(surface, hwnd);
                 // SAFETY: plain call on this window.
                 unsafe { SetCapture(hwnd) };
             }
@@ -1820,8 +1922,14 @@ fn handle(
             let (x, y) = point(lparam);
             // The window takes the keyboard when clicked (an embedded
             // child window does not get it by itself), unless a web view
-            // is clicked: it takes the keyboard itself.
-            if !crate::input::raw_at(surface, x, y) {
+            // is clicked (it takes the keyboard itself) or the window is
+            // not focusable: `SetFocus` would activate it, which its
+            // `WM_MOUSEACTIVATE` answer refused, and take the keyboard
+            // from the window that has it, as a submenu would from its
+            // menu.
+            if !crate::input::raw_at(surface, x, y)
+                && shell(hwnd).is_none_or(|s| s.attrs().focusable)
+            {
                 // SAFETY: plain call.
                 let _ = unsafe { SetFocus(Some(hwnd)) };
             }
@@ -1834,6 +1942,9 @@ fn handle(
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
             if from_touch() {
+                return Some(LRESULT(0));
+            }
+            if msg == WM_LBUTTONUP && surface.release_fps_panel() {
                 return Some(LRESULT(0));
             }
             let button = button_of(msg, wparam);
@@ -1871,15 +1982,15 @@ fn handle(
             // SAFETY: plain call; wheel positions are in screen pixels.
             let _ = unsafe { ScreenToClient(hwnd, &mut p) };
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            // One notch (120) scrolls three lines of 16 points, as the
-            // system's default; deltas that are not whole notches come from
-            // precision touchpads and high-resolution wheels.
-            let points = delta / 120.0 * lines_per_notch() * 16.0;
+            // One notch (120) scrolls `lines_per_notch()` lines vertically or
+            // `chars_per_notch()` characters horizontally, each 16 points (3 by
+            // default); deltas that are not whole notches come from precision
+            // touchpads and high-resolution wheels.
             let precise = (delta as i32) % 120 != 0;
             let (dx, dy) = if msg == WM_MOUSEHWHEEL {
-                (points, 0.0)
+                (delta / 120.0 * chars_per_notch() * 16.0, 0.0)
             } else {
-                (0.0, -points)
+                (0.0, -(delta / 120.0 * lines_per_notch() * 16.0))
             };
             crate::input::wheel(
                 surface,
@@ -1895,8 +2006,13 @@ fn handle(
             );
             return Some(LRESULT(0));
         }
-        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-            return touch_or_pen(surface, hwnd, scale, msg, wparam);
+        WM_POINTERENTER
+        | WM_POINTERLEAVE
+        | WM_POINTERDOWN
+        | WM_POINTERUPDATE
+        | WM_POINTERUP
+        | WM_POINTERCAPTURECHANGED => {
+            return touch_or_pen(surface, hwnd, scale, msg, wparam, None);
         }
         WM_SETCURSOR if lo(lparam.0) == HTCLIENT as i32 => {
             update_cursor(surface, hwnd, scale);
@@ -1958,23 +2074,41 @@ fn handle(
         | WM_DWMCOLORIZATIONCOLORCHANGED
         | WM_TIMECHANGE => {
             crate::system::settings_changed(surface);
-            // The taskbar moved, or the work area changed.
+            // The taskbar moved, the work area changed, or wheel scroll
+            // settings changed (`SPI_SETWHEELSCROLLLINES` / `SPI_SETWHEELSCROLLCHARS`).
             if msg == WM_SETTINGCHANGE {
+                clear_wheel_settings();
                 crate::window_state::displays_changed(surface);
             }
         }
-        WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
+        WM_ACTIVATEAPP => {
+            crate::system::app_activated(surface, wparam.0 != 0);
+        }
         // Shown, hidden, minimized or restored (after `WS_VISIBLE` / `WS_MINIMIZE`
-        // have been committed, before default handling sends `WM_SIZE`).
+        // have been committed, before default handling sends `WM_SIZE`). Only
+        // defer reporting to `WM_SIZE` when the live non-empty client size
+        // actually changed so same-size `SetWindowPos` show/hide calls still
+        // report `window_state`.
         WM_WINDOWPOSCHANGED => {
-            if data.top_level {
+            if !surface.testing() && !is_paintable(hwnd) {
+                crate::input::window_hidden(surface, data.window.unwrap_or(ROOT_ID));
+            }
+            if data.top_level && !client_size_differs(surface, hwnd) {
                 crate::window_state::report_main(surface);
             }
             crate::system::lifecycle_changed(surface);
             crate::box_none::shown_or_hidden(hwnd);
+            if lparam_window_moved(lparam) {
+                crate::native::window_moved(surface, hwnd);
+            }
         }
         // An embedded surface's: its root window's ([`observe_root`]).
-        WM_NSH_ROOT => crate::system::lifecycle_changed(surface),
+        WM_NSH_ROOT => {
+            crate::system::lifecycle_changed(surface);
+            if wparam.0 != 0 {
+                crate::native::window_moved(surface, hwnd);
+            }
+        }
         // The system woke from sleep (`wakeCount()`): top-level windows
         // hear it, an embedded surface's from its root ([`observe_root`]);
         // the app's other windows ([`crate::app_window`]) show the same
@@ -2113,7 +2247,12 @@ fn window_api(
         }
         WM_EXITSIZEMOVE => {
             shell.sizing.set(false);
+            crate::chrome::press_lost(surface, hwnd);
+            clear_uncaptured_buttons(surface, hwnd, data);
             crate::chrome::hold_ended(hwnd);
+            if data.window.is_none() {
+                sync_size(surface, hwnd);
+            }
             match data.window {
                 Some(id) => crate::app_window::state_changed(surface, id),
                 None => crate::window_state::report_main(surface),
@@ -2125,7 +2264,12 @@ fn window_api(
             if !active {
                 // The press on a drag region it held will see no release.
                 crate::chrome::press_lost(surface, hwnd);
-                crate::input::window_deactivated(surface, data.window.unwrap_or(ROOT_ID));
+                crate::input::window_deactivated(
+                    surface,
+                    data.window.unwrap_or(ROOT_ID),
+                    hwnd,
+                    HWND(lparam.0 as _),
+                );
             }
             match data.window {
                 Some(id) => {
@@ -2144,6 +2288,9 @@ fn window_api(
         }
         WM_WINDOWPOSCHANGED => {
             if let Some(id) = data.window {
+                if !surface.testing() && !is_paintable(hwnd) {
+                    crate::input::window_hidden(surface, id);
+                }
                 crate::app_window::state_changed(surface, id);
                 // Shown, hidden, minimized or restored: the app's state
                 // follows its own windows (the host never shows).
@@ -2222,82 +2369,383 @@ fn sys_close(hwnd: HWND, lparam: LPARAM) -> crate::shell::SysClose {
     }
 }
 
+/// Decoded Win32 `WM_POINTER*` action for touch or pen input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerStep {
+    kind: PointerKind,
+    button: u8,
+    buttons: u8,
+    touch: bool,
+    pen: bool,
+    clear_sample: bool,
+}
+
+/// The `POINTER_FLAG_*BUTTON` bits held in `flags`, numbered as
+/// [`PointerEvent::buttons`] numbers them (bit 0 left through bit 4 forward).
+fn pointer_buttons(flags: u32) -> u8 {
+    // POINTER_FLAG_FIRSTBUTTON..FIFTHBUTTON.
+    const BUTTON_FLAGS: [u32; 5] = [0x10, 0x20, 0x40, 0x80, 0x100];
+    (0..5)
+        .filter(|&b| flags & BUTTON_FLAGS[b] != 0)
+        .fold(0u8, |held, b| held | (1 << b))
+}
+
+/// Maps `POINTER_BUTTON_CHANGE_TYPE` (`1..=10`) to `(button_index, is_down)`.
+fn pointer_button_change(change: i32) -> Option<(u8, bool)> {
+    match change {
+        // POINTER_CHANGE_FIRSTBUTTON_DOWN..FIFTHBUTTON_UP.
+        1 => Some((0, true)),
+        2 => Some((0, false)),
+        3 => Some((1, true)),
+        4 => Some((1, false)),
+        5 => Some((2, true)),
+        6 => Some((2, false)),
+        7 => Some((3, true)),
+        8 => Some((3, false)),
+        9 => Some((4, true)),
+        10 => Some((4, false)),
+        _ => None,
+    }
+}
+
+fn first_button(buttons: u8) -> u8 {
+    (0..5u8).find(|&b| buttons & (1 << b) != 0).unwrap_or(0)
+}
+
+/// Decodes a `WM_POINTER*` message's Win32 pointer type, flags, button change
+/// and pen barrel state into a [`PointerStep`], or `None` to leave it to
+/// `DefWindowProcW` (`PT_MOUSE`, touch hover enter/leave, unknown types).
+fn pointer_step(
+    msg: u32,
+    pointer_type: u32,
+    flags: u32,
+    button_change: i32,
+    barrel: bool,
+) -> Option<PointerStep> {
+    // POINTER_INPUT_TYPE: PT_TOUCH (2), PT_PEN (3).
+    const PT_TOUCH: u32 = 2;
+    const PT_PEN: u32 = 3;
+    // POINTER_FLAGS: INRANGE, INCONTACT, CANCELED.
+    const INRANGE: u32 = 0x0000_0002;
+    const INCONTACT: u32 = 0x0000_0004;
+    const CANCELED: u32 = 0x0000_8000;
+
+    if pointer_type != PT_TOUCH && pointer_type != PT_PEN {
+        return None;
+    }
+    if pointer_type == PT_TOUCH {
+        return match msg {
+            WM_POINTERDOWN => Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: false,
+            }),
+            WM_POINTERUPDATE => Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: false,
+            }),
+            WM_POINTERUP => Some(PointerStep {
+                kind: if flags & CANCELED != 0 {
+                    PointerKind::Cancel
+                } else {
+                    PointerKind::Up
+                },
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: true,
+            }),
+            WM_POINTERCAPTURECHANGED => Some(PointerStep {
+                kind: PointerKind::Cancel,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: true,
+            }),
+            // Touch does not hover.
+            _ => None,
+        };
+    }
+
+    // Pen (`PT_PEN`).
+    let mut held = pointer_buttons(flags);
+    // A pen contact that omits explicit button flags still holds a button:
+    // secondary when the barrel switch is held, otherwise primary.
+    if held == 0 && flags & INCONTACT != 0 {
+        held = if barrel { 1 << 1 } else { 1 };
+    }
+    let change = pointer_button_change(button_change);
+    match msg {
+        WM_POINTERENTER => Some(PointerStep {
+            kind: PointerKind::Move,
+            button: 0,
+            buttons: held,
+            touch: false,
+            pen: true,
+            clear_sample: false,
+        }),
+        WM_POINTERLEAVE => Some(PointerStep {
+            kind: PointerKind::Leave,
+            button: 0,
+            buttons: 0,
+            touch: false,
+            pen: true,
+            clear_sample: true,
+        }),
+        WM_POINTERCAPTURECHANGED => Some(PointerStep {
+            kind: PointerKind::Cancel,
+            button: 0,
+            buttons: 0,
+            touch: false,
+            pen: true,
+            clear_sample: true,
+        }),
+        WM_POINTERDOWN => {
+            if flags & CANCELED != 0 {
+                return Some(PointerStep {
+                    kind: PointerKind::Cancel,
+                    button: 0,
+                    buttons: 0,
+                    touch: false,
+                    pen: true,
+                    clear_sample: true,
+                });
+            }
+            let button = match change {
+                Some((b, true)) => b,
+                _ => first_button(held),
+            };
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button,
+                buttons: held | (1 << button),
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        }
+        WM_POINTERUP => {
+            if flags & CANCELED != 0 {
+                return Some(PointerStep {
+                    kind: PointerKind::Cancel,
+                    button: 0,
+                    buttons: 0,
+                    touch: false,
+                    pen: true,
+                    clear_sample: true,
+                });
+            }
+            let button = match change {
+                Some((b, false)) => b,
+                _ => 0,
+            };
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button,
+                buttons: held & !(1 << button),
+                touch: false,
+                pen: true,
+                clear_sample: flags & INRANGE == 0,
+            })
+        }
+        WM_POINTERUPDATE => {
+            if flags & CANCELED != 0 {
+                return Some(PointerStep {
+                    kind: PointerKind::Cancel,
+                    button: 0,
+                    buttons: 0,
+                    touch: false,
+                    pen: true,
+                    clear_sample: true,
+                });
+            }
+            match change {
+                Some((button, true)) => Some(PointerStep {
+                    kind: PointerKind::Down,
+                    button,
+                    buttons: held | (1 << button),
+                    touch: false,
+                    pen: true,
+                    clear_sample: false,
+                }),
+                Some((button, false)) => Some(PointerStep {
+                    kind: PointerKind::Up,
+                    button,
+                    buttons: held & !(1 << button),
+                    touch: false,
+                    pen: true,
+                    clear_sample: false,
+                }),
+                None => Some(PointerStep {
+                    kind: PointerKind::Move,
+                    button: 0,
+                    buttons: held,
+                    touch: false,
+                    pen: true,
+                    clear_sample: false,
+                }),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A touch's or a pen's `WM_POINTER*` message: its point is in `hwnd`'s
 /// client area at `scale` (the window whose root view picks it: an
-/// overlay's popup passes its overlay's window, [`popup_message`]). The
-/// mouse's come as mouse messages: `None`.
+/// overlay's popup passes its overlay's window, [`popup_message`], with
+/// `popup` set to the popup's own `HWND`). The mouse's come as mouse
+/// messages: `None`.
 fn touch_or_pen(
     surface: &Rc<Surface>,
     hwnd: HWND,
     scale: f32,
     msg: u32,
     wparam: WPARAM,
+    popup: Option<HWND>,
 ) -> Option<LRESULT> {
+    // POINTER_FLAGS: INRANGE.
+    const INRANGE: u32 = 0x0000_0002;
     let id = (wparam.0 & 0xFFFF) as u32;
+    let pointer = id + 2;
     let mut info = POINTER_INFO::default();
     // SAFETY: a local out value; fails for ids that are gone.
     if unsafe { GetPointerInfo(id, &mut info) }.is_err() {
+        // If Windows already discarded the pointer frame before delivering
+        // capture loss or pen leave, still cancel/leave any known pointer.
+        if let Some(is_pen) = crate::input::known_pointer_is_pen(pointer) {
+            let kind = match msg {
+                WM_POINTERCAPTURECHANGED => Some(PointerKind::Cancel),
+                WM_POINTERLEAVE if is_pen => Some(PointerKind::Leave),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                crate::input::pointer(
+                    surface,
+                    PointerEvent {
+                        kind,
+                        x: -1.0,
+                        y: -1.0,
+                        button: 0,
+                        buttons: 0,
+                        pointer,
+                        touch: !is_pen,
+                        pen: is_pen,
+                        time: surface.clock(),
+                        modifiers: modifiers(),
+                        clicks: 0,
+                    },
+                );
+                crate::input::set_pen_sample(pointer, None);
+                return Some(LRESULT(0));
+            }
+        }
         return None;
     }
-    // PT_MOUSE (4) comes as mouse messages.
-    if info.pointerType.0 == 4 {
+    let pointer_type = info.pointerType.0 as u32;
+    // PT_MOUSE (4) comes as mouse messages; touch (2) ignores enter/leave.
+    if pointer_type != 2 && pointer_type != 3 {
         return None;
+    }
+    if pointer_type == 2 && matches!(msg, WM_POINTERENTER | WM_POINTERLEAVE) {
+        return None;
+    }
+    let is_pen = pointer_type == 3;
+    // Leaving an overlay popup directly back onto its owner window keeps
+    // hover on the shared root, matching `WM_MOUSELEAVE` in `popup_message`.
+    if is_pen
+        && msg == WM_POINTERLEAVE
+        && popup.is_some()
+        && info.pointerFlags.0 & INRANGE != 0
+        // SAFETY: plain query on screen coordinates.
+        && unsafe { WindowFromPoint(info.ptPixelLocation) } == hwnd
+    {
+        return Some(LRESULT(0));
     }
     let mut p = info.ptPixelLocation;
     // SAFETY: plain call.
     let _ = unsafe { ScreenToClient(hwnd, &mut p) };
-    let kind = match msg {
-        WM_POINTERDOWN => PointerKind::Down,
-        WM_POINTERUP => PointerKind::Up,
-        WM_POINTERCAPTURECHANGED => PointerKind::Cancel,
-        _ => PointerKind::Move,
-    };
     let time = surface.clock();
-    let sample = pen_sample(id, info.pointerType.0 == 3, hwnd, scale, time);
-    crate::input::set_pen_sample(id + 2, Some(sample));
+    let history = matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP);
+    let sample = pen_sample(id, is_pen, hwnd, scale, time, history);
+    let barrel = sample.as_ref().is_some_and(|s| s.barrel);
+    let step = pointer_step(
+        msg,
+        pointer_type,
+        info.pointerFlags.0,
+        info.ButtonChangeType.0,
+        barrel,
+    )?;
+    if let Some(sample) = sample {
+        crate::input::set_pen_sample(pointer, Some(sample));
+    }
+    let (x, y) = (p.x as f32 / scale, p.y as f32 / scale);
+    if step.kind == PointerKind::Down
+        && step.pen
+        && popup.is_none()
+        && !crate::input::raw_at(surface, x, y)
+        && shell(hwnd).is_none_or(|s| s.attrs().focusable)
+    {
+        // SAFETY: plain call on this window.
+        let _ = unsafe { SetFocus(Some(hwnd)) };
+    }
+    let clicks = if step.kind == PointerKind::Down && step.pen {
+        data(hwnd).map_or(1, |d| {
+            count_clicks_in(&d.last_press, step.button, (p.x, p.y))
+        })
+    } else {
+        1
+    };
     crate::input::pointer(
         surface,
         PointerEvent {
-            kind,
-            x: p.x as f32 / scale,
-            y: p.y as f32 / scale,
-            button: 0,
-            buttons: 0,
-            pointer: id + 2,
-            touch: info.pointerType.0 == 2,
-            pen: info.pointerType.0 == 3,
+            kind: step.kind,
+            x,
+            y,
+            button: step.button,
+            buttons: step.buttons,
+            pointer,
+            touch: step.touch,
+            pen: step.pen,
             time,
             modifiers: modifiers(),
-            clicks: 1,
+            clicks,
         },
     );
-    if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
-        crate::input::set_pen_sample(id + 2, None);
+    if step.clear_sample {
+        crate::input::set_pen_sample(pointer, None);
     }
     // Handled pointer messages never reach `DefWindowProc`, so a pen gets
     // no `WM_SETCURSOR`: the resize arrow it showed over the frame would
     // stay (#6362). Set the cursor of the view under the pen, as
     // `WM_SETCURSOR` does for the mouse, only over the client area (a
     // custom title bar's caption keeps the system's cursor).
-    if info.pointerType.0 == 3 && kind != PointerKind::Cancel {
-        let screen = info.ptPixelLocation;
-        // SAFETY: the window's own hit test, with plain values.
-        let hit = unsafe {
-            SendMessageW(
-                hwnd,
-                WM_NCHITTEST,
-                None,
-                Some(LPARAM(
-                    ((screen.y as u16 as isize) << 16) | screen.x as u16 as isize,
-                )),
-            )
+    if step.pen && !matches!(step.kind, PointerKind::Cancel | PointerKind::Leave) {
+        let over_client = popup.is_some() || {
+            let screen = info.ptPixelLocation;
+            // SAFETY: the window's own hit test, with plain values.
+            let hit = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    None,
+                    Some(LPARAM(
+                        ((screen.y as u16 as isize) << 16) | screen.x as u16 as isize,
+                    )),
+                )
+            };
+            hit.0 as u32 == HTCLIENT
         };
-        if hit.0 as u32 == HTCLIENT {
-            set_cursor(crate::input::cursor(
-                surface,
-                p.x as f32 / scale,
-                p.y as f32 / scale,
-            ));
+        if over_client {
+            set_cursor(crate::input::cursor(surface, x, y));
         }
     }
     Some(LRESULT(0))
@@ -2305,10 +2753,19 @@ fn touch_or_pen(
 
 /// The pressure and tilt contact `id` reports (`pen`: a pen, else a
 /// finger), from `GetPointerPenInfo` / `GetPointerTouchInfo`; for a pen,
-/// also its eraser and barrel button and the samples merged into the
-/// message (`hwnd`'s points at `scale`, `time` being the message's
-/// [`crate::input::PointerEvent::time`]).
-fn pen_sample(id: u32, pen: bool, hwnd: HWND, scale: f32, time: f64) -> crate::input::PenSample {
+/// also its eraser and barrel button and (when `history` is set) the samples
+/// merged into the message (`hwnd`'s points at `scale`, `time` being the
+/// message's [`crate::input::PointerEvent::time`]). Returns `None` when the
+/// pointer info query fails so callers keep any last-known pen metadata
+/// during cancel/leave dispatch.
+fn pen_sample(
+    id: u32,
+    pen: bool,
+    hwnd: HWND,
+    scale: f32,
+    time: f64,
+    history: bool,
+) -> Option<crate::input::PenSample> {
     use windows::Win32::UI::Input::Pointer::{
         GetPointerPenInfo, GetPointerTouchInfo, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
     };
@@ -2316,35 +2773,44 @@ fn pen_sample(id: u32, pen: bool, hwnd: HWND, scale: f32, time: f64) -> crate::i
     const BARREL: u32 = 0x1;
     const INVERTED: u32 = 0x2;
     const ERASER: u32 = 0x4;
-    let mut sample = crate::input::PenSample {
-        pen,
-        pressure: None,
-        tilt: (0.0, 0.0),
-        eraser: false,
-        barrel: false,
-        merged: Vec::new(),
-    };
     if pen {
         let mut info = POINTER_PEN_INFO::default();
         // SAFETY: a local out value.
-        if unsafe { GetPointerPenInfo(id, &mut info) }.is_ok() {
-            (sample.pressure, sample.tilt) = pen_values(&info);
-            sample.eraser = info.penFlags & (ERASER | INVERTED) != 0;
-            sample.barrel = info.penFlags & BARREL != 0;
-            sample.merged = pen_history(id, &info, hwnd, scale, time);
+        if unsafe { GetPointerPenInfo(id, &mut info) }.is_err() {
+            return None;
         }
+        let (pressure, tilt) = pen_values(&info);
+        Some(crate::input::PenSample {
+            pen: true,
+            pressure,
+            tilt,
+            eraser: info.penFlags & (ERASER | INVERTED) != 0,
+            barrel: info.penFlags & BARREL != 0,
+            merged: if history {
+                pen_history(id, &info, hwnd, scale, time)
+            } else {
+                Vec::new()
+            },
+        })
     } else {
         // TOUCH_MASK_PRESSURE.
         const TOUCH_PRESSURE: u32 = 0x4;
         let mut info = POINTER_TOUCH_INFO::default();
         // SAFETY: a local out value.
-        if unsafe { GetPointerTouchInfo(id, &mut info) }.is_ok()
-            && info.touchMask & TOUCH_PRESSURE != 0
-        {
-            sample.pressure = Some((info.pressure as f32 / 1024.0).clamp(0.0, 1.0));
+        if unsafe { GetPointerTouchInfo(id, &mut info) }.is_err() {
+            return None;
         }
+        let pressure = (info.touchMask & TOUCH_PRESSURE != 0)
+            .then(|| (info.pressure as f32 / 1024.0).clamp(0.0, 1.0));
+        Some(crate::input::PenSample {
+            pen: false,
+            pressure,
+            tilt: (0.0, 0.0),
+            eraser: false,
+            barrel: false,
+            merged: Vec::new(),
+        })
     }
-    sample
 }
 
 /// The pressure (0 to 1, when sensed) and tilt (degrees) of a pen sample.
@@ -2541,6 +3007,24 @@ fn mouse_event(
     }
 }
 
+/// Clears any held mouse-button mask when `hwnd` no longer owns Win32
+/// mouse capture (for example after a modal resize/move loop or a
+/// maximize/restore transition swallowed the button release), sending a
+/// `PointerKind::Cancel` so the surface's pointer state recovers cleanly.
+fn clear_uncaptured_buttons(surface: &Rc<Surface>, hwnd: HWND, data: &WindowData) {
+    if data.buttons.get() != 0 {
+        // SAFETY: plain query on this thread.
+        let captured = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() };
+        if captured != hwnd {
+            data.buttons.set(0);
+            crate::input::pointer(
+                surface,
+                mouse_event(PointerKind::Cancel, -1.0, -1.0, 0, 0, 0, surface),
+            );
+        }
+    }
+}
+
 /// A click of the primary button that the window held back
 /// ([`crate::chrome::WindowPress`]): down at `from`, up at `to` (client
 /// points).
@@ -2655,32 +3139,77 @@ fn logical_keys(physical: usize, swapped: bool) -> usize {
     (physical & !(LEFT | RIGHT)) | left | right
 }
 
-/// Lines one wheel notch scrolls (the user's setting, 3 by default).
-pub(crate) fn lines_per_notch() -> f32 {
-    thread_local! {
-        static LINES: Cell<Option<f32>> = const { Cell::new(None) };
+thread_local! {
+    /// Cached vertical scroll lines per wheel notch (`SPI_GETWHEELSCROLLLINES`).
+    static WHEEL_LINES: Cell<Option<f32>> = const { Cell::new(None) };
+    /// Cached horizontal scroll characters per wheel notch (`SPI_GETWHEELSCROLLCHARS`).
+    static WHEEL_CHARS: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// Converts a raw `SPI_GETWHEELSCROLLLINES` or `SPI_GETWHEELSCROLLCHARS`
+/// value into the clamped step count per wheel notch.
+fn wheel_steps(raw: u32) -> f32 {
+    // "One screen at a time" (`u32::MAX`) scrolls a generous amount.
+    if raw == u32::MAX {
+        20.0
+    } else {
+        raw.clamp(1, 20) as f32
     }
-    if let Some(l) = LINES.with(Cell::get) {
-        return l;
-    }
-    let mut lines: u32 = 3;
-    // SAFETY: a u32 out value, as SPI_GETWHEELSCROLLLINES expects.
+}
+
+/// Queries a `u32` wheel-scroll setting (`SPI_GETWHEELSCROLLLINES` or
+/// `SPI_GETWHEELSCROLLCHARS`), defaulting to 3 when the query fails.
+fn query_wheel_steps(action: SYSTEM_PARAMETERS_INFO_ACTION) -> f32 {
+    let mut steps: u32 = 3;
+    // SAFETY: a u32 out value, as `SPI_GETWHEELSCROLLLINES` and
+    // `SPI_GETWHEELSCROLLCHARS` expect.
     let _ = unsafe {
         SystemParametersInfoW(
-            SPI_GETWHEELSCROLLLINES,
+            action,
             0,
-            Some(&mut lines as *mut u32 as *mut _),
+            Some(&mut steps as *mut u32 as *mut _),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     };
-    // "One screen at a time" (u32::MAX) scrolls a generous amount.
-    let l = if lines == u32::MAX {
-        20.0
-    } else {
-        lines.clamp(1, 20) as f32
-    };
-    LINES.with(|c| c.set(Some(l)));
-    l
+    wheel_steps(steps)
+}
+
+/// Lines one vertical wheel notch scrolls (the user's setting, 3 by default).
+pub(crate) fn lines_per_notch() -> f32 {
+    if let Some(lines) = WHEEL_LINES.with(Cell::get) {
+        return lines;
+    }
+    let lines = query_wheel_steps(SPI_GETWHEELSCROLLLINES);
+    WHEEL_LINES.with(|c| c.set(Some(lines)));
+    lines
+}
+
+/// Characters one horizontal wheel notch scrolls (the user's setting, 3 by default).
+pub(crate) fn chars_per_notch() -> f32 {
+    if let Some(chars) = WHEEL_CHARS.with(Cell::get) {
+        return chars;
+    }
+    let chars = query_wheel_steps(SPI_GETWHEELSCROLLCHARS);
+    WHEEL_CHARS.with(|c| c.set(Some(chars)));
+    chars
+}
+
+/// Clears cached wheel-scroll settings so the next wheel event re-reads
+/// `SPI_GETWHEELSCROLLLINES` and `SPI_GETWHEELSCROLLCHARS`.
+pub(crate) fn clear_wheel_settings() {
+    WHEEL_LINES.with(|c| c.set(None));
+    WHEEL_CHARS.with(|c| c.set(None));
+}
+
+#[cfg(test)]
+pub(crate) fn set_wheel_settings_for_test(lines: Option<f32>, chars: Option<f32>) {
+    WHEEL_LINES.with(|c| c.set(lines));
+    WHEEL_CHARS.with(|c| c.set(chars));
+}
+
+#[cfg(test)]
+fn cached_wheel_settings_for_test() -> (Option<f32>, Option<f32>) {
+    (WHEEL_LINES.with(Cell::get), WHEEL_CHARS.with(Cell::get))
 }
 
 /// The popup window of an overlay shown beyond its window ([`crate::popup`]) and the window its
@@ -2751,6 +3280,9 @@ pub(crate) fn popup_message(
     let captured = || unsafe { GetCapture() } == hwnd;
     match msg {
         WM_MOUSEMOVE => {
+            if from_touch() {
+                return Some(LRESULT(0));
+            }
             let mut track = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -2870,9 +3402,12 @@ pub(crate) fn popup_message(
             Some(LRESULT(0))
         }
         // Touches and pens: at the same point of its window's client area.
-        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-            touch_or_pen(surface, main, scale, msg, wparam)
-        }
+        WM_POINTERENTER
+        | WM_POINTERLEAVE
+        | WM_POINTERDOWN
+        | WM_POINTERUPDATE
+        | WM_POINTERUP
+        | WM_POINTERCAPTURECHANGED => touch_or_pen(surface, main, scale, msg, wparam, Some(hwnd)),
         // SAFETY: its window, of this thread, handles it as its own: a
         // wheel's position is on the screen.
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -2899,6 +3434,25 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
         p.x as f32 / scale,
         p.y as f32 / scale,
     ));
+}
+
+/// True when the system cursor currently lies over `hwnd` (or one of its
+/// overlay popup windows). Used before content-driven hover repicks so an
+/// inactive or occluded window skips repicking stale coordinates without
+/// firing a spurious `MouseLeave`.
+pub(crate) fn cursor_over(surface: &Surface, hwnd: HWND) -> bool {
+    let mut p = POINT::default();
+    // SAFETY: plain calls with a local out value.
+    let over = unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return false;
+        }
+        // `WindowFromPoint` returns the deepest child HWND, so over a WebView2
+        // or native-component child window this skips NSH repick because those
+        // children own their own hover.
+        WindowFromPoint(p)
+    };
+    over == hwnd || crate::popup::is_popup_of_host(surface, hwnd, over)
 }
 
 /// A style batch does not trigger `WM_SETCURSOR`: apply its cursor at the
@@ -2996,15 +3550,63 @@ struct TickerShared {
     hwnd: isize,
     /// Frames are wanted.
     running: AtomicBool,
+    /// Earliest composition to post, in nanoseconds since the ticker
+    /// started. Zero lets the next composition through.
+    not_before: AtomicU64,
+    epoch: std::time::Instant,
     /// A tick is posted and not handled yet.
     pending: AtomicBool,
     /// The ticker is dropped: the thread ends.
     quit: AtomicBool,
 }
 
+impl TickerShared {
+    fn due(&self) -> bool {
+        let at = self.not_before.load(Ordering::Acquire);
+        at == 0 || self.epoch.elapsed().as_nanos() >= u128::from(at)
+    }
+}
+
+/// An animation's next slot on the ticker's clock, in seconds.
+#[derive(Clone, Copy)]
+struct Cadence {
+    hz: f32,
+    next: f64,
+}
+
+impl Cadence {
+    /// Carry fractional slots across display frames (e.g. 24 Hz on 60 Hz).
+    /// A stall or rate change starts a new period, without catch-up frames.
+    fn advance(previous: Option<Self>, hz: f32, now: f64) -> Self {
+        let period = 1.0 / f64::from(hz);
+        let base = match previous {
+            // Another animation ended before this slot. Keep the slot
+            // for the animations still running at the same rate.
+            Some(slot) if slot.hz == hz && nanos(now) < nanos(slot.next) => return slot,
+            Some(slot) if slot.hz == hz && now - slot.next < period => slot.next,
+            _ => now,
+        };
+        Self {
+            hz,
+            next: base + period,
+        }
+    }
+
+    /// Never sample early: a stepped easing would repeat the previous
+    /// step. Only an earlier finite deadline needs an extra frame.
+    fn not_before(self, deadline: Option<f64>) -> u64 {
+        nanos(deadline.map_or(self.next, |end| self.next.min(end)))
+    }
+}
+
+/// Compare fractional animation slots and the ticker at the same precision.
+fn nanos(seconds: f64) -> u64 {
+    (seconds * 1e9).round() as u64
+}
+
 /// Paces animation frames to the compositor: while running, a thread waits
-/// for each composition (`DwmFlush`) and posts [`WM_NSH_TICK`] unless the
-/// last one is still in the queue. While nothing composes (`DwmFlush`
+/// for each composition (`DwmFlush`) and posts [`WM_NSH_TICK`] when a frame
+/// is due and none is pending. While nothing composes (`DwmFlush`
 /// fails: a locked or remote session) no frames are shown, so none are
 /// ticked: the thread asks again every [`COMPOSITION_RETRY`], and the
 /// surface keeps the times its animations end with a timer meanwhile
@@ -3012,6 +3614,8 @@ struct TickerShared {
 /// left.
 pub(crate) struct Ticker {
     shared: Arc<TickerShared>,
+    /// The UI thread sets the next slot before releasing the pending tick.
+    cadence: Cell<Option<Cadence>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -3024,6 +3628,8 @@ impl Ticker {
         let shared = Arc::new(TickerShared {
             hwnd: hwnd.0 as isize,
             running: AtomicBool::new(true),
+            not_before: AtomicU64::new(0),
+            epoch: std::time::Instant::now(),
             pending: AtomicBool::new(false),
             quit: AtomicBool::new(false),
         });
@@ -3045,31 +3651,59 @@ impl Ticker {
                         std::thread::park_timeout(COMPOSITION_RETRY);
                         continue;
                     }
-                    if !s.pending.swap(true, Ordering::AcqRel) {
-                        // SAFETY: posting is thread-safe.
-                        let posted = unsafe {
-                            PostMessageW(
-                                Some(HWND(s.hwnd as *mut _)),
-                                WM_NSH_TICK,
-                                WPARAM(0),
-                                LPARAM(0),
-                            )
-                        };
-                        if posted.is_err() {
-                            break;
-                        }
+                    // Read the limit after the UI thread released the last
+                    // tick. Keep waiting on DWM even at a low rate: new input
+                    // can ask for the very next composition.
+                    if s.pending.load(Ordering::Acquire) || !s.due() {
+                        continue;
+                    }
+                    s.pending.store(true, Ordering::Release);
+                    // SAFETY: posting is thread-safe.
+                    let posted = unsafe {
+                        PostMessageW(
+                            Some(HWND(s.hwnd as *mut _)),
+                            WM_NSH_TICK,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                    if posted.is_err() {
+                        break;
                     }
                 }
             })
             .ok()?;
         Some(Ticker {
             shared,
+            cadence: Cell::new(None),
             thread: Some(thread),
         })
     }
 
-    /// The posted tick was handled.
-    pub(crate) fn ticked(&self) {
+    /// New frame demand must not wait behind a slow animation.
+    pub(crate) fn uncap(&self) {
+        if self.cadence.take().is_some() {
+            self.shared.not_before.store(0, Ordering::Release);
+        }
+    }
+
+    /// Whether the test driver's fallback may give a frame without DWM.
+    pub(crate) fn due(&self) -> bool {
+        self.shared.due()
+    }
+
+    /// The posted tick was handled. A finite animation may need its last
+    /// frame before the next slot, even at a very low rate.
+    pub(crate) fn ticked(&self, limit: Option<(f32, Option<f64>)>) {
+        if let Some((hz, remaining)) = limit {
+            let now = self.shared.epoch.elapsed().as_secs_f64();
+            let slot = Cadence::advance(self.cadence.get(), hz, now);
+            self.cadence.set(Some(slot));
+            let at = slot.not_before(remaining.map(|left| now + left));
+            self.shared.not_before.store(at, Ordering::Release);
+        } else {
+            self.uncap();
+        }
         self.shared.pending.store(false, Ordering::Release);
     }
 
@@ -3093,6 +3727,7 @@ impl Ticker {
 
     /// No frames are wanted until [`Ticker::resume`].
     pub(crate) fn pause(&self) {
+        self.uncap();
         self.shared.pending.store(false, Ordering::Release);
         self.shared.running.store(false, Ordering::Release);
     }
@@ -3142,8 +3777,56 @@ pub(crate) fn keep<T: 'static>(value: T) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_child(parent: HWND) -> HWND {
+    // SAFETY: the parent belongs to this test thread and owns the child.
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD,
+            0,
+            0,
+            10,
+            10,
+            Some(parent),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_slots_keep_the_requested_average_without_catching_up() {
+        for display in [60_i32, 120, 144] {
+            for hz in [10, 24, 30, 60, 144, 240] {
+                let mut slot: Option<Cadence> = None;
+                let mut ticks = 0;
+                for i in 0..display * 10 {
+                    let now = f64::from(i) / f64::from(display);
+                    if slot.is_none_or(|s| nanos(now) >= s.not_before(None)) {
+                        slot = Some(Cadence::advance(slot, hz as f32, now));
+                        ticks += 1;
+                    }
+                }
+                assert!(
+                    (ticks - 10 * hz.min(display)).abs() <= 1,
+                    "{display} Hz at {hz}: {ticks}"
+                );
+            }
+        }
+        let slot = Cadence::advance(None, 10.0, 0.9);
+        assert_eq!(slot.not_before(Some(0.95)), 950_000_000);
+        assert_eq!(Cadence::advance(Some(slot), 10.0, 0.95).next, 1.0);
+        assert_eq!(Cadence::advance(Some(slot), 10.0, 2.0).next, 2.1);
+        assert_eq!(Cadence::advance(Some(slot), 20.0, 0.95).next, 1.0);
+    }
 
     fn apply(surface: &Rc<Surface>, items: &[nsh_core::MountItem]) {
         for item in items {
@@ -3516,6 +4199,53 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
+    #[test]
+    fn bindings_use_the_character_of_the_window_that_received_the_key() {
+        use nsh_core::keymap::{KeyBinding, Keymap, Keystroke, When};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let a = crate::app_window::tests::open_test_window(surface, 7, None);
+        let b = crate::app_window::tests::open_test_window(surface, 8, None);
+        let binding = KeyBinding::new(
+            1,
+            Keystroke::parse_with("a", false).unwrap(),
+            When::Always,
+            false,
+        )
+        .in_window(7);
+        for table in [
+            Keymap::new(vec![binding]),
+            Keymap::new(vec![]).with_typed(vec![binding]),
+        ] {
+            crate::keymap::set(surface, Arc::new(table));
+            // SAFETY: both windows belong to this thread.
+            let _ = unsafe { SetFocus(Some(a)) };
+            drain_messages(a);
+            drain_messages(b);
+            post_key(a, 0x41, 0x1E);
+            let down = next_message(a).unwrap();
+            assert_eq!(down.message, WM_KEYDOWN);
+            // SAFETY: the message and both windows belong to this test thread.
+            unsafe {
+                let _ = TranslateMessage(&down);
+                assert!(char_queued(a));
+                let _ = SetFocus(Some(b));
+                assert_eq!(GetFocus(), b);
+                // B's character cannot fire A's typed binding or be removed by it.
+                PostMessageW(Some(b), WM_CHAR, WPARAM(13), LPARAM(1)).unwrap();
+                DispatchMessageW(&down);
+            }
+            assert!(!char_queued(a), "A's binding consumes its character");
+            assert!(char_queued(b), "B keeps its character");
+            drain_char(b);
+        }
+        crate::app_window::close_all(surface);
+        // SAFETY: this test's own host.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
     /// A private, untranslated captured key down consumed by an app
     /// binding never scavenges a character it did not make: one posted
     /// after translation would have run and before the dispatch stays.
@@ -3612,6 +4342,230 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
+    /// A secure text field (`secureTextEntry`) keeps the keys that type into
+    /// it — characters, Space, Backspace and AltGr characters — from the app's
+    /// keymap, even for `when: "always"` consuming and pass-through bindings
+    /// (nsh#6800). Shortcuts (`mod+k`, non-typing `ctrl+alt+k`) and non-typing
+    /// keys (`Escape`) keep their bindings, and the same `when: "always"`
+    /// bindings fire in a normal field or once focus leaves the field.
+    #[test]
+    fn a_secure_field_keeps_its_typed_keys_from_app_shortcuts() {
+        use nsh_core::{
+            EventKind, EventPayload, InputConfig, MountItem, PayloadValue, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+
+        struct KeyboardGuard([u8; 256]);
+        impl Drop for KeyboardGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores this thread's keyboard state.
+                let _ = unsafe { SetKeyboardState(&self.0) };
+            }
+        }
+
+        let mut saved = [0u8; 256];
+        // SAFETY: a 256-byte buffer for this thread's keyboard state.
+        let _guard = unsafe { GetKeyboardState(&mut saved) }
+            .ok()
+            .map(|()| KeyboardGuard(saved));
+        let set_keys = |vks: &[u16]| -> bool {
+            let mut state = [0u8; 256];
+            for &vk in vks {
+                state[vk as usize] = 0x80;
+            }
+            // SAFETY: a 256-byte buffer for this thread's keyboard state.
+            unsafe { SetKeyboardState(&state) }.is_ok()
+        };
+        let _ = set_keys(&[]);
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 240.0, 160.0);
+        let hwnd = create(&surface, "NSH secure keymap test", (240, 160), None, false).unwrap();
+
+        let mount_input = |id: NodeId, secure: bool| {
+            let cfg = InputConfig {
+                secure,
+                ..Default::default()
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::geom::rect(0.0, 0.0, 200.0, 40.0),
+                    },
+                    MountItem::Input {
+                        id,
+                        config: Box::new(cfg),
+                    },
+                    MountItem::InputContent {
+                        id,
+                        content: crate::geom::rect(0.0, 0.0, 200.0, 40.0),
+                    },
+                ],
+            );
+        };
+        mount_input(2, true);
+        mount_input(3, false);
+        let secure_view = surface.view(2).expect("secure input");
+        let plain_view = surface.view(3).expect("plain input");
+
+        let bind = |id: u32, key: &str, pass_through: bool| {
+            KeyBinding::new(
+                id,
+                Keystroke::parse(key, Os::Windows).expect("binding stroke"),
+                When::Always,
+                false,
+            )
+            .passing_through(pass_through)
+        };
+        apply(
+            &surface,
+            &[MountItem::Keymap(Arc::new(Keymap::new(vec![
+                bind(1, "q", false),
+                bind(2, "w", true),
+                bind(3, "backspace", false),
+                bind(4, "space", false),
+                bind(5, "mod+k", false),
+                bind(6, "escape", false),
+                bind(7, "ctrl+alt+k", false),
+                bind(8, "ctrl+alt+q", false),
+            ])))],
+        );
+
+        let press = |vk: u16, scan: usize| {
+            post_key(hwnd, vk, scan);
+            drain_messages(hwnd);
+        };
+        let commands = || -> Vec<u32> {
+            surface
+                .take_events()
+                .into_iter()
+                .filter_map(|(_, kind, payload)| match (kind, payload) {
+                    (EventKind::KeyCommand, EventPayload::Value(PayloadValue::Number(id))) => {
+                        Some(id as u32)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Focus inside the secure field: typed keys go to the field and
+        //    no binding fires, neither consuming nor pass-through.
+        crate::text_input::focus(&secure_view);
+        drain_messages(hwnd);
+        surface.take_events();
+        for (vk, scan) in [
+            (0x41, 0x1E), // a
+            (0x51, 0x10), // q (consuming always binding)
+            (0x57, 0x11), // w (pass-through always binding)
+            (0x53, 0x1F), // s
+            (0x20, 0x39), // Space (consuming always binding)
+            (0x58, 0x2D), // x
+            (0x08, 0x0E), // Backspace (consuming always binding)
+        ] {
+            press(vk, scan);
+        }
+        assert_eq!(
+            crate::text_input::text_for_test(&secure_view),
+            "aqws ",
+            "the secure field gets every typed character, Space and Backspace"
+        );
+        assert!(
+            commands().is_empty(),
+            "no always binding (consuming or pass-through) may fire on typed password keys"
+        );
+
+        // Non-typing keys (Escape) keep their bindings in a secure field.
+        press(0x1B, 0x01);
+        assert_eq!(commands(), [6], "Escape keeps its binding");
+
+        // Ctrl shortcuts and non-typing Ctrl+Alt shortcuts keep their bindings,
+        // while a Ctrl+Alt key that queues a typed character (AltGr) stays in
+        // the secure field.
+        if set_keys(&[VK_CONTROL.0]) {
+            press(0x4B, 0x25);
+            assert_eq!(commands(), [5], "mod+k fires in a secure field");
+        }
+        if set_keys(&[VK_CONTROL.0, VK_MENU.0]) {
+            press(0x4B, 0x25);
+            assert_eq!(
+                commands(),
+                [7],
+                "a non-typing ctrl+alt+k shortcut fires in a secure field"
+            );
+
+            // Simulate AltGr+Q producing '@' via WM_CHAR: the ctrl+alt+q
+            // binding must stay silent and the field receives '@'.
+            post_key(hwnd, 0x51, 0x10);
+            let down = next_message(hwnd).expect("ctrl+alt+q key down");
+            // SAFETY: translating and dispatching the test's own message.
+            unsafe {
+                let _ = TranslateMessage(&down);
+                if !char_queued(hwnd) {
+                    PostMessageW(Some(hwnd), WM_CHAR, WPARAM('@' as usize), LPARAM(1)).unwrap();
+                }
+                DispatchMessageW(&down);
+            }
+            drain_messages(hwnd);
+            assert!(
+                commands().is_empty(),
+                "an AltGr character must not fire its ctrl+alt binding in a secure field"
+            );
+            assert_eq!(
+                crate::text_input::text_for_test(&secure_view),
+                "aqws @",
+                "the secure field receives the AltGr character"
+            );
+        }
+        let _ = set_keys(&[]);
+
+        // 2. In a normal (non-secure) text field, when: "always" bindings fire
+        //    as before: consuming ones swallow their keys, pass-through ones
+        //    fire and let the character through.
+        crate::text_input::focus(&plain_view);
+        drain_messages(hwnd);
+        surface.take_events();
+        press(0x51, 0x10); // q
+        press(0x57, 0x11); // w
+        press(0x20, 0x39); // Space
+        press(0x08, 0x0E); // Backspace
+        assert_eq!(
+            commands(),
+            [1, 2, 4, 3],
+            "always bindings fire in a normal text field"
+        );
+        assert_eq!(
+            crate::text_input::text_for_test(&plain_view),
+            "w",
+            "pass-through w still types while consuming bindings take q, Space and Backspace"
+        );
+
+        // 3. Outside any text field, the bindings fire as before.
+        crate::text_input::blur(&plain_view);
+        drain_messages(hwnd);
+        surface.take_events();
+        press(0x51, 0x10); // q
+        press(0x57, 0x11); // w
+        assert_eq!(commands(), [1, 2], "bindings fire outside text fields");
+
+        crate::text_input::stopped(&surface);
+        // SAFETY: the test's own window.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
     #[test]
     fn a_paint_asked_for_while_drawing_comes() {
         if crate::gfx::get().is_err() {
@@ -3693,6 +4647,64 @@ mod tests {
     }
 
     #[test]
+    fn shrink_and_client_click_clear_stale_buttons_and_sizing() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(
+            &surface,
+            "NSH shrink mouse recovery test",
+            (500, 400),
+            None,
+            false,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+        let d = data(hwnd).expect("window data");
+
+        // WM_EXITSIZEMOVE clears stale sizing and uncaptured held buttons.
+        d.shell.sizing.set(true);
+        d.buttons.set(0b1);
+        // SAFETY: sending messages to the test's own live window.
+        unsafe {
+            SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+        }
+        assert!(!d.shell.sizing.get());
+        assert_eq!(d.buttons.get(), 0);
+
+        // WM_SIZE clears stale uncaptured held buttons (e.g. maximize/restore).
+        d.buttons.set(0b1);
+        let size_lparam = LPARAM((400isize << 16) | 500isize);
+        // SAFETY: sending messages to the test's own live window.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SIZE,
+                Some(WPARAM(SIZE_RESTORED as usize)),
+                Some(size_lparam),
+            );
+        }
+        assert_eq!(d.buttons.get(), 0);
+
+        // Even if sizing got stuck again, a client press clears it so clicks succeed.
+        d.shell.sizing.set(true);
+        let click_lparam = LPARAM((50isize << 16) | 50isize);
+        // SAFETY: sending messages to the test's own live window.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(0x1)), Some(click_lparam));
+            SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(click_lparam));
+        }
+        assert!(!d.shell.sizing.get());
+        assert_eq!(d.buttons.get(), 0);
+    }
+
+    #[test]
     fn the_users_pointer_is_its_moves_buttons_wheels_and_touches() {
         // What the system sends a window under the resting pointer when the
         // windows above it change, with no motion.
@@ -3710,9 +4722,12 @@ mod tests {
             WM_XBUTTONUP,
             WM_MOUSEWHEEL,
             WM_MOUSEHWHEEL,
+            WM_POINTERENTER,
+            WM_POINTERLEAVE,
             WM_POINTERDOWN,
             WM_POINTERUPDATE,
             WM_POINTERUP,
+            WM_POINTERCAPTURECHANGED,
         ] {
             assert!(users_pointer(msg), "{msg:#x}");
         }
@@ -3946,5 +4961,461 @@ mod tests {
         app.stop();
         // SAFETY: destroys the test's own host window synchronously.
         unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn pointer_step_decodes_pen_hover_contact_barrel_and_cancel() {
+        const PT_TOUCH: u32 = 2;
+        const PT_PEN: u32 = 3;
+        const PT_MOUSE: u32 = 4;
+        const INRANGE: u32 = 0x0000_0002;
+        const INCONTACT: u32 = 0x0000_0004;
+        const FIRSTBUTTON: u32 = 0x0000_0010;
+        const SECONDBUTTON: u32 = 0x0000_0020;
+        const CANCELED: u32 = 0x0000_8000;
+        const CHANGE_NONE: i32 = 0;
+        const CHANGE_FIRST_DOWN: i32 = 1;
+        const CHANGE_FIRST_UP: i32 = 2;
+        const CHANGE_SECOND_DOWN: i32 = 3;
+        const CHANGE_SECOND_UP: i32 = 4;
+
+        // Pen hover enter, move and leave.
+        assert_eq!(
+            pointer_step(WM_POINTERENTER, PT_PEN, INRANGE, CHANGE_NONE, false),
+            Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        // Holding barrel while hovering in the air must not press a button yet.
+        assert_eq!(
+            pointer_step(WM_POINTERUPDATE, PT_PEN, INRANGE, CHANGE_NONE, true),
+            Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERLEAVE, PT_PEN, 0, CHANGE_NONE, false),
+            Some(PointerStep {
+                kind: PointerKind::Leave,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: true,
+            })
+        );
+
+        // Pen tip down, drag, up (still in hover range), and up (out of range).
+        assert_eq!(
+            pointer_step(
+                WM_POINTERDOWN,
+                PT_PEN,
+                INRANGE | INCONTACT | FIRSTBUTTON,
+                CHANGE_FIRST_DOWN,
+                false,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 0,
+                buttons: 0b01,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERUPDATE,
+                PT_PEN,
+                INRANGE | INCONTACT | FIRSTBUTTON,
+                CHANGE_NONE,
+                false,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0b01,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUP, PT_PEN, INRANGE, CHANGE_FIRST_UP, false),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUP, PT_PEN, 0, CHANGE_FIRST_UP, false),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: true,
+            })
+        );
+
+        // Barrel + tip secondary press / drag / release, plus hover barrel click.
+        assert_eq!(
+            pointer_step(
+                WM_POINTERDOWN,
+                PT_PEN,
+                INRANGE | INCONTACT | SECONDBUTTON,
+                CHANGE_SECOND_DOWN,
+                true,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 1,
+                buttons: 0b10,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERUPDATE,
+                PT_PEN,
+                INRANGE | INCONTACT | SECONDBUTTON,
+                CHANGE_NONE,
+                true,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Move,
+                button: 0,
+                buttons: 0b10,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUP, PT_PEN, INRANGE, CHANGE_SECOND_UP, true),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 1,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERUPDATE,
+                PT_PEN,
+                INRANGE | SECONDBUTTON,
+                CHANGE_SECOND_DOWN,
+                true,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 1,
+                buttons: 0b10,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUPDATE, PT_PEN, INRANGE, CHANGE_SECOND_UP, false),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 1,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: false,
+            })
+        );
+
+        // Pen cancel via WM_POINTERCAPTURECHANGED or POINTER_FLAG_CANCELED.
+        assert_eq!(
+            pointer_step(
+                WM_POINTERCAPTURECHANGED,
+                PT_PEN,
+                INRANGE,
+                CHANGE_NONE,
+                false
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Cancel,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: true,
+            })
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERUP,
+                PT_PEN,
+                INRANGE | CANCELED,
+                CHANGE_FIRST_UP,
+                false,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Cancel,
+                button: 0,
+                buttons: 0,
+                touch: false,
+                pen: true,
+                clear_sample: true,
+            })
+        );
+
+        // Touch ignores enter/leave and keeps contact reporting untouched.
+        assert_eq!(
+            pointer_step(WM_POINTERENTER, PT_TOUCH, INRANGE, CHANGE_NONE, false),
+            None
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERLEAVE, PT_TOUCH, 0, CHANGE_NONE, false),
+            None
+        );
+        assert_eq!(
+            pointer_step(
+                WM_POINTERDOWN,
+                PT_TOUCH,
+                INRANGE | INCONTACT | FIRSTBUTTON,
+                CHANGE_FIRST_DOWN,
+                false,
+            ),
+            Some(PointerStep {
+                kind: PointerKind::Down,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: false,
+            })
+        );
+        assert_eq!(
+            pointer_step(WM_POINTERUP, PT_TOUCH, 0, CHANGE_FIRST_UP, false),
+            Some(PointerStep {
+                kind: PointerKind::Up,
+                button: 0,
+                buttons: 0,
+                touch: true,
+                pen: false,
+                clear_sample: true,
+            })
+        );
+
+        // Mouse is left to WM_MOUSE* messages.
+        assert_eq!(
+            pointer_step(WM_POINTERUPDATE, PT_MOUSE, INRANGE, CHANGE_NONE, false),
+            None
+        );
+    }
+
+    #[test]
+    fn client_size_differs_tracks_real_client_resizes() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(
+            &surface,
+            "NSH WM_WINDOWPOSCHANGED client size check",
+            (400, 300),
+            None,
+            false,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+        let expected_pixels = surface.pixel_size();
+        let expected_scale = dpi(hwnd) as f32 / 96.0;
+        assert!(expected_pixels.0 > 0 && expected_pixels.1 > 0);
+        // Same client size: `WM_WINDOWPOSCHANGED` still reports `window_state`.
+        assert!(!client_size_differs(&surface, hwnd));
+
+        // Mismatched client size: `WM_WINDOWPOSCHANGED` defers to `WM_SIZE`.
+        surface.resized((100, 80), 0.5);
+        assert!(client_size_differs(&surface, hwnd));
+
+        // After syncing, pixel size and scale match again.
+        sync_size_now(&surface, hwnd);
+        assert!(!client_size_differs(&surface, hwnd));
+        assert_eq!(surface.pixel_size(), expected_pixels);
+        assert!((surface.scale() - expected_scale).abs() <= f32::EPSILON);
+    }
+
+    struct ResetWheelSettings;
+
+    impl Drop for ResetWheelSettings {
+        fn drop(&mut self) {
+            clear_wheel_settings();
+        }
+    }
+
+    #[test]
+    fn wheel_steps_clamps_raw_system_values() {
+        assert_eq!(wheel_steps(0), 1.0);
+        assert_eq!(wheel_steps(1), 1.0);
+        assert_eq!(wheel_steps(3), 3.0);
+        assert_eq!(wheel_steps(20), 20.0);
+        assert_eq!(wheel_steps(50), 20.0);
+        assert_eq!(wheel_steps(u32::MAX), 20.0);
+    }
+
+    #[test]
+    fn wm_settingchange_clears_cached_wheel_settings() {
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let _reset = ResetWheelSettings;
+        set_wheel_settings_for_test(Some(99.0), Some(77.0));
+        assert_eq!(lines_per_notch(), 99.0);
+        assert_eq!(chars_per_notch(), 77.0);
+        clear_wheel_settings();
+        assert_eq!(cached_wheel_settings_for_test(), (None, None));
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(
+            &surface,
+            "NSH WM_SETTINGCHANGE wheel cache",
+            (200, 160),
+            None,
+            false,
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+
+        for wparam in [
+            WPARAM(SPI_SETWHEELSCROLLLINES.0 as usize),
+            WPARAM(SPI_SETWHEELSCROLLCHARS.0 as usize),
+            WPARAM(0),
+        ] {
+            set_wheel_settings_for_test(Some(99.0), Some(77.0));
+            assert_eq!(lines_per_notch(), 99.0);
+            assert_eq!(chars_per_notch(), 77.0);
+
+            // SAFETY: sends `WM_SETTINGCHANGE` directly to this test's own hidden window.
+            unsafe {
+                SendMessageW(hwnd, WM_SETTINGCHANGE, Some(wparam), Some(LPARAM(0)));
+            }
+            assert_eq!(cached_wheel_settings_for_test(), (None, None));
+
+            let lines = lines_per_notch();
+            let chars = chars_per_notch();
+            assert!((1.0..=20.0).contains(&lines));
+            assert!((1.0..=20.0).contains(&chars));
+            assert_eq!(lines, query_wheel_steps(SPI_GETWHEELSCROLLLINES));
+            assert_eq!(chars, query_wheel_steps(SPI_GETWHEELSCROLLCHARS));
+            assert_eq!(cached_wheel_settings_for_test(), (Some(lines), Some(chars)));
+        }
+    }
+
+    #[test]
+    fn wheel_messages_scale_vertical_by_lines_and_horizontal_by_chars() {
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        struct WheelRecorder(Rc<RefCell<Vec<crate::input::WheelEvent>>>);
+
+        impl crate::view::Hosted for WheelRecorder {
+            fn draw(&self, _: &mut crate::render::DrawCx<'_>, _: (f32, f32)) {}
+
+            fn raw(&self) -> bool {
+                true
+            }
+
+            fn hit(&self, _: f32, _: f32, _: (f32, f32)) -> bool {
+                true
+            }
+
+            fn wheel(&self, _: f32, _: f32, event: &crate::input::WheelEvent) -> bool {
+                self.0.borrow_mut().push(*event);
+                true
+            }
+        }
+
+        let _reset = ResetWheelSettings;
+        set_wheel_settings_for_test(Some(5.0), Some(2.0));
+
+        let surface = Surface::new(Default::default());
+        let hwnd = create(&surface, "NSH wheel scaling test", (200, 160), None, false).unwrap();
+        let _guard = DestroyOnDrop(hwnd);
+
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let frame = crate::geom::rect(0.0, 0.0, 200.0, 160.0);
+        surface.root.state_mut().frame = frame;
+        surface.root.state_mut().natives.push(crate::view::Native {
+            rect: frame,
+            item: Rc::new(WheelRecorder(recorded.clone())),
+        });
+
+        let wheel_wparam = |delta: i16| WPARAM(usize::from(delta as u16) << 16);
+        let mut at = POINT { x: 10, y: 10 };
+        // SAFETY: wheel messages addressed directly to this test's own hidden window.
+        unsafe {
+            assert!(ClientToScreen(hwnd, &mut at).as_bool());
+            let lparam = LPARAM((u32::from(at.x as u16) | (u32::from(at.y as u16) << 16)) as isize);
+
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_wparam(120)), Some(lparam));
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_wparam(-60)), Some(lparam));
+            SendMessageW(hwnd, WM_MOUSEHWHEEL, Some(wheel_wparam(120)), Some(lparam));
+            SendMessageW(hwnd, WM_MOUSEHWHEEL, Some(wheel_wparam(-120)), Some(lparam));
+
+            // Changing settings via `WM_SETTINGCHANGE` invalidates both caches.
+            SendMessageW(
+                hwnd,
+                WM_SETTINGCHANGE,
+                Some(WPARAM(SPI_SETWHEELSCROLLCHARS.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(cached_wheel_settings_for_test(), (None, None));
+            set_wheel_settings_for_test(Some(4.0), Some(7.0));
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel_wparam(120)), Some(lparam));
+            SendMessageW(hwnd, WM_MOUSEHWHEEL, Some(wheel_wparam(120)), Some(lparam));
+        }
+
+        let summary = |e: &crate::input::WheelEvent| (e.dx, e.dy, e.precise);
+        let events = recorded.borrow();
+        assert_eq!(events.len(), 6);
+        assert_eq!(summary(&events[0]), (0.0, -80.0, false));
+        assert_eq!(summary(&events[1]), (0.0, 40.0, true));
+        assert_eq!(summary(&events[2]), (32.0, 0.0, false));
+        assert_eq!(summary(&events[3]), (-32.0, 0.0, false));
+        assert_eq!(summary(&events[4]), (0.0, -64.0, false));
+        assert_eq!(summary(&events[5]), (112.0, 0.0, false));
     }
 }

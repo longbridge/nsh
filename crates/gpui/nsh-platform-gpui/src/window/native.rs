@@ -38,7 +38,8 @@ mod mac {
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
         NSApplication, NSApplicationActivationPolicy, NSRequestUserAttentionType, NSScreen,
         NSScreenSaverWindowLevel, NSView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
-        NSWindowLevel, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
+        NSWindowLevel, NSWindowOrderingMode, NSWindowSharingType, NSWindowStyleMask,
+        NSWindowTitleVisibility,
     };
     use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, ns_string};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -103,6 +104,15 @@ mod mac {
             w.setCollectionBehavior(b);
         });
         on(&a.shadow, |s| w.setHasShadow(s));
+        // Left out of what other processes read of the screen: AppKit's
+        // `NSWindowSharingNone`.
+        on(&a.capture, |c| {
+            w.setSharingType(if c {
+                NSWindowSharingType::ReadOnly
+            } else {
+                NSWindowSharingType::None
+            })
+        });
         on(&a.taskbar, |t| w.setExcludedFromWindowsMenu(!t));
         on(&a.movable, |m| w.setMovable(m));
         on(&a.resizable, |r| {
@@ -556,6 +566,13 @@ mod win {
         on(&a.focusable, |f| {
             set_style(hwnd, GWL_EXSTYLE, WS_EX_NOACTIVATE, !f)
         });
+        // Left out of screen captures and recordings; before Windows 10
+        // 2004 the call fails and the window still shows in them.
+        on(&a.capture, |c| {
+            let affinity = if c { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+            // SAFETY: a plain call on a live top-level window of this process.
+            unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+        });
         on(&a.resizable, |r| {
             set_style(hwnd, GWL_STYLE, WS_THICKFRAME, r)
         });
@@ -717,6 +734,9 @@ mod win {
     }
 
     pub(crate) fn request_attention(window: &Window, critical: bool) {
+        if !crate::headless::owner().is_null() {
+            return;
+        }
         let Some(hwnd) = hwnd(window) else { return };
         let info = FLASHWINFO {
             cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
@@ -742,7 +762,8 @@ mod win {
         _kind: WindowKind,
     ) {
         let Some(child) = hwnd(window) else { return };
-        let owner = parent.and_then(hwnd).unwrap_or(std::ptr::null_mut());
+        // A headless app's window always has one (`headless`).
+        let owner = parent.and_then(hwnd).unwrap_or_else(crate::headless::owner);
         // SAFETY: a plain call on a live window; the owner outlives it or
         // is cleared before it closes.
         unsafe { SetWindowLongPtrW(child, GWLP_HWNDPARENT, owner as isize) };
