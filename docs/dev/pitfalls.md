@@ -114,6 +114,11 @@ Things that were found the hard way. Read the section of the area you change bef
   the container (`a_box_sized_by_its_content_holds_what_percentages_add`). Items that read nothing take the one pass as before,
   and so does an image inside a box whose own width is still being worked out: its smaller height would come back as a smaller width
   (`an_image_with_a_percentage_keeps_the_boxes_around_it`).
+  Such boxes nest (a thread of replies, each `maxWidth: "90%"`), and each lays out what is in it at a width of its own, so the layouts
+  would multiply with the depth (`nested_boxes_with_percentages_do_not_multiply_layouts`). A box with `WIDTHS_IN` (3) more of them
+  inside each other in it takes the one pass, and can be too short as above. The number is read off the tree below the box, and stops at
+  boxes that can be a relayout boundary, as a change in there does not clear the caches above it
+  (`boxes_in_a_fixed_box_do_not_count_as_nested`).
 - **`MountItem::Insert` positions by sibling (`before`), not by index**: platforms insert their own subviews into containers
   (`UIRefreshControl` at the bottom, scroll indicators), which would shift indices.
 - **Platforms clamp scroll offsets to the content**: UIKit clamps `contentOffset` when `contentSize` shrinks, Android's

@@ -1856,6 +1856,138 @@ fn an_image_with_a_percentage_is_not_answered_from_the_other_pass() {
     assert_eq!(image_box(&[wide, small]), image_box(&[small]));
 }
 
+/// Boxes sized by their content, each a percentage of the one around it at
+/// most (a thread of replies), cost layouts in proportion to the depth and
+/// what is at it, as they do without the percentages worked out: each box
+/// was laid out at the width of every one around it, over and over, 12,013
+/// times in all 16 deep, 56,259 with padding and 486,470 with an image in
+/// each too.
+#[test]
+fn nested_boxes_with_percentages_do_not_multiply_layouts() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    // With `line` in each box, or an image.
+    let layouts = |depth: u32, padding: f32, line: Option<&str>| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for level in 0..=depth {
+            let id = 2 + level * 3;
+            let parent = if level == 0 { ROOT_ID } else { id - 3 };
+            let style = if level == 0 {
+                vec![("width", number(300.0))]
+            } else {
+                vec![
+                    ("alignSelf", text("flex-start")),
+                    ("maxWidth", text("90%")),
+                    ("padding", number(padding)),
+                ]
+            };
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                style_op(id, &style),
+                Op::Create {
+                    id: id + 1,
+                    tag: line.map_or(Tag::Image, |_| Tag::Text),
+                },
+            ]);
+            let mut inserts = vec![(id, id + 1), (parent, id)];
+            if let Some(line) = line {
+                ops.push(Op::CreateText {
+                    id: id + 2,
+                    text: line.into(),
+                });
+                inserts.push((id + 1, id + 2));
+            } else {
+                ops.push(Op::SetProp {
+                    id: id + 1,
+                    prop: Prop::Source(Some(ImageSource {
+                        uri: "asset:/photo.png".into(),
+                        size: Some(size_pt(40.0, 30.0)),
+                        scales: ImageScales::NONE,
+                        data: None,
+                    })),
+                });
+            }
+            for (parent, child) in inserts {
+                ops.push(Op::Insert {
+                    parent,
+                    child,
+                    before: None,
+                });
+            }
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        c.layout.computed
+    };
+    // With the percentages left unresolved, as before the pass that works
+    // them out: 294, 1,085, 2,316, 356, 2,906 and 1,214.
+    let short = Some("hello");
+    let long = Some("a reply that is long enough to wrap to more than one line");
+    for (depth, padding, line, most) in [
+        (8, 0.0, short, 400),
+        (16, 0.0, short, 1300),
+        (16, 4.0, short, 2800),
+        (8, 0.0, long, 550),
+        (16, 0.0, long, 4700),
+        (16, 4.0, None, 1900),
+    ] {
+        let layouts = layouts(depth, padding, line);
+        assert!(
+            layouts <= most,
+            "{depth} deep, padding {padding}, {line:?}: {layouts} layouts"
+        );
+    }
+}
+
+/// Only boxes whose size can reach a container count towards the ones nested
+/// in it: past a few it leaves the percentages out, and a change in a box of
+/// a fixed size does not lay the container out again to notice.
+#[test]
+fn boxes_in_a_fixed_box_do_not_count_as_nested() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let height = |depth: u32, fixed: bool| {
+        let mut c = core();
+        // A container with an item 20 tall, `marginTop: 10%` of its width of
+        // 100, and one of 100 x 50 with `depth` more containers inside each
+        // other.
+        let mut boxes = vec![
+            (2, ROOT_ID, vec![("alignSelf", text("flex-start"))]),
+            (
+                3,
+                2,
+                vec![("height", number(20.0)), ("marginTop", text("10%"))],
+            ),
+            (4, 2, vec![("alignSelf", text("flex-start"))]),
+        ];
+        if fixed {
+            boxes[2].2 = vec![("width", number(100.0)), ("height", number(50.0))];
+        }
+        for id in 5..5 + depth {
+            let style = [("alignSelf", text("flex-start")), ("maxWidth", text("90%"))];
+            boxes.push((id, id - 1, style.to_vec()));
+        }
+        let inner = [("width", number(100.0)), ("height", number(50.0))];
+        boxes.push((5 + depth, 4 + depth, inner.to_vec()));
+        let mut ops = Vec::new();
+        for (id, parent, style) in boxes {
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                style_op(id, &style),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        apply(&mut c, ops);
+        frame_of(&c.commit().unwrap(), 2).unwrap().size.height.0
+    };
+    assert_eq!(height(2, false), 80.0);
+    assert_eq!(height(4, false), 70.0, "the limit is reached");
+    assert_eq!(height(4, true), 80.0);
+}
+
 #[test]
 fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.

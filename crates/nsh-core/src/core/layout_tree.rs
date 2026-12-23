@@ -57,6 +57,7 @@
 
 use std::{
     hash::{Hash, Hasher},
+    num::NonZeroU8,
     rc::Rc,
 };
 
@@ -1564,10 +1565,7 @@ where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
     let n = view.node(node);
-    let vertical = matches!(
-        n.style.flex_direction,
-        FlexDirection::Column | FlexDirection::ColumnReverse
-    );
+    let vertical = is_column(&n.style);
     // A container whose width comes from its content measures its items in
     // the space it was offered, where a percentage of that width is not
     // known yet: padding and margins count as nothing and `width: "50%"` as
@@ -1582,35 +1580,20 @@ where
     // the answer comes from the cache.
     if inputs.axis != RequestedAxis::Horizontal && inputs.known_dimensions.width.is_none() {
         let own = n.style.size.width.into_raw();
-        // In a row an item's `flexBasis` and the gap between two of them are
-        // widths too.
+        let known = inputs.parent_size.width.is_some();
         let mut reads_width = false;
-        let mut asks_parent = false;
-        if !is_definite_dim(own, inputs.parent_size.width.is_some()) {
-            reads_width = !vertical && is_percent(n.style.gap.width.into_raw());
-            for child in view.child_ids(node) {
-                let n = view.node(child);
-                if n.style.position.is_out_of_flow()
-                    || !n.reads_parent.width
-                        && (vertical || !is_percent(n.style.flex_basis.into_raw()))
-                {
-                    continue;
-                }
-                reads_width = true;
-                // While the parent works out its own width, a height
-                // measured here comes back as the known one it asks the
-                // width for, and an image has the width its height gives: a
-                // percentage applied to its height would narrow the parent.
-                // The parent's own layout resolves it, at a known width.
-                if n.context.as_deref().is_some_and(view.tree.replaced) {
-                    asks_parent = true;
-                    reads_width = inputs.parent_size.width.is_some();
-                    break;
-                }
+        if !is_definite_dim(own, known) {
+            let (reads, image) = view.items_read_width(node);
+            reads_width = reads && view.widths_under(node) < WIDTHS_IN;
+            // While the parent works out its own width, a height measured
+            // here comes back as the known one it asks the width for, and an
+            // image has the width its height gives: a percentage applied to
+            // its height would narrow the parent. The parent's own layout
+            // resolves it, at a known width.
+            if image {
+                view.tree.nodes[key(node)].asks_parent = true;
+                reads_width &= known;
             }
-        }
-        if asks_parent {
-            view.tree.nodes[key(node)].asks_parent = true;
         }
         let space = inputs.available_space.width.into_option();
         if reads_width || (vertical && space.is_some()) {
@@ -1687,6 +1670,21 @@ where
         }
     }
     compute_flexbox_layout(view, node, inputs)
+}
+
+/// How many boxes inside each other are laid out at a width worked out first
+/// (`compute_flex_layout`), the innermost ones. Each lays the ones in it out
+/// at a width of its own, so with no limit the layouts multiply with every
+/// level (a thread of replies): past this many, a box takes one pass, and a
+/// percentage of its width counts for nothing in its height.
+const WIDTHS_IN: u8 = 3;
+
+/// Whether `style` lays its items out in a column.
+fn is_column(style: &Style) -> bool {
+    matches!(
+        style.flex_direction,
+        FlexDirection::Column | FlexDirection::ColumnReverse
+    )
 }
 
 /// Whether a node styled `style` reads its parent's width and its parent's
@@ -2046,6 +2044,51 @@ where
             }
         }
         input
+    }
+
+    /// How many boxes with items that read their width are inside each other
+    /// under `node`, up to [`WIDTHS_IN`]. Those in a node that can be a
+    /// relayout boundary do not count: a change in there leaves the caches
+    /// above it, and so this count.
+    fn widths_under(&self, node: NodeId) -> u8 {
+        let n = self.node(node);
+        if let Some(found) = n.cache.widths_under.get() {
+            return found.get() - 1;
+        }
+        let mut widths = 0;
+        for child in self.child_ids(node) {
+            let style = &self.node(child).style;
+            let boundary =
+                n.style.display == Display::Flex && is_definite_in_flex(style, &n.style, true);
+            if !boundary && !style.position.is_out_of_flow() {
+                let reads = self.items_read_width(child).0;
+                widths = widths.max(self.widths_under(child) + reads as u8);
+            }
+        }
+        let widths = widths.min(WIDTHS_IN);
+        n.cache.widths_under.set(NonZeroU8::new(widths + 1));
+        widths
+    }
+
+    /// Whether an item of `node` reads its width, and whether one that does
+    /// is an image. In a row an item's `flexBasis` and the gap between two
+    /// of them are widths too.
+    fn items_read_width(&self, node: NodeId) -> (bool, bool) {
+        let n = self.node(node);
+        let row = !is_column(&n.style);
+        let mut reads = row && is_percent(n.style.gap.width.into_raw());
+        for child in self.child_ids(node) {
+            let n = self.node(child);
+            if !n.style.position.is_out_of_flow()
+                && (n.reads_parent.width || row && is_percent(n.style.flex_basis.into_raw()))
+            {
+                reads = true;
+                if n.context.as_deref().is_some_and(self.tree.replaced) {
+                    return (true, true);
+                }
+            }
+        }
+        (reads, false)
     }
 
     /// What both `compute_child_layout` and `compute_block_child_layout`

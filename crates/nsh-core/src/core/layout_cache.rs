@@ -14,7 +14,7 @@
 //! relayouts. The cache only says whether that one still stands and is
 //! handed it to answer from.
 
-use std::cell::Cell;
+use std::{cell::Cell, num::NonZeroU8};
 
 use taffy::{
     AvailableSpace, CollapsibleMarginSet, LayoutInput, LayoutOutput, RequestedAxis, RunMode, Size,
@@ -107,6 +107,9 @@ pub(crate) struct LayoutCache {
     used: Cell<u16>,
     next: u8,
     mode: u8,
+    /// One more than `View::widths_under` the node (`layout_tree.rs`), once
+    /// asked: that only changes with its cache cleared.
+    pub(super) widths_under: Cell<Option<NonZeroU8>>,
 }
 
 impl LayoutCache {
@@ -117,6 +120,7 @@ impl LayoutCache {
             used: Cell::new(0),
             next: 0,
             mode: 0,
+            widths_under: Cell::new(None),
         }
     }
 
@@ -192,6 +196,7 @@ impl LayoutCache {
 
     pub(crate) fn clear(&mut self) {
         self.laid_out = false;
+        self.widths_under.set(None);
         self.clear_measures();
     }
 
