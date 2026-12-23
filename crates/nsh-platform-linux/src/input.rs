@@ -1264,6 +1264,27 @@ fn app_menu(
     for (index, item) in items.iter().enumerate() {
         match item {
             MenuItem::Action(item) => {
+                if let Some(role) = item.role {
+                    // The target's own selection actions, with GTK's labels.
+                    let (label, name) = match role {
+                        nsh_core::desktop::MenuRole::Copy => (
+                            glib::dgettext(Some("gtk40"), "_Copy").to_string(),
+                            "clipboard.copy",
+                        ),
+                        nsh_core::desktop::MenuRole::SelectAll => (
+                            glib::dgettext(Some("gtk40"), "Select _All").to_string(),
+                            "selection.select-all",
+                        ),
+                        _ => continue,
+                    };
+                    let label = if item.label.is_empty() {
+                        label
+                    } else {
+                        item.label.replace('_', "__")
+                    };
+                    section.append(Some(&label), Some(name));
+                    continue;
+                }
                 let name = format!("item-{index}");
                 let action = gio::SimpleAction::new(&name, None);
                 action.set_enabled(item.enabled && item.id != 0);

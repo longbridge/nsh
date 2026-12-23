@@ -811,10 +811,10 @@ fn selected_text(surface: u64) -> Option<String> {
     })
 }
 
-/// The app's items of `area`'s context menu (`contextMenu`): each reports
-/// its id as the root's `Menu` event.
-fn context_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
-    use nsh_core::desktop::MenuItem;
+/// The app's items of `area`'s context menu (`contextMenu`): Copy and Select
+/// All act on that area; an app's action reports its id as the root's `Menu`.
+fn context_items(area: &NshView, selected: bool, out: &mut Vec<crate::chrome::LocalItem>) {
+    use nsh_core::desktop::{MenuItem, MenuRole};
 
     use crate::chrome::LocalItem;
     let Some(menu) = area.state().props.context_menu.clone() else {
@@ -824,11 +824,25 @@ fn context_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
         match item {
             MenuItem::Action(action) => {
                 let id = action.id;
+                let role = action.role;
+                let target = area.clone();
                 out.push(LocalItem::Item {
-                    role: None,
+                    role,
                     label: action.label.clone().into(),
-                    enabled: action.enabled,
+                    enabled: action.enabled && (role != Some(MenuRole::Copy) || selected),
                     action: Rc::new(move |s| {
+                        if let Some(role) = role {
+                            match role {
+                                MenuRole::Copy => {
+                                    if let Some(text) = selected_text(s.key()) {
+                                        crate::system::set_clipboard_text(&text);
+                                    }
+                                }
+                                MenuRole::SelectAll => select_all(s.key(), &target),
+                                _ => {}
+                            }
+                            return;
+                        }
                         if id != 0 {
                             s.event(
                                 nsh_core::ROOT_ID,
@@ -860,7 +874,7 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
             return;
         }
         let mut items = Vec::new();
-        context_items(area, &mut items);
+        context_items(area, selected, &mut items);
         crate::chrome::popup_actions(surface, items);
         return;
     }

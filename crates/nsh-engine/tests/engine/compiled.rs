@@ -2184,6 +2184,47 @@ fn context_menu_items_run_when_chosen() {
     });
 }
 
+const CONTEXT_MENU_ROLES: &str = r##"import { mount, Text, View } from "nsh";
+
+mount(() => (
+  <View selectable contextMenu={[{ role: "copy" }, { role: "selectAll" }, { role: "quit" }]}>
+    <Text>Some words</Text>
+  </View>
+));
+"##;
+
+/// Copy and Select All stay in a selectable view's custom menu even without
+/// app labels; unrelated application / window roles stay out.
+#[test]
+fn context_menu_keeps_the_selection_roles() {
+    use nsh_core::desktop::{MenuItem, MenuRole};
+
+    let (_engine, rx) = start_app(CONTEXT_MENU_ROLES);
+    let first = next(&rx, |b| {
+        b.items.iter().any(|i| {
+            matches!(i, MountItem::ViewProps { props, .. } if props.selectable_view && props.context_menu.is_some())
+        })
+    });
+    let menu = first
+        .items
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            MountItem::ViewProps { props, .. } if props.selectable_view => {
+                props.context_menu.clone()
+            }
+            _ => None,
+        })
+        .expect("the selectable view's menu");
+    let [MenuItem::Action(copy), MenuItem::Action(select_all)] = &menu[..] else {
+        panic!("only Copy and Select All remain: {menu:?}");
+    };
+    assert_eq!(copy.role, Some(MenuRole::Copy));
+    assert!(copy.label.is_empty());
+    assert_eq!(select_all.role, Some(MenuRole::SelectAll));
+    assert!(select_all.label.is_empty());
+}
+
 const CONTEXT_MENU_EMPTY: &str = r##"import { mount, Text, View } from "nsh";
 
 mount(() => (

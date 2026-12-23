@@ -287,9 +287,9 @@ impl<M: TextEngine> Core<M> {
                     Prop::Source(None)
                 }
             },
-            Prop::SelectionMenu(mut items) => {
+            Prop::ContextMenu(Some(mut items)) => {
                 self.check_item_icons(&mut items);
-                Prop::SelectionMenu(items)
+                Prop::ContextMenu(Some(items))
             }
             Prop::Image(ImageProp::Placeholder(Some(mut source))) => {
                 match self.media_source(&source.uri) {

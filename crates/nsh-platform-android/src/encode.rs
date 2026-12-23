@@ -1223,7 +1223,7 @@ fn audio_command(e: &mut Encoded, command: AudioCommand) {
 /// menu), else the item count followed by each item's id (-1 a separator),
 /// enabled flag, label and icon's URI (-1: none).
 fn context_menu(e: &mut Encoded, menu: Option<&[nsh_core::desktop::MenuItem]>) {
-    use nsh_core::desktop::MenuItem;
+    use nsh_core::desktop::{MenuItem, MenuRole};
     let Some(items) = menu else {
         e.int(-1);
         return;
@@ -1236,7 +1236,14 @@ fn context_menu(e: &mut Encoded, menu: Option<&[nsh_core::desktop::MenuItem]>) {
     for item in items {
         match item {
             MenuItem::Action(action) => {
-                e.int(action.id as i32);
+                // SelectableView.java maps -2 / -3 to the platform's Copy /
+                // Select All item, whose action works on the selection.
+                let id = match action.role {
+                    Some(MenuRole::Copy) => -2,
+                    Some(MenuRole::SelectAll) => -3,
+                    _ => action.id as i32,
+                };
+                e.int(id);
                 e.bool(action.enabled);
                 e.string(action.label.clone());
                 e.opt_string(action.icon.as_ref().map(|icon| &*icon.uri));
@@ -2900,6 +2907,43 @@ mod tests {
             // `sheet_scroll_handoff`.
             assert_eq!(ints[ints.len() - 5], expected);
         }
+    }
+
+    #[test]
+    fn context_menu_roles_use_the_platform_selection_items() {
+        use nsh_core::{
+            desktop::{MenuAction, MenuItem, MenuRole},
+            keymap::When,
+        };
+
+        let role = |role| {
+            MenuItem::Action(MenuAction {
+                id: 0,
+                label: String::new(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: Some(role),
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        let items = [role(MenuRole::Copy), role(MenuRole::SelectAll)];
+        let mut encoded = Encoded::default();
+        context_menu(&mut encoded, Some(&items));
+        let ints: Vec<_> = encoded
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| i32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(ints[0], 2);
+        assert_eq!(ints[1], -2, "Copy uses the platform's selection action");
+        assert_eq!(ints[4], -3, "Select All uses the platform's action");
     }
 
     #[test]

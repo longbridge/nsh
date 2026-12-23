@@ -4235,10 +4235,10 @@ fn trailing_header_item_handlers_run_on_menu_and_drop_when_replaced() {
     assert_eq!(SELECTS.with(|c| c.get()), 2);
 }
 
-/// A selectable view's `context_menu` reaches its view props as plain
-/// items and separators (roles, submenus and shortcuts left out), and a
-/// chosen item's `on_select` runs when the platform reports its id as
-/// the root's `Menu` event.
+/// A selectable view's `context_menu` reaches its view props as plain items,
+/// separators and the selection roles (other roles, submenus and shortcuts
+/// left out), and a chosen item's `on_select` runs when the platform reports
+/// its id as the root's `Menu` event.
 #[test]
 fn context_menu_items_reach_the_view_and_run_when_chosen() {
     use std::cell::Cell;
@@ -4267,6 +4267,8 @@ fn context_menu_items_reach_the_view_and_run_when_chosen() {
                 .context_menu(vec![
                     MenuItem::separator(),
                     MenuItem::role(MenuRole::Copy),
+                    MenuItem::role(MenuRole::SelectAll),
+                    MenuItem::role(MenuRole::Quit),
                     MenuItem::new("Highlight")
                         .shortcut("mod+h")
                         .on_select(|| CHOSEN.with(|c| c.set(c.get() + 1))),
@@ -4295,13 +4297,19 @@ fn context_menu_items_reach_the_view_and_run_when_chosen() {
         .expect("the selectable view's props")
         .expect("its context menu");
     let [
+        PlatformItem::Action(copy),
+        PlatformItem::Action(select_all),
         PlatformItem::Action(highlight),
         PlatformItem::Separator,
         PlatformItem::Action(define),
     ] = &menu[..]
     else {
-        panic!("plain items and one separator between them: {menu:?}");
+        panic!("selection roles, plain items and one separator: {menu:?}");
     };
+    assert_eq!(copy.role, Some(MenuRole::Copy));
+    assert!(copy.label.is_empty());
+    assert_eq!(select_all.role, Some(MenuRole::SelectAll));
+    assert!(select_all.label.is_empty());
     assert_eq!(highlight.label, "Highlight");
     assert_eq!(highlight.shortcut, None);
     assert_ne!(highlight.id, 0);

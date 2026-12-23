@@ -139,13 +139,22 @@ final class SelectableView implements SelectionHandle.Owner {
     /**
      * Sets the app's menu replacing the system's ({@code contextMenu}); null
      * restores the system's menu. An empty menu hides the toolbar. An open
-     * toolbar is rebuilt for the new menu, keeping the selection.
+     * toolbar is refilled in place, without restarting it during a drag.
      */
     void setContextMenu(MenuEntry[] menu) {
         if (sameMenu(appMenu, menu)) return;
         appMenu = menu;
-        if (mode != null) {
+        if (appMenu != null && appMenu.length == 0) {
             hideToolbar();
+            return;
+        }
+        loadIcons();
+        if (mode != null) {
+            android.view.ActionMode open = mode;
+            open.getMenu().clear();
+            fillMenu(open.getMenu());
+            open.invalidate();
+        } else {
             showToolbar();
         }
     }
@@ -843,6 +852,15 @@ final class SelectableView implements SelectionHandle.Owner {
                 group++;
                 continue;
             }
+            // encode.rs's context_menu marks Copy / Select All with -2 / -3.
+            if (entry.id == -2 || entry.id == -3) {
+                int itemId = entry.id == -2 ? android.R.id.copy : android.R.id.selectAll;
+                int label = entry.id == -2 ? android.R.string.copy : android.R.string.selectAll;
+                android.view.MenuItem item = m.add(group, itemId, 50 + i, label);
+                if (entry.label != null && !entry.label.isEmpty()) item.setTitle(entry.label);
+                item.setEnabled(entry.enabled);
+                continue;
+            }
             Images.Image icon = entry.icon == null ? null : icons.get(entry.icon);
             android.view.MenuItem shown = m.findItem(APP_ITEM + i);
             if (shown != null) {
@@ -899,6 +917,24 @@ final class SelectableView implements SelectionHandle.Owner {
         return icon;
     }
 
+    /** Fills a new or open toolbar with the current app or system items. */
+    private void fillMenu(android.view.Menu menu) {
+        if (appMenu != null) {
+            // `contextMenu`: the app's items replace the system's entirely.
+            addAppItems(menu);
+            return;
+        }
+        menu.add(android.view.Menu.NONE, android.R.id.copy, 0, android.R.string.copy)
+                .setAlphabeticShortcut('c');
+        menu.add(android.view.Menu.NONE, android.R.id.selectAll, 1, android.R.string.selectAll)
+                .setAlphabeticShortcut('a');
+        // The system's own "Share" label (TextView's), as TextBox's toolbar.
+        android.content.res.Resources system = android.content.res.Resources.getSystem();
+        int share = system.getIdentifier("share", "string", "android");
+        if (share != 0) menu.add(android.view.Menu.NONE, android.R.id.shareText, 2, system.getString(share));
+        addTextActions(menu);
+    }
+
     private void showToolbar() {
         if (handle == 0 || empty()) return;
         if (appMenu != null && appMenu.length == 0) {
@@ -914,22 +950,8 @@ final class SelectableView implements SelectionHandle.Owner {
         mode = view.startActionMode(new android.view.ActionMode.Callback2() {
             @Override
             public boolean onCreateActionMode(android.view.ActionMode m, android.view.Menu menu) {
-                if (appMenu != null) {
-                    // `contextMenu`: the app's items replace the system's
-                    // entirely; nothing automatic is merged in.
-                    addAppItems(menu);
-                    return menu.size() > 0;
-                }
-                menu.add(android.view.Menu.NONE, android.R.id.copy, 0, android.R.string.copy)
-                        .setAlphabeticShortcut('c');
-                menu.add(android.view.Menu.NONE, android.R.id.selectAll, 1, android.R.string.selectAll)
-                        .setAlphabeticShortcut('a');
-                // The system's own "Share" label (TextView's), as TextBox's toolbar.
-                android.content.res.Resources system = android.content.res.Resources.getSystem();
-                int share = system.getIdentifier("share", "string", "android");
-                if (share != 0) menu.add(android.view.Menu.NONE, android.R.id.shareText, 2, system.getString(share));
-                addTextActions(menu);
-                return true;
+                fillMenu(menu);
+                return menu.size() > 0;
             }
 
             @Override

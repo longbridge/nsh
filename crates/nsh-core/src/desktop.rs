@@ -897,8 +897,9 @@ impl MenuItem {
     /// The app's items of a selection menu (`contextMenu`), which replace
     /// the system's own menu when set: plain items and separators. Inline
     /// sections are expanded ([`Self::with_inline_expanded`]); submenus,
-    /// roles, shortcuts and check marks are left out, as are items with no
-    /// label and separators that separate nothing.
+    /// shortcuts and check marks are left out, as are items with no label
+    /// and separators that separate nothing. Only Copy and Select All keep
+    /// their role: the backends label and run them on the selection.
     pub fn context_menu(items: &[MenuItem]) -> Vec<MenuItem> {
         let mut out: Vec<MenuItem> = Vec::new();
         for item in Self::with_inline_expanded(items) {
@@ -908,7 +909,10 @@ impl MenuItem {
                         out.push(MenuItem::Separator);
                     }
                 }
-                MenuItem::Action(action) if action.role.is_none() && !action.label.is_empty() => {
+                MenuItem::Action(action)
+                    if (action.role.is_none() && !action.label.is_empty())
+                        || matches!(action.role, Some(MenuRole::Copy | MenuRole::SelectAll)) =>
+                {
                     out.push(MenuItem::Action(MenuAction {
                         shortcut: None,
                         checked: None,

@@ -261,10 +261,11 @@
   (`editMenuInteraction:menuForConfiguration:suggestedActions:`; iOS 15's `UIMenuController` shows the system's items
   alone), and Android opens the floating `ActionMode` with Copy, Select All, Share and `PROCESS_TEXT` actions
   (`SelectableView.showToolbar`). Set to `nsh/desktop`'s `MenuItem`s, the app's menu replaces the system menu entirely,
-  with no automatic item merged: the core keeps plain items and separators (`desktop::MenuItem::context_menu`: inline
-  sections expanded; submenus, roles, shortcuts and check marks left out; no leading, trailing or repeated separators),
-  each runs its `onSelect` (nsh-js keeps the functions by the view's id and frees them with it; Rust's live with the
-  binding), and a chosen item is reported as the root's `Menu` event with its id, as a menu's. An empty list shows no
+  with no automatic item merged: the core keeps plain items, separators and the Copy / Select All roles
+  (`desktop::MenuItem::context_menu`: inline sections expanded; other roles, submenus, shortcuts and check marks left
+  out; no leading, trailing or repeated separators). The roles keep the platform's labels and act on the selection.
+  Each app action runs its `onSelect` (nsh-js keeps the functions by the view's id and frees them with it; Rust's live
+  with the binding), reported as the root's `Menu` event with its id, as a menu's. An empty list shows no
   menu, for an app that draws its own bar of actions over the selection (from `onSelectionChange`'s `pageBounds`); the
   highlight, the handles, copying, `clearSelection()`, `selectAll()` and `onSelectionChange` stay. The outermost
   area's menu is the selection's. macOS builds the app-only menu with `chrome::popup_menu`, Windows and GPUI pass the

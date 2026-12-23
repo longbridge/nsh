@@ -580,8 +580,10 @@ pub struct ViewProps {
     /// another is part of the outer one. Texts outside areas select alone.
     pub selectable_view: bool,
     /// The app's menu of a selectable view's selection menu (`contextMenu`):
-    /// plain items and separators, each action's `id` reported as the root's
-    /// `Menu` event when chosen. `None` keeps the platform's own menu; `Some`
+    /// plain items and separators, plus Copy / Select All roles with the
+    /// system's labels and actions on the selection. Each app action's `id`
+    /// is reported as the root's `Menu` event when chosen. `None` keeps the
+    /// platform's own menu; `Some`
     /// replaces it entirely (an empty list shows no menu). The selection's
     /// menu takes the value of the outermost selectable view around it
     /// ([`crate::desktop::MenuItem::context_menu`]).

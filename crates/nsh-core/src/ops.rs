@@ -4592,7 +4592,8 @@ pub enum Prop {
     /// drawing its own bar of actions over the selection from
     /// `onSelectionChange`'s `pageBounds`, while the highlight, the handles,
     /// copying, `clearSelection()`, `selectAll()` and `onSelectionChange`
-    /// stay. Submenus, roles, shortcuts and check marks are left out. A
+    /// stay. Copy and Select All roles act on the selection with the system's
+    /// labels; other roles, submenus, shortcuts and check marks are left out. A
     /// chosen item is reported as the root's [`EventKind::Menu`] with its
     /// id, as a menu's.
     #[prop(js = "contextMenu", on = VIEW, with = crate::js::host_values::context_menu, reset = Prop::ContextMenu(None), ts = "import(\"nsh/desktop\").MenuItem[]")]

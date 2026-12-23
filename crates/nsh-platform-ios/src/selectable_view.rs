@@ -1623,23 +1623,20 @@ impl AreaResponder {
 
     /// The edit menu: the system's `suggested` actions when `contextMenu` is
     /// unset; when set, only the area's items, each group between separators
-    /// an inline section. A chosen item reports its id as the root's `Menu`
-    /// event. `None` when `contextMenu` is set and holds no item left to
-    /// show (the system's are not merged in), so no menu opens.
+    /// an inline section. Copy and Select All run on this responder. An empty
+    /// `UIMenu`, not `None`, prevents UIKit presenting its default menu.
     fn menu_with(&self, suggested: &NSArray<UIMenuElement>) -> Option<Retained<UIMenu>> {
         use nsh_core::desktop::MenuItem;
-        use objc2_ui_kit::{UIAction, UIMenuElementAttributes, UIMenuOptions};
+        use objc2_ui_kit::UIMenuOptions;
 
         let mtm = self.mtm();
         let context = self.superview().and_then(|area| {
             area.downcast_ref::<NshView>()
                 .and_then(NshView::context_menu)
         });
-        let context_is_set = context.is_some();
-        let mut children: Vec<Retained<UIMenuElement>> = if context_is_set {
-            Vec::new()
-        } else {
-            suggested.to_vec()
+        let mut children: Vec<Retained<UIMenuElement>> = match &context {
+            Some(_) => Vec::new(),
+            None => suggested.to_vec(),
         };
         let mut group: Vec<Retained<UIMenuElement>> = Vec::new();
         let flush = |group: &mut Vec<Retained<UIMenuElement>>,
@@ -1661,49 +1658,89 @@ impl AreaResponder {
         if let Some(items) = context {
             for item in items.iter() {
                 match item {
-                    MenuItem::Action(action) => {
-                        let (id, control) = (action.id, self.ivars().control.borrow().clone());
-                        let handler = RcBlock::new(move |_: NonNull<UIAction>| {
-                            if let Some(control) = control.as_ref().filter(|_| id != 0) {
-                                control.dispatch_event(
-                                    nsh_core::ROOT_ID,
-                                    EventKind::Menu,
-                                    EventPayload::Map(vec![(
-                                        "id",
-                                        PayloadValue::Number(f64::from(id)),
-                                    )]),
-                                );
-                            }
-                        });
-                        let image = action.symbol.as_deref().and_then(|name| {
-                            objc2_ui_kit::UIImage::systemImageNamed(&NSString::from_str(name))
-                        });
-                        // SAFETY: UIKit copies the handler; the block stays while
-                        // the action does.
-                        let element = unsafe {
-                            UIAction::actionWithTitle_image_identifier_handler(
-                                &NSString::from_str(&action.label),
-                                image.as_deref(),
-                                None,
-                                (&*handler as *const block2::DynBlock<_>).cast_mut(),
-                                mtm,
-                            )
-                        };
-                        if !action.enabled {
-                            element.setAttributes(UIMenuElementAttributes::Disabled);
-                        }
-                        group.push(Retained::into_super(element));
-                    }
+                    MenuItem::Action(action) => group.push(self.app_action(action)),
                     MenuItem::Separator => flush(&mut group, &mut children),
                     MenuItem::Submenu { .. } => {}
                 }
             }
         }
         flush(&mut group, &mut children);
-        if context_is_set && children.is_empty() {
-            return None;
+        Some(UIMenu::menuWithChildren(
+            &NSArray::from_retained_slice(&children),
+            mtm,
+        ))
+    }
+
+    /// An app item, or Copy / Select All of this area with its standard label.
+    fn app_action(&self, action: &nsh_core::desktop::MenuAction) -> Retained<UIMenuElement> {
+        use nsh_core::desktop::{MenuLabels, MenuRole};
+        use objc2_ui_kit::{UIAction, UIMenuElementAttributes};
+
+        let mtm = self.mtm();
+        let role = action.role;
+        let label = match (action.label.is_empty(), role) {
+            (false, _) => action.label.clone(),
+            (true, Some(role)) => objc2_foundation::NSLocale::preferredLanguages()
+                .firstObject()
+                .and_then(|language| MenuLabels::__for_language(&language.to_string(), false))
+                .unwrap_or_default()
+                .label(role)
+                .to_owned(),
+            (true, None) => String::new(),
+        };
+        let role_enabled = match role {
+            Some(MenuRole::Copy) => !self.ivars().model.borrow().is_empty(),
+            Some(MenuRole::SelectAll) => !self.all_selected(),
+            _ => true,
+        };
+        let (id, control) = (action.id, self.ivars().control.borrow().clone());
+        let this = objc2::rc::Weak::from_retained(&self.retain());
+        let handler = RcBlock::new(move |_: NonNull<UIAction>| {
+            if let Some(role) = role {
+                let Some(this) = this.load() else {
+                    return;
+                };
+                // SAFETY: this responder implements both selection actions;
+                // UIKit calls the handler with the action on the main thread.
+                unsafe {
+                    match role {
+                        MenuRole::Copy => {
+                            let _: () = msg_send![&*this, copy: std::ptr::null::<AnyObject>()];
+                        }
+                        MenuRole::SelectAll => {
+                            let _: () = msg_send![&*this, selectAll: std::ptr::null::<AnyObject>()];
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            if let Some(control) = control.as_ref().filter(|_| id != 0) {
+                control.dispatch_event(
+                    nsh_core::ROOT_ID,
+                    EventKind::Menu,
+                    EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
+                );
+            }
+        });
+        let image = action
+            .symbol
+            .as_deref()
+            .and_then(|name| objc2_ui_kit::UIImage::systemImageNamed(&NSString::from_str(name)));
+        // SAFETY: UIKit copies the handler; the block stays while the action does.
+        let element = unsafe {
+            UIAction::actionWithTitle_image_identifier_handler(
+                &NSString::from_str(&label),
+                image.as_deref(),
+                None,
+                (&*handler as *const block2::DynBlock<_>).cast_mut(),
+                mtm,
+            )
+        };
+        if !action.enabled || !role_enabled {
+            element.setAttributes(UIMenuElementAttributes::Disabled);
         }
-        Some(UIMenu::menuWithChildren(&NSArray::from_retained_slice(&children), mtm))
+        Retained::into_super(element)
     }
 
     /// `UIEditMenuInteraction` on the responder, if the system has it

@@ -1197,8 +1197,10 @@ pub trait Element: IntoElement + Sized {
     /// item's [`MenuItem::on_select`](super::desktop::MenuItem::on_select)
     /// runs when it is chosen; the selected text is the one
     /// [`Interactive::on_text_selection_change`] last reported. Plain items
-    /// and separators only: submenus, roles, shortcuts and check marks are
-    /// left out. The outermost selectable view's menu is the selection's.
+    /// and separators, plus Copy / Select All roles with the system's labels
+    /// and actions on the selection: other roles, submenus, shortcuts and
+    /// check marks are left out. The outermost selectable view's menu is the
+    /// selection's.
     ///
     /// ```ignore
     /// view()
