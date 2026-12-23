@@ -837,6 +837,10 @@ Things that were found the hard way. Read the section of the area you change bef
   edit, connection call and batch end, since keyboards start and end it in many ways (`setComposingRegion` included); a
   value JS sets meanwhile waits for its end (`setText` restarts the keyboard, which commits the pre-edit text), and is
   never applied from inside the text watcher.
+  `setSingleLine`, `setInputType` and `setKeyListener` restart the keyboard as well and drop the composing span, even
+  when they set what is already set: `InputBox.configure` calls them only as the type, `multiline` or `editable`
+  changes, so a field restyled while an input method composes keeps the composition
+  (`tests/input-composition/run.py`).
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on
