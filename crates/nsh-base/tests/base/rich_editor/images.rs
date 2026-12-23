@@ -137,6 +137,8 @@ fn an_image_stands_where_its_box_places_it() {
     let sized = json!({"src": "a.png", "width": 200, "height": 100});
     // Its height is not known until it loads.
     let loading = json!({"src": "a.png", "width": 200});
+    // Nor its width.
+    let unknown = json!({"src": "a.png"});
     // In the box: the image's x, y, width and height; then the box's size.
     let cases = [
         (false, &sized, "w-full", [0, 0, 200, 100, 400, 100]),
@@ -165,6 +167,9 @@ fn an_image_stands_where_its_box_places_it() {
             [0, 0, 80, 40, 80, 40],
         ),
         (false, &loading, "", [0, 0, 200, 0, 200, 0]),
+        (false, &loading, "h-[24px]", [0, 0, 200, 0, 200, 24]),
+        (false, &loading, "min-h-[24px]", [0, 0, 200, 0, 200, 24]),
+        (false, &unknown, "h-[24px]", [0, 0, 0, 0, 0, 24]),
         (true, &sized, "items-center", [100, 0, 200, 100, 400, 100]),
         (true, &sized, "items-end", [200, 0, 200, 100, 400, 100]),
         (

@@ -1179,8 +1179,8 @@ fn render_kind(node: &Node) -> Option<&str> {
 /// a `data:` URI, as `Image` takes them), `alt` (what screen readers say)
 /// and its `width` and `height` in points. A side it leaves out follows
 /// the image's natural size once known ([`image_box`]). With it, the aspect
-/// ratio it shows at.
-fn image_of(node: &Node) -> (View, impl Fn() -> f32 + Copy + 'static) {
+/// ratio it shows at, once its size is known.
+fn image_of(node: &Node) -> (View, impl Fn() -> Option<f32> + Copy + 'static) {
     let attrs = node.attrs();
     let src = attrs
         .get("src")
@@ -1211,12 +1211,12 @@ fn image_of(node: &Node) -> (View, impl Fn() -> f32 + Copy + 'static) {
         el = el.label(alt.to_owned());
     }
     let size = move || image_box(width, height, natural.get());
-    let aspect = move || match size() {
-        (w, h) if w > 0.0 && h > 0.0 => w / h,
-        // The height is not known yet: next to none, as `size` says.
-        (w, _) if w > 0.0 => 1e6,
-        _ => 1.0,
+    let known = move || match size() {
+        (w, h) if w > 0.0 && h > 0.0 => Some(w / h),
+        _ => None,
     };
+    // Until then the image takes no height, as `size` says.
+    let aspect = move || known().unwrap_or(1e6);
     // The app's classes are on the node's box, which may be smaller than the
     // image. A box between them takes the image's size, within the node's
     // width, and shrinks to its height. The image is placed over that box
@@ -1243,7 +1243,7 @@ fn image_of(node: &Node) -> (View, impl Fn() -> f32 + Copy + 'static) {
                 .aspect_ratio(aspect)
                 .max_h_full(),
         );
-    (fitted, aspect)
+    (fitted, known)
 }
 
 /// The size an image node shows at, in points: the `width` and `height`
@@ -2590,11 +2590,28 @@ fn leaf(
         return dynamic(move || {
             let (image, aspect) = image_of(&node);
             if sized.get() {
-                styled(view_box()).child(image)
-            } else {
-                styled(view_box().aspect_ratio(aspect))
-                    .child(image.aspect_ratio(aspect).self_start())
+                return styled(view_box()).child(image);
             }
+            // The node's box has no ratio before the image's size is known:
+            // one made up would make it wide under a height of the app's.
+            let class_node = node.clone();
+            styled(view_box())
+                .app_class(move || {
+                    let ratio = aspect().map(|ratio| format!("aspect-[{ratio}]"));
+                    let classes = props
+                        .classes
+                        .with(|c| parts::join(parts::node_classes(c, &class_node)));
+                    match (ratio, classes) {
+                        (Some(ratio), Some(classes)) => Some(format!("{ratio} {classes}").into()),
+                        (Some(ratio), None) => Some(ratio.into()),
+                        (None, classes) => classes,
+                    }
+                })
+                .child(
+                    image
+                        .aspect_ratio(move || aspect().unwrap_or(1e6))
+                        .self_start(),
+                )
         })
         .into_element();
     }
