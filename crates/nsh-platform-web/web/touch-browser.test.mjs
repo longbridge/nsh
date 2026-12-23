@@ -856,8 +856,7 @@ const panPage = (module, options, scene) => `<!doctype html><meta name="viewport
       p.view(id).dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true,
         pointerType: 'mouse', button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX, clientY }));
     });
-    window.p = p;
-    window.activation = activation;
+    Object.assign(window, { p, box, activation });
     document.body.dataset.ready = '1';
   </script>`;
 
@@ -938,6 +937,19 @@ test('a finger scrolls the list across the axis a pan is bound along', { skip: !
       assert.deepEqual([panned.started, panned.scrolled], [[10], still]);
       await bind(10, 0, false, false);
       assert.ok((await after(up, 2)).scrolled[2][1] > 30);
+      // Nor does the activation left behind end the press of what the view holds.
+      const presses = await evaluate(`(() => {
+        activation(10, [null, 4, null, null, null, null]);
+        box(11, 10, [0, 0, 100, 100]);
+        p.op_e(['e', 11, ['onPress']]);
+        const ended = [], { pressOut } = p;
+        p.pressOut = (pointer, inside) => { ended.push(inside); return pressOut.call(p, pointer, inside); };
+        mouse(11, [50, 50], [50, 57]);
+        p.pressOut = pressOut;
+        p.op_d(['d', 11]);
+        return ended;
+      })()`);
+      assert.deepEqual(presses, [true]);
       await evaluate('activation(10, null)');
       await bind(10, X, false, false);
     });

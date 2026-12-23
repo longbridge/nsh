@@ -15066,7 +15066,7 @@ class Player {
     const [w, h] = layer ? [innerWidth, innerHeight] : [this.root.clientWidth, this.root.clientHeight];
     const admits = (v) => this.startsAt(v._props?.panActivation, x, y, w, h);
     const pans = chain.filter((v) => this.panAxes(v) && admits(v));
-    const gate = chain.find((v) => v._props?.panActivation && admits(v)) ?? null;
+    const gate = chain.find((v) => this.gateOf(v) && admits(v)) ?? null;
     // Scroll views strictly inside a panning view keep touch drags they can scroll (`scrollTakes`).
     const innerScrolls = (host) => (e.pointerType === "touch" && host
       ? chain.slice(0, chain.indexOf(host)).filter((v) => v._kind === "scroll")
