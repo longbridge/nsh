@@ -1,5 +1,5 @@
-// The memory arcs: the part under the pointer steps out of its arc, what lies beyond it fades, and the number runs to
-// the memory of an app up to that part. A name in the key does the same on every arc that has the part.
+// The memory arcs: the part under the pointer steps out of its arc and the number runs to the
+// memory of an app up to that part. A name in the key does the same on every arc that has the part.
 (() => {
   const calm = matchMedia("(prefers-reduced-motion: reduce)"), key = [...document.querySelectorAll(".h-key li")];
   const arcs = [...document.querySelectorAll(".h-gau")].map((box) => {
@@ -19,18 +19,17 @@
     function show(look) {
       const at = parts.findIndex((part) => part.dataset.look === look);
       if (look && at < 0) return;
-      parts.forEach((part, i) => { part.classList.toggle("on", i === at); part.classList.toggle("off", at >= 0 && i > at); });
+      parts.forEach((part, i) => part.classList.toggle("on", i === at));
       if (look) name.textContent = ` · ${key.find((li) => li.dataset.look === look).textContent.trim()}`;
       box.classList.toggle("named", !!look);
       run(mb[look ?? "lit"]);
     }
-    for (const part of parts) part.addEventListener("pointerenter", () => { show(part.dataset.look); mark(part.dataset.look); });
-    box.querySelector("svg").addEventListener("pointerleave", () => { show(); mark(); });
+    for (const part of parts) part.addEventListener("pointerenter", () => show(part.dataset.look));
+    box.querySelector("svg").addEventListener("pointerleave", () => show());
     return show;
   });
-  const mark = (look) => key.forEach((li) => li.classList.toggle("off", !!look && li.dataset.look !== look));
   for (const li of key) {
-    li.addEventListener("pointerenter", () => { arcs.forEach((show) => show(li.dataset.look)); mark(li.dataset.look); });
-    li.addEventListener("pointerleave", () => { arcs.forEach((show) => show()); mark(); });
+    li.addEventListener("pointerenter", () => arcs.forEach((show) => show(li.dataset.look)));
+    li.addEventListener("pointerleave", () => arcs.forEach((show) => show()));
   }
 })();

@@ -15,9 +15,9 @@
   --rule: rgb(14 24 20 / 8%);
   --sys: #1597ec;
   --sky: #52c3ff;
-  --leaf: #76d92b;
-  --said: #c3f09b;
-  --up: #3a9a10;
+  --leaf: #5fd92b;
+  --said: #b6f09b;
+  --up: #319a10;
   --down: #d93a34;
   --well: #f1f4f2;
   --lift: 0 0 0 1px rgb(14 24 20 / 6%), 0 1px 2px rgb(14 24 20 / 4%), 0 16px 32px -16px rgb(14 40 24 / 18%);
@@ -30,8 +30,8 @@ html:not(.light) :is(.f-tile, .f-show) {
   --soft: #98a39e;
   --rule: rgb(255 255 255 / 9%);
   --sys: #4bbcfb;
-  --said: #2f5a17;
-  --up: #8fe34a;
+  --said: #295a17;
+  --up: #79e34a;
   --down: #ff7a70;
   --well: #262c2a;
   --lift: 0 0 0 1px rgb(255 255 255 / 8%), 0 16px 32px -14px rgb(0 0 0 / 70%);
@@ -170,7 +170,7 @@ html:not(.light) .f-keys kbd.on::after { background: #69736f; box-shadow: 0 4px 
 .f-cover-0 { background: radial-gradient(circle at 50% 46%, #fff 0 24%, transparent 25%), var(--sky); position: relative; }
 .f-cover-0::after { content: ""; position: absolute; inset: 52% 0 0; background: repeating-linear-gradient(#1f9fee 0 14%, #7fd6ff 14% 28%); }
 .f-cover-1 { background: radial-gradient(circle at 62% 36%, #10243a 0 26%, transparent 27%), radial-gradient(circle at 48% 48%, #fff 0 32%, transparent 33%), #10243a; }
-.f-cover-2 { background: radial-gradient(circle at 24% 116%, #2f9a0c 0 48%, transparent 49%), radial-gradient(circle at 84% 120%, #55bd1c 0 62%, transparent 63%), #c9f3a2; }
+.f-cover-2 { background: radial-gradient(circle at 24% 116%, #2b9a0c 0 48%, transparent 49%), radial-gradient(circle at 84% 120%, #46bd1c 0 62%, transparent 63%), #bdf3a2; }
 .f-page { background: var(--page); box-shadow: -1px 0 0 var(--rule), -12px 0 28px rgb(14 24 20 / 12%); animation: f-page 5.6s cubic-bezier(.4, 0, .2, 1) infinite; }
 .f-page > b { display: block; margin: 14px 0 6px 12px; height: 18px; }
 .f-page header { display: flex; gap: 14px; margin: 0 18px 10px; white-space: nowrap; }
@@ -194,7 +194,7 @@ html:not(.light) .f-keys kbd.on::after { background: #69736f; box-shadow: 0 4px 
 .f-set p.on::after { content: ""; position: absolute; z-index: 1; inset: 0; border-radius: 18px 18px 4px 4px; border: 2px solid var(--text); }
 .f-set i { position: relative; width: 44px; height: 26px; border-radius: 99px; background: color-mix(in srgb, var(--text) 14%, transparent); }
 .f-set i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgb(0 0 0 / 18%); }
-.f-set .on i { background: #6ed52c; }
+.f-set .on i { background: #5bd52c; }
 .f-set .on i::after { left: 21px; }
 .f-set q { display: block; width: fit-content; margin: 14px auto 0; padding: 7px 14px; border-radius: 10px; quotes: none; font-size: 13px; background: var(--text); color: var(--page); }
 
@@ -223,7 +223,7 @@ html:not(.light) .f-keys kbd.on::after { background: #69736f; box-shadow: 0 4px 
 .f-parts :is(em, i, u) { font-style: normal; text-decoration: none; }
 .f-parts b { padding: 5px 16px; border-radius: 99px; background: var(--text); color: var(--page); font-weight: 400; }
 .p-row { display: flex; gap: 10px; }
-.p-switch { width: 38px; height: 22px; border-radius: 99px; background: radial-gradient(circle at 27px 50%, #fff 0 8.5px, transparent 9px), #6ed52c; }
+.p-switch { width: 38px; height: 22px; border-radius: 99px; background: radial-gradient(circle at 27px 50%, #fff 0 8.5px, transparent 9px), #5bd52c; }
 .p-box, .p-radio { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--text) 24%, transparent); }
 .p-box.on { background: var(--text); color: var(--page); box-shadow: none; }
 .p-radio { border-radius: 50%; }
@@ -239,12 +239,12 @@ html:not(.light) .f-keys kbd.on::after { background: #69736f; box-shadow: 0 4px 
 .p-faces { display: flex; }
 .p-faces i { display: grid; place-items: center; width: 28px; height: 28px; margin-left: -7px; border-radius: 50%; background: #d8efff; color: #0c4a75; box-shadow: 0 0 0 2px var(--page); font-size: 12px; }
 .p-faces i:first-child { margin-left: 0; }
-.p-faces i:nth-child(2) { background: #ddf4c8; color: #2b5e10; }
+.p-faces i:nth-child(2) { background: #d7f4c8; color: #245e10; }
 .p-faces i:nth-child(3) { background: #e9edeb; color: #3c4743; }
 .p-tip { position: relative; padding: 4px 10px; border-radius: 7px; background: var(--text); color: var(--page); font-size: 12px; }
 .p-tip::after { content: ""; position: absolute; bottom: -3px; left: 50%; width: 8px; height: 8px; margin-left: -4px; rotate: 45deg; border-radius: 1.5px; background: inherit; }
 .p-toast { display: flex; align-items: center; gap: 6px; padding: 5px 12px 5px 8px; border-radius: 10px; box-shadow: var(--lift); }
-.p-toast i { display: grid; place-items: center; width: 15px; height: 15px; border-radius: 50%; background: #6ed52c; color: #0d2203; }
+.p-toast i { display: grid; place-items: center; width: 15px; height: 15px; border-radius: 50%; background: #5bd52c; color: #0b2203; }
 .f-show pre i { font-style: normal; }
 .f-show pre .k { color: var(--code-keyword); }
 .f-show pre .t { color: var(--code-type); }
@@ -298,7 +298,7 @@ html:not(.light) .f-keys kbd.on::after { background: #69736f; box-shadow: 0 4px 
 .f-todo label span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .f-todo [type="checkbox"] { appearance: none; flex: none; display: grid; place-items: center; width: 17px; height: 17px; margin: 0; border-radius: 50%; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--text) 26%, transparent); cursor: pointer; }
 .f-todo :checked { background: var(--leaf); box-shadow: none; }
-.f-todo :checked::after { content: ""; width: 8px; height: 4px; margin-top: -2px; border: solid #0d2203; border-width: 0 0 1.6px 1.6px; rotate: -45deg; }
+.f-todo :checked::after { content: ""; width: 8px; height: 4px; margin-top: -2px; border: solid #0b2203; border-width: 0 0 1.6px 1.6px; rotate: -45deg; }
 .f-todo :checked + span { color: var(--soft); text-decoration: line-through; }
 .f-todo > p { display: flex; align-items: center; gap: 8px; height: 32px; margin-top: auto; padding: 0 10px; border-radius: 9px; background: var(--well); color: var(--soft); }
 .f-todo [name="task"] { flex: 1; min-width: 0; padding: 0; border: 0; outline: 0; background: none; color: var(--text); font: inherit; }

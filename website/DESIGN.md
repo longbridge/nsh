@@ -149,12 +149,12 @@ marks drawn by `design/mark.js`.
   brightest place, and the colour deepens downward, alike in both legs: neither
   side may look heavier. Highlights sit only at the upper left, are gradients rather than flat white, and stop short of the
   outline, which stays clean and closed.
-- **On light** (`design/nsh-mark-light.png`): a fresh green glass arch and a
-  black glass bead. Pale green light falls through the arch onto the ground,
+- **On light** (`design/nsh-mark-light.png`): the arch is solid, in a deep, rich
+  green that stays clear on white, with a black glass bead. Pale green light falls through the arch onto the ground,
   short and close, so the mark stays centred; the bead's own shadow is a
   neutral grey. No dark or grey shadow around the arch.
-- **On dark** (`design/nsh-mark-dark.png`): the arch is solid, in a deeper,
-  richer green, with no cast light; the bead is white glass that lets a
+- **On dark** (`design/nsh-mark-dark.png`): the arch is the same green,
+  with no cast light; the bead is white glass that lets a
   little of the ground through.
 - **The bead contrasts with the arch**, in the logo, in lightness, never in another hue and
   never in the arch's green. What it reflects is the arch, seen from the

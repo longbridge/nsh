@@ -1,8 +1,8 @@
 // A word in the glass of the mark: one piece whose color runs from the brand's green to sky, with a deeper edge, a white
 // line of light at the upper left and a paler answer at the lower right.
 const GLASS = {
-  light: { body: ["#a4ec57", "#5fd3fd"], rim: ["#46b80f", "#1590e6"] },
-  dark: { body: ["#96e443", "#45ccfb"], rim: ["#3aa50a", "#0a7fe0"] },
+  light: { body: ["#90ec57", "#5fd3fd"], rim: ["#39b80f", "#1590e6"] },
+  dark: { body: ["#80e443", "#45ccfb"], rim: ["#30a50a", "#0a7fe0"] },
 };
 const parse = (hex) => [1, 3, 5].map((i) => (parseInt(hex.slice(i, i + 2), 16) / 255) ** 2.2);
 const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };

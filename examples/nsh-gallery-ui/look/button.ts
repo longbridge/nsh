@@ -93,7 +93,7 @@ function rest(kind: ButtonKind, selected: boolean, disabled = false): ViewStyle 
   if (kind === "ghost") return { backgroundColor: selected ? token("accent") : ghostFill(), borderColor: "transparent" };
   // Selected stays on: `on`, apart from rest and from hover in both
   // appearances (a sunk `pressed` is a press's, too faint to hold).
-  return selected ? finish.on : finish.raised;
+  return selected ? finish.on : finish.clear;
 }
 
 /**
@@ -133,7 +133,7 @@ export function buttonLook(kind: Live<ButtonKind> = "secondary", o?: ButtonLookO
       const kind = k();
       if (filled(kind)) return finish.accentHover;
       if (kind === "danger") return { borderColor: alpha(colors.danger, 0.34) };
-      return kind === "ghost" ? hovered() : finish.hover;
+      return kind === "ghost" ? hovered() : finish.clearHover;
     },
     get activeStyle(): ViewStyle | undefined {
       if (idle()) return undefined;
@@ -141,7 +141,7 @@ export function buttonLook(kind: Live<ButtonKind> = "secondary", o?: ButtonLookO
       if (filled(kind)) return finish.accentPressed;
       if (kind === "danger") return finish.dangerPressed;
       // A ghost has no edge or shade in any state, its fill alone.
-      return kind === "ghost" ? { backgroundColor: alpha(colors.text, 0.085) } : finish.pressed;
+      return kind === "ghost" ? { backgroundColor: alpha(colors.text, 0.085) } : finish.clearPressed;
     },
     get focusVisibleStyle(): ViewStyle {
       return focusRing();
@@ -267,17 +267,17 @@ export function roundButtonLook(variant: "primary" | "secondary" = "primary", o:
         alignItems: "center",
         justifyContent: "center",
         borderWidth: 1,
-        ...(primary ? finish.accent : finish.raised),
+        ...(primary ? finish.accent : finish.clear),
         ...transition,
       };
     },
     get hoverStyle(): ViewStyle | undefined {
       if (read(o.disabled)) return undefined;
-      return primary ? finish.accentHover : finish.hover;
+      return primary ? finish.accentHover : finish.clearHover;
     },
     get activeStyle(): ViewStyle | undefined {
       if (read(o.disabled)) return undefined;
-      return primary ? finish.accentPressed : finish.pressed;
+      return primary ? finish.accentPressed : finish.clearPressed;
     },
     get focusVisibleStyle(): ViewStyle {
       return focusRing();

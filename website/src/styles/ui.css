@@ -69,6 +69,26 @@
   background-image: var(--nsh-gallery-finish-pressed-background-image);
   @apply shadow-(--nsh-gallery-finish-pressed-box-shadow);
 }
+/* The mark's glass without its green: a button that isn't the main one. */
+@utility finish-clear {
+  border-color: var(--nsh-gallery-finish-clear-border-color);
+  background-color: var(--nsh-gallery-finish-clear-background-color);
+  background-image: var(--nsh-gallery-finish-clear-background-image);
+  @apply shadow-(--nsh-gallery-finish-clear-box-shadow);
+}
+@utility finish-clear-hover {
+  border-color: var(--nsh-gallery-finish-clear-hover-border-color);
+  background-color: var(--nsh-gallery-finish-clear-hover-background-color);
+  background-image: var(--nsh-gallery-finish-clear-hover-background-image);
+  @apply shadow-(--nsh-gallery-finish-clear-hover-box-shadow);
+}
+@utility finish-clear-pressed {
+  border-color: var(--nsh-gallery-finish-clear-pressed-border-color);
+  background-color: var(--nsh-gallery-finish-clear-pressed-background-color);
+  background-image: var(--nsh-gallery-finish-clear-pressed-background-image);
+  @apply shadow-(--nsh-gallery-finish-clear-pressed-box-shadow);
+}
+/* The mark's glass: a deeper rim, light along its inside from the upper left, and the body's own thickness. */
 @utility finish-primary {
   border-color: var(--nsh-gallery-finish-accent-border-color);
   background-color: var(--nsh-gallery-finish-accent-background-color);
@@ -109,7 +129,7 @@
 }
 
 /* --------------------------------------------------------------------
-   Button: `default` (the citrus primary), `secondary` (raised),
+   Button: `default` (the citrus primary), `secondary` (clear glass),
    `outline`, `ghost`, `destructive`, `link`; sizes `xs`, `sm`, `default`,
    `lg`, `icon-xs`, `icon-sm`, `icon`, `icon-lg`. An <a> or a <button>.
    -------------------------------------------------------------------- */
@@ -131,7 +151,7 @@
   &:active { background-image: var(--nsh-gallery-finish-accent-pressed-background-image); @apply shadow-(--nsh-gallery-finish-accent-pressed-box-shadow); }
 }
 [data-slot="button"][data-variant="secondary"] {
-  @apply finish-raised text-secondary-foreground hover:finish-hover active:finish-pressed;
+  @apply finish-clear text-secondary-foreground hover:finish-clear-hover active:finish-clear-pressed;
 }
 [data-slot="button"][data-variant="outline"] {
   @apply border-input bg-transparent hover:bg-accent/60 hover:text-accent-foreground active:bg-accent;

@@ -16,7 +16,7 @@ const t = isZh
       usage: '使用 Logo',
       usageLead: '采用 NSH 开发的应用，都可以自由使用 NSH 的品牌 Logo 进行宣传，以标识应用采用了 NSH。',
       logo: 'Logo',
-      logoLead: '一道完整的绿色玻璃拱，光从左上方照下来。浅色背景用黑珠，深色背景用白珠。1024×1024 透明底，大尺寸展示时优先使用。',
+      logoLead: '一道完整的绿色玻璃拱，光从左上方照下来。浅色背景用黑珠，深色背景用白珠。1024×1024 透明底，四周留了边，做圆形头像也不会被裁到。大尺寸展示时优先使用。',
       onDark: '深色背景',
       onLight: '浅色背景',
       colorsSet: '多色 Logo',
@@ -59,7 +59,7 @@ const t = isZh
       usage: 'Using the logo',
       usageLead: 'Any app built with NSH is free to use the NSH logo in its promotion, to show that it is built with NSH.',
       logo: 'Logo',
-      logoLead: 'One unbroken arch of green glass, lit from the upper left. The bead is black on light backgrounds and white on dark ones. 1024×1024 with a transparent ground: the first choice wherever the logo is shown large.',
+      logoLead: 'One unbroken arch of green glass, lit from the upper left. The bead is black on light backgrounds and white on dark ones. 1024×1024 with a transparent ground and room for a round avatar crop: the first choice wherever the logo is shown large.',
       onDark: 'On dark',
       onLight: 'On light',
       colorsSet: 'Color set',
@@ -117,7 +117,7 @@ const sets = [
 ];
 // The green, light to deep, and the neutrals. The middle green is the brand's own.
 const scales = [
-  { steps: ['#dcf7a5', '#b4f06c', '#8be23f', '#5cc81f', '#2f7a0c'], label: t.green },
+  { steps: ['#d2f7a5', '#a3f06c', '#62dc2e', '#4cc81f', '#277a0c'], label: t.green },
   { steps: ['#f3f5f4', '#e7ebe9', '#5a6560', '#0e1412'], label: t.neutral },
 ];
 // One of each for interfaces: the hues in examples/nsh-gallery-ui/theme.json.
@@ -163,7 +163,7 @@ const ui = ['#ff5754', '#ffc724', '#33bfff', '#2b6eff', '#945efc'].map((hex, i) 
             <div class="brand__pair" data-hue={item.id}>
               {item.grounds.map((ground) => (
                 <a class={`brand__tile--${ground}`} href={asset(`nsh-${item.id}-on-${ground}.png`)} download title={`${item.label}, ${ground === 'dark' ? t.onDark : t.onLight}`}>
-                  <img src={asset(`nsh-${item.id}-on-${ground}.png`)} alt={`Native Shell: ${item.label}, ${ground === 'dark' ? t.onDark : t.onLight}`} width="768" height="768" loading="lazy" />
+                  <img src={asset(`nsh-${item.id}-on-${ground}.png`)} alt={`Native Shell: ${item.label}, ${ground === 'dark' ? t.onDark : t.onLight}`} width="1024" height="1024" loading="lazy" />
                 </a>
               ))}
             </div>
@@ -333,7 +333,8 @@ const ui = ['#ff5754', '#ffc724', '#33bfff', '#2b6eff', '#945efc'].map((hex, i) 
   }
 
   .brand__tile img { width: clamp(6rem, 30%, 9rem); height: auto; }
-  .brand__tile img.brand__render { width: clamp(9rem, 44%, 13rem); }
+  /* The PNGs keep room round the mark for a round crop, so they are shown larger than the SVGs. */
+  .brand__tile img.brand__render { width: clamp(11.6rem, 56.6%, 16.7rem); }
   .brand__tile img.brand__icon { border-radius: 22.37%; }
   /* The grounds take the color of the glass on them: a breath of it by day, a deep tone of it at night. */
   .brand { --day: linear-gradient(155deg, #fbfefa, #edf5ea); --night: linear-gradient(155deg, #2a4035, #16241d); }
@@ -352,7 +353,7 @@ const ui = ['#ff5754', '#ffc724', '#33bfff', '#2b6eff', '#945efc'].map((hex, i) 
   @media (max-width: 640px) { .brand__set { grid-template-columns: minmax(0, 1fr); } }
   .brand__pair { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-radius: 20px; overflow: hidden; position: relative; }
   .brand__pair a { display: grid; place-items: center; height: 11rem; }
-  .brand__pair img { width: 7.5rem; height: 7.5rem; }
+  .brand__pair img { width: 9.65rem; height: 9.65rem; max-width: none; }
 
   .brand__image { display: block; width: 100%; height: auto; border-radius: 20px; }
 

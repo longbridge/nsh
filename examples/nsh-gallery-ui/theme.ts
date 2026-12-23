@@ -202,7 +202,8 @@ export interface Finish {
  * left. A card is one flat fill in one hairline; a raised control is white
  * glass (`raised`, and its `hover` and `pressed`, which only shade). What is
  * lit is green glass: `accent`, the one main action (`accentHover`,
- * `accentPressed`), `light`, what is checked, and `fill`, a slider's or a
+ * `accentPressed`), and `clear` the same glass without color, any other button
+ * (`clearHover`, `clearPressed`); `light`, what is checked, and `fill`, a slider's or a
  * meter's run. `knob` is the white bead on a track (`knobOn` the same bead
  * on a lit one). `danger` (`dangerPressed`) is clear glass with a breath of
  * red. `thumb` is a segmented control's or a tab strip's selected segment.
@@ -212,7 +213,7 @@ export interface Finish {
  * menu's separator.
  */
 export const finish = themed<
-  Record<"card" | "inset" | "field" | "raised" | "hover" | "pressed" | "light" | "accent" | "accentHover" | "accentPressed" | "danger" | "dangerPressed" | "track" | "fill" | "knob" | "knobOn" | "pill" | "thumb" | "on" | "chip" | "glass" | "menu" | "groove", Finish>
+  Record<"card" | "inset" | "field" | "raised" | "hover" | "pressed" | "light" | "accent" | "accentHover" | "accentPressed" | "clear" | "clearHover" | "clearPressed" | "danger" | "dangerPressed" | "track" | "fill" | "knob" | "knobOn" | "pill" | "thumb" | "on" | "chip" | "glass" | "menu" | "groove", Finish>
 >(finishes.dark, finishes.light);
 
 export type Tone = "neutral" | "accent" | "info" | "warn" | "danger" | "up" | "down";

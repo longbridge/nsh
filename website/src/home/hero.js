@@ -33,7 +33,7 @@ void main(){
 }`;
   const FRAG = `precision highp float;
 uniform vec2 uRes; uniform float uDpr, uT, uDark, uCopy; uniform vec3 uArch; uniform vec3 uPtr; uniform float uLit[8]; uniform float uSun, uFoot;
-const vec3 CITRUS = vec3(.52,.88,.22);
+const vec3 CITRUS = vec3(.425,.880,.220);
 float h21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
 float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
   return mix(mix(h21(i),h21(i+vec2(1,0)),f.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x),f.y);}
@@ -43,14 +43,17 @@ uniform sampler2D uField;
 // The page with the light in it. The light's shape is drawn first, small, by FIELD: r is the soft body, g the crests.
 vec3 sky(vec2 p){
   vec2 l=texture2D(uField,vec2(p.x/uRes.x,1.-p.y/uRes.y)).rg;vec3 c;
+  // two greens take turns across the page: the mark's own, and the paler green of a young leaf, which the soft parts keep
+  vec2 z=p/max(uRes.y,640.);
+  float lime=smoothstep(.58,.84,vn(z*1.55+vec2(uT*.045,-uT*.03)+11.));
   if(uDark>.5){
-    c=mix(vec3(.0392,.0471,.0471),vec3(.032,.105,.062),smoothstep(0.,.85,l.r));
-    c=mix(c,vec3(.080,.330,.085),smoothstep(.05,.75,l.g)*.90);
-    c=mix(c,vec3(.420,.820,.220),smoothstep(.50,1.15,l.g)*.70);
+    c=mix(vec3(.0392,.0471,.0471),mix(vec3(.030,.105,.050),vec3(.045,.110,.052),lime),smoothstep(0.,.85,l.r));
+    c=mix(c,mix(vec3(.070,.330,.070),vec3(.125,.345,.085),lime),smoothstep(.05,.75,l.g)*.90);
+    c=mix(c,mix(vec3(.340,.820,.200),vec3(.500,.860,.270),lime),smoothstep(.50,1.15,l.g)*.72);
   }else{
-    c=mix(vec3(1.),vec3(.930,.988,.880),smoothstep(0.,.85,l.r));
-    c=mix(c,vec3(.735,.955,.500),smoothstep(.05,.70,l.g)*.90);
-    c=mix(c,vec3(.480,.875,.250),smoothstep(.50,1.10,l.g)*.80);
+    c=mix(vec3(1.),mix(vec3(.925,.988,.885),vec3(.942,.990,.875),lime),smoothstep(0.,.85,l.r));
+    c=mix(c,mix(vec3(.660,.950,.490),vec3(.780,.965,.530),lime),smoothstep(.05,.70,l.g)*.90);
+    c=mix(c,mix(vec3(.370,.865,.210),vec3(.550,.900,.290),lime),smoothstep(.50,1.10,l.g)*.80);
   }
   return c;
 }
@@ -111,14 +114,14 @@ vec4 shade(float x, vec2 p, vec2 g, float al){
       // A lit arch is the mark's own green glass: a clear body that goes from lime at the upper left to green, a fine
       // deeper rim on both sides, a white line of light just inside the outer rim and its lime answer along the inner one.
       float d=1.-abs(t),ll=.5+.5*cos(al+.785);
-      vec3 body=uDark>.5?mix(vec3(.18,.60,.05),vec3(.52,.93,.20),smoothstep(.05,1.,ll)):mix(vec3(.585,.905,.335),vec3(.850,.960,.560),smoothstep(.45,1.,ll));
-      vec3 rim=uDark>.5?mix(vec3(.12,.46,.03),vec3(.36,.80,.12),ll):mix(vec3(.270,.760,.070),vec3(.520,.850,.200),ll*ll);
-      vec3 lime=uDark>.5?vec3(.62,1.,.36):vec3(.900,1.,.660);
+      vec3 body=uDark>.5?mix(vec3(.163,.600,.050),vec3(.421,.930,.200),smoothstep(.05,1.,ll)):mix(vec3(.508,.905,.335),vec3(.805,.960,.560),smoothstep(.45,1.,ll));
+      vec3 rim=uDark>.5?mix(vec3(.108,.460,.030),vec3(.297,.800,.120),ll):mix(vec3(.235,.760,.070),vec3(.427,.850,.200),ll*ll);
+      vec3 lime=uDark>.5?vec3(.543,1.000,.360):vec3(.861,1.000,.660);
       vec3 gl=mix(rim,body,smoothstep(.10,.36,d));
       gl=mix(gl,lime,exp(-pow((t+.56)/.11,2.))*mix(.75,.45,ll));
       gl=mix(gl,lime,exp(-pow((t-.58)/.10,2.))*smoothstep(.55,.05,ll)*.70);
       gl=mix(gl,vec3(1.),exp(-pow((t-.56)/.12,2.))*smoothstep(.70,.93,ll)*(uDark>.5?.80:.96));
-      gl*=mix(uDark>.5?vec3(.45):vec3(.80,.90,.74),vec3(1.),smoothstep(0.,1.3,ed));
+      gl*=mix(uDark>.5?vec3(.45):vec3(.783,.900,.740),vec3(1.),smoothstep(0.,1.3,ed));
       col=mix(col,gl,lit);
     }
     if(lit>.01)alpha=mix(alpha,1.,lit);
@@ -131,7 +134,7 @@ vec4 shade(float x, vec2 p, vec2 g, float al){
       // tube's citrus glow.
       float wall=smoothstep(.3,0.,k)+smoothstep(.7,1.,k);
       col=mix(vec3(1.),vec3(.90,.92,.91),wall*.5);
-      col=mix(col,vec3(.60,.90,.28),exp(-k*3.4)*.3);
+      col=mix(col,vec3(.515,.900,.280),exp(-k*3.4)*.3);
     }
   }else{
     col=mix(sky(p),uDark>.5?vec3(.012,.018,.015):vec3(1.),.90);

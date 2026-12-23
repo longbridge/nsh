@@ -129,11 +129,11 @@
      edge catching light, faint enough not to double the border under it. */
   --highlight: rgb(255 255 255 / 3%);
   --band-tinted: #0f1212;
-  --logo-top: #a8ef59;
-  --logo-body: #5cc81f;
-  --logo-low: #4db915;
-  --logo-edge: #2f8a0c;
-  --logo-shine: #d9ffae;
+  --logo-top: #94ef59;
+  --logo-body: #4cc81f;
+  --logo-low: #3fb915;
+  --logo-edge: #2a8a0c;
+  --logo-shine: #ceffae;
   --logo-bead-lo: #c9ced4;
   --logo-bead-hi: #ffffff;
   --logo-bead-rim: #7c838c;
@@ -195,7 +195,7 @@ html.light {
 
 
   --finish-flat: none;
-  --accent-border: rgb(63 140 10 / 38%);
+  --accent-border: rgb(47 140 10 / 38%);
 
   --code-bg: #f4f6f5;
   --code-fg: #14201a;
@@ -226,22 +226,22 @@ html.light {
   --liquid-edge: inset 0 1px 0 #ffffff, inset 0 -1px 0 #ffffff, 0 0 0 1px rgb(14 40 26 / 9%), 0 1px 2px rgb(14 40 26 / 5%);
   --highlight: #ffffff;
   --band-tinted: #f4f6f5;
-  --logo-top: #b4f06c;
-  --logo-body: #74d32a;
-  --logo-low: #5dbf1c;
+  --logo-top: #a3f06c;
+  --logo-body: #5dd32a;
+  --logo-low: #4abf1c;
   /* The logo's green as text and lines: the same hue, deepened and a little
      quieter so it reads on white (5.1:1). */
-  --citrus: #2f7a0c;
-  --doc-link: #2f7a0c;
-  --doc-link-hover: #1f5c04;
-  --important: #2f7a0c;
+  --citrus: #277a0c;
+  --doc-link: #277a0c;
+  --doc-link-hover: #195c04;
+  --important: #277a0c;
   --segment-track: var(--nsh-gallery-well);
 }
 /* Over the gallery theme's light tokens, which load after this file. */
 html.light:root {
   /* The primary button takes the shared theme's citrus fill (`accent`). */
-  --logo-edge: #3f8c0a;
-  --logo-shine: #e6ffc4;
+  --logo-edge: #2f8c0a;
+  --logo-shine: #deffc4;
   --logo-bead-lo: #0b1210;
   --logo-bead-hi: #3b4a42;
   --logo-bead-rim: #000000;
@@ -606,7 +606,7 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 
 @media (max-width: 640px) {
   .site-nav__actions { gap: 0.25rem; }
-  .site-nav__actions > a:is([aria-label="GitHub"], [aria-label="X"], [aria-label="Discord"]) { display: none; }
+  .site-nav__actions > a[aria-label="GitHub"] { display: none; }
   .site-nav__social { display: flex; flex-wrap: wrap; gap: 0.1rem; margin-top: 0.4rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
   .site-nav__social .site-nav__link { color: var(--muted-foreground); font-size: 0.875rem; }
 }
@@ -1488,9 +1488,9 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
     radial-gradient(34% 62% at 64% 6%, var(--page-light), transparent),
     radial-gradient(26% 40% at 36% 0%, var(--page-light), transparent);
   pointer-events: none;
-  --page-light: rgb(44 160 16 / 24%);
+  --page-light: rgb(40 160 16 / 24%);
 }
-html.light .page-head::before { --page-light: rgb(150 232 78 / 26%); }
+html.light .page-head::before { --page-light: rgb(127 232 78 / 26%); }
 .page-head h1 { margin: 0; font-size: clamp(2.4rem, 4.6vw, 3.6rem); font-weight: 600; line-height: 1.04; letter-spacing: -0.03em; text-wrap: balance; }
 .page-head--compact h1 { font-size: clamp(1.9rem, 3vw, 2.4rem); }
 .page-head__kicker { color: var(--muted-foreground); }

@@ -28,12 +28,14 @@ vec3 room(vec3 d){float up=dot(d.xy,K);vec3 c=mix(vec3(.70,.77,.78),vec3(1.02,1.
  vec3 u=normalize(vec3(.80,-.56,.10)),kk=normalize(vec3(-.50,-.66,.56));float lx=dot(d,u),ly=dot(d,cross(kk,u));float w=smoothstep(.0,.03,.62-abs(lx+.05))*smoothstep(.0,.03,.105-abs(ly))*step(0.,dot(d,kk));c+=vec3(1.7)*w;
  float w2=smoothstep(.0,.03,.34-abs(lx-.12))*smoothstep(.0,.02,.030-abs(ly-.21))*step(0.,dot(d,kk));c+=vec3(1.5)*w2;
  float st=smoothstep(.955,.975,dot(d,normalize(vec3(.56,.66,.50))));c+=vec3(.9)*st;return c;}
-vec3 wall(vec2 q){float g=clamp((q.y-14.)/96.,0.,1.);vec3 c=mix(vec3(1.0,1.04,1.06),vec3(1.05,1.06,1.03),g);float s;vec2 n;float e=arch(q-vec2(1.6,4.),s,n)-10.;c*=1.-.045*smoothstep(5.,-5.,e)*day;return c;}
+// how deep the arch's green is: the mark's own is one full green on every ground. Its shadow and its bead go by the ground
+float deep(){return kind<.5?1.:1.-day;}
+vec3 wall(vec2 q){float g=clamp((q.y-14.)/96.,0.,1.);vec3 c=mix(vec3(1.0,1.04,1.06),vec3(1.05,1.06,1.03),g);float s;vec2 n;float e=arch(q-vec2(1.6,4.),s,n)-10.;c*=1.-.045*smoothstep(5.,-5.,e)*(1.-deep());return c;}
 vec3 beyond(vec3 q,vec3 d){vec3 r=room(d);if(d.z<-.05){vec2 h=q.xy+d.xy*((-H-5.-q.z)/d.z);r=mix(r,wall(h),smoothstep(.10,.42,-d.z));}return r;}
 // the arch: a hollow tube: outer radius 10, inner 6.9. Colour depth follows the length of glass each ray crosses.
 vec3 glass(vec2 p,float d,vec2 n,vec3 T,float a){float x=clamp(d+10.,0.,9.995),Ri=8.15;vec3 N=vec3(n*x/10.,sqrt(1.-x*x/100.));
  float xi=x/(1.+.34*smoothstep(4.,10.,x)*.35);float len=2.*(sqrt(100.-x*x)-sqrt(max(Ri*Ri-xi*xi,0.)));len=mix(len,7.5,smoothstep(8.9,10.,x)*.55);
- vec3 A=-log(clamp(mix(vec3(.84,.925,.945),T,a),.02,.999))*.132;float away=smoothstep(-.35,1.,-dot(n,K)*x/10.);vec2 fp=(p-vec2(64.,64.))/vec2(44.,46.);float far=smoothstep(-.15,1.15,dot(fp,vec2(.10,.80)));float shade=away*.62+far*mix(.22,.78,day);
+ vec3 A=-log(clamp(mix(vec3(.84,.925,.945),T,a),.02,.999))*.132;float away=smoothstep(-.35,1.,-dot(n,K)*x/10.);vec2 fp=(p-vec2(64.,64.))/vec2(44.,46.);float far=smoothstep(-.15,1.15,dot(fp,vec2(.10,.80)));float shade=away*.62+far*mix(.78,.22,deep());
  vec3 c=wall(p-n*x*.5)*exp(-A*(max(len-2.5,0.)+3.2*smoothstep(8.,8.5,x)+2.5*smoothstep(8.4,6.6,x))*(1.+1.05*shade));
  // grazing rays leave sideways and pick up the dark flags; far side gathers light
  float side=dot(n,K);c*=1.-.07*smoothstep(7.4,9.8,x)*(.5+.5*side);c+=mix(vec3(1.),T,.55)*smoothstep(5.4,7.8,x)*smoothstep(8.4,7.7,x)*max(-side,0.)*.34*mix(.5,1.,a);
@@ -112,6 +114,9 @@ vec3 onyx(vec2 v,vec3 T,float e){float q2=min(dot(v,v),.9995),q=sqrt(q2),ax=dot(
  // body: smoky glass; light from the upper left crosses it and leaves lower right
  float ql=length(v-K*.62)/1.62;vec3 b=mix(vec3(.012,.020,.015),T*vec3(.16,.42,.20),smoothstep(.25,-.95,ax)*.85);
  b+=T*vec3(.42,.72,.42)*pow(smoothstep(.70,.985,ql),2.)*.80;float th=smoothstep(.055,0.,abs(ql-.945))*smoothstep(.25,.95,-ax);b+=mix(T,W,.45)*th*.50;
+ // clear, on a light ground: white light wouldn't show, so the bead is cut from the arch's own glass, wall and lines alike
+ if(day>.5&&kind>.5&&kind<1.5){vec4 g=clear(vec2(64.)+v*vec2(44.,46.),(q-1.)*11.,v/max(q,1e-3),vec3(.50,.60,.58));
+  float sh=.08*smoothstep(-.1,1.,-ax)*smoothstep(1.,.80,q);OA=1.-(1.-g.a)*(1.-sh);return (g.rgb*g.a+vec3(.42,.54,.51)*sh*(1.-g.a))/max(OA,.001);}
  if(day<.5||kind>.5&&kind<1.5)return clearball(v,T,e);
  if(kind>4.5)return mix(clearball(v,T,e),vec3(.56,.64,.70),smoothstep(.80,1.,q)*.38);
  // the arch, mirrored softly: many nearby directions averaged, wider toward the dark side
@@ -129,11 +134,11 @@ void main(){vec3 sumc=vec3(0.);float suma=0.;vec2 pxl=box.zw/res;
   float fold=smoothstep(1.9,0.,abs(d+3.6)),A=sh*.50*day*thr;vec3 cc=mix(sc,kind>3.5?mix(T,vec3(1.),.75):vec3(.90,1.,.72),fold*.75);if(kind>.5&&kind<1.5)cc=vec3(.62,.70,.68);o=cc*A;al=A;T=tint;
   vec2 w=(p-vec2(65.1,81.2))/vec2(11.2,11.2);float b=length(w),bs=smoothstep(1.16,.55,b);bs*=bs*.26*day*(1.-eyes);if(kind>.5&&kind<1.5)bs*=.3;o=o*(1.-bs)+vec3(.20,.23,.20)*bs;al+=bs*(1.-al);}
  float d=arch(p,s,n)-10.,cov=smoothstep(px,-px,d);
- if(cov>0.){vec3 g=glass(p,min(d,-.02),n,T,1.);float lamp=max(abs(s-.36*L)-9.,0.);g+=(vec3(1.)-clamp(g,0.,1.))*exp(-lamp*lamp/190.)*vec3(.52,.50,.26);g*=mix(.95,1.,day);
+ if(cov>0.){vec3 g=glass(p,min(d,-.02),n,T,1.);float lamp=max(abs(s-.36*L)-9.,0.);g+=(vec3(1.)-clamp(g,0.,1.))*exp(-lamp*lamp/190.)*vec3(.52,.50,.26);g*=mix(1.,.95,deep());
   vec4 c=vec4(clamp(g,0.,1.),1.);
   if(kind>4.5){g=clamp(glass(p,min(d,-.02),n,hue(s),1.),0.,1.);c.rgb=day<.5?hued(p,g):g;}
   else if(kind>3.5)c=lantern(p,min(d,-.02),n,s);
-  else if(kind>1.5)c=vec4(clamp(glass10(p,min(d,-.02),n,T,0.),0.,1.),1.);else if(kind>.5)c=clear(p,min(d,-.02),n,mix(vec3(.50,.60,.58),vec3(.70,.79,.77),1.-day));else if(day<.5)c=vec4(solid(p,c.rgb),1.);
+  else if(kind>1.5)c=vec4(clamp(glass10(p,min(d,-.02),n,T,0.),0.,1.),1.);else if(kind>.5)c=clear(p,min(d,-.02),n,mix(vec3(.50,.60,.58),vec3(.70,.79,.77),1.-day));else if(kind<.5||day<.5)c=vec4(mix(c.rgb,solid(p,c.rgb),deep()),1.);
   o=o*(1.-c.a*cov)+c.rgb*c.a*cov;al=al*(1.-c.a*cov)+c.a*cov;}
  // the bead; its coverage counts twice, which keeps the dark ground from greying the white one
  if(eyes<.5){vec2 v=(p-vec2(64.,76.))/11.;float cv=smoothstep(px/11.,-px/11.,length(v)-1.);
