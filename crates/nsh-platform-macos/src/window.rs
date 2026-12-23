@@ -384,6 +384,9 @@ pub(crate) struct Held {
     closable: Cell<bool>,
     /// Whether the app asked for a transparent window (`transparent`).
     transparent: Cell<bool>,
+    /// Whether it shows in screen captures, once the app has set it
+    /// (`capture`).
+    capture: Cell<Option<bool>>,
     /// Its backdrop under the root.
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
     /// Its title bar.
@@ -419,6 +422,7 @@ impl Default for Held {
             minimizable: Cell::new(true),
             closable: Cell::new(true),
             transparent: Cell::new(false),
+            capture: Cell::new(None),
             backdrop: RefCell::new(None),
             title_bar: TitleBar::default(),
             pending_close: Cell::new(None),
@@ -1130,7 +1134,9 @@ fn apply(
         window.setHasShadow(shadow);
     }
     if let Some(capture) = a.capture {
+        held.capture.set(Some(capture));
         window.setSharingType(sharing_type(capture));
+        crate::popup::set_sharing_type(window, sharing_type(capture));
     }
     if a.transparent.is_some() || a.backdrop.is_some() {
         let transparent = a.transparent.unwrap_or(held.transparent.get());
@@ -1147,6 +1153,20 @@ fn apply(
     if let Some(progress) = a.progress {
         dock::set(surface.key(), id, progress);
     }
+}
+
+/// The sharing type the panels of `window`'s overlays open with, `id` its
+/// root view's node: what the app set (`capture`), else what the host gave
+/// its own window. The getter does not tell the first: on macOS 27.2 it may
+/// stay at `.none` once the window is back in captures.
+pub(crate) fn overlay_sharing_type(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+) -> NSWindowSharingType {
+    with_held(surface, id, |held| held.capture.get())
+        .flatten()
+        .map_or_else(|| window.sharingType(), sharing_type)
 }
 
 /// The sharing type of a window that does (`capture`) or does not show in

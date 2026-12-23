@@ -420,7 +420,6 @@ export function Chat() {
         <If when={reasoning()}>
           <View style={{ gap: 8 }}>
             <Press
-              scale={0.98}
               onPress={() => {
                 if (live()) return;
                 LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
@@ -843,7 +842,7 @@ export function Chat() {
                   </View>
                 }
               >
-                <Press onPress={stop} scale={0.9} accessibilityLabel="Stop generating">
+                <Press onPress={stop} accessibilityLabel="Stop generating">
                   <View style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: colors.light, ...finish.light }}>
                     <Glyph name="stop" size={16} tint={colors.onLight} />
                   </View>

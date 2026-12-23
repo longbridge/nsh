@@ -4583,6 +4583,8 @@ function shaderPlayer({ gl = { isContextLost: () => false }, program = () => ({}
     shaderDirty() {},
     pictureCanvas: () => ({ canvas: {}, cx: {} }),
     paintHost() {},
+    watchPaint() {},
+    turned: () => false,
     zoomOf: () => 1,
     shaderGl: () => gl,
     shaderProgram: (_gl, layer) => program(layer),
@@ -5898,6 +5900,8 @@ test("a backdrop that meets another shader drawing this frame paints its own", (
   player.paintHost = () => {
     paints += 1;
   };
+  player.watchPaint = () => {};
+  player.turned = () => false;
   const savedRatio = globalThis.devicePixelRatio;
   globalThis.devicePixelRatio = 1;
   try {
