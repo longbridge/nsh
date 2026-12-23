@@ -14355,7 +14355,7 @@ class Player {
       // until it is told, and shows the rows of a list there (none, past
       // the end of a short one).
       if (el.scrollLeft === left && el.scrollTop === top && (Math.abs(left - x) >= 1 || Math.abs(top - y) >= 1)) {
-        this.call((w) => w.nsh_scroll(el._id, el.scrollLeft, el.scrollTop - (el._pull ?? 0), el._applied));
+        this.reportHeld(el);
       }
       return;
     }
@@ -14363,6 +14363,16 @@ class Player {
     // only stops.
     this.cancelGlide(el);
     this.animateScroll(el, x, y);
+  }
+
+  /** Reports where `el` is in the next frame, as a scroll event would: an
+   * `onScroll` that scrolls past the end again must not run within itself. */
+  reportHeld(el) {
+    el._heldFrame ||= requestAnimationFrame(() => {
+      el._heldFrame = 0;
+      if (this.view(el._id) !== el) return;
+      this.call((w) => w.nsh_scroll(el._id, el.scrollLeft, el.scrollTop - (el._pull ?? 0), el._applied));
+    });
   }
 
   /** Moves `el` to (`x`, `y`) over `SCROLL_MS`, eased out cubically, as
