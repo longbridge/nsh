@@ -67,7 +67,8 @@ const SEEDS: Seed[] = [
 const LAST = SEEDS.length - 1;
 /** The months with a card of their own in the tin. */
 const TABS = [...new Set(SEEDS.map((seed) => seed.sow[0]))];
-const within = ([from, to]: Span, month: number) => (month >= from && month <= to) || month + 12 <= to;
+/** Whether a month of any year is in a span: it may begin in one year and end in the next, or be all in the next. */
+const within = ([from, to]: Span, month: number) => (month - from + 24) % 12 <= to - from;
 const short = (month: number) => MONTHS[month % 12].slice(0, 3);
 
 /** Points of dragging per packet, and to turn one over. */
@@ -1009,6 +1010,12 @@ function Sheet(props: { tin: Tin; back: () => void; height: number; wide: boolea
   const { tin } = props;
   const { seed, at, out, month } = tin;
   const left = () => tin.seeds()[at()];
+  let sowing: ViewRef | undefined;
+  const undo = () => {
+    tin.undo();
+    // Undo goes with the last row; the keyboard goes on from the button that brings it back.
+    if (tin.sown() === 0) sowing?.focus();
+  };
   return (
     <View
       style={{
@@ -1029,7 +1036,7 @@ function Sheet(props: { tin: Tin; back: () => void; height: number; wide: boolea
           </Text>
         </View>
         <If when={out() && tin.sown() > 0}>
-          <Button onPress={tin.undo} style={{ height: 44, paddingHorizontal: 14, justifyContent: "center", borderRadius: 22 }} activeStyle={{ opacity: 0.6 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
+          <Button onPress={undo} style={{ height: 44, paddingHorizontal: 14, justifyContent: "center", borderRadius: 22 }} activeStyle={{ opacity: 0.6 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
             <Text style={{ fontSize: 15, fontWeight: "600", color: GREEN }}>Undo</Text>
           </Button>
         </If>
@@ -1060,7 +1067,7 @@ function Sheet(props: { tin: Tin; back: () => void; height: number; wide: boolea
           <Button onPress={() => tin.over()} style={{ ...ACTION, flex: 1, backgroundColor: "#e8ebe2" }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS}>
             <Text style={{ fontSize: 16, fontWeight: "600", color: INK }}>Turn over</Text>
           </Button>
-          <Button onPress={tin.sow} accessibilityState={{ disabled: left() < seed().row }} style={{ ...ACTION, flex: 1, backgroundColor: left() < seed().row ? "#6d776f" : GREEN }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS}>
+          <Button ref={(view: ViewRef) => (sowing = view)} onPress={tin.sow} accessibilityState={{ disabled: left() < seed().row }} style={{ ...ACTION, flex: 1, backgroundColor: left() < seed().row ? "#6d776f" : GREEN }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS}>
             <Text style={{ fontSize: 16, fontWeight: "600", color: "#ffffff" }}>{left() < seed().row ? "Packet empty" : "Sow a row"}</Text>
           </Button>
         </View>
