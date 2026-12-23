@@ -760,7 +760,8 @@ impl ElementRef {
     /// Loads `load.src` in a web view with `load.headers` on the document
     /// request only (not its subresources, later navigations or reloads),
     /// as an `Authorization` header for a signed-in page. Its host must be
-    /// one the `webview` capability allows.
+    /// one the `webview` capability allows, or it a page of a scheme the
+    /// web view serves ([`WebView::url_scheme`](crate::element::WebView::url_scheme)).
     pub fn load(&self, load: crate::WebLoad) {
         self.send(Command::Load(load));
     }
