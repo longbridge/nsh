@@ -255,7 +255,7 @@ function PressEvents() {
         onPress={() => fire("press")}
         onLongPress={() => fire("longPress")}
         hoverStyle={{ opacity: 0.94 }}
-        activeStyle={{ opacity: 0.7, transform: [{ scale: 0.99 }] }}
+        activeStyle={{ opacity: 0.7 }}
         role="button"
         style={{
           height: pointer ? 44 : 56,

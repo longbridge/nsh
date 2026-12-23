@@ -9,8 +9,8 @@
   --lit: var(--citrus);
   --lit-bg: var(--nsh-gallery-hue-green-tint);
   --ink: var(--on-citrus);
-  --lamp: var(--nsh-gallery-finish-accent-background-image);
-  --lamp-edge: var(--nsh-gallery-finish-accent-box-shadow);
+  --lamp: var(--glass-accent);
+  --lamp-edge: var(--glass-accent-edge);
   --focus: var(--ring);
   --halo: var(--focus-halo);
   --mono: var(--font-mono);

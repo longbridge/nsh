@@ -50,6 +50,39 @@
   --radius-xl: var(--nsh-gallery-radius-card);
 }
 
+/* The mark's glass with all its layers: a deep edge, a bright line inside it
+   and a soft body. It needs room, so only the 48px calls to action and the
+   home page's lamps wear it; a control in an interface has one edge and one
+   light (`finish-accent`, `finish-clear`). */
+:root {
+  --glass-accent: linear-gradient(158deg, #9ef763 0%, #67ea3a 42%, #51d826 100%);
+  --glass-accent-edge: inset 0 0 0 1.5px rgba(51,186,16,0.9), inset 1.5px 1.5px 0.5px 1.5px rgba(248,255,236,0.92), inset 0 0 0 2.5px rgba(167,255,120,0.65), inset 0 0 7px 3px rgba(43,190,12,0.42);
+  --glass-accent-hover: linear-gradient(158deg, #b0fc78 0%, #76f24b 42%, #5ee234 100%);
+  --glass-accent-pressed: linear-gradient(158deg, #80db50 0%, #56cb2f 42%, #46bf20 100%);
+  --glass-accent-pressed-edge: inset 0 0 0 1.5px rgba(45,165,14,0.9), inset 1px 1px 0.5px 1.5px rgba(248,255,236,0.5), inset 0 0 0 2.5px rgba(157,245,112,0.45), inset 0 0 8px 3px rgba(30,140,6,0.45);
+  --glass-clear: linear-gradient(158deg, #2b3230 0%, #1c2220 42%, #171c1a 100%);
+  --glass-clear-edge: inset 0 0 0 1.5px rgba(12,16,15,0.5), inset 1.5px 1.5px 0.5px 1.5px rgba(255,255,255,0.32), inset 0 0 0 2.5px rgba(214,232,224,0.12), inset 0 0 7px 3px rgba(214,232,224,0.05);
+  --glass-clear-hover: linear-gradient(158deg, #343c39 0%, #252c29 42%, #1f2523 100%);
+  --glass-clear-pressed: linear-gradient(158deg, #1b201f 0%, #181d1b 42%, #151a18 100%);
+  --glass-clear-pressed-edge: inset 0 0 0 1.5px rgba(12,16,15,0.5), inset 1px 1px 0.5px 1.5px rgba(255,255,255,0.15), inset 0 0 0 2.5px rgba(214,232,224,0.09);
+  --glass-accent-border: rgba(53,176,20,0.9);
+  --glass-clear-border: rgba(214,232,224,0.22);
+}
+html.light {
+  --glass-accent: linear-gradient(158deg, #c7f590 0%, #96ec67 42%, #7be34b 100%);
+  --glass-accent-edge: inset 0 0 0 1.5px rgba(101,208,54,0.85), inset 1.5px 1.5px 0.5px 1.5px rgba(255,255,255,0.95), inset 0 0 0 2.5px rgba(214,255,172,0.7), inset 0 0 7px 3px rgba(95,214,44,0.42), 0 4px 10px -4px rgba(76,190,30,0.4);
+  --glass-accent-hover: linear-gradient(158deg, #d5faa4 0%, #a5f378 42%, #85ec56 100%);
+  --glass-accent-pressed: linear-gradient(158deg, #abe678 0%, #83dc54 42%, #70d640 100%);
+  --glass-accent-pressed-edge: inset 0 0 0 1.5px rgba(84,190,38,0.85), inset 1px 1px 0.5px 1.5px rgba(255,255,255,0.55), inset 0 0 0 2.5px rgba(203,250,160,0.5), inset 0 0 8px 3px rgba(66,170,24,0.4);
+  --glass-clear: linear-gradient(158deg, #ffffff 0%, #f9fbfa 42%, #f2f5f4 100%);
+  --glass-clear-edge: inset 0 0 0 1.5px rgba(228,235,232,0.9), inset 1.5px 1.5px 0.5px 1.5px #ffffff, inset 0 0 0 2.5px rgba(255,255,255,0.95), inset 0 0 7px 3px rgba(94,116,107,0.09), 0 4px 10px -5px rgba(14,40,24,0.16);
+  --glass-clear-hover: linear-gradient(158deg, #fbfcfb 0%, #f3f6f5 42%, #eaefed 100%);
+  --glass-clear-pressed: linear-gradient(158deg, #eef2f0 0%, #ebefed 42%, #e8edeb 100%);
+  --glass-clear-pressed-edge: inset 0 0 0 1.5px rgba(214,223,219,0.9), inset 0 0 0 2.5px rgba(255,255,255,0.7), inset 0 0 8px 3px rgba(94,116,107,0.13);
+  --glass-accent-border: rgba(67,170,30,0.8);
+  --glass-clear-border: rgba(70,92,83,0.26);
+}
+
 /* The finishes as utilities, so a variant names its surface as it names a colour. */
 @utility finish-raised {
   border-color: var(--nsh-gallery-finish-raised-border-color);
@@ -152,6 +185,20 @@
 }
 [data-slot="button"][data-variant="secondary"] {
   @apply finish-clear text-secondary-foreground hover:finish-clear-hover active:finish-clear-pressed;
+}
+[data-slot="button"][data-size="lg"][data-variant="default"] {
+  border-color: var(--glass-accent-border);
+  background-image: var(--glass-accent);
+  @apply shadow-(--glass-accent-edge);
+  &:hover { background-image: var(--glass-accent-hover); }
+  &:active { background-image: var(--glass-accent-pressed); @apply shadow-(--glass-accent-pressed-edge); }
+}
+[data-slot="button"][data-size="lg"][data-variant="secondary"] {
+  border-color: var(--glass-clear-border);
+  background-image: var(--glass-clear);
+  @apply shadow-(--glass-clear-edge);
+  &:hover { background-image: var(--glass-clear-hover); }
+  &:active { background-image: var(--glass-clear-pressed); @apply shadow-(--glass-clear-pressed-edge); }
 }
 [data-slot="button"][data-variant="outline"] {
   @apply border-input bg-transparent hover:bg-accent/60 hover:text-accent-foreground active:bg-accent;

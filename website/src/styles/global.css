@@ -231,10 +231,10 @@ html.light {
   --logo-low: #4abf1c;
   /* The logo's green as text and lines: the same hue, deepened and a little
      quieter so it reads on white (5.1:1). */
-  --citrus: #277a0c;
-  --doc-link: #277a0c;
+  --citrus: #3aab0e;
+  --doc-link: #3aab0e;
   --doc-link-hover: #195c04;
-  --important: #277a0c;
+  --important: #3aab0e;
   --segment-track: var(--nsh-gallery-well);
 }
 /* Over the gallery theme's light tokens, which load after this file. */

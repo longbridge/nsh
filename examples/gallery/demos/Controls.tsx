@@ -2095,7 +2095,6 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 transitionProperty: "border-color",
                 transitionDuration: reduceMotion() ? 0 : 120,
               }}
-              hoverStyle={{ borderColor: colors.faint }}
               activeStyle={pressed}
               focusVisibleStyle={focusRing()}
             >
@@ -2256,7 +2255,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                     last.set(`Slot: ${day()} ${s()}`);
                   }}
                   style={chip(slot() === s())}
-                  activeStyle={{ transform: [{ scale: 0.95 }] }}
+                  activeStyle={pressed}
                   hoverStyle={slot() === s() ? undefined : { borderColor: colors.faint }}
                   focusVisibleStyle={focusRing()}
                   disabledStyle={{ opacity: 0.5 }}

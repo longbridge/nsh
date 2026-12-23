@@ -6,7 +6,7 @@ import { alpha, colors, finish, focusRing, ghostFill, hovered, radius, terminal,
 import { pressTransition } from "./press";
 
 /**
- * `primary` and `accent`: the citrus fill (the one main action of a
+ * `primary` and `accent`: the green fill (the one main action of a
  * decision area; a lit fill such as a counter's increment). `secondary`: a
  * raised neutral, the ordinary visible action. `ghost`: bare until the
  * pointer is over it, a quiet toolbar or inline action. `danger`: a
@@ -251,7 +251,7 @@ export function iconButtonGlyph(o: IconButtonLookOptions = {}) {
 
 /**
  * A round icon button's props (a composer's send, a player's play):
- * `primary` the citrus fill, `secondary` raised; `size` across (28 with a
+ * `primary` the green fill, `secondary` raised; `size` across (28 with a
  * pointer, 40 on a touch screen, a hit slop making 44). Under the pointer
  * it lightens; pressed it takes its shade at the same size.
  */

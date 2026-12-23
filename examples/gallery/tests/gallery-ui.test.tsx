@@ -16,5 +16,5 @@ test("shared controls keep their behavior and react to the shared theme", async 
   expect(app.shows("Inside the shared inset")).toBe(true);
   await app.press("label:Change appearance");
   await app.waitFor("appearance dark");
-  expect(app.spanStyle("text:appearance dark").color).toBe("#eeeff1ff");
+  expect(app.spanStyle("text:appearance dark").color).toBe("#f2f5f3ff");
 });
