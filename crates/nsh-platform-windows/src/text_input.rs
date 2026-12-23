@@ -8104,6 +8104,12 @@ mod tests {
 
     #[test]
     fn richedit_body_and_typed_text_follow_input_locale() {
+        if run_in_own_process(
+            "NSH_INPUT_LOCALE_UNDO_ALONE",
+            "text_input::tests::richedit_body_and_typed_text_follow_input_locale",
+        ) {
+            return;
+        }
         use windows::Win32::UI::Controls::RichEdit::{
             CHARFORMAT2W, EM_GETCHARFORMAT, SCF_DEFAULT, SCF_SELECTION,
         };
@@ -8770,6 +8776,12 @@ mod tests {
 
     #[test]
     fn non_empty_field_select_all_and_drag_keep_trailing_mark_out() {
+        if run_in_own_process(
+            "NSH_SELECT_ALL_UNDO_ALONE",
+            "text_input::tests::non_empty_field_select_all_and_drag_keep_trailing_mark_out",
+        ) {
+            return;
+        }
         let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
             vk,
             down: true,
@@ -9652,6 +9664,12 @@ mod tests {
     /// composition, and password inputs copy and cut nothing.
     #[test]
     fn copy_cut_and_ctrl_shift_c_are_safe_without_richedit_ole() {
+        if run_in_own_process(
+            "NSH_COPY_CUT_UNDO_ALONE",
+            "text_input::tests::copy_cut_and_ctrl_shift_c_are_safe_without_richedit_ole",
+        ) {
+            return;
+        }
         use nsh_core::desktop::MenuRole;
 
         use crate::chrome::LocalItem;
