@@ -844,7 +844,6 @@ covers [props] TextView.renderImage
 covers [events] TextView.onLinkPress
 covers [events] TextView.onCodeBlockAction
 covers [events] TextView.onImagePress
-covers [props] TextView.contextMenu
 # base-selectable-view
 tap id:case-base-selectable-view
 # One area around a text, a TextView, a label kept out and an inner

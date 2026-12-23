@@ -3993,6 +3993,15 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
         let root = crate::input::event_root(surface);
         let mut loads = Vec::new();
         let (menu, target) = crate::chrome::popup_menu(surface, "", &items, &mut loads);
+        // Role items have no target and would go to the first responder (a
+        // focused field), not the selection.
+        for item in menu.itemArray().iter() {
+            let action = item.action();
+            if action == Some(sel!(copy:)) || action == Some(sel!(selectAll:)) {
+                // SAFETY: the root view answers both actions and outlives the menu.
+                unsafe { item.setTarget(Some(root.ns())) };
+            }
+        }
         NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
         drop(loads);
         crate::chrome::dispatch_popup_choice(surface, &target);

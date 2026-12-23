@@ -148,13 +148,13 @@ final class SelectableView implements SelectionHandle.Owner {
             hideToolbar();
             return;
         }
-        loadIcons();
         if (mode != null) {
+            loadIcons();
             android.view.ActionMode open = mode;
             open.getMenu().clear();
             fillMenu(open.getMenu());
             open.invalidate();
-        } else {
+        } else if (!extending && !handleDragging()) {
             showToolbar();
         }
     }
@@ -855,6 +855,7 @@ final class SelectableView implements SelectionHandle.Owner {
             // encode.rs's context_menu marks Copy / Select All with -2 / -3.
             if (entry.id == -2 || entry.id == -3) {
                 int itemId = entry.id == -2 ? android.R.id.copy : android.R.id.selectAll;
+                if (m.findItem(itemId) != null) continue;
                 int label = entry.id == -2 ? android.R.string.copy : android.R.string.selectAll;
                 android.view.MenuItem item = m.add(group, itemId, 50 + i, label);
                 if (entry.label != null && !entry.label.isEmpty()) item.setTitle(entry.label);
@@ -892,7 +893,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     return;
                 }
                 icons.put(uri, loaded);
-                if (mode == null) return;
+                if (mode == null || appMenu == null) return;
                 addAppItems(mode.getMenu());
                 mode.invalidate();
             });
