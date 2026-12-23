@@ -107,6 +107,8 @@ carries bubblewrap's reason, as when WebKitGTK is not installed.
   what was measured is what is drawn (`text.rs`). A line without a `lineHeight` is its font's ascent,
   descent and line gap tall, the gap half above and half below, as a browser's `line-height: normal` is. Pango's own
   lines leave the gap out, so `natural_line_heights` sets the height on each span; a `lineHeight` does not count it.
+  Lines without characters (an empty text's, the one after a final break) take their height from attributes that
+  reach past the text's end.
 - **Animations run on the frame clock**: native animation values (`animation.rs` over `nsh_core::animation`, the
   Android animator's design), JS frame requests, `LayoutAnimation`, style transitions and keyframes (`transition.rs`;
   curves, interpolation and timing in `nsh_core::transition`, shared with Windows, GPUI and macOS), scroll glides and

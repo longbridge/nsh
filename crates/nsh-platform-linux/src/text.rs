@@ -1713,6 +1713,21 @@ impl TextEngine for PangoTextEngine {
         } else {
             None
         };
+        if s.is_empty() {
+            // No span sets the height of its one line. Pango reads the
+            // attributes at a line's start, past the text's end here.
+            let height = if root_height > 0 {
+                root_height
+            } else {
+                let desc = font_description(&root_strut, &self.ui_family);
+                let (up, down) = self.natural_metrics(context, &desc).line_box();
+                up + down
+            };
+            let mut attr = pango::AttrInt::new_line_height_absolute(height);
+            attr.set_start_index(0);
+            attr.set_end_index(u32::MAX);
+            attrs.insert(attr);
+        }
         // The attachments' placeholders (byte ranges): they make their
         // line as tall as they are.
         let mut placeholders = Vec::with_capacity(text.attachments.len());
@@ -1797,7 +1812,9 @@ impl TextEngine for PangoTextEngine {
                     if a > from {
                         let mut attr = pango::AttrInt::new_line_height_absolute(height);
                         attr.set_start_index(from);
-                        attr.set_end_index(a);
+                        // On past the text's end, for the empty line after
+                        // a final break: it starts there.
+                        attr.set_end_index(if a as usize == s.len() { u32::MAX } else { a });
                         attrs.insert(attr);
                     }
                     from = from.max(b);
@@ -6199,6 +6216,53 @@ mod fallback_tests {
         let layout = engine.layout(&prepared, engine.measure(&prepared, None));
         let baseline = layout.downcast::<LinuxLayout>().unwrap().lines[0].baseline;
         assert!((baseline - from_pango(m.ascent + m.gap / 2)).abs() < 0.01);
+    }
+
+    /// Lines without characters (an empty text's, the one after a final
+    /// break) are as tall as ones with some, with a `lineHeight` or without,
+    /// around the same baseline.
+    #[test]
+    fn lines_without_text_keep_the_line_height() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        // Each line's top, height and baseline, and the caret at its start.
+        let lines = |s: &str, line_height: f32| {
+            let style = ResolvedTextStyle {
+                font_size: Points(14.0),
+                line_height: Points(line_height),
+                ..Default::default()
+            };
+            let mut t = AttributedText {
+                paragraph_strut: Some(style),
+                ..Default::default()
+            };
+            t.push(s, style);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, Some(Points(200.0)));
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<LinuxLayout>().unwrap();
+            let lines: Vec<_> = layout
+                .lines
+                .iter()
+                .map(|l| {
+                    let caret =
+                        layout.caret_rect(TextPosition::new(l.info.start, Default::default()));
+                    (l.info.y, l.info.height, l.baseline, caret)
+                })
+                .collect();
+            (size.height, lines)
+        };
+        for line_height in [0.0, 20.0, 40.0] {
+            for (without, with) in [("", "x"), ("a\n", "a\nx"), ("\n", "x\nx")] {
+                let got = lines(without, line_height);
+                assert_eq!(got, lines(with, line_height), "{without:?} {line_height}");
+                if line_height > 0.0 {
+                    let count = got.1.len() as f32;
+                    assert!((got.0.0 - line_height * count).abs() < 0.01, "{got:?}");
+                }
+            }
+        }
+        // Shorter than the font too.
+        assert_eq!(lines("", 8.0).0, Points(8.0));
     }
 
     /// Pango aligns a line's runs to the baseline of the run that starts
