@@ -381,6 +381,36 @@ test("a picture taken after a view's transition ended shows it where it ended", 
   assert.deepEqual(got, { pressed: [60, 54, 140, 86], released: [50, 50, 150, 90] });
 });
 
+test("a screen effect pictures each frame of an animated shader, whichever mounted first", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const rates = [];
+    for (const screenFirst of [true, false]) {
+      const page = add(root, [0, 0, 400, 400]);
+      const fill = add(page, [0, 0, 50, 50]);
+      if (screenFirst) mount(page, 3, 0);
+      mount(fill, 0, null, true);
+      if (!screenFirst) mount(page, 3, 0);
+      await frames(5);
+      let drawn = 0, pictures = 0;
+      const { drawShader, paintHost } = Player.prototype;
+      player.drawShader = function (el, t) { if (el === fill) drawn++; return drawShader.call(this, el, t); };
+      player.paintHost = function (...args) { pictures++; return paintHost.apply(this, args); };
+      await frames(20);
+      rates.push([drawn, pictures]);
+      delete player.drawShader;
+      delete player.paintHost;
+      player.dropShader(fill);
+      player.dropShader(page);
+      page.remove();
+    }
+    return rates;
+  `);
+  for (const [drawn, pictures] of got) {
+    assert.ok(drawn >= 19, `${drawn} frames drawn`);
+    assert.ok(Math.abs(drawn - pictures) <= 1, `${drawn} frames drawn, ${pictures} pictured`);
+  }
+});
+
 test("the pictures of a frame list the browser's animations once", { skip: !chromium }, async () => {
   const got = await inPage(`
     const list = root.getAnimations.bind(root);

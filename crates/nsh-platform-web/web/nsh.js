@@ -6909,13 +6909,14 @@ class Player {
 
   /**
    * The shaders' views in the order a frame draws them. When pictures are
-   * due, those they show draw before they are taken: what a view holds
-   * before it, what comes before it in the surface too (its backdrop), and
-   * the screens' last, which picture all.
+   * due, or may come due as the frame draws (a screen effect's, by each
+   * shader in the surface), those they show draw before they are taken:
+   * what a view holds before it, what comes before it in the surface too
+   * (its backdrop), and the screens' last, which picture all.
    */
   shadersInOrder() {
     const views = [...this.shaderViews];
-    if (views.length < 2 || !views.some((el) => el._shader?.stale)) return views;
+    if (views.length < 2 || !(this.screenShader || views.some((el) => el._shader?.stale))) return views;
     const screen = (el) => el._shader?.layer.role >= 3;
     return views.sort((a, b) => {
       if (screen(a) !== screen(b)) return screen(a) ? 1 : -1;
