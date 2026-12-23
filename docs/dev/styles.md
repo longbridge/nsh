@@ -336,7 +336,8 @@
   linear `calc()` lengths, which only this style takes: `ClipPath` in `effects.rs` resolves the shape against the
   view's size and is what every backend clips drawing and hit testing to, `HitArea::clipped` for the desktops. GPUI draws a
   polygon inside the rectangle around it (`ClipPath::bounds`), the terminal also hits by it. It transitions between two insets,
-  or two polygons with the same fill rule and number of points, and changes at once otherwise), `mixBlendMode`, `outline*`, `visibility`, `cursor`, `transition*` (CSS: property groups,
+  or two polygons with the same fill rule and number of points, and changes at once otherwise. Rust's `.clip_path(..)` takes
+  the same text, or a `ClipInset`), `mixBlendMode`, `outline*`, `visibility`, `cursor`, `transition*` (CSS: property groups,
   duration, delay, easing) and `animation*` (Tailwind's `spin` / `ping` / `pulse` / `bounce`), `display: grid` with
   `gridTemplateColumns/Rows` (line names: `grid.rs` turns them into taffy's `grid_template_*_names`, one set per
   line between components, a `repeat()` counting as one), `gridAutoFlow/Columns/Rows`, `gridColumn/Row(Start/End)` (by

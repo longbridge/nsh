@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_core::{ClipInset, ClipPath, GlassEffect, canvas::FillRule, prelude::*};
+use nsh_core::{ClipInset, GlassEffect, prelude::*};
 use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::AnyClass},
@@ -57,18 +57,13 @@ fn boxed() -> View {
 }
 
 /// The box with a second square 20 points inside it, both clockwise:
-/// `EvenOdd` leaves the inner one out.
-fn frame(rule: FillRule) -> ClipPath {
-    let square = |inset: f32| {
-        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)].map(|(x, y)| {
-            let offset = |f: f32| px(inset * (1.0 - 2.0 * f));
-            (
-                point(percentage(x), percentage(y)),
-                point(offset(x), offset(y)),
-            )
-        })
-    };
-    ClipPath::polygon(rule, square(0.0).into_iter().chain(square(20.0)))
+/// `evenodd` leaves the inner one out.
+fn frame(rule: &str) -> String {
+    format!(
+        "polygon({rule}, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, 20px 20px, \
+         calc(100% - 20px) 20px, calc(100% - 20px) calc(100% - 20px), \
+         20px calc(100% - 20px), 20px 20px)"
+    )
 }
 
 #[component]
@@ -103,9 +98,9 @@ fn Scene() -> impl IntoElement {
                 .h(px(HEIGHT as f32))
                 .clip_path(move || {
                     frame(if phase.get() == 0 {
-                        FillRule::EvenOdd
+                        "evenodd"
                     } else {
-                        FillRule::NonZero
+                        "nonzero"
                     })
                 })
                 .child(view().size_full().bg(rgb(0xff0000))),

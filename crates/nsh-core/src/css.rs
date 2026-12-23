@@ -1294,7 +1294,10 @@ fn clip_polygon(args: &str) -> Option<ClipPath> {
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(ClipPath::polygon(fill_rule.unwrap_or_default(), points))
+    Some(ClipPath::Polygon {
+        fill_rule: fill_rule.unwrap_or_default(),
+        points: points.into(),
+    })
 }
 
 /// A length or a percentage, or a `calc()` that adds the two up: the length

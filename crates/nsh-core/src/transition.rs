@@ -1873,11 +1873,7 @@ mod tests {
 
     #[test]
     fn a_polygon_clip_path_moves_point_by_point() {
-        use crate::{
-            ClipInset, ClipPath,
-            canvas::FillRule,
-            geometry::{percentage, px},
-        };
+        use crate::ClipPath;
         let clipped = |clip: &ClipPath| {
             let mut style = transitioning(TransitionProps::CLIP_PATH);
             style.effects = crate::effects::shared(crate::Effects {
@@ -1886,46 +1882,31 @@ mod tests {
             });
             style
         };
-        let corner = |rule, cut: f32| {
-            let at = |x, y| point(percentage(x), percentage(y));
-            ClipPath::polygon(
-                rule,
-                [
-                    (at(0.0, 0.0), point(px(0.0), px(0.0))),
-                    (at(1.0, 0.0), point(px(-cut), px(0.0))),
-                    (at(1.0, 0.0), point(px(0.0), px(cut))),
-                    (at(1.0, 1.0), point(px(0.0), px(0.0))),
-                ],
-            )
+        let shape = |css: &str| crate::css::clip_path(css).unwrap();
+        let corner = |cut: f32| {
+            shape(&format!(
+                "polygon(0 0, calc(100% - {cut}px) 0, 100% {cut}px, 100% 100%)"
+            ))
         };
-        let (from, to) = (
-            corner(FillRule::NonZero, 0.0),
-            corner(FillRule::NonZero, 20.0),
-        );
+        let (from, to) = (corner(0.0), corner(20.0));
         let mut style = Box::new(clipped(&to));
         let mut live = Live::default();
         live.restyle(restyle(&clipped(&from), &mut style, false).expect("it transitions"));
         let mut frame = Bounds::default();
         live.step(1000.0, &mut frame, &mut style);
         live.step(1075.0, &mut frame, &mut style);
-        assert_eq!(
-            style.clip_path(),
-            Some(&corner(FillRule::NonZero, 10.0)),
-            "halfway"
-        );
+        assert_eq!(style.clip_path(), Some(&corner(10.0)), "halfway");
         assert!(live.step(1200.0, &mut frame, &mut style).finished);
         assert_eq!(style.clip_path(), Some(&to));
 
         // Another shape, fill rule or number of points applies at once, as
         // in CSS.
-        let ClipPath::Polygon { points, .. } = &from else {
-            unreachable!()
-        };
         for other in [
-            ClipInset::new().into(),
-            corner(FillRule::EvenOdd, 0.0),
-            ClipPath::polygon(FillRule::NonZero, points[..3].iter().copied()),
+            "inset(0)",
+            "polygon(evenodd, 0 0, 100% 0, 100% 0, 100% 100%)",
+            "polygon(0 0, 100% 0, 100% 100%)",
         ] {
+            let other = shape(other);
             assert_eq!(other.lerp(&to, 0.5), None);
             let mut style = Box::new(clipped(&to));
             assert!(restyle(&clipped(&other), &mut style, false).is_none());

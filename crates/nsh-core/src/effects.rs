@@ -246,7 +246,8 @@ impl ClipInset {
 }
 
 /// `clipPath`: the shape a view and everything in it are drawn inside, and
-/// outside which neither is hit (CSS's `clip-path`).
+/// outside which neither is hit (CSS's `clip-path`). Apps set it with
+/// `Styled::clip_path`; this is what it comes to, for what draws the view.
 ///
 /// It transitions (`transitionProperty: "clip-path"`) between two insets, or
 /// between two polygons with the same fill rule and number of points; any
@@ -255,9 +256,9 @@ impl ClipInset {
 #[non_exhaustive]
 pub enum ClipPath {
     /// A rectangle inset from the view's box, its corners rounded: CSS's
-    /// `inset()`. Any setter taking a `ClipPath` takes a [`ClipInset`] too.
+    /// `inset()`.
     Inset(ClipInset),
-    /// A polygon: CSS's `polygon()`. [`ClipPath::polygon`] makes one.
+    /// A polygon: CSS's `polygon()`.
     #[non_exhaustive]
     Polygon {
         /// Which areas it keeps where its edges cross or nest.
@@ -275,39 +276,6 @@ impl From<ClipInset> for ClipPath {
 }
 
 impl ClipPath {
-    /// A polygon through `points`, each a fraction of the box's width and
-    /// height plus an offset, as CSS's `calc(100% - 16px)`. This cuts the top
-    /// right corner off:
-    ///
-    /// ```
-    /// use nsh_core::{
-    ///     ClipPath,
-    ///     canvas::FillRule,
-    ///     geometry::{percentage, point, px},
-    /// };
-    ///
-    /// let at = |x, y| point(percentage(x), percentage(y));
-    /// ClipPath::polygon(
-    ///     FillRule::NonZero,
-    ///     [
-    ///         (at(0.0, 0.0), point(px(0.0), px(0.0))),
-    ///         (at(1.0, 0.0), point(px(-16.0), px(0.0))),
-    ///         (at(1.0, 0.0), point(px(0.0), px(16.0))),
-    ///         (at(1.0, 1.0), point(px(0.0), px(0.0))),
-    ///         (at(0.0, 1.0), point(px(0.0), px(0.0))),
-    ///     ],
-    /// );
-    /// ```
-    pub fn polygon(
-        fill_rule: FillRule,
-        points: impl IntoIterator<Item = (Point<Percentage>, Point<Points>)>,
-    ) -> Self {
-        Self::Polygon {
-            fill_rule,
-            points: points.into_iter().collect(),
-        }
-    }
-
     /// Which areas of [`Self::outline`] it keeps.
     pub fn fill_rule(&self) -> FillRule {
         match self {
@@ -1962,20 +1930,9 @@ mod tests {
     #[test]
     fn a_clip_polygon_keeps_what_its_fill_rule_fills() {
         let box_ = size(px(100.0), px(50.0));
-        let at = |x: f32, y: f32, dx: f32, dy: f32| {
-            (point(percentage(x), percentage(y)), point(px(dx), px(dy)))
-        };
+        let polygon = |args: &str| crate::css::clip_path(&format!("polygon({args})")).unwrap();
         // A box with its top right corner cut off by 20.
-        let bevel = ClipPath::polygon(
-            FillRule::NonZero,
-            [
-                at(0.0, 0.0, 0.0, 0.0),
-                at(1.0, 0.0, -20.0, 0.0),
-                at(1.0, 0.0, 0.0, 20.0),
-                at(1.0, 1.0, 0.0, 0.0),
-                at(0.0, 1.0, 0.0, 0.0),
-            ],
-        );
+        let bevel = polygon("0 0, calc(100% - 20px) 0, 100% 20px, 100% 100%, 0 100%");
         assert_eq!(
             bevel.bounds(box_),
             Bounds::new(point(px(0.0), px(0.0)), box_)
@@ -2016,28 +1973,21 @@ mod tests {
         // A square within a square, both clockwise, joined at a corner: the
         // inner one is a hole only under `evenodd`.
         let frame = |rule| {
-            ClipPath::polygon(
-                rule,
-                [
-                    at(0.0, 0.0, 0.0, 0.0),
-                    at(1.0, 0.0, 0.0, 0.0),
-                    at(1.0, 1.0, 0.0, 0.0),
-                    at(0.0, 1.0, 0.0, 0.0),
-                    at(0.0, 0.0, 0.0, 0.0),
-                    at(0.0, 0.0, 10.0, 10.0),
-                    at(1.0, 0.0, -10.0, 10.0),
-                    at(1.0, 1.0, -10.0, -10.0),
-                    at(0.0, 1.0, 10.0, -10.0),
-                    at(0.0, 0.0, 10.0, 10.0),
-                ],
-            )
+            polygon(&format!(
+                "{rule}, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, 10px 10px, \
+                 calc(100% - 10px) 10px, calc(100% - 10px) calc(100% - 10px), \
+                 10px calc(100% - 10px), 10px 10px"
+            ))
         };
         let middle = point(px(50.0), px(25.0));
-        assert!(frame(FillRule::NonZero).contains(box_, middle));
-        assert!(!frame(FillRule::EvenOdd).contains(box_, middle));
-        assert!(frame(FillRule::EvenOdd).contains(box_, point(px(5.0), px(25.0))));
+        assert!(frame("nonzero").contains(box_, middle));
+        assert!(!frame("evenodd").contains(box_, middle));
+        assert!(frame("evenodd").contains(box_, point(px(5.0), px(25.0))));
         // Without points it keeps nothing.
-        let none = ClipPath::polygon(FillRule::NonZero, []);
+        let none = ClipPath::Polygon {
+            fill_rule: FillRule::NonZero,
+            points: [].into(),
+        };
         assert!(!none.contains(box_, middle));
         assert_eq!(none.bounds(box_), Bounds::default());
     }
