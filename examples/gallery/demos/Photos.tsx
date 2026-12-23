@@ -35,7 +35,7 @@ const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String
 
 function PhotoRow(props: { photo: Photo }) {
   return (
-    <Press scale={0.985} accessibilityLabel={props.photo.title}>
+    <Press accessibilityLabel={props.photo.title}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, height: 76 }}>
         <Image
           src={photoUrl(photoNames[props.photo.id % photoNames.length], "360x360")}
@@ -70,7 +70,7 @@ function PhotoRow(props: { photo: Photo }) {
  * author, a fill under the pointer. */
 function PhotoTile(props: { photo: Photo }) {
   return (
-    <Press scale={0.97} accessibilityLabel={props.photo.title}>
+    <Press accessibilityLabel={props.photo.title}>
       <View class="hover:bg-card" style={{ padding: 6, gap: 8, borderRadius: radius.card, borderCurve: "continuous" }}>
         <Image
           src={photoUrl(photoNames[props.photo.id % photoNames.length], "small")}

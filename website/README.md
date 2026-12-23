@@ -190,6 +190,11 @@ the latest's page) and link to the latest's App Stories. The Release workflow's 
 a new release moves to the root. `NSH_SITE_VERSIONS=main,v0.3.0` limits a
 local run to those versions.
 
+GitHub Pages takes a deployment of up to 1 GB, compressed, and each release adds
+about 42 MB. So the script leaves out what the site never serves or already has:
+the `.br` and `.gz` copies in a player (Pages compresses responses itself), and
+an earlier release's own `public/brand` (its Brand page shows the root's files).
+
 ## App Stories
 
 `/apps` (`src/components/Apps.astro`, `src/pages/apps/`) presents apps built

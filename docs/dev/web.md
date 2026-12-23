@@ -568,6 +568,11 @@ The browser calls the glue's closures outside any `nsh_*` call (a WebSocket mess
 the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `request_pump` import, which
 `Player.requestPump` coalesces into one `nsh_pump`.
 
+The app's own timers and promises are the browser's too: nothing pumps after one. So whatever `web/browser/` calls that
+queues work for the core asks for a pump itself, with the `wake` its module is given (`requestPump`). A write without it
+shows at the engine's next deadline or the next input. `browser-check.py` (`idle-writes`) writes from a timer while the
+engine has nothing due.
+
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
@@ -680,11 +685,15 @@ the console only (`web/nsh.test.mjs`). The page needs a reload to run again.
 
 A commit becomes one batch (`src/encode.rs`) that `nsh.js` applies item by item, one `op_<name>` method per kind of
 mount item, looked up on the player by a name made once per kind (`OP_METHODS`), not per item. Views are absolutely
-positioned at the core's frames; borders are an overlay element so they never move the content the core placed. A view
-of no size (`display: none` lays it out at none) is `nsh-empty`: it draws no border, outline or shadow of its own, as
-on the native backends, which draw inside a view's bounds (a CSS border-box is never smaller than its borders); its
-children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
-batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
+positioned at the core's frames; borders are an overlay element so they never move the content the core placed. The
+inset shadows of a view with a border are in its border's class, drawn by a box of their own under all the view holds
+(`placeInset`), as CSS draws them inside the border; a scroll view, whose content would scroll the box away, draws them
+on its element, partly under the border. A shadow that transitions comes and goes in that box, which stays while the
+border does. A view of no size (`display: none` lays it out at none) is `nsh-empty`: it
+draws no border, outline or shadow of its own, as on the native backends, which draw inside a view's bounds (a CSS
+border-box is never smaller than its borders); its children still show. Native animation items stay in Rust
+(`src/animation.rs`); bound properties are applied after each batch and each `requestAnimationFrame` tick (or a frame a
+deadline runs without one: "Animation" below).
 
 A scroll view's border overlay is `position: sticky`, as large as the viewport, so it stays on the view's edges as the
 content scrolls under it, sticky cells included.
@@ -957,6 +966,10 @@ browsers' touches into what phones report:
   nothing: the pointer pressed as it went up. Return and Space on a focused control make no click: `keyDown` prevents
   the browser's own activation. A disabled or inert view, a field and a link clicked with a modifier key take no press
   from a click, as from a pointer.
+- **Right to left**, `op_dir` sets `dir` on the root, which its content inherits, but `.nsh-scroll` and `.nsh-track`
+  stay `direction: ltr`: the core gives frames and offsets from the left in either direction, while a browser scrolls a
+  right-to-left box from its right end to negative offsets, and what lies past its right edge is out of reach. What is
+  in them has the root's direction again.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
@@ -1316,6 +1329,9 @@ The glides of the wheel and the keys are nsh's too (`scrollSmoothly`, on animati
 the glide's offset: a `ScrollBy` moves the glide with the content, and `scrollTo` / `scrollToEnd` stop it where it
 is (`cancelGlide`) before they scroll, as the native backends interrupt theirs. The scroll a command that does not
 animate stops ends with the browser's `scrollend`, or at once when the command leaves the view where it is.
+A command past an end of the content that moves nothing (a list's `contentOffset` past the end of rows that all fit)
+gets no scroll event either: `scrollCommand` reports the offset itself in the next frame, as the desktop backends report
+every command's, or the core would show a list's rows where it asked to scroll.
 The stationary check uses exact clamped offsets: fractional movement can reach another physical pixel. If a
 fractional target instead rounds back to the current offset, a 200 ms quiet-period fallback ends the scroll;
 scroll events postpone it, and the browser's `scrollend` cancels it.
@@ -1350,7 +1366,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   (what a paste's `html` carries, `onPaste`) and, in Chromium, the web custom format `web <type>`, which an image read
   takes before the PNG, so a GIF read back keeps its frames. A write that fails is a console warning; `writeImage` has resolved already.
 - **Images**: `<img>` with `object-fit` (`center` is `scale-down`; SVG files too: the browser draws them, so the
-  runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
+  runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps; `none` and `scale-down` of an
+  `@3x` file by CSS `zoom: 1/3` on the `<img>`, its lengths tripled (`imageClass`), as `object-fit` counts a file's
+  pixels as points; not by `srcset`'s `3x`, which makes `naturalWidth`, so `onLoad`, points, and which Chrome ignores
+  for `scale-down`; Firefox before 126 has no `zoom` and draws the pixels), `placeholder` as a second
   image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, and the `<img>` hidden until its
   source loads (and when empty or failed; a new source hides the previous one until it loads, as on macOS)
   (`Image.getSize` / `prefetch`: under Networking). `onProgress` is not reported.

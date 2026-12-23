@@ -560,9 +560,9 @@ nsh verify <PACKAGE> [--root <ROOT.pub>]... [--revocations <LIST>]
 nsh symbolicate <MAP> [INPUT]
 ```
 
-把包上报的报错中的 bundle 位置（`bundle.js:LINE:COL`）改写为你的源码位置并打印结果。`MAP` 是 source map
-（`nsh publish --source-map file` 输出的 `<package>.map`，或 `bundle.js.map`），或带有 source map 的包；`INPUT`
-是报错文本（默认：标准输入）。
+把签名包或打包应用的报错中的 bundle 位置（`bundle.js:LINE:COL`）改写为你的源码位置并打印结果。`MAP` 是 source map
+（`nsh package` 输出的 `<Name>-<target>.map`、`nsh publish --source-map file` 输出的 `<package>.map`，或
+`bundle.js.map`），或带有 source map 的签名包；`INPUT` 是报错文本，例如应用的日志文件（默认：标准输入）。
 
 ### nsh revoke
 

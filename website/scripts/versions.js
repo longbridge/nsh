@@ -163,6 +163,16 @@ function takeContent(copy, tag) {
 }
 
 /**
+ * Puts a player into a copy's `public/play`, without the `.br` and `.gz`
+ * copies `nsh package --target web` writes beside the gallery's files: GitHub
+ * Pages compresses responses itself and never serves them, and they are a
+ * third of a player's share of the deployment, which has a size limit.
+ */
+function takePlayer(copy, play) {
+  cpSync(play, join(copy, 'public', 'play'), { recursive: true, filter: (source) => !/\.(br|gz)$/.test(source) });
+}
+
+/**
  * The toolchain's own Cargo, which huacnlee/cargo stands in front of on the
  * PATH: a release's xtask (v0.4.0 and earlier) builds the playground with
  * `--target-dir` and reads the file from there, which huacnlee/cargo ignores.
@@ -261,10 +271,13 @@ for (const version of order) {
   if (version !== latest) rmSync(join(copy, 'translations'), { recursive: true, force: true });
   if (version === 'main') {
     const play = join(website, 'public', 'play');
-    if (existsSync(play)) cpSync(play, join(copy, 'public', 'play'), { recursive: true });
+    if (existsSync(play)) takePlayer(copy, play);
   } else {
     takeContent(copy, version);
-    cpSync(releasePlayer(version), join(copy, 'public', 'play'), { recursive: true });
+    takePlayer(copy, releasePlayer(version));
+    // An earlier release's Brand page shows the root's files (`Brand.astro`).
+    // Main keeps its own: the repository's README links to them.
+    if (version !== latest) rmSync(join(copy, 'public', 'brand'), { recursive: true, force: true });
   }
   // The root's build owns `dist`: keep what Astro would clear of the others.
   build(version, copy, version === latest ? out : join(work, `out-${version}`));

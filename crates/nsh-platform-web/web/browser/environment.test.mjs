@@ -8,7 +8,7 @@ import { createEnvironment } from "./environment.js";
 
 /** The environment on signals that count their writes (`writes`); `invoke`
  * stands in for the engine's calls. */
-function environment(invoke = () => undefined) {
+function environment(invoke = () => undefined, wake = () => {}) {
   const writes = [];
   const reactive = {
     signal(value) {
@@ -21,7 +21,7 @@ function environment(invoke = () => undefined) {
     batch: fn => fn(),
     context: fn => fn,
   };
-  const env = createEnvironment(reactive, invoke, { rootProp() {} });
+  const env = createEnvironment(reactive, invoke, { rootProp() {} }, wake);
   return { env, writes };
 }
 
@@ -315,7 +315,7 @@ test("setAppearance syncs Rust's color scheme override to colorScheme and accent
     batch: fn => fn(),
     context: fn => fn,
   };
-  const env = createEnvironment(reactive, () => undefined, { rootProp: (name, value) => rootProps.push([name, value]) });
+  const env = createEnvironment(reactive, () => undefined, { rootProp: (name, value) => rootProps.push([name, value]) }, () => {});
   env.update(engine({ colorScheme: "dark", accentColor: { light: "#005FB8", dark: "#60CDFF" } }));
   assert.equal(env.api.colorScheme(), "dark");
   assert.equal(env.api.accentColor(), "#60CDFF");
@@ -340,4 +340,20 @@ test("setAppearance syncs Rust's color scheme override to colorScheme and accent
   assert.equal(env.api.colorScheme(), "dark");
   assert.equal(env.api.accentColor(), "#60CDFF");
   assert.deepEqual(writes, ["light", "dark"]);
+});
+
+// What the engine is to show takes a pump, which nothing makes after a timer
+// of the browser's.
+test("setting the theme or the font scale wakes the engine", () => {
+  const log = [];
+  const { env } = environment(op => { log.push(op); }, () => log.push("wake"));
+  env.api.setFontScale(1.5);
+  assert.deepEqual(log, [410, "wake"]);
+  log.length = 0;
+  env.api.setTheme({ cssVars: {} });
+  assert.deepEqual(log, [406, "wake"]);
+  // Reading a token queues nothing.
+  log.length = 0;
+  env.api.token("primary");
+  assert.deepEqual(log, [402]);
 });

@@ -320,6 +320,12 @@ pub(crate) fn takes(
 /// Imagination's PCI vendor id.
 const IMAGINATION: u32 = 0x1010;
 
+/// The most buffers and textures the live bind groups of a device hold.
+///
+/// Direct3D 12 allocates a descriptor heap this large when the device opens
+/// (default: a million, 32 to 64 MB); the other backends ignore it.
+pub(crate) const NON_SAMPLER_BINDINGS: u32 = 65_536;
+
 /// Whether `adapter` is Vulkan on a PowerVR GPU whose driver opens a device
 /// fine and then dereferences a null pointer inside `vkQueueSubmit`, taking
 /// the app's main thread with it: the low-end Rogue GE8xxx parts (GE8300,
@@ -394,10 +400,8 @@ impl Renderer {
             if trying_vulkan && let Some(guard) = &vulkan_guard {
                 guard.begin_vulkan(&info);
             }
-            // Direct3D 12 allocates a descriptor heap this large when the
-            // device opens (default: a million); other backends ignore it.
             let required_limits = wgpu::Limits {
-                max_non_sampler_bindings: 65_536,
+                max_non_sampler_bindings: NON_SAMPLER_BINDINGS,
                 ..wgpu::Limits::downlevel_webgl2_defaults()
             }
             .using_resolution(adapter.limits());

@@ -26,7 +26,7 @@ const icons = {
 
 <script>
   import { playSelect } from '../lib/sound';
-  import { sweepTheme, prepareSweep } from '../lib/theme-sweep';
+  import { fadeTheme } from '../lib/theme-change';
 
   const root = document.documentElement;
   // A page of one theme (Effects): the switch keeps its place, showing that theme.
@@ -52,7 +52,7 @@ const icons = {
       const dark = pref === 'dark' || (pref === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
       // System to Light on a light system changes nothing on the page.
       if (dark === root.classList.contains('dark')) apply();
-      else sweepTheme(apply, group.querySelector(`[data-pref=${pref}]`) ?? group, dark);
+      else fadeTheme(apply);
       sync();
     };
     sync();
@@ -68,8 +68,6 @@ const icons = {
       (window as unknown as { __applyTheme?: () => void }).__applyTheme?.();
       sync();
     });
-    group.addEventListener('pointerenter', prepareSweep);
-    group.addEventListener('pointerdown', prepareSweep);
     group.addEventListener('click', (e) => {
       const b = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-pref]');
       if (b) choose(b.dataset.pref!);
@@ -88,5 +86,5 @@ const icons = {
 </script>
 
 <style is:global>
-  .theme-switch { flex-shrink: 0; margin-right: 0.25rem; }
+  .theme-switch { flex-shrink: 0; }
 </style>

@@ -19,7 +19,8 @@
   what was asked before it first, so a relative scroll then an absolute one ends at the absolute one, and an animated
   `ScrollTo` after a relative one starts from the moved offset.
 - **Content extent** (`scroll_extent` in `core/text_measure.rs`): a scroll view's content size is its content's own extent along
-  its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
+  its axis, below the viewport too, with the view's borders at both ends: the platforms scroll it in the view's whole
+  frame. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).
@@ -252,6 +253,10 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   position without adding up row sizes of its own, which would miss the rows the list measured but whose cells it
   recycled before placing them, and the estimates it uses for the rest. `scrollToIndex` with `viewOffset: -offset`
   restores it. Platforms never see the command.
+- **Borders of a list** (`Core::list_border`): a list that scrolls itself computes its window, offsets, columns and
+  scroll targets inside its borders, as a browser's scrollport is. The borders come in where it meets the platforms,
+  which scroll it in its whole frame: its cells' frames start at the border's inner edge, and its content size holds
+  the borders on both sides. A sticky range has no border in it, so a pinned cell stops at the border's inner edge.
 - **Lists in their parent's viewport** (`viewport="parent"`, `ListLayout::viewport(ListViewport::Parent)`; `own`,
   the default, is a scroll view of its own): fixed when the list's native view is made (a change in the batch that
   makes it counts; later ones warn once). The list mounts as a plain view clipping its cells and lies in its parent's layout at its full length (padding,
