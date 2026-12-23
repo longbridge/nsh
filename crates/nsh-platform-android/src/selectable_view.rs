@@ -441,6 +441,22 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeEnds<'local>(
     ints_array(&env, &ints)
 }
 
+/// Where the selection starts in the copy of the whole area
+/// (`onSelectionChange`'s `start`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeStart<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+    this: JObject<'local>,
+) -> jint {
+    // SAFETY: Java passes its live handle, on the UI thread.
+    let area = unsafe { area(handle) };
+    with_texts(&mut env, &this, area, |model, texts| {
+        model.start_offset(texts)
+    }) as jint
+}
+
 /// The selected text, as a copy gives it.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeText<'local>(

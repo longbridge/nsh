@@ -222,7 +222,9 @@
   (`TextView::in_selectable_view`). Resigning first responder clears, so a surface shows one selection. Android
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
-  as an end moves) and a floating `ActionMode` (Copy, Select all, Share).
+  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). The box around the highlight places that
+  toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
+  each frame, so scrolling and layout report it again.
 - **Lines that are not mounted**: a component that mounts only the lines in view (`DiffView`) gives its selectable view
   every line (`ViewProps::selection_document`, `nsh_core::selection::document`) and each mounted text the one it shows
   (`ViewProps::document_line`). `SelectionModel` then keeps the selection in that document, and its own ends are where
