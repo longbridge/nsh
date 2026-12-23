@@ -20,7 +20,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
     // children, only inside it (`Decor.drawClipped`, `Decor.clipsOut`).
     @Override
     public void draw(android.graphics.Canvas canvas) {
-        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+        decor.drawClipped(canvas, this, () -> {
+            decor.drawUnder(canvas, this);
+            super.draw(canvas);
+        });
     }
 
     /**
@@ -110,8 +113,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         this.mounter = mounter;
         setWillNotDraw(false);
         setClipChildren(false);
-        setBackground(decor);
+        decor.decorate(this);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+    }
+
+    @Override
+    protected boolean verifyDrawable(android.graphics.drawable.Drawable who) {
+        return who == decor || super.verifyDrawable(who);
     }
 
     @Override

@@ -141,7 +141,7 @@ export function pickerLook(o?: PickerLookOptions) {
         alignItems: "center",
         gap: 8,
         height: controlSize.line,
-        // Room for the list's rows, which are as wide as the trigger.
+        // Room for the list's rows, which are at least as wide as the trigger.
         minWidth: pointer ? 180 : undefined,
         // With a pointer its title truncates before a row's label is squeezed.
         flexShrink: pointer ? 1 : undefined,

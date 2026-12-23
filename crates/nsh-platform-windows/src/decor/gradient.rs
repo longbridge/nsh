@@ -557,7 +557,8 @@ mod tests {
 
     #[test]
     fn corner_angles_follow_the_box() {
-        // `to top right` of a square is 45°, of a wide box steeper.
+        // `to top right` of a square is 45°, of a wide box flatter: the line
+        // is perpendicular to the diagonal between the other two corners.
         let k = GradientKind::LinearCorner {
             right: true,
             bottom: false,
@@ -568,7 +569,7 @@ mod tests {
                 .to_degrees()
         };
         assert!(close(angle(100.0, 100.0), 45.0));
-        assert!(angle(200.0, 100.0) > 45.0);
+        assert!(angle(200.0, 100.0) < 45.0);
     }
 
     #[test]

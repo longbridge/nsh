@@ -199,8 +199,8 @@
   the vertically nearer text above or below in the column, but never a text below the end of the point's row, as
   the next row of a table whose wrapped cell makes this one taller); otherwise the horizontally nearest text on its row, above
   every text the first text's start, and between rows or below a column the vertically nearer edge in the point's
-  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`, runs
-  of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
+  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`
+  with the apostrophes inside them (`don't`), runs of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
   a whole text. Desktops select as their single texts do (drag, double click words, triple click paragraphs, drags go
   on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears; keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
@@ -223,7 +223,11 @@
   (`TextView::in_selectable_view`). Resigning first responder clears, so a surface shows one selection. Android
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
-  as an end moves) and a floating `ActionMode` (Copy, Select all, Share).
+  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). Its items' Ctrl+C and Ctrl+A work for
+  areas and single texts alike (`Mounter.selectionShortcut`): from the root when a view has the focus and leaves the
+  key, and from the unhandled-key listener when none has, as after a touch. The box around the highlight places that
+  toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
+  each frame, so scrolling and layout report it again.
 - **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
   view's selection is in (`{ key, offset }`). Backends report each end as its text's node and the offset in it
   (`SelectionModel::ends`, `selection::end_fields`) and keep the rows of the ends rendered (`KeptRows`). The engine
