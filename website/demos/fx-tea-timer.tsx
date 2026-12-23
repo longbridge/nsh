@@ -326,6 +326,7 @@ function Cups(props: { pot: Pot }) {
             return (
               <Button
                 selected={on()}
+                accessibilityState={{ pressed: on() }}
                 disabled={p.stage() === "done"}
                 accessibilityLabel={`Steep like the cup of ${clock(cup().seconds)}`}
                 onPress={() => p.aim.set(cup().id)}
