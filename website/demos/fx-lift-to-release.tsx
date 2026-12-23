@@ -372,7 +372,7 @@ function App() {
             }
           >
             <View style={{ position: "absolute", opacity: along([0.3, 0.46], [1, 0]) }}>
-              <Text style={{ fontSize: u(15), color: "#66635b" }}>Lift to release</Text>
+              <Text style={{ fontSize: u(15), color: "#66635b" }}>Drag up to release</Text>
             </View>
             <View style={{ position: "absolute", opacity: along([0.48, 0.58], [0, 1]) }}>
               <Text style={{ fontSize: u(15), fontWeight: "600", color: "#17704a" }}>Let go to release</Text>
