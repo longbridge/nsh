@@ -738,24 +738,30 @@ test('a panning view yields touch drags to an inner scroll view that can scroll 
 });
 
 /** Opens the page at `url` in a headless Chromium with a touch screen, driven over the DevTools protocol: its touches
- * are the browser's own, which scroll as a finger's do. `fn` gets `evaluate` and `swipe`. */
-async function withTouchScreen(dir, url, fn) {
+ * are the browser's own, which scroll as a finger's do. `fn` gets `evaluate`, `swipe` and `trace`; a browser that takes
+ * longer than `patience` ms to answer fails it. */
+async function withTouchScreen(dir, url, fn, patience = 15000) {
   const profile = join(dir, 'profile');
-  const proc = spawn(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--window-size=800,600',
-    '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+  const proc = spawn(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-extensions',
+    '--window-size=800,600', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
   const closed = new Promise((r) => { proc.once('exit', r); proc.once('error', r); });
   let ws;
   try {
     const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+    const answer = (promise, what) => {
+      let timer;
+      const late = new Promise((_, j) => { timer = setTimeout(() => j(Error(`the browser did not answer ${what} in ${patience} ms`)), patience); });
+      return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+    };
     let port;
     for (const end = Date.now() + 60000; !port; await pause(50)) {
       const lines = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n');
       if (lines.length > 1) port = lines[0];
       else if (proc.exitCode != null || Date.now() > end) throw Error(`${chromium} did not start`);
     }
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const targets = await answer(fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json()), 'its targets');
     ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
-    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+    await answer(new Promise((r, j) => { ws.onopen = r; ws.onerror = j; }), 'the connection');
     let next = 0;
     const waiting = new Map();
     ws.onmessage = (m) => {
@@ -767,7 +773,7 @@ async function withTouchScreen(dir, url, fn) {
       const id = ++next;
       const reply = new Promise((r) => waiting.set(id, r));
       ws.send(JSON.stringify({ id, method, params }));
-      const d = await reply;
+      const d = await answer(reply, method);
       if (d.error) throw Error(`${method}: ${d.error.message}`);
       return d.result;
     };
@@ -783,26 +789,28 @@ async function withTouchScreen(dir, url, fn) {
     for (const end = Date.now() + 20000; !(await evaluate('document.body?.dataset.ready ?? ""')); await pause(50)) {
       if (Date.now() > end) throw Error('the page did not get ready');
     }
-    // A finger through `points`, eight moves from each to the next, held at the end so that nothing glides on.
-    const swipe = async (...points) => {
+    // A finger from the first point to each of the others in one move, held at the end so that nothing glides on.
+    const trace = async (first, ...points) => {
       const touch = (type, at) => send('Input.dispatchTouchEvent', { type, touchPoints: at ? [{ x: at[0], y: at[1] }] : [] });
-      await touch('touchStart', points[0]);
-      for (let i = 1; i < points.length; i++) {
-        const [a, b] = [points[i - 1], points[i]];
-        for (let k = 1; k <= 8; k++) {
-          await touch('touchMove', [a[0] + (b[0] - a[0]) * k / 8, a[1] + (b[1] - a[1]) * k / 8]);
-          await pause(16);
-        }
+      await touch('touchStart', first);
+      for (const at of points) {
+        await touch('touchMove', at);
+        await pause(16);
       }
       await pause(120);
       await touch('touchEnd');
       await pause(120);
     };
-    await fn({ evaluate, swipe });
+    // The same in eight moves from each point to the next.
+    const swipe = (...points) => trace(points[0], ...points.slice(1).flatMap((b, i) => Array.from({ length: 8 },
+      (_, k) => [0, 1].map((axis) => points[i][axis] + (b[axis] - points[i][axis]) * (k + 1) / 8))));
+    await fn({ evaluate, swipe, trace });
   } finally {
     ws?.close();
     proc.kill();
+    const stuck = setTimeout(() => proc.kill('SIGKILL'), 5000);
     await closed;
+    clearTimeout(stuck);
   }
 }
 
@@ -875,6 +883,18 @@ async function withPanPage(options, scene, fn) {
 // The axes of a bound pan, as `op_g` has them.
 const X = 1, Y = 2;
 
+test('a browser that stops answering fails its test', { skip: !chromium, timeout: 60000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-pan-browser-'));
+  try {
+    const page = join(dir, 'index.html');
+    await writeFile(page, '<!doctype html><body data-ready="1">');
+    await assert.rejects(withTouchScreen(dir, pathToFileURL(page).href,
+      ({ evaluate }) => evaluate('new Promise(() => {})'), 3000), /did not answer Runtime.evaluate/);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('a finger scrolls the list across the axis a pan is bound along', { skip: !chromium, timeout: 120000 }, async (t) => {
   await withPanPage({ embedded: false }, `
     scroll(2, null, [0, 0, 360, 300], false, [360, 1200]);
@@ -885,7 +905,7 @@ test('a finger scrolls the list across the axis a pan is bound along', { skip: !
     scroll(20, 3, [0, 100, 360, 100], true, [1080, 100]);
     box(21, 20, [0, 0, 1080, 100]);
     box(22, 21, [0, 0, 1080, 100]);
-    p.op_g(['g', 22, ${Y}, false, false]);`, async ({ evaluate, swipe }) => {
+    p.op_g(['g', 22, ${Y}, false, false]);`, async ({ evaluate, swipe, trace }) => {
     const bind = (...args) => evaluate(`p.op_g(['g', ${args.join(', ')}])`);
     const up = [[180, 80], [180, 20]], left = [[250, 50], [130, 52]];
     const after = async (path, ...ids) => { await swipe(...path); return evaluate(`take(${ids.join(', ')})`); };
@@ -902,6 +922,15 @@ test('a finger scrolls the list across the axis a pan is bound along', { skip: !
     await t.test('a pan that started stays when the finger turns', async () => {
       const turned = await after([[250, 80], [210, 80], [205, 10]], 2);
       assert.deepEqual(turned, { started: [10], ended: 2, moved: [-45, -70], scrolled: still });
+    });
+
+    await t.test('a swipe left that starts a little up pans, unless the browser scrolls first', async () => {
+      const from = [250, 80];
+      await trace(from, ...[[5, 6], [13, 9], [30, 12], [50, 14], [80, 16], [120, 18]].map(([x, y]) => [from[0] - x, from[1] - y]));
+      assert.deepEqual(await evaluate('take(2)'), { started: [10], ended: 2, moved: [-120, -18], scrolled: still });
+      const scrolled = await after([[250, 90], [250, 20], [130, 20]], 2);
+      assert.deepEqual(scrolled.started, []);
+      assert.ok(scrolled.scrolled[2][1] > 30, `scrolled ${scrolled.scrolled[2]}`);
     });
 
     // DevTools sends no pen: whether the browser is kept from the touches a pen has on a phone or a tablet.
@@ -1041,4 +1070,63 @@ test('a swipe across a pan reaches the pan around it, and the page around an emb
     assert.deepEqual((await evaluate('take(0)')).started, [5]);
     assert.deepEqual((await evaluate('mouse(6, [180, 80], [180, 50], [180, 20]), take(0)')).started, []);
   }));
+});
+
+test('a finger or a pen scrolls the list in a view that pans, which takes what the list cannot', { skip: !chromium, timeout: 120000 }, async (t) => {
+  // A sheet around a list, a card around a pager and a view that only listens around a list.
+  const scene = `
+    box(1, null, [0, 0, 360, 300]);
+    box(5, 1, [0, 0, 360, 100]);
+    p.op_g(['g', 5, ${Y}, false, false]);
+    activation(5, [null, null, null, null, 'down', null]);
+    scroll(6, 5, [0, 0, 360, 100], false, [360, 600]);
+    box(7, 6, [0, 0, 360, 600]);
+    box(15, 1, [0, 100, 360, 100]);
+    p.op_g(['g', 15, ${X}, false, false]);
+    scroll(16, 15, [0, 0, 360, 100], true, [1080, 100]);
+    box(17, 16, [0, 0, 1080, 100]);
+    box(25, 1, [0, 200, 360, 100]);
+    p.op_e(['e', 25, ['onPanStart']]);
+    scroll(26, 25, [0, 0, 360, 100], false, [360, 600]);
+    box(27, 26, [0, 0, 360, 600]);`;
+  await withPanPage({ embedded: false }, scene, async ({ evaluate, swipe }) => {
+    for (const type of ['touch', 'pen']) {
+      await t.test(type, async () => {
+        // DevTools sends no pen: its touches say they are one's.
+        await evaluate(`void Object.defineProperty(PointerEvent.prototype, 'pointerType', { configurable: true, get: () => '${type}' })`);
+        const down = [[180, 20], [180, 90]];
+        await evaluate('p.view(6).scrollTop = 300');
+        await swipe(...down);
+        const list = await evaluate('take(6)');
+        assert.deepEqual(list.started, []);
+        assert.ok(list.scrolled[6][1] < 270, `scrolled ${list.scrolled[6]}`);
+        // At its top the list has nothing more: the sheet moves.
+        await swipe(...down);
+        const sheet = await evaluate('take(6)');
+        assert.deepEqual([sheet.started, sheet.ended, sheet.scrolled], [[5], 2, { 6: [0, 0] }]);
+        await swipe([250, 150], [130, 152]);
+        const pager = await evaluate('take(16)');
+        assert.deepEqual(pager.started, []);
+        assert.ok(pager.scrolled[16][0] > 60, `scrolled ${pager.scrolled[16]}`);
+        await swipe([180, 290], [180, 220]);
+        const listens = await evaluate('take(26)');
+        assert.deepEqual(listens.started, []);
+        assert.ok(listens.scrolled[26][1] > 30, `scrolled ${listens.scrolled[26]}`);
+      });
+    }
+  });
+});
+
+test('a card in a sheet that waits for its distance still takes the drag that turns its way', { skip: !chromium, timeout: 60000 }, async () => {
+  await withPanPage({ embedded: false }, `
+    box(5, null, [0, 0, 360, 300]);
+    p.op_g(['g', 5, ${Y}, false, false]);
+    activation(5, [null, 20, null, null, null, null]);
+    box(6, 5, [0, 0, 360, 100]);
+    p.op_g(['g', 6, ${X}, false, false]);`, async ({ evaluate, trace }) => {
+    await trace([250, 80], [250, 73], [235, 73], [200, 73], [130, 73]);
+    assert.deepEqual(await evaluate('take(5)'), { started: [6], ended: 2, moved: [-120, -7], scrolled: { 5: [0, 0] } });
+    await trace([250, 80], [250, 73], [250, 50], [250, 20]);
+    assert.deepEqual(await evaluate('take(5)'), { started: [5], ended: 2, moved: [0, -60], scrolled: { 5: [0, 0] } });
+  });
 });

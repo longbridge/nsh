@@ -2028,7 +2028,7 @@ test("a native pan with a way starts only that way, and its start says where it 
     const sent = [];
     const pan = { _id: 12, _gestures: { pan: 1 }, _props: { panActivation: [null, null, null, null, "right", null] } };
     player.pointers = new Map([[7, {
-      pan, touchPath: [], states: [], mode: null, gate: null, gateState: 0,
+      pan: null, pans: [{ el: pan, scrolls: null }], touchPath: [], states: [], mode: null, gate: null, gateState: 0,
       startX: 10, startY: 20, x: 10, y: 20, t: 0, layer: null,
     }]]);
     player.point = (e) => [e.x, e.y];
@@ -2040,7 +2040,7 @@ test("a native pan with a way starts only that way, and its start says where it 
     player.pointerMove({ pointerId: 7, x: 10 + dx, y: 20, preventDefault() {} });
     assert.equal(sent.length > 0, started);
     if (started) assert.deepEqual(sent[0], [12, 0, 0, 0, 0, 0, 10, 20]);
-    else assert.equal(player.pointers.get(7).pan, null);
+    else assert.deepEqual(player.pointers.get(7).pans, []);
   }
 });
 
@@ -11039,7 +11039,7 @@ test("after a two-finger transform gesture ends, the remaining finger reports it
     touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
     layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
     press, longPress: press, pressed: true,
-    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    pan: null, pans: [{ el: pan, scrolls: [scroll] }], scroll, scrolls: [scroll],
     zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
   };
   player.pointers = new Map([[1, a], [2, b]]);
@@ -11091,7 +11091,7 @@ test("after a two-finger pinch zoom ends, the remaining finger reports its touch
     touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
     layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
     press, longPress: press, pressed: true,
-    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    pan: null, pans: [{ el: pan, scrolls: [scroll] }], scroll, scrolls: [scroll],
     zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
   };
   player.pointers = new Map([[1, a], [2, b]]);

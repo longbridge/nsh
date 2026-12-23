@@ -15445,8 +15445,8 @@ class Player {
     const admits = (v) => this.startsAt(v._props?.panActivation, x, y, w, h);
     const pans = chain.filter((v) => this.panAxes(v) && admits(v));
     const gate = chain.find((v) => this.gateOf(v) && admits(v)) ?? null;
-    // Scroll views strictly inside a panning view keep touch drags they can scroll (`scrollTakes`).
-    const innerScrolls = (host) => (e.pointerType === "touch" && host
+    // Scroll views strictly inside a panning view keep the drags of a finger or a pen they can scroll (`scrollTakes`).
+    const innerScrolls = (host) => (e.pointerType !== "mouse" && host
       ? chain.slice(0, chain.indexOf(host)).filter((v) => v._kind === "scroll")
       : null);
     // A text field takes its own presses (the caret, a selection, the
@@ -15466,10 +15466,9 @@ class Player {
       // What presses report: the modifier keys at the press and its clicks.
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
       clicks: e.pointerType === "touch" ? this.tapCount(press.press, x, y, now) : this.clickCount(x, y, now),
-      // The nearest pan, then those around it that get the touches it does not take.
-      pan: pans[0] ?? null,
-      panScrolls: innerScrolls(pans[0]),
-      outerPans: e.pointerType === "mouse" ? [] : pans.slice(1).map((el) => ({ el, scrolls: innerScrolls(el) })),
+      // The pan that started, of those that may, innermost first: a mouse drags only the nearest (`pickPan`).
+      pan: null,
+      pans: pans.slice(0, e.pointerType === "mouse" ? 1 : undefined).map((el) => ({ el, scrolls: innerScrolls(el) })),
       scroll: !selects && scrollView && e.pointerType !== "mouse" && this.zooms(scrollView) ? scrollView : null,
       // Touch scrolling is the browser's, reported from here (`touchScroll`).
       scrolls: e.pointerType === "touch" ? chain.filter((v) => v._kind === "scroll") : null,
@@ -15494,7 +15493,7 @@ class Player {
     // A field in a draggable view still takes focus: preventing the default
     // would keep the browser from focusing it (and, around the field, keep
     // the mouse events that do from coming).
-    if ((p.scroll || p.pan) && !field) e.preventDefault();
+    if ((p.scroll || p.pans.length) && !field) e.preventDefault();
   }
 
   /** The press of the views in `chain` (innermost first): `{ press,
@@ -15702,7 +15701,7 @@ class Player {
       if (decision) {
         p.mode = "pan";
         this.call((w) => w.nsh_pan(p.pan._id, 0, 0, 0, 0, 0, p.startX, p.startY));
-      } else if (!p.pan && p.scroll && !gated) {
+      } else if (decision === false && p.scroll && !gated) {
         p.mode = "scroll";
         p.at = [p.scroll.scrollLeft, p.scroll.scrollTop];
         p.dragged = [0, 0];
@@ -15835,27 +15834,35 @@ class Player {
     return false;
   }
 
-  /** Whether the nearest pan that may take pointer `p`'s drag of (dx, dy)
-   * starts: true starts `p.pan`, undefined waits for its `panActivation`,
-   * false when none is left (`input::pick`). A pan with a `panActivation`
-   * starts when that activates; one along one axis takes only touches (and
-   * pens) that move mostly along it, as the browser scrolls the others. An
-   * inner scroll view keeps any touch drag it can scroll. A touch that a pan
-   * does not take, or whose pan was unbound since it went down, goes to the
-   * one around it. */
+  /** Starts the nearest pan (`p.pan`) that takes pointer `p`'s drag of
+   * (dx, dy), true then. Every move asks all of them again, innermost first
+   * (`input::pick`): undefined while one waits for its `panActivation`,
+   * which those around it wait for too, else false. A pan with a
+   * `panActivation` starts when that activates; one along one axis takes
+   * only touches (and pens) that move mostly along it, as the browser
+   * scrolls the others; and an inner scroll view keeps any touch drag it can
+   * scroll. Those two leave the drag to a scroll the browser has yet to
+   * begin (`pointercancel`): until it does, a later move may still start the
+   * pan. A pan unbound since the pointer went down takes nothing. */
   pickPan(p, dx, dy) {
-    while (p.pan) {
-      const activation = p.pan._props?.panActivation;
-      const axes = p.pointerType === "mouse" ? { x: true, y: true } : this.panAxes(p.pan);
-      let decision = false;
-      if (axes && activation) decision = this.decideActivation(activation, dx, dy);
-      else if (axes) decision = (axes.x && axes.y) || (Math.abs(dx) > Math.abs(dy) ? axes.x : axes.y);
-      if (decision && this.scrollTakes(p.panScrolls, dx, dy)) decision = false;
-      if (decision !== false) return decision;
-      const outer = p.outerPans?.shift();
-      p.pan = outer?.el ?? null;
-      p.panScrolls = outer?.scrolls ?? null;
+    let left = false;
+    for (const { el, scrolls } of p.pans) {
+      const axes = p.pointerType === "mouse" ? { x: true, y: true } : this.panAxes(el);
+      if (!axes) continue;
+      const activation = el._props?.panActivation;
+      if (activation) {
+        const decision = this.decideActivation(activation, dx, dy);
+        if (decision === undefined) return undefined;
+        if (!decision) continue;
+      }
+      const along = activation || (axes.x && axes.y) || (Math.abs(dx) > Math.abs(dy) ? axes.x : axes.y);
+      if (along && !this.scrollTakes(scrolls, dx, dy)) {
+        p.pan = el;
+        return true;
+      }
+      left = true;
     }
+    if (!left) p.pans = [];
     return false;
   }
 
@@ -15987,9 +15994,9 @@ class Player {
    */
   blockPans(el) {
     for (const p of this.pointers.values()) {
-      if (!p.pan || !el) continue;
-      p.outerPans = p.outerPans?.filter((o) => o.el === el || !o.el.contains(el));
-      if (p.pan === el || !p.pan.contains(el)) continue;
+      if (!el) continue;
+      p.pans = p.pans.filter((o) => o.el === el || !o.el.contains(el));
+      if (!p.pan || p.pan === el || !p.pan.contains(el)) continue;
       if (p.mode === "pan") {
         this.call((w) => w.nsh_pan(p.pan._id, 3, p.x - p.startX, p.y - p.startY, 0, 0, p.startX, p.startY));
         p.mode = "blocked";
@@ -16140,7 +16147,7 @@ class Player {
       p.pressed = false;
       clearTimeout(p.longTimer);
       p.pan = null;
-      p.panScrolls = null;
+      p.pans = [];
       p.scroll = null;
       p.scrolls = null;
       p.zoom = null;

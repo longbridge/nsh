@@ -930,8 +930,9 @@ browsers' touches into what phones report:
   value bound along one axis (`panAxes`; the `g` op names the axes) leaves the other to the browser (`pan-y`, `pan-x`),
   and so does a `panActivation` along one axis, which decides instead of the bound values while the view has a pan or a
   responder (`gateOf`). `pickPan` then starts such a pan only for a touch or a pen that moves mostly along its axis, and
-  offers what it does not take to the pan around it, as `nsh_core::input::pick` does; a mouse, which never scrolls,
-  drags the nearest pan whichever way it starts. A pan that a finger or
+  offers what it does not take to the pan around it, asking all of them again on every move, as
+  `nsh_core::input::pick` does; a drag left to a scroll can still start a pan until the browser scrolls. A mouse, which
+  never scrolls, drags the nearest pan whichever way it starts. A pan that a finger or
   a pen started prevents the root's `touchmove`, so a drag that turns stays the pan's. Touch
   scrolling is the browser's: a `pointercancel` in a scroll view starts its drag, `touchend` ends it, a scroll within
   150 ms after it begins the glide, `scrollend` ends it (`touchScroll`, `scrolled`, `scrollEnded`). A scroll view
