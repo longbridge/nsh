@@ -21,6 +21,7 @@ import {
   signal,
   Text,
   View,
+  type ViewRef,
   windowSize,
 } from "nsh";
 import { Button } from "nsh/base";
@@ -308,9 +309,10 @@ function App() {
       nudge();
       return;
     }
-    // From the keyboard or a screen reader the film comes off on its own.
+    // From the keyboard or a screen reader the film comes off on its own, and the tab goes with it.
     if (reduceMotion()) {
       activate();
+      setTimeout(() => again?.focus(), 0);
       await fresh.timing(0, { duration: 160 });
       done();
       return;
@@ -318,7 +320,9 @@ function App() {
     hold();
     y.timing(u(-90), { duration: 560, easing: Easing.inOut(Easing.cubic) });
     const { finished } = await x.timing(u(-330), { duration: 620, easing: Easing.inOut(Easing.cubic) });
-    if (finished) fall(-200);
+    if (!finished) return;
+    fall(-200);
+    setTimeout(() => again?.focus(), 0);
   };
   // A tap only stirs the corner, and shows the way.
   const nudge = async () => {
@@ -336,6 +340,10 @@ function App() {
     fresh.timing(1, { duration: reduceMotion() ? 0 : 320, easing: Easing.out(Easing.quad) });
   };
 
+  // The buttons that take the keyboard's focus from each other.
+  let again: ViewRef | undefined;
+  let tab: ViewRef | undefined;
+
   const ink = "#ffffff";
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: "#ecebe8", overflow: "hidden" }}>
@@ -344,7 +352,7 @@ function App() {
         <Text style={{ fontSize: u(15), color: "#665f5a" }}>{active() ? "You can pay with it now" : "Peel off the film to activate it"}</Text>
       </View>
 
-      <View onPress={() => !active() && nudge()} accessible={false} style={{ width: u(WIDTH), height: u(HEIGHT), borderRadius: u(20), boxShadow: "0 1px 2px rgba(60,24,14,0.18), 0 14px 30px rgba(60,24,14,0.16)" }}>
+      <View onPress={() => !active() && nudge()} accessible={false} focusable={false} style={{ width: u(WIDTH), height: u(HEIGHT), borderRadius: u(20), boxShadow: "0 1px 2px rgba(60,24,14,0.18), 0 14px 30px rgba(60,24,14,0.16)" }}>
         <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, borderRadius: u(20), overflow: "hidden" }}>
           <Shader source={FACE} uniforms={{ gleam }} style={{ flex: 1 }} />
         </View>
@@ -358,8 +366,12 @@ function App() {
         <If when={active()}>
           <View style={{ opacity: after }}>
             <Button
+              ref={again}
               testID="again"
-              onPress={startOver}
+              onPress={() => {
+                startOver();
+                setTimeout(() => tab?.focus(), 0);
+              }}
               class="focus-visible:outline-2 focus-visible:outline-blue-600 hover:bg-black/5 active:bg-black/10"
               style={{ height: 44, paddingHorizontal: u(18), borderRadius: 22, alignItems: "center", justifyContent: "center" }}
             >
@@ -374,6 +386,7 @@ function App() {
       </View>
       <If when={!active()}>
         <View
+          ref={tab}
           testID="tab"
           role="button"
           focusable

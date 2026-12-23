@@ -10,7 +10,7 @@
 //
 // What to take: `Editor` takes the turns of a talk. `timeline` gives every word
 // its time; with a real recording, use the times that came with it.
-import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
 type Turn = { who: string; text: string };
@@ -229,6 +229,12 @@ function Editor(props: { turns: Turn[] }) {
     const range = stroke();
     return range !== undefined && i >= Math.min(...range) && i <= Math.max(...range);
   };
+  /** The words take the keyboard's focus from a button that goes or has nothing left to do. */
+  let transcript: ViewRef | undefined;
+  let keyed = false;
+  const hand = (over = true) => {
+    if (over && keyed) setTimeout(() => transcript?.focus(), 0);
+  };
   /** Strikes the words of the stroke out, or brings them back. */
   const finish = () => {
     const words = all.map((_, i) => i).filter(inStroke);
@@ -400,7 +406,9 @@ function Editor(props: { turns: Turn[] }) {
   return (
     <Scroll style={{ flex: 1, backgroundColor: c().page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 12, paddingBottom: 12 }}>
       <View
+        onTouchStart={() => (keyed = false)}
         onKeyDown={(e) => {
+          keyed = true;
           if ((e.modifiers.platform || e.modifiers.control) && e.key.toLowerCase() === "z") e.modifiers.shift ? redo() : undo();
         }}
         onLayout={() => {
@@ -417,8 +425,8 @@ function Editor(props: { turns: Turn[] }) {
             <Text role="header" style={{ fontSize: 16, lineHeight: 22, fontWeight: 600, color: c().ink, numberOfLines: 1 }}>One loaf too many</Text>
             <Text style={{ fontSize: 13, lineHeight: 18, fontVariant: ["tabular-nums"], color: c().soft }}>{clock(shownLength())}</Text>
           </View>
-          {tool({ id: "undo", label: "Undo", onPress: undo, disabled: () => past().length === 0 })}
-          {tool({ id: "redo", label: "Redo", onPress: redo, disabled: () => future().length === 0 })}
+          {tool({ id: "undo", label: "Undo", onPress: () => (undo(), hand(!past().length)), disabled: () => past().length === 0 })}
+          {tool({ id: "redo", label: "Redo", onPress: () => (redo(), hand(!future().length)), disabled: () => future().length === 0 })}
         </View>
 
         {/* The sound. */}
@@ -461,7 +469,7 @@ function Editor(props: { turns: Turn[] }) {
             return (
               <View style={{ position: "absolute", left: -11, top: 0, width: 22, height: WAVE + 26, translate: [kept()[i] * pace(), 0], pointerEvents: here() ? "auto" : "none", transitionProperty: "translate", transitionDuration: reduceMotion() ? 0 : FOLD, transitionTimingFunction: EASE }}>
                 <If when={here()}>
-                  <Button accessibilityLabel={`Bring back ${quote(run(i))}, ${seconds(run(i)).toFixed(1)} seconds`} onPress={() => restore(i)} class={`group rounded-md ${FOCUS}`} style={{ width: 22, height: WAVE + 22, alignItems: "center" }}>
+                  <Button accessibilityLabel={`Bring back ${quote(run(i))}, ${seconds(run(i)).toFixed(1)} seconds`} onPress={() => (restore(i), hand())} class={`group rounded-md ${FOCUS}`} style={{ width: 22, height: WAVE + 22, alignItems: "center" }}>
                     <View class="group-hover:scale-125" style={{ marginTop: 4, width: 9, height: 9, borderRadius: 2, rotate: "45deg", backgroundColor: c().accent, transitionProperty: "transform", transitionDuration: 120 }} />
                     <View style={{ width: 1, flex: 1, marginTop: 2, backgroundColor: c().accent, opacity: 0.55 }} />
                   </Button>
@@ -482,7 +490,7 @@ function Editor(props: { turns: Turn[] }) {
             </If>
           </Button>
           <Text accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 18, fontVariant: ["tabular-nums"], color: c().soft, numberOfLines: 2 }}>{status()}</Text>
-          <If when={review() !== undefined}>{tool({ id: "keep", label: "Cancel", onPress: () => review.set(undefined) })}</If>
+          <If when={review() !== undefined}>{tool({ id: "keep", label: "Cancel", onPress: () => (review.set(undefined), hand()) })}</If>
           {tool({
             id: "fillers",
             get label() {
@@ -501,6 +509,7 @@ function Editor(props: { turns: Turn[] }) {
               } else {
                 review.set(undefined);
                 change(new Set([...cut(), ...looking]));
+                hand(!looseFillers().length);
               }
             },
           })}
@@ -508,6 +517,7 @@ function Editor(props: { turns: Turn[] }) {
 
         {/* The words. */}
         <View
+          ref={transcript}
           testID="words"
           focusable
           role="group"

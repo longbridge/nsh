@@ -21,6 +21,7 @@ import {
   signal,
   Text,
   View,
+  type ViewRef,
   windowSize,
 } from "nsh";
 import { Button } from "nsh/base";
@@ -136,6 +137,10 @@ function App() {
     reduceMotion() ? y.set(to) : y.spring(to, { stiffness: 300, damping: 32, velocity });
   const swap = (to: number) => (reduceMotion() ? down.set(to) : down.spring(to, { stiffness: 210, damping: 28 }));
 
+  // For the keyboard: the button that comes when the release has gone up, and the release itself.
+  let back: ViewRef | undefined;
+  let next: ViewRef | undefined;
+
   const release = (velocity = 0) => {
     if (step() !== "staged") return;
     step.set("rolling");
@@ -175,6 +180,7 @@ function App() {
     // The keyboard and screen readers have nothing to lift: they release at once.
     if (e.clickCount === 0) {
       release();
+      setTimeout(() => back?.focus(), 0);
       return;
     }
     if (reduceMotion()) return;
@@ -253,6 +259,7 @@ function App() {
           </View>
 
           <View
+            ref={next}
             testID="release"
             role="button"
             focusable={step() === "staged"}
@@ -300,7 +307,11 @@ function App() {
             when={step() === "staged"}
             else={
               <Button
-                onPress={goBack}
+                ref={back}
+                onPress={() => {
+                  goBack();
+                  setTimeout(() => next?.focus(), 0);
+                }}
                 class="focus-visible:outline-2 focus-visible:outline-emerald-700 hover:bg-black/5 active:bg-black/10"
                 style={{ height: u(44), paddingHorizontal: u(18), borderRadius: u(22), alignItems: "center", justifyContent: "center" }}
               >

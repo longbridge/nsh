@@ -9,7 +9,7 @@
 // screen, through gestures and springs. `MAP` says where everything lies, for
 // the shader and for the labels alike. The photos are drawn; put real ones in
 // by drawing thumbnails at `placeOf(photo)`.
-import { announce, Animated, type AnimatedNode, cleanup, createAnimatedValue, effect, mount, reduceMotion, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { announce, Animated, type AnimatedNode, cleanup, createAnimatedValue, effect, mount, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button, Toggle } from "nsh/base";
 import { Icon, type IconName } from "./palette";
 
@@ -715,7 +715,19 @@ function App() {
   // ---- Fingers, wheel and keys
 
   let stageRef: ViewRef | undefined;
+  /** Whether the keyboard is on the map: a press focuses it too, and shows no frame. */
+  const ring = signal(false);
+  let pointer = false;
+  const pointed = () => {
+    pointer = true;
+    ring.set(false);
+  };
   let corner: Point = { x: 0, y: 0 };
+  /** Where the map is on the page: a small window scrolls it. */
+  const find = async () => {
+    const frame = await stageRef?.measure();
+    if (frame) corner = frame.pagePosition;
+  };
   let hold: Hold | undefined;
   let last: { t: number; at: Point }[] = [];
   const drag = { x: createAnimatedValue(0), y: createAnimatedValue(0) };
@@ -822,7 +834,7 @@ function App() {
   const mark = () => placeOf(photo(), m().across);
 
   return (
-    <View style={{ flex: 1, backgroundColor: PAPER }}>
+    <Scroll style={{ flex: 1, backgroundColor: PAPER }} onScroll={find}>
       <View style={{ height: 76, flexDirection: "row", alignItems: "center", paddingHorizontal: 20 }}>
         <View style={{ flex: 1 }}>
           <Text role="header" accessibilityLevel={1} style={{ fontSize: 24, lineHeight: 29, fontWeight: "700", letterSpacing: -0.4, color: INK, fontVariant: ["tabular-nums"] }}>{title()[0]}</Text>
@@ -839,16 +851,18 @@ function App() {
       <View
         ref={(r) => (stageRef = r)}
         testID="stage"
-        onLayout={async () => {
-          const frame = await stageRef?.measure();
-          if (frame) corner = frame.pagePosition;
-        }}
+        onLayout={find}
         focusable
         role="image"
         accessibilityLabel={`${spoken()}. Arrow keys go through time, plus and minus zoom.`}
-        focusVisibleStyle={{ ...FOCUS, outlineOffset: -3 }}
+        onFocus={() => ring.set(!pointer)}
+        onBlur={() => {
+          pointer = false;
+          ring.set(false);
+        }}
         captureKeys={["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Enter", "Escape", "plus", "-", "="]}
         onKeyDown={(e) => {
+          ring.set(true);
           if (e.key === "ArrowLeft") go(-1);
           else if (e.key === "ArrowRight") go(1);
           else if (e.key === "ArrowDown" || e.key === "Enter" || e.key === "+" || e.key === "=") zoom(1);
@@ -856,6 +870,7 @@ function App() {
         }}
         pan={drag}
         onTouchStart={(e) => {
+          pointed();
           if (e.touches.length < 2) started = camera.now().s;
           begin(e.touches);
         }}
@@ -870,7 +885,7 @@ function App() {
         onPinch={(e) => {
           if (e.delta) scaleBy(1 + e.delta, e.position);
         }}
-        style={{ width: m().stage.width, height: m().stage.height, overflow: "hidden", cursor: level() === 3 ? "zoom-out" : "zoom-in" }}
+        style={{ width: m().stage.width, height: m().stage.height, overflow: "hidden", outlineWidth: 0, cursor: level() === 3 ? "zoom-out" : "zoom-in" }}
       >
         <Shader
           source={LAND}
@@ -886,6 +901,8 @@ function App() {
           <Text style={{ fontSize: 20, lineHeight: 26, fontWeight: "600", color: INK }}>{placeName(photo())}</Text>
           <Text style={{ fontSize: 15, lineHeight: 21, color: MUTED }}>{weekday(photo())}</Text>
         </View>
+        {/* Over the map, which would cover an outline. */}
+        <View style={{ position: "absolute", left: 1, right: 1, top: 1, bottom: 1, borderRadius: 6, borderWidth: 2, borderColor: FOCUS.outlineColor, opacity: ring() ? 1 : 0, pointerEvents: "none" }} />
       </View>
 
       <View style={{ height: 78, alignItems: "center", justifyContent: "center" }}>
@@ -904,7 +921,7 @@ function App() {
           </Each>
         </View>
       </View>
-    </View>
+    </Scroll>
   );
 }
 

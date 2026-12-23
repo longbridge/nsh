@@ -294,7 +294,7 @@ function App() {
             {SCENES.map((scene) => (
               <Button
                 onPress={() => pick(scene.level)}
-                accessibilityState={{ selected: value() === scene.level }}
+                accessibilityState={{ pressed: value() === scene.level }}
                 class="focus-visible:outline-2 focus-visible:outline-white active:scale-97"
                 style={{
                   flex: 1,

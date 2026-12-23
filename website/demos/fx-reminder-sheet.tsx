@@ -171,24 +171,17 @@ function HoldRing() {
   );
 }
 
-function ReminderBar(props: { reminder: Reminder }) {
+function ReminderBar(props: { reminder: Reminder; onNext: (view: ViewRef) => void; follow: (action: () => void) => () => void }) {
   const r = props.reminder;
   const again = () => Object.keys(r.asked()).length > 0;
-  let next: ViewRef | undefined;
-  /** The keyboard's focus goes on to what follows, in the size the bar has now. */
-  const follow = (action: () => void) => () => {
-    action();
-    setTimeout(() => next?.focus(), 0);
-  };
+  const { follow } = props;
   const dark = () => r.step() === "rest" && !again();
   return (
     <View
-      captureKeys={r.step() === "write" ? ["escape"] : "none"}
-      onKeyDown={(e) => e.key === "Escape" && r.step() === "write" && follow(r.cancel)()}
       style={{ margin: 12, borderRadius: 26, overflow: "hidden", backgroundColor: dark() ? INK : r.step() === "failed" ? "#fbeae2" : SAND, ...QUICK, transitionDuration: 90 }}
     >
       <If when={r.step() === "rest"}>
-        <Button ref={(v) => (next = v)} onPress={follow(r.write)} style={{ height: 52, alignItems: "center", justifyContent: "center", borderRadius: 26 }} activeStyle={{ opacity: 0.7 }} focusVisibleStyle={{ ...FOCUS, outlineColor: dark() ? "#ffffff" : OCHRE, outlineOffset: -5 }}>
+        <Button ref={(v) => props.onNext(v)} onPress={follow(r.write)} style={{ height: 52, alignItems: "center", justifyContent: "center", borderRadius: 26 }} activeStyle={{ opacity: 0.7 }} focusVisibleStyle={{ ...FOCUS, outlineColor: dark() ? "#ffffff" : OCHRE, outlineOffset: -5 }}>
           <Text style={{ ...STRONG, color: dark() ? "#ffffff" : INK }}>{again() ? "Ask again" : `Ask the ${r.people.length} who have not answered`}</Text>
         </Button>
       </If>
@@ -208,7 +201,7 @@ function ReminderBar(props: { reminder: Reminder }) {
               <Text style={{ ...STRONG, fontWeight: "500", color: INK }}>Cancel</Text>
             </Button>
             <Button
-              ref={(v) => (next = v)}
+              ref={(v) => props.onNext(v)}
               disabled={!r.chosen().length || !r.message().trim()}
               onPress={follow(r.submit)}
               style={{ flex: 1, height: 46, borderRadius: 23, alignItems: "center", justifyContent: "center", backgroundColor: INK, ...QUICK }}
@@ -225,7 +218,7 @@ function ReminderBar(props: { reminder: Reminder }) {
         <View style={{ height: 52, flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 6, gap: 8 }}>
           <Check size={20} color={OCHRE} />
           <Text style={{ ...TITLE, flex: 1 }}>Reminder sent to {r.chosen().length}</Text>
-          <Button ref={(v) => (next = v)} onPress={follow(r.undo)} style={{ height: 40, paddingLeft: 12, paddingRight: 14, borderRadius: 20, flexDirection: "row", alignItems: "center", gap: 8, ...QUICK }} activeStyle={{ backgroundColor: "#e4dac6" }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
+          <Button ref={(v) => props.onNext(v)} onPress={follow(r.undo)} style={{ height: 40, paddingLeft: 12, paddingRight: 14, borderRadius: 20, flexDirection: "row", alignItems: "center", gap: 8, ...QUICK }} activeStyle={{ backgroundColor: "#e4dac6" }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
             <HoldRing />
             <Text style={{ ...STRONG, color: OCHRE }}>Undo</Text>
           </Button>
@@ -240,7 +233,7 @@ function ReminderBar(props: { reminder: Reminder }) {
       <If when={r.step() === "failed"}>
         <View style={{ height: 52, flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 6, gap: 8 }}>
           <Text style={{ ...TITLE, flex: 1, color: RUST }}>{r.unreached().length === 1 ? `${r.unreached()[0].split(" ")[0]} did not get it` : `${r.unreached().length} did not get it`}</Text>
-          <Button ref={(v) => (next = v)} onPress={r.retry} style={{ height: 40, paddingHorizontal: 14, borderRadius: 20, justifyContent: "center", ...QUICK }} activeStyle={{ backgroundColor: "#f3d6c8" }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
+          <Button ref={(v) => props.onNext(v)} onPress={r.retry} style={{ height: 40, paddingHorizontal: 14, borderRadius: 20, justifyContent: "center", ...QUICK }} activeStyle={{ backgroundColor: "#f3d6c8" }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
             <Text style={{ ...STRONG, color: RUST }}>Try again</Text>
           </Button>
         </View>
@@ -298,6 +291,13 @@ function Match(props: { silent: Player[] }) {
   // Stands in for the network; the first time, one phone cannot be reached.
   let sent = 0;
   const reminder = createReminder(props.silent, (ids) => new Promise((done) => setTimeout(() => done(sent++ === 0 && ids.length > 1 ? [ids[1]] : []), 500)));
+  let next: ViewRef | undefined;
+  /** The keyboard's focus goes on to what follows, in the size the bar has now. */
+  const follow = (action: () => void) => () => {
+    action();
+    setTimeout(() => next?.focus(), 0);
+  };
+  const writing = () => reminder.step() === "write";
   return (
     <View style={{ flex: 1, backgroundColor: PAGE }}>
       <Scroll style={{ flex: 1 }} scrollbar={false} keyboardShouldPersistTaps="handled" contentStyle={{ alignItems: "center", paddingHorizontal: 16, paddingTop: safeArea().top + 28, paddingBottom: safeArea().bottom + 28 }}>
@@ -314,14 +314,18 @@ function Match(props: { silent: Player[] }) {
             </View>
           </View>
           <If when={props.silent.length > 0}>
-            <View style={{ marginTop: 14, borderRadius: 26, backgroundColor: "#ffffff", boxShadow: "0 1px 2px rgba(70,50,10,0.06)" }}>
+            <View
+              captureKeys={writing() ? ["escape"] : "none"}
+              onKeyDown={(e) => e.key === "Escape" && writing() && follow(reminder.cancel)()}
+              style={{ marginTop: 14, borderRadius: 26, backgroundColor: "#ffffff", boxShadow: "0 1px 2px rgba(70,50,10,0.06)" }}
+            >
               <Text role="header" style={{ ...NOTE, fontWeight: "500", paddingHorizontal: 18, paddingTop: 16, paddingBottom: 4 }}>
                 No answer yet · {props.silent.length}
               </Text>
               {props.silent.map((p, i) => (
                 <SilentRow player={p} reminder={reminder} first={i === 0} />
               ))}
-              <ReminderBar reminder={reminder} />
+              <ReminderBar reminder={reminder} onNext={(view) => (next = view)} follow={follow} />
             </View>
           </If>
         </View>

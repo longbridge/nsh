@@ -29,6 +29,7 @@ import {
   Text,
   type TextStyle,
   View,
+  type ViewRef,
   type ViewStyle,
 } from "nsh";
 import { Button } from "nsh/base";
@@ -84,6 +85,9 @@ function amount(id: string, guests: number) {
   const number = halves === 1 ? "½" : `${Math.floor(halves / 2)}${halves % 2 ? "½" : ""}`;
   return `${number} ${halves <= 2 ? one : many}`;
 }
+
+/** A step's text as it is read aloud, its amounts filled in. */
+const spoken = (step: Step, guests: number) => step.text.split(/[{}]/).map((part, i) => (i % 2 ? amount(part, guests) : part)).join("");
 
 const time = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 
@@ -476,7 +480,7 @@ function Picture(props: { cooking: Cooking; draw: Drawing; current: boolean }) {
 // The steps
 
 /** A step's own timer, to be read from the other side of the kitchen. */
-function Running(props: { cooking: Cooking; index: number }) {
+function Running(props: { cooking: Cooking; index: number; onRef: (pause: ViewRef) => void; onClear: () => void }) {
   const { cooking, index } = props;
   const left = () => (cooking.of(index) ? cooking.left(cooking.of(index)!) : 0);
   const paused = () => cooking.of(index)?.since === undefined;
@@ -487,12 +491,17 @@ function Running(props: { cooking: Cooking; index: number }) {
         {left() === 0 ? "Ready" : time(left())}
       </Text>
       <If when={left() > 0}>
-        <Button onPress={() => cooking.pause(index)} style={button} activeStyle={{ scale: 0.96 }} focusVisibleStyle={FOCUS}>
+        <Button ref={(r: ViewRef) => props.onRef(r)} onPress={() => cooking.pause(index)} style={button} activeStyle={{ scale: 0.96 }} focusVisibleStyle={FOCUS}>
           <Text style={{ ...LABEL, color: INK }}>{paused() ? "Go on" : "Pause"}</Text>
         </Button>
       </If>
       <If when={left() === 0 || paused()}>
-        <Button onPress={() => cooking.stop(index)} style={button} activeStyle={{ scale: 0.96 }} focusVisibleStyle={FOCUS}>
+        <Button
+          onPress={() => {
+            cooking.stop(index);
+            props.onClear();
+          }}
+          style={button} activeStyle={{ scale: 0.96 }} focusVisibleStyle={FOCUS}>
           <Text style={{ ...LABEL, color: INK }}>Clear</Text>
         </Button>
       </If>
@@ -504,10 +513,13 @@ function StepPage(props: { cooking: Cooking; index: number; height: number; type
   const { cooking, index } = props;
   const step = cooking.steps[index];
   const running = () => cooking.of(index);
+  // Starting and clearing swap the buttons: the focus goes on to the one that comes.
+  let start: ViewRef | undefined;
+  let pause: ViewRef | undefined;
   // The step that is open is dark, its neighbours are not yet; the finger moves between the two.
   const color = () => props.scrolled.interpolate({ inputRange: [(index - 1) * props.height, index * props.height, (index + 1) * props.height], outputRange: [GRAY, INK, GRAY], extrapolate: "clamp" });
   return (
-    <View onPress={props.current ? undefined : () => props.onOpen()} focusable={false} style={{ height: props.height, paddingTop: 22, cursor: props.current ? "default" : "pointer" }}>
+    <View style={{ height: props.height, paddingTop: 22 }}>
       <Text style={NOTE}>
         Step {index + 1} of {cooking.steps.length}
       </Text>
@@ -519,8 +531,12 @@ function StepPage(props: { cooking: Cooking; index: number; height: number; type
           <If when={!running()}>
             <View sharedElement={`timer-${index}`} sharedTransition={SPRING} style={{ borderRadius: BAR / 2 }}>
               <Button
+                ref={(r: ViewRef) => (start = r)}
                 disabled={!props.current}
-                onPress={() => cooking.start(index)}
+                onPress={() => {
+                  cooking.start(index);
+                  setTimeout(() => pause?.focus(), 0);
+                }}
                 style={{ height: 60, paddingLeft: 20, paddingRight: 26, borderRadius: 30, flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: PINE }}
                 activeStyle={{ opacity: 0.8 }}
                 focusVisibleStyle={FOCUS}
@@ -531,11 +547,15 @@ function StepPage(props: { cooking: Cooking; index: number; height: number; type
             </View>
           </If>
           <If when={running() !== undefined}>
-            <Running cooking={cooking} index={index} />
+            <Running cooking={cooking} index={index} onRef={(r) => (pause = r)} onClear={() => setTimeout(() => start?.focus(), 0)} />
           </If>
         </View>
       </If>
       <Picture cooking={cooking} draw={step.drawing} current={props.current} />
+      {/* A press on the step that peeks in opens it; the keyboard and screen readers have Next step. */}
+      <If when={!props.current}>
+        <View accessibilityElementsHidden focusable={false} onPress={() => props.onOpen()} style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, cursor: "pointer" }} />
+      </If>
     </View>
   );
 }
@@ -622,7 +642,11 @@ function Cook(props: { steps: Step[] }) {
   const width = signal(390);
   let page = 500;
   let scroll: ScrollRef | undefined;
-  const go = (step: number) => scroll?.scrollTo({ y: Math.min(props.steps.length - 1, Math.max(0, step)) * page, animated: !reduceMotion() });
+  const go = (step: number) => {
+    const to = Math.min(props.steps.length - 1, Math.max(0, step));
+    scroll?.scrollTo({ y: to * page, animated: !reduceMotion() });
+    if (to !== at()) announce(`Step ${to + 1} of ${props.steps.length}. ${spoken(props.steps[to], cooking.guests())}`);
+  };
   const last = () => at() === props.steps.length - 1;
   const onKey = (key: string) => {
     if (key === "ArrowDown" || key === "PageDown") go(at() + 1);

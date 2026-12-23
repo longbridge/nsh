@@ -483,6 +483,7 @@ function App() {
                 trackStyle={{ height: 24, justifyContent: "center" }}
                 indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: "#d5d1c6" }}
                 rangeStyle={{ backgroundColor: sending.fits() ? "#2e7d5c" : "#c44c33", borderRadius: 2 }}
+                thumbClass="focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[#20302d]"
                 thumbStyle={{ width: 20, height: 20, borderRadius: 10, backgroundColor: "#ffffff", boxShadow: "0 0 0 1px #20302d33, 0 2px 5px #20302d33" }}
               />
               <If when={place().limit < picture().size}>
@@ -499,7 +500,8 @@ function App() {
                     <Button
                       onPress={() => place.set(to())}
                       disabled={busy()}
-                      selected={place() === to()}
+                      role="radio"
+                      accessibilityState={{ checked: place() === to() }}
                       accessibilityLabel={`${to().name}, up to ${to().limit} MB`}
                       focusVisibleStyle={FOCUS}
                       style={{ height: desktop ? 32 : 40, paddingHorizontal: 12, borderRadius: 8, justifyContent: "center", backgroundColor: place() === to() ? "#ffffff" : "#ffffff00", transitionProperty: "colors", transitionDuration: 130 }}

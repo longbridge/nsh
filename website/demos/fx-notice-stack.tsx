@@ -177,9 +177,9 @@ function Mark(props: { sender: Sender }) {
   );
 }
 
-function SmallButton(props: { id: string; label: string; says?: string; color?: string; fill?: string; onPress: () => void }) {
+function SmallButton(props: { id: string; label: string; says?: string; color?: string; fill?: string; ring?: string; ref?: (view: ViewRef) => void; onPress: () => void }) {
   return (
-    <Button testID={props.id} accessibilityLabel={props.says ?? props.label} onPress={props.onPress} hitSlop={{ top: 5, bottom: 5 }} class={PRESS} focusVisibleStyle={{ ...FOCUS, outlineOffset: 0 }} style={{ height: 34, paddingHorizontal: 10, borderRadius: 10, justifyContent: "center", backgroundColor: props.fill }}>
+    <Button ref={(view: ViewRef) => props.ref?.(view)} testID={props.id} accessibilityLabel={props.says ?? props.label} onPress={props.onPress} hitSlop={{ top: 5, bottom: 5 }} class={PRESS} focusVisibleStyle={{ ...FOCUS, outlineColor: props.ring ?? TEXT, outlineOffset: 0 }} style={{ height: 34, paddingHorizontal: 10, borderRadius: 10, justifyContent: "center", backgroundColor: props.fill }}>
       <Text style={{ ...LABEL, color: props.color ?? TEXT }}>{props.label}</Text>
     </Button>
   );
@@ -361,7 +361,7 @@ const seen = new Set<number>(TODAY.map((_, i) => i));
 const sides = new Map<number, number>();
 const throws = new Map<number, (from: number, velocity: number) => void>();
 
-function PileHead(props: Shared & { sender: Sender; show: (top: number) => void }) {
+function PileHead(props: Shared & { sender: Sender; show: (top: number) => void; hand: () => void }) {
   const { notices, sender } = props;
   const top = () => props.layout().heads.get(sender.id);
   const y = createFollower(top() ?? 0, top);
@@ -388,14 +388,14 @@ function PileHead(props: Shared & { sender: Sender; show: (top: number) => void 
         <If when={waiting().length > 0}>
           <SmallButton id={`new-${sender.id}`} label={`${waiting().length} new`} says={`Show ${waiting().length} new from ${sender.name}`} color="#ffffff" fill={LATER_INK} onPress={() => notices.let(waiting().map((n) => n.id))} />
         </If>
-        <SmallButton id={`evening-${sender.id}`} label="Evening" says={`Put ${sender.name} off until the evening`} color={LATER_INK} onPress={() => notices.move(pile().map((n) => n.id), "evening")} />
-        <SmallButton id={`clear-${sender.id}`} label="Clear" says={`Clear ${sender.name}`} color={CLEAR_INK} onPress={() => notices.move(pile().map((n) => n.id), "cleared")} />
+        <SmallButton id={`evening-${sender.id}`} label="Evening" says={`Put ${sender.name} off until the evening`} color={LATER_INK} onPress={() => (notices.move(pile().map((n) => n.id), "evening"), props.hand())} />
+        <SmallButton id={`clear-${sender.id}`} label="Clear" says={`Clear ${sender.name}`} color={CLEAR_INK} onPress={() => (notices.move(pile().map((n) => n.id), "cleared"), props.hand())} />
       </If>
     </View>
   );
 }
 
-function Evening(props: { notices: Notices; top: () => number }) {
+function Evening(props: { notices: Notices; top: () => number; hand: () => void }) {
   const y = createFollower(props.top(), props.top);
   const late = () => SENDERS.filter((s) => props.notices.of(s.id, "evening").length > 0);
   return (
@@ -409,7 +409,7 @@ function Evening(props: { notices: Notices; top: () => number }) {
                 <Mark sender={sender()} />
                 <Text style={LABEL}>{sender().name}</Text>
                 <Text style={{ ...LABEL, flex: 1, fontWeight: "400", color: MUTED }}>{String(props.notices.of(sender().id, "evening").length)}</Text>
-                <SmallButton id={`now-${sender().id}`} label="Show now" says={`Show ${sender().name} now`} color={LATER_INK} onPress={() => props.notices.now(sender().id)} />
+                <SmallButton id={`now-${sender().id}`} label="Show now" says={`Show ${sender().name} now`} color={LATER_INK} onPress={() => (props.notices.now(sender().id), props.hand())} />
               </View>
             )}
           </Each>
@@ -426,7 +426,7 @@ function Appear(props: { style: ViewStyle; children?: JSX.Element }) {
   return <View style={{ ...props.style, opacity: shown, transform: [{ translateY: shown.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }) }] }}>{props.children}</View>;
 }
 
-function UndoBar(props: { notices: Notices; done: () => void }) {
+function UndoBar(props: { notices: Notices; onRef: (undo: ViewRef) => void; done: () => void }) {
   const last = () => props.notices.history()[props.notices.history().length - 1];
   return (
     <If when={last() !== undefined}>
@@ -435,8 +435,10 @@ function UndoBar(props: { notices: Notices; done: () => void }) {
           <Text style={{ ...LABEL, flexShrink: 1, fontWeight: "400", color: "#eef0f6" }}>{last()?.text}</Text>
           <SmallButton
             id="undo"
+            ref={props.onRef}
             label="Undo"
             color="#c3ceff"
+            ring="#c3ceff"
             onPress={() => {
               props.notices.undo();
               if (!props.notices.history().length) props.done();
@@ -464,6 +466,10 @@ function App() {
   });
   const timers = LATER.map(([seconds, n]) => setTimeout(() => notices.arrive(n), seconds * 1000));
   cleanup(() => timers.forEach(clearTimeout));
+
+  // A button that goes with its notices hands the keyboard to Undo.
+  let undo: ViewRef | undefined;
+  const hand = () => setTimeout(() => undo?.focus(), 0);
 
   let scroll: ScrollRef | undefined, offset = 0;
   const here = () => notices.all().filter((n) => n.where === "here").length;
@@ -495,7 +501,7 @@ function App() {
             />
           </If>
           <If when={here() > 0}>
-            <SmallButton id="clear-all" label="Clear all" onPress={notices.clearAll} />
+            <SmallButton id="clear-all" label="Clear all" onPress={() => (notices.clearAll(), hand())} />
           </If>
         </View>
         <Scroll ref={scroll} onScroll={(e) => (offset = e.offset.y)} style={{ flex: 1 }}>
@@ -509,18 +515,18 @@ function App() {
             <Each of={SENDERS}>
               {(sender) => (
                 <>
-                  <PileHead {...shared} sender={sender()} show={(top) => top < offset && scroll?.scrollTo({ y: top, animated: !reduceMotion() })} />
+                  <PileHead {...shared} hand={hand} sender={sender()} show={(top) => top < offset && scroll?.scrollTo({ y: top, animated: !reduceMotion() })} />
                   <Each of={notices.all().filter((n) => n.from === sender().id && kept().includes(n.id))} key={(n: Notice) => n.id}>
                     {(notice) => <Card {...shared} notice={notice} gone={(id) => kept.set(kept().filter((k) => k !== id))} />}
                   </Each>
                 </>
               )}
             </Each>
-            <Evening notices={notices} top={() => (here() ? layout().end : 150)} />
+            <Evening hand={hand} notices={notices} top={() => (here() ? layout().end : 150)} />
           </View>
         </Scroll>
       </View>
-      <UndoBar notices={notices} done={() => requestAnimationFrame(() => views.get([...layout().cards.keys()][0])?.focus())} />
+      <UndoBar notices={notices} onRef={(view) => (undo = view)} done={() => requestAnimationFrame(() => views.get([...layout().cards.keys()][0])?.focus())} />
     </View>
   );
 }

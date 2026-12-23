@@ -12,7 +12,7 @@
 //
 // What to take: SCENE draws the wallet from the cover's edge. `ticket`, `code`,
 // `pass` and `words` print what it holds, on canvases.
-import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, mount, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
 type Event = {
@@ -337,88 +337,90 @@ function App() {
   let wallet: ViewRef | undefined;
   const cover = () => ({ left: width() / 2 - (WALLET.width / 2) * scale(), width: WALLET.width * scale() });
   return (
-    <View
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && opened()) swing(false);
-      }}
-      style={{ flex: 1, height: height(), overflow: "hidden", backgroundColor: "#e6e2d9" }}
-    >
-      <ShaderEffect
-        source={SCENE}
-        uniforms={{ scale: scale(), edge, swap, mid: [width() / 2, middle()], haze: [[...EVENTS[was()].haze, 1], [...event().haze, 1]] }}
-        accessibilityElementsHidden
-        importantForAccessibility="no-hide-descendants"
-        style={{ position: "absolute", left: 0, top: 0, width: width(), height: Math.max(height(), PRINT.height * scale()), pointerEvents: "none" }}
-      >
-        <Canvas
-          style={{ position: "absolute", left: 0, top: 0, width: PRINT.width * scale(), height: PRINT.height * scale() }}
-          draw={(cx) => {
-            cx.scale(scale(), scale());
-            const at = (x: number, y: number, k: number, draw: () => void) => {
-              cx.save();
-              cx.translate(x, y);
-              cx.scale(k, k);
-              draw();
-              cx.restore();
-            };
-            [was(), now()].forEach((index, i) => {
-              const e = EVENTS[index];
-              at(0, i * TICKET.height, 1, () => ticket(cx, e));
-              at(312, 2 + i * 50, SOFT, () => ticket(cx, e));
-              at(0, PASSES + i * PASS.height, 1, () => pass(cx, e, index));
-              at(0, LINES + i * WORDS, 1, () => words(cx, e));
-            });
-          }}
-        />
-      </ShaderEffect>
-
-      <View style={{ position: "absolute", left: cover().left + 4, top: middle() - 336 * scale(), pointerEvents: "none", opacity: edge.interpolate({ inputRange: [OPEN * 0.55, OPEN * 0.25], outputRange: [0, 1] }) }}>
-        <Text role="header" style={{ fontSize: 22, lineHeight: 28, fontWeight: "700", color: "#1d211f" }}>Tickets</Text>
-      </View>
-
+    <Scroll style={{ flex: 1, backgroundColor: "#e6e2d9" }}>
       <View
-        ref={wallet}
-        testID="wallet"
-        role="button"
-        accessibilityLabel={
-          opened()
-            ? `${event().title.join(" ")} at ${event().venue}, ${event().day} ${event().time}. Gate ${event().gate}, row ${event().row}, seat ${event().seat}. Close the wallet`
-            : `Ticket for ${event().day} ${event().time}, ${event().venue}. Open the wallet`
-        }
-        accessibilityState={{ expanded: opened() }}
-        focusable
-        onPress={() => {
-          wallet?.focus();
-          swing(!opened());
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && opened()) swing(false);
         }}
-        pan={{ y: edge }}
-        onPanStart={() => wallet?.focus()}
-        onPanEnd={(e) => {
-          // Where the hand would carry it.
-          const far = ((e.value?.y ?? 0) + e.velocity.y * 0.12) / OPEN;
-          swing(far > (opened() ? 0.7 : 0.3), e.velocity.y);
-        }}
-        class="focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1d211f]"
-        style={{ position: "absolute", ...cover(), top: middle() - (opened() ? 345 : 113) * scale(), height: (opened() ? 621 : 226) * scale(), borderRadius: 18, cursor: "pointer" }}
-      />
+        style={{ height: height(), overflow: "hidden", backgroundColor: "#e6e2d9" }}
+      >
+        <ShaderEffect
+          source={SCENE}
+          uniforms={{ scale: scale(), edge, swap, mid: [width() / 2, middle()], haze: [[...EVENTS[was()].haze, 1], [...event().haze, 1]] }}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          style={{ position: "absolute", left: 0, top: 0, width: width(), height: Math.max(height(), PRINT.height * scale()), pointerEvents: "none" }}
+        >
+          <Canvas
+            style={{ position: "absolute", left: 0, top: 0, width: PRINT.width * scale(), height: PRINT.height * scale() }}
+            draw={(cx) => {
+              cx.scale(scale(), scale());
+              const at = (x: number, y: number, k: number, draw: () => void) => {
+                cx.save();
+                cx.translate(x, y);
+                cx.scale(k, k);
+                draw();
+                cx.restore();
+              };
+              [was(), now()].forEach((index, i) => {
+                const e = EVENTS[index];
+                at(0, i * TICKET.height, 1, () => ticket(cx, e));
+                at(312, 2 + i * 50, SOFT, () => ticket(cx, e));
+                at(0, PASSES + i * PASS.height, 1, () => pass(cx, e, index));
+                at(0, LINES + i * WORDS, 1, () => words(cx, e));
+              });
+            }}
+          />
+        </ShaderEffect>
 
-      <View role="radiogroup" accessibilityLabel="Event" style={{ position: "absolute", left: 0, right: 0, top: middle() + 312 * scale(), flexDirection: "row", justifyContent: "center", gap: 6 }}>
-        <Each of={EVENTS}>
-          {(item, i) => (
-            <Button
-              role="radio"
-              accessibilityLabel={`${item().day}, ${item().venue}`}
-              accessibilityState={{ checked: now() === i() }}
-              onPress={() => choose(i())}
-              class="focus-visible:outline-2 focus-visible:outline-[#1d211f] active:opacity-70"
-              style={{ height: 40, borderRadius: 20, paddingHorizontal: 16, justifyContent: "center", backgroundColor: now() === i() ? "#1d211f" : "rgba(29,33,31,0.07)" }}
-            >
-              <Text style={{ fontSize: 14, fontWeight: "600", color: now() === i() ? "#f7f4ec" : "#3d423f" }}>{item().day}</Text>
-            </Button>
-          )}
-        </Each>
+        <View style={{ position: "absolute", left: cover().left + 4, top: middle() - 336 * scale(), pointerEvents: "none", opacity: edge.interpolate({ inputRange: [OPEN * 0.55, OPEN * 0.25], outputRange: [0, 1] }) }}>
+          <Text role="header" style={{ fontSize: 22, lineHeight: 28, fontWeight: "700", color: "#1d211f" }}>Tickets</Text>
+        </View>
+
+        <View
+          ref={wallet}
+          testID="wallet"
+          role="button"
+          accessibilityLabel={
+            opened()
+              ? `${event().title.join(" ")} at ${event().venue}, ${event().day} ${event().time}. Gate ${event().gate}, row ${event().row}, seat ${event().seat}. Close the wallet`
+              : `Ticket for ${event().day} ${event().time}, ${event().venue}. Open the wallet`
+          }
+          accessibilityState={{ expanded: opened() }}
+          focusable
+          onPress={() => {
+            wallet?.focus();
+            swing(!opened());
+          }}
+          pan={{ y: edge }}
+          onPanStart={() => wallet?.focus()}
+          onPanEnd={(e) => {
+            // Where the hand would carry it.
+            const far = ((e.value?.y ?? 0) + e.velocity.y * 0.12) / OPEN;
+            swing(far > (opened() ? 0.7 : 0.3), e.velocity.y);
+          }}
+          class="focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1d211f]"
+          style={{ position: "absolute", ...cover(), top: middle() - (opened() ? 345 : 113) * scale(), height: (opened() ? 621 : 226) * scale(), borderRadius: 18, cursor: "pointer" }}
+        />
+
+        <View role="radiogroup" accessibilityLabel="Event" style={{ position: "absolute", left: 0, right: 0, top: middle() + 312 * scale(), flexDirection: "row", justifyContent: "center", gap: 6 }}>
+          <Each of={EVENTS}>
+            {(item, i) => (
+              <Button
+                role="radio"
+                accessibilityLabel={`${item().day}, ${item().venue}`}
+                accessibilityState={{ checked: now() === i() }}
+                onPress={() => choose(i())}
+                class="focus-visible:outline-2 focus-visible:outline-[#1d211f] active:opacity-70"
+                style={{ height: 40, borderRadius: 20, paddingHorizontal: 16, justifyContent: "center", backgroundColor: now() === i() ? "#1d211f" : "rgba(29,33,31,0.07)" }}
+              >
+                <Text style={{ fontSize: 14, fontWeight: "600", color: now() === i() ? "#f7f4ec" : "#3d423f" }}>{item().day}</Text>
+              </Button>
+            )}
+          </Each>
+        </View>
       </View>
-    </View>
+    </Scroll>
   );
 }
 

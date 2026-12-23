@@ -13,6 +13,7 @@ import {
   createAnimatedValue,
   mount,
   reduceMotion,
+  Scroll,
   setColorScheme,
   Shader,
   signal,
@@ -190,7 +191,7 @@ function App() {
   };
 
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: "#f7f6f3" }}>
+    <Scroll style={{ flex: 1, backgroundColor: "#f7f6f3" }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingVertical: 16 }}>
       <View style={{ width: width() }}>
         <Text style={{ fontSize: 15, color: QUIET }}>{`${MEETING}, ${DAYS[1]}`}</Text>
         <Text style={{ fontSize: 34, lineHeight: 44, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"] }}>{span(start(), 0)}</Text>
@@ -241,7 +242,6 @@ function App() {
                   <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, borderRadius: 8, overflow: "hidden" }}>
                     <Shader source={BAND} uniforms={{ ahead: city.ahead }} style={{ flex: 1 }} />
                     <If when={midnight > 0}>
-
                       <Text style={{ position: "absolute", left: midnight * hour() + 6, top: 8, fontSize: 12, lineHeight: 16, fontWeight: "500", color: "#ffffff" }}>
                         {day(midnight, city.ahead).slice(0, 3)}
                       </Text>
@@ -312,7 +312,7 @@ function App() {
           </Button>
         </View>
       </View>
-    </View>
+    </Scroll>
   );
 }
 

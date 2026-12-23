@@ -7,7 +7,7 @@
 //
 // What to take: WINDOW draws the sky of any hour from the tables of the
 // forecast. `Forecast` is the chart, the finger and the words.
-import { colorScheme, createAnimatedValue, Image, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
+import { colorScheme, createAnimatedValue, Image, mount, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
 const HOURS = 24;
@@ -499,10 +499,14 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
 }
 
 function App() {
+  /** Below this the panel's figures would no longer fit: the page scrolls instead. */
+  const tall = (size: { width: number; height: number }) => Math.max(size.height, size.width >= 720 ? 460 : 480);
   return (
-    <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-      {(size) => <Forecast width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
-    </Each>
+    <Scroll style={{ flex: 1 }}>
+      <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
+        {(size) => <Forecast width={size().width} height={tall(size())} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+      </Each>
+    </Scroll>
   );
 }
 

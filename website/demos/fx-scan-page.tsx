@@ -8,7 +8,7 @@
 //
 // What to take: SCAN straightens any picture between four corners. `Corner` is
 // a handle for the finger and the keyboard, `createScanner` the steps.
-import { announce, type AnimatedValue, cleanup, createAnimatedValue, Easing, Image, mount, Picker, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { announce, type AnimatedValue, cleanup, createAnimatedValue, Easing, Image, mount, Picker, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
 // ---- The photo and what is made of it --------------------------------------
@@ -605,7 +605,11 @@ function Corner(props: { scanner: Scanner; index: number; scale: number; stage: 
   let touch = at(0, 0);
   let from = at(0, 0);
   let hide: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(hide));
+  let say: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    clearTimeout(hide);
+    clearTimeout(say);
+  });
 
   /** Above the finger; near the top, beside it. */
   const lensAt = (p: Point) => {
@@ -637,7 +641,8 @@ function Corner(props: { scanner: Scanner; index: number; scale: number; stage: 
       role="button"
       accessibilityLabel={`${NAMES[index]} corner`}
       accessibilityHint="Arrow keys move it, with Shift further"
-      focusVisibleStyle={{ ...FOCUS, outlineOffset: -8 }}
+      // Light and dark, as it lies half on the paper and half on the cloth.
+      focusVisibleStyle={{ outlineWidth: 2, outlineColor: "#ffffff", outlineOffset: 0, boxShadow: "inset 0 0 0 2px #16202e" }}
       pan={{ x: dragX, y: dragY }}
       onTouchStart={(e) => {
         scanner.settle();
@@ -665,6 +670,12 @@ function Corner(props: { scanner: Scanner; index: number; scale: number; stage: 
         if (scanner.guess() === index) scanner.guess.set(-1);
         show(1);
         hide = setTimeout(() => show(0), 900);
+        // Once the keys rest, where it is now.
+        clearTimeout(say);
+        say = setTimeout(() => {
+          const { x, y } = scanner.current()[index]!;
+          announce(`${NAMES[index]} corner, ${Math.round((x / props.stage[0] + 0.5) * 100)}% across, ${Math.round((y / props.stage[1] + 0.5) * 100)}% down`);
+        }, 350);
       }}
       captureKeys={["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]}
       style={{ position: "absolute", left: 0, top: 0, width: 52, height: 52, borderRadius: 26, alignItems: "center", justifyContent: "center", opacity: scanner.found, cursor: held() ? "grabbing" : "grab", transform: [{ translateX: place(own.x, props.stage[0] / 2) }, { translateY: place(own.y, props.stage[1] / 2) }] }}
@@ -745,7 +756,7 @@ function App() {
   const shrink = () => m().thumb / (m().page * m().scale);
 
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: PAGE }}>
+    <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center" }}>
       <View style={{ width: m().width, height: m().header + m().height + 164 }}>
         <View style={{ height: m().header, flexDirection: "row", alignItems: "center", paddingHorizontal: 4 }}>
           <View style={{ flex: 1 }}>
@@ -846,7 +857,7 @@ function App() {
           }}
         </Each>
       </View>
-    </View>
+    </Scroll>
   );
 }
 

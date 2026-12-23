@@ -11,7 +11,7 @@
 //
 // What to take: `Desk` takes the people, the papers and a first draft. LETTER
 // is the fold and the flight, for any sheet of the same proportions.
-import { Canvas, createAnimatedValue, createMotion, Easing, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { Canvas, createAnimatedValue, createMotion, Easing, mount, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button, Input } from "nsh/base";
 
 const INK = "#2b2d2c";
@@ -419,102 +419,105 @@ function Desk(props: { people: Person[]; papers: Stationery[]; draft: string }) 
   const flying = () => flight() !== undefined && stage() !== "desk";
 
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: DESK }}>
-      <View role="radiogroup" accessibilityLabel="Who the letter is for" style={{ flexDirection: "row", gap: 6, height: 92 }}>
-        <Each of={people}>
-          {(who, index) => (
-            <Button
-              role="radio"
-              aria-checked={person() === index()}
-              accessibilityLabel={`${who().name}, ${who().place}`}
-              disabled={stage() !== "desk"}
-              onPress={() => person.set(index())}
-              class={FOCUS}
-              style={{ width: 78, height: 84, borderRadius: 14, alignItems: "center", paddingTop: 6, gap: 6 }}
-            >
-              <View
-                ref={(view: ViewRef) => (faces[index()] = view)}
-                style={{
-                  width: 46,
-                  height: 46,
-                  borderRadius: 23,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: person() === index() ? chosen().lining : "#cbd0c8",
-                  transform: [{ scale: person() === index() ? bump : 1 }],
-                  transitionProperty: "backgroundColor",
-                  transitionDuration: 160,
-                }}
+    // The letter in the air lies over the whole window, so it stays outside of what scrolls.
+    <View style={{ flex: 1, backgroundColor: DESK }}>
+      <Scroll style={{ flex: 1 }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingVertical: 8 }}>
+        <View role="radiogroup" accessibilityLabel="Who the letter is for" style={{ flexDirection: "row", gap: 6, height: 92 }}>
+          <Each of={people}>
+            {(who, index) => (
+              <Button
+                role="radio"
+                aria-checked={person() === index()}
+                accessibilityLabel={`${who().name}, ${who().place}`}
+                disabled={stage() !== "desk"}
+                onPress={() => person.set(index())}
+                class={FOCUS}
+                style={{ width: 78, height: 84, borderRadius: 14, alignItems: "center", paddingTop: 6, gap: 6 }}
               >
-                <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: person() === index() ? "#ffffff" : INK }}>{who().initials}</Text>
-              </View>
-              <Text style={{ fontSize: 12.5, lineHeight: 16, numberOfLines: 1, fontWeight: person() === index() ? "600" : "400", color: person() === index() ? INK : SOFT }}>{who().name.replace("Grandma ", "")}</Text>
-            </Button>
-          )}
-        </Each>
-      </View>
-
-      <View style={{ width: sheet().width, height: sheet().height, marginTop: 14 }}>
-        <View
-          ref={desk}
-          accessibilityElementsHidden={stage() !== "desk"}
-          importantForAccessibility={stage() === "desk" ? "auto" : "no-hide-descendants"}
-          style={{
-            width: sheet().width,
-            height: sheet().height,
-            opacity: stage() === "desk" ? 1 : 0,
-            pointerEvents: stage() === "desk" ? "auto" : "none",
-            backgroundColor: chosen().paper,
-            boxShadow: "0 1px 2px rgba(50,56,50,0.10), 3px 10px 22px rgba(50,56,50,0.13)",
-          }}
-        >
-          <Greeting name={people[person()].name} />
-          <Input
-            multiline
-            readonly={stage() !== "desk"}
-            accessibilityLabel={`Your letter to ${people[person()].name}`}
-            placeholder="What happened since the last one?"
-            maxLength={460}
-            value={text()}
-            onChange={({ value }) => text.set(value)}
-            style={{ ...TEXT, flex: 1, placeholderColor: SOFT, caretColor: chosen().lining, paddingTop: 12, paddingBottom: 24, paddingLeft: 32, paddingRight: 32 }}
-          />
+                <View
+                  ref={(view: ViewRef) => (faces[index()] = view)}
+                  style={{
+                    width: 46,
+                    height: 46,
+                    borderRadius: 23,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: person() === index() ? chosen().lining : "#cbd0c8",
+                    transform: [{ scale: person() === index() ? bump : 1 }],
+                    transitionProperty: "backgroundColor",
+                    transitionDuration: 160,
+                  }}
+                >
+                  <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: person() === index() ? "#ffffff" : INK }}>{who().initials}</Text>
+                </View>
+                <Text style={{ fontSize: 12.5, lineHeight: 16, numberOfLines: 1, fontWeight: person() === index() ? "600" : "400", color: person() === index() ? INK : SOFT }}>{who().name.replace("Grandma ", "")}</Text>
+              </Button>
+            )}
+          </Each>
         </View>
-        <If when={stage() === "away"}>
-          <Away {...PEOPLE[person()]} onAnother={another} />
-        </If>
-      </View>
 
-      <View style={{ width: sheet().width, height: 44, marginTop: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-        <If when={stage() === "desk"}>
-          <View role="radiogroup" accessibilityLabel="Paper" style={{ flexDirection: "row", gap: 2, marginLeft: -6 }}>
-            <Each of={papers}>
-              {(sort, index) => (
-                <Button role="radio" aria-checked={stationery() === index()} accessibilityLabel={sort().name} onPress={() => stationery.set(index())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ width: 44, height: 44, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
-                  <View style={{ width: 32, height: 32, borderRadius: 9, borderWidth: 2, borderColor: stationery() === index() ? INK : "transparent", alignItems: "center", justifyContent: "center" }}>
-                    <Canvas
-                      style={{ width: 22, height: 22, borderRadius: 4, overflow: "hidden", pointerEvents: "none" }}
-                      draw={(cx) => {
-                        cx.fillStyle = sort().paper;
-                        cx.fillRect(0, 0, 22, 22);
-                        cx.fillStyle = sort().lining;
-                        cx.beginPath();
-                        cx.moveTo(22, 0);
-                        cx.lineTo(22, 22);
-                        cx.lineTo(0, 22);
-                        cx.fill();
-                      }}
-                    />
-                  </View>
-                </Button>
-              )}
-            </Each>
+        <View style={{ width: sheet().width, height: sheet().height, marginTop: 14 }}>
+          <View
+            ref={desk}
+            accessibilityElementsHidden={stage() !== "desk"}
+            importantForAccessibility={stage() === "desk" ? "auto" : "no-hide-descendants"}
+            style={{
+              width: sheet().width,
+              height: sheet().height,
+              opacity: stage() === "desk" ? 1 : 0,
+              pointerEvents: stage() === "desk" ? "auto" : "none",
+              backgroundColor: chosen().paper,
+              boxShadow: "0 1px 2px rgba(50,56,50,0.10), 3px 10px 22px rgba(50,56,50,0.13)",
+            }}
+          >
+            <Greeting name={people[person()].name} />
+            <Input
+              multiline
+              readonly={stage() !== "desk"}
+              accessibilityLabel={`Your letter to ${people[person()].name}`}
+              placeholder="What happened since the last one?"
+              maxLength={460}
+              value={text()}
+              onChange={({ value }) => text.set(value)}
+              style={{ ...TEXT, flex: 1, placeholderColor: SOFT, caretColor: chosen().lining, paddingTop: 12, paddingBottom: 24, paddingLeft: 32, paddingRight: 32 }}
+            />
           </View>
-        </If>
-        <View style={{ flex: 1 }} />
-        {/* One button in one place: what sent the letter also brings it back, and keeps the focus. */}
-        <PillButton testID="send" label={stage() === "desk" ? "Send" : "Undo"} icon={stage() === "desk" ? "plane" : "undo"} strong={stage() === "desk"} disabled={stage() === "desk" && !text().trim()} onPress={() => (stage() === "desk" ? seal() : undo())} />
-      </View>
+          <If when={stage() === "away"}>
+            <Away {...PEOPLE[person()]} onAnother={another} />
+          </If>
+        </View>
+
+        <View style={{ width: sheet().width, height: 44, marginTop: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+          <If when={stage() === "desk"}>
+            <View role="radiogroup" accessibilityLabel="Paper" style={{ flexDirection: "row", gap: 2, marginLeft: -6 }}>
+              <Each of={papers}>
+                {(sort, index) => (
+                  <Button role="radio" aria-checked={stationery() === index()} accessibilityLabel={sort().name} onPress={() => stationery.set(index())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ width: 44, height: 44, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
+                    <View style={{ width: 32, height: 32, borderRadius: 9, borderWidth: 2, borderColor: stationery() === index() ? INK : "transparent", alignItems: "center", justifyContent: "center" }}>
+                      <Canvas
+                        style={{ width: 22, height: 22, borderRadius: 4, overflow: "hidden", pointerEvents: "none" }}
+                        draw={(cx) => {
+                          cx.fillStyle = sort().paper;
+                          cx.fillRect(0, 0, 22, 22);
+                          cx.fillStyle = sort().lining;
+                          cx.beginPath();
+                          cx.moveTo(22, 0);
+                          cx.lineTo(22, 22);
+                          cx.lineTo(0, 22);
+                          cx.fill();
+                        }}
+                      />
+                    </View>
+                  </Button>
+                )}
+              </Each>
+            </View>
+          </If>
+          <View style={{ flex: 1 }} />
+          {/* One button in one place: what sent the letter also brings it back, and keeps the focus. */}
+          <PillButton testID="send" label={stage() === "desk" ? "Send" : "Undo"} icon={stage() === "desk" ? "plane" : "undo"} strong={stage() === "desk"} disabled={stage() === "desk" && !text().trim()} onPress={() => (stage() === "desk" ? seal() : undo())} />
+        </View>
+      </Scroll>
 
       <ShaderEffect
         source={LETTER}

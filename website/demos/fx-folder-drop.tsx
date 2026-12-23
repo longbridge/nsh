@@ -107,6 +107,12 @@ function createCabinet(root: Folder, inbox: Signal<Paper[]>) {
       move(level.lift, level.row);
       timer = setTimeout(() => levels.set(levels().slice(0, to + 1)), reduceMotion() ? 0 : RISE);
     },
+    /** Closes the sheets down to one, and gives its folder's row the focus. */
+    shut(to: number) {
+      const { folder } = levels()[to + 1]!;
+      this.back(to);
+      setTimeout(() => rows.get(folder.id)?.focus(), 0);
+    },
     file(paper: Paper, to: Folder, y?: number) {
       problem.set("");
       if (to.closed) {
@@ -330,10 +336,7 @@ function Sheet(props: { cabinet: Cabinet; level: Level; index: number }) {
       cabinet.open(folder, props.index - 1, level.row);
       return;
     }
-    const to = covered() ? props.index : props.index - 1;
-    const shut = cabinet.levels()[to + 1]!.folder;
-    cabinet.back(to);
-    setTimeout(() => cabinet.rows.get(shut.id)?.focus(), 0);
+    cabinet.shut(covered() ? props.index : props.index - 1);
   };
   const canFile = () => front() && !!cabinet.picked() && !folder.closed;
 
@@ -416,7 +419,7 @@ function InboxRow(props: { cabinet: Cabinet; paper: Paper }) {
   return (
     <View dragValue={props.paper} dragPreview={<Held paper={props.paper} />} class="data-dragging:opacity-40" style={{ cursor: "grab" }}>
       <Button
-        selected={picked()}
+        accessibilityState={{ pressed: picked() }}
         onPress={() => cabinet.picked.set(picked() ? undefined : props.paper)}
         accessibilityLabel={`${props.paper.name}, from ${props.paper.from}`}
         hoverStyle={{ backgroundColor: picked() ? "#dbe4fb" : "#20222b0a" }}
@@ -503,7 +506,12 @@ function App() {
           </View>
 
           <View style={{ width: wide() ? 420 : full(), gap: 10 }}>
-            <View style={{ height: wide() ? 470 : 390, borderRadius: 14, overflow: "hidden", backgroundColor: "#ffffff", boxShadow: "0 0 0 1px #20222b1a, 0 14px 30px -18px #20222b59" }}>
+            <View
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && cabinet.depth() > 0) cabinet.shut(cabinet.depth() - 1);
+              }}
+              style={{ height: wide() ? 470 : 390, borderRadius: 14, overflow: "hidden", backgroundColor: "#ffffff", boxShadow: "0 0 0 1px #20222b1a, 0 14px 30px -18px #20222b59" }}
+            >
               <Sheet cabinet={cabinet} level={cabinet.levels()[0]!} index={0} />
             </View>
             <View style={{ minHeight: 36, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 4 }}>

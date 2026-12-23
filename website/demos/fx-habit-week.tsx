@@ -151,7 +151,7 @@ function Day(props: { week: Week; habit: Habit; day: number }) {
       <Button
         accessibilityLabel={`${habit.name}, ${DAYS[day]}${day === week.today ? ", today" : ""}`}
         accessibilityHint={ahead ? undefined : "Hold to fill or empty the day"}
-        selected={filled()}
+        accessibilityState={{ pressed: filled() }}
         disabled={ahead}
         onPressDown={down}
         onPressUp={up}

@@ -727,6 +727,13 @@ function App() {
 
   // A press takes the keyboard with it, so Escape and the arrows work after a pointer too.
   let stage: ViewRef | undefined;
+  /** Whether the keyboard is on the crate: a press focuses it too, and shows no frame. */
+  const ring = signal(false);
+  let pointer = false;
+  const pointed = () => {
+    pointer = true;
+    ring.set(false);
+  };
   let button: ViewRef | undefined;
 
   const colors = (index: number) => [ROOMS[index].wall, ROOMS[index].floor, ROOMS[index].wood, ROOMS[index].mist];
@@ -746,7 +753,16 @@ function App() {
         accessibilityLabel="Records in the crate"
         accessibilityValue={{ min: 1, max: RECORDS.length, now: at() + 1, text: `${RECORDS[at()].title} by ${RECORDS[at()].artist}` }}
         focusable
-        onKeyDown={(e) => key(e.key)}
+        onFocus={() => ring.set(!pointer)}
+        onBlur={() => {
+          pointer = false;
+          ring.set(false);
+        }}
+        onTouchStart={pointed}
+        onKeyDown={(e) => {
+          ring.set(true);
+          key(e.key);
+        }}
         pan={away() ? undefined : { y: drag }}
         onPanStart={() => stage?.focus()}
         onPanEnd={(e) => {
@@ -775,11 +791,17 @@ function App() {
         </ShaderEffect>
         <View
           testID="crate"
+          accessibilityElementsHidden
+          focusable={false}
           onPress={() => {
             stage?.focus();
             take(!out());
           }}
           style={{ position: "absolute", left: width() / 2 - 195 * scale(), top: height() / 2 - 150 * scale(), width: 390 * scale(), height: 370 * scale() }}
+        />
+        {/* Where the keyboard is: a frame round the crate, as the stage itself is the whole window. */}
+        <View
+          style={{ position: "absolute", left: width() / 2 - 165 * scale(), top: height() / 2 - 150 * scale(), width: 330 * scale(), height: 370 * scale(), borderRadius: 18, borderWidth: 2, borderColor: text(), opacity: ring() ? 1 : 0, pointerEvents: "none" }}
         />
       </View>
 

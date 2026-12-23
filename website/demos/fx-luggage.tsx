@@ -19,11 +19,13 @@ import {
   Path2D,
   reduceMotion,
   safeArea,
+  Scroll,
   setColorScheme,
   signal,
   Text,
   type TextStyle,
   View,
+  type ViewRef,
   type ViewStyle,
 } from "nsh";
 import { Button, Toggle } from "nsh/base";
@@ -224,6 +226,8 @@ const LEAN = 0.3;
 const HEAD = 116;
 const GAUGE = 62;
 const FOOT = 84;
+/** From this width on the things lie beside the case. */
+const WIDE = 900;
 const SPRING = { stiffness: 260, damping: 30, mass: 1 };
 const SAMPLES = Array.from({ length: 21 }, (_, i) => i / 20);
 
@@ -234,7 +238,7 @@ const LABEL: TextStyle = { fontSize: 16, lineHeight: 22, fontWeight: "600", lett
 /** Where everything lies: the case above the things on a phone, beside them on a wide window. */
 function plan(width: number, height: number) {
   const inset = safeArea();
-  const wide = width >= 900;
+  const wide = width >= WIDE;
   const outside = { width: INSIDE.width + WALL * 2, height: INSIDE.height + WALL * 2 };
   const top = inset.top + 18;
   const cell = { width: wide ? 112 : Math.min(104, (width - 24) / 4), height: wide ? 124 : 92 };
@@ -500,80 +504,90 @@ function Pack(props: { items: Item[]; start: string[] }) {
   const top = signal("");
   const held = signal<string | undefined>(undefined);
   const needed = props.items.find((i) => i.id === TRIP.needs)!;
+  const toggles = new Map<string, ViewRef>();
   const send = (id: string, inside: boolean) => {
     top.set(id);
     packing.put(id, inside);
   };
   const box = (r: { x: number; y: number; width: number }): ViewStyle => ({ position: "absolute", left: r.x, top: r.y, width: r.width });
   return (
-    <View onLayout={(e) => window.set(e.bounds.size)} style={{ flex: 1, backgroundColor: PAGE, overflow: "hidden" }}>
-      <View style={box(p().head)}>
-        <Text role="header" style={{ fontSize: 30, lineHeight: 36, fontWeight: "700", letterSpacing: -0.8, color: INK }}>
-          {TRIP.name}, {TRIP.days}
-        </Text>
-        <Text style={{ marginTop: 2, fontSize: 15.5, lineHeight: 21, color: GRAY }}>{TRIP.forecast}</Text>
-        <View style={{ marginTop: 8, height: 36, flexDirection: "row", alignItems: "center" }}>
-          <If when={!packing.has(needed.id) && !packing.closed()}>
-            <Button onPress={() => send(needed.id, true)} hitSlop={4} style={{ height: 36, paddingHorizontal: 15, borderRadius: 18, justifyContent: "center", backgroundColor: "#f7dfa4", ...QUICK }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS}>
-              <Text style={{ ...LABEL, fontSize: 15, color: "#5b4210" }}>It will rain: pack the {needed.name.toLowerCase()}</Text>
-            </Button>
-          </If>
-          <If when={packing.has(needed.id) || packing.closed()}>
-            <Text accessibilityLiveRegion="polite" style={{ ...LABEL, fontSize: 15, color: packing.has(needed.id) ? SHELL : RUST }}>
-              {packing.has(needed.id) ? `The ${needed.name.toLowerCase()} is in` : `No ${needed.name.toLowerCase()}, and it will rain`}
-            </Text>
-          </If>
-        </View>
-      </View>
-
-      <Case packing={packing} plan={p()} held={held()} />
-
-      <View style={{ ...box(p().gauge), height: GAUGE, justifyContent: "flex-end", paddingBottom: 12, zIndex: 1, pointerEvents: "none" }}>
-        <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-          <Text style={{ ...LABEL, color: INK }}>
-            {packing.packed().length} of {props.items.length} packed
+    <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ flexGrow: 1 }}>
+      <View onLayout={(e) => window.set(e.bounds.size)} style={{ flexGrow: 1, minHeight: window().width >= WIDE ? 560 : 640, backgroundColor: PAGE, overflow: "hidden" }}>
+        <View style={box(p().head)}>
+          <Text role="header" style={{ fontSize: 30, lineHeight: 36, fontWeight: "700", letterSpacing: -0.8, color: INK }}>
+            {TRIP.name}, {TRIP.days}
           </Text>
-          <Text style={{ ...LABEL, fontWeight: "500", color: GRAY }}>{packing.full() === 0 ? "Empty" : packing.full() === 100 ? "Full" : `${packing.full()}% full`}</Text>
+          <Text style={{ marginTop: 2, fontSize: 15.5, lineHeight: 21, color: GRAY }}>{TRIP.forecast}</Text>
+          <View style={{ marginTop: 8, height: 36, flexDirection: "row", alignItems: "center" }}>
+            <If when={!packing.has(needed.id) && !packing.closed()}>
+              <Button
+                onPress={() => {
+                  send(needed.id, true);
+                  // The hint goes: the keyboard's focus moves on to the thing itself.
+                  setTimeout(() => toggles.get(needed.id)?.focus(), 0);
+                }}
+                hitSlop={4} style={{ height: 36, paddingHorizontal: 15, borderRadius: 18, justifyContent: "center", backgroundColor: "#f7dfa4", ...QUICK }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS}>
+                <Text style={{ ...LABEL, fontSize: 15, color: "#5b4210" }}>It will rain: pack the {needed.name.toLowerCase()}</Text>
+              </Button>
+            </If>
+            <If when={packing.has(needed.id) || packing.closed()}>
+              <Text accessibilityLiveRegion="polite" style={{ ...LABEL, fontSize: 15, color: packing.has(needed.id) ? SHELL : RUST }}>
+                {packing.has(needed.id) ? `The ${needed.name.toLowerCase()} is in` : `No ${needed.name.toLowerCase()}, and it will rain`}
+              </Text>
+            </If>
+          </View>
+        </View>
+
+        <Case packing={packing} plan={p()} held={held()} />
+
+        <View style={{ ...box(p().gauge), height: GAUGE, justifyContent: "flex-end", paddingBottom: 12, zIndex: 1, pointerEvents: "none" }}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+            <Text style={{ ...LABEL, color: INK }}>
+              {packing.packed().length} of {props.items.length} packed
+            </Text>
+            <Text style={{ ...LABEL, fontWeight: "500", color: GRAY }}>{packing.full() === 0 ? "Empty" : packing.full() === 100 ? "Full" : `${packing.full()}% full`}</Text>
+          </View>
+        </View>
+
+        <View style={{ position: "absolute", left: p().tray.x, top: p().tray.y, width: p().cell.width * 4, flexDirection: "row", flexWrap: "wrap", zIndex: 1 }}>
+          <Each of={props.items} key={(i: Item) => i.id}>
+            {(item) => (
+              <Toggle
+                ref={(view: ViewRef) => toggles.set(item().id, view)}
+                pressed={packing.has(item().id)}
+                disabled={packing.closed()}
+                onChange={() => send(item().id, !packing.has(item().id))}
+                accessibilityLabel={`${item().name}, ${packing.has(item().id) ? "packed" : "not packed"}`}
+                style={{ width: p().cell.width, height: p().cell.height, borderRadius: 16, justifyContent: "flex-end", alignItems: "center", paddingBottom: 6 }}
+                focusVisibleStyle={{ ...FOCUS, outlineOffset: -3 }}
+              >
+                <View style={{ flex: 1, justifyContent: "center", opacity: packing.has(item().id) ? 1 : 0, ...QUICK, transitionDelay: packing.has(item().id) ? 120 : 0 }}>
+                  <Canvas style={{ width: 24, height: 24 }} draw={(cx) => line(cx, "M5.5 12.5L10 17L18.5 7.5", "#a89d89", 2.4)} />
+                </View>
+                <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: "500", color: packing.has(item().id) ? GRAY : INK, numberOfLines: 1, ...QUICK }}>{item().name}</Text>
+              </Toggle>
+            )}
+          </Each>
+        </View>
+
+        <Each of={props.items} key={(i: Item) => i.id}>
+          {(item, index) => <Thing packing={packing} item={item()} index={index()} plan={p()} onTop={top() === item().id} onTouch={() => top.set(item().id)} onHold={(id) => held.set(id)} />}
+        </Each>
+
+        <View style={{ ...box({ ...p().head, y: p().foot }), zIndex: 1 }}>
+          <Button
+            disabled={packing.packed().length === 0}
+            onPress={() => packing.closed.set(!packing.closed())}
+            style={{ height: 54, borderRadius: 27, alignItems: "center", justifyContent: "center", backgroundColor: packing.closed() ? SAND : SHELL, ...QUICK }}
+            activeStyle={{ scale: 0.98 }}
+            disabledStyle={{ opacity: 0.4 }}
+            focusVisibleStyle={FOCUS}
+          >
+            <Text style={{ ...LABEL, fontSize: 17, color: packing.closed() ? INK : "#ffffff" }}>{packing.closed() ? "Open it again" : "Close the case"}</Text>
+          </Button>
         </View>
       </View>
-
-      <View style={{ position: "absolute", left: p().tray.x, top: p().tray.y, width: p().cell.width * 4, flexDirection: "row", flexWrap: "wrap", zIndex: 1 }}>
-        <Each of={props.items} key={(i: Item) => i.id}>
-          {(item) => (
-            <Toggle
-              pressed={packing.has(item().id)}
-              disabled={packing.closed()}
-              onChange={() => send(item().id, !packing.has(item().id))}
-              accessibilityLabel={`${item().name}, ${packing.has(item().id) ? "packed" : "not packed"}`}
-              style={{ width: p().cell.width, height: p().cell.height, borderRadius: 16, justifyContent: "flex-end", alignItems: "center", paddingBottom: 6 }}
-              focusVisibleStyle={{ ...FOCUS, outlineOffset: -3 }}
-            >
-              <View style={{ flex: 1, justifyContent: "center", opacity: packing.has(item().id) ? 1 : 0, ...QUICK, transitionDelay: packing.has(item().id) ? 120 : 0 }}>
-                <Canvas style={{ width: 24, height: 24 }} draw={(cx) => line(cx, "M5.5 12.5L10 17L18.5 7.5", "#a89d89", 2.4)} />
-              </View>
-              <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: "500", color: packing.has(item().id) ? GRAY : INK, numberOfLines: 1, ...QUICK }}>{item().name}</Text>
-            </Toggle>
-          )}
-        </Each>
-      </View>
-
-      <Each of={props.items} key={(i: Item) => i.id}>
-        {(item, index) => <Thing packing={packing} item={item()} index={index()} plan={p()} onTop={top() === item().id} onTouch={() => top.set(item().id)} onHold={(id) => held.set(id)} />}
-      </Each>
-
-      <View style={{ ...box({ ...p().head, y: p().foot }), zIndex: 1 }}>
-        <Button
-          disabled={packing.packed().length === 0}
-          onPress={() => packing.closed.set(!packing.closed())}
-          style={{ height: 54, borderRadius: 27, alignItems: "center", justifyContent: "center", backgroundColor: packing.closed() ? SAND : SHELL, ...QUICK }}
-          activeStyle={{ scale: 0.98 }}
-          disabledStyle={{ opacity: 0.4 }}
-          focusVisibleStyle={FOCUS}
-        >
-          <Text style={{ ...LABEL, fontSize: 17, color: packing.closed() ? INK : "#ffffff" }}>{packing.closed() ? "Open it again" : "Close the case"}</Text>
-        </Button>
-      </View>
-    </View>
+    </Scroll>
   );
 }
 
