@@ -3919,6 +3919,7 @@ dependencies = [
  "block2",
  "crossbeam-channel",
  "env_filter",
+ "env_logger",
  "libc",
  "log",
  "nsh-base",
@@ -3937,6 +3938,7 @@ dependencies = [
  "objc2-quartz-core",
  "oxc_sourcemap",
  "pollster",
+ "rust-exports-native",
  "rustc-hash 2.1.3",
  "serde_json",
  "syn 2.0.119",
@@ -4375,6 +4377,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-jsx",
+ "rust-exports-native",
  "serde_json",
  "ts-lite",
 ]

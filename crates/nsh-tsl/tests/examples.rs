@@ -341,14 +341,30 @@ fn one() {
     let Ok(example) = std::env::var("NSH_EXAMPLE") else {
         return;
     };
+    let _ = env_logger::builder().is_test(true).try_init();
     std::thread::Builder::new()
         .stack_size(1 << 30)
         .spawn(move || {
             let path = format!("{}/../../examples/{example}", env!("CARGO_MANIFEST_DIR"))
                 .replace('\\', "/");
             let source = std::fs::read_to_string(&path).unwrap();
-            match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()], &desktop()) {
-                Ok(_) => println!("started"),
+            let mut sets = vec![nsh_base::registry()];
+            if example.starts_with("rust-exports/") {
+                sets.push(rust_exports_native::registry());
+            }
+            match nsh_tsl::App::start_with(&path, &source, &sets, &desktop()) {
+                Ok(mut app) => {
+                    let mut ops = Vec::new();
+                    app.take_ops(&mut ops);
+                    println!("started: {} ops", ops.len());
+                    for op in &ops {
+                        if let nsh_core::Op::CreateText { text, .. }
+                        | nsh_core::Op::SetText { text, .. } = op
+                        {
+                            println!("  text {text:?}");
+                        }
+                    }
+                }
                 Err(e) => {
                     for line in e.0.lines() {
                         let cut: String = line.chars().take(20000).collect();

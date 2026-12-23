@@ -4,22 +4,115 @@
 //! owns for one decode; [`JsRaw`] holds a slot's index.
 //!
 //! Temporary (`docs/nsh-integration.md`): functions, class instances and
-//! nodes do not survive JSON, so render-function props, callbacks and
-//! class-valued props are not decoded; a node is an object with `id` and
-//! `tag` (`ViewNode` as `JSON.stringify` writes it).
+//! nodes do not survive JSON. Class instances and functions cross as
+//! handles of a [`HandleTable`] (`{ "$instance": id, "$class": name }`,
+//! `{ "$callback": id }`) when the host has one; a node is an object with
+//! `id` and `tag` (`ViewNode` as `JSON.stringify` writes it).
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nsh_core::{
     JsonValue, NodeId, Style, StylePatch, StyleValue,
-    element::{CallbackHandle, ClassInstance, JsHost, JsKind, JsRaw, PropError},
+    element::{CallbackHandle, ClassInstance, JsCall, JsHost, JsKind, JsRaw, PropError},
 };
+
+/// The class instances and functions that crossed between Rust and
+/// TypeScript, by id (shared by the hosts of one app).
+#[derive(Default)]
+pub(crate) struct HandleTable {
+    last: u64,
+    /// The instances TypeScript objects stand for (kept until disposed:
+    /// ts-lite has no finalizers).
+    instances: HashMap<u64, Rc<dyn ClassInstance>>,
+    /// The ids of the instances, by their address (one object each).
+    instance_ids: HashMap<*const (), u64>,
+    /// The calls of TypeScript functions waiting for the next turn, by
+    /// key ([`TsCallback::key`]).
+    pub(crate) posted: Vec<(f64, JsCall)>,
+    /// The functions Rust let go (TypeScript forgets them), by key.
+    pub(crate) released: Vec<f64>,
+}
+
+/// A [`HandleTable`], shared.
+pub(crate) type Handles = Rc<RefCell<HandleTable>>;
+
+impl HandleTable {
+    fn next(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    /// The id of `instance` (a new one the first time).
+    fn instance_id(&mut self, instance: Rc<dyn ClassInstance>) -> u64 {
+        let key = Rc::as_ptr(&instance).cast::<()>();
+        if let Some(id) = self.instance_ids.get(&key) {
+            return *id;
+        }
+        let id = self.next();
+        self.instance_ids.insert(key, id);
+        self.instances.insert(id, instance);
+        id
+    }
+
+    /// Instance `id`.
+    pub(crate) fn instance(&self, id: u64) -> Option<Rc<dyn ClassInstance>> {
+        self.instances.get(&id).cloned()
+    }
+
+    /// Forgets instance `id` (`dispose()`; the caller disposes it, out of
+    /// the table's borrow: its drop may let go of functions).
+    pub(crate) fn forget(&mut self, id: u64) -> Option<Rc<dyn ClassInstance>> {
+        let instance = self.instances.remove(&id)?;
+        self.instance_ids
+            .remove(&Rc::as_ptr(&instance).cast::<()>());
+        Some(instance)
+    }
+}
+
+/// A TypeScript function Rust holds: its calls wait for the next turn
+/// ([`HandleTable::posted`]).
+struct TsCallback {
+    /// A function's id (`cb()` in the runtime), or minus a signal's (its
+    /// writer: [`JsHost::new_signal`]).
+    key: f64,
+    handles: std::rc::Weak<RefCell<HandleTable>>,
+}
+
+impl CallbackHandle for TsCallback {
+    fn call_now(&self, call: JsCall) {
+        // Temporary: no VM access inside a host call, so it waits too.
+        self.post(call);
+    }
+
+    fn post(&self, call: JsCall) {
+        if let Some(handles) = self.handles.upgrade() {
+            handles.borrow_mut().posted.push((self.key, call));
+        }
+    }
+}
+
+impl Drop for TsCallback {
+    fn drop(&mut self) {
+        if let Some(handles) = self.handles.upgrade()
+            && let Ok(mut handles) = handles.try_borrow_mut()
+        {
+            handles.released.push(self.key);
+        }
+    }
+}
 
 /// JSON values by slot.
 pub(crate) struct JsonHost {
     slots: RefCell<Vec<JsonValue>>,
     /// A call's: the root is the array of its arguments.
     call: bool,
+    /// The call's `this` (an instance's handle).
+    this: Option<JsonValue>,
+    /// Where instances and functions cross.
+    handles: Option<Handles>,
+    /// The callbacks made of `$callback` / `$writer` handles, by key, so
+    /// one handle is one callback.
+    callbacks: RefCell<HashMap<i64, Rc<dyn CallbackHandle>>>,
 }
 
 impl JsonHost {
@@ -28,15 +121,38 @@ impl JsonHost {
         Self {
             slots: RefCell::new(vec![root]),
             call: false,
+            this: None,
+            handles: None,
+            callbacks: RefCell::default(),
         }
     }
 
     /// A host for a call with arguments `args` (an array; [`JsHost::arg`]).
     pub(crate) fn for_call(args: JsonValue) -> Self {
         Self {
-            slots: RefCell::new(vec![args]),
             call: true,
+            ..Self::new(args)
         }
+    }
+
+    /// The host, with instances and functions crossing through `handles`.
+    pub(crate) fn with_handles(mut self, handles: &Handles) -> Self {
+        self.handles = Some(handles.clone());
+        self
+    }
+
+    /// The host, for a call whose `this` is `this`.
+    pub(crate) fn with_this(mut self, this: JsonValue) -> Self {
+        self.this = Some(this);
+        self
+    }
+
+    /// The id of the handle `v` is, of kind `key` (`$instance`).
+    fn handle(&self, v: JsRaw, key: &str) -> Option<u64> {
+        if v.0[1] == 1 {
+            return None;
+        }
+        self.with(v, |v| v.as_object()?.get(key)?.as_u64())
     }
 
     /// The root value.
@@ -106,6 +222,9 @@ impl JsHost for JsonHost {
         // Slots past the arena (`undefined()`) are `undefined`.
         if v.0[1] == 1 {
             return JsKind::Undefined;
+        }
+        if self.handle(v, "$callback").is_some() || self.handle(v, "$writer").is_some() {
+            return JsKind::Function;
         }
         self.with(v, |v| match v {
             JsonValue::Null => JsKind::Null,
@@ -201,12 +320,40 @@ impl JsHost for JsonHost {
         self.push(serde_json::json!({ "id": id }))
     }
 
-    fn instance(&self, _v: JsRaw) -> Option<Rc<dyn ClassInstance>> {
-        None
+    fn instance(&self, v: JsRaw) -> Option<Rc<dyn ClassInstance>> {
+        let id = self.handle(v, "$instance")?;
+        self.handles.as_ref()?.borrow().instance(id)
     }
 
-    fn callback(&self, _v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
-        None
+    fn callback(&self, v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
+        let key = match self.handle(v, "$callback") {
+            Some(id) => id as i64,
+            None => -(self.handle(v, "$writer")? as i64),
+        };
+        let handles = self.handles.as_ref()?;
+        let callback = self
+            .callbacks
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                Rc::new(TsCallback {
+                    key: key as f64,
+                    handles: Rc::downgrade(handles),
+                })
+            })
+            .clone();
+        Some(callback)
+    }
+
+    fn new_signal(&self, value: JsRaw) -> Result<(JsRaw, JsRaw), PropError> {
+        let Some(handles) = &self.handles else {
+            return Err(PropError("a reactive value cannot cross to JS here".into()));
+        };
+        let id = handles.borrow_mut().next();
+        let value = self.get(value);
+        let read = self.push(serde_json::json!({ "$signal": id, "value": value }));
+        let write = self.push(serde_json::json!({ "$writer": id }));
+        Ok((read, write))
     }
 
     fn free(&self, _v: JsRaw) {}
@@ -262,10 +409,15 @@ impl JsHost for JsonHost {
         Ok(self.push(v.clone()))
     }
 
-    fn wrap(&self, _instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
-        Err(PropError(
-            "class instances cannot cross to ts-lite yet".into(),
-        ))
+    fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
+        let Some(handles) = &self.handles else {
+            return Err(PropError(
+                "class instances cannot cross to ts-lite here".into(),
+            ));
+        };
+        let class = instance.def().name;
+        let id = handles.borrow_mut().instance_id(instance);
+        Ok(self.push(serde_json::json!({ "$instance": id, "$class": class })))
     }
 
     fn arg(&self, i: usize) -> JsRaw {
@@ -280,12 +432,13 @@ impl JsHost for JsonHost {
     }
 
     fn this(&self) -> JsRaw {
-        self.undefined()
+        match &self.this {
+            Some(this) => self.push(this.clone()),
+            None => self.undefined(),
+        }
     }
 
-    fn construct(&self, _instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
-        Err(PropError(
-            "class instances cannot cross to ts-lite yet".into(),
-        ))
+    fn construct(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
+        self.wrap(instance)
     }
 }

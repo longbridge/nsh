@@ -25,7 +25,7 @@ import {
   setHostListener,
 } from "native:nsh";
 // The declarations' types (the module imports this one's values back).
-import type { NativeComponentProps, NativeComponentSpec, PlatformInfo } from "nsh:decl.d.ts";
+import type { GpuViewProps, NativeComponentProps, NativeComponentSpec, PlatformInfo } from "nsh:decl.d.ts";
 import type {
   ImageProps,
   JSX,
@@ -329,20 +329,43 @@ export function nativeComponent<P extends object = {}, E extends object = {}>(
   name: string,
   spec: NativeComponentSpec<P, E>,
 ): (props: NativeComponentProps<P, E>) => JSX.Element {
+  const render = nativeRenderer("native", name, spec.props, spec.events);
+  return (props: NativeComponentProps<P, E>): JSX.Element => render(props);
+}
+
+/** The component of the GPU views the renderer a UI set registered as
+ * `name` draws: a native component's props and events, and children over
+ * what it draws. */
+export function gpuView<P extends object = {}, E extends object = {}>(
+  name: string,
+  spec: NativeComponentSpec<P, E>,
+): (props: GpuViewProps<P, E>) => JSX.Element {
+  const render = nativeRenderer("gpuview", name, spec.props, spec.events);
+  return (props: GpuViewProps<P, E>): JSX.Element => render(props);
+}
+
+/** Renders element `tag` of native component `name` from props (`gpuview`:
+ * with its children). */
+function nativeRenderer(
+  tag: string,
+  name: string,
+  props: readonly string[],
+  events: readonly string[] | undefined,
+): (props: any) => JSX.Element {
   const own: string[] = [];
-  for (const k of spec.props) own.push(k);
-  const events: string[] = [];
-  if (spec.events !== undefined) for (const k of spec.events) events.push(k);
+  for (const k of props) own.push(k);
+  const names: string[] = [];
+  if (events !== undefined) for (const k of events) names.push(k);
   const skip: Record<string, number> = { children: 1 };
   for (const k of own) skip[k] = 1;
-  for (const e of events) skip[handlerName(e)] = 1;
-  return (props: NativeComponentProps<P, E>): JSX.Element => {
-    const p: any = props;
-    const node = element("native");
+  for (const e of names) skip[handlerName(e)] = 1;
+  return (p: any): JSX.Element => {
+    const node = element(tag);
     prop(node, "component", name);
     spread(node, p, skip);
+    if (tag === "gpuview") insert(node, (): any => p.children);
     for (const key of own) bindProp(node, "$" + key, (): any => p[key]);
-    if (events.length > 0) {
+    if (names.length > 0) {
       prop(node, "onNativeEvent", (e: { name: string; data: any }): void => {
         const handler: any = p[handlerName(e.name)];
         if (typeof handler === "function") handler(e.data);

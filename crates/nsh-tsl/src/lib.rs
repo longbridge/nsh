@@ -67,7 +67,18 @@ struct Shared {
     reply_listener: Option<Root<ReplyListener>>,
     /// The last call number given (0: none waits).
     last_call: u32,
+    /// The class instances and functions crossing to Rust.
+    handles: json_host::Handles,
+    /// The UI sets' classes, by name.
+    classes: HashMap<String, &'static nsh_core::element::ClassDef>,
+    /// Calls TypeScript functions Rust holds: `(id, arguments as JSON)`
+    /// gives `{ ok }` / `{ error }`; `(id, "")` forgets the function. A
+    /// negative id is a signal's writer (minus its id).
+    callback_listener: Option<Root<CallbackListener>>,
 }
+
+/// See [`Shared::callback_listener`].
+type CallbackListener = TsFunc<(f64, String), String>;
 
 /// The function the runtime gives the answers of module functions' calls
 /// to: the call's number, whether it succeeded, and the value (or the
@@ -186,11 +197,15 @@ impl App {
         host: Option<Rc<dyn nsh_core::host_channel::HostBridge>>,
     ) -> Result<App, Error> {
         let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
         for set in ui_sets.iter().flat_map(nsh_core::element::Registry::sets) {
             for m in set.module_specs() {
                 for f in &m.functions {
                     functions.insert((m.name.to_owned(), f.name.to_owned()), f.call);
                 }
+            }
+            for c in set.class_specs() {
+                classes.insert(c.name.to_owned(), c.def);
             }
         }
         let shared = Rc::new(RefCell::new(Shared {
@@ -198,6 +213,7 @@ impl App {
             env: *env,
             host,
             functions,
+            classes,
             ..Shared::default()
         }));
         let mut vm = Vm::new();
@@ -274,11 +290,14 @@ impl App {
             desktop::call(&mut self.vm, &self.shared, what, id, json);
             return;
         }
+        self.dispatch(id, handler_key(kind), payload_json(kind, payload));
+    }
+
+    /// Gives the handler `name` of node `id` `payload` (JSON).
+    fn dispatch(&mut self, id: NodeId, name: &str, payload: String) {
         let Some(dispatcher) = self.shared.borrow_mut().dispatcher.take() else {
             return;
         };
-        let payload = payload_json(kind, payload);
-        let name = handler_key(kind);
         log::debug!("event {name} on {id}: {payload}");
         let result = dispatcher.call(&mut self.vm, (f64::from(id), name.to_owned(), payload));
         self.shared.borrow_mut().dispatcher = Some(dispatcher);
@@ -319,12 +338,40 @@ impl App {
     /// What the core tells JS: for now the answers of module functions'
     /// calls (their promises settle).
     pub fn deliver(&mut self, event: nsh_core::element::JsEvent) {
-        let nsh_core::element::JsEvent::Reply { call, result } = event else {
-            return;
+        use nsh_core::element::JsEvent;
+        let (call, result) = match event {
+            JsEvent::Reply { call, result } => (call, result),
+            JsEvent::Event(id, kind, payload) => {
+                self.dispatch_event(id, kind, &payload);
+                return;
+            }
+            // A Rust component's event: to its `onNativeEvent`.
+            JsEvent::Component { host, event } => {
+                let handles = self.shared.borrow().handles.clone();
+                let json_host =
+                    json_host::JsonHost::new(nsh_core::JsonValue::Null).with_handles(&handles);
+                let data = match event.data_js(&json_host) {
+                    Ok(v) => nsh_core::element::JsHost::to_json(&json_host, v.into_raw())
+                        .unwrap_or(nsh_core::JsonValue::Null),
+                    Err(e) => {
+                        log::warn!(target: "js", "event `{}`: {}", event.name(), e.0);
+                        return;
+                    }
+                };
+                let payload = serde_json::json!({ "name": event.name(), "data": data });
+                self.dispatch(host, "onNativeEvent", payload.to_string());
+                return;
+            }
+            other => {
+                log::debug!("not delivered on ts-lite yet: {other:?}");
+                return;
+            }
         };
         let (ok, json) = match result {
             Ok(value) => {
-                let host = json_host::JsonHost::new(nsh_core::JsonValue::Null);
+                let handles = self.shared.borrow().handles.clone();
+                let host =
+                    json_host::JsonHost::new(nsh_core::JsonValue::Null).with_handles(&handles);
                 match value.to_js_value(&host) {
                     Ok(v) => {
                         let raw = v.into_raw();
@@ -378,6 +425,83 @@ impl App {
         if let Err(e) = self.vm.run_microtasks() {
             log::error!(target: "js", "uncaught: {e}");
         }
+    }
+
+    /// Runs the calls of TypeScript functions Rust posted (and forgets
+    /// the functions it let go).
+    pub fn run_posted(&mut self) {
+        // Calls may post more; a bound keeps a loop of them from hanging.
+        for _ in 0..64 {
+            let handles = self.shared.borrow().handles.clone();
+            let (posted, released) = {
+                let mut h = handles.borrow_mut();
+                (
+                    std::mem::take(&mut h.posted),
+                    std::mem::take(&mut h.released),
+                )
+            };
+            if posted.is_empty() && released.is_empty() {
+                return;
+            }
+            let Some(listener) = self.shared.borrow_mut().callback_listener.take() else {
+                return;
+            };
+            for id in released {
+                if let Err(e) = listener.call(&mut self.vm, (id, String::new())) {
+                    log::error!(target: "js", "uncaught: {e}");
+                }
+            }
+            for (id, mut call) in posted {
+                let host =
+                    json_host::JsonHost::new(nsh_core::JsonValue::Null).with_handles(&handles);
+                let args = match call.args(&host) {
+                    Ok(args) => args
+                        .into_iter()
+                        .map(|a| {
+                            nsh_core::element::JsHost::to_json(&host, a.into_raw())
+                                .unwrap_or(nsh_core::JsonValue::Null)
+                        })
+                        .collect(),
+                    Err(e) => {
+                        log::error!(target: "js", "a callback's arguments: {}", e.0);
+                        continue;
+                    }
+                };
+                let args = nsh_core::JsonValue::Array(args).to_string();
+                let out = match listener.call(&mut self.vm, (id, args)) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        log::error!(target: "js", "uncaught: {e}");
+                        continue;
+                    }
+                };
+                if !call.wants_reply() {
+                    continue;
+                }
+                let out: nsh_core::JsonValue =
+                    serde_json::from_str(&out).unwrap_or(nsh_core::JsonValue::Null);
+                if let Some(error) = out.get("error") {
+                    let message = error.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                    call.reply(Err(message.to_owned().into()));
+                } else {
+                    let value = out.get("ok").cloned().unwrap_or(nsh_core::JsonValue::Null);
+                    let host = json_host::JsonHost::new(value).with_handles(&handles);
+                    call.reply(Ok(nsh_core::element::JsIn::new(&host, host.root())));
+                }
+            }
+            self.shared.borrow_mut().callback_listener = Some(listener);
+            if let Err(e) = self.vm.run_microtasks() {
+                log::error!(target: "js", "uncaught: {e}");
+            }
+        }
+    }
+
+    /// Whether calls of TypeScript functions are waiting
+    /// ([`App::run_posted`]).
+    pub fn has_posted(&self) -> bool {
+        let s = self.shared.borrow();
+        let h = s.handles.borrow();
+        !h.posted.is_empty() || !h.released.is_empty()
     }
 
     /// Collects garbage now.
@@ -490,7 +614,10 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         "setRustProp",
         move |id: f64, name: String, key: String, json: String| {
             let mut s = s.borrow_mut();
-            match s.specs.set_rust_prop(id as NodeId, &name, &key, &json) {
+            match s
+                .specs
+                .set_rust_prop(id as NodeId, &name, &key, &json, &s.handles)
+            {
                 Ok(Some(op)) => s.ops.push(op),
                 Ok(None) => {}
                 Err(e) => s.warn(e),
@@ -582,6 +709,91 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
             s.borrow_mut().reply_listener = Some(Root::new(cx, &f));
         },
     );
+    // A UI set's class's member: `kind` is `new`, `method`, `get`, `set`
+    // or `static`, `this` the instance's id (0: none), `args` a JSON array;
+    // answered as `moduleCall` is.
+    let s = shared.clone();
+    let module = module.func(
+        "classCall",
+        move |class: String,
+              name: String,
+              kind: String,
+              this: f64,
+              args: String,
+              wait: bool|
+              -> String {
+            use nsh_core::element::{MemberCall, MemberKind, RustCall, RustOp};
+            let kind = match kind.as_str() {
+                "new" => MemberKind::Constructor,
+                "get" => MemberKind::Getter,
+                "set" => MemberKind::Setter,
+                "static" => MemberKind::Static,
+                _ => MemberKind::Method,
+            };
+            let def = s.borrow().classes.get(&class).copied();
+            let member = def.and_then(|d| {
+                d.members
+                    .iter()
+                    .find(|m| m.kind == kind && (kind == MemberKind::Constructor || m.name == name))
+            });
+            let Some(member) = member else {
+                let thrown = nsh_core::element::Thrown::Type(format!(
+                    "{class}.{name} is not a member of the UI sets' classes"
+                ));
+                return format!("{{\"error\":{}}}", thrown_json(&thrown));
+            };
+            let handles = s.borrow().handles.clone();
+            let args = serde_json::from_str(&args).unwrap_or(nsh_core::JsonValue::Null);
+            let mut host = json_host::JsonHost::for_call(args).with_handles(&handles);
+            if this > 0.0 {
+                host = host.with_this(serde_json::json!({ "$instance": this as u64 }));
+            }
+            let start = match member.call {
+                MemberCall::Sync(f) => {
+                    return match f(&host) {
+                        Ok(raw) => {
+                            let v = nsh_core::element::JsHost::to_json(&host, raw)
+                                .unwrap_or(nsh_core::JsonValue::Null);
+                            serde_json::json!({ "ok": v }).to_string()
+                        }
+                        Err(thrown) => format!("{{\"error\":{}}}", thrown_json(&thrown)),
+                    };
+                }
+                MemberCall::Async(start) | MemberCall::Start(start) => start(&host),
+            };
+            match start {
+                Ok(start) => {
+                    let mut s = s.borrow_mut();
+                    let call = if wait {
+                        s.last_call = s.last_call.wrapping_add(1).max(1);
+                        s.last_call
+                    } else {
+                        0
+                    };
+                    s.ops.push(Op::Rust(RustOp {
+                        call,
+                        run: RustCall::Task(start),
+                    }));
+                    format!("{{\"call\":{call}}}")
+                }
+                Err(thrown) => format!("{{\"error\":{}}}", thrown_json(&thrown)),
+            }
+        },
+    );
+    // Disposes instance `id`: "" or why not.
+    let s = shared.clone();
+    let module = module.func("classDispose", move |id: f64| -> String {
+        let handles = s.borrow().handles.clone();
+        let instance = handles.borrow_mut().forget(id as u64);
+        instance.and_then(|i| i.dispose().err()).unwrap_or_default()
+    });
+    let s = shared.clone();
+    let module = module.func(
+        "setCallbackListener",
+        move |cx: &mut ts_lite::HostCx, f: CallbackListener| {
+            s.borrow_mut().callback_listener = Some(Root::new(cx, &f));
+        },
+    );
     let s = shared.clone();
     let module = module.func("hostAvailable", move || {
         s.borrow().host.as_ref().is_some_and(|h| h.available())
@@ -662,6 +874,15 @@ fn platform_json(env: &Environment) -> String {
 
 /// The op setting prop `name` of element `id` to `value`.
 fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: Json) {
+    // A registered native component's own props (`$name`), as JSON.
+    // Temporary: animated values are not bound.
+    if let Some(key) = name.strip_prefix('$') {
+        s.ops.push(Op::SetProp {
+            id,
+            prop: Prop::ComponentProp(key.into(), Some(value.0)),
+        });
+        return;
+    }
     if name == "style" {
         let mut style = Box::<Style>::default();
         let mut patch = StylePatch::default();

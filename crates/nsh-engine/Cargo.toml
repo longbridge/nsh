@@ -100,6 +100,9 @@ nsh-js = { workspace = true, features = ["websocket"] }
 # The language data an app ships (`locale_and_font_scale_follow_the_environment`).
 nsh-i18n.workspace = true
 crossbeam-channel.workspace = true
+env_logger.workspace = true
+# The app crate of `examples/rust-exports`, for `tests/tsl.rs`.
+rust-exports-native = { path = "../../examples/rust-exports/native" }
 # A WebSocket server for `tests/engine/websocket.rs`.
 tokio-tungstenite.workspace = true
 

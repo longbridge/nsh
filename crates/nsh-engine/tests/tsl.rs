@@ -17,20 +17,21 @@ impl MountSink for ChannelSink {
 }
 
 fn start() -> (Engine, Receiver<MountBatch>) {
+    start_with(config("counter/App.tsx"))
+}
+
+fn start_with(config: EngineConfig) -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     (
-        Engine::start(config(), || ApproxTextEngine, ChannelSink(tx)).unwrap(),
+        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
         rx,
     )
 }
 
-/// The counter example's entry module.
-fn config() -> EngineConfig {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/counter/App.tsx"
-    )
-    .replace('\\', "/");
+/// The config running example `example`'s entry module.
+fn config(example: &str) -> EngineConfig {
+    let path =
+        format!("{}/../../examples/{example}", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
     let source = std::fs::read_to_string(&path).unwrap();
     EngineConfig {
         app: nsh_engine::App::Js(Bundle::ts_lite(path, source)),
@@ -78,7 +79,7 @@ fn texts(batch: &MountBatch) -> Vec<String> {
 fn tap_after_idle_gc_updates_the_ui() {
     let (engine, rx) = start();
     let first = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(20))
         .expect("first frame");
     assert!(texts(&first).contains(&"0".to_owned()));
     let buttons: Vec<_> = first
@@ -104,4 +105,57 @@ fn tap_after_idle_gc_updates_the_ui() {
     let texts = texts(&batch);
     assert!(texts.contains(&"1".to_owned()), "{texts:?}");
     assert!(texts.contains(&"• 1".to_owned()), "{texts:?}");
+}
+
+/// The presses of `batch`'s elements, in order.
+fn presses(batch: &MountBatch) -> Vec<nsh_core::NodeId> {
+    batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Texts and presses of the batches until `want` shows (or a timeout).
+fn wait_for(rx: &Receiver<MountBatch>, want: &str) -> (Vec<String>, Vec<nsh_core::NodeId>) {
+    let mut seen = Vec::new();
+    let mut pressed = Vec::new();
+    // (Long: a debug build compiles the app first.)
+    while let Ok(batch) = rx.recv_timeout(Duration::from_secs(20)) {
+        seen.extend(texts(&batch));
+        pressed.extend(presses(&batch));
+        if seen.iter().any(|t| t == want) {
+            break;
+        }
+    }
+    (seen, pressed)
+}
+
+/// The rust-exports example: its app crate's module (a value at once, a
+/// promise awaited at the top level, a Rust signal read as an accessor),
+/// class (members, a callback Rust posts to) and component.
+#[test]
+fn rust_exports_module_class_and_callbacks() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let mut config = config("rust-exports/App.tsx");
+    config.ui_sets = vec![nsh_base::registry(), rust_exports_native::registry()];
+    let (engine, rx) = start_with(config);
+    let (shown, buttons) = wait_for(&rx, "Copies so far: 0");
+    assert!(shown.contains(&"Copies so far: 0".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"Savings: $120.00".to_owned()), "{shown:?}");
+    // Copy statement, Fetch rate, Deposit $25, ...
+    engine
+        .control()
+        .dispatch_event(buttons[2], EventKind::Press, nsh_core::EventPayload::None);
+    let (seen, _) = wait_for(&rx, "Heard: 145");
+    assert!(seen.contains(&"Savings: $145.00".to_owned()), "{seen:?}");
+    assert!(seen.contains(&"Heard: 145".to_owned()), "{seen:?}");
+    engine
+        .control()
+        .dispatch_event(buttons[0], EventKind::Press, nsh_core::EventPayload::None);
+    let (seen, _) = wait_for(&rx, "Copies so far: 1");
+    assert!(seen.contains(&"Copies so far: 1".to_owned()), "{seen:?}");
 }

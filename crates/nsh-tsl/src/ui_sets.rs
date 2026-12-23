@@ -75,6 +75,7 @@ impl Specs {
         name: &str,
         key: &str,
         value: &str,
+        handles: &crate::json_host::Handles,
     ) -> Result<Option<Op>, String> {
         let Some(spec) = self.by_name.get(name) else {
             return Err(format!("no component `{name}`"));
@@ -90,7 +91,7 @@ impl Specs {
         } else {
             let value: serde_json::Value =
                 serde_json::from_str(value).map_err(|e| format!("{}.{key}: {e}", spec.export))?;
-            let host = JsonHost::new(value);
+            let host = JsonHost::new(value).with_handles(handles);
             let decoded = catch_unwind(AssertUnwindSafe(|| {
                 nsh_core::element::__decoding_props_of(id, || decode(JsIn::new(&host, host.root())))
             }))
@@ -221,7 +222,7 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
         .collect();
     let mut out = String::from(
         "// Made by nsh-tsl from the set's registry.\n\
-         import { rustComponent, hostComponent, rustAsync, rustOp, rustSync } from \"nsh:components\";\n",
+         import { rustComponent, hostComponent, rustAsync, rustOp, rustSync, takeWrapped, adopt, registerClass, classNew, classSync, classAsync, classFree, cb } from \"nsh:components\";\n",
     );
     // What `INPUT` and the components need of `nsh:types`, and what the
     // declarations import of it.
@@ -414,6 +415,15 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
         }
         body.push_str("};\n");
     }
+    for c in set.class_specs() {
+        // An `interface` class's type is its declaration's; its objects
+        // are of a class of another name.
+        if c.def.interface {
+            class_ts(&mut body, &c, &format!("{}$Impl", c.name), false);
+        } else if done.insert(c.name.to_owned()) {
+            class_ts(&mut body, &c, c.name, true);
+        }
+    }
     let core_types: Vec<_> = core_types.into_iter().collect();
     let _ = writeln!(
         out,
@@ -447,10 +457,7 @@ fn function_ts(module: &str, f: &nsh_core::element::FunctionSpec) -> (String, St
         .map(|(i, (_, ts, optional))| format!("p{i}{}: {ts}", if *optional { "?" } else { "" }))
         .collect::<Vec<_>>()
         .join(", ");
-    let args = (0..f.params.len())
-        .map(|i| format!("p{i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let args = arguments(&f.params);
     let value = f.returns.clone().unwrap_or_else(|| "void".to_owned());
     let name = f.name;
     if f.promises() {
@@ -464,6 +471,129 @@ fn function_ts(module: &str, f: &nsh_core::element::FunctionSpec) -> (String, St
         _ => format!("rustOp({module:?}, {name:?}, [{args}])"),
     };
     (params, value, call)
+}
+
+/// The arguments of a call with `params` (`p0, cb(p1)`): functions as
+/// handles ([`is_function_type`]).
+fn arguments(params: &[(&'static str, String, bool)]) -> String {
+    params
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ts, _))| {
+            if is_function_type(ts) {
+                format!("cb(p{i})")
+            } else {
+                format!("p{i}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether TypeScript type `ts` is a function type (or one or `null`):
+/// `(balance: number) => void`, `((e: E) => void) | null`. Temporary:
+/// functions inside objects and arrays do not cross.
+fn is_function_type(ts: &str) -> bool {
+    ts.starts_with('(') && ts.contains("=>")
+}
+
+/// Class `c` in TypeScript, as class `name` (exported or not): its object
+/// holds the instance's id and its members call `nsh:components`'
+/// `classSync` / `classAsync` (`registerClass` makes objects of the ids
+/// results bring).
+fn class_ts(out: &mut String, c: &nsh_core::element::ClassSpec, name: &str, export: bool) {
+    use nsh_core::element::MemberKind;
+    let class = c.name;
+    let _ = writeln!(
+        out,
+        "{}class {name} {{\n  readonly $instance: number;",
+        if export { "export " } else { "" }
+    );
+    let params_of = |m: &nsh_core::element::MemberSpec| -> (String, String) {
+        if !m.overloads.is_empty() {
+            return ("...args: any[]".to_owned(), "args".to_owned());
+        }
+        let params = m
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, (_, ts, optional))| format!("p{i}{}: {ts}", if *optional { "?" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (params, format!("[{}]", arguments(&m.params)))
+    };
+    let ctor = c.members.iter().find(|m| m.kind == MemberKind::Constructor);
+    let ctor_params = match ctor {
+        Some(m) => {
+            let (params, args) = params_of(m);
+            let _ = writeln!(
+                out,
+                "  constructor({params}) {{\n    const w = takeWrapped();\n    this.$instance = w !== 0 ? w : classNew({class:?}, {args});\n    adopt(this.$instance, this);\n  }}"
+            );
+            if m.overloads.is_empty() {
+                m.params.len()
+            } else {
+                0
+            }
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  constructor() {{\n    const w = takeWrapped();\n    if (w === 0) throw new TypeError({:?});\n    this.$instance = w;\n  }}",
+                format!("{class} has no constructor")
+            );
+            0
+        }
+    };
+    for m in &c.members {
+        let (params, args) = params_of(m);
+        let value = if m.overloads.is_empty() {
+            m.returns.clone().unwrap_or_else(|| "void".to_owned())
+        } else {
+            "any".to_owned()
+        };
+        let (kind, this) = match m.kind {
+            MemberKind::Constructor => continue,
+            MemberKind::Method => ("method", "this.$instance"),
+            MemberKind::Getter => ("get", "this.$instance"),
+            MemberKind::Setter => ("set", "this.$instance"),
+            MemberKind::Static => ("static", "0"),
+        };
+        let member = m.name;
+        let call = if m.is_async {
+            format!("classAsync<{value}>({class:?}, {member:?}, {kind:?}, {this}, {args})")
+        } else {
+            format!("classSync<{value}>({class:?}, {member:?}, {kind:?}, {this}, {args})")
+        };
+        let returns = if m.is_async {
+            format!("Promise<{value}>")
+        } else {
+            value
+        };
+        let _ = match m.kind {
+            MemberKind::Getter => writeln!(
+                out,
+                "  get {member}(): {returns} {{\n    return {call};\n  }}"
+            ),
+            MemberKind::Setter => writeln!(out, "  set {member}({params}) {{\n    {call};\n  }}"),
+            MemberKind::Static => writeln!(
+                out,
+                "  static {member}({params}): {returns} {{\n    return {call};\n  }}"
+            ),
+            _ => writeln!(
+                out,
+                "  {member}({params}): {returns} {{\n    return {call};\n  }}"
+            ),
+        };
+    }
+    out.push_str(
+        "  dispose(): void {\n    classFree(this.$instance);\n  }\n  [Symbol.dispose](): void {\n    this.dispose();\n  }\n}\n",
+    );
+    let fill = vec!["undefined!"; ctor_params].join(", ");
+    let _ = writeln!(
+        out,
+        "registerClass({class:?}, (id: number): object => new {name}({fill}));"
+    );
 }
 
 /// The type `dts` declares `export declare const name` of, comments left

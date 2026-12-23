@@ -3,9 +3,9 @@
 // spec; filled slots are holders inside it (`componentSlot`), its value
 // props are decoded in Rust by the spec (`setRustProp`), its events come
 // as `onNativeEvent` on the host.
-import { componentSpec, setRustProp, setListened, insertNode, moduleCall, setReplyListener } from "native:nsh";
+import { classCall, classDispose, componentSpec, setRustProp, setListened, insertNode, moduleCall, setCallbackListener, setReplyListener } from "native:nsh";
 import { ViewNode, element, insert, prop, spread } from "nsh:rt";
-import { renderEffect, untracked } from "nsh-reactive";
+import { Cell, renderEffect, track, untracked, write } from "nsh-reactive";
 
 const specs: Map<string, any> = new Map<string, any>();
 
@@ -100,9 +100,10 @@ export function hostComponent<P>(tag: string, children: boolean): (props: P) => 
   };
 }
 
-// ----- module functions of UI sets (`AlertDialog.show`, `TextView.parse`) -----
-// Arguments and results cross as JSON: functions, class instances and nodes
-// do not (docs/nsh-integration.md in the ts-lite repository).
+// ----- module functions and classes of UI sets (`AlertDialog.show`, `Account`) -----
+// Arguments and results cross as JSON; class instances as `{ $instance, $class }`
+// and functions as `{ $callback }` handles (docs/nsh-integration.md in the
+// ts-lite repository). Nodes do not cross.
 
 /** The error a module function threw (`{ class, message, fields }`). */
 function thrownError(t: any): Error {
@@ -114,6 +115,112 @@ function thrownError(t: any): Error {
   return e;
 }
 
+/** The id the next `new` of a class wraps (0: it makes an instance). */
+let wrapping = 0;
+
+/** The id a class's constructor wraps, if a result made it (0: none). */
+export function takeWrapped(): number {
+  const w = wrapping;
+  wrapping = 0;
+  return w;
+}
+
+/** The objects of the classes, by name: made for an instance's id. */
+const makers: Map<string, (id: number) => object> = new Map();
+/** The objects of the instances, by id: one object each. */
+const objects: Map<number, object> = new Map();
+
+/** Registers class `name`: `make` makes an object for an id. */
+export function registerClass(name: string, make: (id: number) => object): void {
+  makers.set(name, (id: number): object => {
+    wrapping = id;
+    const o = make(id);
+    wrapping = 0;
+    return o;
+  });
+}
+
+/** Keeps `o` as the object of instance `id`. */
+export function adopt(id: number, o: object): void {
+  objects.set(id, o);
+}
+
+/** A result's value: instances' handles made objects. */
+function revive(v: any): any {
+  if (typeof v !== "object" || v === null) return v;
+  if (Array.isArray(v)) {
+    const out: any[] = [];
+    const n: number = v.length;
+    for (let i = 0; i < n; i++) out.push(revive(v[i]));
+    return out;
+  }
+  const sid: any = v.$signal;
+  if (typeof sid === "number") {
+    // A signal Rust writes (an `Accessor<T>`): its reader.
+    const cell = new Cell<any>(revive(v.value), null, true);
+    cells.set(sid, cell);
+    return (): any => {
+      track(cell);
+      return cell.value;
+    };
+  }
+  const id: any = v.$instance;
+  if (typeof id === "number") {
+    const known = objects.get(id);
+    if (known !== undefined) return known;
+    const make = makers.get(String(v.$class));
+    if (make === undefined) return v;
+    const o = make(id);
+    objects.set(id, o);
+    return o;
+  }
+  for (const k in v) v[k] = revive(v[k]);
+  return v;
+}
+
+/** The signals Rust writes, by id. */
+const cells: Map<number, Cell<any>> = new Map();
+
+/** The functions Rust holds, by id. */
+const callbacks: Map<number, (...args: any[]) => unknown> = new Map();
+let lastCallback = 0;
+
+/** Function `f` as an argument: a handle Rust calls it by. */
+export function cb(f: ((...args: any[]) => unknown) | null | undefined): unknown {
+  if (f === null || f === undefined) return f;
+  lastCallback++;
+  callbacks.set(lastCallback, f);
+  return { $callback: lastCallback };
+}
+
+setCallbackListener((id: number, json: string): string => {
+  if (id < 0) {
+    // A signal's writer.
+    const cell = cells.get(-id);
+    if (json === "") {
+      cells.delete(-id);
+      return "";
+    }
+    if (cell === undefined) return JSON.stringify({ ok: false });
+    const args: any[] = revive(JSON.parse(json));
+    write(cell, args[0]);
+    return JSON.stringify({ ok: true });
+  }
+  if (json === "") {
+    callbacks.delete(id);
+    return "";
+  }
+  const f = callbacks.get(id);
+  if (f === undefined) return JSON.stringify({ error: { message: "the function was let go" } });
+  try {
+    const args: any[] = revive(JSON.parse(json));
+    const r: unknown = f(...args);
+    return JSON.stringify({ ok: r === undefined ? null : r });
+  } catch (e) {
+    return JSON.stringify({ error: { message: e instanceof Error ? e.message : String(e) } });
+  }
+});
+
 /** The calls waiting for the core's answers, by number. */
 const replies: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }> = new Map();
 
@@ -122,9 +229,27 @@ setReplyListener((call: number, ok: boolean, json: string): void => {
   if (r === undefined) return;
   replies.delete(call);
   const v: any = JSON.parse(json);
-  if (ok) r.resolve(v);
+  if (ok) r.resolve(revive(v));
   else r.reject(thrownError(v));
 });
+
+/** A call's answer (`{ ok }`, `{ error }`, `{ call }`) as its value. */
+function sync(out: any): any {
+  if (out.error !== undefined) throw thrownError(out.error);
+  return revive(out.ok);
+}
+
+/** A call's answer as a promise of the core's answer. */
+function later<R>(run: () => any): Promise<R> {
+  return new Promise<R>((resolve: (v: R) => void, reject: (e: Error) => void): void => {
+    const out: any = run();
+    if (out.error !== undefined) {
+      reject(thrownError(out.error));
+      return;
+    }
+    replies.set(out.call, { resolve: (v: any): void => resolve(v), reject });
+  });
+}
 
 function call(module: string, name: string, args: unknown[], wait: boolean): any {
   return JSON.parse(moduleCall(module, name, JSON.stringify(args), wait));
@@ -132,9 +257,7 @@ function call(module: string, name: string, args: unknown[], wait: boolean): any
 
 /** A module function run in the call: its value, or what it throws. */
 export function rustSync<R>(module: string, name: string, args: unknown[]): R {
-  const out: any = call(module, name, args, false);
-  if (out.error !== undefined) throw thrownError(out.error);
-  return out.ok;
+  return sync(call(module, name, args, false));
 }
 
 /** A module function the core runs, whose answer nothing waits for. */
@@ -145,12 +268,33 @@ export function rustOp(module: string, name: string, args: unknown[]): void {
 
 /** A module function the core runs: a promise of its answer. */
 export function rustAsync<R>(module: string, name: string, args: unknown[]): Promise<R> {
-  return new Promise<R>((resolve: (v: R) => void, reject: (e: Error) => void): void => {
-    const out: any = call(module, name, args, true);
-    if (out.error !== undefined) {
-      reject(thrownError(out.error));
-      return;
-    }
-    replies.set(out.call, { resolve: (v: any): void => resolve(v), reject });
-  });
+  return later<R>((): any => call(module, name, args, true));
+}
+
+function member(cls: string, name: string, kind: string, self: number, args: unknown[], wait: boolean): any {
+  return JSON.parse(classCall(cls, name, kind, self, JSON.stringify(args), wait));
+}
+
+/** A new instance of class `cls`: its id. */
+export function classNew(cls: string, args: unknown[]): number {
+  const out: any = member(cls, "", "new", 0, args, false);
+  if (out.error !== undefined) throw thrownError(out.error);
+  return out.ok.$instance;
+}
+
+/** A class's member (`kind`: `method`, `get`, `set`, `static`) run in the call. */
+export function classSync<R>(cls: string, name: string, kind: string, self: number, args: unknown[]): R {
+  return sync(member(cls, name, kind, self, args, false));
+}
+
+/** A class's `async` member: a promise of the core's answer. */
+export function classAsync<R>(cls: string, name: string, kind: string, self: number, args: unknown[]): Promise<R> {
+  return later<R>((): any => member(cls, name, kind, self, args, true));
+}
+
+/** Frees instance `id` (`dispose()`). */
+export function classFree(id: number): void {
+  objects.delete(id);
+  const why = classDispose(id);
+  if (why !== "") throw new TypeError(why);
 }

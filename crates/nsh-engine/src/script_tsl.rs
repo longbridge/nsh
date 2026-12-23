@@ -107,10 +107,12 @@ impl Script {
         self.app.borrow_mut().take_ops(out);
     }
 
-    pub(crate) fn run_posted(&self) {}
+    pub(crate) fn run_posted(&self) {
+        self.app.borrow_mut().run_posted();
+    }
 
     pub(crate) fn has_posted(&self) -> bool {
-        false
+        self.app.borrow().has_posted()
     }
 
     pub(crate) fn has_pending_ops(&self) -> bool {
