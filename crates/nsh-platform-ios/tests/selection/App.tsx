@@ -30,7 +30,7 @@ function App() {
             <View style={{ height: 314 }} />
           </Scroll>
         </View>
-        <View style={{ height: 600 }} />
+        <View testID="empty" style={{ height: 600 }} />
       </Scroll>
       <Text>{`Selection: ${selected()}`}</Text>
       <Text>{`Toolbar: ${toolbar()}`}</Text>
@@ -38,7 +38,6 @@ function App() {
         <Text style={{ userSelect: "text" }}>Copy this sentence</Text>
       </View>
       <Input testID="paste" style={{ height: 44, width: 240 }} />
-      <View testID="empty" style={{ flex: 1 }} />
       <If when={anchor()}>
         <Overlay
           anchor={anchor()!}
