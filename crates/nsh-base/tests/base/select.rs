@@ -2442,6 +2442,7 @@ struct PopupWidthProps {
     margin: f32,
     custom_render: bool,
     renders: Option<u32>,
+    placement: Option<Placement>,
 }
 
 #[component]
@@ -2463,6 +2464,9 @@ fn PopupWidthSelect(props: PopupWidthProps) -> impl IntoElement {
     }
     if let Some(cover) = props.cover {
         el = el.cover(cover);
+    }
+    if let Some(placement) = props.placement {
+        el = el.placement(placement);
     }
     if let Some(class) = props.popup_class.clone() {
         el = el.popup_class(SharedString::from(class));
@@ -2577,6 +2581,7 @@ fn popup_width_props(items: Vec<SelectItem>, trigger_width: f32) -> PopupWidthPr
         margin: 0.0,
         custom_render: false,
         renders: None,
+        placement: None,
     }
 }
 
@@ -2797,6 +2802,45 @@ fn desktop_popup_respects_explicit_width_constraints_and_viewport_room() {
         "role:option[Short]",
     );
     assert_eq!(as_trigger.size.width, px(60.0), "`w-0`: {as_trigger:?}");
+}
+
+#[test]
+fn desktop_popup_keeps_the_triggers_width_as_a_floor() {
+    let viewport = Size::new(px(390.0), px(600.0));
+    let items = vec![SelectItem::new("short", "Short")];
+    // An app's own floor (shadcn/ui's `min-w-32`) under the trigger's.
+    let (_, popup, _) = start_popup_width(
+        PopupWidthProps {
+            popup_class: Some("min-w-[80px] p-1 border".into()),
+            ..popup_width_props(items.clone(), 240.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(popup.size.width, px(240.0), "a lower `min-w`: {popup:?}");
+    // Narrower where the app says so.
+    let (_, popup, _) = start_popup_width(
+        PopupWidthProps {
+            popup_class: Some("min-w-0 w-[120px]".into()),
+            ..popup_width_props(items.clone(), 240.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(popup.size.width, px(120.0), "`min-w-0`: {popup:?}");
+    // Beside a trigger that leaves no room there it goes over the trigger.
+    let (_, popup, _) = start_popup_width(
+        PopupWidthProps {
+            placement: Some(Placement::Right),
+            ..popup_width_props(items, 340.0)
+        },
+        Os::Windows,
+        viewport,
+        "role:option[Short]",
+    );
+    assert_eq!(popup.size.width, px(340.0), "no room beside it: {popup:?}");
 }
 
 #[test]

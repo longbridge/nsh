@@ -1787,7 +1787,15 @@ fn DynamicComboboxWidthHarness() -> impl IntoElement {
             .default_open(true)
             .accessibility_label("Model")
             .w(px(80.0))
-            .h(px(30.0)),
+            .h(px(30.0))
+            .popup_class("p-1 border")
+            .empty(text(
+                "No model of this name was found in the whole catalog of models",
+            ))
+            .footer_class("mx-1")
+            .footer(text(
+                "A footer longer than the widest of the titles in the list above",
+            )),
     )
 }
 
@@ -1837,6 +1845,19 @@ fn filtering_keeps_the_popup_width_and_replacing_items_resizes_it() {
     assert!(
         wide > px(150.0),
         "initial combobox popup expands for wide item: {wide:?}"
+    );
+    // The footer's text is longer than the title and wraps in the popup.
+    let footer = app
+        .screen()
+        .layout("text:A footer longer than the widest of the titles in the list above")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        footer.size.width > wide - px(30.0)
+            && footer.size.width < wide
+            && footer.size.height > px(30.0),
+        "the footer wraps in the popup's width: {footer:?} in {wide:?}"
     );
 
     // Filtering down to "Zig", then to nothing: the popup does not jump

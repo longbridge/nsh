@@ -1249,13 +1249,19 @@ pub(crate) fn present(
         parts.cover,
         frame,
         presence,
-        Rc::new(move |sheet| content(lb, sheet, parts, hooks.clone())),
+        Rc::new(move |sheet| content(lb, width, sheet, parts, hooks.clone())),
     )
 }
 
 /// What the popup or sheet holds: the search field, the rows, the `empty`
-/// slot while no item shows, and the footer.
-fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyElement> {
+/// slot while no item shows, and the footer. `width` is the trigger's.
+fn content(
+    lb: Listbox,
+    width: Signal<Option<Points>>,
+    sheet: bool,
+    parts: Parts,
+    hooks: Hooks,
+) -> Vec<AnyElement> {
     let query_changed = hooks.query_changed.clone();
     let field = parts.search;
     let search = when(
@@ -1333,11 +1339,26 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         .app_class(parts.list_class)
         .inline_style(parts.list_style)
         .child(rows);
+    // A popup fits its items, not what else it holds: what `empty` and the
+    // footer say often follows the query (`Create "…"`), and the popup would
+    // change its width under the user's typing. They are as wide as the
+    // popup's inside, which a margin as wide takes back from what they ask
+    // of it.
+    let fitted = !is_terminal() && !sheet;
+    let inside = signal(None::<Points>);
+    let given = move || inside.get().or(width.get()).unwrap_or_default();
     // While a search is under way no item showing is no answer yet, not
     // no match.
     let empty = when(
         move || lb.shown.with(|s| s.rows.is_empty()) && !parts.loading.get(),
-        move || parts.empty.place(|e| e),
+        move || {
+            parts.empty.place(move |e| match fitted {
+                true => e
+                    .w(move || Length::from(given()))
+                    .me(move || Length::from(-given())),
+                false => e,
+            })
+        },
     );
     // A terminal draws a rule under the field, as `Command` does: its
     // border is no Cell there, and the query would run into the first row.
@@ -1345,7 +1366,7 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         move || field.is_some() && lb.searchable.get() && crate::terminal::is_terminal(),
         crate::terminal::rule_line,
     );
-    let sizer = (!is_terminal() && !sheet).then(|| sizer(lb, parts));
+    let sizer = fitted.then(|| sizer(lb, width, inside, parts));
     let mut content = vec![
         search.into_element(),
         rule.into_element(),
@@ -1363,7 +1384,14 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
                     .child(footer.content.place(|c| c))
             },
         );
-        content.push(part.into_element());
+        content.push(match fitted {
+            true => view()
+                .w(move || Length::from(given()))
+                .me(move || Length::from(-given()))
+                .child(part)
+                .into_element(),
+            false => part.into_element(),
+        });
     }
     content
 }
@@ -1429,7 +1457,18 @@ fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
 /// item with the widest title and the header with the widest are. Of all
 /// the items rather than the ones the query leaves: the list keeps its
 /// width while the user types, as it does while they scroll.
-fn sizer(lb: Listbox, parts: Parts) -> AnyElement {
+///
+/// It is at least as wide as the trigger (`width`) too. The popup has that
+/// as its minimum already, unless the app's style sets another (`min-w-32`,
+/// meant as one more floor): then this makes up for it, inside the popup's
+/// padding and border. `inside` is told how wide the popup's inside is.
+fn sizer(
+    lb: Listbox,
+    width: Signal<Option<Points>>,
+    inside: Signal<Option<Points>>,
+    parts: Parts,
+) -> AnyElement {
+    let floor = signal(Points::ZERO);
     let entry = computed(move || {
         lb.items.with(|items| {
             let at = widest(items.iter().map(|i| &*i.title).enumerate())?;
@@ -1456,6 +1495,16 @@ fn sizer(lb: Listbox, parts: Parts) -> AnyElement {
         .pointer_events(PointerEvents::None)
         .accessible(false)
         .accessibility_elements_hidden(true)
+        .self_stretch()
+        .on_layout(move |frame: &Bounds<Points>| {
+            inside.set(Some(frame.size.width));
+            let sides = frame.origin.x * 2.0;
+            let trigger = width.get_untracked().unwrap_or_default();
+            if frame.size.width + sides + px(0.5) < trigger {
+                floor.set(trigger - sides);
+            }
+        })
+        .child(view().w(move || Length::from(floor.get())))
         .child(
             view()
                 .flex_shrink(0.0)

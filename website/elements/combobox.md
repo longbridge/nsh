@@ -11,9 +11,10 @@ A combobox chooses values from a list of items, one or, with `multiple`, several
 a channel, the languages of a document. Its trigger is an input: typing opens the list and filters it, as shadcn/ui's
 combobox does. It is [Select](./select.md)'s sibling and shares its list, presented as each device expects:
 
-- On the desktops and in desktop browsers, a popup under the field, at least as wide as the field and as wide as its
-  widest item, up to the room beside it, and as tall as its rows up to that room. It keeps its width while the user
-  types. A width in `popupClass` / `popupStyle` sets another: `max-w-*` caps it, `w-0` keeps it as wide as the field.
+- On the desktops and in desktop browsers, a popup under the field, at least as wide as the field and as wide as the
+  item with the longest title, up to the room beside it, and as tall as its rows up to that room. It keeps its width
+  while the user types. A width in `popupClass` / `popupStyle` changes it: `max-w-*` caps how far it grows past the
+  field, `w-0` keeps it as wide as the field, and `min-w-0` with a width makes it narrower.
 - On phones and tablets, a sheet at the bottom of the screen over a backdrop.
 
 `presentation` picks one of the two on any device, for a host whose conventions differ from the device's:

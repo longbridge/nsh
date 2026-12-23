@@ -1128,8 +1128,8 @@ fn presented(
         } else {
             Points::ZERO
         };
-        // The room on its side; until the core says where it went, the
-        // window's size.
+        // The room it has; until the core says where it went, the window's
+        // size.
         let room_w = move || room.get().map_or_else(|| window().width, |r| r.width);
         let room_h = move || room.get().map_or_else(|| window().height, |r| r.height);
         let least = move || {
@@ -1170,7 +1170,13 @@ fn presented(
             // make every row).
             .max_h(move || Length::from(room_h()))
             .on_position(move |p: &OverlayPosition| {
-                room.set(Some(p.available));
+                // On the trigger's left or right it may go over the trigger
+                // rather than be narrower than it needs.
+                let width = match p.placement.is_horizontal() {
+                    true => window().width,
+                    false => p.available.width,
+                };
+                room.set(Some(size(width, p.available.height)));
                 if let Some(placed) = &placed {
                     placed(p);
                 }
