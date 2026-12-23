@@ -403,7 +403,7 @@ Native text cells show a run of line breaks as a space, including Unicode line a
 `autoFit` and `fitColumn` measure that single line. `copy`, `dump` and `renderCell` keep the original text.
 
 `renderCell` draws the cells of the app's own where a column is not just text (a badge, a button). It is called for the
-cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (the original cell text) and `selected`.
+cells in view only, with a `DataTableCell`: `row`, `column`, `key` and `text` (the original cell text).
 The app looks up its own data by `row`: a cell in view is drawn again when any field of its row changes, those no
 column shows included. The views it draws take presses and the pointer as views outside the table do:
 `onPress`, `hover:` classes, `onMouseEnter` / `onMouseMove` / `onMouseLeave`, and with `classes.row` set to `"group"`
@@ -428,6 +428,26 @@ A column's own `renderCell` draws only that column; the other columns keep their
 sign classes, and never call JavaScript. The table's `renderCell` draws the cells of every column without one of its
 own. In Rust, set `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`. Fitting, copying and
 `dump()` use the cell text, not what a renderer draws.
+
+A `DataTableCell` is what the cell is, never its state: a cell keeps its views while the selection moves, so a draft
+in its `Input` or an open `Popover` stays. The content follows the selection with `group-selected:` classes, under a
+group on the row (`classes.row`), on the cell (`classes.cell`, with `cellSelectable`), or on both by name. The cell's
+group follows its selected column too. A selected range is drawn over its cells (`selectionFill`) and sets no class in
+them.
+
+```tsx
+<DataTable
+  columns={columns}
+  data={rows()}
+  classes={{ row: "group/row", rowSelected: "bg-primary/10" }}
+  renderCell={(cell) => (
+    <Text class="text-muted-foreground group-selected/row:text-foreground">{cell.text}</Text>
+  )}
+  class="flex-1"
+/>
+```
+
+An app that needs the selection as a value keeps it from `onSelectionChange`, or asks the ref's `selection()`.
 
 A view with `onPress` in a cell (a copy button) gets the presses on it, and the table then neither selects the row nor
 reports `onRowPress`; a press elsewhere in the cell selects as usual. Such a view gets `onPress`, without hover or

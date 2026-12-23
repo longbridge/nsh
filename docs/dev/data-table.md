@@ -27,7 +27,10 @@ follows the recycled slot's current column (`layout_rev`) with one boolean memo 
 custom or native path; tables with no renderer anywhere skip it. Native cells get no renderer holder, render key or
 `CustomCells` registration, and never call JavaScript. A column's renderer comes from column data
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
-`columns` value decoded again holds new renderers, so its custom cells render again.
+`columns` value decoded again holds new renderers, so its custom cells render again. The value (`DataTableCell`) is
+what the cell is, never its state: a new value renders the cell again and drops the views in it with their signals,
+drafts and focus, so the selection is not part of it (#7435). The content follows it through the row's and the cell's
+`group-selected:`, as `renderItem`'s does in `Tree`, `Select` and `Combobox`.
 `tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
 
 ## Layers

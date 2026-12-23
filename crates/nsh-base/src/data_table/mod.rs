@@ -379,7 +379,9 @@ pub struct DataTableColumnMove {
     pub order: Vec<SharedString>,
 }
 
-/// A cell the app draws (`renderCell`).
+/// A cell the app draws (`renderCell`): what the cell is, never its state,
+/// so its views stay while its row or the cell is selected. They follow that
+/// with `group-selected:`, under `group` in `classes.row` or `classes.cell`.
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct DataTableCell {
@@ -391,8 +393,6 @@ pub struct DataTableCell {
     pub key: SharedString,
     /// The text the table would show: the field of its row.
     pub text: SharedString,
-    /// Its row or its cell is selected.
-    pub selected: bool,
 }
 
 /// A title the app draws (`renderHeaderCell`).

@@ -3150,3 +3150,84 @@ fn column_move_reports_hidden_keys_but_counts_visible_positions() {
     drag_c_before_a(&mut app);
     app.wait_for("c 2->1 id,b,c,a").unwrap();
 }
+
+thread_local! {
+    /// How often [`StatefulCells`] made each row's cell.
+    static CELLS_MADE: std::cell::RefCell<HashMap<u32, u32>> = std::cell::RefCell::default();
+}
+
+/// Cells with state of their own and a mark that shows while their row or
+/// the cell is selected. `f5` selects row 0, `f6` the cell of row 1, `f7`
+/// nothing.
+#[component]
+fn StatefulCells() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let select = move |row: Option<u32>, column: Option<u32>| {
+        let selection = row.map(|row| {
+            let mut selection = DataTableSelection::default();
+            selection.row = Some(row);
+            selection.column = column;
+            selection
+        });
+        table.api::<DataTableApi>().unwrap().select(selection);
+    };
+    on_key("f5", move |_| select(Some(0), None));
+    on_key("f6", move |_| select(Some(1), Some(0)));
+    on_key("f7", move |_| select(None, None));
+    let mut classes = nsh_base::DataTableClasses::default();
+    classes.row = Some("group/row".into());
+    classes.cell = Some("group/cell".into());
+    let mut symbol = column("symbol");
+    symbol.fixed = true.into();
+    data_table()
+        .component_ref(&table)
+        .h(px(200.0))
+        .cell_selectable(true)
+        .classes(classes)
+        .columns(vec![symbol])
+        .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"]))
+        .render_cell(|cell: &DataTableCell| {
+            let row = cell.row;
+            CELLS_MADE.with_borrow_mut(|made| *made.entry(row).or_default() += 1);
+            let open = signal(false);
+            view()
+                .test_id(&format!("cell-{row}"))
+                .on_press(move || open.set(!open.get_untracked()))
+                .child(text(move || {
+                    format!("{row} {}", if open.get() { "open" } else { "closed" })
+                }))
+                .child(
+                    view().test_id(&format!("mark-{row}")).app_class(
+                        "hidden group-selected/row:flex group-selected/cell:flex w-2 h-2",
+                    ),
+                )
+        })
+}
+
+#[test]
+fn a_cell_the_app_draws_keeps_its_state_as_the_selection_moves() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<StatefulCells>(),
+    ));
+    app.wait_for("0 closed").unwrap();
+    app.press("id:cell-0").unwrap();
+    app.press("id:cell-1").unwrap();
+    app.wait_for("0 open").unwrap();
+    app.wait_for("1 open").unwrap();
+    let made = CELLS_MADE.with_borrow(Clone::clone);
+    for (key, marks) in [
+        ("f5", [true, false]),
+        ("f6", [false, true]),
+        ("f7", [false, false]),
+        ("f5", [true, false]),
+    ] {
+        app.press_key(key).unwrap();
+        app.settle();
+        for (row, mark) in marks.into_iter().enumerate() {
+            let shown = |query: String| app.screen().matches(&query).unwrap();
+            assert!(shown(format!("{row} open")), "row {row} after {key}");
+            assert_eq!(shown(format!("id:mark-{row}")), mark, "row {row}, {key}");
+        }
+    }
+    assert_eq!(CELLS_MADE.with_borrow(Clone::clone), made);
+}

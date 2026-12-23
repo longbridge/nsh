@@ -337,7 +337,7 @@ const columns: DataTableColumn[] = [
 
 原生文本单元格把连续的换行符显示为一个空格，包括 Unicode 行分隔符和段落分隔符。`autoFit` 和 `fitColumn` 按显示的单行文字测量列宽。`copy`、`dump` 和 `renderCell` 保留原文。
 
-当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
+当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key` 和 `text`（单元格原文）。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
 
 ```tsx
 const status: DataTableColumn = {
@@ -354,6 +354,22 @@ const status: DataTableColumn = {
 ```
 
 列自己的 `renderCell` 只绘制这一列；其他列保留原生文本、对齐、字体和正负号样式，也不调用 JavaScript。表格的 `renderCell` 绘制所有没有自己 `renderCell` 的列。Rust 中设置 `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`。`autoFit`、复制和 `dump()` 使用单元格原文，不使用渲染出的内容。
+
+`DataTableCell` 描述单元格本身，从不包含它的状态：选中位置移动时单元格保留自己的视图，所以其中 `Input` 的草稿和打开的 `Popover` 都会留着。内容用 `group-selected:` 类跟随选中状态，`group` 可以加在行上（`classes.row`）、单元格上（`classes.cell`，配合 `cellSelectable`），也可以用名字区分、两处都加。单元格上的 `group` 也跟随所在列的选中；选中的范围画在单元格之上（`selectionFill`），不改变其中的类。
+
+```tsx
+<DataTable
+  columns={columns}
+  data={rows()}
+  classes={{ row: "group/row", rowSelected: "bg-primary/10" }}
+  renderCell={(cell) => (
+    <Text class="text-muted-foreground group-selected/row:text-foreground">{cell.text}</Text>
+  )}
+  class="flex-1"
+/>
+```
+
+应用需要选中位置的值时，在 `onSelectionChange` 中记下它，或调用 ref 的 `selection()`。
 
 单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。这类视图只收到 `onPress`，不显示悬停和按下状态的样式。
 

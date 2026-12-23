@@ -5364,6 +5364,29 @@ expect fruit0
 covers [props] DataTable.columns
 covers [props] DataTable.renderCell
 
+# base-data-table-cell-state
+tap id:case-base-data-table-cell-state
+expect Details 0 closed
+type id:draft-0 pears
+tap id:more-0
+expect Details 0 open
+absent Row mark 0
+tap id:select-row
+expect Row mark 0
+absent Row mark 1
+absent Cell mark 0
+expect Details 0 open
+prop id:draft-0 value pears
+tap id:select-cell
+expect Cell mark 0
+absent Row mark 0
+expect Details 0 open
+prop id:draft-0 value pears
+tap id:select-none
+absent Cell mark 0
+expect Details 0 open
+prop id:draft-0 value pears
+
 # base-data-table-props
 tap id:case-base-data-table-props
 # Group labels above the titles, the titles drawn by the app.

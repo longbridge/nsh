@@ -20,6 +20,7 @@ import BaseDataTable from "./base-data-table";
 import BaseDataTableActivate from "./base-data-table-activate";
 import BaseDataTableScroll from "./base-data-table-scroll";
 import BaseDataTableFitGrow from "./base-data-table-fit-grow";
+import BaseDataTableCellState from "./base-data-table-cell-state";
 import BaseDataTableRender from "./base-data-table-render";
 import BaseDiff from "./base-diff";
 import BaseDock from "./base-dock";
@@ -137,6 +138,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-data-table-scroll": BaseDataTableScroll,
   "base-data-table-fit-grow": BaseDataTableFitGrow,
   "base-data-table-render": BaseDataTableRender,
+  "base-data-table-cell-state": BaseDataTableCellState,
   "base-diff": BaseDiff,
   "base-dock": BaseDock,
   "base-dock-tab-scroll": BaseDockTabScroll,

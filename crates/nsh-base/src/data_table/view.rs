@@ -1678,21 +1678,11 @@ fn cell_content(
                 .get(def)
                 .and_then(|column| column.render_cell.clone());
             let render = own.or_else(|| props.render_cell.get())?;
-            let value = {
-                render_dt.data_rev.get();
-                let st = render_dt.st.borrow();
-                DataTableCell {
-                    row: row as u32,
-                    column: def as u32,
-                    key: st.defs.get(def)?.key.clone(),
-                    text: SharedString::default(),
-                    selected: matches!(st.selection, Selection::Row(r) if r == row)
-                        || st.selection == Selection::Cell(row, def),
-                }
-            };
             let value = DataTableCell {
+                row: row as u32,
+                column: def as u32,
+                key: render_dt.st.borrow().defs.get(def)?.key.clone(),
                 text: render_dt.cell_text(row, def),
-                ..value
             };
             Some((render, key.clone(), value, row_hash.get()))
         })

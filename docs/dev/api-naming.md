@@ -302,7 +302,10 @@ rather than a `visible` flag, and defaults false.
 the table's `renderCell`, which stays the fallback. It reuses the table's name, argument and callback, so moving a
 renderer onto a column changes no call site. GPUI Kit's `TableDelegate::render_td(row_ix, col_ix)` is the table-wide
 form NSH's `renderCell` already matches; MUI Data Grid's `GridColDef.renderCell` and AG Grid's `colDef.cellRenderer`
-are the per-column form. A column without either keeps the native text path.
+are the per-column form. A column without either keeps the native text path. As `render_td`, it is told which cell it
+draws and not whether that is selected: `DataTableCell` had a `selected` through 0.10, and each change of it rendered
+the cell again and dropped the state in it. The table draws the selection through its parts (`rowSelected`,
+`cellSelected`) and the content follows it with `group-selected:`; an app that needs the value asks `selection()`.
 
 `panActivation`'s `direction` and `edge` have no counterpart in `gpui-kit` or react-native-gesture-handler (which
 says a direction with a one-sided `activeOffsetX` range). `edge` and its `left` / `right` / `top` / `bottom` are

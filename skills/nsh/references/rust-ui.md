@@ -658,7 +658,8 @@ fn quotes() -> impl IntoElement {
   cells, and a column's `header_class` / `cell_class` paints that column. The table's own selection stays one item.
 - A table's own width: `table_cell` and `table_head` take the widths. A static table does not virtualize or scroll by
   itself; put it in a `scroll().horizontal()` when it can overflow.
-- `.render_cell(|cell: &DataTableCell| ..)` runs per visible cell. Keep it light.
+- `.render_cell(|cell: &DataTableCell| ..)` runs per visible cell. Keep it light. The cell keeps its views while it is
+  selected: style that with `group-selected/row:` under `group/row` in `classes.row` (or `classes.cell`).
 
 ## Editor
 
