@@ -6,7 +6,8 @@
 //! `fps 120/120 frame 1.21/1.10/2.40/3.90 gap 8.33/8.33/8.40/16.70 over 0%
 //! tick 0.10/… drain 0.20/… paint 1.00/… present 6.50/… canvas 0.10/…
 //! commits 20 js 0.30/… core 0.50/… items 42 engine 3% cpu 24% mem 92.4 MB
-//! drawn 4% whole 0`:
+//! heap 85.0 MB objects 640000 nodes 6100 ids 8192 drawn 4% whole 0 gc 2/94.1
+//! auto 0/0.0`:
 //! frames shown in the second over the display's rate, the main thread's
 //! time per shown frame (the ticker's work, batches applied and the tree
 //! drawn: presenting is not counted as work), the gaps
@@ -667,7 +668,7 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drawn: Drawn) -> String {
     let process = &s.process;
     format!(
         "fps {:.0}/{:.0} frame {} gap {} over {:.0}% tick {} drain {} paint {} present {} canvas {} \
-         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} mem {} drawn {:.0}% whole {} gc {}/{:.1} auto {}/{:.1}",
+         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} mem {} {} drawn {:.0}% whole {} gc {}/{:.1} auto {}/{:.1}",
         s.fps,
         s.refresh_rate.unwrap_or(0.0),
         ms(&s.frame),
@@ -687,6 +688,7 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drawn: Drawn) -> String {
         process
             .memory
             .map_or("-".into(), |m| format!("{:.1} MB", m as f64 / 1e6)),
+        nsh_engine::perf::memory_fields(s.memory.as_ref()),
         drawn.mean * 100.0,
         drawn.whole,
         s.gc.count,

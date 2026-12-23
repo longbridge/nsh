@@ -849,9 +849,26 @@ pub fn parse_url(url: &str) -> Option<UrlParts<'_>> {
 
 /// What a refusal of `url` advises: the host to add to
 /// `capabilities.{capability}`, or, for a URL without parts, how to write
-/// it, since adding the URL itself would never grant it.
+/// it, since adding the URL itself would never grant it. A host of another
+/// scheme (`app-assets://app/`) would not either: the hosts are of http(s)
+/// URLs (and of ws(s) ones for the network).
 pub(crate) fn grant_advice(url: &str, capability: &str) -> String {
+    let sockets = capability == "network";
+    let grantable = |scheme: &str| match scheme {
+        "http" | "https" => true,
+        "ws" | "wss" => sockets,
+        _ => false,
+    };
     match parse_url(url) {
+        Some(parts) if !grantable(&parts.scheme) => format!(
+            "capabilities.{capability} grants {} URLs only, not `{}:` ones",
+            if sockets {
+                "http(s) and ws(s)"
+            } else {
+                "http(s)"
+            },
+            parts.scheme
+        ),
         Some(parts) => format!(
             "add `{}` to capabilities.{capability} in nsh.json",
             parts.host
