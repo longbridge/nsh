@@ -423,3 +423,47 @@ fn dismissing_the_last_hovered_toast_clears_expanded_so_later_toasts_auto_dismis
     app.wait_for_gone("text:Second", Duration::from_secs(2))
         .unwrap();
 }
+
+#[test]
+fn hovering_a_later_toast_after_dismissing_the_last_hovered_toast_pauses_it() {
+    use std::time::{Duration, SystemTime};
+
+    let mut config = EngineConfig {
+        clock: nsh_engine::Clock::manual(SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<AutoDismissAfterHoveredClose>())
+    };
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+
+    app.press("Trigger").unwrap();
+    app.wait_for("text:First").unwrap();
+
+    app.hover("text:First").unwrap();
+    app.wait_for("text:expanded:true").unwrap();
+    assert!(
+        app.wait_for_gone("text:First", Duration::from_secs(1))
+            .is_err(),
+        "hovered toast must stay paused while hovered"
+    );
+
+    app.press("role:button[Dismiss]").unwrap();
+    app.wait_for_gone("text:First", Duration::from_millis(500))
+        .unwrap();
+    app.wait_for("text:expanded:false").unwrap();
+
+    app.wait_for("text:Second").unwrap();
+    // Moving onto "Second" after the stack emptied under the pointer must re-enter hover.
+    app.hover("text:Second").unwrap();
+    app.wait_for("text:expanded:true").unwrap();
+    assert!(
+        app.wait_for_gone("text:Second", Duration::from_secs(1))
+            .is_err(),
+        "later toast must stay paused while hovered"
+    );
+
+    app.hover("text:Trigger").unwrap();
+    app.wait_for("text:expanded:false").unwrap();
+    app.wait_for_gone("text:Second", Duration::from_secs(2))
+        .unwrap();
+}

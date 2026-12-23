@@ -171,13 +171,6 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
     }
     let hovered = signal(false);
     let touched = signal(false);
-    let any = move || !props.children.get().is_empty();
-    effect(move || {
-        if !any() {
-            hovered.set(false);
-            touched.set(false);
-        }
-    });
     let expanded = computed(move || hovered.get() || touched.get());
     {
         let was = stored(false);
@@ -202,12 +195,18 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
             heights.with(|h| stack_heights(h, m.expanded_gap, m.collapsed_peek));
         if expanded.get() { full } else { collapsed }
     };
+    let any = move || !props.children.get().is_empty();
 
     view()
         .relative()
         .style_with(move |s| s.h(height()))
         .on_mouse_enter(move |_: &MouseEvent| {
             if untracked(any) {
+                hovered.set(true);
+            }
+        })
+        .on_mouse_move(move |_: &MouseEvent| {
+            if untracked(any) && !hovered.get_untracked() {
                 hovered.set(true);
             }
         })
