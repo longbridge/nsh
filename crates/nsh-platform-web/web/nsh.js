@@ -373,6 +373,36 @@ function imageDensity(uri) {
   return Number.isFinite(n) && n > 0 && Number.isFinite(Math.fround(MAX_IMAGE_PIXELS / n)) ? n : 1;
 }
 
+/** Whether CSS `zoom` works here (Firefox has it since 126). */
+const ZOOMS = globalThis.CSS?.supports?.("zoom", "0.5") ?? true;
+
+/** The file pixels per point of the image at `uri`: its name's density, but
+ * 1 for an SVG, whose size is in points (`Natural::points`). */
+function pixelsPerPoint(uri) {
+  return uri && !/\.svg(?:[?#]|$)/i.test(uri) ? imageDensity(uri) : 1;
+}
+
+/**
+ * The classes of an `<img>` showing `uri` with `object-fit: mode`. `none` and
+ * `scale-down` count a file's pixels as points, so an `@3x` file is zoomed to
+ * a third; its box, in percentages, stays, and its lengths are written three
+ * times as long. (`srcset`'s `3x` would divide `naturalWidth` too, which
+ * `onLoad` reports, and Chrome ignores it for `scale-down`.)
+ */
+function imageClass(uri, mode, blur, position, pixelated) {
+  const density = ZOOMS && (mode === "none" || mode === "scale-down") ? pixelsPerPoint(uri) : 1;
+  let name = `nsh-fill nsh-fit-${mode}`;
+  if (density !== 1) {
+    name += ` ${cssClass(`zoom:${1 / density};`)}`;
+    blur *= density;
+    position = position?.replace(/(-?[\d.]+)px/g, (_, v) => `${v * density}px`);
+  }
+  if (blur > 0) name += ` ${cssClass(`filter:blur(${blur}px);`)}`;
+  if (position) name += ` ${cssClass(`object-position:${position};`)}`;
+  if (pixelated) name += ` ${cssClass("image-rendering:pixelated;")}`;
+  return name;
+}
+
 function originOf(src) {
   try {
     return new URL(src, location.href).origin;
@@ -5644,11 +5674,9 @@ class Player {
     el._fit = mode;
     el._position = position || "";
     el._pixelated = !!pixelated;
-    // The image's and the placeholder's classes (`nsh-hidden` is their state).
-    el._imgClass = `nsh-fill nsh-fit-${mode}${blur > 0 ? ` ${cssClass(`filter:blur(${blur}px);`)}` : ""}${
-      position ? ` ${cssClass(`object-position:${position};`)}` : ""
-    }${pixelated ? ` ${cssClass("image-rendering:pixelated;")}` : ""}`;
-    img.className = el._imgClass + (img.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
+    // Each has its own file's density; `nsh-hidden` is their state.
+    img._density = pixelsPerPoint(uri);
+    img.className = imageClass(uri, mode, blur, position, pixelated) + (img.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
     el._fade = fade;
     const ph = placeholder ? this.asset(placeholder) : "";
     if (ph && !el._ph) {
@@ -5657,7 +5685,8 @@ class Player {
       el.insertBefore(el._ph, img);
     }
     if (el._ph) {
-      el._ph.className = el._imgClass + (el._ph.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
+      el._ph._density = pixelsPerPoint(placeholder);
+      el._ph.className = imageClass(placeholder, mode, blur, position, pixelated) + (el._ph.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
       if (ph) {
         if (el._ph.getAttribute("src") !== ph) this.setImageSource(el._ph, placeholder, ph);
       } else {
@@ -5781,10 +5810,15 @@ class Player {
       const fit = el._fit;
       const size =
         fit === "fill" ? "100% 100%" : fit === "scale-down" ? "contain" : fit === "none" ? "auto" : fit || "cover";
-      const mask = `url(${JSON.stringify(el._src)}) ${el._position || "center"} / ${size} no-repeat`;
+      const url = `url(${JSON.stringify(el._src)})`;
+      const place = `${el._position || "center"} / ${size} no-repeat`;
+      const mask = `${url} ${place}`;
+      // At its natural size, an `@3x` file is a third of its pixels; a browser without `image-set` keeps the mask above.
+      const density = el._img._density ?? 1;
+      const dense = fit === "none" && density !== 1 ? `mask:image-set(${url} ${density}x) ${place};` : "";
       // Over the view's own background. `image-rendering` applies to the mask too (CSS Images 3).
       const rendering = el._pixelated ? "image-rendering:pixelated;" : "";
-      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${rendering}`, 3));
+      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${dense}${rendering}`, 3));
     } else {
       el._img.classList.toggle("nsh-hidden", !el._loaded);
       swapClass(el, "_tintClass", null);
@@ -6656,7 +6690,9 @@ class Player {
 
   /** An image in its box, fitted as its `object-fit` says. */
   paintImage(cx, img, cs, x, y, w, h, radii) {
-    const iw = img.naturalWidth, ih = img.naturalHeight;
+    // In points, as `imageClass` shows it.
+    const density = img._density ?? 1;
+    const iw = img.naturalWidth / density, ih = img.naturalHeight / density;
     let dw = w, dh = h;
     const fit = cs.objectFit;
     if (fit === "contain" || fit === "cover" || fit === "scale-down") {
