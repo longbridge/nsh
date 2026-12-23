@@ -100,8 +100,8 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   Windows, or when the blur cannot be made or placed (logged once and not tried again for that window), the prop draws
   nothing, and the view's own background, border and content draw as always. While the tree is up, child windows (native
   components that bring an `HWND`) sit between the blur and NSH's content. The first backdrop gives the UI thread a
-  dispatcher queue (`CreateDispatcherQueueController`, unless it had one) and a compositor, kept until the thread ends,
-  so a native component finds that queue there.
+  dispatcher queue (`CreateDispatcherQueueController`, unless it had one) and a compositor, kept until the
+  thread's last view closes, so a native component finds that queue there.
 - **Drawing a view** (`render::draw_view`): shadows and background (`decor.rs`), the content clipped to the bounds
   (text, image, canvas), the children (clipped to the rounded bounds when the view clips), the items the view hosts
   (`ViewState::natives`: text editors, alerts, overlays, videos — the `Hosted` trait), the scroll
