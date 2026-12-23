@@ -25,8 +25,8 @@ use gtk4::{self as gtk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 // The scroll position, extent and motion of a `ViewKind::Scroll` view.
 pub(crate) use nsh_core::scroll::ScrollState;
 use nsh_core::{
-    Bounds, EdgeInsets, EventMask, Filter, NodeId, PointerEvents, Points, TransformKind, ViewKind,
-    ViewProps, ViewStyle,
+    Bounds, ClipPath, EdgeInsets, EventMask, Filter, NodeId, PointerEvents, Points, TransformKind,
+    ViewKind, ViewProps, ViewStyle,
     animation::AnimValues,
     geometry::{AbsoluteLength, DefiniteLength, Point, REM_SIZE, point, size},
 };
@@ -824,15 +824,20 @@ mod imp {
             let masked = crate::decor::push_mask(snapshot, &state);
             // `clipPath`: everything below is drawn inside it, the view's
             // shadows, border and children included.
-            let clip_path = state.style.clip_path().map(|c| c.resolve(state.frame.size));
-            if let Some((r, radii)) = clip_path {
-                let rect = graphene::Rect::new(
-                    r.origin.x.0,
-                    r.origin.y.0,
-                    r.size.width.0,
-                    r.size.height.0,
-                );
-                snapshot.push_rounded_clip(&rounded(rect, radii.to_array().map(|r| r.0)));
+            let clipped = state.style.clip_path().is_some();
+            match state.style.clip_path() {
+                Some(ClipPath::Inset(inset)) => {
+                    let (r, radii) = inset.resolve(state.frame.size);
+                    let rect = graphene::Rect::new(
+                        r.origin.x.0,
+                        r.origin.y.0,
+                        r.size.width.0,
+                        r.size.height.0,
+                    );
+                    snapshot.push_rounded_clip(&rounded(rect, radii.to_array().map(|r| r.0)));
+                }
+                Some(clip) => crate::decor::push_clip_path(snapshot, clip, state.frame.size),
+                None => {}
             }
             let filters = crate::decor::push_filters(snapshot, &state);
             let (phase, changed) = self.damage.get();
@@ -961,7 +966,7 @@ mod imp {
             for _ in 0..filters {
                 snapshot.pop();
             }
-            if clip_path.is_some() {
+            if clipped {
                 snapshot.pop();
             }
             if masked {

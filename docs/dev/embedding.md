@@ -102,6 +102,11 @@
   keeps the whole package rather than a list that a new JNI lookup would have to extend, including the
   package-private `NshView.handle` field custom Rust hosts read. Hosts packaging the Java sources or `classes.jar`
   themselves include the same consumer rule, plus rules keeping their own JNI bridge names.
+- The AARs carry `baseline-prof.txt` (`AAR_BASELINE_PROFILE` in `crates/xtask/src/android.rs`), the runtime's Java code
+  as a baseline profile. An app's Gradle build merges it into the profile it packages. A store that installs apps with
+  their profile, as Google Play does, then has the code compiled at the install instead of interpreted until the
+  device next optimizes apps while idle; installed otherwise, `androidx.profileinstaller` has that optimization
+  compile all of it. Hosts packaging `classes.jar` themselves add the two rules to their own profile.
 - Fonts the host ships: `NshView.registerFont(byte[])` and `NshAppView.registerFont(_:)` register a TrueType, OpenType, WOFF or WOFF2 file with the view, before a load or while an app runs. Apps then set `fontFamily` to the family name in the file and do not import it, so the file is not packed into each bundle. The same file registered again is kept once.
 - Embedding: iOS apps link `NativeShell.xcframework` and `import NativeShell` (Swift: `NshAppView`, a `UIView`;
   `NshTrust`, `NshPackage`, `NshLimits`, `NshError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.

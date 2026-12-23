@@ -21,7 +21,7 @@ import android.view.ViewGroup;
  * the selection; the handles ({@link SelectionHandle}) move its ends, each
  * change with the text handles' tick; the floating toolbar copies,
  * selects all or shares; a touch elsewhere ends it. One selection per
- * surface: a text's own ({@link TextBox}) or an area's.
+ * surface. A `selectable` text outside an area is an area of one text.
  */
 final class SelectableView implements SelectionHandle.Owner {
     // `nativeGesture`'s kinds (`selectable_view.rs`).
@@ -82,7 +82,7 @@ final class SelectableView implements SelectionHandle.Owner {
     private Integer handleColor;
     /** A dragged handle passed the other: each marks the other end until the finger lifts. */
     private boolean swapped;
-    private android.view.ActionMode mode;
+    android.view.ActionMode mode;
     /** The app's items of the menu (`selectionMenu`), after the system's. */
     MenuEntry[] menu = new MenuEntry[0];
 
@@ -303,13 +303,15 @@ final class SelectableView implements SelectionHandle.Owner {
         if (texts.isEmpty()) return false;
         if (handle == 0) handle = nativeCreate();
         nativeSetTexts(handle, this, contents(), keys(), continues(), frames(), chromeTexts(), chromeFrames());
-        if (mounter.selectedText != null) mounter.selectedText.clearSelection();
         if (mounter.selectedArea != null && mounter.selectedArea != this) mounter.selectedArea.clear();
         mounter.selectedArea = this;
         mounter.keepSelection();
         mounter.updateBack();
-        observer = view.getViewTreeObserver();
-        observer.addOnPreDrawListener(follow);
+        // A long press while there is a selection starts another one: it is followed already.
+        if (observer == null) {
+            observer = view.getViewTreeObserver();
+            observer.addOnPreDrawListener(follow);
+        }
         return true;
     }
 
@@ -845,19 +847,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     return true;
                 }
                 if (itemId == android.R.id.shareText) {
-                    android.content.Context context = view.getContext();
-                    android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND)
-                            .setType("text/plain")
-                            .putExtra(android.content.Intent.EXTRA_TEXT, nativeText(handle, SelectableView.this));
-                    android.content.Intent chooser = android.content.Intent.createChooser(send, null);
-                    if (SystemUi.activity(context) == null) {
-                        chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                    }
-                    try {
-                        context.startActivity(chooser);
-                    } catch (android.content.ActivityNotFoundException ignored) {
-                        // Nothing can share text.
-                    }
+                    SystemUi.shareText(view.getContext(), nativeText(handle, SelectableView.this));
                     clear();
                     return true;
                 }

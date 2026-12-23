@@ -601,7 +601,7 @@ mod tests {
         };
         let clipped = ViewStyle {
             effects: Some(Arc::new(Effects {
-                clip_path: Some(ClipInset::new().inset(px(8.0))),
+                clip_path: Some(ClipInset::new().inset(px(8.0)).into()),
                 ..Default::default()
             })),
             ..Default::default()

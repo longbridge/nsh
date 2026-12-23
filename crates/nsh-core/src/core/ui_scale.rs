@@ -327,8 +327,7 @@ fn effects(e: &Effects, s: f32) -> Effects {
         *f = filter(*f, s);
     }
     if let Some(clip) = e.clip_path.as_mut() {
-        clip.offsets = edges(clip.offsets, s);
-        clip.radii = clip.radii.map(|r| *r * s);
+        *clip = clip.scaled(s);
     }
     e
 }

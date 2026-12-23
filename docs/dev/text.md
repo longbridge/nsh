@@ -153,11 +153,12 @@
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
   The interaction plays no haptic for a custom `UITextInput`, so the view plays the selectable view's medium impact when
   UIKit sets a selection where there was none (the long press, a double tap), prepared as the finger lands.
-  Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android (`TextBox`): a long press
-  selects the word (`BreakIterator`) and the rest of the gesture extends it; handles are the theme's
+  Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android: a text outside a selectable
+  view is a `SelectableView` of one text (`TextBox.own`, made at the first touch; the shared model below). A long press
+  selects the word and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is
   `Layout.getSelectionPath` in `selectionColor` (an opaque one at 33% alpha, `TextBox.highlightColor`; the theme's `textColorHighlight` by default) and a floating
-  action mode offers Copy, Select all and Share. The phones' handles are `nsh_core::selection::handle_color` (Java:
+  action mode offers Copy, Select all, Share and the installed apps' text actions. The phones' handles are `nsh_core::selection::handle_color` (Java:
   `SelectionColors.handle`): `selectionColor` made opaque, a transparent one kept (it hides the selection: OTP and time
   fields). UIKit draws an input's or a single text's handles, caret and highlight in one tint, so that tint is the
   opaque color and the highlight there is UIKit's own of it; a selectable view's handles, drawn by the area, take the
@@ -198,8 +199,8 @@
   the vertically nearer text above or below in the column, but never a text below the end of the point's row, as
   the next row of a table whose wrapped cell makes this one taller); otherwise the horizontally nearest text on its row, above
   every text the first text's start, and between rows or below a column the vertically nearer edge in the point's
-  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`, runs
-  of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
+  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`
+  with the apostrophes inside them (`don't`), runs of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
   a whole text. Desktops select as their single texts do (drag, double click words, triple click paragraphs, drags go
   on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears; keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
@@ -222,7 +223,9 @@
   (`TextView::in_selectable_view`). Resigning first responder clears, so a surface shows one selection. Android
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
-  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). The box around the highlight places that
+  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). Its items' Ctrl+C and Ctrl+A work for
+  areas and single texts alike (`Mounter.selectionShortcut`): from the root when a view has the focus and leaves the
+  key, and from the unhandled-key listener when none has, as after a touch. The box around the highlight places that
   toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
   each frame, so scrolling and layout report it again.
 - **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
