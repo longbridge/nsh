@@ -1226,6 +1226,11 @@ impl Surface {
         self.views.get(id)
     }
 
+    /// The view of node `id`, or `None` while the view table is borrowed.
+    pub(crate) fn try_view(&self, id: NodeId) -> Option<NshView> {
+        self.views.try_get(id).flatten()
+    }
+
     /// Shows fatal app errors with `f` (development hosts).
     #[cfg(any(feature = "dev", test))]
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
