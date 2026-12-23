@@ -34,6 +34,7 @@
 //! of the window, then renders into the new one at once.
 
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -384,8 +385,15 @@ impl GpuViews {
                 self.vulkan_guard.clone(),
             )
         });
-        // The thread ends only when `tx` drops: it is there.
-        let _ = worker.tx.send(command);
+        if worker.tx.send(command).is_err() {
+            // No render thread (it could not start, or it panicked, which is
+            // logged): nothing renders the frames due, so the backend's frame
+            // clock must not wait for them.
+            for view in self.views.values() {
+                view.shared.external_dirty.store(false, Ordering::SeqCst);
+                view.shared.due.store(false, Ordering::SeqCst);
+            }
+        }
     }
 
     /// View `id`'s renderer (`MountItem::GpuView`): a new one from
@@ -667,6 +675,7 @@ fn has_area((width, height): (u32, u32)) -> bool {
 
 /// A view on the render thread.
 struct RenderView {
+    id: NodeId,
     shared: Arc<Shared>,
     renderer: Option<Box<dyn GpuRenderer>>,
     made: Instant,
@@ -696,13 +705,46 @@ impl Drop for RenderView {
 }
 
 impl RenderView {
-    fn update_due(&self) {
+    fn update_due(&mut self) {
         let due = self.renderer.is_some()
             && (self.dirty
                 || self.shared.external_dirty.load(Ordering::Acquire)
-                || self.renderer.as_ref().is_some_and(|r| r.animating()));
+                || self.with_renderer(|r| r.animating()) == Some(true));
         self.shared.due.store(due, Ordering::Release);
     }
+
+    /// Calls `f` with the renderer; `None` without one. A renderer that
+    /// panics is let go of: its view keeps the last frame it drew, and the
+    /// surface's other views go on.
+    fn with_renderer<T>(&mut self, f: impl FnOnce(&mut dyn GpuRenderer) -> T) -> Option<T> {
+        let renderer = self.renderer.as_mut()?;
+        let done = guarded(self.id, || f(renderer.as_mut()));
+        if done.is_none() {
+            log::error!("GPU views: view {} draws no more frames", self.id);
+            self.drop_renderer();
+            // Its waker asks for no more frames either.
+            self.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
+            self.shared.external_dirty.store(false, Ordering::Release);
+            self.shared.due.store(false, Ordering::Release);
+        }
+        done
+    }
+
+    fn drop_renderer(&mut self) {
+        if let Some(renderer) = self.renderer.take() {
+            guarded(self.id, || drop(renderer));
+        }
+    }
+}
+
+/// Calls `f`, app code of view `id`'s; `None` when it panicked. The render
+/// thread is shared by the surface's views, so a panic must not end it.
+fn guarded<T>(id: NodeId, f: impl FnOnce() -> T) -> Option<T> {
+    let done = catch_unwind(AssertUnwindSafe(f));
+    if done.is_err() {
+        log::error!("GPU views: view {id}'s renderer panicked");
+    }
+    done.ok()
 }
 
 fn make_waker(shared: &Arc<Shared>, wake: &Arc<Mutex<Option<Wake>>>) -> GpuWaker {
@@ -890,13 +932,14 @@ fn apply(
     match command {
         Command::Set(id, shared, source) => {
             let renderer = source.as_ref().and_then(|s| {
-                let made = nsh_gpu::make_renderer(s);
+                let made = guarded(id, || nsh_gpu::make_renderer(s))?;
                 if made.is_none() {
                     log::warn!("GPU views: view {id}'s renderer is no GPU renderer");
                 }
                 made
             });
             let view = views.entry(id).or_insert_with(|| RenderView {
+                id,
                 shared,
                 renderer: None,
                 made: Instant::now(),
@@ -908,6 +951,7 @@ fn apply(
                 #[cfg(target_os = "android")]
                 window: None,
             });
+            view.drop_renderer();
             view.renderer = renderer;
             // No renderer: a frame shown from here is cleared from here, after
             // any shown before (the backend clears its layer too).
@@ -924,12 +968,12 @@ fn apply(
             view.made = Instant::now();
             view.dirty = true;
             view.shared.external_dirty.store(false, Ordering::Release);
-            if let (Some(device), Some(renderer)) = (device, view.renderer.as_mut()) {
+            if let (Some(device), true) = (device, view.renderer.is_some()) {
                 let waker = make_waker(&view.shared, wake);
                 let cx = GpuContext::new(&device.device, &device.queue)
                     .with_origin(&device.adapter, &device.instance)
                     .with_waker(waker);
-                renderer.prepare(&cx);
+                view.with_renderer(|r| r.prepare(&cx));
             } else {
                 // Invalidate any waker owned by a previous renderer on this view.
                 view.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
@@ -938,29 +982,25 @@ fn apply(
         }
         Command::Props(id, props) => {
             if let Some(view) = views.get_mut(&id) {
-                if let Some(renderer) = view.renderer.as_mut() {
+                view.with_renderer(|r| {
                     for (name, value) in &props {
-                        renderer.set_prop(name, value.as_ref());
+                        r.set_prop(name, value.as_ref());
                     }
-                }
+                });
                 view.dirty = true;
                 view.update_due();
             }
         }
         Command::Number(id, name, value) => {
             if let Some(view) = views.get_mut(&id) {
-                if let Some(renderer) = view.renderer.as_mut() {
-                    renderer.set_animated_number(&name, value);
-                }
+                view.with_renderer(|r| r.set_animated_number(&name, value));
                 view.dirty = true;
                 view.update_due();
             }
         }
         Command::Color(id, name, value) => {
             if let Some(view) = views.get_mut(&id) {
-                if let Some(renderer) = view.renderer.as_mut() {
-                    renderer.set_animated_color(&name, value);
-                }
+                view.with_renderer(|r| r.set_animated_color(&name, value));
                 view.dirty = true;
                 view.update_due();
             }
@@ -999,7 +1039,8 @@ fn apply(
             }
         }
         Command::Remove(id) => {
-            if let Some(view) = views.remove(&id) {
+            if let Some(mut view) = views.remove(&id) {
+                view.drop_renderer();
                 view.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -1080,20 +1121,20 @@ fn render(
         }
         return cleared;
     }
-    let Some(renderer) = view.renderer.as_mut() else {
+    if view.renderer.is_none() {
         // Clear any stale `external_dirty` left by a race between an old
         // `GpuWaker` and `Command::Set(id, _, None)` so the host clock stops.
         view.shared.external_dirty.store(false, Ordering::Release);
         view.update_due();
         return false;
-    };
+    }
     if view.shared.hidden.load(Ordering::Acquire) {
         return false;
     }
     if view.shared.external_dirty.swap(false, Ordering::AcqRel) {
         view.dirty = true;
     }
-    if !view.dirty && !renderer.animating() {
+    if !view.dirty && view.with_renderer(|r| r.animating()) != Some(true) {
         return false;
     }
     let (width, height) = view.pixels;
@@ -1146,7 +1187,9 @@ fn render(
         &mut encoder,
         &mut events,
     ));
-    renderer.render(&mut gpu_frame);
+    if view.with_renderer(|r| r.render(&mut gpu_frame)).is_none() {
+        return false;
+    }
     let on_gpu_done = gpu_frame.take_on_gpu_done();
     view.shared
         .frames()
@@ -1182,9 +1225,10 @@ fn render(
     if !on_gpu_done.is_empty() {
         pending_gpu_done.fetch_add(1, Ordering::AcqRel);
         let pending = Arc::clone(pending_gpu_done);
+        let id = view.id;
         device.queue.on_submitted_work_done(move || {
             for cb in on_gpu_done {
-                cb();
+                guarded(id, cb);
             }
             pending.fetch_sub(1, Ordering::AcqRel);
         });
@@ -1502,6 +1546,143 @@ mod tests {
         assert!(views.wants_frame());
         assert!(wait_for_frame(&mut views), "a frame");
         assert_eq!(&pixels(&views)[..4], &[0, 0, 0, 255]);
+    }
+
+    /// Panics in the call named `at`; always animating.
+    struct Panics {
+        at: &'static str,
+        frames: u32,
+    }
+
+    impl Panics {
+        fn check(&self, call: &str) {
+            assert!(self.at != call, "a renderer's panic in {call}");
+        }
+    }
+
+    impl GpuRenderer for Panics {
+        fn prepare(&mut self, _: &GpuContext<'_>) {
+            self.check("prepare");
+        }
+
+        fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {
+            self.check("set_prop");
+        }
+
+        fn set_animated_number(&mut self, _: &str, _: f64) {
+            self.check("set_animated_number");
+        }
+
+        fn set_animated_color(&mut self, _: &str, _: Rgba) {
+            self.check("set_animated_color");
+        }
+
+        fn animating(&self) -> bool {
+            if self.frames > 0 {
+                self.check("animating");
+            }
+            true
+        }
+
+        fn render(&mut self, frame: &mut GpuFrame<'_>) {
+            self.frames += 1;
+            self.check("render");
+            if self.at == "on_gpu_done" {
+                frame.on_gpu_done(|| panic!("a renderer's panic in on_gpu_done"));
+            }
+        }
+    }
+
+    impl Drop for Panics {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                self.check("drop");
+            }
+        }
+    }
+
+    #[test]
+    fn a_renderer_that_panics_leaves_the_other_views_drawing() {
+        for at in [
+            "make",
+            "prepare",
+            "set_prop",
+            "set_animated_number",
+            "set_animated_color",
+            "animating",
+            "render",
+            "drop",
+            "on_gpu_done",
+        ] {
+            let mut views = GpuViews::new(PixelFormat::Rgba);
+            let (source, _) = fill();
+            views.set(1, Some(source));
+            views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+            let panics = nsh_gpu::renderer_source(move || {
+                assert!(at != "make", "a renderer's panic in make");
+                Panics { at, frames: 0 }
+            });
+            views.set(2, Some(panics));
+            views.set_size(2, size(px(2.0), px(2.0)), 1.0);
+            views.set_props(2, &[("red".into(), Some(JsonValue::from(1.0)))]);
+            views.set_animated(2, "red", AnimatedPropValue::Number(1.0));
+            views.set_animated(2, "red", AnimatedPropValue::Color(0xff00_0000));
+            if !wait_for_frame(&mut views) {
+                return; // No GPU here.
+            }
+            // These two panics end no renderer: it animates until it goes.
+            if matches!(at, "drop" | "on_gpu_done") {
+                views.set(2, None);
+            }
+            // No frame stays due.
+            let start = Instant::now();
+            while views.wants_frame() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "{at}: a frame due"
+                );
+                views.tick(|_| {});
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // The other view draws its changes.
+            views.set_animated(1, "red", AnimatedPropValue::Number(1.0));
+            assert!(wait_for_frame(&mut views), "{at}: a frame");
+            let pixel = views.with_frame(1, |f| f.rows().next().unwrap()[..4].to_vec());
+            assert_eq!(pixel.unwrap(), [255, 0, 0, 255], "{at}");
+            // A new renderer draws in its place.
+            let (source, frames) = fill();
+            views.set(2, Some(source));
+            let start = Instant::now();
+            while frames.load(Ordering::Relaxed) == 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "{at}: no new frame"
+                );
+                views.tick(|_| {});
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_render_thread_no_frame_stays_due() {
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let (tx, _) = mpsc::channel();
+        views.worker = Some(Worker {
+            tx,
+            thread: None,
+            device: Arc::default(),
+        });
+        let (source, _) = fill();
+        views.set(1, Some(source));
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        assert!(!views.wants_frame());
+        // Nor one a waker asks for.
+        let shared = views.views[&1].shared.clone();
+        shared.external_dirty.store(true, Ordering::SeqCst);
+        assert!(views.wants_frame());
+        views.tick(|_| {});
+        assert!(!views.wants_frame());
     }
 
     #[cfg(target_vendor = "apple")]

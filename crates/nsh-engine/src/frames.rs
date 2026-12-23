@@ -557,6 +557,9 @@ impl FrameTarget {
             return None;
         }
         window.config.as_ref()?;
+        // The texture of a frame given up (its renderer panicked) goes first:
+        // the surface has one at a time.
+        window.current = None;
         let texture = window
             .surface
             .lock()

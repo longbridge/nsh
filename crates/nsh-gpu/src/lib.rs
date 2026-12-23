@@ -60,7 +60,8 @@ pub use wgpu;
 mod web;
 
 /// What a GPU view draws: the app's own wgpu code, run on the surface's
-/// render thread.
+/// render thread. A renderer that panics there is dropped: its view keeps the
+/// last frame it drew, and the surface's other views go on.
 pub trait GpuRenderer: Send + 'static {
     /// Called once the device is open, before the first frame: build the
     /// pipelines, buffers and textures here.
