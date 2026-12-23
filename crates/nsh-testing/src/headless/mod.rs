@@ -4570,6 +4570,38 @@ mod tests {
         assert!(!app.shows("Message"), "{:?}", app.screen().texts());
     }
 
+    /// The app's own bar over a stack whose page hides its header.
+    #[component]
+    fn BarOverStack() -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(view().test_id("bar").h(px(44.0)).on_press(|| {}))
+            .child(
+                nsh_core::element::stack().flex_1().child(
+                    nsh_core::element::screen()
+                        .title("Bare")
+                        .header_visible(false)
+                        .child(text("bare body")),
+                ),
+            )
+    }
+
+    /// A hidden header takes its title with it: iOS and Android draw nothing
+    /// above the stack, so a press on what the app shows there reaches it.
+    #[test]
+    fn a_hidden_header_covers_nothing_above_its_stack() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<BarOverStack>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            assert!(!app.shows("Bare"), "{os:?}: {:?}", app.screen().texts());
+            app.press("id:bar")
+                .unwrap_or_else(|error| panic!("{os:?}: {error}"));
+        }
+    }
+
     /// A press whose task finishes a turn later, with no time passing.
     #[component]
     fn Deferred() -> impl IntoElement {
