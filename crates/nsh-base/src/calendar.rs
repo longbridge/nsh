@@ -816,8 +816,8 @@ pub(crate) struct Grid {
     /// An in-progress half range (`!Date::is_complete`) held locally until
     /// completed or replaced by a change to [`Grid::value`].
     draft: Signal<Option<Date>>,
-    /// The value the user just picked on a day of the shown months, and that
-    /// day: the value coming back does not turn the months from under it.
+    /// The value the user just picked and the day pressed: the value coming
+    /// back shows that day, not the start of its range.
     picked: Stored<Option<(Date, NaiveDate)>>,
     view: Signal<Mode>,
     /// The first shown month (its first day).
@@ -868,8 +868,8 @@ pub(crate) struct Grid {
 
 impl Grid {
     /// A grid showing `value` (tracked: a value the app sets turns the
-    /// page to it, as `CalendarState::set_date`; a shown day the user picks
-    /// does not).
+    /// page to it, as `CalendarState::set_date`; a day the user picks does
+    /// only when its month is not shown).
     pub(crate) fn new(config: Config, value: impl Fn() -> Date + 'static) -> Self {
         let today = today();
         let value = computed(value);
@@ -914,12 +914,9 @@ impl Grid {
             }
             untracked(|| {
                 grid.draft.set(None);
-                let stays = grid
-                    .picked
-                    .replace(None)
-                    .is_some_and(|(value, day)| value == date && grid.shows(day));
-                if !stays {
-                    grid.turn_to(date);
+                match grid.picked.replace(None) {
+                    Some((value, day)) if value == date => grid.show(day),
+                    _ => grid.turn_to(date),
                 }
             });
         });
@@ -980,6 +977,13 @@ impl Grid {
     fn turn_to(self, date: Date) {
         if let Some(start) = date.start() {
             self.page.set(start.with_day(1).unwrap_or(start));
+        }
+    }
+
+    /// Turns the calendar to `day`'s month unless it is shown.
+    fn show(self, day: NaiveDate) {
+        if !self.shows(day) {
+            self.turn_to(day.into());
         }
     }
 
@@ -1071,13 +1075,10 @@ impl Grid {
             return;
         }
         let next = self.shown_untracked().picked(day);
-        let shown = self.shows(day);
-        self.picked.replace(shown.then_some((next, day)));
+        self.picked.replace(Some((next, day)));
         if !next.is_complete() {
             self.draft.set(Some(next));
-            if !shown {
-                self.turn_to(next);
-            }
+            self.show(day);
             changed(next);
             return;
         }
@@ -1085,8 +1086,8 @@ impl Grid {
             // Re-picking the already-committed date from an outside cell leaves
             // `value` unchanged so the value effect does not turn: turn here
             // before `changed` can close and dispose a DatePicker popup.
-            if !shown && self.value.get_untracked() == next {
-                self.turn_to(next);
+            if self.value.get_untracked() == next {
+                self.show(day);
             }
             self.draft.set(None);
             changed(next);

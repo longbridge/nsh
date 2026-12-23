@@ -1933,6 +1933,26 @@ fn a_press_on_a_shown_day_leaves_the_months_where_they_are() {
 }
 
 #[test]
+fn a_ranges_end_on_an_outside_day_turns_to_that_days_month() {
+    for controlled in [false, true] {
+        let mut app = start(HarnessProps {
+            value: Date::Range(None, None),
+            range: true,
+            controlled,
+            holds_start: controlled,
+            ..props()
+        });
+        app.press("label:2026-10-20").unwrap();
+        app.press("label:Next month").unwrap();
+        see(&mut app, "M11/2026");
+        // November 2026 shows 2026-12-03 as a trailing outside day.
+        app.press("label:2026-12-03").unwrap();
+        see(&mut app, "M12/2026");
+        assert_eq!(log(&app), "2026-10-20..2026-12-03", "{controlled}");
+    }
+}
+
+#[test]
 fn a_value_the_app_sets_turns_to_its_month_after_a_pick() {
     let mut app = start(HarnessProps {
         value: d(2026, 10, 5).into(),
