@@ -825,7 +825,7 @@ impl nsh_base::rich_editor::state::PluginSpec for Spacer {
     ) -> Option<nsh_base::rich_editor::state::DecorationSet> {
         let spec = [("key".to_owned(), json!("spacer"))].into_iter().collect();
         let spacer = nsh_base::rich_editor::state::Decoration::view(1, -1, |_| {
-            view().w(px(80.0)).h(px(16.0)).into_element()
+            view().w(px(80.0)).h(px(16.0))
         })
         .with_spec(spec);
         Some(nsh_base::rich_editor::state::DecorationSet::create(
@@ -932,7 +932,6 @@ impl nsh_base::rich_editor::state::PluginSpec for Chip {
                     session.dispatch(tr).unwrap();
                 })
                 .child(text("3 references"))
-                .into_element()
         })
         .with_spec([("key".to_owned(), json!("references"))].into());
         Some(DecorationSet::create(state.doc(), vec![chip]))

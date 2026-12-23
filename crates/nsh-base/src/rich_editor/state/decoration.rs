@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use nsh_core::prelude::AnyElement;
+use nsh_core::prelude::{AnyElement, IntoElement};
 use serde_json::Value;
 
 use crate::rich_editor::{model::Node, transform::Mappable, view::DecorationViewCx};
@@ -164,16 +164,16 @@ impl Decoration {
     /// The view is kept while the decoration is the same: the same `render`
     /// (a clone of the decoration, mapped or not), or the same `key` in its
     /// [`spec`](Decoration::with_spec).
-    pub fn view(
+    pub fn view<E: IntoElement>(
         pos: usize,
         side: i32,
-        render: impl Fn(&DecorationViewCx) -> AnyElement + Send + Sync + 'static,
+        render: impl Fn(&DecorationViewCx) -> E + Send + Sync + 'static,
     ) -> Self {
         Self {
             from: pos,
             to: pos,
             kind: DecorationKind::View {
-                view: DecorationView(Arc::new(render)),
+                view: DecorationView(Arc::new(move |cx| render(cx).into_element())),
                 side,
             },
             spec: BTreeMap::new(),
@@ -574,9 +574,8 @@ mod tests {
         [("class".to_owned(), json!(name))].into_iter().collect()
     }
 
-    fn empty(_: &DecorationViewCx) -> AnyElement {
-        use nsh_core::prelude::{IntoElement, view};
-        view().into_element()
+    fn empty(_: &DecorationViewCx) -> impl IntoElement + use<> {
+        nsh_core::prelude::view()
     }
 
     #[test]

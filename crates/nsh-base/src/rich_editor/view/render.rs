@@ -3557,7 +3557,7 @@ mod tests {
         attrs.insert("class".into(), json!("hl"));
         let decorations = vec![
             Decoration::inline(2, 4, attrs),
-            Decoration::view(4, -1, |_| view().into_element()),
+            Decoration::view(4, -1, |_| view()),
         ];
         let inline = inline_of(&p, 1, &decorations, None, &[], |_| None);
         let texts: Vec<_> = inline
@@ -3902,7 +3902,7 @@ mod tests {
                 ]}
             ]}))
             .unwrap();
-        let widget = Decoration::view(4, 1, |_| view().into_element());
+        let widget = Decoration::view(4, 1, |_| view());
         let inline = inline_of(&doc.child(0).clone(), 1, &[widget], None, &[], |_| None);
         assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
         assert_eq!(inline.map.len, 5);

@@ -120,7 +120,7 @@ created. Its hooks:
 - Events: `handle_key_down`, `handle_text_input`, `handle_paste` are asked in plugin order and the first that returns
   `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
   of this kind, so their order in the plugin list is their priority.
-- `decorations`: inline, widget and node decorations the view draws without changing the document.
+- `decorations`: inline, view and node decorations the view draws without changing the document.
 - `view_created` / `view_updated` / `view_destroyed`: the plugin's part of a view's life.
 
 Asynchronous work (a link preview, a spell check, a server's answer) never edits a stored state: when the result comes
@@ -155,6 +155,14 @@ its value stays equal and no JS runs. `getPos` reads a position a Rust effect ke
 `updateAttributes` and `deleteNode` dispatch transactions. Inline views report their widths for the geometry; an
 edit before them moves them all, and `layout_rev` goes up once for all of them, in a task.
 
+A view decoration (`Decoration::view(pos, side, render)`, ProseMirror's `Decoration.widget`) draws the app's view in a
+line without a node: one unit of the drawn text, none of the document. `spec.key` is its identity, as in ProseMirror:
+decorations with the same key and side are equal and draw as one, so the row keeps its element whatever function comes with the
+next set; without a key the function itself (`Arc::ptr_eq`) and the `class` are compared, so a mapped or cloned set
+keeps it and one made anew does not. `DecorationViewCx::pos` follows it as an inline node view's does (`inline_pos`). In JS the
+component goes through the same table and `Renderer` as a node view's function, with props that never change
+(`RichDecorationViewProps`).
+
 ## The native view (`rich_editor/view/`)
 
 `RichEditor` (`nsh/base`) is a Rust component over an `EditorSession` (`view/session.rs`): the one live editor the
@@ -185,8 +193,8 @@ box, whose indicator holds a `✓` in the `taskCheckmark` part while `checked` a
 style (without it nothing is drawn, as before the part existed), and its content; a textblock is one text whose spans are its texts with
 their marks' parts (`classes.marks`), split at inline decorations (their `class`); inline leaves are their one-unit
 `leafText` (a line break), attachments (their node view), their `renderText` as a span of their part (a mention's
-`@name`, still one position: a press inside it lands on its nearer side), else a box of their part; widget decorations are
-attachments with their spec's `class`. A node view (`node_view.rs`: `NodeView`, registered in `NodeViews` or a
+`@name`, still one position: a press inside it lands on its nearer side), else a box of their part; view decorations are
+attachments: a box with their spec's `class` around what their function renders. A node view (`node_view.rs`: `NodeView`, registered in `NodeViews` or a
 plugin's `node_views` as an `Arc<dyn NodeView>`) renders a node type's blocks: `create` makes the element, which
 follows `cx.node()` while `update` returns true; `editable_content_slot` puts the editor's rendering of the content
 (`cx.take_content()`) inside it, measured in the block's box (a block moved by an edit before it carries it along)
@@ -501,8 +509,10 @@ editor.dispatchTransaction = (tr) => editor.applyTransaction(tr);
   bare inline content and Tiptap's string input is HTML. `pasteHTML` / `pasteText` remain the paste algorithms.
 - `RichEditorPlugin` (`#[class]`) is a plugin whose behavior is the app's. Its callbacks live in a thread-local table
   of the engine thread (`HookRef`), since the kernel's plugins and the session are `Send + Sync`. Captured keys are a
-  native keymap consumed while `capturing` is set, reported to JS with `post`; decorations are data a transaction
-  carries under the plugin's key and the plugin maps natively; `filterTransaction` / `appendTransaction` are called
+  native keymap consumed while `capturing` is set, reported to JS with `post`; decorations travel
+  under the plugin's key in a transaction, as Rust values (`set_meta_any`: a component is no JSON, and
+  `dispatchTransaction` may commit the transaction later) beside the JSON the hooks see, and the plugin maps them
+  natively; `filterTransaction` / `appendTransaction` are called
   with `Callback::call` only inside the app's own synchronous calls (`CallGuard`), so the platform's input never
   waits for JS. `dispatchTransaction` is called in the app's calls and posted for input; the Rust transaction waits
   under its `id` until `applyTransaction` takes it, keeping its Rust metadata (history).
