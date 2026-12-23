@@ -536,7 +536,7 @@ impl<M: TextEngine> Core<M> {
         let held = self.components.touch.pressed.contains(&Some(id)) || impulse_held;
         // Another state of a view the core blurred as it left the window,
         // reported before the platform took the focus off it: no new focus.
-        let blurred = self.blur_told(id, crate::ops::EventKind::Blur);
+        let blurred = self.blur_told == Some(id) && self.out_of_window(key);
         let node = &mut self.nodes[key as usize];
         let mut new = node.states & !REPORTED | states & REPORTED;
         if blurred {
@@ -883,14 +883,27 @@ impl<M: TextEngine> Core<M> {
         self.blur_told = Some(id);
     }
 
-    /// Whether `event`, which the platform reports on view `id`, is a blur
-    /// the core told already as the view left the window: some platforms
-    /// (UIKit, Android) report it too as the native view goes, and the app
-    /// hears it once. A blur of the view back in the window is a new one.
-    pub fn blur_told(&self, id: NodeId, event: EventKind) -> bool {
-        event == EventKind::Blur
-            && self.blur_told == Some(id)
-            && self.key(id).is_ok_and(|key| self.out_of_window(key))
+    /// Whether the app is not to hear `event`, a focus or blur the platform
+    /// reports on view `id`, as the core blurred the view when it left the
+    /// window. Some platforms (UIKit, Android) report that blur too as the
+    /// native view goes, maybe after the app put the view back: only a new
+    /// focus in the window makes the next blur a new one. A focus reported
+    /// with the view out of the window is over already, as its blur is.
+    pub fn blur_told(&mut self, id: NodeId, event: EventKind) -> bool {
+        if self.blur_told != Some(id) {
+            return false;
+        }
+        match event {
+            EventKind::Blur => true,
+            EventKind::Focus => {
+                let out = self.key(id).is_ok_and(|key| self.out_of_window(key));
+                if !out {
+                    self.blur_told = None;
+                }
+                out
+            }
+            _ => false,
+        }
     }
 
     /// Whether `key` is in a subtree that no window shows.
