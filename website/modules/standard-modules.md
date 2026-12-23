@@ -135,6 +135,8 @@ Browser storage is scoped to the page's origin and the app's own namespace, with
 
 Commands match `process.execute` exactly: `git` and `/usr/bin/git` are separate grants. Bare commands resolve through the absolute directories of the host's `PATH`; on Windows a bare command also finds `<name>.com` and `<name>.exe` there. A batch file (`.cmd`, `.bat`) runs through `cmd.exe`: grant its absolute path (`C:\Windows\System32\cmd.exe`) and pass `/d`, `/c` and the script as arguments. A child's environment is `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_*`, `APPDATA`, `LOCALAPPDATA`, `PATHEXT`, `ComSpec` and `ProgramFiles` from the host (the Windows names are set only there), plus the names `process.env` grants (matched exactly, ignoring case only on Windows, whose environment does). A child runs in the app's data directory (created when missing), or in `cwd`, an existing directory within an `fs.write` root, since the child may write where it runs. An embedding host can narrow the grants.
 
+A command or an argument written as `asset:/<path>` is a file the app ships ([Programs and other files](../docs/packaging.md#programs-and-other-files)), whose path the program gets: grant the command by that URL. `process.run("node", ["asset:/daemon/main.mjs"])` runs a script of the app's. One the app does not ship fails with `ENOENT`, as does any under `nsh run`, which serves the app's files over HTTP: run the packaged app.
+
 ```tsx tabs
 import process from "process";
 

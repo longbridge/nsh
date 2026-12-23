@@ -556,7 +556,7 @@ mod native {
     /// A checked launch: the command, its arguments, where and how long.
     pub(super) struct Launch {
         pub(super) command: String,
-        args: Vec<String>,
+        pub(super) args: Vec<String>,
         cwd: PathBuf,
         timeout: Option<Duration>,
         env: Vec<(OsString, OsString)>,
@@ -581,7 +581,7 @@ mod native {
             if command.is_empty() || command.contains('\0') {
                 return Err(JsError::Type("invalid executable".into()));
             }
-            // The manifest grants the `asset:/@<package>/<path>` name the
+            // The manifest grants the `asset:/<path>` name the
             // app's source writes; the resolution to a real path (where the
             // host put the file, in the packaged layout) comes after, and
             // stays inside.
@@ -592,58 +592,14 @@ mod native {
                     command,
                 ));
             }
-            // An `asset:/@<package>/<path>` command runs a file the app
-            // ships, where the host put it. The package-relative form is
-            // required: a tail with a root (`asset://bin/sh` strips to
-            // `/bin/sh`) or a `..` would leave the asset directories, and
-            // a file that has left them through a link does not run
-            // either.
-            let command = match command.strip_prefix("asset:/") {
-                Some(path) if !path.starts_with('@') => {
-                    return Err(JsError::Type(format!(
-                        "`{command}` is not an asset program: run \
-                         asset:/@<package>/<file> of a file the app ships"
-                    )));
-                }
-                Some(path) => {
-                    if path.contains("..") {
-                        return Err(JsError::Type(
-                            "an asset program path may not contain `..`".into(),
-                        ));
-                    }
-                    let Some(base) = sys.asset_base.as_ref() else {
-                        return Err(JsError::Error(format!(
-                            "`{command}` names a bundled file, and this host resolves no \
-                             asset paths (run the packaged app)"
-                        ))
-                        .with_code("ENOENT"));
-                    };
-                    if let AssetBase::Http(_) = base {
-                        return Err(JsError::Error(format!(
-                            "`{command}` names a bundled file, and in development the app's \
-                             assets are served over HTTP: run the packaged app"
-                        ))
-                        .with_code("ENOENT"));
-                    }
-                    // The first directory that has the file, which must
-                    // still be one of their files once the links of both
-                    // are resolved.
-                    match base
-                        .file(path)
-                        .filter(|file| file.is_file() && base.confines(file))
-                    {
-                        Some(file) => file.to_string_lossy().into_owned(),
-                        None => {
-                            return Err(JsError::Error(format!("the app ships no `{command}`"))
-                                .with_code("ENOENT"));
-                        }
-                    }
-                }
-                None => command,
-            };
+            let command = shipped_file(sys, command)?;
             if args.len() > 4096 {
                 return Err(JsError::Type("too many arguments".into()));
             }
+            let args = args
+                .into_iter()
+                .map(|arg| shipped_file(sys, arg))
+                .collect::<Result<_, _>>()?;
             let cwd = match cwd {
                 // A child may write where it runs: its directory needs a write grant.
                 Some(cwd) => sys
@@ -692,6 +648,50 @@ mod native {
                 timeout,
                 env: child_env(&sys.access),
             })
+        }
+    }
+
+    /// The path of the file an `asset:/<path>` command or argument names,
+    /// where the host put it; any other text as it is. A path with a root
+    /// (`asset://bin/sh` strips to `/bin/sh`) or a `..` would leave the
+    /// asset directories, and a file that has left them through a link is
+    /// not the app's either.
+    fn shipped_file(sys: &System, text: String) -> Result<String, JsError> {
+        let Some(path) = text.strip_prefix("asset:/") else {
+            return Ok(text);
+        };
+        if path.split('/').any(|part| part == "..") {
+            return Err(JsError::Type("an asset path may not contain `..`".into()));
+        }
+        // A drive (`C:`) and `\\` are Windows' ways to write a root.
+        if path.is_empty() || path.starts_with('/') || path.contains([':', '\\']) {
+            return Err(JsError::Type(format!(
+                "`{text}` does not name a file the app ships: write asset:/<path>"
+            )));
+        }
+        let missing = |why: &str| {
+            Err(
+                JsError::Error(format!("`{text}` names a bundled file, and {why}"))
+                    .with_code("ENOENT"),
+            )
+        };
+        let base = match sys.asset_base.as_ref() {
+            None => return missing("this host resolves no asset paths (run the packaged app)"),
+            Some(AssetBase::Http(_)) => {
+                return missing(
+                    "in development the app's assets are served over HTTP: run the packaged app",
+                );
+            }
+            Some(base) => base,
+        };
+        // The first directory that has the file, which must still be one of
+        // their files once the links of both are resolved.
+        match base
+            .file(path)
+            .filter(|file| file.is_file() && base.confines(file))
+        {
+            Some(file) => Ok(file.to_string_lossy().into_owned()),
+            None => Err(JsError::Error(format!("the app ships no `{text}`")).with_code("ENOENT")),
         }
     }
 
@@ -1924,6 +1924,32 @@ mod tests {
         .unwrap();
         same_file(&launch.command);
 
+        // The app's own files need no `@<package>`, and an argument names
+        // one the same way: a script for the interpreter that runs it.
+        let own = assets.join("daemon/main.mjs");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "").unwrap();
+        let launch = Launch::new(
+            &granted("asset:/daemon/main.mjs"),
+            "asset:/daemon/main.mjs".into(),
+            vec!["asset:/daemon/main.mjs".into(), "--port=0".into()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(launch.command, own.to_string_lossy());
+        assert_eq!(launch.args, [&*own.to_string_lossy(), "--port=0"]);
+        let error = Launch::new(
+            &granted("node"),
+            "node".into(),
+            vec!["asset:/daemon/other.mjs".into()],
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(message_of(error).contains("the app ships no"));
+
         // A path leading out of the asset directories is refused, granted
         // as written.
         let error = Launch::new(
@@ -1940,21 +1966,20 @@ mod tests {
         // A tail with a root is not a bundled file, however it is granted:
         // joined to a directory it would replace that directory and run a
         // host executable (`asset://bin/sh` strips to `/bin/sh`; a Windows
-        // drive, or a share, the same). A name without the `@<package>`
-        // root is the same refusal.
+        // drive, or a share, the same).
         for name in [
             "asset://bin/sh",
             "asset:/C:/Windows/System32/cmd.exe",
             "asset://localhost/C$/Windows/System32/cmd.exe",
             "asset:/\\\\localhost\\c$\\Windows\\System32\\cmd.exe",
-            "asset:/app",
+            "asset:/",
         ] {
             let error = Launch::new(&granted(name), name.into(), Vec::new(), None, None)
                 .err()
                 .unwrap();
             let message = message_of(error);
             assert!(
-                message.contains("not an asset program"),
+                message.contains("does not name a file the app ships"),
                 "{name}: {message}"
             );
         }

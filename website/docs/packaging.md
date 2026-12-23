@@ -1503,6 +1503,39 @@ Only `icon.android` takes this form.
 
 Without an icon, the system shows its default.
 
+## Programs and other files
+
+An app that comes with a helper program, such as a language server or a local service, lists it in `nsh.json` `assets`:
+the files and directories the app ships besides those it imports, relative to `nsh.json`. Give an object to list them
+per platform, with the keys `icon` takes:
+
+```json
+{
+  "assets": {
+    "macos": ["worker/macos"],
+    "windows": ["worker/windows"],
+    "linux": ["worker/linux"]
+  },
+  "capabilities": {
+    "process": { "execute": ["asset:/worker/windows/worker.exe"] }
+  }
+}
+```
+
+Build the files before `nsh package`. It copies them with the app's other assets, keeping each directory's layout, so
+the program finds its libraries and data relative to itself, and every package holds them: the archive, the installer
+and the [update](./app-updates.md) archive. A path that leaves the app's directory or does not exist stops the package.
+
+The app names each file by its `asset:/` URL, wherever the package put it: `process.run("asset:/worker/linux/worker")`
+starts a program, and an argument may name a file too ([Processes](../modules/standard-modules.md#processes)). A Rust
+crate ships the files of its own `assets/` directory with [`registry.assets(assets!())`](./images-and-assets.md), under
+`asset:/@<package>/`.
+
+On macOS the files are in `Contents/Resources/nsh/assets/`. With `--sign`, `nsh package` signs every program, library,
+framework and helper app among them, a crate's included, before the app, with Hardened Runtime as notarization requires.
+Each keeps the entitlements it was signed with, so sign a program that needs some, such as a JavaScript runtime, with
+them first. For an [unsigned package](#unsigned-packages), sign them before the app yourself.
+
 ## Launch screen
 
 From the tap on the icon until the app's first frame, iOS shows the app's launch screen: the system's background

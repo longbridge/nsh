@@ -228,6 +228,9 @@ pub(crate) struct AppConfig {
     /// App icon: a square PNG, SVG or Apple `.icon`, relative to `nsh.json`;
     /// one for every target or one per platform ([`AppIcon`]).
     pub(crate) icon: Option<AppIcon>,
+    /// The files the app ships besides those it imports, relative to
+    /// `nsh.json` ([`crate::app_assets`]).
+    pub(crate) assets: Option<crate::app_assets::AppAssets>,
     /// The lowest runtime that runs a signed package (`nsh publish`).
     pub(crate) min_runtime: Option<String>,
     /// The NSH versions the app is written for (`">=0.5"`), which every
@@ -1813,6 +1816,15 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         )),
         None => None,
     };
+    if let Some(crate::app_assets::AppAssets::Platforms(platforms)) = &mut config.assets {
+        platforms.retain(|platform, _| {
+            let known = AppIcon::PLATFORMS.contains(&platform.as_str());
+            if !known {
+                ignored.push(format!("unknown key `assets.{platform}`"));
+            }
+            known
+        });
+    }
     crate::apple::keep_privacy_manifest(&mut config.ios.privacy_manifest, &mut ignored);
     warn_ignored(&path, fields, &ignored);
     config.ios.launch_screen = config
@@ -2555,6 +2567,12 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
         crate::updater::add_config(config, &id, &config_dir(&entry), options.out, &mut built)?;
     }
+    crate::app_assets::add(
+        config.assets.as_ref(),
+        &config_dir(&entry),
+        options.target.asset_target(),
+        &mut built,
+    )?;
     // An app builds its own release runner: with only the native features
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
     // where cargo is, else it ships the prebuilt runner, which has all.
@@ -3134,13 +3152,10 @@ fn package_linux(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    for asset in built.assets_for(options.target.asset_target()) {
-        let dest = resources.join("assets").join(&asset.path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
-    }
+    crate::app_assets::copy(
+        built.assets_for(options.target.asset_target()),
+        &resources.join("assets"),
+    )?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let info = desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
@@ -3284,13 +3299,10 @@ fn package_tui(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    for asset in built.assets_for(options.target.asset_target()) {
-        let dest = resources.join("assets").join(&asset.path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
-    }
+    crate::app_assets::copy(
+        built.assets_for(options.target.asset_target()),
+        &resources.join("assets"),
+    )?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     fs::write(
         resources.join("app.json"),
@@ -3444,13 +3456,10 @@ fn package_macos(
     if let Some(json) = built.capabilities_json() {
         fs::write(nsh.join("capabilities.json"), json)?;
     }
-    for asset in built.assets_for(options.target.asset_target()) {
-        let dest = nsh.join("assets").join(&asset.path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
-    }
+    crate::app_assets::copy(
+        built.assets_for(options.target.asset_target()),
+        &nsh.join("assets"),
+    )?;
     copy_apple_sounds(config, built, &resources)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let mut info = serde_json::json!({ "name": name, "id": id, "version": version });
@@ -3625,6 +3634,7 @@ fn seal_macos_app(
     // The app's signature seals its extensions': sign them inside-out first.
     crate::app_extensions::sign_macos(extensions, Some(identity), out)?;
     let contents = app.join("Contents");
+    crate::app_assets::sign_macos(&contents.join("Resources/nsh/assets"), identity)?;
     if let Some(profile) = profile {
         // Embedded before signing: the signature seals it.
         fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
@@ -4757,8 +4767,20 @@ pub(crate) fn codesign_macos(
     identity: &str,
     entitlements: Option<&Path>,
 ) -> anyhow::Result<()> {
+    run_codesign(bundle, codesign_macos_args(bundle, identity, entitlements))
+}
+
+/// Signs code the app ships ready-made as [`codesign_macos`] does, keeping
+/// the entitlements of the signature it has.
+pub(crate) fn codesign_nested(code: &Path, identity: &str) -> anyhow::Result<()> {
+    let mut args = vec!["--preserve-metadata=entitlements".into()];
+    args.extend(codesign_macos_args(code, identity, None));
+    run_codesign(code, args)
+}
+
+fn run_codesign(bundle: &Path, args: Vec<OsString>) -> anyhow::Result<()> {
     let output = Command::new("codesign")
-        .args(codesign_macos_args(bundle, identity, entitlements))
+        .args(args)
         .stdout(Stdio::null())
         .output()
         .context("run codesign")?;
