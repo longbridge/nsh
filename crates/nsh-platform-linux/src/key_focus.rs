@@ -3211,6 +3211,56 @@ mod tests {
             });
         }
 
+        /// #7571: the surface's windows share one input method context, which
+        /// a window in the background neither ends nor takes.
+        #[test]
+        fn a_background_window_leaves_the_input_method_alone() {
+            run(|| {
+                if !x11() {
+                    return;
+                }
+                let surface = surface();
+                views(&surface);
+                let window = show(&surface);
+                let first = view(&surface, 2);
+                assert!(wait_until(|| first.is_mapped()));
+                let mut events = EventMask::default();
+                events.set(EventKind::Press, true);
+                events.set(EventKind::TextInput, true);
+                apply(&surface, &[MountItem::Events { id: 2, events }]);
+                let other = gtk::Window::new();
+                watch(&surface, &other);
+                other.present();
+                assert!(wait_until(|| other.is_mapped()));
+                crate::xtest::Xtest::with(|x| {
+                    x.focus(&window);
+                    assert!(wait_until(|| window.is_active() && !other.is_active()));
+                    focus(&first);
+                    let held = || crate::keyboard::ime_view(&surface).as_ref() == Some(&first);
+                    assert!(wait_until(held), "the focused view takes the context");
+                    crate::keyboard::sync_ime(&surface, &other);
+                    assert!(held(), "the other window has no say in the background");
+                    x.focus(&other);
+                    assert!(wait_until(|| other.is_active() && !window.is_active()));
+                    assert!(
+                        wait_until(|| crate::keyboard::ime_view(&surface).is_none()),
+                        "the window left in the background gives the context up"
+                    );
+                    crate::keyboard::sync_ime(&surface, &window);
+                    assert!(
+                        crate::keyboard::ime_view(&surface).is_none(),
+                        "its focused view does not take the context back there"
+                    );
+                    x.focus(&window);
+                    assert!(wait_until(|| window.is_active()));
+                    assert!(wait_until(held), "it does as the window is active again");
+                })
+                .expect("real XTest is required");
+                other.destroy();
+                window.destroy();
+            });
+        }
+
         /// An input method that composes in a window of its own: it takes
         /// Backspace and sends the field no preedit (Fcitx 5 with its
         /// preedit off), counting the presses it sees.
