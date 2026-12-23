@@ -1376,8 +1376,9 @@ fn cargo_test_command(krate: &AppCrate, filters: &[String], release: bool) -> Co
     if release {
         cmd.arg("--release");
     }
-    for filter in filters {
-        cmd.arg(filter);
+    if !filters.is_empty() {
+        cmd.arg("--");
+        cmd.args(filters);
     }
     cmd
 }
@@ -2097,12 +2098,56 @@ test src/lib.rs - App (line 3) ... ok
                 .collect()
         };
         assert!(!args(&[], false).iter().any(|a| a == "--release"));
+        assert!(!args(&[], false).iter().any(|a| a == "--"));
         assert!(args(&[], true).iter().any(|a| a == "--release"));
         let filtered = args(&["adds", "removes"], true);
         let release_at = filtered.iter().position(|a| a == "--release").unwrap();
+        let sep_at = filtered.iter().position(|a| a == "--").unwrap();
         let adds_at = filtered.iter().position(|a| a == "adds").unwrap();
         let removes_at = filtered.iter().position(|a| a == "removes").unwrap();
-        assert!(release_at < adds_at && adds_at < removes_at, "{filtered:?}");
+        assert!(
+            release_at < sep_at && sep_at < adds_at && adds_at < removes_at,
+            "{filtered:?}"
+        );
+    }
+
+    #[test]
+    fn cargo_test_command_runs_multiple_filters() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-cargo-test-multi-filter-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"multi-filter-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n\
+             #[test] fn adds() { assert_eq!(1 + 1, 2); }\n\
+             #[test] fn removes() { assert_eq!(2 - 1, 1); }\n\
+             #[test] fn skipped() { assert_eq!(0, 0); }\n\
+             }\n",
+        )
+        .unwrap();
+        let krate = AppCrate::new("multi-filter-demo".into(), dir.clone());
+        let filters = vec!["adds".to_owned(), "removes".to_owned()];
+        let output = cargo_test_command(&krate, &filters, false)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "cargo test with multiple filters failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(stdout.contains("test tests::adds ... ok"), "{stdout}");
+        assert!(stdout.contains("test tests::removes ... ok"), "{stdout}");
+        assert!(!stdout.contains("test tests::skipped"), "{stdout}");
     }
 
     #[test]

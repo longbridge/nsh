@@ -538,6 +538,8 @@ drawing pass: `render::draw_into` opens a frame (`decor::begin_frame`, nested of
 closes it on early returns), `get_or_make` records it beside the LRU use, and eviction drops other passes' bitmaps
 first, so a pass keeps what it draws with. When every cached bitmap is current the bound still wins and the oldest
 current bitmaps go; the bitmap just returned is already cloned out for its caller.
+The stop collections of linear and radial gradients (`decor/gradient.rs`), a texture each, are kept while recent passes
+use them, at most 256.
 
 Outer shadows and translated continuous inset shadows use a compact bitmap where the middle can
 be stretched. The outer slices retain the blur and full corner transitions of both the mask and the
@@ -827,29 +829,38 @@ ends when the last destination disappears or the surface stops.
 
 `DragEnter` reads and retains the `CF_HDROP` filename list (not file contents)
 for `onFileDragEnter`, keeping `QueryGetData` eligibility when `CF_HDROP` fails
-to render at entry and reporting no URL while `CF_HDROP` is offered. Moves
-between destinations reuse the retained offer. When `CF_HDROP` is not offered
-at entry, or yields no local file at drop, `DragEnter` and `Drop` read
-`UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated UTF-16) and fall
-back to `UniformResourceLocator` (`CFSTR_INETURLA`, NUL-terminated ANSI),
-bounded to `MAX_URL_LEN` characters plus NUL and filtered through
-`nsh_core::platform::web_link` (only absolute `http:`/`https:` URLs with a
-host; plain-text formats are ignored and an unreadable or rejected URL does not
-accept the drag). The URL format carries no per-item association with
-`CF_HDROP`, so a drag with local files delivers only the files (covering a
-browser dragging an image as a temporary file plus its URL); NSH does not read
-`FILEDESCRIPTOR`/`FILECONTENTS` on Windows, so an image a browser offers only
-as file contents plus its URL arrives as its link. Enter and over callbacks
-convert screen pixels to client points and use retained view hit testing,
-stopping at a modal root. Eligible targets advertise Copy for either files or a
-web link. Drop reads the local file list in native order and converts absolute
-paths to escaped file URLs, or reads the web link, releasing the storage medium
-with `ReleaseStgMedium`; local-only drags keep `EventPayload::FileDrop` /
-`EventPayload::FileDropAt`, while drags with links send
-`EventPayload::FileContents` with `links` (and `pagePosition` on drop). Leave,
-drop, disablement and deletion clear the active destination. Applications
-decide what to do with the URLs; receiving a drop does not itself open or
-transfer a file.
+to render at entry and reporting no URL while `CF_HDROP` is offered (unless
+`CF_HDROP` yields no readable path and an inline image format is also offered).
+Moves between destinations reuse the retained offer. When `CF_HDROP` is not
+offered at entry, or yields no readable local file at drop, `DragEnter` and
+`Drop` check `UniformResourceLocatorW` (`CFSTR_INETURLW`, NUL-terminated
+UTF-16) with fallback to `UniformResourceLocator` (`CFSTR_INETURLA`,
+NUL-terminated ANSI), bounded to `MAX_URL_LEN` characters plus NUL. Local
+`file:` URLs (empty or `localhost` host only; remote UNC/SMB hosts are rejected)
+are canonicalized to absolute `file:` URIs and delivered in `uris` alongside
+`CF_HDROP` drags. When no readable local file is offered, encoded image formats
+(`PNG`, `image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp` over
+`TYMED_HGLOBAL` or `TYMED_ISTREAM`) and `CF_DIBV5` / `CF_DIB` (`TYMED_HGLOBAL`,
+converted to PNG via WIC off the UI thread) are accepted and delivered in
+`files` as `EventPayload::FileContents`, bounded to `MAX_PICKED_FILE_BYTES`;
+oversized payloads report `PickedStatus::TooLarge`. `DragEnter` only queries
+availability (`QueryGetData`) for image formats without reading their data, and
+takes precedence over `http:`/`https:` web links filtered through
+`nsh_core::platform::web_link` (plain-text formats are ignored, and an
+unreadable or rejected URL does not accept the drag). When an inline image
+format cannot be decoded on drop, a valid web link on the same drag is used as
+a fallback. An unreadable single-file `CF_HDROP` or `file:` URL paired with
+inline image data names the dropped image after that file's stem; otherwise it
+is named `image-1.<ext>`. Normal drags with readable files and no image format
+do not probe disk. NSH does not read `FILEDESCRIPTOR`/`FILECONTENTS` on Windows.
+Enter and over callbacks convert screen pixels to client points and use
+retained view hit testing, stopping at a modal root. Eligible targets
+advertise Copy. Drop releases every storage medium with `ReleaseStgMedium`;
+local-only drags keep `EventPayload::FileDrop` / `EventPayload::FileDropAt`,
+while drags with links or image contents send `EventPayload::FileContents` (with
+`pagePosition` on drop). Leave, drop, disablement and deletion clear the active
+destination. Applications decide what to do with the URLs or image bytes;
+receiving a drop does not itself open or transfer a file.
 
 This implementation still needs compilation and Explorer drag verification on
 Windows, including target switching, cancellation, modal isolation, directories
