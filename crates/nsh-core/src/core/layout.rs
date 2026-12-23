@@ -358,7 +358,7 @@ impl<M: TextEngine> Core<M> {
     /// Android); without one ([`crate::NO_NATIVE_HEADER`]) a screen's
     /// `header` slot is placed at its top.
     pub(super) fn native_header(&self) -> bool {
-        self.header_heights != crate::NO_NATIVE_HEADER
+        self.header_heights.get() != crate::NO_NATIVE_HEADER
     }
 
     /// Whether the screen's native header draws a large title: only UIKit
@@ -499,9 +499,9 @@ impl<M: TextEngine> Core<M> {
                     measured
                 } else {
                     let bar = if large_title {
-                        self.header_heights.1
+                        self.header_heights().1
                     } else {
-                        self.header_heights.0
+                        self.header_heights().0
                     };
                     bar.0 + self.top_overlap(parent)
                 };

@@ -479,6 +479,195 @@ fn FileMenu() -> impl IntoElement {
         .child(text(move || format!("chose:{}", chose.get())))
 }
 
+/// A menu of 60 items, 30 points each, under a 40-point `header`, with a
+/// 16-point grabber as a sheet.
+#[component]
+fn TitledMenu() -> impl IntoElement {
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        menu()
+            .trigger(
+                view()
+                    .test_id("sort")
+                    .w(px(80.0))
+                    .h(px(30.0))
+                    .child(text("Sort")),
+            )
+            .grabber(true)
+            .grabber_content(view().test_id("grip").h(px(16.0)))
+            .header(view().test_id("header").h(px(40.0)).child(text("Sort by")))
+            .children((0..60).map(|i| {
+                menu_item()
+                    .test_id(&format!("item-{i}"))
+                    .h(px(30.0))
+                    .child(text(format!("Item {i}")))
+            })),
+    )
+}
+
+/// The header is the popup's or sheet's first child, above the items and
+/// outside their scroll view: it keeps its height and its place while a
+/// menu taller than its room scrolls under it, and comes with each opening.
+#[test]
+fn the_header_stays_above_a_long_menus_items() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<TitledMenu>())
+        };
+        config.environment.os = os;
+        config.environment.idiom = idiom;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        let bounds = |app: &Headless, test_id: &str| {
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some(test_id))
+                .unwrap_or_else(|| panic!("{os:?}: a view {test_id}"))
+                .bounds
+        };
+        assert!(!app.shows("Sort by"), "{os:?}");
+        app.press("id:sort").unwrap();
+        app.wait_for("Sort by").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        let header = bounds(&app, "header");
+        let first = bounds(&app, "item-0");
+        assert_eq!(header.size.height, px(40.0), "{os:?}: it keeps its height");
+        // A sheet's grabber comes first; a popup has none.
+        if idiom == Idiom::Phone {
+            assert_eq!(bounds(&app, "grip").bottom(), header.origin.y, "{os:?}");
+        }
+        assert_eq!(
+            header.bottom(),
+            first.origin.y,
+            "{os:?}: the items start under it"
+        );
+        assert!(
+            header.origin.y >= px(0.0),
+            "{os:?}: it is in the window: {header:?}"
+        );
+
+        // The last item scrolls into view under it; the header has not moved.
+        app.press_key("end").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        let last = bounds(&app, "item-59");
+        assert_eq!(bounds(&app, "header"), header, "{os:?}: it stays in place");
+        assert!(last.origin.y >= header.bottom(), "{os:?}: {last:?}");
+        assert!(
+            last.bottom() <= px(844.0),
+            "{os:?}: the last item is in view: {last:?}"
+        );
+
+        // Gone with the menu, there again at the next opening.
+        app.press_key("escape").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        assert!(!app.shows("Sort by"), "{os:?}");
+        app.press("id:sort").unwrap();
+        app.wait_for("Sort by").unwrap();
+    }
+}
+
+const LONG_HEADER: &str = "A header far longer than the widest of the items in the menu below it";
+
+/// A menu and a context menu, each of two short items under a header whose
+/// text is far longer, and a menu of two short items under a short one.
+#[component]
+fn LongTitledMenus() -> impl IntoElement {
+    let trigger = |id: &'static str| view().test_id(id).w(px(80.0)).h(px(30.0)).child(text(id));
+    let item = |id: &'static str, label: &'static str| {
+        menu_item().test_id(id).h(px(30.0)).child(text(label))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(trigger("sort"))
+                .header(text(LONG_HEADER))
+                .child(item("name", "Name"))
+                .child(item("size", "Size")),
+        )
+        .child(
+            context_menu()
+                .trigger(trigger("doc"))
+                .header(text(LONG_HEADER))
+                .child(item("name", "Name"))
+                .child(item("size", "Size")),
+        )
+        .child(
+            menu()
+                .trigger(trigger("order"))
+                .header(text("Sort by"))
+                .child(item("name", "Up"))
+                .child(item("size", "Down")),
+        )
+}
+
+/// As a popup a menu fits its items, not its header: a header longer than
+/// every item wraps in the popup's width and does not widen it, a `Menu`'s
+/// and a `ContextMenu`'s alike. With a header the popup is at least 128
+/// points wide, so a short one stays on its line over narrow items.
+#[test]
+fn a_long_header_wraps_in_the_popups_width() {
+    // The trigger to open, by a press or the secondary button, and the
+    // header's text.
+    for (trigger, secondary, title) in [
+        ("sort", false, LONG_HEADER),
+        ("doc", true, LONG_HEADER),
+        ("order", false, "Sort by"),
+    ] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<LongTitledMenus>())
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        match secondary {
+            true => app.right_click(&format!("id:{trigger}")).unwrap(),
+            false => app.press(&format!("id:{trigger}")).unwrap(),
+        }
+        app.wait_for(title).unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        let item = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("name"))
+            .unwrap_or_else(|| panic!("{trigger}: the first item"))
+            .bounds;
+        let header = app
+            .screen()
+            .layout(&format!("text:{title}"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert_eq!(
+            item.size.width,
+            px(128.0),
+            "{trigger}: the floor, not the header's width: {item:?}"
+        );
+        assert!(
+            item.origin.x >= px(40.0),
+            "{trigger}: it stays where it opened: {item:?}"
+        );
+        assert!(
+            header.size.width <= item.size.width,
+            "{trigger}: the header keeps to the popup's width: {header:?} over {item:?}"
+        );
+        assert_eq!(
+            header.size.height > px(30.0),
+            title == LONG_HEADER,
+            "{trigger}: a long header wraps, a short one does not: {header:?}"
+        );
+        assert!(
+            header.bottom() <= item.origin.y,
+            "{trigger}: the items start under all of it: {header:?} over {item:?}"
+        );
+    }
+}
+
 /// A search field over the File menu: the field edits while the pointer
 /// opens the menu, whose trigger takes no focus from it (`focusable(false)`,
 /// as a toolbar's button on macOS). The text says the item chosen last.
