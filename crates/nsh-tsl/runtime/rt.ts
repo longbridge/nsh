@@ -170,6 +170,18 @@ function replace(parent: ViewNode, current: ViewNode[], next: ViewNode[], marker
     for (let i = current.length; i < next.length; i++) insertNode(parent.id, next[i].id, marker);
     return;
   }
+  // `next` in `current`'s order with some gone (a page popped, a dialog
+  // closed): only those removed.
+  let kept = 0;
+  for (let i = 0; i < current.length && kept < next.length; i++) if (current[i] === next[kept]) kept++;
+  if (kept === next.length) {
+    kept = 0;
+    for (const c of current) {
+      if (kept < next.length && c === next[kept]) kept++;
+      else removeNode(parent.id, c.id);
+    }
+    return;
+  }
   for (const c of current) removeNode(parent.id, c.id);
   for (const n of next) insertNode(parent.id, n.id, marker);
 }
@@ -191,13 +203,24 @@ function reconcile(parent: ViewNode, value: any, current: ViewNode[], marker: nu
   return next;
 }
 
+/** Whether `value` changes: a function, or a list holding one (consecutive
+ * dynamic children share an `insert`; a component among them may give an
+ * accessor, as `Dialog` does). */
+function changes(value: any): boolean {
+  if (typeof value === "function") return true;
+  if (!Array.isArray(value)) return false;
+  const items: any[] = value;
+  for (const item of items) if (changes(item)) return true;
+  return false;
+}
+
 /** Children that may change: followed by a render effect. */
 export function insert(parent: ViewNode, value: any, marker?: ViewNode): void {
   const before = marker === undefined ? 0 : marker.id;
-  if (typeof value === "function") {
+  if (changes(value)) {
     let current: ViewNode[] = [];
     renderEffect((): void => {
-      current = reconcile(parent, value(), current, before);
+      current = reconcile(parent, typeof value === "function" ? value() : value, current, before);
     });
     return;
   }

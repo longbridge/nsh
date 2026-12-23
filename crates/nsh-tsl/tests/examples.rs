@@ -112,6 +112,179 @@ fn base_components_render_and_answer() {
     );
 }
 
+/// The ids of the elements of tag `tag` made by `ops`.
+fn created(ops: &[Op], tag: nsh_core::Tag) -> Vec<u32> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Create { id, tag: t } if *t == tag => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The id of the text node `text` made last by `ops`, and its ancestors'
+/// ids as `ops` insert them (nearest first).
+fn text_path(ops: &[Op], text: &str) -> Vec<u32> {
+    let Some(mut id) = ops.iter().rev().find_map(|op| match op {
+        Op::CreateText { id, text: t } if t == text => Some(*id),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    let mut path = vec![id];
+    while let Some(parent) = ops.iter().find_map(|op| match op {
+        Op::Insert { parent, child, .. } if *child == id => Some(*parent),
+        _ => None,
+    }) {
+        path.push(parent);
+        id = parent;
+    }
+    path
+}
+
+/// The ops making and placing nodes, one per line.
+fn brief(ops: &[Op]) -> String {
+    ops.iter()
+        .filter(|op| {
+            matches!(
+                op,
+                Op::Create { .. }
+                    | Op::CreateText { .. }
+                    | Op::SetText { .. }
+                    | Op::Insert { .. }
+                    | Op::Remove { .. }
+            )
+        })
+        .map(|op| format!("{op:?}\n"))
+        .collect()
+}
+
+#[test]
+fn navigation_pushes_pops_and_closes() {
+    let mut app = start("../crates/nsh-tsl/tests/fixtures/nav.tsx");
+    let take = |app: &mut nsh_tsl::App| {
+        let mut ops = Vec::new();
+        app.take_ops(&mut ops);
+        ops
+    };
+    let ops = take(&mut app);
+    let stacks = created(&ops, nsh_core::Tag::Stack);
+    assert_eq!(stacks.len(), 1, "{}", brief(&ops));
+    let stack = stacks[0];
+    // The first page, in the stack, with its header in a header item:
+    // (text node, `<Text>`, item, page).
+    let home = created(&ops, nsh_core::Tag::Screen);
+    assert_eq!(home.len(), 1, "{}", brief(&ops));
+    let home = home[0];
+    let path = text_path(&ops, "Home page");
+    assert!(
+        path.contains(&home) && path.contains(&stack),
+        "{path:?} {}",
+        brief(&ops)
+    );
+    let header = text_path(&ops, "Home header");
+    let items = created(&ops, nsh_core::Tag::HeaderItem);
+    assert!(
+        items.len() == 1 && header.get(2) == Some(&items[0]) && header.get(3) == Some(&home),
+        "{header:?} {}",
+        brief(&ops)
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp { id, prop: nsh_core::Prop::HeaderSlot(_) } if *id == items[0]
+        )),
+        "{}",
+        brief(&ops)
+    );
+    // The page and the dialog listen to their dismissal.
+    let modal = created(&ops, nsh_core::Tag::Modal);
+    assert_eq!(modal.len(), 1, "{}", brief(&ops));
+    let dismissals = listened(&ops, EventKind::Dismiss);
+    assert!(
+        dismissals.contains(&home) && dismissals.contains(&modal[0]),
+        "{}",
+        brief(&ops)
+    );
+    let t = texts(&ops);
+    assert!(t.iter().any(|t| t == "Dialog body"), "{}", brief(&ops));
+    assert!(t.iter().any(|t| t == "none"), "{}", brief(&ops));
+
+    // A push renders the second page into the stack (`onChange`).
+    // (Buttons: a `<View onPress>`'s handler takes a `PressEvent`, which
+    // ts-lite cannot call by reflection yet.)
+    let press = |app: &mut nsh_tsl::App, button: u32| {
+        app.dispatch_event(
+            button,
+            EventKind::NativeEvent,
+            &EventPayload::Native {
+                name: "press".into(),
+                data: serde_json::Value::Null,
+            },
+        );
+    };
+    let push = path[2];
+    press(&mut app, push);
+    let ops = take(&mut app);
+    let detail = created(&ops, nsh_core::Tag::Screen);
+    assert_eq!(detail.len(), 1, "{}", brief(&ops));
+    let detail = detail[0];
+    let inserted = |ops: &[Op], page: u32| {
+        ops.iter().any(|op| {
+            matches!(op, Op::Insert { parent, child, .. } if *parent == stack && *child == page)
+        })
+    };
+    let removed = |ops: &[Op], page: u32| {
+        ops.iter().any(
+            |op| matches!(op, Op::Remove { parent, child } if *parent == stack && *child == page),
+        )
+    };
+    assert!(inserted(&ops, detail), "{}", brief(&ops));
+    assert!(
+        texts(&ops).iter().any(|t| t == "home,detail"),
+        "{}",
+        brief(&ops)
+    );
+
+    // The user pops it natively: the route goes, the app hears it.
+    app.dispatch_event(detail, EventKind::Dismiss, &EventPayload::None);
+    let ops = take(&mut app);
+    assert!(removed(&ops, detail), "{}", brief(&ops));
+    // The page under it stays where it is.
+    assert!(
+        !removed(&ops, home) && !inserted(&ops, home),
+        "{}",
+        brief(&ops)
+    );
+    let t = texts(&ops);
+    assert!(t.iter().any(|t| t == "home"), "{}", brief(&ops));
+    assert!(t.iter().any(|t| t == "1"), "{}", brief(&ops));
+
+    // Pushed again (a new page), then popped by the app.
+    press(&mut app, push);
+    let ops = take(&mut app);
+    let again = created(&ops, nsh_core::Tag::Screen);
+    assert!(again.len() == 1 && again[0] != detail, "{}", brief(&ops));
+    let pop = text_path(&ops, "Detail page")[2];
+    press(&mut app, pop);
+    let ops = take(&mut app);
+    assert!(removed(&ops, again[0]), "{}", brief(&ops));
+    assert!(texts(&ops).iter().any(|t| t == "home"), "{}", brief(&ops));
+
+    // Escape on the dialog closes it (`onOpenChange`), which removes it
+    // (and it alone).
+    app.dispatch_event(modal[0], EventKind::RequestClose, &EventPayload::None);
+    let ops = take(&mut app);
+    let removals: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Remove { child, .. } => Some(*child),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removals, [modal[0]], "{}", brief(&ops));
+}
+
 /// Which examples start (`cargo test -p nsh-tsl --test examples -- --ignored
 /// --nocapture`): each one's first errors.
 #[test]

@@ -188,6 +188,23 @@ export interface InputProps extends CommonProps<InputStyle, InputRef>, InputHost
 export const Input = hostComponent<InputProps>(\"input\", true);
 ";
 
+/// The native values `runtime/navigation.ts` implements (nsh-js's
+/// `navigation::EXPORTS`).
+const NAVIGATION: &[&str] = &["createNavStack", "NavStack", "NavPage", "Dialog"];
+
+/// The types of [`NAVIGATION`] (nsh-js's `navigation::TYPES`).
+const NAVIGATION_TYPES: &[&str] = &[
+    "NavStackState",
+    "NavStackProps",
+    "NavStackChangeEvent",
+    "StatusBarForeground",
+    "StatusBar",
+    "HeaderStyle",
+    "NavPageProps",
+    "DialogChangeReason",
+    "DialogProps",
+];
+
 /// A set's implementation module: its components, typed as declared
 /// (`dts`, whose types it imports from `decl`), rendered by their specs.
 fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
@@ -292,13 +309,26 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
             _ => {}
         }
     }
-    // Values `nsh-js` makes for the set: `Input` is a host element.
+    // Values `nsh-js` makes for the set: `Input` is a host element, the
+    // navigation is `nsh:navigation`'s (with its types).
+    let mut navigation = Vec::new();
     for name in set.native_value_names() {
         if *name == "Input" && done.insert("Input".to_owned()) {
             body.push_str(INPUT);
             done.insert("InputProps".to_owned());
             done.insert("IOSInputProps".to_owned());
+        } else if NAVIGATION.contains(name) && done.insert((*name).to_owned()) {
+            navigation.push(*name);
         }
+    }
+    if !navigation.is_empty() {
+        let _ = writeln!(
+            body,
+            "export {{ {} }} from \"nsh:navigation\";\nexport type {{ {} }} from \"nsh:navigation\";",
+            navigation.join(", "),
+            NAVIGATION_TYPES.join(", ")
+        );
+        done.extend(NAVIGATION_TYPES.iter().map(|t| (*t).to_owned()));
     }
     let core_types: Vec<_> = core_types.into_iter().collect();
     let _ = writeln!(

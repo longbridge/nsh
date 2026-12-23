@@ -10,15 +10,30 @@
 
 use std::collections::HashSet;
 
-/// The names `source` (TypeScript) exports by declaration.
+/// The names `source` (TypeScript) exports by declaration, and by
+/// one-line re-exports (`export { a, b as c } from "m";`).
 pub(crate) fn exported_names(source: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     for line in source.lines() {
         if let Some(name) = declared_name(line) {
             out.insert(name);
+        } else if let Some(names) = reexported_names(line) {
+            out.extend(names);
         }
     }
     out
+}
+
+/// The names a one-line `export { … }` (or `export type { … }`) statement
+/// starting `line` exports.
+fn reexported_names(line: &str) -> Option<impl Iterator<Item = String> + '_> {
+    let rest = line.strip_prefix("export ")?;
+    let rest = rest.strip_prefix("type ").unwrap_or(rest);
+    let (names, _) = rest.strip_prefix('{')?.split_once('}')?;
+    Some(names.split(',').filter_map(|name| {
+        let name = name.trim().rsplit(' ').next()?;
+        (!name.is_empty()).then(|| name.to_owned())
+    }))
 }
 
 /// The name a top-level `export` statement starting `line` declares.
@@ -167,9 +182,9 @@ mod tests {
     #[test]
     fn names() {
         let names = exported_names(
-            "export function a() {}\nexport const b = 1;\nexport interface C {}\nexport type D = 1;\nexport class E {}\nconst f = 2;\n",
+            "export function a() {}\nexport const b = 1;\nexport interface C {}\nexport type D = 1;\nexport class E {}\nconst f = 2;\nexport { G, h as H } from \"m\";\nexport type { I } from \"m\";\n",
         );
-        for n in ["a", "b", "C", "D", "E"] {
+        for n in ["a", "b", "C", "D", "E", "G", "H", "I"] {
             assert!(names.contains(n), "{n}");
         }
         assert!(!names.contains("f"));
