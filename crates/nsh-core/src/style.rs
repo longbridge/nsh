@@ -807,7 +807,8 @@ fn capitalize(s: &str) -> String {
             out.push(c);
             match c {
                 '\'' | '\u{2019}' | '\u{B7}' => inside = letter,
-                '_' => inside = true,
+                // Neither ends a word nor starts one: `e_f`, `_foo`.
+                '_' => {}
                 _ if is_joined(c) => continue,
                 _ => inside = false,
             }
@@ -7175,6 +7176,7 @@ mod tests {
                 "O'neil O\u{2019}neil Co-Op's",
             ),
             ("a/b c.d e_f g:h", "A/B C.D E_f G:H"),
+            ("_foo __foo -_x 1_a", "_Foo __Foo -_X 1_a"),
             (
                 "(paren) \"quote\" \u{2018}single\u{2019}",
                 "(Paren) \"Quote\" \u{2018}Single\u{2019}",
