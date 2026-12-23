@@ -4652,6 +4652,7 @@ fn sync_all_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: 
         .retain(|id, _| *id == DOC || alive.contains(id));
     geo.frames
         .retain(|id, _| alive.contains(&(id & !(1 << 62))));
+    geo.block_rooms.retain(|id, _| alive.contains(id));
     geo.texts.retain(|id, _| texts.contains_key(id));
     for (id, start) in texts {
         let g = geo.texts.entry(id).or_default();
@@ -4801,6 +4802,7 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
         tree.children.remove(&id);
         tree.positions.remove(&id);
         geo.frames.remove(&id);
+        geo.block_rooms.remove(&id);
         geo.frames.remove(&slot_id(id));
         geo.holders.remove(&id);
         geo.texts.remove(&id);

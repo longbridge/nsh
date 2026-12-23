@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use nsh_core::{TextGeometry, TextLine, TextLineBreak, TextPosition, prelude::*};
 
+use super::controller::BlockItem;
 use crate::rich_editor::state::Affinity;
 
 /// The block id of the document itself (its children's parent).
@@ -139,6 +140,9 @@ pub(crate) struct Geometry {
     /// content slot: its block, measured in the block's box); `None` for a
     /// frame in the content box.
     pub(crate) frames: rustc_hash::FxHashMap<u64, (Option<u64>, Bounds<Points>)>,
+    /// The room each top-level block takes, as the window of a long document
+    /// counts it ([`Geometry::measure_blocks`]); kept while it is unmounted.
+    pub(crate) block_rooms: rustc_hash::FxHashMap<u64, BlockRoom>,
     /// Where a block's children start in its box, when they sit in a
     /// holder that is not the block's own origin (a task item's content,
     /// after its checkbox): their frames are in the holder, not the block.
@@ -238,7 +242,110 @@ pub(crate) enum Hit {
     Node(usize),
 }
 
+/// The room a top-level block takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BlockRoom {
+    pub(crate) height: f32,
+    /// From its top to the next block's.
+    pub(crate) pitch: f32,
+    /// The next block had no frame: `pitch` is worked out from the others.
+    guessed: bool,
+}
+
+/// The spaces two blocks can have between them. A larger one is no margin:
+/// the frames are from layouts with other spacers. Far down a document, the
+/// frames of blocks that touch overlap by what an `f32` cannot tell.
+const GAPS: std::ops::Range<f32> = -0.5..200.0;
+
+impl BlockRoom {
+    /// A room whose pitch is not from two frames.
+    pub(super) fn guess(height: f32, pitch: f32) -> Self {
+        Self {
+            height,
+            pitch,
+            guessed: true,
+        }
+    }
+}
+
 impl Geometry {
+    /// Notes the room the top-level blocks `mounted` take, by their frames.
+    ///
+    /// Frames are rounded to device pixels where they are, so a block's
+    /// height and pitch vary by a pixel with its position, and that is up to
+    /// the spacer before it, worked out from the pitches. Following them
+    /// would move the blocks to round once more, without end, so a change by
+    /// rounding is not taken. The blocks that enter and leave the window
+    /// together, `step` of them, are noted together: pitches from one layout
+    /// add up to the way it had between them, whatever each was rounded to,
+    /// so the spacer that takes their place is as high within a pixel.
+    pub(super) fn measure_blocks(&mut self, mounted: &[BlockItem], step: usize, pixel_ratio: f32) {
+        let frames: Vec<Option<(f32, f32)>> = mounted
+            .iter()
+            .map(|item| match self.frames.get(&item.id) {
+                Some((Some(DOC), b)) => Some((b.origin.y.0, b.size.height.0)),
+                _ => None,
+            })
+            .collect();
+        // Each block's height and pitch now, the pitch where the next block
+        // has a frame too.
+        let rooms: Vec<Option<(f32, Option<f32>)>> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, frame)| {
+                let (top, height) = (*frame)?;
+                let pitch = frames
+                    .get(i + 1)
+                    .copied()
+                    .flatten()
+                    .map(|(next, _)| next - top)
+                    .filter(|pitch| GAPS.contains(&(pitch - height)));
+                Some((height, pitch))
+            })
+            .collect();
+        let (gaps, count) = rooms
+            .iter()
+            .flatten()
+            .filter_map(|&(height, pitch)| Some(pitch? - height))
+            .fold((0.0f32, 0usize), |(sum, n), gap| (sum + gap, n + 1));
+        let gap = if count > 0 { gaps / count as f32 } else { 0.0 };
+
+        // Two roundings of one length are at most a pixel apart.
+        let differs = |by: f32| (by * pixel_ratio).abs() > 1.5;
+        for (items, rooms) in mounted.chunks(step).zip(rooms.chunks(step)) {
+            let mut drift = 0.0f32;
+            let changed = items.iter().zip(rooms).any(|(item, room)| {
+                let &Some((height, pitch)) = room else {
+                    return false;
+                };
+                let Some(known) = self.block_rooms.get(&item.id) else {
+                    return true;
+                };
+                let by = pitch.map_or(0.0, |pitch| pitch - known.pitch);
+                drift += by;
+                differs(height - known.height) || differs(by) || known.guessed && pitch.is_some()
+            });
+            if !changed && !differs(drift) {
+                continue;
+            }
+            for (item, room) in items.iter().zip(rooms) {
+                let &Some((height, pitch)) = room else {
+                    continue;
+                };
+                let room = match (pitch, self.block_rooms.get(&item.id)) {
+                    (Some(pitch), _) => BlockRoom {
+                        height,
+                        pitch,
+                        guessed: false,
+                    },
+                    (None, Some(known)) if !differs(height - known.height) => continue,
+                    (None, _) => BlockRoom::guess(height, height + gap),
+                };
+                self.block_rooms.insert(item.id, room);
+            }
+        }
+    }
+
     /// Textblock `g`'s first content position, with the shifts since.
     pub(crate) fn start(&self, g: &TextGeo) -> usize {
         self.shifts.at(g.start, g.epoch)

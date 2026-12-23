@@ -209,6 +209,8 @@ spacers whose heights come from the blocks' last measured frames (the measured a
 mounted). Shorter documents mount every block. The window follows document changes, the selection, the scroll offset,
 and the viewport. It takes new top-level frames and the content inset together after layout (`doc_frames_rev`).
 Gap estimates use adjacent mounted blocks, whose frames share the same spacers.
+A height or gap that changes by no more than a device pixel keeps its old value there: frames are rounded to device
+pixels where they are, the spacers decide where that is, and following the rounding never comes to rest.
 
 Geometry (`geometry.rs`): maps document positions to laid-out coordinates and back by querying each textblock's
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers

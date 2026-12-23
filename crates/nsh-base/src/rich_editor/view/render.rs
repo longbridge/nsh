@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
+    geometry::{BlockRoom, COMPOSITION_SIDE, DOC, Geometry, InlineMap, Run, slot_id},
     node_view::{DecorationViewCx, MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
@@ -682,53 +682,28 @@ struct Window {
     below: f32,
 }
 
-/// Top-level block heights plus the estimated gap between blocks. Blocks
-/// without frames use the average height of measured blocks.
-fn block_pitches(
-    geo: &super::geometry::Geometry,
-    items: &[BlockItem],
-    mounted: (usize, usize),
-) -> (Vec<f32>, f32) {
-    // Each block's frame, looked up once.
-    let frames: Vec<Option<&Bounds<Points>>> = items
+/// The room each top-level block takes: the average of the others for a
+/// block never laid out.
+fn block_rooms(geo: &Geometry, items: &[BlockItem]) -> Vec<BlockRoom> {
+    // Each block's room, looked up once.
+    let known: Vec<Option<BlockRoom>> = items
         .iter()
-        .map(|item| {
-            geo.frames
-                .get(&item.id)
-                .filter(|(parent, _)| *parent == Some(DOC))
-                .map(|(_, b)| b)
-        })
+        .map(|item| geo.block_rooms.get(&item.id).copied())
         .collect();
-    // Sample gaps only between mounted neighbours. Cached frames still give
-    // heights, but their origins come from different spacer heights.
-    let pairs = mounted.0..mounted.1.saturating_sub(1);
-    let (mut sum, mut count, mut gaps, mut gap_count) = (0.0f32, 0usize, 0.0f32, 0usize);
-    for (i, frame) in frames.iter().enumerate() {
-        if let Some(b) = frame {
-            sum += b.size.height.0;
-            count += 1;
-            if pairs.contains(&i)
-                && let Some(next) = frames.get(i + 1).copied().flatten()
-            {
-                let gap = next.origin.y.0 - (b.origin.y.0 + b.size.height.0);
-                if (0.0..200.0).contains(&gap) {
-                    gaps += gap;
-                    gap_count += 1;
-                }
-            }
-        }
+    let (mut height, mut pitch, mut count) = (0.0f32, 0.0f32, 0usize);
+    for room in known.iter().flatten() {
+        height += room.height;
+        pitch += room.pitch;
+        count += 1;
     }
-    let average = if count > 0 { sum / count as f32 } else { 24.0 };
-    let gap = if gap_count > 0 {
-        gaps / gap_count as f32
-    } else {
-        0.0
+    let average = match count {
+        0 => BlockRoom::guess(24.0, 24.0),
+        n => BlockRoom::guess(height / n as f32, pitch / n as f32),
     };
-    let pitches = frames
-        .iter()
-        .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
-        .collect();
-    (pitches, gap)
+    known
+        .into_iter()
+        .map(|room| room.unwrap_or(average))
+        .collect()
 }
 
 fn block_index_at(
@@ -763,8 +738,12 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         };
     }
     let (pitches, inset) = {
-        let geo = rv.geo.borrow();
-        let (pitches, _) = block_pitches(&geo, items, rv.mounted_window.get());
+        let mut geo = rv.geo.borrow_mut();
+        let (start, end) = rv.mounted_window.get();
+        let mounted = items.get(start..end.min(n)).unwrap_or_default();
+        geo.measure_blocks(mounted, WINDOW_STEP, nsh_core::element::pixel_ratio());
+        let rooms = block_rooms(&geo, items);
+        let pitches: Vec<f32> = rooms.iter().map(|room| room.pitch).collect();
         let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
         (pitches, inset)
     };
@@ -855,14 +834,14 @@ pub(super) fn estimate_block_rect(rv: &Rv, index: usize) -> Bounds<Points> {
     let tree = rv.tree.borrow();
     let items = &tree.children[&DOC];
     let geo = rv.geo.borrow();
-    let (pitches, gap) = block_pitches(&geo, items, rv.mounted_window.get());
+    let rooms = block_rooms(&geo, items);
     let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
-    let y: f32 = pitches[..index].iter().sum();
+    let y: f32 = rooms[..index].iter().map(|room| room.pitch).sum();
     Bounds::new(
         Point::new(inset.x, inset.y + px(y)),
         Size::new(
             rv.document_size.get_untracked().width,
-            px(pitches[index] - gap),
+            px(rooms[index].height),
         ),
     )
 }
@@ -3289,6 +3268,9 @@ impl Rv {
             return;
         }
         let was = geo.frames.insert(id, (parent, frame));
+        if parent != Some(DOC) {
+            geo.block_rooms.remove(&id);
+        }
         drop(geo);
         if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
             self.document_frames_changed();
