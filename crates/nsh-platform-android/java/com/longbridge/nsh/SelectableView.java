@@ -85,6 +85,8 @@ final class SelectableView implements SelectionHandle.Owner {
     android.view.ActionMode mode;
     /** The app's items of the menu (`selectionMenu`), after the system's. */
     MenuEntry[] menu = new MenuEntry[0];
+    /** The loaded icons of {@link #menu}, by URI. */
+    private final java.util.HashMap<String, Images.Image> icons = new java.util.HashMap<>();
     /** Every line the view shows, when it mounts only those in view ({@code encode.rs}'s token), 0 none. */
     private int document;
 
@@ -93,11 +95,14 @@ final class SelectableView implements SelectionHandle.Owner {
         final int id;
         final boolean enabled;
         final String label;
+        /** The image beside the label (null: none), as an image view's source. */
+        final String icon;
 
-        MenuEntry(int id, boolean enabled, String label) {
+        MenuEntry(int id, boolean enabled, String label, String icon) {
             this.id = id;
             this.enabled = enabled;
             this.label = label;
+            this.icon = icon;
         }
     }
 
@@ -275,6 +280,7 @@ final class SelectableView implements SelectionHandle.Owner {
         if (!view.isAttachedToWindow() || !begin()) return;
         float[] p = toArea(downX, downY);
         extending = true;
+        loadIcons();
         gesture(SELECT_WORD, p[0], p[1]);
         if (empty()) {
             clear();
@@ -798,7 +804,9 @@ final class SelectableView implements SelectionHandle.Owner {
      * on this app's content, as TextView's own items come before those. The
      * floating toolbar shows the first items that fit and the rest under its
      * overflow, so an app's item behind every installed app's action was out
-     * of sight. A separator starts a new group.
+     * of sight. A separator starts a new group. An item there already whose
+     * icon has loaded since is replaced: the toolbar measures its items again
+     * only for another item, not for one that changed.
      */
     private void addAppItems(android.view.Menu m) {
         int group = 1;
@@ -808,8 +816,59 @@ final class SelectableView implements SelectionHandle.Owner {
                 group++;
                 continue;
             }
-            m.add(group, APP_ITEM + i, 50 + i, entry.label).setEnabled(entry.enabled);
+            Images.Image icon = entry.icon == null ? null : icons.get(entry.icon);
+            android.view.MenuItem shown = m.findItem(APP_ITEM + i);
+            if (shown != null) {
+                if (icon == null || shown.getIcon() != null) continue;
+                m.removeItem(APP_ITEM + i);
+            }
+            m.add(group, APP_ITEM + i, 50 + i, entry.label)
+                    .setEnabled(entry.enabled)
+                    .setIcon(icon == null ? null : drawable(icon));
         }
+    }
+
+    /** An item's icon, in points: Android's menu icon size. */
+    private static final int ICON = 24;
+
+    /**
+     * Loads the icons of the app's items, from when a long press selects: they are there as the toolbar opens, and
+     * one that takes longer joins it. Android's own floating toolbar shows no app's icon, but a manufacturer's may
+     * (ColorOS's shows every item's in the overflow and leaves a gap for an item without one).
+     */
+    private void loadIcons() {
+        for (MenuEntry entry : menu) {
+            String uri = entry.icon;
+            if (uri == null || icons.containsKey(uri)) continue;
+            Images.Image image = mounter.images.request(uri, Math.round(ICON * mounter.density), 0, (loaded, error) -> {
+                if (loaded == null) {
+                    android.util.Log.w("nsh", "selection menu icon: " + error);
+                    return;
+                }
+                icons.put(uri, loaded);
+                if (mode == null) return;
+                addAppItems(mode.getMenu());
+                mode.invalidate();
+            });
+            if (image != null) icons.put(uri, image);
+        }
+    }
+
+    /** {@code image} as a menu icon: an SVG is a template in the color of the menu's text, a bitmap keeps its colors. */
+    private android.graphics.drawable.Drawable drawable(Images.Image image) {
+        if (!(image.content instanceof android.graphics.Bitmap)) return (android.graphics.drawable.Drawable) image.content;
+        android.content.Context context = view.getContext();
+        android.graphics.drawable.Drawable icon =
+                new android.graphics.drawable.BitmapDrawable(context.getResources(), (android.graphics.Bitmap) image.content);
+        if (image.vector) {
+            // The toolbar is light or dark as the activity's theme is.
+            android.app.Activity activity = SystemUi.activity(context);
+            android.content.res.TypedArray text = (activity != null ? activity : context)
+                    .obtainStyledAttributes(new int[] {android.R.attr.textColorPrimary});
+            icon.setTintList(text.getColorStateList(0));
+            text.recycle();
+        }
+        return icon;
     }
 
     private void showToolbar() {
@@ -819,6 +878,7 @@ final class SelectableView implements SelectionHandle.Owner {
             mode.hide(0);
             return;
         }
+        loadIcons();
         mode = view.startActionMode(new android.view.ActionMode.Callback2() {
             @Override
             public boolean onCreateActionMode(android.view.ActionMode m, android.view.Menu menu) {

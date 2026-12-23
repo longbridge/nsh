@@ -2530,6 +2530,9 @@ pub struct Core<M: TextEngine> {
     /// between calls for its capacity.
     inheriting: Vec<(Key, Rc<Inherited>)>,
     queue: Vec<Key>,
+    /// Texts changed in this flush whose boxes may resize, with the width
+    /// each was last measured in (`Core::remeasure_changed_texts`).
+    remeasure: Vec<(LayoutId, Option<Option<f32>>)>,
     /// Parents whose children moved, each once: their children's positions
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.

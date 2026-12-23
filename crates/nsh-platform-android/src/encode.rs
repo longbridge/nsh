@@ -1220,7 +1220,8 @@ fn audio_command(e: &mut Encoded, command: AudioCommand) {
 /// The event kind with index `index` (`EventKind as u8`, the order of the
 /// constants in `Native.java`).
 /// `selectionMenu` (Mounter.java `selectionMenu`): the count, then per
-/// item its id (-1 a separator), whether it is enabled and its label.
+/// item its id (-1 a separator), whether it is enabled, its label and its
+/// icon's URI (-1: none).
 fn selection_menu(e: &mut Encoded, items: &[nsh_core::desktop::MenuItem]) {
     use nsh_core::desktop::MenuItem;
     let items: Vec<_> = items
@@ -1234,10 +1235,12 @@ fn selection_menu(e: &mut Encoded, items: &[nsh_core::desktop::MenuItem]) {
                 e.int(action.id as i32);
                 e.bool(action.enabled);
                 e.string(action.label.clone());
+                e.opt_string(action.icon.as_ref().map(|icon| &*icon.uri));
             }
             _ => {
                 e.int(-1);
                 e.bool(false);
+                e.int(-1);
                 e.int(-1);
             }
         }
