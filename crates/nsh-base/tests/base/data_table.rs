@@ -2046,6 +2046,101 @@ fn a_wheel_over_the_empty_state_scrolls_the_columns() {
     app.wait_for("First column 1").unwrap();
 }
 
+/// A loading table of `rows` rows and wide columns, whose `loadingView`
+/// holds a button. The text says the first row and column in view and what
+/// was pressed.
+fn loading_table(rows: u32) -> impl IntoElement {
+    let row = signal(0);
+    let col = signal(0);
+    let pressed = signal("none");
+    view()
+        .child(
+            wide(rows)
+                .data(DataTableRows::new(12).texts("a", (0..12).map(|row| format!("row {row}"))))
+                .loading(true)
+                .loading_view(
+                    view().pt(px(60.0)).items_center().child(
+                        view()
+                            .w(px(80.0))
+                            .h(px(30.0))
+                            .on_press(move || pressed.set("cancel"))
+                            .child(text("Cancel")),
+                    ),
+                )
+                .test_id("table")
+                .on_row_press(move |_: &nsh_base::DataTablePress| pressed.set("row"))
+                .on_visible_rows_change(move |range: &nsh_base::DataTableRange| {
+                    row.set(range.start)
+                })
+                .on_visible_columns_change(move |range: &nsh_base::DataTableRange| {
+                    col.set(range.start)
+                }),
+        )
+        .child(text(move || {
+            format!("At {}:{} pressed {}", row.get(), col.get(), pressed.get())
+        }))
+}
+
+#[component]
+fn LoadingMore() -> impl IntoElement {
+    loading_table(80)
+}
+
+/// More rows than a scroll view's content holds one to one.
+#[component]
+fn LoadingHuge() -> impl IntoElement {
+    loading_table(2_000_000)
+}
+
+fn loading_on<C: Component<Props = ()>>(os: Os) -> Headless {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            os,
+            idiom: Idiom::Desktop,
+            window: viewport,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait_for("At 0:0 pressed none").unwrap();
+    app
+}
+
+/// While a table loads more, its rows scroll and take presses around what
+/// `loadingView` draws, and scroll from over it too.
+#[test]
+fn a_loading_table_scrolls_its_rows() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+        let mut app = loading_on::<LoadingMore>(os);
+        // The table's middle is below the button.
+        app.wheel("id:table", point(px(0.0), px(90.0))).unwrap();
+        app.wait_for("At 3:0 pressed none").unwrap();
+        app.wheel("text:Cancel", point(px(0.0), px(90.0))).unwrap();
+        app.wait_for("At 6:0 pressed none").unwrap();
+        app.press("text:Cancel").unwrap();
+        app.wait_for("At 6:0 pressed cancel").unwrap();
+        app.press("text:row 10").unwrap();
+        app.wait_for("At 6:0 pressed row").unwrap();
+        app.wheel("text:Cancel", point(px(400.0), px(0.0))).unwrap();
+        app.wait_for("At 6:1 pressed row").unwrap();
+    }
+}
+
+/// Over `loadingView`'s content a wheel moves the rows of a huge table by
+/// its own distance in a browser too, not by the scaled extent's.
+#[test]
+fn a_wheel_over_the_loading_view_is_not_scaled_on_the_web() {
+    let mut app = loading_on::<LoadingHuge>(Os::Web);
+    for row in [3, 6, 9] {
+        app.wheel("text:Cancel", point(px(0.0), px(90.0))).unwrap();
+        app.wait_for(&format!("At {row}:0 pressed none")).unwrap();
+    }
+}
+
 /// A table that reports both visible axes after one diagonal wheel event.
 #[component]
 fn DiagonalWheelTable() -> impl IntoElement {
