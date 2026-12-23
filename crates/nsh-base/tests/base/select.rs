@@ -147,6 +147,13 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             SelectItem::new("celery", "Celery"),
         ])
     });
+    on_key("f2", move |_| {
+        items.set(vec![
+            SelectItem::new("mango", "Mango"),
+            SelectItem::new("kiwi", "Kiwi"),
+            SelectItem::new("apple", "Apple"),
+        ])
+    });
     on_key("f3", move |_| {
         items.set(vec![
             SelectItem::new("apple", "Apple"),
@@ -2109,6 +2116,21 @@ fn the_highlight_follows_its_item_when_the_items_change() {
     app.key("down");
     app.see_row(">Apple");
     app.key("f5");
+    app.see_row(">Kiwi");
+}
+
+#[test]
+fn the_highlight_follows_the_replacement_item_after_same_index_fallback() {
+    let mut app = focused(props(fruits()));
+    app.key("down");
+    app.see_row(">Apple");
+    // Apple is removed; the fallback lands on the same index 0 (Kiwi).
+    app.key("f5");
+    app.see_row(">Kiwi");
+    // A subsequent update moves Kiwi to index 1 and reintroduces Apple at index 2.
+    // The highlight must follow Kiwi, not jump back to the stale Apple value.
+    app.key("f2");
+    app.see("Mango");
     app.see_row(">Kiwi");
 }
 

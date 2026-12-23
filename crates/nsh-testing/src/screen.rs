@@ -898,13 +898,13 @@ impl Screen {
             MountItem::ScreenConfig { id, config } => {
                 self.nodes.entry(*id).or_default().prevent_back = config.prevent_back;
                 // The bar shows the `title` itself where no title item
-                // stands in for it (`headerTitle`).
+                // stands in for it (`headerTitle`), and none while hidden.
                 let system_title = self.system_title(
                     *id,
                     config
                         .title
                         .as_deref()
-                        .filter(|_| config.title_view.is_none()),
+                        .filter(|_| config.header_visible && config.title_view.is_none()),
                 );
                 self.headers.insert(
                     *id,

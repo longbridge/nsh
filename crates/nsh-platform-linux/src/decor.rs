@@ -3,9 +3,9 @@
 //!
 //! Order, bottom to top (CSS painting order): outer shadows (`boxShadow`
 //! layers, last first), the background color, gradients (last first), inset shadows (inside the padding box),
-//! the children, the border and the outline. The border is drawn over the
-//! children, as UIKit draws layer borders: the core places content inside
-//! the border, so only overflowing children reach under it. Filters ([`push_filters`]) wrap all of it.
+//! the view's own content, the border, the children and the outline. A view
+//! that clips its children has the border over them, since it clips them to
+//! its border box (`view.rs`). Filters ([`push_filters`]) wrap all of it.
 //!
 //! Not drawn: `mixBlendMode` and `backdropFilter` need what lies behind the
 //! view, which a widget's snapshot does not have (GTK 4.22's copy / paste
@@ -708,9 +708,8 @@ fn outset_shadow(
     snapshot.pop();
 }
 
-/// Shadows, the background, gradients and inset shadows, under the
-/// content; the border too when the children are not clipped. `soft`
-/// draws outer shadows as blurred shapes ([`soft_shadows`]).
+/// Shadows, the background, gradients and inset shadows, under the content.
+/// `soft` draws outer shadows as blurred shapes ([`soft_shadows`]).
 pub(crate) fn draw_background(
     snapshot: &gtk::Snapshot,
     state: &ViewState,
@@ -836,8 +835,7 @@ pub(crate) fn draw_text_background(snapshot: &gtk::Snapshot, state: &ViewState) 
     });
 }
 
-/// The border and the outline, over the children (as UIKit draws layer
-/// borders, so content the core placed under a border never covers it).
+/// The border.
 pub(crate) fn draw_border(snapshot: &gtk::Snapshot, state: &ViewState) {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     if w <= 0.0 || h <= 0.0 {
@@ -845,18 +843,22 @@ pub(crate) fn draw_border(snapshot: &gtk::Snapshot, state: &ViewState) {
     }
     // With the animated color: a border declared transparent shows once
     // its color is animated.
-    let border = state.borders().is_visible();
-    let o = state.style.outline;
-    if !border && !o.is_visible() {
-        return;
-    }
-    let radii = state.radii();
-    let continuous = Shape::of(state).is_some();
-    if border {
-        let outline = rounded(graphene::Rect::new(0.0, 0.0, w, h), radii);
+    if state.borders().is_visible() {
+        let outline = rounded(graphene::Rect::new(0.0, 0.0, w, h), state.radii());
         draw_borders(snapshot, state, &outline);
     }
+}
+
+/// The outline, over the children.
+pub(crate) fn draw_outline(snapshot: &gtk::Snapshot, state: &ViewState) {
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let o = state.style.outline;
     if o.is_visible() {
+        let radii = state.radii();
+        let continuous = Shape::of(state).is_some();
         // Outside the border box by `offset`; rounded corners follow the
         // border radius outwards, square ones stay square.
         let (d, width) = ((o.offset + o.width).0, o.width.0);

@@ -3,7 +3,10 @@
 //! processes read of the screen (screenshots, recordings, screen sharing);
 //! `true` is the default `NSWindowSharingReadOnly`. A window opening with
 //! `capture: false` is left out from its first frame, and `WindowRef.set`
-//! turns it back and forth.
+//! turns it back and forth. An overlay shown past the window's edges (a
+//! popover, a menu, a tooltip) is in a panel of its own, which AppKit does
+//! not leave out with its parent: it follows the window, as it opens and
+//! while it shows.
 //!
 //! The check reads `kCGWindowSharingState`, the state WindowServer keeps
 //! and other processes act on, not the `NSWindow.sharingType` getter: on
@@ -24,7 +27,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_core::{desktop::WindowAttributes, element::desktop, prelude::*};
+use nsh_core::{
+    desktop::WindowAttributes,
+    element::{desktop, overlay},
+    prelude::*,
+};
 use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::AnyObject},
@@ -56,6 +63,7 @@ static APPLIED: AtomicU8 = AtomicU8::new(0);
 #[component]
 fn Content() -> impl IntoElement {
     let window = desktop::current_window();
+    let button = element_ref();
     set_interval(Duration::from_millis(10), move || {
         let want = STEP.load(SeqCst);
         if want == APPLIED.load(SeqCst) {
@@ -70,6 +78,19 @@ fn Content() -> impl IntoElement {
         .flex_1()
         .bg(rgb(0xdc2626))
         .child(text("Not in captures").text_size(px(18.0)))
+        .child(
+            view()
+                .element_ref(&button)
+                .w(px(80.0))
+                .h(px(24.0))
+                .bg(rgb(0xffffff)),
+        )
+        .child(
+            overlay()
+                .anchor(&button)
+                .placement(Placement::Bottom)
+                .child(view().w(px(160.0)).h(px(48.0)).bg(rgb(0xfde68a))),
+        )
 }
 
 #[component]
@@ -204,6 +225,17 @@ pub(super) fn run() {
         0,
         "WindowServer has a window opening with `capture: false` in captures"
     );
+    let panel: Retained<NSWindow> = until("the overlay's panel", || {
+        app.windows()
+            .iter()
+            .find(|w| w.isVisible() && w.parentWindow().as_deref() == Some(&*window))
+    });
+    pump(120);
+    assert_eq!(
+        server_sharing(&panel),
+        0,
+        "an overlay of a window with `capture: false` is in captures"
+    );
     // The host never asked: it keeps the default.
     assert_eq!(host.sharingType(), NSWindowSharingType::ReadOnly);
     hold(&window, "opened with capture: false");
@@ -213,6 +245,11 @@ pub(super) fn run() {
         server_sharing(&window),
         1,
         "`capture: true` did not put the window back in captures"
+    );
+    assert_eq!(
+        server_sharing(&panel),
+        1,
+        "`capture: true` did not put the window's overlay back in captures"
     );
     // The getter reading `.none` here is the mark of the macOS behaviour
     // in the module docs; only then may the last step stay in captures.
@@ -231,6 +268,11 @@ pub(super) fn run() {
         ),
         state => panic!("`capture: false` left the window at sharing state {state}"),
     }
+    assert_eq!(
+        server_sharing(&panel),
+        server_sharing(&window),
+        "the overlay does not follow its window's `capture: false`"
+    );
     hold(&window, "capture: false");
 
     surface.stop();

@@ -517,13 +517,16 @@ impl Dt {
     /// rows and columns there are and of a kind the table selects.
     fn sync_selection(&self) {
         let dt = self.clone();
+        // A `selection` left out and `null` are both `None` here, so `None`
+        // clears the table's only after a selection the app gave.
+        let had = Cell::new(false);
         effect(move || {
             let given = dt.props.selection.get();
             let allowed = dt.selectable_kinds();
             untracked(|| {
                 let mut changed = false;
-                if let Some(given) = given {
-                    let next = from_public(given);
+                if had.replace(given.is_some()) || given.is_some() {
+                    let next = given.map_or(Selection::None, from_public);
                     let mut st = dt.st.borrow_mut();
                     changed = st.selection != next;
                     st.selection = next;

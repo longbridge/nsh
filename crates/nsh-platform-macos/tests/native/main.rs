@@ -29,6 +29,8 @@ mod clamped_scroll;
 #[cfg(target_os = "macos")]
 mod component_focus;
 #[cfg(target_os = "macos")]
+mod cut_text;
+#[cfg(target_os = "macos")]
 mod deleted_scroll;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod deleted_tracking;
@@ -56,6 +58,8 @@ mod glass_overlays;
 mod gpu_view;
 #[cfg(target_os = "macos")]
 mod hover_cursor;
+#[cfg(target_os = "macos")]
+mod image_drop_shadow;
 #[cfg(target_os = "macos")]
 mod image_filter_transition;
 #[cfg(target_os = "macos")]
@@ -197,6 +201,8 @@ mod tap_feedback;
 #[cfg(target_os = "macos")]
 mod text_clip;
 #[cfg(target_os = "macos")]
+mod text_input_bubble;
+#[cfg(target_os = "macos")]
 mod text_view_selection;
 #[cfg(target_os = "macos")]
 mod title_bar;
@@ -222,6 +228,8 @@ mod web_file_input;
 mod web_load_wait;
 #[cfg(target_os = "macos")]
 mod web_url_scheme_component;
+#[cfg(target_os = "macos")]
+mod web_url_scheme_page;
 #[cfg(target_os = "macos")]
 mod window_alert;
 #[cfg(target_os = "macos")]
@@ -366,6 +374,8 @@ fn main() {
                 input_focus::run();
             } else if std::env::var_os("NSH_IMAGE_FILTER_TRANSITION_CHECK_ONLY").is_some() {
                 image_filter_transition::run();
+            } else if std::env::var_os("NSH_IMAGE_DROP_SHADOW_CHECK_ONLY").is_some() {
+                image_drop_shadow::run();
             } else if std::env::var_os("NSH_IMAGE_NATURAL_SIZE_CHECK_ONLY").is_some() {
                 image_natural_size::run();
             } else if std::env::var_os("NSH_IMAGE_PLACEHOLDER_CHECK_ONLY").is_some() {
@@ -443,6 +453,7 @@ fn main() {
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
                 window_press::run();
                 keyboard::run();
+                text_input_bubble::run();
             } else if std::env::var_os("NSH_CLAMPED_SCROLL_CHECK_ONLY").is_some() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
@@ -470,6 +481,8 @@ fn main() {
                 web_load_wait::run();
             } else if std::env::var_os("NSH_WEB_URL_SCHEME_COMPONENT_CHECK_ONLY").is_some() {
                 web_url_scheme_component::run();
+            } else if std::env::var_os("NSH_WEB_URL_SCHEME_PAGE_CHECK_ONLY").is_some() {
+                web_url_scheme_page::run();
             } else if std::env::var_os("NSH_WEB_BACKGROUND_CHECK_ONLY").is_some() {
                 web_background::run();
             } else if std::env::var_os("NSH_INPUT_SCROLL_INTO_VIEW_CHECK_ONLY").is_some() {
@@ -534,6 +547,8 @@ fn main() {
                 presenting::run();
             } else if std::env::var_os("NSH_UNBOUND_ANIMATION_CHECK_ONLY").is_some() {
                 unbound_animation::run();
+            } else if std::env::var_os("NSH_CUT_TEXT_CHECK_ONLY").is_some() {
+                cut_text::run();
             } else if std::env::var_os("NSH_TOOLTIP_HOVER_CHECK_ONLY").is_some() {
                 tooltip_hover::run();
             } else if std::env::var_os("NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY").is_some() {
@@ -592,6 +607,7 @@ fn main() {
                 window_tab_layout::run();
                 presenting::run();
                 keyboard::run();
+                text_input_bubble::run();
                 ime::run();
                 input_hidden::run();
                 input_tab_stops::run();
@@ -603,6 +619,7 @@ fn main() {
                 inserted_text::run();
                 image_filter_transition::run();
                 image_natural_size::run();
+                image_drop_shadow::run();
                 image_placeholder::run();
                 fitting_input::run();
                 input_focus::run();
@@ -642,12 +659,14 @@ fn main() {
                 scroll_indicator_hold::run();
                 scroll_hover::run();
                 tooltip_hover::run();
+                cut_text::run();
                 tooltip_panel_reuse::run();
                 transition_hover::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();
                 web_url_scheme_component::run();
+                web_url_scheme_page::run();
                 web_background::run();
                 mount::run();
                 multi_view::run();
