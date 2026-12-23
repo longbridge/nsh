@@ -30,6 +30,7 @@ const media = effectMedia(effect.id);
 // A phone's still is the demo's own screen; any other is the tile's, whole.
 const still = (framed && media.stage) || media.poster;
 const file = `${effect.demo}.tsx`;
+const markdown = url(`effects/${effect.id}.md`);
 const code = await sourceParts(effect.demo);
 const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
 const external = arrow('M7 7h10v10M7 17 17 7');
@@ -89,7 +90,8 @@ const external = arrow('M7 7h10v10M7 17 17 7');
       </div>
       <div class="effect__code" data-code data-rest={code.rest ? url(`effects/${effect.id}/source.json`) : undefined}>
         <pre class="astro-code" tabindex="0"><code set:html={code.first} /></pre>
-        <p hidden><a href={url(`effects/${effect.id}.md`)}>The whole source</a></p>
+        {code.rest && <p hidden><a href={markdown}>The whole source</a></p>}
+        {code.rest && <noscript><p><a href={markdown}>The whole source</a></p></noscript>}
       </div>
     </section>
     <dl class="effect__facts">
@@ -114,12 +116,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   )}
 </div>
 
-<noscript>
-  <style>
-    .effect__code p { display: block !important; }
-    .effect__head button { display: none !important; }
-  </style>
-</noscript>
+<noscript><style>.effect__head button { display: none !important; }</style></noscript>
 <script>
   import { initSource, initStage } from '../lib/effects-client';
   import { playSound } from '../lib/sound';

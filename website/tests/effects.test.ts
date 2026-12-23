@@ -138,6 +138,9 @@ test('the built pages, sitemap and llms.txt list the same effects', () => {
     const page = read(`effects/${id}/index.html`);
     expect(page).toContain('data-theme-only="dark"');
     expect(page).toContain('class="effect__credit"');
+    // A page that holds only the first lines links the rest where no script brings it.
+    const code = page.slice(page.indexOf('data-code'));
+    if (existsSync(join(dist, 'effects', id, 'source.json'))) expect(code).toMatch(new RegExp(`<noscript>\\s*<p>\\s*<a href="[^"]*/effects/${id}\\.md"`));
     // The Chinese wall leads to the one page there is.
     for (const wall of ['effects/index.html', 'zh-CN/effects/index.html']) expect(read(wall)).toMatch(new RegExp(`href="[^"]*(?<!zh-CN)/effects/${id}"[^>]* data-effect="${id}"`));
     expect(existsSync(join(dist, 'zh-CN/effects', id))).toBe(false);
