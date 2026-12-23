@@ -208,6 +208,8 @@ web view 内的顶层导航也会在加载前由平台的导航代理检查。�
 不做检查。`about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
 允许它们，但不允许任何远程页面。在原生 web view 中，`baseUrl` 让内联 HTML 获得该 URL 的源，
 所以基准 URL 需要与该地址的页面相同的授权：它的主机在 `hosts` 中。
+应用自己提供的 URL scheme 的页面同样不需要主机：web view 可以显示
+[应用在其中打开的](./web-view-and-video.md#应用自带的页面)那个 scheme 的页面。
 
 页面可以显示和下载它自己创建的 `blob:` URL（`URL.createObjectURL`、`<a download>` 链接）：blob URL
 内嵌创建它的文档的源，因此只有当该源是 `hosts` 中的主机时才允许；页面不能显示的主机的 blob，以及不透明

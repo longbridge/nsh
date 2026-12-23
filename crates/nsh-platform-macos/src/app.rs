@@ -1049,6 +1049,9 @@ define_class!(
                     .is_some_and(|(_, surface)| surface.engine_running()),
                 running.is_some(),
                 visible,
+                running
+                    .as_ref()
+                    .is_some_and(|(_, surface)| surface.main_window.shown.get()),
             ) {
                 // The engine thread is gone. Restarting the process is what
                 // opens a window; posting `reopen` into that thread does not.
@@ -1251,18 +1254,21 @@ pub(crate) enum DockReopen {
     /// activates. [`restart_app`] does nothing in that state.
     Relaunch,
     /// The engine is reading. Deliver `reopen`. Show the host window when
-    /// nothing else is on screen: an implicit root has no listener of its own.
+    /// nothing else is on screen and it has shown before: an app that opens its
+    /// own windows never fills the host, so showing it would show an empty one.
     Deliver { show_host: bool },
 }
 
 /// `engine_alive`: the engine thread is still reading input.
 /// `runner_alive`: the standalone runner is still installed.
+/// `host_shown`: the host window has shown before.
 /// A missing runner is decided first, so a dead engine is not told to restart
 /// a runner that is already gone.
 pub(crate) fn dock_reopen(
     engine_alive: bool,
     runner_alive: bool,
     any_window_visible: bool,
+    host_shown: bool,
 ) -> DockReopen {
     if !runner_alive {
         DockReopen::Relaunch
@@ -1270,7 +1276,7 @@ pub(crate) fn dock_reopen(
         DockReopen::Restart
     } else {
         DockReopen::Deliver {
-            show_host: !any_window_visible,
+            show_host: !any_window_visible && host_shown,
         }
     }
 }
@@ -1795,21 +1801,32 @@ mod tests {
 
     /// A Dock click with no engine must not be delivered as `reopen`. A runner
     /// that already stopped is relaunched; a live engine with nothing visible
-    /// shows the host window.
+    /// shows the host window, but only one that has shown before.
     #[test]
     fn dock_reopen_restarts_a_dead_engine_and_shows_a_hidden_host() {
         use super::{DockReopen, dock_reopen};
 
-        assert_eq!(dock_reopen(false, false, false), DockReopen::Relaunch);
-        assert_eq!(dock_reopen(false, false, true), DockReopen::Relaunch);
-        assert_eq!(dock_reopen(false, true, false), DockReopen::Restart);
-        assert_eq!(dock_reopen(false, true, true), DockReopen::Restart);
+        for host_shown in [false, true] {
+            for visible in [false, true] {
+                assert_eq!(
+                    dock_reopen(false, false, visible, host_shown),
+                    DockReopen::Relaunch
+                );
+                assert_eq!(
+                    dock_reopen(false, true, visible, host_shown),
+                    DockReopen::Restart
+                );
+                assert_eq!(
+                    dock_reopen(true, true, visible, host_shown),
+                    DockReopen::Deliver {
+                        show_host: !visible && host_shown
+                    }
+                );
+            }
+        }
+        // The app's own window is closed or minimized: the empty host stays hidden.
         assert_eq!(
-            dock_reopen(true, true, false),
-            DockReopen::Deliver { show_host: true }
-        );
-        assert_eq!(
-            dock_reopen(true, true, true),
+            dock_reopen(true, true, false, false),
             DockReopen::Deliver { show_host: false }
         );
     }

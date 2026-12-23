@@ -2269,3 +2269,292 @@ fn end_keeps_the_end_while_what_shows_there_is_measured() {
     let batch = c.commit().unwrap();
     assert_eq!(scrolled_from(&batch, 0.0), 0.0, "no scroll once released");
 }
+
+/// `aspectRatio` follows the size an item is flexed to, not the one its
+/// style asks for; the sizes are Chrome's.
+#[test]
+fn aspect_ratio_follows_the_flexed_size() {
+    use StyleValue::{Number as N, Str as S};
+    type Props<'a> = &'a [(&'a str, StyleValue<'a>)];
+    // The item (with a child 3 by 3) in a flex container 200 wide, or 200
+    // tall in a column.
+    let item = |container: Props<'_>, item: Props<'_>| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        let small: Props<'_> = &[("width", N(3.0)), ("height", N(3.0))];
+        for (id, parent, style) in [(2, ROOT_ID, container), (3, 2, item), (4, 3, small)] {
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(style_op(id, style));
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let size = frame_of(&c.commit().unwrap(), 3).unwrap().size;
+        (size.width.0, size.height.0)
+    };
+    let row: Props<'_> = &[
+        ("flexDirection", S("row")),
+        ("width", N(200.0)),
+        ("alignItems", S("flex-start")),
+    ];
+    let stretch: Props<'_> = &[("flexDirection", S("row")), ("width", N(200.0))];
+    let column: Props<'_> = &[("height", N(200.0)), ("alignItems", S("flex-start"))];
+    let ratio = ("aspectRatio", N(5.0));
+    assert_eq!(item(row, &[("flex", N(1.0)), ratio]), (200.0, 40.0), "flex");
+    assert_eq!(
+        item(stretch, &[("flex", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "stretched"
+    );
+    assert_eq!(
+        item(column, &[("flex", N(1.0)), ratio]),
+        (1000.0, 200.0),
+        "column"
+    );
+    assert_eq!(
+        item(row, &[("width", N(100.0)), ("flexGrow", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "grown"
+    );
+    assert_eq!(
+        item(row, &[("width", N(400.0)), ("flexShrink", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "shrunk"
+    );
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), ("maxWidth", N(100.0)), ratio]),
+        (100.0, 20.0),
+        "under a maximum"
+    );
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), ("height", N(10.0)), ratio]),
+        (200.0, 10.0),
+        "a height of its own"
+    );
+    assert_eq!(
+        item(
+            row,
+            &[
+                ("flex", N(1.0)),
+                ("boxSizing", S("content-box")),
+                ("padding", N(10.0)),
+                ratio
+            ]
+        ),
+        (200.0, 56.0),
+        "content-box"
+    );
+    // Stretched in a column, it is as wide as its content.
+    let tall: Props<'_> = &[("height", N(200.0)), ("alignSelf", S("flex-start"))];
+    assert_eq!(
+        item(tall, &[("flex", N(1.0)), ratio]),
+        (3.0, 200.0),
+        "stretched in a column"
+    );
+    assert_eq!(
+        item(row, &[("width", S("50%")), ("flexGrow", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "a percentage, grown"
+    );
+    let flat = ("aspectRatio", N(100.0));
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), flat]),
+        (200.0, 2.0),
+        "tall content"
+    );
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), ("minHeight", S("auto")), flat]),
+        (200.0, 3.0),
+        "tall content, an automatic minimum"
+    );
+}
+
+/// What is sized by a percentage of an item that `aspectRatio` sizes, what
+/// its content adds to it, and how wide a column around it is; the sizes
+/// are Chrome's.
+#[test]
+fn aspect_ratio_items_and_what_is_in_and_around_them() {
+    use StyleValue::{Number as N, Str as S};
+    /// A view, or an image of a natural size, and what is in it.
+    struct Node(
+        Option<(f32, f32)>,
+        Vec<(&'static str, StyleValue<'static>)>,
+        Vec<Node>,
+    );
+    fn add(ops: &mut Vec<Op>, next: &mut NodeId, parent: NodeId, node: &Node) {
+        let Node(image, style, children) = node;
+        let id = *next;
+        *next += 1;
+        let tag = image.map_or(Tag::View, |_| Tag::Image);
+        ops.push(Op::Create { id, tag });
+        ops.push(style_op(id, style));
+        if let Some((width, height)) = *image {
+            let source = ImageSource {
+                uri: "asset:/photo.png".into(),
+                size: Some(size_pt(width, height)),
+                scales: ImageScales::NONE,
+                data: None,
+            };
+            let prop = Prop::Source(Some(source));
+            ops.push(Op::SetProp { id, prop });
+        }
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+        for child in children {
+            add(ops, next, id, child);
+        }
+    }
+    let check = |what: &str, node: Node, sizes: &[(f32, f32)]| {
+        let mut c = core();
+        let (mut ops, mut next) = (Vec::new(), 2);
+        add(&mut ops, &mut next, ROOT_ID, &node);
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let got: Vec<_> = (2..next)
+            .map(|id| {
+                frame_of(&batch, id).map_or((0.0, 0.0), |f| (f.size.width.0, f.size.height.0))
+            })
+            .collect();
+        assert_eq!(got, sizes, "{what}");
+    };
+    let view = |style: &[_], children| Node(None, style.to_vec(), children);
+    let image = |size, style: &[_]| Node(Some(size), style.to_vec(), Vec::new());
+    let fill = [("width", S("100%")), ("height", S("100%"))];
+    let of = |width, height| view(&[("width", N(width)), ("height", N(height))], vec![]);
+    let row = |children| {
+        let style = [
+            ("flexDirection", S("row")),
+            ("width", N(200.0)),
+            ("alignItems", S("center")),
+        ];
+        view(&style, children)
+    };
+    let column = |child| {
+        let style = [
+            ("height", N(200.0)),
+            ("alignItems", S("flex-start")),
+            ("alignSelf", S("flex-start")),
+        ];
+        view(&style, vec![child])
+    };
+    let ratio = |r| ("aspectRatio", N(r));
+    let (flex, auto) = (("flex", N(1.0)), ("minHeight", S("auto")));
+    let shrink = ("flexShrink", N(1.0));
+
+    // Percentages are of the height the ratio gives.
+    let photo = image((200.0, 100.0), &fill);
+    check(
+        "a thumbnail",
+        row(vec![view(&[("width", N(48.0)), ratio(1.0)], vec![photo])]),
+        &[(200.0, 48.0), (48.0, 48.0), (48.0, 48.0)],
+    );
+    check(
+        "a view that fills",
+        row(vec![view(
+            &[("width", N(48.0)), ratio(2.0)],
+            vec![view(&fill, vec![])],
+        )]),
+        &[(200.0, 24.0), (48.0, 24.0), (48.0, 24.0)],
+    );
+    let half = view(&[("width", N(10.0)), ("height", S("50%"))], vec![]);
+    check(
+        "half of a grown item",
+        row(vec![view(&[flex, ratio(2.0)], vec![half])]),
+        &[(200.0, 100.0), (200.0, 100.0), (10.0, 50.0)],
+    );
+    check(
+        "all of a shrunk item",
+        row(vec![view(
+            &[("width", N(400.0)), shrink, ratio(2.0)],
+            vec![view(&fill, vec![])],
+        )]),
+        &[(200.0, 100.0), (200.0, 100.0), (200.0, 100.0)],
+    );
+
+    // `minHeight: "auto"`: content makes a view taller, but neither an image
+    // nor a box that clips, nor where it is sized by the item.
+    let tall = [flex, auto, ratio(5.0)];
+    check(
+        "tall content",
+        row(vec![view(&tall, vec![of(3.0, 90.0)])]),
+        &[(200.0, 90.0), (200.0, 90.0), (3.0, 90.0)],
+    );
+    check(
+        "an image",
+        row(vec![image(
+            (30.0, 90.0),
+            &[("width", N(300.0)), shrink, auto, ratio(5.0)],
+        )]),
+        &[(200.0, 40.0), (200.0, 40.0)],
+    );
+    check(
+        "tall content clipped",
+        row(vec![view(
+            &[flex, auto, ratio(5.0), ("overflow", S("hidden"))],
+            vec![of(3.0, 90.0)],
+        )]),
+        &[(200.0, 40.0), (200.0, 40.0), (3.0, 90.0)],
+    );
+    let photo = [("width", S("100%")), ("height", S("50%"))];
+    check(
+        "half an item of an image",
+        row(vec![view(&tall, vec![image((30.0, 90.0), &photo)])]),
+        &[(200.0, 40.0), (200.0, 40.0), (200.0, 20.0)],
+    );
+    check(
+        "a share of the item",
+        row(vec![view(&tall, vec![view(&[flex], vec![of(3.0, 90.0)])])]),
+        &[(200.0, 40.0), (200.0, 40.0), (200.0, 40.0), (3.0, 90.0)],
+    );
+    check(
+        "an image as wide as an item in a column",
+        column(view(
+            &[
+                ("height", S("50%")),
+                ("flexGrow", N(1.0)),
+                ("minWidth", S("auto")),
+                ratio(0.5),
+            ],
+            vec![image((200.0, 100.0), &fill)],
+        )),
+        &[(50.0, 200.0), (100.0, 200.0), (100.0, 200.0)],
+    );
+
+    // A column as wide as its content is as wide as the item before it is
+    // flexed, and a percentage is of that.
+    check(
+        "a percentage maximum",
+        column(view(
+            &[flex, ("maxWidth", S("50%")), ratio(2.0)],
+            vec![of(40.0, 3.0)],
+        )),
+        &[(40.0, 200.0), (20.0, 200.0), (40.0, 3.0)],
+    );
+    check(
+        "no maximum",
+        column(view(&[flex, ratio(2.0)], vec![of(40.0, 3.0)])),
+        &[(40.0, 200.0), (400.0, 200.0), (40.0, 3.0)],
+    );
+    check(
+        "padding",
+        column(view(
+            &[flex, ("padding", N(6.0)), ratio(2.0)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(24.0, 200.0), (400.0, 200.0), (3.0, 3.0)],
+    );
+    check(
+        "a height that shrinks",
+        column(view(
+            &[("height", N(400.0)), shrink, ratio(2.0)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(800.0, 200.0), (400.0, 200.0), (3.0, 3.0)],
+    );
+}

@@ -898,8 +898,11 @@ Writes `.nsh/out/<name>_<version>_<arch>.deb` (Debian, Ubuntu) or `.nsh/out/<nam
 openSUSE), besides the directory and archive, with no other tool installed. `<name>` is the app's name in lower case;
 a pre-release version (`1.2.0-beta.1`) becomes `1.2.0~beta.1`, which both package managers sort before `1.2.0`. The
 package installs the app in `/usr/lib/<id>`, links its executable from `/usr/bin`, and installs the desktop entry, the
-256×256 icon and AppStream metainfo under `/usr/share`. It depends on GTK 4 and WebKitGTK 6.0 (`libgtk-4-1`,
-`libwebkitgtk-6.0-4`; `gtk4`, `webkitgtk6.0`), which the package manager installs with it:
+256×256 icon and AppStream metainfo under `/usr/share`. It depends on GTK 4 (`libgtk-4-1`; `gtk4`), and on WebKitGTK
+6.0 (`libwebkitgtk-6.0-4`; `webkitgtk6.0`) when the app may make a web view or its `nsh.json` grants them
+([`webview`](./sandbox-and-capabilities.md#webview)); the package manager installs both with it. For a TSX app whose
+first web view may come later, in an [update over the air](./ota-updates.md), name `"webview"` in
+[`nsh.json`'s `features`](./project-structure.md#nshjson) if it declares no capabilities:
 
 ```sh
 sudo apt install ./counter_1.0.0_amd64.deb
@@ -956,7 +959,7 @@ nsh package --target linux
 #### Distribute it
 
 Upload `<Name>.tar.gz` to your site or a GitHub Release, and tell users which libraries to install. The runtime needs
-GTK 4, Pango and WebKitGTK 6.0:
+GTK 4 and Pango, and WebKitGTK 6.0 to show a web view:
 
 | Distribution | Install |
 |---|---|
@@ -1636,6 +1639,10 @@ A packaged app logs its warnings, its errors and its `console.log` and `console.
 unified log on macOS and iOS, under the app's id (Console, or `log stream --predicate 'subsystem == "com.example.notes"'`),
 logcat on Android, the debugger's output on Windows, standard error on Linux and the browser console on the web. See
 [A packaged app's logs](./dev-server-and-debugging.md#a-packaged-apps-logs).
+
+Except on the web, errors in a TSX app's code are logged with positions in its bundle. `nsh package` writes the source
+map that turns them into yours next to the package, as `<Name>-<target>.map`; keep it with each release
+([Errors from a packaged app](./dev-server-and-debugging.md#errors-from-a-packaged-app)).
 
 ## Finding the runtime
 

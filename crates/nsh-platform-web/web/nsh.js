@@ -373,6 +373,36 @@ function imageDensity(uri) {
   return Number.isFinite(n) && n > 0 && Number.isFinite(Math.fround(MAX_IMAGE_PIXELS / n)) ? n : 1;
 }
 
+/** Whether CSS `zoom` works here (Firefox has it since 126). */
+const ZOOMS = globalThis.CSS?.supports?.("zoom", "0.5") ?? true;
+
+/** The file pixels per point of the image at `uri`: its name's density, but
+ * 1 for an SVG, whose size is in points (`Natural::points`). */
+function pixelsPerPoint(uri) {
+  return uri && !/\.svg(?:[?#]|$)/i.test(uri) ? imageDensity(uri) : 1;
+}
+
+/**
+ * The classes of an `<img>` showing `uri` with `object-fit: mode`. `none` and
+ * `scale-down` count a file's pixels as points, so an `@3x` file is zoomed to
+ * a third; its box, in percentages, stays, and its lengths are written three
+ * times as long. (`srcset`'s `3x` would divide `naturalWidth` too, which
+ * `onLoad` reports, and Chrome ignores it for `scale-down`.)
+ */
+function imageClass(uri, mode, blur, position, pixelated) {
+  const density = ZOOMS && (mode === "none" || mode === "scale-down") ? pixelsPerPoint(uri) : 1;
+  let name = `nsh-fill nsh-fit-${mode}`;
+  if (density !== 1) {
+    name += ` ${cssClass(`zoom:${1 / density};`)}`;
+    blur *= density;
+    position = position?.replace(/(-?[\d.]+)px/g, (_, v) => `${v * density}px`);
+  }
+  if (blur > 0) name += ` ${cssClass(`filter:blur(${blur}px);`)}`;
+  if (position) name += ` ${cssClass(`object-position:${position};`)}`;
+  if (pixelated) name += ` ${cssClass("image-rendering:pixelated;")}`;
+  return name;
+}
+
 function originOf(src) {
   try {
     return new URL(src, location.href).origin;
@@ -413,6 +443,11 @@ const KEYFRAMES = `
 .nsh-v:focus { outline: none; }
 .nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .nsh-scroll { touch-action: pan-x pan-y; }
+/* The core places a scroll view's content and its offsets from the left in a right-to-left app too, but the browser
+   scrolls a right-to-left box from its right end back, out of reach of what is placed past its right edge, and lines a
+   sticky cell up with its track's right. So both are left to right, and what is in them has the app's direction. */
+.nsh-scroll, .nsh-track { direction: ltr; }
+.nsh-root[dir="rtl"] :is(.nsh-scroll, .nsh-track) > :not(.nsh-scroll, .nsh-track) { direction: rtl; }
 /* Embedded (createPlayer's embedded, by default in an iframe), swipes the
    app does not take scroll the embedding page. */
 .nsh-root.nsh-embedded { touch-action: pan-x pan-y; }
@@ -460,13 +495,18 @@ const KEYFRAMES = `
 .nsh-run { position: absolute; white-space: pre; }
 .nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
-.nsh-border { position: absolute; inset: 0; pointer-events: none; }
+.nsh-border, .nsh-inset { position: absolute; inset: 0; pointer-events: none; }
+/* The inset shadows of a view with a border: a box with the border's class, for its widths and corners, under all the
+   view holds, where CSS draws them. It shows the shadows only, and the border the rest. */
+.nsh-border { box-shadow: none !important; }
+.nsh-inset { border-color: transparent !important; }
 /* A view of no size (\`display: none\` lays it out at none) draws nothing of
    its own, as on the native backends, which draw inside its bounds: CSS
    would still draw its border overlay (a border-box is never smaller than
    its borders, so four 1px borders make a 2px square), its outline and its
    shadow's spread. Its children stay, a zero-size anchor's included. */
 .nsh-empty > .nsh-border { display: none; }
+.nsh-empty > .nsh-inset { display: none; }
 .nsh-v.nsh-empty { outline: none; box-shadow: none; }
 /* The mounter's own styles: no element has an inline style but its frame
    and animated values (generated classes, \`op_css\`, come after these). */
@@ -480,6 +520,12 @@ const KEYFRAMES = `
 :where(.nsh-box-none > *) { pointer-events: auto; }
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
+/* A view that can show nothing and take nothing (\`updateAsleep\`). Its clip leaves nothing of it in sight, so the
+   browser skips its content's style, layout and paint, as it does off screen. \`auto\` rather than \`hidden\`: the content
+   can still take the focus, which has the browser draw it for as long as it holds it. On the view alone: Chromium checks
+   each element that has it against the viewport every frame, so a long list's rows would cost more than they save. Not
+   on a scroll view, which draws as before: skipped, Chromium has it report offset 0. */
+.nsh-asleep:not(.nsh-scroll) { clip-path: inset(100%) !important; content-visibility: auto; }
 .nsh-clip { overflow: clip; }
 /* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
 .nsh-move-clip.nsh-move-clip { overflow: clip; }
@@ -494,14 +540,20 @@ const KEYFRAMES = `
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
 .nsh-track > .nsh-v { position: sticky; margin-right: auto; }
+/* A scroll view's border stays on its edges as the content scrolls. It is the only box there with a height in the
+   flow, the viewport's, so it adds nothing to scroll. */
+.nsh-scroll > .nsh-border { position: sticky; box-sizing: border-box; width: 100%; height: 100%; }
 /* A list with sticky cells keeps their z-index to itself: above its other cells, never over the views after it. */
 .nsh-sticky { isolation: isolate; }
+/* Its border is over its sticky cells and a pinned bar too: after them, at the bar's z-index (op_sticky). */
+.nsh-sticky > .nsh-border { z-index: 6; }
 .nsh-fill { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; }
 img.nsh-fill { pointer-events: none; }
 .nsh-shader { pointer-events: none; border-radius: inherit; }
 /* A shader effect, a running shader transition, the root under a screen effect (op_sh): its children show through its
-   shader's canvas over them; at opacity 0 they keep their pointer events. */
-.nsh-fx > :not(.nsh-fx-out):not(.nsh-nav-shader) { opacity: 0 !important; }
+   shader's canvas over them; at opacity 0 they keep their pointer events. Its inset shadows are its own, as its
+   background: the canvas is over them, and has no shadows. */
+.nsh-fx > :not(.nsh-fx-out):not(.nsh-nav-shader):not(.nsh-inset) { opacity: 0 !important; }
 /* Its canvas is over its children only: never over what comes after it, such as a dialog. */
 .nsh-fx { isolation: isolate; }
 .nsh-fx-out { pointer-events: none; z-index: 2147483000; }
@@ -856,6 +908,14 @@ function charLength(text) {
 
 let graphemes;
 
+/** The user-perceived characters of `text`; without `Intl.Segmenter`, its code points. */
+function clusters(text) {
+  graphemes ??= typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+  return graphemes ? Array.from(graphemes.segment(text), (part) => part.segment) : [...text];
+}
+
 /** The longest prefix of `text` of at most `max` characters
  * ({@link charLength}) that ends between user-perceived characters, as the
  * core's `clip_chars` cuts: a letter with its accent or an emoji with its
@@ -1133,6 +1193,131 @@ function revokeInlineUrl(url) {
   if (url.startsWith("blob:")) URL.revokeObjectURL(url);
 }
 
+/**
+ * What computed style `cs` transforms `el` by when a picture paints it:
+ * `matrix` (`[a, b, c, d, e, f]`) about the point `x`, `y` of its box, and
+ * whether it does more than move it (`turns`). Null for no transform. A
+ * canvas draws no perspective: the matrix is the projection's slope at the
+ * transform's origin.
+ */
+function paintTransform(cs, el) {
+  const set = (v) => (v && v !== "none" ? v : "");
+  const translate = set(cs.translate), rotate = set(cs.rotate), scale = set(cs.scale), transform = set(cs.transform);
+  if (!translate && !rotate && !scale && !transform) return null;
+  // The properties as functions: `rotate` is an angle, or an axis (a letter
+  // or a vector) and an angle.
+  const turn = rotate.split(" ");
+  const angle = turn.pop();
+  const axis = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[turn[0]] ?? (turn.length ? turn : [0, 0, 1]);
+  const [sx, sy = sx, sz = 1] = scale.split(" ");
+  const m = new DOMMatrix([
+    rotate && `rotate3d(${axis.join()},${angle})`,
+    scale && `scale3d(${sx},${sy},${sz})`,
+    transform,
+  ].filter(Boolean).join(" "));
+  const [tx, ty = 0] = translate.split(" ").map((v, i) =>
+    (v.endsWith("%") ? (parseFloat(v) / 100) * (i ? el.offsetHeight : el.offsetWidth) : parseFloat(v) || 0));
+  const [x = 0, y = 0] = (cs.transformOrigin ?? "").split(" ").map((v) => parseFloat(v) || 0);
+  const k = m.m44, k2 = k * k;
+  const a = (m.m11 * k - m.m41 * m.m14) / k2, b = (m.m12 * k - m.m42 * m.m14) / k2;
+  const c = (m.m21 * k - m.m41 * m.m24) / k2, d = (m.m22 * k - m.m42 * m.m24) / k2;
+  const same = (v, to) => Math.abs(v - to) < 1e-6;
+  return {
+    matrix: [a, b, c, d, m.m41 / k + tx, m.m42 / k + ty],
+    x,
+    y,
+    turns: !(same(a, 1) && same(b, 0) && same(c, 0) && same(d, 1)),
+    // Its back faces the viewer: a hidden one draws nothing.
+    away: cs.backfaceVisibility === "hidden" && m.inverse().m33 < 0,
+  };
+}
+
+/** What `inherits` found of each animation: reading the keyframes of many takes longer than listing them. */
+const INHERITS = new WeakMap();
+
+/** Whether animation `a` changes a style its element's children inherit and pictures paint (their text's color, say). */
+function inherits(a) {
+  const known = INHERITS.get(a);
+  if (known !== undefined) return known;
+  const names = a.transitionProperty ? [a.transitionProperty] : (a.effect.getKeyframes?.() ?? []).flatMap((k) => Object.keys(k));
+  const found = names.some((name) => /^(--|color$|visibility$|font|letter)/.test(name));
+  INHERITS.set(a, found);
+  return found;
+}
+
+/** `font-stretch`'s keywords, the only widths a `font` shorthand takes, by percentage. */
+const STRETCHES = { "50%": "ultra-condensed", "62.5%": "extra-condensed", "75%": "condensed", "87.5%": "semi-condensed",
+  "112.5%": "semi-expanded", "125%": "expanded", "150%": "extra-expanded", "200%": "ultra-expanded" };
+
+/** The `font` shorthand of computed style `cs` from its longhands. */
+function longhandFont(cs) {
+  if (!cs.fontSize) return "";
+  return `${cs.fontStyle} ${cs.fontWeight} ${STRETCHES[cs.fontStretch] ?? "normal"} ${cs.fontSize} ${cs.fontFamily}`;
+}
+
+/**
+ * Where the pieces of `text`, a run `w` wide, go: `[piece, x]`. Canvas has
+ * no tabular figures: with `tabular` each digit is centered in a cell, all
+ * of one width, which is what the run's width leaves them beside its other
+ * text. `apart` is the letter spacing of a canvas that applies none (each
+ * character is a piece then).
+ */
+function placePieces(cx, text, w, tabular, apart) {
+  // A digit with a mark on it (a keycap emoji) is not a figure.
+  const pieces = apart ? clusters(text) : text.split(/([0-9](?!\p{M}))/u).filter(Boolean);
+  const digit = (piece) => tabular && piece >= "0" && piece <= "9" && piece.length === 1;
+  const widths = pieces.map((piece) => cx.measureText(piece).width + apart);
+  let rest = w;
+  let digits = 0;
+  pieces.forEach((piece, i) => {
+    if (digit(piece)) digits += 1;
+    else rest -= widths[i];
+  });
+  const cell = rest / digits;
+  let x = 0;
+  return pieces.map((piece, i) => {
+    const wide = digit(piece) && cell > 0;
+    const at = [piece, wide ? x + (cell - widths[i]) / 2 : x];
+    x += wide ? cell : widths[i];
+    return at;
+  });
+}
+
+/** The CSS `zoom` of computed style `cs`: 1 for none. */
+function zoomIn(cs) {
+  return parseFloat(cs.zoom) || 1;
+}
+
+/**
+ * `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where
+ * its parent's content starts (`contentOrigin`). All in `el`'s own points: a
+ * CSS `zoom` of its own scales the place in its parent as it scales the box.
+ */
+function layoutBox(el) {
+  // Inside an inline SVG: nothing a picture paints.
+  if (el.offsetWidth === undefined) return [0, 0, 0, 0];
+  const cs = getComputedStyle(el);
+  const px = (v, whole) => {
+    const n = parseFloat(v);
+    return Number.isNaN(n) ? whole : n;
+  };
+  // The offsets are whole points, the styles are not.
+  const border = cs.boxSizing === "border-box";
+  const w = border ? px(cs.width, el.offsetWidth) : el.offsetWidth;
+  const h = border ? px(cs.height, el.offsetHeight) : el.offsetHeight;
+  if (cs.position === "absolute" || cs.position === "fixed") {
+    return [px(cs.left, el.offsetLeft) + px(cs.marginLeft, 0), px(cs.top, el.offsetTop) + px(cs.marginTop, 0), w, h];
+  }
+  const parent = el.parentElement;
+  if (el.offsetParent === parent) return [el.offsetLeft, el.offsetTop, w, h];
+  return [el.offsetLeft - parent.offsetLeft - parent.clientLeft, el.offsetTop - parent.offsetTop - parent.clientTop, w, h];
+}
+
+/** Where the content of `el` starts (inside its border, as scrolled), its box at `x`, `y`. */
+function contentOrigin(el, x, y) {
+  return [x + el.clientLeft - el.scrollLeft, y + el.clientTop - el.scrollTop];
+}
+
 /** The class of CSS text `text` (as the engine names them), defined when
  * new; `weight` repeats it in the selector, over the views' style classes. */
 function cssClass(text, weight = 2) {
@@ -1158,6 +1343,20 @@ function restoreTransform(el) {
   if (el.style.transform !== base) el.style.transform = base;
 }
 
+/** When a change of `prop` under the transitions of rule `style` has
+ * ended (ms after it): 0 when it does not transition. */
+function transitionEnd(style, prop) {
+  const props = (style.transitionProperty || "").split(",").map((p) => p.trim());
+  const i = props.findIndex((p) => p === prop || p === "all");
+  if (i < 0) return 0;
+  const ms = (list) => {
+    const all = (list || "0s").split(",");
+    const v = all[i % all.length].trim();
+    return (parseFloat(v) || 0) * (v.endsWith("ms") ? 1 : 1000);
+  };
+  return Math.max(0, ms(style.transitionDuration) + ms(style.transitionDelay));
+}
+
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
@@ -1165,6 +1364,11 @@ function swapClass(el, slot, name) {
   if (old) el.classList.remove(old);
   if (name) el.classList.add(name);
   el[slot] = name;
+}
+
+/** The first node of `el` over its inset shadows (`placeInset`). */
+function firstOver(el) {
+  return el._inset ? el._inset.nextSibling : el.firstChild;
 }
 
 /**
@@ -1573,11 +1777,12 @@ function measureBatch(cx, styles, texts, styleIndices, out) {
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
  * range queries keep shaping and bidi ordering exactly as the DOM draws them.
  * Only the first hit test of a layout pays for these measurements. */
-function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal", rtl = false) {
+function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal", rtl = false, wordSpacing = 0) {
   measureDrawnText(font, numeric || "normal", text, features);
   measureSpan.style.direction = rtl ? "rtl" : "ltr";
   measureSpan.style.unicodeBidi = rtl ? "bidi-override" : "normal";
   measureSpan.style.letterSpacing = `${spacing}px`;
+  measureSpan.style.wordSpacing = `${wordSpacing}px`;
   const origin = measureSpan.getBoundingClientRect().left;
   const node = measureSpan.firstChild;
   const range = document.createRange();
@@ -1589,6 +1794,7 @@ function textClusterBoxes(font, numeric, spacing, text, ranges, features = "norm
   });
   measureSpan.style.direction = "ltr";
   measureSpan.style.unicodeBidi = "normal";
+  measureSpan.style.wordSpacing = "normal";
   measureSpanFont = "";
   return boxes;
 }
@@ -1953,10 +2159,10 @@ class Player {
             }
           }
         },
-        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, tp, tl, rp, op, count, rtl) => {
+        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, wordSpacing, tp, tl, rp, op, count, rtl) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
-          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el), rtl);
+          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el), rtl, wordSpacing);
           // DOM layout cannot grow wasm memory, so this view stays valid.
           const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
@@ -2790,9 +2996,10 @@ class Player {
    * line's layout): a run in a line taller or shorter than its font
    * (`height`, a line height the text sets) gets a line box that tall
    * around the same baseline, so a selection highlights the whole line as
-   * on a browser's own text, not the font's height.
+   * on a browser's own text, not the font's height. `spread` is what a
+   * justified line adds to each of its spaces.
    */
-  placeRun(span, name, left, top, height) {
+  placeRun(span, name, left, top, height, spread) {
     let lead = 0;
     const font = height ? runFont(name) : null;
     const baseline = font ? this.lineBaseline(font, height) : null;
@@ -2803,6 +3010,8 @@ class Player {
     if (span.style.left !== x) span.style.left = x;
     if (span.style.top !== y) span.style.top = y;
     if (span.style.lineHeight !== line) span.style.lineHeight = line;
+    const spacing = spread ? `${spread}px` : "";
+    if (span.style.wordSpacing !== spacing) span.style.wordSpacing = spacing;
     // Where its glyphs' top is in its box (a snapshot draws them there).
     if (lead) span._lead = lead;
     else delete span._lead;
@@ -3547,6 +3756,7 @@ class Player {
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
+    if (this.woken) this.endOldTransitions(batch);
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -4281,6 +4491,7 @@ class Player {
     }
     el._styledIn = this.batchCount;
     swapClass(el, "_class", name);
+    this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
@@ -4294,6 +4505,7 @@ class Player {
     }
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";
+    const framed = !!el._border;
     if (border) {
       if (!el._border) el._border = document.createElement("div");
       el._border.className = `nsh-border ${this.styleClass(border)}`;
@@ -4314,11 +4526,44 @@ class Player {
       el._border.remove();
       el._border = null;
     }
+    this.placeInset(el, border && this.styleClass(border), framed && el.isConnected);
     el._corners = corners.length ? corners : null;
     this.placeCorners(el);
     if (el._kind === "image") {
       el._tint = tint;
       this.applyTint(el);
+    }
+  }
+
+  /** The inset shadows of `el`, whose border has class `border`: under
+   * its children, a border drawn over them or not. A scroll view would
+   * scroll the box away, so its own element draws them, under the border.
+   * With a transition of the shadow, the box stays for it as the shadow
+   * goes, and one made for a border already shown (`framed`) starts it. */
+  placeInset(el, border, framed) {
+    const style = border ? CLASSES.rules.get(border)?.style : null;
+    const shadow = style?.boxShadow;
+    if (!shadow && !el._inset && !el._insetClass) return;
+    if (el._kind === "scroll") {
+      const outer = CLASSES.rules.get(el._class)?.style.boxShadow;
+      swapClass(el, "_insetClass", shadow ? cssClass(`box-shadow:${outer ? `${outer},` : ""}${shadow};`, 3) : null);
+      return;
+    }
+    const fades = !!style?.transitionProperty?.includes("box-shadow");
+    if (shadow || (el._inset && fades)) {
+      const made = !el._inset;
+      if (made) el._inset = document.createElement("div");
+      el._inset.className = `nsh-inset ${border}`;
+      el._inset._cornerClass = null;
+      if (el._inset.parentNode !== el) el.insertBefore(el._inset, el.firstChild);
+      if (made && framed && fades) {
+        el._inset.style.boxShadow = "none";
+        void getComputedStyle(el._inset).boxShadow;
+        el._inset.style.boxShadow = "";
+      }
+    } else if (el._inset) {
+      el._inset.remove();
+      el._inset = null;
     }
   }
 
@@ -4353,6 +4598,7 @@ class Player {
       el.classList.toggle("nsh-curve-clip", !!clips);
     }
     if (el._border) swapClass(el._border, "_cornerClass", name);
+    if (el._inset) swapClass(el._inset, "_cornerClass", name);
   }
 
   /**
@@ -4435,6 +4681,7 @@ class Player {
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
     if (shown === value) return;
     el._animation[prop] = value;
+    if (prop === "opacity") this.updateAsleep(el);
     if (prop === "border-color") {
       // Borders are drawn by an overlay.
       if (el._border) el._border.style.borderColor = value;
@@ -4507,13 +4754,13 @@ class Player {
       el.insertBefore(span, before ?? null);
       spans.push(span);
     }
-    runs.forEach(([x, y, text, style, start, , after, height, rtl], i) => {
+    runs.forEach(([x, y, text, style, start, , after, height, rtl, spread], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
       const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       if (span.className !== className) span.className = className;
       span._styleClass = name || null;
-      this.placeRun(span, name, cx + x, cy + y, height);
+      this.placeRun(span, name, cx + x, cy + y, height, spread);
       if (span.firstChild.data !== text) span.firstChild.data = text;
       span._start = start;
       span._run = i;
@@ -4569,12 +4816,12 @@ class Player {
     // of its `focus:` state, new characters): its new element takes it.
     const active = document.activeElement;
     const focused = active?._link && el.contains(active) ? active._link.node : null;
-    runs.forEach(([x, y, text, style, start, parts, after, height, rtl], i) => {
+    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
       span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       span._styleClass = name || null;
-      this.placeRun(span, name, cx + x, cy + y, height);
+      this.placeRun(span, name, cx + x, cy + y, height, spread);
       fillRun(span, text, parts, spans);
       // Where its characters are in the text (UTF-16, as JS strings).
       span._start = start;
@@ -4588,7 +4835,7 @@ class Player {
     el._relinking = true;
     try {
       for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
-      el.insertBefore(frag, el.firstChild);
+      el.insertBefore(frag, firstOver(el));
       el._links = spans.length ? spans : null;
       this.linkStops(el);
       const part = focused === null ? null : spans.find((l) => l.node === focused && l.parts?.[0]?.tabIndex === 0)?.parts[0];
@@ -5012,6 +5259,7 @@ class Player {
     else delete el.dataset.testid;
     const pe = props.pointerEvents;
     el.classList.toggle("nsh-inert", pe === "none");
+    this.updateAsleep(el);
     el.classList.toggle("nsh-box-none", pe === "box-none");
     el.classList.toggle("nsh-area", !!props.selectableView);
     // `hitSlop`, as [top, right, bottom, left]: the box around the view `.nsh-slop` draws for the hit test.
@@ -5526,12 +5774,6 @@ class Player {
 
   op_dir([, rtl]) {
     this.root.dir = rtl ? "rtl" : "ltr";
-    for (const el of this.views?.values() ?? []) {
-      if (!el._horizontal) continue;
-      for (const cell of el._tracks?.values() ?? []) {
-        if (cell._track?._pinned) this.placeTrack(cell);
-      }
-    }
   }
 
   // The app's appearance (`setColorScheme`): 0 the system's, 1 light, 2 dark.
@@ -5565,11 +5807,9 @@ class Player {
     el._fit = mode;
     el._position = position || "";
     el._pixelated = !!pixelated;
-    // The image's and the placeholder's classes (`nsh-hidden` is their state).
-    el._imgClass = `nsh-fill nsh-fit-${mode}${blur > 0 ? ` ${cssClass(`filter:blur(${blur}px);`)}` : ""}${
-      position ? ` ${cssClass(`object-position:${position};`)}` : ""
-    }${pixelated ? ` ${cssClass("image-rendering:pixelated;")}` : ""}`;
-    img.className = el._imgClass + (img.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
+    // Each has its own file's density; `nsh-hidden` is their state.
+    img._density = pixelsPerPoint(uri);
+    img.className = imageClass(uri, mode, blur, position, pixelated) + (img.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
     el._fade = fade;
     const ph = placeholder ? this.asset(placeholder) : "";
     if (ph && !el._ph) {
@@ -5578,7 +5818,8 @@ class Player {
       el.insertBefore(el._ph, img);
     }
     if (el._ph) {
-      el._ph.className = el._imgClass + (el._ph.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
+      el._ph._density = pixelsPerPoint(placeholder);
+      el._ph.className = imageClass(placeholder, mode, blur, position, pixelated) + (el._ph.classList.contains("nsh-hidden") ? " nsh-hidden" : "");
       if (ph) {
         if (el._ph.getAttribute("src") !== ph) this.setImageSource(el._ph, placeholder, ph);
       } else {
@@ -5702,10 +5943,15 @@ class Player {
       const fit = el._fit;
       const size =
         fit === "fill" ? "100% 100%" : fit === "scale-down" ? "contain" : fit === "none" ? "auto" : fit || "cover";
-      const mask = `url(${JSON.stringify(el._src)}) ${el._position || "center"} / ${size} no-repeat`;
+      const url = `url(${JSON.stringify(el._src)})`;
+      const place = `${el._position || "center"} / ${size} no-repeat`;
+      const mask = `${url} ${place}`;
+      // At its natural size, an `@3x` file is a third of its pixels; a browser without `image-set` keeps the mask above.
+      const density = el._img._density ?? 1;
+      const dense = fit === "none" && density !== 1 ? `mask:image-set(${url} ${density}x) ${place};` : "";
       // Over the view's own background. `image-rendering` applies to the mask too (CSS Images 3).
       const rendering = el._pixelated ? "image-rendering:pixelated;" : "";
-      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${rendering}`, 3));
+      swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};${dense}${rendering}`, 3));
     } else {
       el._img.classList.toggle("nsh-hidden", !el._loaded);
       swapClass(el, "_tintClass", null);
@@ -5820,7 +6066,7 @@ class Player {
       const canvas = document.createElement("canvas");
       canvas.className = role === 0 ? "nsh-fill nsh-shader" : "nsh-fill nsh-fx-out";
       canvas._shaderOutput = true;
-      if (role === 0) el.insertBefore(canvas, el.firstChild);
+      if (role === 0) el.insertBefore(canvas, firstOver(el));
       else host.append(canvas);
       el._shaderCanvas = canvas;
       el._shaderVisible = true;
@@ -5861,7 +6107,7 @@ class Player {
     const canvas = document.createElement("canvas");
     canvas.className = "nsh-fill nsh-shader nsh-gpu";
     canvas.dataset.nshGpu = String(id);
-    el.insertBefore(canvas, el.firstChild);
+    el.insertBefore(canvas, firstOver(el));
     (this.gpuViews ??= new Set()).add(el);
     el._gpuCanvas = canvas;
     // Node ids are local to a player. Its WebAssembly.Memory is shared
@@ -5982,13 +6228,14 @@ class Player {
     const host = this.shaderHost(el);
     const box = this.shaderBox(el);
     if (!box) return;
+    this.moving = undefined;
     const from = this.pictureCanvas(el, 2, box);
     if (s.running && el._shaderCanvas.width) {
       // What the running one shows.
       from.cx.setTransform(1, 0, 0, 1, 0, 0);
       from.cx.drawImage(el._shaderCanvas, 0, 0, from.canvas.width, from.canvas.height);
     } else {
-      this.paintHost(from.cx, host, host.getBoundingClientRect(), null, host);
+      this.paintHost(from.cx, host, null, host);
     }
     s.fresh[2] = true;
     s.running = { start: performance.now(), ms: Math.max(1, ms), reverse: false };
@@ -6026,15 +6273,19 @@ class Player {
     if (this.reduceMotion()) return false;
     const r = host.getBoundingClientRect();
     if (!r.width || !r.height || !this.shaderDraws(nav.layer)) return false;
+    this.moving = undefined;
+    // In the host's own points, whatever transforms it is under.
+    this.watchPaint();
+    const [w, h] = this.turned(host) ? [host.offsetWidth, host.offsetHeight] : [r.width, r.height];
     const o = document.createElement("div");
     o.className = "nsh-nav-shader";
-    Object.assign(o.style, { position: "absolute", left: "0", top: "0", width: `${r.width}px`, height: `${r.height}px`, zIndex: "2147483001", pointerEvents: "none" });
+    Object.assign(o.style, { position: "absolute", left: "0", top: "0", width: `${w}px`, height: `${h}px`, zIndex: "2147483001", pointerEvents: "none" });
     const canvas = document.createElement("canvas");
     canvas.className = "nsh-fill";
     canvas._shaderOutput = true;
     o.append(canvas);
     const layer = { ...nav.layer, role: 2, overflow: 0 };
-    o._frame = [0, 0, r.width, r.height];
+    o._frame = [0, 0, w, h];
     o._shaderCanvas = canvas;
     o._shaderVisible = true;
     o._shader = {
@@ -6061,10 +6312,10 @@ class Player {
       reads: 0,
       nav: true,
     };
-    const from = this.pictureCanvas(o, 2, [r.width, r.height, 0]);
-    this.paintHost(from.cx, host, r, upper, null);
-    const to = this.pictureCanvas(o, 3, [r.width, r.height, 0]);
-    this.paintHost(to.cx, host, r, null, null);
+    const from = this.pictureCanvas(o, 2, [w, h, 0]);
+    this.paintHost(from.cx, host, upper, null);
+    const to = this.pictureCanvas(o, 3, [w, h, 0]);
+    this.paintHost(to.cx, host, null, null);
     host.append(o);
     if (!this.renderShader(o, performance.now())) {
       o.remove();
@@ -6093,42 +6344,140 @@ class Player {
 
   /**
    * Paints `host`'s children up to `stop` for a picture: an effect's (or
-   * the root with a screen effect) as they show without the effect.
+   * the root with a screen effect) as they show without the effect, and so
+   * those of the effects a stop is in: its backdrop is what is under it
+   * there, which the effect's own output replaces only on the screen. `cx`
+   * is in points from the top-left of `over`: `host` itself, a view in it
+   * (a backdrop's reader), or a point of the window (`{ left, top }`) for a
+   * host under no transform. The picture is in the own coordinates of
+   * `over`, so it is the same whatever the transforms above it are.
    */
-  paintHost(cx, host, r, stop, owner) {
+  paintHost(cx, host, stop, owner, over = host) {
     // A canvas changed since the last frame shows its new drawing.
     this.flushDraws();
     this.watchPaint();
-    // What changed since the last picture: its styles are read again.
-    this.touchAll(this._paintObserver.takeRecords());
     let touched = 0;
-    for (let n = host; n; n = n.parentElement) touched = Math.max(touched, n._touched ?? 0);
-    const lifted = host.classList.contains("nsh-fx");
-    if (lifted) {
-      host.classList.add("nsh-painting");
-      host.classList.remove("nsh-fx");
+    for (let n = host; n; n = n.parentElement) touched = this.stampOf(n, touched);
+    const lifted = host.classList.contains("nsh-fx") ? [host] : [];
+    for (const el of stop instanceof Map ? stop.keys() : stop ? [stop] : []) {
+      for (let n = this.effectAbove(el, host); n; n = this.effectAbove(n, host)) if (!lifted.includes(n)) lifted.push(n);
+    }
+    for (const el of lifted) {
+      el.classList.add("nsh-painting");
+      el.classList.remove("nsh-fx");
     }
     try {
-      this.paintTree(cx, host, r, 1, stop, owner, touched);
-    } finally {
-      if (lifted) {
-        host.classList.add("nsh-fx");
-        host.classList.remove("nsh-painting");
+      const view = over === host || over.parentElement !== undefined;
+      if (!view || !this.turned(over)) {
+        this.paintTree(cx, host, view ? over.getBoundingClientRect() : over, 1, stop, owner, touched);
+        return;
       }
-      // Lifting and putting back the host's class is the picture's own
+      if (over !== host) {
+        // The host as it is seen from `over`.
+        const back = this.placeIn(over, host).inverse();
+        if (!Number.isFinite(back.a)) return;
+        cx.transform(back.a, back.b, back.c, back.d, back.e, back.f);
+      }
+      this.paintTree(cx, host, host.getBoundingClientRect(), 1, stop, owner, touched, over === host || this.turned(host) ? contentOrigin(host, 0, 0) : null);
+    } finally {
+      for (const el of lifted) {
+        el.classList.add("nsh-fx");
+        el.classList.remove("nsh-painting");
+      }
+      // Lifting and putting back the class is the picture's own
       // doing, which changes no style it keeps.
       this._paintObserver.takeRecords();
     }
+  }
+
+  /** The nearest view above `el` and in `host` whose effect hides its children (`nsh-fx`); null for none. */
+  effectAbove(el, host) {
+    for (let n = el.parentElement; n && n !== host; n = n.parentElement) if (n.classList.contains("nsh-fx")) return n;
+    return null;
+  }
+
+  /**
+   * Whether `el` or an ancestor (the page's around the root among them) is
+   * rotated, scaled (by a CSS `zoom` too) or skewed: its rectangle in the
+   * window is then not its box. A move alone does not count.
+   */
+  turned(el) {
+    const path = [];
+    for (let n = el; n; n = n.parentElement) path.push(n);
+    // Kept styles are the root's and what it holds (`watchPaint`).
+    let kept = false;
+    let touched = 0;
+    for (let i = path.length - 1; i >= 0; i--) {
+      const n = path[i];
+      kept ||= n === this.root;
+      touched = this.stampOf(n, touched);
+      if (kept) {
+        const { transform, zoom } = this.paintStyle(n, touched);
+        if (transform?.turns || zoom !== 1) return true;
+        continue;
+      }
+      const cs = getComputedStyle(n);
+      if (paintTransform(cs, n)?.turns || zoomIn(cs) !== 1) return true;
+    }
+    return false;
+  }
+
+  /** The matrix from `el`'s own points (from its top-left) to `host`'s, which holds it: layout and transforms between them. */
+  placeIn(el, host) {
+    const path = [];
+    for (let n = el; n !== host; n = n.parentElement) path.push(n);
+    const m = new DOMMatrix();
+    let at = contentOrigin(host, 0, 0);
+    let x = 0, y = 0;
+    for (let i = path.length - 1; i >= 0; i--) {
+      const n = path[i];
+      const cs = getComputedStyle(n);
+      const zoom = zoomIn(cs);
+      if (zoom !== 1) {
+        // From here on in its own points.
+        m.translateSelf(at[0], at[1]);
+        m.scaleSelf(zoom);
+        at = [0, 0];
+      }
+      const box = layoutBox(n);
+      x = at[0] + box[0];
+      y = at[1] + box[1];
+      const t = paintTransform(cs, n);
+      if (t) {
+        m.translateSelf(x + t.x, y + t.y);
+        m.multiplySelf(new DOMMatrix(t.matrix));
+        m.translateSelf(-x - t.x, -y - t.y);
+      }
+      at = contentOrigin(n, x, y);
+    }
+    return m.translateSelf(x, y);
   }
 
   /**
    * Notices the changes in the surface that make a kept paint style
    * (`paintStyle`) stale: each mutation stamps its element (`_touched`),
    * which stales its own style and its descendants'; a change of the color
-   * scheme stales all.
+   * scheme stales all. Called before painting reads any: what changed since
+   * the last picture is read again, and `moving` holds the elements an
+   * animation or a CSS transition of the browser's runs on now, whose
+   * styles change with no mutation (null for none), each with whether that
+   * changes the styles of what it holds too (`inherits`). Listing those costs as
+   * much as there are, so all the pictures of a frame share one list:
+   * what takes pictures forgets it first (`moving` undefined).
    */
   watchPaint() {
-    if (this._paintObserver) return;
+    if (this.moving === undefined) {
+      const running = this.root?.getAnimations?.({ subtree: true });
+      this.moving = running?.length ? new Map() : null;
+      for (const a of running ?? []) {
+        const el = a.effect?.target;
+        if (el) this.moving.set(el, this.moving.get(el) || inherits(a));
+      }
+    }
+    if (this._paintObserver) {
+      this.touchAll(this._paintObserver.takeRecords());
+      return;
+    }
     this.paintGen = 0;
     this.paintReset = 0;
     this._paintObserver = new MutationObserver((list) => this.touchAll(list));
@@ -6144,14 +6493,23 @@ class Player {
     for (const m of list) if (m.type !== "characterData") m.target._touched = ++this.paintGen;
   }
 
+  /** The newest stamp of `el` and of what is above it, whose own is `above`; `Infinity` while an animation changes what they pass down. */
+  stampOf(el, above) {
+    return this.moving?.get(el) ? Infinity : Math.max(above, el._touched ?? 0);
+  }
+
   /**
    * What `el` paints with from its computed style, kept until a change
    * reaches it: `touched` is the newest stamp of it and its ancestors
    * (`watchPaint`), so a picture taken again reads the styles of what
-   * changed only.
+   * changed only. A style that changes with no mutation is not kept: while
+   * the browser animates the element (`moving`) or one it inherits from
+   * (`touched` is `Infinity`, `stampOf`), and while an effect hides it,
+   * which puts it at an opacity that is not its own.
    */
   paintStyle(el, touched) {
-    const kept = el._paintStyle;
+    const passing = touched === Infinity || this.moving?.has(el) || el.parentElement?.classList?.contains("nsh-fx");
+    const kept = passing ? null : el._paintStyle;
     if (kept && kept.stamp >= touched && kept.stamp >= this.paintReset) return kept;
     const cs = getComputedStyle(el);
     const visibleColor = (c) => c && c !== "transparent" && !/rgba\([^)]*,\s*0\)$/.test(c);
@@ -6185,11 +6543,19 @@ class Player {
       borders: border ? null : borders.some(Boolean) ? borders : null,
       outline,
       clips: cs.overflowX !== "visible" || cs.overflowY !== "visible",
-      font: cs.font,
+      // Empty beside a setting the shorthand has no place for (`font-variant-numeric`).
+      font: cs.font || longhandFont(cs),
+      caps: cs.fontVariantCaps && cs.fontVariantCaps !== "normal" ? cs.fontVariantCaps : null,
+      spacing: parseFloat(cs.letterSpacing) || 0,
+      tabular: /tabular-nums/.test(cs.fontVariantNumeric) || /"tnum"(?! 0)/.test(cs.fontFeatureSettings),
+      // A run's font as the engine measured it, by which `metrics` keeps its ascent.
+      measured: el.classList.contains("nsh-run") ? runFont(el.classList[1]) : null,
       color: cs.color,
       objectFit: cs.objectFit,
+      transform: paintTransform(cs, el),
+      zoom: zoomIn(cs),
     };
-    el._paintStyle = style;
+    if (!passing) el._paintStyle = style;
     return style;
   }
 
@@ -6315,6 +6681,7 @@ class Player {
       else others.push({ el, box });
     }
     if (due.length < 2) return;
+    this.watchPaint();
     const drawn = [...due, ...others];
     for (const d of drawn) {
       const [w, h, m] = d.box;
@@ -6324,11 +6691,13 @@ class Player {
       d.right = r.right + m;
       d.bottom = r.bottom + m;
       d.ratio = this.pictureRatio(d.el._shader);
+      d.effect = this.effectAbove(d.el, this.root);
       d.pw = Math.max(1, Math.round((w + 2 * m) * d.ratio));
       d.ph = Math.max(1, Math.round((h + 2 * m) * d.ratio));
     }
     const meets = (a, b) => a.x < b.right && b.x < a.right && a.y < b.bottom && b.y < a.bottom;
-    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)));
+    // One under a transform paints its own, in its own coordinates.
+    const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el));
     if (apart.length < 2) return;
     for (const set of this.backdropSets(apart)) {
       const { x, y, w, h, at, ratio } = set;
@@ -6356,7 +6725,7 @@ class Player {
         d.el._shader.stale &= ~2;
       }
       // The surface up to each view, as it shows without a screen effect.
-      this.paintHost(cx, this.root, { left: x, top: y }, stops, this.root);
+      this.paintHost(cx, this.root, stops, this.root, { left: x, top: y });
       // Views painting never reached (in a subtree that does not show) have
       // the whole surface, as painting up to them gives.
       for (const snap of stops.values()) snap();
@@ -6381,6 +6750,8 @@ class Player {
       for (const set of sets) {
         // One painting has one scale: only views at the same one share it.
         if (set.ratio !== ratio) continue;
+        // And lifts the same effects (`paintHost`): a view outside one sees its output.
+        if (set.effect !== d.effect) continue;
         const dx = (d.x - set.x) * ratio;
         const dy = (d.y - set.y) * ratio;
         if (!whole(dx) || !whole(dy)) continue;
@@ -6399,7 +6770,7 @@ class Player {
         joined = true;
         break;
       }
-      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px, ratio });
+      if (!joined) sets.push({ members: [d], x: d.x, y: d.y, w: d.pw, h: d.ph, own: px, ratio, effect: d.effect });
     }
     const out = [];
     for (const set of sets) {
@@ -6421,17 +6792,16 @@ class Player {
     if (!stale || !box || s.nav) return;
     const transition = role === 2 || role === 4;
     const host = this.shaderHost(el);
-    const base = host.getBoundingClientRect();
     const children = transition ? (s.running && !s.running.held ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
     if (children) {
       const { cx } = this.pictureCanvas(el, transition ? 3 : 0, box);
-      this.paintHost(cx, host, base, null, host);
+      this.paintHost(cx, host, null, host);
     }
     if (stale & 2) {
       const { cx } = this.pictureCanvas(el, 1, box);
       // The surface up to the view (what draws after it is above it), as
       // it shows without a screen effect.
-      this.paintHost(cx, this.root, el.getBoundingClientRect(), el, this.root);
+      this.paintHost(cx, this.root, el, this.root, el);
     }
   }
 
@@ -6439,14 +6809,19 @@ class Player {
    * Paints `node`'s children into `cx`, in points from `base`'s top-left:
    * backgrounds, rounded corners, borders, outlines, images, canvases (other
    * shaders' pictures among them), text runs and their clipping, with
-   * their opacities. Stops at `stop` (returns true); skips `owner`'s own
-   * shader canvas. Rotations, gradients and shadows are left out. `stop`
+   * their opacities and transforms (perspective as it is at the
+   * transform's origin). Stops at `stop` (returns true); skips `owner`'s own
+   * shader canvas. Gradients and shadows are left out. Boxes are the
+   * window's rectangles where nothing is transformed; from a rotated,
+   * scaled (by a CSS `zoom` too) or skewed view down they are its layout's, drawn through its
+   * matrix, and `within` is where `node`'s content starts in `cx`. `stop`
    * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
    * each is called where painting would stop at its element, which leaves
    * the map; painting stops once the map is empty.
    */
-  paintTree(cx, node, base, opacity, stop, owner, touched = Infinity) {
+  paintTree(cx, node, base, opacity, stop, owner, touched = Infinity, within = null) {
     const stops = stop instanceof Map ? stop : null;
+    const veiled = node.classList?.contains("nsh-fx");
     for (const child of node.children) {
       if (stops) {
         const snap = stops.get(child);
@@ -6458,11 +6833,14 @@ class Player {
       } else if (child === stop) return true;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
-      const stamp = Math.max(touched, child._touched ?? 0);
+      // An effect's output shows in place of its children.
+      if (veiled && !child.classList.contains("nsh-fx-out")) continue;
+      const stamp = this.stampOf(child, touched);
       const cs = this.paintStyle(child, stamp);
       if (!cs.shown) continue;
+      const t = cs.transform;
       const alpha = opacity * cs.opacity;
-      if (alpha <= 0 || cs.hidden) {
+      if (alpha <= 0 || cs.hidden || t?.away) {
         if (stops) {
           for (const [el, snap] of stops) {
             if (child.contains(el)) {
@@ -6476,14 +6854,42 @@ class Player {
       }
       // Boxes come from the layout the first one reads (painting writes
       // nothing that would lay it out again).
-      const r = child.getBoundingClientRect();
-      const x = r.left - base.left, y = r.top - base.top, w = r.width, h = r.height;
+      let at = within;
+      const zoom = cs.zoom;
+      if ((t?.turns || zoom !== 1) && !at) {
+        const r = node.getBoundingClientRect();
+        at = contentOrigin(node, r.left - base.left, r.top - base.top);
+      }
+      let x, y, w, h;
+      if (at) {
+        [x, y, w, h] = layoutBox(child);
+        // Zoomed, it and what it holds are painted in its own points.
+        if (zoom === 1) {
+          x += at[0];
+          y += at[1];
+        }
+      } else {
+        const r = child.getBoundingClientRect();
+        x = r.left - base.left;
+        y = r.top - base.top;
+        w = r.width;
+        h = r.height;
+      }
       const radii = cs.radii.map((v) => Math.min(v, w / 2, h / 2));
       const shape = () => {
         cx.beginPath();
         cx.roundRect(x, y, w, h, radii);
       };
       cx.save();
+      if (zoom !== 1) {
+        cx.translate(at[0], at[1]);
+        cx.scale(zoom, zoom);
+      }
+      if (at && t) {
+        cx.translate(x + t.x, y + t.y);
+        cx.transform(...t.matrix);
+        cx.translate(-x - t.x, -y - t.y);
+      }
       cx.globalAlpha = alpha;
       if (cs.background) {
         cx.fillStyle = cs.background;
@@ -6541,24 +6947,48 @@ class Player {
           cx.restore();
         }
       } else if (child.classList.contains("nsh-run")) {
-        cx.font = cs.font;
-        cx.fillStyle = cs.color;
-        cx.textBaseline = "alphabetic";
-        const text = child.textContent;
-        const m = cx.measureText(text);
-        // Its glyphs sit `_lead` below its top in a line box of its line's height.
-        cx.fillText(text, x, y + (child._lead ?? 0) + (m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent));
+        this.paintRun(cx, child, cs, x, y, w);
       }
       // A view that clips its content (a scroll view among them) clips it here too.
       if (cs.clips) {
         shape();
         cx.clip();
       }
-      const done = this.paintTree(cx, child, base, alpha, stop, owner, stamp);
+      const done = this.paintTree(cx, child, base, alpha, stop, owner, stamp, at && contentOrigin(child, x, y));
       cx.restore();
       if (done) return true;
     }
     return false;
+  }
+
+  /** A text run in its box `w` wide: its glyphs as the DOM draws them, as far as canvas can. */
+  paintRun(cx, run, cs, x, y, w) {
+    cx.font = cs.font;
+    cx.fillStyle = cs.color;
+    cx.textBaseline = "alphabetic";
+    if (cs.caps) cx.fontVariantCaps = cs.caps;
+    if (cs.spacing) cx.letterSpacing = `${cs.spacing}px`;
+    // The spaces of a justified line, as wide as on the page.
+    cx.wordSpacing = run.style.wordSpacing || "0px";
+    const text = run.textContent;
+    // Its baseline as the DOM lays it out, which canvas rounds otherwise (`fontMetrics`).
+    let ascent = this.metricsCache?.get(cs.measured)?.[0];
+    if (ascent == null) {
+      const m = cx.measureText(text);
+      ascent = m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent;
+    }
+    // Its glyphs sit `_lead` below its top in a line box of its line's height.
+    const baseline = y + (run._lead ?? 0) + ascent;
+    const apart = cs.spacing && !("letterSpacing" in cx);
+    if (!apart && !(cs.tabular && /[0-9]/.test(text))) {
+      cx.fillText(text, x, baseline);
+      return;
+    }
+    let kept = run._pieces;
+    if (kept?.cs !== cs || kept.text !== text || kept.w !== w) {
+      kept = run._pieces = { cs, text, w, at: placePieces(cx, text, w, cs.tabular, apart ? cs.spacing : 0) };
+    }
+    for (const [piece, dx] of kept.at) cx.fillText(piece, x + dx, baseline);
   }
 
   /** Whether an image can be painted without tainting the picture (same origin, `data:` or CORS). */
@@ -6575,7 +7005,9 @@ class Player {
 
   /** An image in its box, fitted as its `object-fit` says. */
   paintImage(cx, img, cs, x, y, w, h, radii) {
-    const iw = img.naturalWidth, ih = img.naturalHeight;
+    // In points, as `imageClass` shows it.
+    const density = img._density ?? 1;
+    const iw = img.naturalWidth / density, ih = img.naturalHeight / density;
     let dw = w, dh = h;
     const fit = cs.objectFit;
     if (fit === "contain" || fit === "cover" || fit === "scale-down") {
@@ -6627,6 +7059,30 @@ class Player {
     requestAnimationFrame((t) => this.shaderFrame(t));
   }
 
+  /**
+   * The shaders' views in the order a frame draws them. When pictures are
+   * due, or may come due as the frame draws (a screen effect's, by each
+   * shader in the surface), those they show draw before they are taken, so
+   * in the order the views paint: what comes before a view in the surface
+   * before it, a fill, which is under what it holds (their backdrop),
+   * before that, any other, which pictures what it holds, after that, and
+   * the screens' last, which picture all.
+   */
+  shadersInOrder() {
+    const views = [...this.shaderViews];
+    if (views.length < 2 || !(this.screenShader || views.some((el) => el._shader?.stale))) return views;
+    const screen = (el) => el._shader?.layer.role >= 3;
+    const fill = (el) => el._shader?.layer.role === 0;
+    return views.sort((a, b) => {
+      if (screen(a) !== screen(b)) return screen(a) ? 1 : -1;
+      const at = a.compareDocumentPosition(b);
+      // One holds the other: a fill comes first, another role last.
+      if (at & 16) return fill(a) ? -1 : 1;
+      if (at & 8) return fill(b) ? 1 : -1;
+      return at & 4 ? -1 : at & 2 ? 1 : 0;
+    });
+  }
+
   shaderFrame(t) {
     this.shaderFrameQueued = false;
     // A loss or a restore whose event has not come yet (`shaderLost`).
@@ -6637,8 +7093,9 @@ class Player {
     }
     let again = false;
     let shared = false;
+    this.moving = undefined;
     const now = performance.now();
-    for (const el of [...this.shaderViews]) {
+    for (const el of this.shadersInOrder()) {
       const s = el._shader;
       if (!s) {
         this.shaderViews.delete(el);
@@ -6683,6 +7140,8 @@ class Player {
       }
       again ||= runs;
     }
+    // Holds no view until the next frame.
+    this.moving = undefined;
     this.fitSharedCanvas(now);
     // A view this frame marked (a screen effect another shader drew under,
     // `shaderDirty`) has queued the next one already: a second callback
@@ -7355,12 +7814,9 @@ class Player {
       const track = cell._track;
       const t = track.style;
       const content = list._content?.[horizontal ? 0 : 1] ?? 0;
-      const rtl = horizontal && (list.dir === "rtl" || this.root?.dir === "rtl");
-      const view = list._frame?.[2] ?? list.clientWidth ?? 0;
-      const minX = rtl ? Math.min(0, view - content) : -4096;
-      t.left = horizontal ? `${minX}px` : "0px";
+      t.left = horizontal ? "-4096px" : "0px";
       t.top = horizontal ? "0px" : "-4096px";
-      t.width = horizontal ? `${rtl ? view - minX + 4096 : content + 4096}px` : "0px";
+      t.width = horizontal ? `${content + 4096}px` : "0px";
       t.height = horizontal ? "0px" : `${content + 4096}px`;
       const s = cell.style;
       s.left = `${f[0]}px`;
@@ -7844,11 +8300,7 @@ class Player {
     const view = el._frame[2 + axis];
     const total = el._content[axis] * z;
     const [x, y] = el._offset ?? [0, 0];
-    // Right to left, the content runs left from the view's right edge and
-    // the view scrolls from 0 (its right end) to negative offsets
-    // (`placeTrack`).
-    const rtl = el.dir === "rtl" || this.root?.dir === "rtl";
-    const offset = h ? (rtl ? x + Math.max(0, total - view) : x) : y - pull;
+    const offset = h ? x : y - pull;
     const [[l0, s0], [l1, s1]] = fadingEdges(el._behavior.fade, view, total, offset);
     if (!(l0 > 0 && s0 > 0) && !(l1 > 0 && s1 > 0)) return unmask();
     // A mask shows only within its element's box (Chromium draws none on
@@ -7856,11 +8308,10 @@ class Player {
     // a point at its origin, takes in the content: a transparent border
     // reaches back past the origin, where its views' frames start, without
     // moving them. It ends at the content's end, adding nothing to the
-    // scrolled area (the spacer's); back from the origin it scrolls only
-    // right to left, where it stops at the content's start.
+    // scrolled area (the spacer's), as nothing back from the origin does.
     const [fw, fh] = [el._frame[2] / z, el._frame[3] / z];
     const [cw, ch] = el._content;
-    const [x0, x1] = rtl && (h || this.zooms(el)) ? [Math.min(0, fw - cw), 2 * fw] : [-fw, cw];
+    const [x0, x1] = [-fw, cw];
     const [y0, y1] = [-fh, ch];
     const box = `${x0} ${x1} ${y0} ${y1}`;
     if (el._fadeBox !== box) {
@@ -9250,6 +9701,75 @@ class Player {
     if (!browser || !top || !this.modalGoing(top)) return top;
     const modals = [...this.root.children].filter((el) => el._kind === "modal" && !this.modalGoing(el));
     return modals[modals.length - 1] ?? null;
+  }
+
+  /**
+   * Puts view `el` to sleep while it can show nothing and take nothing:
+   * its style's opacity is 0, no animation writes its opacity, and it takes
+   * no pointer events (a page stacked under the shown one, a menu closed
+   * with `opacity-0 pointer-events-none`). Asleep (`.nsh-asleep`), its
+   * subtree costs the browser no style, layout or paint, so the animations
+   * and changes inside it are free while no one can see them; a page of a
+   * few such screens otherwise repaints all of them for each frame a spinner
+   * on one of them draws. The engine still lays it out (its frames are
+   * inline), its texts and labels stay in the DOM (Chromium leaves them out
+   * of the accessibility tree), and a view in it can take the focus, by a
+   * command or by Tab, and keep it. It falls asleep once its opacity
+   * transition has finished (`sleepAfterFade`), and wakes in the batch that
+   * shows it or makes it a target.
+   */
+  updateAsleep(el) {
+    const style = CLASSES.rules.get(el._class)?.style;
+    const asleep = style?.opacity === "0" && !el._animation?.opacity && el.classList.contains("nsh-inert");
+    if (asleep === !!el._asleep) return;
+    el._asleep = asleep;
+    if (!asleep) {
+      if (el.classList.contains("nsh-asleep")) (this.woken ??= []).push(el);
+      el.classList.remove("nsh-asleep");
+    } else if (!transitionEnd(style, "opacity")) el.classList.add("nsh-asleep");
+    else queueMicrotask(() => this.sleepAfterFade(el._id));
+  }
+
+  /**
+   * Puts view `id` to sleep once the opacity transition its style started
+   * has finished: the browser's own end of it, so a clock that holds the
+   * page's animations (a frame capture, a paused test clock) holds this too.
+   * Run after the batch that styled it, so the browser takes in the batch's
+   * styles once. Looked up by id: `retag` may have replaced the element.
+   */
+  sleepAfterFade(id) {
+    const el = this.views.get(id);
+    if (!el?._asleep) return;
+    const fade = el.isConnected ? el.getAnimations?.().find((a) => a.transitionProperty === "opacity") : null;
+    if (!fade || fade.playState === "finished") {
+      el.classList.add("nsh-asleep");
+      return;
+    }
+    // Cancelled (restyled meanwhile): asleep still, it waits for the next one.
+    fade.finished.then(
+      () => this.sleepAfterFade(id),
+      () => this.sleepAfterFade(id),
+    );
+  }
+
+  /**
+   * Ends the transitions of what changed in the views `batch` woke while
+   * they slept. The browser takes in those styles only now, and would run
+   * their transitions in sight, long after the change. What the batch itself
+   * changed still transitions.
+   */
+  endOldTransitions(batch) {
+    const changed = new Set(batch.map((item) => item[1]));
+    for (const el of this.woken) {
+      for (const a of el.getAnimations?.({ subtree: true }) ?? []) {
+        if (!a.transitionProperty || !a.pending) continue;
+        const target = a.effect.target;
+        // The view's own `clip-path` comes back from the one that hid its content.
+        const own = target === el && a.transitionProperty === "clip-path";
+        if (own || !changed.has(target.closest(".nsh-v")?._id)) a.finish();
+      }
+    }
+    this.woken = null;
   }
 
   /** `back`, for an entry the browser went back over (`popState`). */
@@ -14348,13 +14868,31 @@ class Player {
     if (!animated) {
       this.endScrollAnimation(el, false);
       this.stopGlide(el, x, y);
+      const [left, top] = [el.scrollLeft, el.scrollTop];
       el.scrollTo({ left: x, top: y, behavior: "instant" });
+      // Held where it was by the ends of its content, it moved nothing, and
+      // no scroll event follows: the core takes the view to be at (`x`, `y`)
+      // until it is told, and shows the rows of a list there (none, past
+      // the end of a short one).
+      if (el.scrollLeft === left && el.scrollTop === top && (Math.abs(left - x) >= 1 || Math.abs(top - y) >= 1)) {
+        this.reportHeld(el);
+      }
       return;
     }
     // The animation below ends the scroll it takes over, so the glide
     // only stops.
     this.cancelGlide(el);
     this.animateScroll(el, x, y);
+  }
+
+  /** Reports where `el` is in the next frame, as a scroll event would: an
+   * `onScroll` that scrolls past the end again must not run within itself. */
+  reportHeld(el) {
+    el._heldFrame ||= requestAnimationFrame(() => {
+      el._heldFrame = 0;
+      if (this.view(el._id) !== el) return;
+      this.call((w) => w.nsh_scroll(el._id, el.scrollLeft, el.scrollTop - (el._pull ?? 0), el._applied));
+    });
   }
 
   /** Moves `el` to (`x`, `y`) over `SCROLL_MS`, eased out cubically, as

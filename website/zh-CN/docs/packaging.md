@@ -751,7 +751,10 @@ nsh package --target linux --format rpm
 在目录和归档之外写出 `.nsh/out/<name>_<version>_<arch>.deb`（Debian、Ubuntu）或 `.nsh/out/<name>-<version>-1.<arch>.rpm`
 （Fedora、openSUSE），不需要安装其他工具。`<name>` 是小写的应用名；预发布版本（`1.2.0-beta.1`）写成 `1.2.0~beta.1`，两种包管理器都把它排在
 `1.2.0` 之前。包把应用装到 `/usr/lib/<id>`，从 `/usr/bin` 链接可执行文件，并把桌面条目、256×256 图标和 AppStream metainfo 装到
-`/usr/share` 下。包依赖 GTK 4 和 WebKitGTK 6.0（`libgtk-4-1`、`libwebkitgtk-6.0-4`；`gtk4`、`webkitgtk6.0`），包管理器会一并安装：
+`/usr/share` 下。包依赖 GTK 4（`libgtk-4-1`；`gtk4`）；应用可能创建 Web 视图，或它的 `nsh.json` 授予了
+[`webview`](./sandbox-and-capabilities.md#webview) 时，还依赖 WebKitGTK 6.0（`libwebkitgtk-6.0-4`；`webkitgtk6.0`）。包管理器会一并安装它们。
+如果 TSX 应用没有声明 capabilities，而第一个 Web 视图可能随 [OTA 更新](./ota-updates.md)到来，请在
+[`nsh.json` 的 `features`](./project-structure.md#nshjson) 中写上 `"webview"`：
 
 ```sh
 sudo apt install ./counter_1.0.0_amd64.deb
@@ -798,7 +801,7 @@ nsh package --target linux
 
 #### 分发
 
-把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4、Pango 和 WebKitGTK 6.0：
+把 `<Name>.tar.gz` 上传到你的网站或 GitHub Release，并告诉用户需要安装哪些库。运行时需要 GTK 4 和 Pango，显示 Web 视图还需要 WebKitGTK 6.0：
 
 | 发行版 | 安装 |
 |---|---|
@@ -1360,6 +1363,9 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 打包后的应用把它的警告、错误以及 `console.log` 和 `console.info` 日志写入平台日志：macOS 和 iOS 上是统一日志，以应用的 id 为子系统（“控制台”
 应用，或 `log stream --predicate 'subsystem == "com.example.notes"'`），Android 上是 logcat，Windows 上是调试器输出，Linux
 上是标准错误，Web 上是浏览器控制台。参见[打包应用的日志](./dev-server-and-debugging.md#a-packaged-apps-logs)。
+
+除 Web 外，TSX 应用代码的报错以 bundle 中的位置写入日志。`nsh package` 会在包旁边写出 `<Name>-<target>.map`，用它可以换成源码位置；
+请随每个发布版本保存一份（[打包应用的报错](./dev-server-and-debugging.md#errors-from-a-packaged-app)）。
 
 ## 查找运行时
 

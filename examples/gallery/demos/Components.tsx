@@ -47,7 +47,7 @@ function Cell(props: { children: JSX.Element }) {
 /** A row that pushes a screen. */
 function LinkRow(props: { icon: IconName; title: string; note: string; onPress: () => void }) {
   return (
-    <Press onPress={props.onPress} scale={0.98} accessibilityLabel={props.title}>
+    <Press onPress={props.onPress} accessibilityLabel={props.title}>
       <View style={{ minHeight: 60, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 10, paddingVertical: 8 }}>
         <IconTile name={props.icon} size={34} />
         <View style={{ flex: 1, gap: 2 }}>

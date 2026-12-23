@@ -3286,3 +3286,58 @@ fn column_move_reports_hidden_keys_but_counts_visible_positions() {
     drag_c_before_a(&mut app);
     app.wait_for("c 2->1 id,b,c,a").unwrap();
 }
+
+/// A table whose selection the app keeps, and a button that clears it.
+#[component]
+fn ClearSelected() -> impl IntoElement {
+    let selection = signal(None::<DataTableSelection>);
+    let reports = signal(0);
+    let dt = component_ref::<nsh_base::DataTable>();
+    let shown = signal(String::from("none"));
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .row_selectable(true)
+                .columns(vec![column("symbol")])
+                .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"]))
+                .selection(move || selection.get())
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    reports.update(|n| *n += 1);
+                    selection.set(*s);
+                })
+                .component_ref(&dt),
+        )
+        .child(
+            view()
+                .on_press(move || selection.set(None))
+                .child(text("Clear")),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = dt.api::<DataTableApi>() {
+                        shown.set(format!("{:?}", api.selection().and_then(|s| s.row)));
+                    }
+                })
+                .child(text("Ask")),
+        )
+        .child(text(move || {
+            format!("Table {} reports {}", shown.get(), reports.get())
+        }))
+}
+
+#[test]
+fn a_selection_the_app_clears_is_cleared_and_can_be_made_again() {
+    let mut app = start::<ClearSelected>();
+    app.wait_for("MSFT").unwrap();
+    app.press("text:MSFT").unwrap();
+    app.press("text:Ask").unwrap();
+    app.wait_for("Table Some(1) reports 1").unwrap();
+    app.press("text:Clear").unwrap();
+    app.press("text:Ask").unwrap();
+    app.wait_for("Table None reports 1").unwrap();
+    app.press("text:MSFT").unwrap();
+    app.press("text:Ask").unwrap();
+    app.wait_for("Table Some(1) reports 2").unwrap();
+}

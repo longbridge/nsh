@@ -2,7 +2,6 @@
 
 use super::*;
 
-/// The message for a refused URL.
 /// The URL a web view prop loads at or resolves against, when it is one.
 pub(super) fn web_url(prop: &Prop) -> Option<&str> {
     match prop {
@@ -21,6 +20,26 @@ pub(super) fn web_url(prop: &Prop) -> Option<&str> {
     }
 }
 
+/// Whether `url` is of a scheme an app may serve itself
+/// (`WebView::url_scheme`): none of the web's or the system's.
+pub(super) fn app_scheme(url: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| crate::url_scheme::check_scheme(scheme).is_ok())
+}
+
+/// Whether a web view that serves `schemes` may show the page `url` as one
+/// of the app's own. The core checks what the app opens, whichever of the
+/// schemes it is; the platform keeps the page's own navigations to the
+/// scheme the app opened ([`crate::web_resource::AppPage`]).
+pub(super) fn serves(
+    access: &crate::access::Access,
+    schemes: &[crate::web_resource::WebUrlScheme],
+    url: &str,
+) -> bool {
+    access.allows_webviews() && crate::web_resource::served_scheme(url, schemes).is_some()
+}
+
+/// The message for a refused URL.
 pub(super) fn not_granted(what: &str, uri: &str, capability: &str) -> String {
     let advice = crate::access::grant_advice(uri, capability);
     format!("{what} {uri} is not granted: {advice}")

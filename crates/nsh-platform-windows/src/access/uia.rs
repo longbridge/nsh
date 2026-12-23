@@ -16,19 +16,22 @@
 // UIA's constants (`UIA_NamePropertyId`, ...) are matched as patterns.
 #![allow(non_upper_case_globals)]
 
-use std::{cell::RefCell, mem::ManuallyDrop, rc::Rc};
+use std::{cell::RefCell, mem::ManuallyDrop, ops::Range, rc::Rc};
 
-use nsh_core::{AccessibilityCurrent, Checked, Command, NodeId, Points, ROOT_ID, ViewKind};
+use nsh_core::{
+    AccessibilityCurrent, Checked, Command, EventKind, NodeId, Points, ROOT_ID, ViewKind,
+};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
         Foundation::{
-            E_OUTOFMEMORY, HWND, LPARAM, LRESULT, POINT, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
+            E_INVALIDARG, E_OUTOFMEMORY, HWND, LPARAM, LRESULT, POINT, VARIANT_FALSE, VARIANT_TRUE,
+            WPARAM,
         },
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
         System::{
             Com::SAFEARRAY,
-            Ole::{SafeArrayCreateVector, SafeArrayPutElement},
+            Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement},
             Variant::{
                 VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VT_UNKNOWN, VariantClear,
             },
@@ -43,7 +46,11 @@ use windows::{
     },
 };
 
-use super::{Control, Exposed, Part, is_selected, part, toggled_as};
+use super::{
+    Control, Exposed, Part, is_selected, part, table,
+    text_spans::{SpanId, SpanPart},
+    toggled_as,
+};
 use crate::{
     geom::Mat4,
     surface::Surface,
@@ -161,6 +168,25 @@ impl Drop for Var {
     fn drop(&mut self) {
         // SAFETY: a VARIANT this module initialized.
         let _ = unsafe { VariantClear(&mut self.0) };
+    }
+}
+
+/// Builds an owned 1D `VT_UNKNOWN` `SAFEARRAY` of UIA providers (possibly empty).
+fn providers_safearray(providers: &[IRawElementProviderSimple]) -> Result<*mut SAFEARRAY> {
+    // SAFETY: allocates a 1D VT_UNKNOWN array; SafeArrayPutElement AddRefs
+    // each interface pointer, and partial arrays are destroyed on error.
+    unsafe {
+        let array = SafeArrayCreateVector(VT_UNKNOWN, 0, providers.len() as u32);
+        if array.is_null() {
+            return Err(Error::from_hresult(E_OUTOFMEMORY));
+        }
+        for (index, provider) in providers.iter().enumerate() {
+            if let Err(err) = SafeArrayPutElement(array, &(index as i32), provider.as_raw()) {
+                let _ = SafeArrayDestroy(array);
+                return Err(err);
+            }
+        }
+        Ok(array)
     }
 }
 
@@ -326,9 +352,10 @@ thread_local! {
     static SIBLING_CACHE: RefCell<SiblingCache> = RefCell::default();
 }
 
-/// Drops cached sibling lists (e.g. after a mount batch or structural change).
+/// Drops cached sibling and table lists (e.g. after a mount batch or structural change).
 pub(super) fn clear_sibling_cache() {
     SIBLING_CACHE.with(|c| c.borrow_mut().entries.clear());
+    table::clear_cache();
 }
 
 fn with_cached_siblings<R>(
@@ -793,6 +820,23 @@ pub(super) fn name_changed(surface: &Rc<Surface>, view: &NshView) {
     );
 }
 
+/// The spoken label of inline `span` inside `view` changed in place.
+pub(super) fn span_name_changed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    span: SpanId,
+    old: &str,
+    new: &str,
+) {
+    let p: IRawElementProviderSimple = TextSpan {
+        key: surface.key(),
+        owner: view.id(),
+        span,
+    }
+    .into();
+    property_changed(&p, UIA_NamePropertyId, Var::str(old), Var::str(new));
+}
+
 /// Has `text` read (a live region's change, an announcement).
 pub(super) fn notify(surface: &Rc<Surface>, view: Option<&NshView>, text: &str, assertive: bool) {
     let p = simple(surface.key(), view);
@@ -843,6 +887,7 @@ pub(super) fn live_region_changed(surface: &Rc<Surface>, view: &NshView) {
 #[derive(Clone, Copy)]
 enum FocusTarget {
     Element(u64, NodeId),
+    TextSpan(u64, NodeId, SpanId),
     SystemDialog(u64, u64, Option<usize>),
 }
 
@@ -874,6 +919,11 @@ pub(super) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
     schedule_focus(FocusTarget::Element(surface.key(), view.id()));
 }
 
+/// The focus moved to inline `span` inside `view`.
+pub(super) fn span_focus_changed(surface: &Rc<Surface>, view: &NshView, span: SpanId) {
+    schedule_focus(FocusTarget::TextSpan(surface.key(), view.id(), span));
+}
+
 /// The focus moved into or within an active drawn dialog.
 pub(super) fn system_dialog_focus_changed(
     surface: &Rc<Surface>,
@@ -903,6 +953,12 @@ fn raise_focus_target(focus: FocusTarget) {
                 return;
             }
             Element { key, id: view.id() }.into()
+        }
+        FocusTarget::TextSpan(key, owner, span) => {
+            if resolve_span(key, owner, span).is_err() {
+                return;
+            }
+            TextSpan { key, owner, span }.into()
         }
         FocusTarget::SystemDialog(key, serial, button) => {
             let Ok(surface) = surface_of(key) else {
@@ -1108,7 +1164,24 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             .filter(|v| tree_of(&surface, v) == self.window)
             .filter(|v| !behind_modal(&surface, self.window, v));
         Ok(match found {
-            Some(v) => element(self.key, &v),
+            Some(v) => {
+                if super::text_spans::snapshot(&v).is_some()
+                    && let Some(p) = placement(&v)
+                    && let Some((lx, ly)) = p.to_root.unproject(px, py)
+                    && let Some(offset) =
+                        v.try_state().and_then(|s| crate::text::char_at(&s, lx, ly))
+                    && let Some(part) = super::text_spans::span_at(&v, offset)
+                {
+                    TextSpan {
+                        key: self.key,
+                        owner: v.id(),
+                        span: part.id,
+                    }
+                    .into()
+                } else {
+                    element(self.key, &v)
+                }
+            }
             None => self.this(),
         })
     }
@@ -1129,7 +1202,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         // popup's views share their host window's.
         let keys =
             crate::popup::exposed(&surface, self.window).map_or(self.window, |p| p.host_root);
-        let focused = super::focused_in(&surface, keys);
+        let focused = super::focused_item_in(&surface, keys);
         // A popup (a menu) has no native focus of its own: the keys stay
         // with the window it opened over, whose focus is in the popup.
         let mine = |v: &NshView| {
@@ -1137,9 +1210,15 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             tree == self.window
                 || crate::popup::exposed(&surface, tree).is_some_and(|p| p.host_root == self.window)
         };
-        match focused.filter(mine) {
-            Some(v) => Ok(element(self.key, &v)),
-            None => none(),
+        match focused {
+            Some(super::FocusedItem::View(v)) if mine(&v) => Ok(element(self.key, &v)),
+            Some(super::FocusedItem::TextSpan(v, span)) if mine(&v) => Ok(TextSpan {
+                key: self.key,
+                owner: v.id(),
+                span,
+            }
+            .into()),
+            _ => none(),
         }
     }
 }
@@ -1157,7 +1236,11 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
     IToggleProvider,
     IExpandCollapseProvider,
     ISelectionItemProvider,
-    IScrollProvider
+    IScrollProvider,
+    IGridProvider,
+    IGridItemProvider,
+    ITableProvider,
+    ITableItemProvider
 )]
 struct Element {
     key: u64,
@@ -1277,6 +1360,7 @@ fn supports_pattern(s: &ViewState, pattern: UIA_PATTERN_ID) -> bool {
         UIA_RangeValuePatternId => super::range_of(a, control).is_some(),
         UIA_ValuePatternId => s.kind == ViewKind::Input,
         UIA_ScrollPatternId => s.scroll.is_some(),
+        UIA_GridPatternId | UIA_TablePatternId => matches!(control, Control::Table | Control::Grid),
         _ => false,
     }
 }
@@ -1302,6 +1386,13 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                     id: self.id,
                 }
                 .into())
+            } else {
+                none()
+            };
+        }
+        if matches!(pattern, UIA_GridItemPatternId | UIA_TableItemPatternId) {
+            return if table::cell_info(&t.view).is_some() {
+                Ok(self.to_object().to_interface())
             } else {
                 none()
             };
@@ -1432,16 +1523,32 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                     .into(),
                 });
             }
-            NavigateDirection_FirstChild => with_cached_siblings(
-                SiblingKey::Parent(view.ptr_id()),
-                || super::element_children(view, false),
-                CachedSiblings::first,
-            ),
-            NavigateDirection_LastChild => with_cached_siblings(
-                SiblingKey::Parent(view.ptr_id()),
-                || super::element_children(view, false),
-                CachedSiblings::last,
-            ),
+            NavigateDirection_FirstChild => {
+                if let Some(kids) = text_children(view) {
+                    return match kids.first() {
+                        Some(child) => Ok(text_child_fragment(self.key, view.id(), child)),
+                        None => none(),
+                    };
+                }
+                with_cached_siblings(
+                    SiblingKey::Parent(view.ptr_id()),
+                    || super::element_children(view, false),
+                    CachedSiblings::first,
+                )
+            }
+            NavigateDirection_LastChild => {
+                if let Some(kids) = text_children(view) {
+                    return match kids.last() {
+                        Some(child) => Ok(text_child_fragment(self.key, view.id(), child)),
+                        None => none(),
+                    };
+                }
+                with_cached_siblings(
+                    SiblingKey::Parent(view.ptr_id()),
+                    || super::element_children(view, false),
+                    CachedSiblings::last,
+                )
+            }
             NavigateDirection_NextSibling | NavigateDirection_PreviousSibling => {
                 let tree = tree_of(&t.surface, view);
                 let inner = |p: &NshView| {
@@ -1450,11 +1557,29 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                 let parent = super::parent_element(view).filter(inner);
                 let next = direction == NavigateDirection_NextSibling;
                 let (is_last, sibling) = match parent {
-                    Some(p) => with_cached_siblings(
-                        SiblingKey::Parent(p.ptr_id()),
-                        || super::element_children(&p, false),
-                        |kids| (false, kids.step(view, next)),
-                    ),
+                    Some(p) => {
+                        if let Some(kids) = text_children(&p) {
+                            let pos = kids
+                                .iter()
+                                .position(|c| matches!(c, TextChild::View(v) if v == view));
+                            let found = pos.and_then(|i| {
+                                if next {
+                                    kids.get(i + 1)
+                                } else {
+                                    i.checked_sub(1).and_then(|j| kids.get(j))
+                                }
+                            });
+                            return match found {
+                                Some(child) => Ok(text_child_fragment(self.key, p.id(), child)),
+                                None => none(),
+                            };
+                        }
+                        with_cached_siblings(
+                            SiblingKey::Parent(p.ptr_id()),
+                            || super::element_children(&p, false),
+                            |kids| (false, kids.step(view, next)),
+                        )
+                    }
                     None => with_cached_siblings(
                         SiblingKey::Top(self.key, tree),
                         || top_elements(&t.surface, tree),
@@ -1504,25 +1629,10 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         } else {
             t.view.clone()
         };
-        let Some(Placement {
-            bounds: (x, y, w, h),
-            ..
-        }) = placement(&framed)
-        else {
+        let Some(Placement { bounds, .. }) = placement(&framed) else {
             return Ok(UiaRect::default());
         };
-        let id = window_of(&t.surface, &t.view);
-        let Some((_, hwnd)) = window(&t.surface, id) else {
-            return Ok(UiaRect::default());
-        };
-        let scale = scale_in(&t.surface, id, hwnd) as f64;
-        let (ox, oy) = client_origin(hwnd);
-        Ok(UiaRect {
-            left: ox + x as f64 * scale,
-            top: oy + y as f64 * scale,
-            width: w as f64 * scale,
-            height: h as f64 * scale,
-        })
+        Ok(area_to_uia_rect(&t.surface, &t.view, bounds))
     }
 
     fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
@@ -1810,12 +1920,390 @@ impl IScrollProvider_Impl for Element_Impl {
     }
 }
 
+impl IGridProvider_Impl for Element_Impl {
+    fn GetItem(&self, row: i32, column: i32) -> Result<IRawElementProviderSimple> {
+        let t = self.target()?;
+        match table::item(&t.view, row, column).ok_or_else(not_supported)? {
+            table::ItemLookup::Found(v) => Ok(simple(self.key, Some(&v))),
+            table::ItemLookup::Empty => none(),
+            table::ItemLookup::OutOfRange => Err(Error::from_hresult(E_INVALIDARG)),
+        }
+    }
+
+    fn RowCount(&self) -> Result<i32> {
+        let t = self.target()?;
+        let (rows, _) = table::dimensions(&t.view).ok_or_else(not_supported)?;
+        Ok(rows as i32)
+    }
+
+    fn ColumnCount(&self) -> Result<i32> {
+        let t = self.target()?;
+        let (_, cols) = table::dimensions(&t.view).ok_or_else(not_supported)?;
+        Ok(cols as i32)
+    }
+}
+
+impl ITableProvider_Impl for Element_Impl {
+    fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY> {
+        let t = self.target()?;
+        if !table::is_table(&t.view) {
+            return Err(not_supported());
+        }
+        providers_safearray(&[])
+    }
+
+    fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY> {
+        let t = self.target()?;
+        let headers = table::table_column_headers(&t.view).ok_or_else(not_supported)?;
+        let providers: Vec<_> = headers.iter().map(|v| simple(self.key, Some(v))).collect();
+        providers_safearray(&providers)
+    }
+
+    fn RowOrColumnMajor(&self) -> Result<RowOrColumnMajor> {
+        let t = self.target()?;
+        if !table::is_table(&t.view) {
+            return Err(not_supported());
+        }
+        Ok(RowOrColumnMajor_RowMajor)
+    }
+}
+
+impl IGridItemProvider_Impl for Element_Impl {
+    fn Row(&self) -> Result<i32> {
+        let t = self.target()?;
+        let info = table::cell_info(&t.view).ok_or_else(not_supported)?;
+        Ok(info.row as i32)
+    }
+
+    fn Column(&self) -> Result<i32> {
+        let t = self.target()?;
+        let info = table::cell_info(&t.view).ok_or_else(not_supported)?;
+        Ok(info.column as i32)
+    }
+
+    fn RowSpan(&self) -> Result<i32> {
+        let t = self.target()?;
+        if table::cell_info(&t.view).is_none() {
+            return Err(not_supported());
+        }
+        Ok(1)
+    }
+
+    fn ColumnSpan(&self) -> Result<i32> {
+        let t = self.target()?;
+        if table::cell_info(&t.view).is_none() {
+            return Err(not_supported());
+        }
+        Ok(1)
+    }
+
+    fn ContainingGrid(&self) -> Result<IRawElementProviderSimple> {
+        let t = self.target()?;
+        let info = table::cell_info(&t.view).ok_or_else(not_supported)?;
+        Ok(simple(self.key, Some(&info.table)))
+    }
+}
+
+impl ITableItemProvider_Impl for Element_Impl {
+    fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+        let t = self.target()?;
+        if table::cell_info(&t.view).is_none() {
+            return Err(not_supported());
+        }
+        providers_safearray(&[])
+    }
+
+    fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+        let t = self.target()?;
+        let headers = table::cell_column_headers(&t.view).ok_or_else(not_supported)?;
+        let providers: Vec<_> = headers.iter().map(|v| simple(self.key, Some(v))).collect();
+        providers_safearray(&providers)
+    }
+}
+
 /// The part of the content the viewport shows, in percent.
 fn view_size(viewport: f32, extent: f32) -> f64 {
     if extent <= 0.0 {
         100.0
     } else {
         (viewport / extent * 100.0).min(100.0) as f64
+    }
+}
+
+/// Converts `bounds` (root points of `view`'s window) into screen pixels.
+fn area_to_uia_rect(surface: &Surface, view: &NshView, bounds: Area) -> UiaRect {
+    let id = window_of(surface, view);
+    let Some((_, hwnd)) = window(surface, id) else {
+        return UiaRect::default();
+    };
+    let scale = scale_in(surface, id, hwnd) as f64;
+    let (ox, oy) = client_origin(hwnd);
+    UiaRect {
+        left: ox + bounds.0 as f64 * scale,
+        top: oy + bounds.1 as f64 * scale,
+        width: bounds.2 as f64 * scale,
+        height: bounds.3 as f64 * scale,
+    }
+}
+
+// --- Inline text spans and links -------------------------------------------
+
+enum TextChild {
+    View(NshView),
+    Span(SpanId),
+}
+
+fn text_children(view: &NshView) -> Option<Vec<TextChild>> {
+    let snap = super::text_spans::snapshot(view)?;
+    let views = super::element_children(view, false);
+    if views.is_empty() {
+        return Some(snap.parts.iter().map(|p| TextChild::Span(p.id)).collect());
+    }
+    let parts = snap
+        .parts
+        .iter()
+        .map(|p| (p.range.start, TextChild::Span(p.id)))
+        .collect();
+    let inline = views
+        .into_iter()
+        .map(|v| {
+            (
+                super::text_spans::inline_offset(view, &v),
+                TextChild::View(v),
+            )
+        })
+        .collect();
+    Some(super::text_spans::reading_order(parts, inline))
+}
+
+fn text_child_fragment(key: u64, owner: NodeId, child: &TextChild) -> IRawElementProviderFragment {
+    match child {
+        TextChild::View(v) => element(key, v),
+        TextChild::Span(span) => TextSpan {
+            key,
+            owner,
+            span: *span,
+        }
+        .into(),
+    }
+}
+
+fn resolve_span(key: u64, owner: NodeId, span: SpanId) -> Result<(Target, SpanPart)> {
+    let t = target(key, owner)?;
+    let part = super::text_spans::resolve(&t.view, span).ok_or_else(not_available)?;
+    Ok((t, part))
+}
+
+fn span_placement(view: &NshView, range: Range<u32>) -> Option<(Area, bool)> {
+    let local = {
+        let s = view.try_state()?;
+        crate::text::range_bounds(&s, range.start, range.end)?
+    };
+    let p = placement(view)?;
+    let root_bounds = p.to_root.bounds(
+        local.origin.x.0,
+        local.origin.y.0,
+        local.size.width.0,
+        local.size.height.0,
+    )?;
+    let visible = p.visible.is_some_and(|clip| {
+        let shown = intersect(root_bounds, clip);
+        shown.2 > 0.0 && shown.3 > 0.0
+    });
+    Some((root_bounds, visible))
+}
+
+fn span_is_pressable(view: &NshView, node: NodeId) -> bool {
+    view.try_state().is_some_and(|s| {
+        s.text.as_ref().is_some_and(|t| {
+            t.text
+                .links
+                .iter()
+                .any(|link| link.node == node && link.events.contains(EventKind::Press))
+        })
+    })
+}
+
+/// An inline pressable link or plain text stretch inside a text view.
+#[implement(
+    IRawElementProviderSimple,
+    IRawElementProviderSimple2,
+    IRawElementProviderFragment,
+    IInvokeProvider
+)]
+struct TextSpan {
+    key: u64,
+    owner: NodeId,
+    span: SpanId,
+}
+
+impl TextSpan_Impl {
+    fn resolve(&self) -> Result<(Target, SpanPart)> {
+        resolve_span(self.key, self.owner, self.span)
+    }
+}
+
+impl IRawElementProviderSimple_Impl for TextSpan_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+    }
+
+    fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
+        let _ = self.resolve()?;
+        if pattern == UIA_InvokePatternId && self.span.node.is_some() {
+            Ok(self.to_object().to_interface())
+        } else {
+            none()
+        }
+    }
+
+    fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        let (t, part) = self.resolve()?;
+        let disabled = t.view.state().props.accessibility.state.disabled;
+        let var = match property {
+            UIA_ControlTypePropertyId => Var::i32(if self.span.node.is_some() {
+                UIA_HyperlinkControlTypeId.0
+            } else {
+                UIA_TextControlTypeId.0
+            }),
+            UIA_NamePropertyId => Var::str(&part.label),
+            UIA_IsEnabledPropertyId => {
+                let enabled = !disabled
+                    && self
+                        .span
+                        .node
+                        .is_none_or(|node| span_is_pressable(&t.view, node));
+                Var::bool(enabled)
+            }
+            UIA_IsKeyboardFocusablePropertyId | UIA_HasKeyboardFocusPropertyId => Var::bool(false),
+            UIA_IsOffscreenPropertyId => {
+                Var::bool(!span_placement(&t.view, part.range).is_some_and(|(_, visible)| visible))
+            }
+            UIA_LiveSettingPropertyId => match super::live_region(&t.view) {
+                nsh_core::LiveRegion::None => Var::empty(),
+                nsh_core::LiveRegion::Polite => Var::i32(Polite.0),
+                nsh_core::LiveRegion::Assertive => Var::i32(Assertive.0),
+            },
+            UIA_FrameworkIdPropertyId | UIA_ProviderDescriptionPropertyId => Var::str("nsh"),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => Var::bool(true),
+            _ => Var::empty(),
+        };
+        Ok(var.into_raw())
+    }
+
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        none()
+    }
+}
+
+impl IRawElementProviderSimple2_Impl for TextSpan_Impl {
+    fn ShowContextMenu(&self) -> Result<()> {
+        let (t, part) = self.resolve()?;
+        if t.view.state().props.accessibility.state.disabled {
+            return Err(not_enabled());
+        }
+        if behind_modal(&t.surface, tree_of(&t.surface, &t.view), &t.view) {
+            return Err(not_available());
+        }
+        if !crate::input::show_context_menu_span(&t.surface, &t.view, self.span.node, part.range) {
+            return Err(not_supported());
+        }
+        Ok(())
+    }
+}
+
+impl IRawElementProviderFragment_Impl for TextSpan_Impl {
+    fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        let (t, _) = self.resolve()?;
+        match direction {
+            NavigateDirection_Parent => Ok(element(self.key, &t.view)),
+            NavigateDirection_NextSibling | NavigateDirection_PreviousSibling => {
+                let Some(kids) = text_children(&t.view) else {
+                    return none();
+                };
+                let pos = kids
+                    .iter()
+                    .position(|c| matches!(c, TextChild::Span(span) if *span == self.span));
+                let found = pos.and_then(|i| {
+                    if direction == NavigateDirection_NextSibling {
+                        kids.get(i + 1)
+                    } else {
+                        i.checked_sub(1).and_then(|j| kids.get(j))
+                    }
+                });
+                match found {
+                    Some(child) => Ok(text_child_fragment(self.key, self.owner, child)),
+                    None => none(),
+                }
+            }
+            _ => none(),
+        }
+    }
+
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        let (kind, node) = match self.span.node {
+            Some(node) => (1, node as i32),
+            None => (0, 0),
+        };
+        // Six parts: disjoint from views (2), dev prompt (3), dialogs (4),
+        // and dialog parts (5).
+        make_runtime_id_array(&[
+            UiaAppendRuntimeId as i32,
+            -4,
+            self.owner as i32,
+            kind,
+            node,
+            self.span.ordinal as i32,
+        ])
+    }
+
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        let (t, part) = self.resolve()?;
+        let Some((bounds, _)) = span_placement(&t.view, part.range) else {
+            return Ok(UiaRect::default());
+        };
+        Ok(area_to_uia_rect(&t.surface, &t.view, bounds))
+    }
+
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(std::ptr::null_mut())
+    }
+
+    fn SetFocus(&self) -> Result<()> {
+        let (t, _) = self.resolve()?;
+        super::focus_span(&t.surface, &t.view, self.span);
+        Ok(())
+    }
+
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        let (t, _) = self.resolve()?;
+        Ok(Root {
+            key: self.key,
+            window: tree_of(&t.surface, &t.view),
+        }
+        .into())
+    }
+}
+
+impl IInvokeProvider_Impl for TextSpan_Impl {
+    fn Invoke(&self) -> Result<()> {
+        let (t, _) = self.resolve()?;
+        let Some(node) = self.span.node else {
+            return Err(not_supported());
+        };
+        if t.view.state().props.accessibility.state.disabled {
+            return Err(not_enabled());
+        }
+        if behind_modal(&t.surface, tree_of(&t.surface, &t.view), &t.view) {
+            return Err(not_available());
+        }
+        if !super::activate_span(&t.surface, &t.view, node) {
+            return Err(not_supported());
+        }
+        let p: IRawElementProviderSimple = self.to_object().to_interface();
+        // SAFETY: plain call.
+        let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Invoke_InvokedEventId) };
+        Ok(())
     }
 }
 
@@ -2564,10 +3052,13 @@ fn control_type(c: Control) -> UIA_CONTROLTYPE_ID {
         Control::Status => UIA_StatusBarControlTypeId,
         Control::Alert
         | Control::RadioGroup
-        | Control::Grid
         | Control::Group
         | Control::Region
         | Control::Navigation => UIA_GroupControlTypeId,
+        Control::Table => UIA_TableControlTypeId,
+        Control::Grid => UIA_DataGridControlTypeId,
+        Control::Row | Control::Cell => UIA_DataItemControlTypeId,
+        Control::ColumnHeader => UIA_HeaderItemControlTypeId,
         Control::Tree => UIA_TreeControlTypeId,
         Control::TreeItem => UIA_TreeItemControlTypeId,
         Control::CheckBox => UIA_CheckBoxControlTypeId,
@@ -2689,6 +3180,633 @@ mod tests {
         assert_eq!(control_type(Control::Dialog), UIA_PaneControlTypeId);
         assert_eq!(control_type(Control::AlertDialog), UIA_PaneControlTypeId);
         assert_eq!(control_type(Control::TabPanel), UIA_PaneControlTypeId);
+        assert_eq!(control_type(Control::Table), UIA_TableControlTypeId);
+        assert_eq!(control_type(Control::Grid), UIA_DataGridControlTypeId);
+        assert_eq!(control_type(Control::Row), UIA_DataItemControlTypeId);
+        assert_eq!(control_type(Control::Cell), UIA_DataItemControlTypeId);
+        assert_eq!(
+            control_type(Control::ColumnHeader),
+            UIA_HeaderItemControlTypeId
+        );
+    }
+
+    fn read_providers(arr: *mut SAFEARRAY) -> Vec<(String, Option<String>)> {
+        use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetUBound};
+        assert!(!arr.is_null());
+        // SAFETY: arr is an owned 1D VT_UNKNOWN SAFEARRAY returned by a provider method.
+        unsafe {
+            let ub = SafeArrayGetUBound(arr, 1).unwrap();
+            let mut out = Vec::with_capacity((ub + 1).max(0) as usize);
+            for i in 0..=ub {
+                let mut item: Option<IUnknown> = None;
+                SafeArrayGetElement(arr, &i, (&raw mut item).cast()).unwrap();
+                let p: IRawElementProviderSimple = item.unwrap().cast().unwrap();
+                let id_var = Var(p.GetPropertyValue(UIA_AutomationIdPropertyId).unwrap());
+                let name_var = Var(p.GetPropertyValue(UIA_NamePropertyId).unwrap());
+                let id = match read_var(&id_var) {
+                    VarVal::Str(s) => s,
+                    other => panic!("expected AutomationId string, got {other:?}"),
+                };
+                let name = match read_var(&name_var) {
+                    VarVal::Str(s) => Some(s),
+                    VarVal::Empty => None,
+                    other => panic!("expected Name string or empty, got {other:?}"),
+                };
+                out.push((id, name));
+            }
+            let _ = SafeArrayDestroy(arr);
+            out
+        }
+    }
+
+    #[test]
+    fn table_and_grid_expose_uia_grid_and_table_patterns() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AccessibilityState, AttributedText,
+            EventKind, EventMask, MountItem, ViewProps,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+
+        let mount = |parent: NodeId,
+                     id: NodeId,
+                     kind: ViewKind,
+                     test_id: &str,
+                     role: Role,
+                     selected: bool,
+                     pressable: bool| {
+            let mut m = surface.mounter.borrow_mut();
+            let props = ViewProps {
+                test_id: Some(test_id.into()),
+                accessibility: Accessibility {
+                    role,
+                    state: AccessibilityState {
+                        selected,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut events = EventMask::default();
+            if pressable {
+                events.set(EventKind::Press, true);
+            }
+            for item in [
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                },
+                MountItem::Events { id, events },
+            ] {
+                m.apply(surface, &item);
+            }
+        };
+        let mount_text = |parent: NodeId, id: NodeId, content: &str| {
+            {
+                let mut m = surface.mounter.borrow_mut();
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+            }
+            let v = surface.view(id).unwrap();
+            crate::text::set(
+                &v,
+                &Arc::new(AttributedText {
+                    text: content.into(),
+                    ..Default::default()
+                }),
+                &nsh_core::TextLayout(Arc::new(())),
+                Default::default(),
+            );
+        };
+
+        // Main table with grouped headers (2 header rows), body rowgroup, a
+        // pressable selected row, and a ragged second data row (1 cell).
+        mount(
+            ROOT_ID,
+            10,
+            ViewKind::View,
+            "orders",
+            Role::Table,
+            false,
+            false,
+        );
+        mount(
+            10,
+            11,
+            ViewKind::View,
+            "thead",
+            Role::RowGroup,
+            false,
+            false,
+        );
+        mount(11, 12, ViewKind::View, "group-row", Role::Row, false, false);
+        mount(
+            12,
+            13,
+            ViewKind::View,
+            "hdr-item-grp",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+        mount_text(13, 14, "Item");
+        mount(
+            12,
+            15,
+            ViewKind::View,
+            "hdr-meta-grp",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+        mount_text(15, 16, "Meta");
+        mount(
+            11,
+            17,
+            ViewKind::View,
+            "header-row",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(
+            17,
+            18,
+            ViewKind::View,
+            "hdr-product",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+        mount_text(18, 19, "Product");
+        mount(
+            17,
+            20,
+            ViewKind::View,
+            "hdr-quantity",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+        mount_text(20, 21, "Quantity");
+
+        mount(
+            10,
+            22,
+            ViewKind::View,
+            "tbody",
+            Role::RowGroup,
+            false,
+            false,
+        );
+        mount(22, 23, ViewKind::View, "first-row", Role::Row, true, true);
+        mount(23, 24, ViewKind::View, "apple", Role::Cell, false, false);
+        mount_text(24, 25, "Apple");
+        mount(23, 26, ViewKind::View, "three", Role::Cell, false, false);
+        mount_text(26, 27, "3");
+
+        mount(
+            22,
+            28,
+            ViewKind::View,
+            "second-row",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(28, 29, ViewKind::View, "pear", Role::Cell, false, false);
+        mount_text(29, 30, "Pear");
+
+        // Grid with nested Table.
+        mount(
+            ROOT_ID,
+            40,
+            ViewKind::View,
+            "outer-grid",
+            Role::Grid,
+            false,
+            false,
+        );
+        mount(40, 41, ViewKind::View, "grid-row", Role::Row, false, false);
+        mount(
+            41,
+            42,
+            ViewKind::View,
+            "grid-cell",
+            Role::Cell,
+            false,
+            false,
+        );
+        mount(
+            41,
+            43,
+            ViewKind::View,
+            "nested-table",
+            Role::Table,
+            false,
+            false,
+        );
+        mount(
+            43,
+            44,
+            ViewKind::View,
+            "nested-row",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(
+            44,
+            45,
+            ViewKind::View,
+            "nested-cell",
+            Role::Cell,
+            false,
+            false,
+        );
+
+        // Standalone row/cell/header outside any table.
+        mount(
+            ROOT_ID,
+            50,
+            ViewKind::View,
+            "lone-row",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(
+            ROOT_ID,
+            51,
+            ViewKind::View,
+            "lone-cell",
+            Role::Cell,
+            false,
+            false,
+        );
+        mount(
+            ROOT_ID,
+            52,
+            ViewKind::View,
+            "lone-hdr",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+
+        // A beyond_root popup nested under a table must stay isolated.
+        mount(
+            10,
+            60,
+            ViewKind::View,
+            "popup-root",
+            Role::None,
+            false,
+            false,
+        );
+        surface.view(60).unwrap().state_mut().props.beyond_root = true;
+        mount(60, 61, ViewKind::View, "popup-row", Role::Row, false, false);
+        mount(
+            61,
+            62,
+            ViewKind::View,
+            "popup-cell",
+            Role::Cell,
+            false,
+            false,
+        );
+
+        // A table mounted inside a beyond_root popup works independently.
+        mount(
+            60,
+            63,
+            ViewKind::View,
+            "popup-table",
+            Role::Table,
+            false,
+            false,
+        );
+        mount(
+            63,
+            64,
+            ViewKind::View,
+            "popup-trow",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(
+            64,
+            65,
+            ViewKind::View,
+            "popup-tcell",
+            Role::Cell,
+            false,
+            false,
+        );
+
+        let prov = |id: NodeId| simple(surface.key(), Some(&surface.view(id).unwrap()));
+        let prop = |id: NodeId, pid: UIA_PROPERTY_ID| -> VarVal {
+            // SAFETY: GetPropertyValue initializes an owned VARIANT.
+            let v = Var(unsafe { prov(id).GetPropertyValue(pid) }.unwrap());
+            read_var(&v)
+        };
+        let auto_id = |p: &IRawElementProviderSimple| -> String {
+            // SAFETY: GetPropertyValue initializes an owned VARIANT.
+            let v = Var(unsafe { p.GetPropertyValue(UIA_AutomationIdPropertyId) }.unwrap());
+            match read_var(&v) {
+                VarVal::Str(s) => s,
+                other => panic!("expected AutomationId string, got {other:?}"),
+            }
+        };
+
+        // Control types & localized names.
+        assert_eq!(
+            prop(10, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_TableControlTypeId.0)
+        );
+        assert_eq!(
+            prop(11, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_GroupControlTypeId.0)
+        );
+        assert_eq!(
+            prop(23, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(23, UIA_LocalizedControlTypePropertyId),
+            VarVal::Str("row".to_owned())
+        );
+        assert_eq!(
+            prop(24, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(18, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_HeaderItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(40, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataGridControlTypeId.0)
+        );
+
+        // Pressable selected row retains Invoke & SelectionItem and has no GridItem/TableItem.
+        let first_row = prov(23);
+        // SAFETY: COM pattern queries on live providers.
+        unsafe {
+            assert!(first_row.GetPatternProvider(UIA_InvokePatternId).is_ok());
+            assert!(
+                first_row
+                    .GetPatternProvider(UIA_SelectionItemPatternId)
+                    .is_ok()
+            );
+            assert!(first_row.GetPatternProvider(UIA_GridItemPatternId).is_err());
+            assert!(
+                first_row
+                    .GetPatternProvider(UIA_TableItemPatternId)
+                    .is_err()
+            );
+        }
+
+        // Grid & Table patterns on the main table (popup-row excluded).
+        let orders = prov(10);
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let grid: IGridProvider = orders
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(grid.RowCount().unwrap(), 4);
+            assert_eq!(grid.ColumnCount().unwrap(), 2);
+            assert_eq!(auto_id(&grid.GetItem(0, 0).unwrap()), "hdr-item-grp");
+            assert_eq!(auto_id(&grid.GetItem(1, 1).unwrap()), "hdr-quantity");
+            assert_eq!(auto_id(&grid.GetItem(2, 0).unwrap()), "apple");
+            assert_eq!(auto_id(&grid.GetItem(2, 1).unwrap()), "three");
+            assert_eq!(auto_id(&grid.GetItem(3, 0).unwrap()), "pear");
+
+            // Empty slot in a ragged row returns S_OK with empty error.
+            let empty_err = grid.GetItem(3, 1).unwrap_err();
+            assert_eq!(empty_err.code(), HRESULT(0));
+
+            // Out-of-range coordinates return E_INVALIDARG.
+            for (r, c) in [(-1, 0), (0, -1), (4, 0), (0, 2)] {
+                let err = grid.GetItem(r, c).unwrap_err();
+                assert_eq!(err.code(), E_INVALIDARG, "({r}, {c})");
+            }
+
+            let tbl: ITableProvider = orders
+                .GetPatternProvider(UIA_TablePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(tbl.RowOrColumnMajor().unwrap(), RowOrColumnMajor_RowMajor);
+            assert!(read_providers(tbl.GetRowHeaders().unwrap()).is_empty());
+            assert_eq!(
+                read_providers(tbl.GetColumnHeaders().unwrap()),
+                vec![
+                    ("hdr-item-grp".to_owned(), Some("Item".to_owned())),
+                    ("hdr-meta-grp".to_owned(), Some("Meta".to_owned())),
+                    ("hdr-product".to_owned(), Some("Product".to_owned())),
+                    ("hdr-quantity".to_owned(), Some("Quantity".to_owned())),
+                ]
+            );
+        }
+
+        // GridItem & TableItem on body cell "three" (2, 1) and header "hdr-quantity" (1, 1).
+        let three = prov(26);
+        let hdr_qty = prov(20);
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let gi: IGridItemProvider = three
+                .GetPatternProvider(UIA_GridItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(gi.Row().unwrap(), 2);
+            assert_eq!(gi.Column().unwrap(), 1);
+            assert_eq!(gi.RowSpan().unwrap(), 1);
+            assert_eq!(gi.ColumnSpan().unwrap(), 1);
+            assert_eq!(auto_id(&gi.ContainingGrid().unwrap()), "orders");
+
+            let ti: ITableItemProvider = three
+                .GetPatternProvider(UIA_TableItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert!(read_providers(ti.GetRowHeaderItems().unwrap()).is_empty());
+            assert_eq!(
+                read_providers(ti.GetColumnHeaderItems().unwrap()),
+                vec![
+                    ("hdr-meta-grp".to_owned(), Some("Meta".to_owned())),
+                    ("hdr-quantity".to_owned(), Some("Quantity".to_owned())),
+                ]
+            );
+
+            // Header cell never reports itself, but still reports ancestor column headers.
+            let hti: ITableItemProvider = hdr_qty
+                .GetPatternProvider(UIA_TableItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(
+                read_providers(hti.GetColumnHeaderItems().unwrap()),
+                vec![("hdr-meta-grp".to_owned(), Some("Meta".to_owned()))]
+            );
+        }
+
+        // Nested table isolation.
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let outer_grid: IGridProvider = prov(40)
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(outer_grid.RowCount().unwrap(), 1);
+            assert_eq!(outer_grid.ColumnCount().unwrap(), 1);
+
+            let nested_tbl: IGridProvider = prov(43)
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(nested_tbl.RowCount().unwrap(), 1);
+            assert_eq!(nested_tbl.ColumnCount().unwrap(), 1);
+
+            let nested_gi: IGridItemProvider = prov(45)
+                .GetPatternProvider(UIA_GridItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(
+                (nested_gi.Row().unwrap(), nested_gi.Column().unwrap()),
+                (0, 0)
+            );
+            assert_eq!(
+                auto_id(&nested_gi.ContainingGrid().unwrap()),
+                "nested-table"
+            );
+        }
+
+        // Popup table isolation: popup-cell has no table, popup-tcell belongs to popup-table.
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            assert!(prov(62).GetPatternProvider(UIA_GridItemPatternId).is_err());
+            assert!(prov(62).GetPatternProvider(UIA_TableItemPatternId).is_err());
+
+            let popup_gi: IGridItemProvider = prov(65)
+                .GetPatternProvider(UIA_GridItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(auto_id(&popup_gi.ContainingGrid().unwrap()), "popup-table");
+            assert_eq!(
+                (popup_gi.Row().unwrap(), popup_gi.Column().unwrap()),
+                (0, 0)
+            );
+        }
+
+        // Standalone rows/cells/headers outside a table expose no GridItem/TableItem.
+        for id in [50, 51, 52] {
+            let p = prov(id);
+            // SAFETY: COM pattern queries on live providers.
+            unsafe {
+                assert!(p.GetPatternProvider(UIA_GridItemPatternId).is_err());
+                assert!(p.GetPatternProvider(UIA_TableItemPatternId).is_err());
+            }
+        }
+        assert_eq!(
+            prop(50, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(51, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(52, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_HeaderItemControlTypeId.0)
+        );
+
+        // Hiding a header row via style.hidden updates RowCount, cell coordinates, and headers.
+        surface.view(12).unwrap().state_mut().style.hidden = true;
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let grid: IGridProvider = orders
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(grid.RowCount().unwrap(), 3);
+            let gi: IGridItemProvider = three
+                .GetPatternProvider(UIA_GridItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!((gi.Row().unwrap(), gi.Column().unwrap()), (1, 1));
+            let tbl: ITableProvider = orders
+                .GetPatternProvider(UIA_TablePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(
+                read_providers(tbl.GetColumnHeaders().unwrap()),
+                vec![
+                    ("hdr-product".to_owned(), Some("Product".to_owned())),
+                    ("hdr-quantity".to_owned(), Some("Quantity".to_owned())),
+                ]
+            );
+            // Single remaining header row reports empty column header items for itself.
+            let hti: ITableItemProvider = hdr_qty
+                .GetPatternProvider(UIA_TableItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert!(read_providers(hti.GetColumnHeaderItems().unwrap()).is_empty());
+        }
+
+        // Hiding a data row via accessibility.hidden updates RowCount immediately.
+        surface
+            .view(28)
+            .unwrap()
+            .state_mut()
+            .props
+            .accessibility
+            .hidden = true;
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let grid: IGridProvider = orders
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(grid.RowCount().unwrap(), 2);
+        }
+
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
     #[test]
@@ -3979,6 +5097,470 @@ mod tests {
     }
 
     #[test]
+    fn inline_text_links_expose_uia_hyperlinks_order_geometry_hit_test_focus_and_actions() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AttributedText, Bounds, EventKind, EventMask,
+            EventPayload, MountItem, Point, ResolvedTextStyle, Size, TextEngine as _, TextLink,
+            ViewProps,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        env.window = Size::new(Points(640.0), Points(480.0));
+        surface.environment.set(env);
+        surface.root.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(640.0), Points(480.0)),
+        );
+
+        let engine = crate::text::DWriteTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(15.0),
+            ..Default::default()
+        };
+        let press_and_menu = |press: bool, menu: bool| {
+            let mut events = EventMask::default();
+            if press {
+                events.set(EventKind::PressDown, true);
+                events.set(EventKind::PressUp, true);
+                events.set(EventKind::Press, true);
+            }
+            if menu {
+                events.set(EventKind::ContextMenu, true);
+            }
+            events
+        };
+
+        // Create body text (id 2), inline badge (id 3), heading (id 4), labelled text (id 5).
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, kind, parent) in [
+                (2, ViewKind::Text, ROOT_ID),
+                (3, ViewKind::View, 2),
+                (4, ViewKind::Text, ROOT_ID),
+                (5, ViewKind::Text, ROOT_ID),
+            ] {
+                m.apply(&surface, &MountItem::Create { id, kind });
+                m.apply(
+                    &surface,
+                    &MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                );
+            }
+            m.apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: 3,
+                    props: Box::new(ViewProps {
+                        accessibility: Accessibility {
+                            role: Role::Link,
+                            label: Some("Source 1".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                },
+            );
+            m.apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: 4,
+                    props: Box::new(ViewProps {
+                        accessibility: Accessibility {
+                            role: Role::Header,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                },
+            );
+            m.apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: 5,
+                    props: Box::new(ViewProps {
+                        accessibility: Accessibility {
+                            label: Some("Summary".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                },
+            );
+        }
+
+        // Body text interleaves plain text, inline badge, and two links on one line.
+        let mut body_attr = AttributedText::default();
+        body_attr.push("Read ", style);
+        let badge_at = body_attr.len_utf16();
+        body_attr.push_attachment(Size::new(Points(18.0), Points(18.0)), style);
+        body_attr.push(" the ", style);
+        let link1_start = body_attr.len_utf16();
+        body_attr.push("flight report", style);
+        let link1_end = body_attr.len_utf16();
+        body_attr.push(" or ", style);
+        let link2_start = body_attr.len_utf16();
+        body_attr.push("landing timeline", style);
+        let link2_end = body_attr.len_utf16();
+        body_attr.push(" now", style);
+        body_attr.links.push(TextLink {
+            start: link1_start,
+            end: link1_end,
+            node: 101,
+            events: press_and_menu(true, true),
+            focus_stop: true,
+        });
+        body_attr.links.push(TextLink {
+            start: link2_start,
+            end: link2_end,
+            node: 102,
+            events: press_and_menu(true, false),
+            focus_stop: true,
+        });
+        let body_prepared = engine.prepare(&body_attr);
+        let body_layout = engine.layout(&body_prepared, Size::new(Points(600.0), Points(120.0)));
+        let badge_pt = engine
+            .attachments(&body_layout)
+            .first()
+            .copied()
+            .flatten()
+            .expect("inline badge placement");
+        let body = surface.view(2).unwrap();
+        body.state_mut().frame = crate::geom::rect(10.0, 20.0, 600.0, 40.0);
+        crate::text::set(
+            &body,
+            &Arc::new(body_attr),
+            &body_layout,
+            crate::geom::rect(0.0, 0.0, 600.0, 40.0),
+        );
+        let badge = surface.view(3).unwrap();
+        badge.state_mut().frame = crate::geom::rect(badge_pt.x.0, badge_pt.y.0, 18.0, 18.0);
+        assert!(badge_at > 0);
+
+        // Heading with an inline link.
+        let mut head_attr = AttributedText::default();
+        head_attr.push("Heading ", style);
+        let head_link_start = head_attr.len_utf16();
+        head_attr.push("Guide", style);
+        let head_link_end = head_attr.len_utf16();
+        head_attr.links.push(TextLink {
+            start: head_link_start,
+            end: head_link_end,
+            node: 201,
+            events: press_and_menu(true, false),
+            focus_stop: true,
+        });
+        let head_prepared = engine.prepare(&head_attr);
+        let head_layout = engine.layout(&head_prepared, Size::new(Points(400.0), Points(60.0)));
+        let heading = surface.view(4).unwrap();
+        heading.state_mut().frame = crate::geom::rect(10.0, 80.0, 400.0, 30.0);
+        crate::text::set(
+            &heading,
+            &Arc::new(head_attr),
+            &head_layout,
+            crate::geom::rect(0.0, 0.0, 400.0, 30.0),
+        );
+
+        // App-labelled text with an inline link.
+        let mut label_attr = AttributedText::default();
+        label_attr.push("Shown ", style);
+        let label_link_start = label_attr.len_utf16();
+        label_attr.push("Docs", style);
+        let label_link_end = label_attr.len_utf16();
+        label_attr.links.push(TextLink {
+            start: label_link_start,
+            end: label_link_end,
+            node: 301,
+            events: press_and_menu(true, false),
+            focus_stop: true,
+        });
+        let label_prepared = engine.prepare(&label_attr);
+        let label_layout = engine.layout(&label_prepared, Size::new(Points(400.0), Points(60.0)));
+        let labelled = surface.view(5).unwrap();
+        labelled.state_mut().frame = crate::geom::rect(10.0, 120.0, 400.0, 30.0);
+        crate::text::set(
+            &labelled,
+            &Arc::new(label_attr),
+            &label_layout,
+            crate::geom::rect(0.0, 0.0, 400.0, 30.0),
+        );
+
+        let root_frag: IRawElementProviderFragment = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let root: IRawElementProviderFragmentRoot = root_frag.cast().unwrap();
+        let body_frag = element(surface.key(), &body);
+        assert_eq!(
+            read_prop(&body_frag, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_GroupControlTypeId.0)
+        );
+        assert_eq!(read_prop(&body_frag, UIA_NamePropertyId), VarVal::Empty);
+
+        // Walk forward and backward: "Read ", badge, " the ", "flight report", " or ",
+        // "landing timeline", " now".
+        let kids = walk_children(&body_frag);
+        let got: Vec<(VarVal, VarVal)> = kids
+            .iter()
+            .map(|c| {
+                (
+                    read_prop(c, UIA_ControlTypePropertyId),
+                    read_prop(c, UIA_NamePropertyId),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    VarVal::I32(UIA_TextControlTypeId.0),
+                    VarVal::Str("Read ".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_HyperlinkControlTypeId.0),
+                    VarVal::Str("Source 1".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_TextControlTypeId.0),
+                    VarVal::Str(" the ".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_HyperlinkControlTypeId.0),
+                    VarVal::Str("flight report".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_TextControlTypeId.0),
+                    VarVal::Str(" or ".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_HyperlinkControlTypeId.0),
+                    VarVal::Str("landing timeline".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_TextControlTypeId.0),
+                    VarVal::Str(" now".to_owned())
+                ),
+            ]
+        );
+
+        let rids: Vec<Vec<i32>> = kids.iter().map(read_runtime_id).collect();
+        assert_eq!(rids[1].len(), 2, "inline badge keeps Element runtime id");
+        for i in [0, 2, 3, 4, 5, 6] {
+            assert_eq!(rids[i].len(), 6, "span {i} has 6-part runtime id");
+            assert_ne!(rids[i], rids[1]);
+        }
+
+        // Reverse navigation and Parent round-trip match forward order.
+        // SAFETY: COM calls on live test-thread providers.
+        unsafe {
+            let mut rev = Vec::new();
+            let mut cur = body_frag.Navigate(NavigateDirection_LastChild).ok();
+            while let Some(child) = cur {
+                let parent = child.Navigate(NavigateDirection_Parent).unwrap();
+                assert_eq!(read_runtime_id(&parent), read_runtime_id(&body_frag));
+                rev.push(read_runtime_id(&child));
+                cur = child.Navigate(NavigateDirection_PreviousSibling).ok();
+            }
+            rev.reverse();
+            assert_eq!(rev, rids);
+        }
+
+        // Plain stretch has no Invoke pattern; links do.
+        let plain_simple: IRawElementProviderSimple = kids[0].cast().unwrap();
+        let link1_simple: IRawElementProviderSimple = kids[3].cast().unwrap();
+        let link1_simple2: IRawElementProviderSimple2 = kids[3].cast().unwrap();
+        // SAFETY: pattern queries on live test-thread providers.
+        unsafe {
+            assert!(
+                plain_simple
+                    .GetPatternProvider(UIA_InvokePatternId)
+                    .is_err()
+            );
+            let invoke: IInvokeProvider = link1_simple
+                .GetPatternProvider(UIA_InvokePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+
+            surface.record_events();
+            invoke.Invoke().unwrap();
+            let events = surface.take_events();
+            let pressed: Vec<_> = events.iter().map(|(id, kind, _)| (*id, *kind)).collect();
+            assert_eq!(
+                pressed,
+                vec![
+                    (101, EventKind::PressDown),
+                    (101, EventKind::PressUp),
+                    (101, EventKind::Press),
+                ]
+            );
+
+            surface.record_events();
+            link1_simple2.ShowContextMenu().unwrap();
+            let menu_events = surface.take_events();
+            assert_eq!(menu_events.len(), 1);
+            assert_eq!(menu_events[0].0, 101);
+            assert_eq!(menu_events[0].1, EventKind::ContextMenu);
+            assert!(matches!(menu_events[0].2, EventPayload::ContextMenu(_)));
+        }
+
+        // Distinct non-overlapping screen bounding rects & ElementProviderFromPoint hit tests.
+        // SAFETY: COM geometry and hit-test calls on live providers.
+        unsafe {
+            let r1 = kids[3].BoundingRectangle().unwrap();
+            let r2 = kids[5].BoundingRectangle().unwrap();
+            let rb = kids[1].BoundingRectangle().unwrap();
+            assert!(r1.width > 0.0 && r1.height > 0.0);
+            assert!(r2.width > 0.0 && r2.height > 0.0);
+            assert!(
+                r1.left + r1.width <= r2.left + 1.0,
+                "links must not overlap: {r1:?} vs {r2:?}"
+            );
+
+            let hit1 = root
+                .ElementProviderFromPoint(r1.left + r1.width * 0.5, r1.top + r1.height * 0.5)
+                .unwrap();
+            assert_eq!(read_runtime_id(&hit1), rids[3]);
+
+            let hit_badge = root
+                .ElementProviderFromPoint(rb.left + rb.width * 0.5, rb.top + rb.height * 0.5)
+                .unwrap();
+            assert_eq!(read_runtime_id(&hit_badge), rids[1]);
+
+            // Heading keeps its name and exposes only the link child.
+            let head_frag = element(surface.key(), &heading);
+            assert_eq!(
+                read_prop(&head_frag, UIA_NamePropertyId),
+                VarVal::Str("Heading Guide".to_owned())
+            );
+            let head_kids = walk_children(&head_frag);
+            assert_eq!(head_kids.len(), 1);
+            assert_eq!(
+                read_prop(&head_kids[0], UIA_NamePropertyId),
+                VarVal::Str("Guide".to_owned())
+            );
+            let hr = head_frag.BoundingRectangle().unwrap();
+            let hlr = head_kids[0].BoundingRectangle().unwrap();
+            let hit_head_text = root
+                .ElementProviderFromPoint(hr.left + 6.0, hlr.top + hlr.height * 0.5)
+                .unwrap();
+            assert_eq!(read_runtime_id(&hit_head_text), read_runtime_id(&head_frag));
+            let hit_head_link = root
+                .ElementProviderFromPoint(hlr.left + hlr.width * 0.5, hlr.top + hlr.height * 0.5)
+                .unwrap();
+            assert_eq!(
+                read_runtime_id(&hit_head_link),
+                read_runtime_id(&head_kids[0])
+            );
+
+            // Labelled text keeps its label and exposes only the link child.
+            let label_frag = element(surface.key(), &labelled);
+            assert_eq!(
+                read_prop(&label_frag, UIA_NamePropertyId),
+                VarVal::Str("Summary".to_owned())
+            );
+            let label_kids = walk_children(&label_frag);
+            assert_eq!(label_kids.len(), 1);
+            assert_eq!(
+                read_prop(&label_kids[0], UIA_NamePropertyId),
+                VarVal::Str("Docs".to_owned())
+            );
+
+            // Focus round-trips through Root::GetFocus.
+            kids[3].SetFocus().unwrap();
+            let focused = root.GetFocus().expect("link focused");
+            assert_eq!(read_runtime_id(&focused), rids[3]);
+            // A focused link has no active descendant to report.
+            assert!(super::super::collect_active_descendant_focus_changes(&surface).is_empty());
+            let focused = root.GetFocus().expect("link still focused");
+            assert_eq!(read_runtime_id(&focused), rids[3]);
+
+            // Disabled text reports disabled and rejects Invoke.
+            body.state_mut().props.accessibility.state.disabled = true;
+            assert_eq!(
+                read_prop(&kids[3], UIA_IsEnabledPropertyId),
+                VarVal::Bool(false)
+            );
+            let invoke: IInvokeProvider = link1_simple
+                .GetPatternProvider(UIA_InvokePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(
+                invoke.Invoke().unwrap_err().code(),
+                HRESULT(UIA_E_ELEMENTNOTENABLED as i32)
+            );
+            body.state_mut().props.accessibility.state.disabled = false;
+
+            // Clipping the text view offscreen marks the span IsOffscreen.
+            body.state_mut().frame = crate::geom::rect(10.0, 900.0, 600.0, 40.0);
+            assert_eq!(
+                read_prop(&kids[3], UIA_IsOffscreenPropertyId),
+                VarVal::Bool(true)
+            );
+            body.state_mut().frame = crate::geom::rect(10.0, 20.0, 600.0, 40.0);
+
+            // An open drawn dialog makes the link provider unavailable and blocks Invoke.
+            let dialog = nsh_core::AlertDialogRequest {
+                id: 99,
+                title: Some("Modal".into()),
+                message: None,
+                buttons: vec![nsh_core::DialogButton {
+                    text: "OK".into(),
+                    style: nsh_core::DialogButtonStyle::Default,
+                }],
+                cancelable: false,
+                sheet: false,
+                input: None,
+            };
+            crate::system::show_dialog(&surface, ROOT_ID, &dialog);
+            let modal_prop = link1_simple
+                .GetPropertyValue(UIA_NamePropertyId)
+                .unwrap_err();
+            assert_eq!(modal_prop.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+            let modal_invoke = invoke.Invoke().unwrap_err();
+            assert_eq!(
+                modal_invoke.code(),
+                HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+            );
+            crate::system::clear(&surface);
+            assert_eq!(
+                read_prop(&kids[3], UIA_NamePropertyId),
+                VarVal::Str("flight report".to_owned())
+            );
+
+            // Removing the link invalidates the cached TextSpan provider.
+            let mut plain_attr = AttributedText::default();
+            plain_attr.push("Read now", style);
+            let plain_prepared = engine.prepare(&plain_attr);
+            let plain_layout =
+                engine.layout(&plain_prepared, Size::new(Points(600.0), Points(120.0)));
+            crate::text::set(
+                &body,
+                &Arc::new(plain_attr),
+                &plain_layout,
+                crate::geom::rect(0.0, 0.0, 600.0, 40.0),
+            );
+            let stale = link1_simple
+                .GetPropertyValue(UIA_NamePropertyId)
+                .unwrap_err();
+            assert_eq!(stale.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+        }
+
+        crate::access::clear_focus(&surface, ROOT_ID);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
     fn initial_environment_enables_reads_active_descendants_across_updates() {
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface();
@@ -4521,5 +6103,340 @@ mod tests {
         crate::access::clear_focus(surface, ROOT_ID);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[nsh_core::prelude::component]
+    fn ScrolledFixedDataTable() -> impl nsh_core::prelude::IntoElement {
+        use nsh_base::{
+            DataTable, DataTableApi, DataTableColumn, DataTableRows, data_table,
+            data_table::ColumnFixed,
+        };
+        use nsh_core::prelude::*;
+
+        let table = component_ref::<DataTable>();
+        let col = |key: &str, title: &str, width: f32, fixed: ColumnFixed| {
+            let mut c = DataTableColumn::default();
+            c.key = key.to_owned().into();
+            c.title = Some(title.to_owned().into());
+            c.width = Some(px(width));
+            c.fixed = fixed;
+            c
+        };
+        let columns = vec![
+            col("id", "ID", 60.0, ColumnFixed::Left),
+            col("symbol", "Symbol", 80.0, ColumnFixed::Left),
+            col("name", "Name", 100.0, ColumnFixed::None),
+            col("market", "Market", 90.0, ColumnFixed::None),
+            col("price", "Price", 90.0, ColumnFixed::None),
+            col("chg", "Chg%", 90.0, ColumnFixed::None),
+            col("volume", "Volume", 100.0, ColumnFixed::None),
+            col("high", "High", 90.0, ColumnFixed::None),
+            col("action", "Action", 70.0, ColumnFixed::Right),
+        ];
+        let count = 60usize;
+        let col_vals = |prefix: &str| -> Vec<String> {
+            (0..count).map(|i| format!("{prefix}{i:02}")).collect()
+        };
+        let rows = DataTableRows::new(count)
+            .texts("id", col_vals("R"))
+            .texts("symbol", col_vals("SYM"))
+            .texts("name", col_vals("Name"))
+            .texts("market", col_vals("Mkt"))
+            .texts("price", col_vals("P"))
+            .texts("chg", col_vals("Chg"))
+            .texts("volume", col_vals("Vol"))
+            .texts("high", col_vals("Hi"))
+            .texts("action", col_vals("Act"));
+
+        view()
+            .flex_col()
+            .w(px(460.0))
+            .h(px(260.0))
+            .child(
+                data_table()
+                    .component_ref(&table)
+                    .test_id("stock-grid")
+                    .w(px(460.0))
+                    .h(px(220.0))
+                    .row_height(px(30.0))
+                    .header_height(px(30.0))
+                    .row_header(true)
+                    .columns(columns)
+                    .data(rows),
+            )
+            .child(
+                view()
+                    .test_id("scroll-grid")
+                    .label("Scroll")
+                    .h(px(24.0))
+                    .on_press(move || {
+                        if let Some(api) = table.api::<DataTableApi>() {
+                            api.scroll_to_offset(point(px(210.0), px(720.0)), Some(false));
+                        }
+                    }),
+            )
+    }
+
+    #[test]
+    fn data_table_with_fixed_columns_and_scrolling_exposes_screen_ordered_grid_and_headers() {
+        use nsh_core::{Bounds, Point, Size};
+        use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetUBound};
+
+        fn find_by_test_id(view: &NshView, id: &str) -> Option<NshView> {
+            if view
+                .try_state()
+                .is_some_and(|s| s.props.test_id.as_deref() == Some(id))
+            {
+                return Some(view.clone());
+            }
+            for child in view.child_views() {
+                if let Some(found) = find_by_test_id(&child, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        fn read_name(p: &IRawElementProviderSimple) -> String {
+            // SAFETY: GetPropertyValue on a live provider.
+            let v = Var(unsafe { p.GetPropertyValue(UIA_NamePropertyId).unwrap() });
+            match read_var(&v) {
+                VarVal::Str(s) => s,
+                VarVal::Empty => String::new(),
+                other => panic!("expected Name string or empty, got {other:?}"),
+            }
+        }
+
+        fn read_names(arr: *mut SAFEARRAY) -> Vec<String> {
+            assert!(!arr.is_null());
+            // SAFETY: arr is an owned 1D VT_UNKNOWN SAFEARRAY returned by a provider method.
+            unsafe {
+                let ub = SafeArrayGetUBound(arr, 1).unwrap();
+                let mut out = Vec::with_capacity((ub + 1).max(0) as usize);
+                for i in 0..=ub {
+                    let mut item: Option<IUnknown> = None;
+                    SafeArrayGetElement(arr, &i, (&raw mut item).cast()).unwrap();
+                    let p: IRawElementProviderSimple = item.unwrap().cast().unwrap();
+                    out.push(read_name(&p));
+                }
+                let _ = SafeArrayDestroy(arr);
+                out
+            }
+        }
+
+        fn read_runtime_id(frag: &IRawElementProviderFragment) -> Vec<i32> {
+            // SAFETY: GetRuntimeId returns an owned 1D VT_I4 SAFEARRAY.
+            unsafe {
+                let arr = frag.GetRuntimeId().unwrap();
+                assert!(!arr.is_null());
+                let ub = SafeArrayGetUBound(arr, 1).unwrap();
+                let mut out = Vec::with_capacity((ub + 1).max(0) as usize);
+                for i in 0..=ub {
+                    let mut v = 0i32;
+                    SafeArrayGetElement(arr, &i, (&raw mut v).cast()).unwrap();
+                    out.push(v);
+                }
+                let _ = SafeArrayDestroy(arr);
+                out
+            }
+        }
+
+        fn cell_text(p: &IRawElementProviderSimple) -> String {
+            let own = read_name(p);
+            if !own.is_empty() {
+                return own;
+            }
+            let frag: IRawElementProviderFragment = p.cast().unwrap();
+            walk_children(&frag)
+                .into_iter()
+                .map(|c| match read_prop(&c, UIA_NamePropertyId) {
+                    VarVal::Str(s) => s,
+                    _ => String::new(),
+                })
+                .collect()
+        }
+
+        fn expected_value(header: &str, row_id: usize) -> String {
+            let prefix = match header {
+                "ID" => "R",
+                "Symbol" => "SYM",
+                "Name" => "Name",
+                "Market" => "Mkt",
+                "Price" => "P",
+                "Chg%" => "Chg",
+                "Volume" => "Vol",
+                "High" => "Hi",
+                "Action" => "Act",
+                other => panic!("unexpected column header {other:?}"),
+            };
+            format!("{prefix}{row_id:02}")
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        env.window = Size::new(Points(460.0), Points(260.0));
+        surface.environment.set(env);
+        surface.root.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(460.0), Points(260.0)),
+        );
+        surface.start(nsh_engine::EngineConfig {
+            viewport: Size::new(Points(460.0), Points(260.0)),
+            ..nsh_engine::EngineConfig::new(nsh_core::element::Root::new::<ScrolledFixedDataTable>(
+                || (),
+            ))
+        });
+
+        let drain = || {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            surface.control(|c| c.flush(move |_| tx.send(()).unwrap()));
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            surface.drain();
+        };
+        for _ in 0..3 {
+            drain();
+        }
+
+        let grid_view = find_by_test_id(&surface.root, "stock-grid").expect("DataTable view");
+        let scroll_btn = find_by_test_id(&surface.root, "scroll-grid").expect("scroll button");
+
+        let verify_grid = |grid_view: &NshView| -> (Vec<String>, Vec<usize>) {
+            let grid_simple: IRawElementProviderSimple = Element {
+                key: surface.key(),
+                id: grid_view.id(),
+            }
+            .into();
+            let grid_frag: IRawElementProviderFragment = grid_simple.cast().unwrap();
+            let grid_rid = read_runtime_id(&grid_frag);
+
+            // SAFETY: COM pattern calls on live providers.
+            unsafe {
+                let grid: IGridProvider = grid_simple
+                    .GetPatternProvider(UIA_GridPatternId)
+                    .unwrap()
+                    .cast()
+                    .unwrap();
+                let table: ITableProvider = grid_simple
+                    .GetPatternProvider(UIA_TablePatternId)
+                    .unwrap()
+                    .cast()
+                    .unwrap();
+
+                let row_count = grid.RowCount().unwrap();
+                let col_count = grid.ColumnCount().unwrap();
+                assert!(
+                    row_count > 2 && row_count < 61,
+                    "expected virtualized mounted row count (not doubled per region), got {row_count}"
+                );
+                assert!(col_count >= 4, "expected >= 4 columns, got {col_count}");
+
+                let headers = read_names(table.GetColumnHeaders().unwrap());
+                assert_eq!(headers.len(), col_count as usize);
+                assert_eq!(headers.first().map(String::as_str), Some("ID"));
+                assert_eq!(headers.get(1).map(String::as_str), Some("Symbol"));
+                assert_eq!(headers.last().map(String::as_str), Some("Action"));
+
+                let unique: std::collections::HashSet<&str> =
+                    headers.iter().map(String::as_str).collect();
+                assert_eq!(
+                    unique.len(),
+                    headers.len(),
+                    "duplicate headers: {headers:?}"
+                );
+
+                for c in 0..col_count {
+                    let item = grid.GetItem(0, c).unwrap();
+                    assert_eq!(read_name(&item), headers[c as usize]);
+                }
+
+                let mut row_ids = Vec::with_capacity((row_count - 1) as usize);
+                for r in 1..row_count {
+                    let first = grid.GetItem(r, 0).unwrap();
+                    let first_text = cell_text(&first);
+                    let row_id: usize = first_text
+                        .strip_prefix('R')
+                        .unwrap_or_else(|| panic!("unexpected ID cell {first_text:?} at row {r}"))
+                        .parse()
+                        .unwrap();
+                    if let Some(&prev) = row_ids.last() {
+                        assert_eq!(
+                            row_id,
+                            prev + 1,
+                            "body rows out of screen order at UIA row {r}: {prev} -> {row_id}"
+                        );
+                    }
+                    row_ids.push(row_id);
+
+                    for c in 0..col_count {
+                        let item = grid.GetItem(r, c).unwrap();
+                        let grid_item: IGridItemProvider = item.cast().unwrap();
+                        let table_item: ITableItemProvider = item.cast().unwrap();
+                        assert_eq!(grid_item.Row().unwrap(), r);
+                        assert_eq!(grid_item.Column().unwrap(), c);
+                        let containing: IRawElementProviderFragment =
+                            grid_item.ContainingGrid().unwrap().cast().unwrap();
+                        assert_eq!(read_runtime_id(&containing), grid_rid);
+
+                        let col_headers = read_names(table_item.GetColumnHeaderItems().unwrap());
+                        assert_eq!(
+                            col_headers,
+                            vec![headers[c as usize].clone()],
+                            "wrong header for cell ({r}, {c})"
+                        );
+                        assert_eq!(
+                            cell_text(&item),
+                            expected_value(&headers[c as usize], row_id),
+                            "cell value mismatch for header {:?} at UIA ({r}, {c})",
+                            headers[c as usize]
+                        );
+                    }
+                }
+                (headers, row_ids)
+            }
+        };
+
+        let (headers_before, rows_before) = verify_grid(&grid_view);
+        assert_eq!(rows_before[0], 0);
+        assert!(
+            headers_before.iter().any(|h| h == "Name"),
+            "expected Name column before scroll: {headers_before:?}"
+        );
+
+        let btn_simple: IRawElementProviderSimple = Element {
+            key: surface.key(),
+            id: scroll_btn.id(),
+        }
+        .into();
+        // SAFETY: Invoke on live test button provider.
+        unsafe {
+            let invoke: IInvokeProvider = btn_simple
+                .GetPatternProvider(UIA_InvokePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            invoke.Invoke().unwrap();
+        }
+        for _ in 0..3 {
+            drain();
+        }
+
+        let (headers_after, rows_after) = verify_grid(&grid_view);
+        assert!(
+            rows_after[0] >= 10,
+            "expected vertical scroll and slot recycling, got first row {}",
+            rows_after[0]
+        );
+        assert!(
+            headers_after.iter().any(|h| h == "Volume" || h == "High"),
+            "expected horizontal scroll to reveal Volume/High, got {headers_after:?}"
+        );
+
+        app.stop();
+        // SAFETY: the window belongs to this test thread.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
     }
 }

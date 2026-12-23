@@ -174,8 +174,8 @@ struct NodeData {
     /// Has a `panActivation`: becomes the responder when the platform
     /// activates its pan, and is not asked before.
     pan_gated: bool,
-    /// It was given a `selectionMenu`, whose functions go with it.
-    selection_menu: bool,
+    /// It was given a `contextMenu`, whose functions go with it.
+    context_menu: bool,
     /// The keys its platform props (`ios={{…}}`, …) last set, each with
     /// whether a base prop has set the same name since: an unchanged
     /// platform key is skipped only while nothing else wrote over it.
@@ -925,7 +925,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         popped: UNDEFINED,
         touch: Vec::new(),
         pan_gated: false,
-        selection_menu: false,
+        context_menu: false,
         platform_keys: Vec::new(),
         retained: Vec::new(),
         parent_ptr: ptr::null_mut(),
@@ -985,7 +985,7 @@ unsafe extern "C" fn screen_gone(
     UNDEFINED
 }
 
-unsafe extern "C" fn selection_menu_gone(
+unsafe extern "C" fn context_menu_gone(
     cx: *mut JsContext,
     _this: JsValue,
     _argc: c_int,
@@ -996,7 +996,7 @@ unsafe extern "C" fn selection_menu_gone(
     let mut id = 0f64;
     // SAFETY: set_prop supplied the view id as the sole data value.
     unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
-    crate::desktop::clear_header(cx, id as NodeId, crate::desktop::Handlers::SelectionMenu);
+    crate::desktop::clear_header(cx, id as NodeId, crate::desktop::Handlers::ContextMenu);
     UNDEFINED
 }
 
@@ -1435,8 +1435,8 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
             d.shared.releases.borrow_mut().push(data.id);
         }
         // Header bar handlers live as long as the page, a
-        // selection menu's as long as its view.
-        if data.tag == Some(Tag::Screen) || data.selection_menu {
+        // context menu's as long as its view.
+        if data.tag == Some(Tag::Screen) || data.context_menu {
             crate::desktop::clear_header_rt(rt, data.id);
         }
         if data.tag == Some(Tag::Modal) {
@@ -1470,7 +1470,7 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
             cur = (*cur).next_sibling;
         }
     }
-    if data.tag == Some(Tag::Screen) || data.selection_menu {
+    if data.tag == Some(Tag::Screen) || data.context_menu {
         crate::desktop::mark_header_rt(rt, data.id, mark);
     }
     for &(_, v) in &data.handlers {
@@ -2213,7 +2213,7 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "tooltip"
             | "dragPreview"
             | "canDrop"
-            | "selectionMenu"
+            | "contextMenu"
             | "headerLeftItems"
             | "headerRightItems"
             | "panActivation"
@@ -2483,23 +2483,23 @@ fn set_prop(
         }
         _ => {}
     }
-    if name == "selectionMenu" {
+    if name == "contextMenu" {
         // A bound prop's effect can run again without replacing the menu.
         // Register once with the owner that made the view instead.
         // SAFETY: live node data.
-        let had_menu = unsafe { std::mem::replace(&mut (*p).selection_menu, true) };
+        let had_menu = unsafe { std::mem::replace(&mut (*p).context_menu, true) };
         if !had_menu {
             let owner = owner_of_node(cx, id);
             if owner != reactive::NONE_OWNER {
                 let mut id = qjs::JS_NewFloat64(id as f64);
                 // SAFETY: only the numeric id, never the view, goes into the cleanup.
                 let cleanup = unsafe {
-                    qjs::JS_NewCFunctionData(cx, Some(selection_menu_gone), 0, 0, 1, &mut id)
+                    qjs::JS_NewCFunctionData(cx, Some(context_menu_gone), 0, 0, 1, &mut id)
                 };
                 reactive::with_owner(cx, owner, || reactive::add_cleanup(cx, cleanup));
             }
         }
-        return crate::desktop::set_selection_menu(cx, id, value);
+        return crate::desktop::set_context_menu(cx, id, value);
     }
     if name == "headerLeftItems" || name == "headerRightItems" {
         return crate::desktop::set_header_items(cx, id, name == "headerLeftItems", value);
@@ -4541,12 +4541,34 @@ unsafe extern "C" fn cond(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: dups the memos and functions own.
-    let when = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
+    let args = [arg(argc, argv, 0), arg(argc, argv, 1), arg(argc, argv, 2)];
+    cond_with(cx, args, false)
+}
+
+/// [`cond`] of `[when, then, otherwise]` (borrowed). `tracked`: the
+/// branches are readers of props ([`prop_reader`]), whose getters hold the
+/// app's expression as written, so a branch is made again when what that
+/// expression reads changes. The compiler's branches are untracked: it
+/// gives an expression in one a function of its own.
+fn cond_with(cx: *mut JsContext, args: [JsValue; 3], tracked: bool) -> JsValue {
+    let [when, then, otherwise] = args;
+    // SAFETY: a dup the memo owns.
+    let when = unsafe { qjs::JS_DupValue(cx, when) };
     let condition = reactive::memo(cx, when, true);
-    let mut data = [condition, arg(argc, argv, 1), arg(argc, argv, 2)];
-    let func = unsafe { qjs::JS_NewCFunctionData(cx, Some(cond_run), 0, 0, 3, data.as_mut_ptr()) };
-    unsafe { qjs::JS_FreeValue(cx, condition) };
+    let mut data = [condition, then, otherwise];
+    // SAFETY: the function keeps dups of `data`; `condition` is ours.
+    let func = unsafe {
+        let f = qjs::JS_NewCFunctionData(
+            cx,
+            Some(cond_run),
+            0,
+            c_int::from(tracked),
+            3,
+            data.as_mut_ptr(),
+        );
+        qjs::JS_FreeValue(cx, condition);
+        f
+    };
     let branch = reactive::memo(cx, func, false);
     reactive::finish_value(cx, branch)
 }
@@ -4554,9 +4576,14 @@ unsafe extern "C" fn cond(
 /// `cond(when, then)` (borrowed values): `then()` while `when()` is truthy,
 /// nothing otherwise (owned; an exception value when it throws).
 pub(crate) fn cond_value(cx: *mut JsContext, when: JsValue, then: JsValue) -> JsValue {
-    let mut args = [when, then, UNDEFINED];
-    // SAFETY: borrowed arguments, as `cond` takes them.
-    unsafe { cond(cx, UNDEFINED, 3, args.as_mut_ptr()) }
+    cond_with(cx, [when, then, UNDEFINED], false)
+}
+
+/// What `reader` ([`prop_reader`], borrowed) reads while `when()` is
+/// truthy, read again when what the prop's expression reads changes;
+/// nothing otherwise (owned; an exception value when it throws).
+pub(crate) fn cond_prop(cx: *mut JsContext, when: JsValue, reader: JsValue) -> JsValue {
+    cond_with(cx, [when, reader, UNDEFINED], true)
 }
 
 unsafe extern "C" fn cond_run(
@@ -4564,10 +4591,10 @@ unsafe extern "C" fn cond_run(
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
-    _magic: c_int,
+    tracked: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: three data values (`cond`).
+    // SAFETY: three data values (`cond_with`).
     let (condition, then, otherwise) = unsafe { (*data, *data.add(1), *data.add(2)) };
     let c = unsafe { qjs::JS_Call(cx, condition, UNDEFINED, 0, ptr::null_mut()) };
     if unsafe { qjs::JS_IsException(c) } {
@@ -4579,9 +4606,13 @@ unsafe extern "C" fn cond_run(
     if !unsafe { qjs::JS_IsFunction(cx, branch) } {
         return UNDEFINED;
     }
-    reactive::untracked_with(cx, || unsafe {
-        qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut())
-    })
+    // SAFETY: a live function, kept by this one's data.
+    let render = || unsafe { qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut()) };
+    if tracked != 0 {
+        render()
+    } else {
+        reactive::untracked_with(cx, render)
+    }
 }
 
 /// A key rows are matched by: objects by identity, primitives by value.
@@ -6402,19 +6433,17 @@ unsafe extern "C" fn if_component(
     argv: *mut JsValue,
 ) -> JsValue {
     let props = arg(argc, argv, 0);
-    let mut args = [
+    let args = [
         prop_reader(cx, props, "when"),
         prop_reader(cx, props, "children"),
         prop_reader(cx, props, "else"),
     ];
-    // SAFETY: `cond` keeps dups of what it uses; ours are freed.
-    unsafe {
-        let r = cond(cx, UNDEFINED, 3, args.as_mut_ptr());
-        for v in args {
-            qjs::JS_FreeValue(cx, v);
-        }
-        r
+    let r = cond_with(cx, args, true);
+    for v in args {
+        // SAFETY: `cond_with` keeps dups of what it uses; ours are freed.
+        unsafe { qjs::JS_FreeValue(cx, v) };
     }
+    r
 }
 
 /// The global `Each` (`<Each of key>` called as a component: the compiler
@@ -9233,7 +9262,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_menu_capturing_a_parent_collects_after_unmount() {
+    fn context_menu_capturing_a_parent_collects_after_unmount() {
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
@@ -9244,7 +9273,7 @@ mod tests {
                 const ref = { current: element("view") };
                 const child = element("view");
                 append(ref.current, child);
-                prop(child, "selectionMenu", [{ label: "Copy", onSelect: () => ref.current }]);
+                prop(child, "contextMenu", [{ label: "Copy", onSelect: () => ref.current }]);
                 globalThis.dispose = mount(() => ref.current);
             })();
             "#,
@@ -9260,7 +9289,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_menu_follows_the_view_owner_not_the_updating_effect() {
+    fn context_menu_follows_the_view_owner_not_the_updating_effect() {
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
@@ -9271,14 +9300,14 @@ mod tests {
                 const view = globalThis.kept = element("view");
                 const bind = () => {
                     const onSelect = () => view;
-                    prop(view, "selectionMenu", [{ label: "Copy", onSelect }]);
+                    prop(view, "contextMenu", [{ label: "Copy", onSelect }]);
                     return new WeakRef(onSelect);
                 };
                 effect(() => {
                     if (tick()) return;
                     for (const clear of [undefined, []]) {
                         const old = bind();
-                        prop(view, "selectionMenu", clear);
+                        prop(view, "contextMenu", clear);
                         if (old.deref()) throw Error("kept cleared menu");
                     }
                     const old = bind();
