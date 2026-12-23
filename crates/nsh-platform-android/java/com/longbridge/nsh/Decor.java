@@ -440,6 +440,16 @@ final class Decor extends Drawable {
         private static final int MAX_UNROLLED_STOPS = 16384;
 
         /**
+         * The angle (degrees, CSS) of a gradient toward a corner of a {@code w} x {@code h} box, as the core's
+         * `GradientKind::linear_angle`: into that corner's quadrant, perpendicular to the diagonal through the
+         * other two, which get the 50% color (CSS Images 3).
+         */
+        static float cornerAngle(boolean right, boolean bottom, float w, float h) {
+            float a = (float) Math.toDegrees(Math.atan2(h, w));
+            return right ? (bottom ? 180 - a : a) : (bottom ? 180 + a : 360 - a);
+        }
+
+        /**
          * Places the stops along a gradient line {@code line} px long ({@link #resolve}) for a
          * shader that repeats nothing and draws them over {@code 0..reach} of the line (1: the
          * whole line of a linear or conic gradient; a radial gradient's rings go on past its ending
@@ -1154,10 +1164,7 @@ final class Decor extends Drawable {
             }
             default: {
                 float angle = g.angle;
-                if (g.kind == 1) {
-                    float a = (float) Math.toDegrees(Math.atan2(h, w));
-                    angle = g.right ? (g.bottom ? 90 + a : 90 - a) : (g.bottom ? 270 - a : 270 + a);
-                }
+                if (g.kind == 1) angle = Gradient.cornerAngle(g.right, g.bottom, w, h);
                 double rad = Math.toRadians(angle);
                 float sin = (float) Math.sin(rad), cos = (float) Math.cos(rad);
                 float len = Math.abs(w * sin) + Math.abs(h * cos);
