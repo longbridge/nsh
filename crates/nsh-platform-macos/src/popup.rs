@@ -372,14 +372,15 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         .panel
         .setInitialFirstResponder(Some(keeps.as_deref().unwrap_or(&popup.host)));
     sync_pointer(&popup, NSEvent::mouseLocation());
+    // AppKit does not leave a child window out of screen captures with its
+    // parent. A spare panel may be behind too: a host changes its window's
+    // sharing type without telling.
+    let sharing = crate::window::overlay_sharing_type(surface, popup.root_id, owner);
+    if popup.panel.sharingType() != sharing {
+        popup.panel.setSharingType(sharing);
+    }
     // A spare panel is ordered in already.
     if !shown {
-        // AppKit does not leave a child window out of screen captures with
-        // its parent.
-        let sharing = crate::window::overlay_sharing_type(surface, popup.root_id, owner);
-        if popup.panel.sharingType() != sharing {
-            popup.panel.setSharingType(sharing);
-        }
         // A child window stays above its parent and moves with it.
         // SAFETY: both windows are AppKit's, alive while this runs.
         unsafe {
