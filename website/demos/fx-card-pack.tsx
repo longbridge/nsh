@@ -2565,7 +2565,7 @@ function MatButton(props: { label: string; disabled?: boolean; onPress: () => vo
             }
       }
       disabledStyle={{ opacity: 0.5 }}
-      focusVisibleStyle={{ borderColor: "#5d636e", outlineStyle: "solid", outlineWidth: 3, outlineColor: "rgba(160,170,190,0.14)" }}
+      focusVisibleStyle={{ ...RING, outlineOffset: 2 }}
     >
       <Text style={{ fontSize: 14, fontWeight: "500", color: "#eeeff1" }}>{props.label}</Text>
     </Button>

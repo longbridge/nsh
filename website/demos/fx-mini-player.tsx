@@ -183,7 +183,7 @@ function Icon(props: { name: IconName; size: number; tint: string }) {
 }
 
 /** The keyboard's focus. */
-const FOCUS: ViewStyle = { borderColor: "#5d636e", outlineStyle: "solid", outlineWidth: 3, outlineColor: "rgba(160,170,190,0.14)" };
+const FOCUS: ViewStyle = { outlineStyle: "solid", outlineWidth: 2, outlineColor: "#ffffff" };
 
 /** The parts of the position's slider: a thin rail and a round thumb, larger for a finger. */
 const THUMB_SIZE = platform.desktop ? 14 : 20;
@@ -195,7 +195,7 @@ const SLIDER = {
   rangeStyle: { backgroundImage: "linear-gradient(180deg, #ced2da 0%, #bfc4cd 100%)", borderWidth: 1, borderColor: "#b4b9c3" },
   thumbClass:
     "rounded-full transition duration-150 motion-reduce:transition-none hover:brightness-105 active:brightness-95 " +
-    "focus-visible:outline-3 focus-visible:outline-[#5d636e]/50",
+    "focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-2",
   thumbStyle: {
     width: THUMB_SIZE,
     height: THUMB_SIZE,

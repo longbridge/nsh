@@ -622,7 +622,7 @@ function App() {
                       }}
                       hoverStyle={{ backgroundColor: "rgba(255,255,255,0.07)" }}
                       activeStyle={{ backgroundColor: "rgba(255,255,255,0.16)" }}
-                      focusVisibleStyle={{ backgroundColor: "rgba(255,255,255,0.18)" }}
+                      focusVisibleStyle={{ outlineStyle: "solid", outlineWidth: 2, outlineColor: ON_GLASS, outlineOffset: -2 }}
                     >
                       <Text style={{ width: 16, fontSize: 15, color: ON_GLASS }}>{String(index() + 1)}</Text>
                       <Text
@@ -657,7 +657,7 @@ function App() {
                 borderRadius: 30,
                 backgroundColor: PLAIN,
               }}
-              focusVisibleStyle={{ borderColor: "#a3a8b2", outlineStyle: "solid", outlineWidth: 3, outlineColor: "rgba(100,110,130,0.14)" }}
+              focusVisibleStyle={{ outlineStyle: "solid", outlineWidth: 2, outlineColor: ON_GLASS, outlineOffset: -5 }}
             >
               <Text style={{ flex: 1, fontSize: 16, fontWeight: "600", color: ON_GLASS, numberOfLines: 1 }}>
                 {CHAPTERS[chapter()].title}
