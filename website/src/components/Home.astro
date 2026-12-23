@@ -116,16 +116,16 @@ const surfaces = [
         <header>
           <h3>{copy.compareHead}</h3>
           <ul class="h-key">
-            <li><i style="--c: var(--g-clear-m); --e: var(--g-clear-l)"></i>{copy.memoryBare}</li>
-            <li><i style="--c: var(--g-sky-m); --e: var(--g-sky-l)"></i>Rust</li>
-            <li><i style="--c: var(--g-lit-m); --e: var(--g-lit-l)"></i>TSX</li>
+            <li data-look="clear"><i style="--c: var(--g-clear-m); --e: var(--g-clear-l)"></i>{copy.memoryBare}</li>
+            <li data-look="sky"><i style="--c: var(--g-sky-m); --e: var(--g-sky-l)"></i>Rust</li>
+            <li data-look="lit"><i style="--c: var(--g-lit-m); --e: var(--g-lit-l)"></i>TSX</li>
           </ul>
         </header>
         <div class="h-rows num">
           {memory.map(([name, tsx, rust, bare]) => (
-            <div class="h-gau">
+            <div class="h-gau" data-mb={JSON.stringify({ ...(bare ? { clear: bare } : {}), sky: rust, lit: tsx })}>
               <svg viewBox="0 0 300 168" role="img" aria-label={`${name}: TSX ${tsx} MB, Rust ${rust} MB${bare ? `, ${copy.memoryBare} ${bare} MB` : ''}`} set:html={arc(tsx, rust, bare)} />
-              <h4>~{tsx} MB<small>{name}</small></h4>
+              <h4><span>~<b>{tsx}</b> MB</span><small>{name}<i></i></small></h4>
             </div>
           ))}
         </div>
@@ -199,4 +199,5 @@ const surfaces = [
 <script>
   import '../home/counter.js';
   import '../home/rim.js';
+  import '../home/memory.js';
 </script>

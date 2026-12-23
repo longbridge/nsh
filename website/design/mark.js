@@ -33,7 +33,7 @@ vec3 beyond(vec3 q,vec3 d){vec3 r=room(d);if(d.z<-.05){vec2 h=q.xy+d.xy*((-H-5.-
 // the arch: a hollow tube: outer radius 10, inner 6.9. Colour depth follows the length of glass each ray crosses.
 vec3 glass(vec2 p,float d,vec2 n,vec3 T,float a){float x=clamp(d+10.,0.,9.995),Ri=8.15;vec3 N=vec3(n*x/10.,sqrt(1.-x*x/100.));
  float xi=x/(1.+.34*smoothstep(4.,10.,x)*.35);float len=2.*(sqrt(100.-x*x)-sqrt(max(Ri*Ri-xi*xi,0.)));len=mix(len,7.5,smoothstep(8.9,10.,x)*.55);
- vec3 A=-log(clamp(mix(vec3(.84,.925,.945),T,a),.02,.999))*.132;float away=smoothstep(-.35,1.,-dot(n,K)*x/10.);vec2 fp=(p-vec2(64.,64.))/vec2(44.,46.);float far=smoothstep(-.15,1.15,dot(fp,vec2(.72,.62)));float shade=away*.62+far*.78;
+ vec3 A=-log(clamp(mix(vec3(.84,.925,.945),T,a),.02,.999))*.132;float away=smoothstep(-.35,1.,-dot(n,K)*x/10.);vec2 fp=(p-vec2(64.,64.))/vec2(44.,46.);float far=smoothstep(-.15,1.15,dot(fp,vec2(.10,.80)));float shade=away*.62+far*mix(.22,.78,day);
  vec3 c=wall(p-n*x*.5)*exp(-A*(max(len-2.5,0.)+3.2*smoothstep(8.,8.5,x)+2.5*smoothstep(8.4,6.6,x))*(1.+1.05*shade));
  // grazing rays leave sideways and pick up the dark flags; far side gathers light
  float side=dot(n,K);c*=1.-.07*smoothstep(7.4,9.8,x)*(.5+.5*side);c+=mix(vec3(1.),T,.55)*smoothstep(5.4,7.8,x)*smoothstep(8.4,7.7,x)*max(-side,0.)*.34*mix(.5,1.,a);
@@ -92,12 +92,12 @@ vec4 clear(vec2 p,float d,vec2 n,vec3 c){float x=clamp(d+10.,0.,10.),side=dot(n,
  float ta=smoothstep(.50,1.,side);OVER(W,smoothstep(.22,0.,abs(x-7.55)-(.05+.60*ta))*smoothstep(.40,.78,side)*.95)
  return vec4(a.rgb/max(a.a,.001),a.a);}
 // the approved arch, solid, graded for a dark ground: deeper and richer, the lamp's side kept bright
-vec3 solid(vec2 p,vec3 g){float lit=smoothstep(-.95,.95,dot((p-vec2(64.))/vec2(44.,46.),K));
+vec3 solid(vec2 p,vec3 g){float lit=smoothstep(-.95,.95,dot((p-vec2(64.))/vec2(44.,46.),vec2(-.12,-.80)));
  float hi=smoothstep(.55,.92,min(g.r,min(g.g,g.b)));vec3 c=pow(g,vec3(2.1,1.45,1.7));
- c*=mix(.70,1.06,lit);return clamp(mix(c,vec3(.95,1.,.90),hi*.92),0.,1.);}
+ c*=mix(.94,1.10,lit);return clamp(mix(c,vec3(.95,1.,.90),hi*.92),0.,1.);}
 // any colour as the same solid glass
-vec3 hued(vec2 p,vec3 g){float up=smoothstep(-.95,.95,dot((p-vec2(64.))/vec2(44.,46.),K));float hi=smoothstep(.62,.94,min(g.r,min(g.g,g.b)));
- vec3 c=pow(g,vec3(1.38))*mix(kind>5.5?.90:.78,1.,up);return clamp(mix(c,vec3(1.),hi*.92),0.,1.);}
+vec3 hued(vec2 p,vec3 g){float up=smoothstep(-.95,.95,dot((p-vec2(64.))/vec2(44.,46.),vec2(-.12,-.80)));float hi=smoothstep(.62,.94,min(g.r,min(g.g,g.b)));
+ vec3 c=pow(g,vec3(1.38))*mix(kind>5.5?.92:.88,1.,up);return clamp(mix(c,vec3(1.),hi*.92),0.,1.);}
 // clear glass with light inside one stretch of it. The glass itself never changes: the light is strongest in
 // the middle of the tube, thins out toward the wall and along the arch, and only touches the wall and its lines
 vec4 lantern(vec2 p,float d,vec2 n,float s){float x=clamp(d+10.,0.,10.),k=run(s),core=exp(-x*x/34.),wall=smoothstep(7.,8.4,x);

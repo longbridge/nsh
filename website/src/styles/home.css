@@ -455,7 +455,30 @@ html:not(.light) .home .h-lead {
   height: auto;
   overflow: visible;
 }
+.home .h-gau [data-look] {
+  transition: opacity 200ms;
+}
+.home .h-gau [data-look] > g {
+  transition: transform 380ms cubic-bezier(.3,1.6,.5,1), filter 200ms;
+}
+.home .h-gau .hit {
+  pointer-events: all;
+}
+.home .h-gau .on > g {
+  transform: translate(calc(var(--x) * 6px),calc(var(--y) * 6px));
+  filter: brightness(1.05) saturate(1.08);
+}
+.home .h-gau .off {
+  opacity: .28;
+}
+.home .h-key li {
+  transition: opacity 200ms;
+}
+.home .h-key .off {
+  opacity: .4;
+}
 .home .h-gau h4 {
+  pointer-events: none;
   align-self: end;
   display: grid;
   justify-items: center;
@@ -465,6 +488,20 @@ html:not(.light) .home .h-lead {
   line-height: 1;
   letter-spacing: -.03em;
   white-space: nowrap;
+}
+.home .h-gau h4 b {
+  font-weight: inherit;
+}
+.home .h-gau h4 i {
+  font-style: normal;
+  opacity: 0;
+  transition: opacity 160ms;
+}
+.home .h-gau:not(.named) h4 i {
+  position: absolute;
+}
+.home .h-gau.named h4 i {
+  opacity: 1;
 }
 .home .h-gau h4 small {
   font-size: 14px;
@@ -738,3 +775,7 @@ html:not(.light) .home .h-rim__shine {
 .home .h-mem > p { margin-top: 14px; }
 .home .h-close .h-go { margin: 0; justify-content: center; }
 html.light .home .on-dark, html:not(.light) .home .on-light { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .home .h-gau [data-look] > g { transition: none; }
+  .home .h-gau .on > g { transform: none; }
+}

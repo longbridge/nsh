@@ -137,18 +137,17 @@ The values below are the dark theme's.
 
 ## The mark
 
-The next version of the mark, where the design language starts.
-The site, the favicon and the brand page still wear the mark described under
-"Colour"; they change together, in one rollout. The files are in `design/`,
-which the build does not publish: open `design/index.html` in a browser to see
-the marks drawn by their source, `design/mark.js`.
+The mark, where the design language starts. The files to use are in
+`public/brand/`, shown on the brand page. Their source is in `design/`, which
+the build does not publish: open `design/index.html` in a browser to see the
+marks drawn by `design/mark.js`.
 
 - **Shape.** The logo's own silhouette, unchanged: one unbroken glass arch
   over a bead. In the logo the arch is never cut, coloured in parts or
   filled with objects.
 - **Light comes from the upper left**, everywhere. The left shoulder is the
-  brightest place, the right leg the deepest; highlights sit only at the
-  upper left, are gradients rather than flat white, and stop short of the
+  brightest place, and the colour deepens downward, alike in both legs: neither
+  side may look heavier. Highlights sit only at the upper left, are gradients rather than flat white, and stop short of the
   outline, which stays clean and closed.
 - **On light** (`design/nsh-mark-light.png`): a fresh green glass arch and a
   black glass bead. Pale green light falls through the arch onto the ground,
@@ -163,9 +162,9 @@ the marks drawn by their source, `design/mark.js`.
   become: an eye (a closed ring around a dark core) or a dent (a dark middle
   in the white bead, which should look raised).
 - **Small sizes and one colour.** Below about 24px glass turns to noise, so
-  `design/nsh-icon-light.svg`, `-dark.svg` and `-auto.svg` keep the shape,
-  one green gradient and a flat bead; `design/nsh-mono.svg` is the shape in
-  `currentColor`. These four are drafts.
+  `nsh-logo-on-light.svg` and `-on-dark.svg` draw the same glass in a few
+  plain layers. `nsh-logo-solid-black.svg` and `-white.svg` are the shape in
+  one flat ink.
 
 Two glass materials (`design/glass-materials.png`), for surfaces and
 illustrations, not for the logo. They are glass first: even all the way
