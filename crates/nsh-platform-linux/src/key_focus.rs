@@ -187,6 +187,11 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
             && view != root
             && !keeps_focus(&view)
         {
+            // A selection the focus is in goes with it: kept, it would show
+            // with no key to copy it, and take the focus back as its text
+            // changes.
+            crate::selectable_view::clear_in(surface, &view);
+            crate::text::clear_selection(&view);
             window.set_focus(None::<&gtk::Widget>);
         }
     }
@@ -1306,25 +1311,144 @@ mod tests {
     }
 
     /// A view focused for its selection (a selectable area, no stop) keeps
-    /// it as a view around is disabled, whose text stays selectable, and
-    /// gives it up as the pane hides.
+    /// both as a view around is disabled, whose text stays selectable, and
+    /// gives both up as the pane hides: its text changing while hidden does
+    /// not take the focus back. An area that is a stop too gives them up the
+    /// same way.
     #[test]
     fn a_disabled_pane_leaves_a_selection_its_focus() {
+        use nsh_core::{AttributedText, TextLayout};
+        let text = |s: &str| MountItem::Text {
+            id: 6,
+            text: std::sync::Arc::new(AttributedText {
+                text: s.into(),
+                ..Default::default()
+            }),
+            layout: TextLayout(std::sync::Arc::new(())),
+            content: frame(0.0, 0.0, 100.0, 30.0),
+        };
+        let gone = [2, 3, 4, 5, 6].map(|id| MountItem::Frame {
+            id,
+            frame: frame(0.0, 0.0, 0.0, 0.0),
+        });
+        for (stop, hide) in [
+            (false, vec![pane_style(true, 1.0)]),
+            (false, gone.to_vec()),
+            (true, vec![pane_style(true, 1.0)]),
+        ] {
+            run(move || {
+                let surface = surface();
+                pane(&surface);
+                let props = ViewProps {
+                    selectable_view: true,
+                    focusable: stop.then_some(true),
+                    ..Default::default()
+                };
+                batch(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 6,
+                            kind: ViewKind::Text,
+                        },
+                        MountItem::Insert {
+                            parent: 5,
+                            child: 6,
+                            before: None,
+                        },
+                        MountItem::ViewProps {
+                            id: 5,
+                            props: Box::new(props),
+                        },
+                        MountItem::Frame {
+                            id: 6,
+                            frame: frame(0.0, 0.0, 100.0, 30.0),
+                        },
+                        text("Selectable"),
+                    ],
+                );
+                let window = show(&surface);
+                let area = view(&surface, 5);
+                assert!(wait_until(|| area.is_mapped()));
+                let held = || {
+                    (
+                        area.is_focus(),
+                        crate::selectable_view::has_selection(&surface, &area),
+                    )
+                };
+                let select = MountItem::Command {
+                    id: 5,
+                    command: Command::SelectAll,
+                };
+                batch(&surface, &[select]);
+                let selected = held();
+                // A disabled stop has no focus to keep.
+                if !stop {
+                    batch(&surface, &[pane_disabled()]);
+                }
+                let disabled = held();
+                batch(&surface, &hide);
+                let hidden = held();
+                batch(&surface, &[text("Selectable text")]);
+                let changed = held();
+                window.destroy();
+                assert_eq!((selected, disabled), ((true, true), (true, true)));
+                assert_eq!(
+                    (hidden, changed),
+                    ((false, false), (false, false)),
+                    "stop: {stop}"
+                );
+            });
+        }
+    }
+
+    /// A selectable text's own selection goes with its focus as well.
+    #[test]
+    fn hiding_a_pane_ends_the_selection_of_a_text_inside() {
+        use nsh_core::{AttributedText, TextLayout};
         run(|| {
             let surface = surface();
             pane(&surface);
+            let mut content = AttributedText {
+                selectable: Some(true),
+                ..Default::default()
+            };
+            content.push("Selectable", nsh_core::ResolvedTextStyle::default());
+            batch(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 6,
+                        frame: frame(0.0, 0.0, 100.0, 30.0),
+                    },
+                    MountItem::Text {
+                        id: 6,
+                        text: std::sync::Arc::new(content),
+                        layout: TextLayout(std::sync::Arc::new(())),
+                        content: frame(0.0, 0.0, 100.0, 30.0),
+                    },
+                ],
+            );
             let window = show(&surface);
-            let area = view(&surface, 5);
-            assert!(wait_until(|| area.is_mapped()));
-            area.set_focusable(true);
-            area.grab_focus();
-            let focused = area.is_focus();
-            batch(&surface, &[pane_disabled()]);
-            let disabled = area.is_focus();
+            let text = view(&surface, 6);
+            assert!(wait_until(|| text.is_mapped()));
+            text.activate_action("selection.select-all", None)
+                .expect("the text's own action");
+            // It can take the focus only while it has a selection.
+            let selected = (text.is_focus(), text.is_focusable());
             batch(&surface, &[pane_style(true, 1.0)]);
-            let hidden = area.is_focus();
+            let hidden = (text.is_focus(), text.is_focusable());
             window.destroy();
-            assert_eq!((focused, disabled, hidden), (true, true, false));
+            assert_eq!((selected, hidden), ((true, true), (false, false)));
         });
     }
 
