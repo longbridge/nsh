@@ -1,8 +1,5 @@
 // Our own idea.
-import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type InputRef, mount, reduceMotion, safeArea, Scroll, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View } from "nsh";
-import { Button, Input, Radio, RadioGroup } from "nsh/base";
-import { focusRing, Icon } from "./palette";
-
+//
 // Making a label for a jar, a box or a charger. Each letter typed is pressed
 // into a strip of tape that comes out of the machine; pulled down, the strip
 // tears off and goes onto the thing below, round it if the thing is round.
@@ -12,6 +9,13 @@ import { focusRing, Icon } from "./palette";
 // it is stretched, as the real tape does. Typing moves one animated value, the
 // number of letters pressed; the finger moves two more. Nothing runs in JS
 // while the tape moves.
+//
+// What to take: `Tape` with TAPE and `DIES` turns a label into an embossed
+// strip, at any scale, flat or round something. `createStrip` and `StripView`
+// feed it, tear it off and let it fly.
+import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type InputRef, mount, reduceMotion, safeArea, Scroll, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View } from "nsh";
+import { Button, Input, Radio, RadioGroup } from "nsh/base";
+import { focusRing, Icon } from "./palette";
 
 // ---- Light and materials ---------------------------------------------------------
 

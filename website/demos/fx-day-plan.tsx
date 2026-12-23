@@ -1,6 +1,5 @@
-import { announce, Canvas, type CanvasRenderingContext2D, cleanup, computed, createAnimatedValue, effect, type GestureResponderEvent, type KeyEvent, mount, platform, reduceMotion, Scroll, type ScrollRef, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+// Our own idea.
+//
 // The stops of a day in a city, put in order by hand. While a stop is held over a
 // place in the list, the plan is already the one it would make there: the others
 // have made room, the walks between them, the hours beside them and the route on the
@@ -8,8 +7,14 @@ import { Button } from "nsh/base";
 // keeps it, Escape gives it up, Undo takes it back. The route follows the streets of
 // a small invented town, and the walks take as long as those streets are.
 //
-// `planDay` is the whole calculation. The list knows only an order and one position
-// per stop; nothing is measured while a stop moves.
+// The list knows only an order and one position per stop; nothing is measured
+// while a stop moves.
+//
+// What to take: `planDay` is the whole calculation, from an order to hours and
+// walks. `createOrder` keeps the order with its undo; `StopRow` and `StopList`
+// are the drag, by hand or by keys.
+import { announce, Canvas, type CanvasRenderingContext2D, cleanup, computed, createAnimatedValue, effect, type GestureResponderEvent, type KeyEvent, mount, platform, reduceMotion, Scroll, type ScrollRef, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 // ---------------------------------------------------------------------------
 // The town: corners, the streets through them, and the shortest way between two
@@ -121,7 +126,7 @@ const HOTEL = { at: "hotel" as Corner, leave: at(9) };
 const STOPS: Stop[] = [
   { id: "market", name: "Fish market", stay: 60, opens: at(7), shuts: at(13), at: "market" },
   { id: "tiles", name: "Museum of Painted Tiles", stay: 90, opens: at(10), shuts: at(17), at: "tiles" },
-  { id: "berta", name: "Lunch at Berta's", stay: 60, opens: at(11, 45), shuts: at(14, 30), at: "berta" },
+  { id: "berta", name: "Lunch on a terrace", stay: 60, opens: at(11, 45), shuts: at(14, 30), at: "berta" },
   { id: "tower", name: "Water tower", stay: 25, opens: at(9), shuts: at(15, 30), at: "tower" },
   { id: "garden", name: "Palm garden", stay: 70, opens: at(9), shuts: at(17), at: "garden" },
   { id: "lift", name: "Harbour lift", stay: 40, opens: at(10), shuts: at(19), at: "lift" },

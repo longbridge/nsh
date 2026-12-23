@@ -1,6 +1,5 @@
-import { announce, cleanup, computed, createAnimatedValue, Easing, effect, type JSX, type KeyEvent, mount, type PanEvent, reduceMotion, Scroll, type ScrollRef, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+// Our own idea.
+//
 // A day's notices on a phone, in piles by sender. A press opens a pile like a hand
 // of cards. What the finger moves is what goes: a closed pile as a whole, one card
 // of an open pile; to the left it is cleared, to the right it is put off until the
@@ -10,8 +9,10 @@ import { Button } from "nsh/base";
 // which takes no room. Where it would push something away (an open pile, a pile under
 // a finger, a sender without a pile) it waits, and a small button says so.
 //
-// `createNotices` holds what is where; `place` turns that into positions; the views
-// only go where they are told.
+// What to take: `createNotices` holds what is where, with its undo. `place`
+// turns that into positions, and `Card` is the one the finger throws.
+import { announce, cleanup, computed, createAnimatedValue, Easing, effect, type JSX, type KeyEvent, mount, type PanEvent, reduceMotion, Scroll, type ScrollRef, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 // ---------------------------------------------------------------------------
 // Notices
@@ -39,7 +40,7 @@ const TODAY: Omit<Notice, "id" | "where">[] = [
   { from: "club", title: "Water is off on Friday", text: "From 8:00 to noon. Fill your barrels tomorrow.", time: "11:12" },
   { from: "club", title: "Seed swap moved to the shed", text: "Same day, same time, less wind.", time: "10:20" },
   { from: "club", title: "Three bags of compost left", text: "By the gate, first come, first served.", time: "9:03" },
-  { from: "calendar", title: "Dentist tomorrow, 8:40", text: "Mill Street 12. Leave at 8:15.", time: "9:00" },
+  { from: "calendar", title: "Dentist tomorrow, 8:40", text: "Two stops by bus. Leave at 8:15.", time: "9:00" },
 ];
 /** What comes in while one looks, by the seconds it takes. */
 const LATER: [number, Omit<Notice, "id" | "where">][] = [
