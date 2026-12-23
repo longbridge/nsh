@@ -4473,6 +4473,172 @@ fn released_provider_first<P: Component>() {
     assert_eq!(ORPHAN_READS.with(|r| r.take()), Vec::<String>::new());
 }
 
+/// Its children are in a component of its view's ([`ChildrenPlacer`]).
+#[component]
+fn NestedPlacer(props: WithChildren) -> impl IntoElement {
+    view().child(view().child(children_placer().child(props.children)))
+}
+
+/// [`NestedPlacer`], but the component its children are in goes and comes
+/// back at each press.
+#[component]
+fn FoldingPlacer(props: WithChildren) -> impl IntoElement {
+    let folded = signal(false);
+    view()
+        .on_press(move |_: &()| folded.update(|f| *f = !*f))
+        .child(when(
+            move || !folded.get(),
+            move || children_placer().child(props.children),
+        ))
+}
+
+/// [`FoldingPlacer`] providing an accent to its children, which it keeps
+/// while they are folded.
+#[component]
+fn FoldingTheming(props: WithChildren) -> impl IntoElement {
+    let folded = signal(false);
+    provide_context(signal(Accent(0)));
+    view()
+        .on_press(move |_: &()| folded.update(|f| *f = !*f))
+        .child(when(
+            move || !folded.get(),
+            move || children_placer().child(props.children),
+        ))
+}
+
+/// Its view's root is the component its children are in, twice.
+#[component]
+fn RootedPlacer(props: WithChildren) -> impl IntoElement {
+    rooted_once().child(props.children)
+}
+
+#[component]
+fn RootedOnce(props: WithChildren) -> impl IntoElement {
+    children_placer().child(props.children)
+}
+
+/// `<P><view><Swatch/></view></P>` as nodes 2, 4 and 6, shown.
+fn placed_swatch<P: Component>() -> Core<FakeEngine> {
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry.register::<P>().register::<AccentSwatch>();
+    c.set_components(registry);
+    let mut ops = component_at::<P>(2);
+    ops.push(Op::Create {
+        id: 4,
+        tag: Tag::View,
+    });
+    ops.extend(component_at::<AccentSwatch>(6));
+    ops.extend([insert(4, 6), insert(2, 4), insert(ROOT_ID, 2)]);
+    apply(&mut c, ops);
+    assert_eq!(texts(&c.commit().unwrap()), ["accent 0 clicks 0"]);
+    c
+}
+
+fn component_at<C: Component>(id: NodeId) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::View },
+        Op::SetProp {
+            id,
+            prop: Prop::Component(std::any::type_name::<C>().into()),
+        },
+    ]
+}
+
+fn insert(parent: NodeId, child: NodeId) -> Op {
+    Op::Insert {
+        parent,
+        child,
+        before: None,
+    }
+}
+
+/// Swatch 6 takes a press and shows it.
+fn swatch_answers(c: &mut Core<FakeEngine>, clicks: u32, what: &str) {
+    assert!(
+        c.component_event(6, EventKind::Press, &EventPayload::None),
+        "{what}"
+    );
+    assert_eq!(
+        texts(&c.commit().unwrap()),
+        [format!("accent 0 clicks {clicks}")],
+        "{what}"
+    );
+}
+
+/// JS makes a component again around content it keeps
+/// (`{bar(height(), content)}` when the height changes): the components in
+/// the content, moved into the new one, go on when the old one is released
+/// (#7518). They read nothing of it.
+#[test]
+fn components_js_moves_to_another_component_outlive_the_first() {
+    fn moved<P: Component>() {
+        let what = std::any::type_name::<P>();
+        let mut c = placed_swatch::<P>();
+        let mut ops = component_at::<P>(8);
+        ops.extend([
+            insert(8, 4),
+            insert(ROOT_ID, 8),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            Op::Release { id: 2 },
+        ]);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        swatch_answers(&mut c, 1, what);
+    }
+    moved::<ChildrenPlacer>();
+    moved::<NestedPlacer>();
+    moved::<RootedPlacer>();
+}
+
+/// [`components_js_moves_to_another_component_outlive_the_first`] where the
+/// first is long gone when JS places the content again.
+#[test]
+fn components_js_places_again_after_theirs_went_go_on() {
+    fn again<P: Component>() {
+        let what = std::any::type_name::<P>();
+        let mut c = placed_swatch::<P>();
+        apply(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: ROOT_ID,
+                    child: 2,
+                },
+                Op::Release { id: 2 },
+            ],
+        );
+        c.commit().unwrap();
+        let mut ops = component_at::<P>(8);
+        ops.extend([insert(8, 4), insert(ROOT_ID, 8)]);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        swatch_answers(&mut c, 1, what);
+    }
+    again::<ChildrenPlacer>();
+    again::<NestedPlacer>();
+    again::<RootedPlacer>();
+}
+
+/// A view that takes away the component its children are in and makes it
+/// again shows the same children, which go on.
+#[test]
+fn components_js_placed_go_on_in_a_component_made_again() {
+    fn folded<P: Component>() {
+        let mut c = placed_swatch::<P>();
+        for _ in 0..2 {
+            assert!(c.component_event(2, EventKind::Press, &EventPayload::None));
+            c.commit().unwrap();
+        }
+        swatch_answers(&mut c, 1, std::any::type_name::<P>());
+    }
+    folded::<FoldingPlacer>();
+    folded::<FoldingTheming>();
+}
+
 /// A sheet that follows drags natively and springs back when let go.
 #[component]
 fn Sheet(_props: FormProps) -> impl IntoElement {
