@@ -130,8 +130,9 @@ Things that were found the hard way. Read the section of the area you change bef
   Such boxes nest (a thread of replies, each `maxWidth: "90%"`), and each lays out what is in it at a width of its own, so the layouts
   would multiply with the depth (`nested_boxes_with_percentages_do_not_multiply_layouts`). A box with `WIDTHS_IN` (3) more of them
   inside each other in it takes the one pass, and can be too short as above. The number is read off the tree below the box, and stops at
-  boxes that can be a relayout boundary, as a change in there does not clear the caches above it
-  (`boxes_in_a_fixed_box_do_not_count_as_nested`).
+  boxes of a fixed size, as a change in there does not clear the caches above it
+  (`boxes_in_a_fixed_box_do_not_count_as_nested`). It goes on through `flex: 1`: that is a relayout boundary only in a parent of a
+  definite size.
 - **`MountItem::Insert` positions by sibling (`before`), not by index**: platforms insert their own subviews into containers
   (`UIRefreshControl` at the bottom, scroll indicators), which would shift indices.
 - **Platforms clamp scroll offsets to the content**: UIKit clamps `contentOffset` when `contentSize` shrinks, Android's

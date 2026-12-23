@@ -1908,13 +1908,14 @@ fn an_image_with_a_percentage_is_not_answered_from_the_other_pass() {
 #[test]
 fn nested_boxes_with_percentages_do_not_multiply_layouts() {
     let (number, text) = (StyleValue::Number, StyleValue::Str);
-    // With `line` in each box, or an image.
-    let layouts = |depth: u32, padding: f32, line: Option<&str>| {
+    // With `line` in each box, or an image, and a box styled `between`
+    // around it.
+    let layouts = |depth: u32, padding: f32, line: Option<&str>, between: &[_]| {
         let mut c = core();
         let mut ops = Vec::new();
         for level in 0..=depth {
-            let id = 2 + level * 3;
-            let parent = if level == 0 { ROOT_ID } else { id - 3 };
+            let id = 2 + level * 4;
+            let parent = if level == 0 { ROOT_ID } else { id - 4 };
             let style = if level == 0 {
                 vec![("width", number(300.0))]
             } else {
@@ -1933,6 +1934,15 @@ fn nested_boxes_with_percentages_do_not_multiply_layouts() {
                 },
             ]);
             let mut inserts = vec![(id, id + 1), (parent, id)];
+            if level > 0 && !between.is_empty() {
+                ops.push(Op::Create {
+                    id: id + 3,
+                    tag: Tag::View,
+                });
+                ops.push(style_op(id + 3, between));
+                inserts[1] = (id + 3, id);
+                inserts.push((parent, id + 3));
+            }
             if let Some(line) = line {
                 ops.push(Op::CreateText {
                     id: id + 2,
@@ -1962,19 +1972,27 @@ fn nested_boxes_with_percentages_do_not_multiply_layouts() {
         c.commit().unwrap();
         c.layout.computed
     };
-    // With the percentages left unresolved, as before the pass that works
-    // them out: 294, 1,085, 2,316, 356, 2,906 and 1,214.
     let short = Some("hello");
     let long = Some("a reply that is long enough to wrap to more than one line");
-    for (depth, padding, line, most) in [
-        (8, 0.0, short, 400),
-        (16, 0.0, short, 1300),
-        (16, 4.0, short, 2800),
-        (8, 0.0, long, 550),
-        (16, 0.0, long, 4700),
-        (16, 4.0, None, 1900),
+    // A relayout boundary in a parent of a definite size only, which none of
+    // these is: what is in it counts.
+    let flexed = [
+        ("flex", number(1.0)),
+        ("overflow", text("hidden")),
+        ("maxWidth", text("90%")),
+    ];
+    // With the percentages left unresolved, as before the pass that works
+    // them out: 294, 1,085, 2,316, 356, 2,906, 1,214 and 4,558.
+    for (depth, padding, line, between, most) in [
+        (8, 0.0, short, &[][..], 400),
+        (16, 0.0, short, &[], 1300),
+        (16, 4.0, short, &[], 2800),
+        (8, 0.0, long, &[], 550),
+        (16, 0.0, long, &[], 4700),
+        (16, 4.0, None, &[], 1900),
+        (12, 0.0, short, &flexed, 5500),
     ] {
-        let layouts = layouts(depth, padding, line);
+        let layouts = layouts(depth, padding, line, between);
         assert!(
             layouts <= most,
             "{depth} deep, padding {padding}, {line:?}: {layouts} layouts"

@@ -2052,9 +2052,11 @@ where
     }
 
     /// How many boxes with items that read their width are inside each other
-    /// under `node`, up to [`WIDTHS_IN`]. Those in a node that can be a
-    /// relayout boundary do not count: a change in there leaves the caches
-    /// above it, and so this count.
+    /// under `node`, up to [`WIDTHS_IN`]. Those in a node of a fixed size do
+    /// not count: it is a relayout boundary, so a change in there leaves the
+    /// caches above it, and so this count. A node that is a boundary only in
+    /// a parent of a definite size (`flex: 1`) counts: `node` is sized by its
+    /// content where this is asked.
     fn widths_under(&self, node: NodeId) -> u8 {
         let n = self.node(node);
         if let Some(found) = n.cache.widths_under.get() {
@@ -2064,7 +2066,7 @@ where
         for child in self.child_ids(node) {
             let style = &self.node(child).style;
             let boundary =
-                n.style.display == Display::Flex && is_definite_in_flex(style, &n.style, true);
+                n.style.display == Display::Flex && is_definite_in_flex(style, &n.style, false);
             if !boundary && !style.position.is_out_of_flow() {
                 let reads = self.items_read_width(child).0;
                 widths = widths.max(self.widths_under(child) + reads as u8);
