@@ -6552,6 +6552,34 @@ mod tests {
         );
     }
 
+    /// GDI has the family of a variable font under the name Windows derives,
+    /// not the one in the file.
+    #[test]
+    fn a_registered_variable_font_renders_in_an_input() {
+        use nsh_core::TextEngine;
+
+        crate::text::DWriteTextEngine::default()
+            .register_font(include_bytes!(
+                "../tests/fonts/InterVariable-Stat-Subset.ttf"
+            ))
+            .expect("register the font");
+        let surface = Surface::new(Default::default());
+        let (_, input, _) = make_input_with_family(&surface, 204, "NSH Test Variable", "HHHH");
+        assert!(input.use_gdi.get());
+        assert_eq!(format_family(&input), "NSH Test Variable");
+        assert_eq!(face_name(&input), "NSH Test Variable Text");
+        let (_, missing, _) = make_input_with_family(&surface, 205, "NSH Test Variable", "HHHH");
+        missing.with_editor(|e| {
+            e.update(
+                |p| copy_face_name(&mut p.char_format.Base.szFaceName, "UnregFont"),
+                TXTBIT_CHARFORMATCHANGE,
+            );
+        });
+        let (pixels, ink) = render_input(&input);
+        assert!(ink.is_some(), "the input drew no ink");
+        assert_ne!(pixels, render_input(&missing).0, "GDI lacks the font");
+    }
+
     #[test]
     fn registered_font_resolves_and_renders_after_input_creation() {
         use nsh_core::TextEngine;
