@@ -1204,9 +1204,11 @@ fn wheel_event(
 /// The edit menu of selectable text or a selectable view `target` (Copy,
 /// Select All, GTK's own labels), at `(x, y)` (root coordinates). Its
 /// items run the `clipboard.copy` / `selection.select-all` actions the
-/// target installs.
+/// target installs. A selectable view's `contextMenu` replaces the edit
+/// menu entirely with the app's items, and an empty list opens nothing.
 fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
-    if target.state().props.hide_selection_menu {
+    let context = target.state().props.context_menu.clone();
+    if context.as_ref().is_some_and(|items| items.is_empty()) {
         return true;
     }
     let selected = if target.state().props.selectable_view {
@@ -1217,13 +1219,17 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
     let p = event_root(surface)
         .compute_point(target, &graphene::Point::new(x, y))
         .unwrap_or_else(|| graphene::Point::new(x, y));
-    let model = edit_menu_model(selected);
-    let app = app_menu(surface, target);
-    if let Some((section, _)) = &app {
-        model.append_section(None, section);
-    }
+    let (model, actions) = match context {
+        Some(items) => {
+            let Some((menu, actions)) = app_menu(surface, &items) else {
+                return true;
+            };
+            (menu, Some(actions))
+        }
+        None => (edit_menu_model(selected), None),
+    };
     let popover = gtk::PopoverMenu::from_model(Some(&model));
-    if let Some((_, actions)) = &app {
+    if let Some(actions) = &actions {
         popover.insert_action_group("selection-menu", Some(actions));
     }
     popover.set_parent(target);
@@ -1240,16 +1246,15 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
     true
 }
 
-/// The app's items of a selectable view's menu (`selectionMenu`): a
+/// The app's items of a selectable view's context menu (`contextMenu`): a
 /// section of them and the `selection-menu` actions they run, each
 /// reporting its item's id as the root's `Menu` event. `None` without
 /// items (selectable text alone has none).
 fn app_menu(
     surface: &Rc<Surface>,
-    target: &NshView,
+    items: &[nsh_core::desktop::MenuItem],
 ) -> Option<(gio::Menu, gio::SimpleActionGroup)> {
     use nsh_core::desktop::MenuItem;
-    let items = target.state().props.selection_menu.clone();
     if items.is_empty() {
         return None;
     }

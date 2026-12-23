@@ -1691,11 +1691,11 @@ fn decode(
         .collect()
 }
 
-/// Decodes the items of a selectable view's selection menu
-/// ([`super::Element::selection_menu`]), keeping their handlers under a
+/// Decodes the items of a selectable view's context menu
+/// ([`super::Element::context_menu`]), keeping their handlers under a
 /// generation that a cleanup drops when the binding is replaced or the
 /// owner goes. Shown on every OS, not the desktops alone.
-pub(crate) fn register_selection_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
+pub(crate) fn register_context_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
     let menus = super::view_menus();
     let owner = Owner::current();
     let mut handlers = Vec::new();

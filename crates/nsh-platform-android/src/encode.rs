@@ -1219,11 +1219,15 @@ fn audio_command(e: &mut Encoded, command: AudioCommand) {
 
 /// The event kind with index `index` (`EventKind as u8`, the order of the
 /// constants in `Native.java`).
-/// `selectionMenu` (Mounter.java `selectionMenu`): the count, then per
-/// item its id (-1 a separator), whether it is enabled, its label and its
-/// icon's URI (-1: none).
-fn selection_menu(e: &mut Encoded, items: &[nsh_core::desktop::MenuItem]) {
+/// `contextMenu` (Mounter.java `contextMenu`): `-1` when unset (the system's
+/// menu), else the item count followed by each item's id (-1 a separator),
+/// enabled flag, label and icon's URI (-1: none).
+fn context_menu(e: &mut Encoded, menu: Option<&[nsh_core::desktop::MenuItem]>) {
     use nsh_core::desktop::MenuItem;
+    let Some(items) = menu else {
+        e.int(-1);
+        return;
+    };
     let items: Vec<_> = items
         .iter()
         .filter(|item| !matches!(item, MenuItem::Submenu { .. }))
@@ -1856,10 +1860,9 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // shows (-1 none): `SelectableView.java` hands both back.
     e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
     e.int(p.document_line.map_or(-1, |line| line as i32));
-    selection_menu(e, &p.selection_menu);
-    // Whether the selection menu (floating ActionMode) is hidden
-    // (`selectionMenu={false}`).
-    e.bool(p.hide_selection_menu);
+    // `contextMenu` (`encode.rs` `context_menu`): -1 unset, else the count
+    // and each item; a separate empty list (count 0) is a menu with no items.
+    context_menu(e, p.context_menu.as_deref());
     key_capture(e, &p.key_capture);
     // `focusable` (Mounter.java `focusProps`): -1 unset, 0 false, 1 true.
     e.int(match p.focusable {
@@ -2874,10 +2877,13 @@ mod tests {
     }
 
     #[test]
-    fn view_props_encode_whether_the_selection_menu_is_hidden() {
-        for (hidden, expected) in [(false, 0), (true, 1)] {
+    fn view_props_encode_the_context_menu_override() {
+        for (menu, expected) in [
+            (None::<Vec<nsh_core::desktop::MenuItem>>, -1),
+            (Some(Vec::new()), 0),
+        ] {
             let props = ViewProps {
-                hide_selection_menu: hidden,
+                context_menu: menu.map(Into::into),
                 ..ViewProps::default()
             };
             let mut encoded = Encoded::default();
@@ -2889,8 +2895,9 @@ mod tests {
                 .iter()
                 .map(|chunk| i32::from_le_bytes(*chunk))
                 .collect();
-            // The tail `Mounter.java` reads: hide system menu, key capture
-            // mode (none), `focusable`, `key_parent`, `sheet_scroll_handoff`.
+            // The tail `Mounter.java` reads: context menu marker/count, key
+            // capture mode (none), `focusable`, `key_parent`,
+            // `sheet_scroll_handoff`.
             assert_eq!(ints[ints.len() - 5], expected);
         }
     }

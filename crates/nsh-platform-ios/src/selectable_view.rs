@@ -768,8 +768,8 @@ define_class!(
                 .unwrap_or(CGRect::new(CGPoint::ZERO, CGSize::ZERO))
         }
 
-        /// `UIEditMenuInteractionDelegate`: the system's actions, then the
-        /// area's own (`selectionMenu`).
+        /// `UIEditMenuInteractionDelegate`: the system's actions when
+        /// `contextMenu` is unset, else only the area's menu.
         #[unsafe(method_id(editMenuInteraction:menuForConfiguration:suggestedActions:))]
         fn edit_menu_for_configuration(
             &self,
@@ -1621,19 +1621,24 @@ impl AreaResponder {
         })
     }
 
-    /// The edit menu: the system's `suggested` actions, then the area's
-    /// items (`selectionMenu`), each group between separators an inline
-    /// section; a chosen item reports its id as the root's `Menu` event.
+    /// The edit menu: the system's `suggested` actions when `contextMenu` is
+    /// unset; when set, only the area's items, each group between separators
+    /// an inline section. A chosen item reports its id as the root's `Menu`
+    /// event.
     fn menu_with(&self, suggested: &NSArray<UIMenuElement>) -> Retained<UIMenu> {
         use nsh_core::desktop::MenuItem;
         use objc2_ui_kit::{UIAction, UIMenuElementAttributes, UIMenuOptions};
 
         let mtm = self.mtm();
-        let items = self
-            .superview()
-            .and_then(|area| area.downcast_ref::<NshView>().map(NshView::selection_menu))
-            .unwrap_or_default();
-        let mut children: Vec<Retained<UIMenuElement>> = suggested.to_vec();
+        let context = self.superview().and_then(|area| {
+            area.downcast_ref::<NshView>()
+                .and_then(NshView::context_menu)
+        });
+        let mut children: Vec<Retained<UIMenuElement>> = if context.is_some() {
+            Vec::new()
+        } else {
+            suggested.to_vec()
+        };
         let mut group: Vec<Retained<UIMenuElement>> = Vec::new();
         let flush = |group: &mut Vec<Retained<UIMenuElement>>,
                      children: &mut Vec<Retained<UIMenuElement>>| {
@@ -1651,43 +1656,45 @@ impl AreaResponder {
             children.push(Retained::into_super(section));
             group.clear();
         };
-        for item in items.iter() {
-            match item {
-                MenuItem::Action(action) => {
-                    let (id, control) = (action.id, self.ivars().control.borrow().clone());
-                    let handler = RcBlock::new(move |_: NonNull<UIAction>| {
-                        if let Some(control) = control.as_ref().filter(|_| id != 0) {
-                            control.dispatch_event(
-                                nsh_core::ROOT_ID,
-                                EventKind::Menu,
-                                EventPayload::Map(vec![(
-                                    "id",
-                                    PayloadValue::Number(f64::from(id)),
-                                )]),
-                            );
+        if let Some(items) = context {
+            for item in items.iter() {
+                match item {
+                    MenuItem::Action(action) => {
+                        let (id, control) = (action.id, self.ivars().control.borrow().clone());
+                        let handler = RcBlock::new(move |_: NonNull<UIAction>| {
+                            if let Some(control) = control.as_ref().filter(|_| id != 0) {
+                                control.dispatch_event(
+                                    nsh_core::ROOT_ID,
+                                    EventKind::Menu,
+                                    EventPayload::Map(vec![(
+                                        "id",
+                                        PayloadValue::Number(f64::from(id)),
+                                    )]),
+                                );
+                            }
+                        });
+                        let image = action.symbol.as_deref().and_then(|name| {
+                            objc2_ui_kit::UIImage::systemImageNamed(&NSString::from_str(name))
+                        });
+                        // SAFETY: UIKit copies the handler; the block stays while
+                        // the action does.
+                        let element = unsafe {
+                            UIAction::actionWithTitle_image_identifier_handler(
+                                &NSString::from_str(&action.label),
+                                image.as_deref(),
+                                None,
+                                (&*handler as *const block2::DynBlock<_>).cast_mut(),
+                                mtm,
+                            )
+                        };
+                        if !action.enabled {
+                            element.setAttributes(UIMenuElementAttributes::Disabled);
                         }
-                    });
-                    let image = action.symbol.as_deref().and_then(|name| {
-                        objc2_ui_kit::UIImage::systemImageNamed(&NSString::from_str(name))
-                    });
-                    // SAFETY: UIKit copies the handler; the block stays while
-                    // the action does.
-                    let element = unsafe {
-                        UIAction::actionWithTitle_image_identifier_handler(
-                            &NSString::from_str(&action.label),
-                            image.as_deref(),
-                            None,
-                            (&*handler as *const block2::DynBlock<_>).cast_mut(),
-                            mtm,
-                        )
-                    };
-                    if !action.enabled {
-                        element.setAttributes(UIMenuElementAttributes::Disabled);
+                        group.push(Retained::into_super(element));
                     }
-                    group.push(Retained::into_super(element));
+                    MenuItem::Separator => flush(&mut group, &mut children),
+                    MenuItem::Submenu { .. } => {}
                 }
-                MenuItem::Separator => flush(&mut group, &mut children),
-                MenuItem::Submenu { .. } => {}
             }
         }
         flush(&mut group, &mut children);
@@ -1721,10 +1728,11 @@ impl AreaResponder {
         if !self.ivars().touch.get() {
             return;
         }
-        if self.superview().is_some_and(|area| {
+        let context = self.superview().and_then(|area| {
             area.downcast_ref::<NshView>()
-                .is_some_and(NshView::hides_selection_menu)
-        }) {
+                .and_then(NshView::context_menu)
+        });
+        if context.as_ref().is_some_and(|items| items.is_empty()) {
             self.hide_menu();
             return;
         }
@@ -1749,6 +1757,11 @@ impl AreaResponder {
                 }
             }
             _ => {
+                // iOS 15's `UIMenuController` cannot show the app's items.
+                if context.is_some() {
+                    self.hide_menu();
+                    return;
+                }
                 objc2_ui_kit::UIMenuController::sharedMenuController(self.mtm())
                     .showMenuFromView_rect(self, rect);
             }

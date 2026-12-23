@@ -2099,7 +2099,7 @@ mount(() => <View style={{ flex: 1 }}>
     next(&rx, |b| log_of(b).as_deref() == Some("log 02"));
 }
 
-const SELECTION_MENU: &str = r##"import { mount, signal, Text, View } from "nsh";
+const CONTEXT_MENU: &str = r##"import { mount, signal, Text, View } from "nsh";
 
 const log = signal<string[]>([]);
 const label = signal("Highlight");
@@ -2109,7 +2109,7 @@ mount(() => (
     <Text>{`log ${log().join(",")}`}</Text>
     <View
       selectable
-      selectionMenu={[
+      contextMenu={[
         { label: label(), onSelect: () => { log.update((l) => [...l, label()]); label.set("Unhighlight"); } },
         { type: "separator" },
         { label: "Define", disabled: true },
@@ -2121,20 +2121,20 @@ mount(() => (
 ));
 "##;
 
-/// The items of a selectable view's `selectionMenu` reach its view props;
-/// a chosen item's `onSelect` runs when the platform reports its id as the
+/// The items of a selectable view's `contextMenu` reach its view props; a
+/// chosen item's `onSelect` runs when the platform reports its id as the
 /// root's `Menu` event, and items set again get new ids (stale ones do
 /// nothing).
 #[test]
-fn selection_menu_items_run_when_chosen() {
+fn context_menu_items_run_when_chosen() {
     use nsh_core::desktop::MenuItem;
 
-    let (engine, rx) = start_app(SELECTION_MENU);
+    let (engine, rx) = start_app(CONTEXT_MENU);
     let control = engine.control();
     let menu_of = |batch: &MountBatch| {
         batch.items.iter().rev().find_map(|i| match i {
             MountItem::ViewProps { props, .. } if props.selectable_view => {
-                Some(props.selection_menu.clone())
+                props.context_menu.clone()
             }
             _ => None,
         })
@@ -2184,30 +2184,34 @@ fn selection_menu_items_run_when_chosen() {
     });
 }
 
-const SELECTION_MENU_HIDDEN: &str = r##"import { mount, Text, View } from "nsh";
+const CONTEXT_MENU_EMPTY: &str = r##"import { mount, Text, View } from "nsh";
 
 mount(() => (
-  <View selectable selectionMenu={false}>
+  <View selectable contextMenu={[]}>
     <Text>Some words</Text>
   </View>
 ));
 "##;
 
-/// `selectionMenu={false}` reaches the selectable view's props as
-/// `hide_selection_menu`, leaving it unset otherwise.
+/// `contextMenu={[]}` reaches the selectable view's props as an empty
+/// menu, distinct from unset (`None`), so the app's empty menu replaces the
+/// system's.
 #[test]
-fn selection_menu_false_hides_the_menu() {
-    let (_engine, rx) = start_app(SELECTION_MENU_HIDDEN);
-    let hidden_of = |batch: &MountBatch| {
+fn context_menu_empty_replaces_the_system_menu() {
+    let (_engine, rx) = start_app(CONTEXT_MENU_EMPTY);
+    let menu_of = |batch: &MountBatch| {
         batch.items.iter().rev().find_map(|i| match i {
             MountItem::ViewProps { props, .. } if props.selectable_view => {
-                Some(props.hide_selection_menu)
+                Some(props.context_menu.clone())
             }
             _ => None,
         })
     };
-    let first = next(&rx, |b| hidden_of(b).is_some());
-    assert_eq!(hidden_of(&first), Some(true));
+    let first = next(&rx, |b| menu_of(b).is_some());
+    let menu = menu_of(&first)
+        .expect("the selectable view's props")
+        .expect("its context menu");
+    assert!(menu.is_empty());
 }
 
 const PAGE_HEADER: &str = r#"import { mount, Text, View } from "nsh";

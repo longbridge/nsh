@@ -83,11 +83,9 @@ final class SelectableView implements SelectionHandle.Owner {
     /** A dragged handle passed the other: each marks the other end until the finger lifts. */
     private boolean swapped;
     android.view.ActionMode mode;
-    /** Whether the floating toolbar shows ({@code selectionMenu} is not false). */
-    private boolean selectionMenu = true;
-    /** The app's items of the menu (`selectionMenu`), after the system's. */
-    MenuEntry[] menu = new MenuEntry[0];
-    /** The loaded icons of {@link #menu}, by URI. */
+    /** The app's menu replacing the system's ({@code contextMenu}), null when unset. */
+    private MenuEntry[] appMenu;
+    /** The loaded icons of {@link #appMenu}, by URI. */
     private final java.util.HashMap<String, Images.Image> icons = new java.util.HashMap<>();
     /** Every line the view shows, when it mounts only those in view ({@code encode.rs}'s token), 0 none. */
     private int document;
@@ -139,13 +137,27 @@ final class SelectableView implements SelectionHandle.Owner {
     }
 
     /**
-     * Shows or hides the floating toolbar (`selectionMenu`). Showing it
-     * again after hiding opens the toolbar on the next selection change.
+     * Sets the app's menu replacing the system's ({@code contextMenu}); null
+     * restores the system's menu. An empty menu hides the toolbar. An open
+     * toolbar is rebuilt for the new menu, keeping the selection.
      */
-    void setSelectionMenu(boolean show) {
-        if (selectionMenu == show) return;
-        selectionMenu = show;
-        if (!show) hideToolbar();
+    void setContextMenu(MenuEntry[] menu) {
+        if (sameMenu(appMenu, menu)) return;
+        appMenu = menu;
+        if (mode != null) {
+            hideToolbar();
+            showToolbar();
+        }
+    }
+
+    private static boolean sameMenu(MenuEntry[] a, MenuEntry[] b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) {
+            if (a[i].id != b[i].id || a[i].enabled != b[i].enabled
+                    || !a[i].label.equals(b[i].label)) return false;
+        }
+        return true;
     }
 
     /** Closes the system's floating toolbar without clearing the selection. */
@@ -818,19 +830,15 @@ final class SelectableView implements SelectionHandle.Owner {
     }
 
     /**
-     * The app's items (`selectionMenu`) after the system's, in their order,
-     * and before other apps' text actions (Translate and the like): they act
-     * on this app's content, as TextView's own items come before those. The
-     * floating toolbar shows the first items that fit and the rest under its
-     * overflow, so an app's item behind every installed app's action was out
-     * of sight. A separator starts a new group. An item there already whose
+     * The app's items ({@code contextMenu}) replacing the system's, in their
+     * order. A separator starts a new group. An item there already whose
      * icon has loaded since is replaced: the toolbar measures its items again
      * only for another item, not for one that changed.
      */
     private void addAppItems(android.view.Menu m) {
         int group = 1;
-        for (int i = 0; i < menu.length; i++) {
-            MenuEntry entry = menu[i];
+        for (int i = 0; i < appMenu.length; i++) {
+            MenuEntry entry = appMenu[i];
             if (entry.id == -1) {
                 group++;
                 continue;
@@ -856,7 +864,8 @@ final class SelectableView implements SelectionHandle.Owner {
      * (ColorOS's shows every item's in the overflow and leaves a gap for an item without one).
      */
     private void loadIcons() {
-        for (MenuEntry entry : menu) {
+        if (appMenu == null) return;
+        for (MenuEntry entry : appMenu) {
             String uri = entry.icon;
             if (uri == null || icons.containsKey(uri)) continue;
             Images.Image image = mounter.images.request(uri, Math.round(ICON * mounter.density), 0, (loaded, error) -> {
@@ -892,7 +901,7 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private void showToolbar() {
         if (handle == 0 || empty()) return;
-        if (!selectionMenu) {
+        if (appMenu != null && appMenu.length == 0) {
             hideToolbar();
             return;
         }
@@ -905,6 +914,12 @@ final class SelectableView implements SelectionHandle.Owner {
         mode = view.startActionMode(new android.view.ActionMode.Callback2() {
             @Override
             public boolean onCreateActionMode(android.view.ActionMode m, android.view.Menu menu) {
+                if (appMenu != null) {
+                    // `contextMenu`: the app's items replace the system's
+                    // entirely; nothing automatic is merged in.
+                    addAppItems(menu);
+                    return menu.size() > 0;
+                }
                 menu.add(android.view.Menu.NONE, android.R.id.copy, 0, android.R.string.copy)
                         .setAlphabeticShortcut('c');
                 menu.add(android.view.Menu.NONE, android.R.id.selectAll, 1, android.R.string.selectAll)
@@ -914,13 +929,13 @@ final class SelectableView implements SelectionHandle.Owner {
                 int share = system.getIdentifier("share", "string", "android");
                 if (share != 0) menu.add(android.view.Menu.NONE, android.R.id.shareText, 2, system.getString(share));
                 addTextActions(menu);
-                addAppItems(menu);
                 return true;
             }
 
             @Override
             public boolean onPrepareActionMode(android.view.ActionMode m, android.view.Menu menu) {
-                menu.findItem(android.R.id.selectAll).setVisible(!selectsAll(bounds()));
+                android.view.MenuItem selectAll = menu.findItem(android.R.id.selectAll);
+                if (selectAll != null) selectAll.setVisible(!selectsAll(bounds()));
                 return true;
             }
 
@@ -928,8 +943,9 @@ final class SelectableView implements SelectionHandle.Owner {
             public boolean onActionItemClicked(android.view.ActionMode m, android.view.MenuItem item) {
                 if (handle == 0) return false;
                 int itemId = item.getItemId();
-                if (itemId >= APP_ITEM && itemId - APP_ITEM < menu.length) {
-                    int chosen = menu[itemId - APP_ITEM].id;
+                int menuLength = appMenu == null ? 0 : appMenu.length;
+                if (itemId >= APP_ITEM && itemId - APP_ITEM < menuLength) {
+                    int chosen = appMenu[itemId - APP_ITEM].id;
                     // The root's `Menu` event, as a menu's item.
                     if (chosen > 0 || chosen < -1) {
                         mounter.eventMap(1, Native.MENU, new String[] {"id"},

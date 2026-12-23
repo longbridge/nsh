@@ -4235,12 +4235,12 @@ fn trailing_header_item_handlers_run_on_menu_and_drop_when_replaced() {
     assert_eq!(SELECTS.with(|c| c.get()), 2);
 }
 
-/// A selectable view's `selection_menu` reaches its view props as plain
+/// A selectable view's `context_menu` reaches its view props as plain
 /// items and separators (roles, submenus and shortcuts left out), and a
 /// chosen item's `on_select` runs when the platform reports its id as
 /// the root's `Menu` event.
 #[test]
-fn selection_menu_items_reach_the_view_and_run_when_chosen() {
+fn context_menu_items_reach_the_view_and_run_when_chosen() {
     use std::cell::Cell;
 
     use crate::{
@@ -4264,7 +4264,7 @@ fn selection_menu_items_reach_the_view_and_run_when_chosen() {
         fn view(_: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
             view()
                 .selectable(true)
-                .selection_menu(vec![
+                .context_menu(vec![
                     MenuItem::separator(),
                     MenuItem::role(MenuRole::Copy),
                     MenuItem::new("Highlight")
@@ -4288,11 +4288,12 @@ fn selection_menu_items_reach_the_view_and_run_when_chosen() {
         .iter()
         .find_map(|i| match i {
             MountItem::ViewProps { props, .. } if props.selectable_view => {
-                Some(props.selection_menu.clone())
+                Some(props.context_menu.clone())
             }
             _ => None,
         })
-        .expect("the selectable view's props");
+        .expect("the selectable view's props")
+        .expect("its context menu");
     let [
         PlatformItem::Action(highlight),
         PlatformItem::Separator,
@@ -6971,43 +6972,51 @@ fn an_elements_accessibility_value_follows_its_signals() {
     assert_eq!(value(&batch).map(|(_, v)| v), Some(Some(range(Some(0.0)))));
 }
 
-/// A selectable view's `selectionMenu={false}` reaches its view props as
-/// `hide_selection_menu`; `true` or an unset prop shows the system menu.
+/// A selectable view's `context_menu` is unset by default (None keeps the
+/// platform's own menu), and set to `Some` replaces it, including an empty
+/// list (a menu with no items).
 #[test]
-fn selection_menu_false_hides_the_menu_and_defaults_to_shown() {
+fn context_menu_unset_keeps_the_system_menu_and_set_replaces_it() {
+    use crate::element::desktop::MenuItem;
+
     #[derive(Default)]
     struct Area;
     #[derive(Clone, PartialEq, Props)]
     struct AreaProps {
-        menu: Option<bool>,
+        /// 0: never set, 1: None, 2: empty list, 3: one item.
+        mode: u32,
     }
     impl Component for Area {
         type Props = AreaProps;
         type Event = NoEvent;
         fn view(props: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
             let view = view().selectable(true);
-            match props.menu {
-                Some(shows) => view.selection_menu(shows).child(text("Some words")),
-                None => view.child(text("Some words")),
+            match props.mode {
+                1 => view.context_menu(None).child(text("Some words")),
+                2 => view.context_menu(Vec::new()).child(text("Some words")),
+                3 => view
+                    .context_menu(vec![MenuItem::new("Highlight")])
+                    .child(text("Some words")),
+                _ => view.child(text("Some words")),
             }
         }
     }
-    let hidden = |batch: &MountBatch| -> Vec<bool> {
+    let menus = |batch: &MountBatch| -> Vec<Option<usize>> {
         batch
             .items
             .iter()
             .filter_map(|i| match i {
                 MountItem::ViewProps { props, .. } if props.selectable_view => {
-                    Some(props.hide_selection_menu)
+                    Some(props.context_menu.as_ref().map(|menu| menu.len()))
                 }
                 _ => None,
             })
             .collect()
     };
 
-    for (menu, expected) in [(Some(false), true), (Some(true), false), (None, false)] {
+    for (mode, expected) in [(0, None), (1, None), (2, Some(0)), (3, Some(1))] {
         let mut c = core();
-        c.mount_root(&Root::new::<Area>(move || AreaProps { menu }));
-        assert_eq!(hidden(&c.commit().unwrap()), vec![expected]);
+        c.mount_root(&Root::new::<Area>(move || AreaProps { mode }));
+        assert_eq!(menus(&c.commit().unwrap()), vec![expected]);
     }
 }

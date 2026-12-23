@@ -50,7 +50,7 @@ function App() {
         }}
       />
       <Text>Outside text</Text>
-      <View selectable selectionMenu={false} testID="app-menu">
+      <View selectable contextMenu={[]} testID="app-menu">
         <Text>App menu text</Text>
       </View>
     </View>

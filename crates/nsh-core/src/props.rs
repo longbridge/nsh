@@ -579,17 +579,13 @@ pub struct ViewProps {
     /// selection, from text to text ([`crate::selection`]); an area inside
     /// another is part of the outer one. Texts outside areas select alone.
     pub selectable_view: bool,
-    /// The app's items of a selectable view's selection menu, after the
-    /// system's (`selectionMenu`): plain items and separators, each
-    /// action's `id` reported as the root's `Menu` event when chosen. The
-    /// selection's menu takes the items of the outermost selectable view
-    /// around it ([`crate::desktop::MenuItem::selection_menu`]).
-    pub selection_menu: Arc<[crate::desktop::MenuItem]>,
-    /// The selection menu is hidden for this selectable view
-    /// (`selectionMenu={false}`): the system's own items and the app's are
-    /// hidden, while the highlight, the handles, copying and the selection
-    /// events stay, and the app draws its own actions.
-    pub hide_selection_menu: bool,
+    /// The app's menu of a selectable view's selection menu (`contextMenu`):
+    /// plain items and separators, each action's `id` reported as the root's
+    /// `Menu` event when chosen. `None` keeps the platform's own menu; `Some`
+    /// replaces it entirely (an empty list shows no menu). The selection's
+    /// menu takes the value of the outermost selectable view around it
+    /// ([`crate::desktop::MenuItem::context_menu`]).
+    pub context_menu: Option<Arc<[crate::desktop::MenuItem]>>,
     /// The text continues the text before it in document order, as a long
     /// line's next wrapped part (`Element::continues_text`): in a
     /// selectable view a copy joins the two with nothing between them,

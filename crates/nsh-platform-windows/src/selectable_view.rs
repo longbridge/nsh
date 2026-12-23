@@ -956,17 +956,15 @@ fn select_all(surface: u64, area: &NshView) {
     put(current, true);
 }
 
-/// The app's items of `area`'s selection menu (`selectionMenu`), after a
-/// separator: each reports its id as the root's `Menu` event.
-fn app_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
+/// The app's items of `area`'s context menu (`contextMenu`): each reports
+/// its id as the root's `Menu` event.
+fn context_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
     use nsh_core::desktop::MenuItem;
 
     use crate::chrome::LocalItem;
-    let menu = area.state().props.selection_menu.clone();
-    if menu.is_empty() {
+    let Some(menu) = area.state().props.context_menu.clone() else {
         return;
-    }
-    out.push(LocalItem::Separator);
+    };
     for item in menu.iter() {
         match item {
             MenuItem::Action(action) => {
@@ -992,18 +990,27 @@ fn app_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
     }
 }
 
-/// A right click in `area`: Copy (its selection), Select All and the app's items.
+/// A right click in `area`: the app's `contextMenu` when set (no system
+/// items merged; an empty menu opens nothing), else Copy (its selection)
+/// and Select All.
 pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     use nsh_core::desktop::MenuRole;
 
     use crate::chrome::LocalItem;
-    if area.state().props.hide_selection_menu {
-        return;
-    }
+    let context = area.state().props.context_menu.clone();
     let key = surface.key();
     let selected = selected_text(key, Some(area)).is_some_and(|t| !t.is_empty());
+    if let Some(menu) = context {
+        if menu.is_empty() {
+            return;
+        }
+        let mut items = Vec::new();
+        context_items(area, &mut items);
+        crate::chrome::popup_actions(surface, items);
+        return;
+    }
     let (copied, all) = (area.clone(), area.clone());
-    let mut items = vec![
+    let items = vec![
         LocalItem::Item {
             role: Some(MenuRole::Copy),
             label: String::new(),
@@ -1019,7 +1026,6 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
             action: Rc::new(move |s| select_all(s.key(), &all)),
         },
     ];
-    app_items(area, &mut items);
     crate::chrome::popup_actions(surface, items);
 }
 

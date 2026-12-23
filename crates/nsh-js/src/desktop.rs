@@ -51,12 +51,12 @@ pub(crate) enum Handlers {
     HeaderLeft,
     /// A screen's `ios.headerRightItems`.
     HeaderRight,
-    /// A view's `selectionMenu`.
-    SelectionMenu,
+    /// A view's `contextMenu`.
+    ContextMenu,
 }
 
 impl Handlers {
-    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::SelectionMenu];
+    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::ContextMenu];
 }
 
 pub(crate) struct MenuReleases {
@@ -1127,27 +1127,16 @@ pub(crate) fn set_header_items(
     )
 }
 
-/// Sets `selectionMenu` on view `id` from JS value `value`: `false` hides
-/// the menu, `true` or nullish keeps the system's alone, and an array
-/// assigns the items' ids and keeps their `onSelect` functions by the
-/// view's id (in the slot header items use), freed when the prop changes
-/// or the view goes.
-pub(crate) fn set_selection_menu(
-    cx: *mut JsContext,
-    id: u32,
-    value: JsValue,
-) -> Result<(), JsValue> {
+/// Sets `contextMenu` on view `id` from JS value `value`: nullish unsets it
+/// (the platform's own selection menu), and an array assigns the items' ids
+/// and keeps their `onSelect` functions by the view's id (in the slot header
+/// items use), freed when the prop changes or the view goes. An empty array
+/// replaces the menu with none.
+pub(crate) fn set_context_menu(cx: *mut JsContext, id: u32, value: JsValue) -> Result<(), JsValue> {
     listen(cx)?;
     let prop = if nullish(value) {
-        clear_header(cx, id, Handlers::SelectionMenu);
-        Prop::SelectionMenu(Vec::new())
-    } else if unsafe { qjs::JS_IsBool(value) } {
-        clear_header(cx, id, Handlers::SelectionMenu);
-        if unsafe { qjs::JS_VALUE_GET_BOOL(value) } {
-            Prop::SelectionMenu(Vec::new())
-        } else {
-            Prop::SelectionMenuHidden(true)
-        }
+        clear_header(cx, id, Handlers::ContextMenu);
+        Prop::ContextMenu(None)
     } else {
         let mut decoder = Decoder {
             cx,
@@ -1161,17 +1150,17 @@ pub(crate) fn set_selection_menu(
                 keep_header(
                     cx,
                     id,
-                    Handlers::SelectionMenu,
+                    Handlers::ContextMenu,
                     vec![HeaderBinding {
                         lifetime: None,
                         functions: std::mem::take(&mut decoder.functions),
                     }],
                 );
-                Prop::SelectionMenu(items)
+                Prop::ContextMenu(Some(items))
             }
             Err(message) => {
                 decoder.free();
-                return Err(throw(cx, &format!("nsh: selectionMenu: {message}")));
+                return Err(throw(cx, &format!("nsh: contextMenu: {message}")));
             }
         }
     };

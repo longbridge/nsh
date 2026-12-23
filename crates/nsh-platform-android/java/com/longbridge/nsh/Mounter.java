@@ -2516,20 +2516,21 @@ final class Mounter {
         boolean continuesText = b.getInt() != 0;
         int selectionDocument = b.getInt();
         int documentLine = b.getInt();
-        // `selectionMenu` (`encode.rs` `selection_menu`): the count, then per
-        // item its id (-1 a separator), whether it is enabled, its label and its
-        // icon's URI (-1: none).
+        // `contextMenu` (`encode.rs` `context_menu`): -1 unset (the system's
+        // menu), else the count, then per item its id (-1 a separator),
+        // whether it is enabled, its label and its icon's URI (-1: none).
         int menuCount = b.getInt();
-        SelectableView.MenuEntry[] selectionMenu = new SelectableView.MenuEntry[menuCount];
-        for (int i = 0; i < menuCount; i++) {
-            int itemId = b.getInt();
-            boolean enabled = b.getInt() != 0;
-            String label = string(objects, b.getInt());
-            String icon = string(objects, b.getInt());
-            selectionMenu[i] = new SelectableView.MenuEntry(itemId, enabled, label, icon);
+        SelectableView.MenuEntry[] contextMenu = null;
+        if (menuCount >= 0) {
+            contextMenu = new SelectableView.MenuEntry[menuCount];
+            for (int i = 0; i < menuCount; i++) {
+                int itemId = b.getInt();
+                boolean enabled = b.getInt() != 0;
+                String label = string(objects, b.getInt());
+                String icon = string(objects, b.getInt());
+                contextMenu[i] = new SelectableView.MenuEntry(itemId, enabled, label, icon);
+            }
         }
-        // `selectionMenu={false}`: no floating toolbar over the selection.
-        boolean hideSelectionMenu = b.getInt() != 0;
         // `captureKeys` (`encode.rs` `key_capture`): mode, then for keys
         // the count and each canonical key id and modifiers.
         int captureMode = b.getInt();
@@ -2569,9 +2570,8 @@ final class Mounter {
         }
         area = selectableViews.get(id);
         if (area != null) {
-            area.menu = selectionMenu;
+            area.setContextMenu(contextMenu);
             area.setDocument(selectionDocument);
-            area.setSelectionMenu(!hideSelectionMenu);
         }
         Feedback f = feedback.get(id);
         if (f == null) feedback.put(id, f = new Feedback());

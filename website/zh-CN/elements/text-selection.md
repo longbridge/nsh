@@ -182,7 +182,7 @@ fn reply(markdown: SharedString, quote: Signal<String>) -> impl IntoElement {
 
 在 macOS、Windows 和 Linux 上，可选择视图的文字被右键单击时，如果该视图（或其中包住这段文字的视图）监听了 `onContextMenu`，就由它收到事件，选区保持不变，即使文字本身可选择：应用用 `Menu.popup` 显示自己的菜单。在 Windows 上，该菜单的 `copy` 和 `selectAll` 角色作用于选区，旁边是应用针对选中内容的菜单项。没有监听时，平台会打开编辑菜单（“复制”和“全选”）。
 
-`selectionMenu` 在手机和桌面的选区菜单中，把应用的 `MenuItem` 排在系统菜单项之后。`selectionMenu={false}` 隐藏整个菜单（系统菜单项和应用菜单项都不显示），应用可以据此在 `onSelectionChange` 给出的 `pageBounds` 上绘制自己的操作栏：高亮、选择手柄、复制、`clearSelection()`、`selectAll()` 和 `onSelectionChange` 都保留。Rust 中为 `.selection_menu(vec![..])` 或 `.selection_menu(false)`。在 web 上浏览器仍显示自己的菜单。
+`contextMenu` 在手机和桌面上把选区菜单替换为应用的 `MenuItem`：设置后不再合并系统菜单项，空列表表示不显示菜单，应用可以据此在 `onSelectionChange` 给出的 `pageBounds` 上绘制自己的操作栏，高亮、选择手柄、复制、`clearSelection()`、`selectAll()` 和 `onSelectionChange` 都保留。未设置时沿用平台自己的菜单。Rust 中为 `.context_menu(vec![..])`（空列表：`.context_menu(Vec::new())`；取消设置：`.context_menu(None)` 或不设置）。在 web 上浏览器仍显示自己的菜单。
 
 [`Input`](./input.md) 的 `onSelectionChange` 是它自己的：输入框文字中的光标和选区（`{ start, end }`）。
 

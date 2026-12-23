@@ -2160,20 +2160,11 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
-            Prop::SelectionMenu(items) => {
-                let items: std::sync::Arc<[crate::desktop::MenuItem]> =
-                    crate::desktop::MenuItem::selection_menu(&items).into();
+            Prop::ContextMenu(menu) => {
+                let menu = menu.map(|items| crate::desktop::MenuItem::context_menu(&items).into());
                 let props = node.props.get_or_insert_default();
-                let mut changed = false;
-                if props.selection_menu != items {
-                    props.selection_menu = items;
-                    changed = true;
-                }
-                if props.hide_selection_menu {
-                    props.hide_selection_menu = false;
-                    changed = true;
-                }
-                if changed {
+                if props.context_menu != menu {
+                    props.context_menu = menu;
                     flags |= dirty::VIEW_PROPS;
                 }
             }
@@ -2188,21 +2179,6 @@ impl<M: TextEngine> Core<M> {
                 let props = node.props.get_or_insert_default();
                 if props.document_line != line {
                     props.document_line = line;
-                    flags |= dirty::VIEW_PROPS;
-                }
-            }
-            Prop::SelectionMenuHidden(hidden) => {
-                let props = node.props.get_or_insert_default();
-                let mut changed = false;
-                if props.hide_selection_menu != hidden {
-                    props.hide_selection_menu = hidden;
-                    changed = true;
-                }
-                if hidden && !props.selection_menu.is_empty() {
-                    props.selection_menu = std::sync::Arc::from([]);
-                    changed = true;
-                }
-                if changed {
                     flags |= dirty::VIEW_PROPS;
                 }
             }

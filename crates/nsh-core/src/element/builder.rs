@@ -1185,42 +1185,38 @@ pub trait Element: IntoElement + Sized {
     }
 
     /// The selection menu of this selectable view ([`Self::selectable`];
-    /// TSX `selectionMenu`): the system's own items (Copy, Select All, Look
-    /// Up, Share…) followed by the app's, in iOS's edit menu (iOS 16 and
-    /// later), Android's floating text actions and the desktops'
-    /// secondary-click menu; the web shows the browser's menu alone. Each
-    /// app item's
-    /// [`MenuItem::on_select`](super::desktop::MenuItem::on_select) runs
-    /// when it is chosen; the selected text is the one
+    /// TSX `contextMenu`): unset (`None`, the default) keeps each platform's
+    /// own menu (Copy, Select All, Look Up, Share… on iOS 16 and later,
+    /// Android's floating text actions and the desktops' secondary-click
+    /// menu; the web keeps the browser's menu). Set to items, the app's menu
+    /// replaces the system's entirely, with no automatic item merged in; an
+    /// empty list shows no menu, for an app drawing its own bar of actions
+    /// over the selection (from
+    /// [`Interactive::on_text_selection_change`]'s `page_bounds`). The
+    /// highlight, the handles, copying and the selection events stay. Each
+    /// item's [`MenuItem::on_select`](super::desktop::MenuItem::on_select)
+    /// runs when it is chosen; the selected text is the one
     /// [`Interactive::on_text_selection_change`] last reported. Plain items
     /// and separators only: submenus, roles, shortcuts and check marks are
-    /// left out. The outermost selectable view's items are the selection's.
-    ///
-    /// `false` hides the whole menu on every native backend, system items
-    /// and the app's alike, for an app that draws its own bar of actions
-    /// over the selection (from
-    /// [`Interactive::on_text_selection_change`]'s `page_bounds`): the
-    /// highlight, the handles, copying and the selection events stay.
-    /// `true` or an empty list keeps the system's menu alone. Default:
-    /// the system's menu alone.
+    /// left out. The outermost selectable view's menu is the selection's.
     ///
     /// ```ignore
     /// view()
     ///     .selectable(true)
-    ///     .selection_menu(vec![
+    ///     .context_menu(vec![
     ///         MenuItem::new("Highlight").on_select(highlight),
     ///         MenuItem::new("Define").on_select(define),
     ///     ])
     ///
-    /// // The app draws its own selection bar.
-    /// view().selectable(true).selection_menu(false)
+    /// // No native menu: the app draws its own selection bar.
+    /// view().selectable(true).context_menu(Vec::new())
     /// ```
-    fn selection_menu(mut self, menu: impl IntoReactive<crate::SelectionMenuSetting>) -> Self {
-        super::host::bind_prop(self.node(), menu, |menu| match menu {
-            crate::SelectionMenuSetting::Hidden => Prop::SelectionMenuHidden(true),
-            crate::SelectionMenuSetting::Shown(items) => {
-                Prop::SelectionMenu(super::desktop::register_selection_menu(items))
-            }
+    fn context_menu(
+        mut self,
+        menu: impl IntoReactive<Option<Vec<super::desktop::MenuItem>>>,
+    ) -> Self {
+        super::host::bind_prop(self.node(), menu, |menu| {
+            Prop::ContextMenu(menu.map(super::desktop::register_context_menu))
         });
         self
     }
