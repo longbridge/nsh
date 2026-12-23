@@ -53,11 +53,12 @@
 //!
 //! - `source.html` with a `baseUrl` navigates to the base URL and answers
 //!   the top-level document request for that URL with the HTML
-//!   (`WebResourceRequested`, scoped to the escaped URL and torn down when
-//!   leaving `baseUrl`, changing sources, blanking for downloads, or closing
-//!   the page): the page's URL and origin are the base URL's and relative
-//!   URLs resolve against it, as with `loadHTMLString:baseURL:`. Without a
-//!   base URL the HTML is loaded with `NavigateToString`.
+//!   (`WebResourceRequested`, scoped to the escaped URL, kept while that
+//!   source remains active, and torn down when changing sources, blanking
+//!   for downloads, or closing the page): the page's URL and origin are the
+//!   base URL's and relative URLs resolve against it, as with
+//!   `loadHTMLString:baseURL:`. Without a base URL the HTML is loaded with
+//!   `NavigateToString`.
 //! - `url_scheme`: the URL schemes the app serves are registered on the
 //!   environment as it is made and answered per web view
 //!   (`super::web_scheme`).
@@ -1560,8 +1561,16 @@ impl WebItem {
             };
             let Some(sender) = sender else { return Ok(()) };
             let mut uri = PWSTR::null();
+            let mut nav_id = 0u64;
             // SAFETY: WebView2 calls on the event's live objects.
-            let url = unsafe { args.Uri(&mut uri).map(|()| take_pwstr(uri)) }.unwrap_or_default();
+            let (url, nav_id) = unsafe {
+                let url = args
+                    .Uri(&mut uri)
+                    .map(|()| take_pwstr(uri))
+                    .unwrap_or_default();
+                let nav_id = args.NavigationId(&mut nav_id).ok().map(|()| nav_id);
+                (url, nav_id)
+            };
             if item.downloads_unavailable() {
                 // The fail-closed blank document is the only one that may
                 // load while downloads must be held but cannot be reported.
@@ -1575,10 +1584,9 @@ impl WebItem {
                 // SAFETY: as above.
                 let _ = unsafe { args.SetCancel(true) };
                 item.navigation_refused(&url);
-                item.on_top_level_navigation_refused_with(Some(&sender), &url);
                 return Ok(());
             }
-            item.on_top_level_navigation_starting_with(Some(&sender), &url);
+            item.on_top_level_navigation_starting(&url, nav_id);
             item.evaluations.navigated();
             let mut state = navigation(&sender, true);
             state.url = url;
@@ -1596,15 +1604,17 @@ impl WebItem {
             };
             let mut success = BOOL(0);
             let mut status = COREWEBVIEW2_WEB_ERROR_STATUS(0);
+            let mut nav_id = 0u64;
             // SAFETY: WebView2 calls on the event's live objects.
-            unsafe {
+            let nav_id = unsafe {
                 let _ = args.IsSuccess(&mut success);
                 let _ = args.WebErrorStatus(&mut status);
-            }
+                args.NavigationId(&mut nav_id).ok().map(|()| nav_id)
+            };
             if success.as_bool() {
-                item.on_navigation_completed(Ok(navigation(&sender, false)));
+                item.on_navigation_completed(nav_id, Ok(navigation(&sender, false)));
             } else {
-                item.on_navigation_completed(Err(status.0));
+                item.on_navigation_completed(nav_id, Err(status.0));
             }
             Ok(())
         }));
@@ -1705,9 +1715,9 @@ impl WebItem {
     }
 
     /// Emits navigation completion or error events for an active page.
-    fn on_navigation_completed(&self, result: Result<Navigation, i32>) {
+    fn on_navigation_completed(&self, navigation_id: Option<u64>, result: Result<Navigation, i32>) {
         if let Some(doc) = self.html.borrow_mut().as_mut() {
-            doc.disarm();
+            doc.disarm_navigation(navigation_id);
         }
         if !self.is_active() {
             return;
@@ -3162,39 +3172,11 @@ impl WebItem {
         }
     }
 
-    fn on_top_level_navigation_starting_with<T: HtmlFilterTarget>(
-        &self,
-        target: Option<&T>,
-        url: &str,
-    ) {
-        let leaving = {
-            let mut html = self.html.borrow_mut();
-            match html.as_mut() {
-                Some(doc) if same_document(url, &doc.base) => {
-                    doc.arm();
-                    return;
-                }
-                Some(_) => true,
-                None => false,
-            }
-        };
-        if leaving {
-            self.clear_html_with(target);
-        }
-    }
-
-    fn on_top_level_navigation_refused_with<T: HtmlFilterTarget>(
-        &self,
-        target: Option<&T>,
-        url: &str,
-    ) {
-        let refused_base = self
-            .html
-            .borrow()
-            .as_ref()
-            .is_some_and(|doc| same_document(url, &doc.base));
-        if refused_base {
-            self.clear_html_with(target);
+    fn on_top_level_navigation_starting(&self, url: &str, navigation_id: Option<u64>) {
+        if let Some(doc) = self.html.borrow_mut().as_mut()
+            && same_document(url, &doc.base)
+        {
+            doc.arm(navigation_id);
         }
     }
 
@@ -4665,14 +4647,24 @@ fn percent_decoded(s: &str) -> Vec<u8> {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArmedNavigation {
+    /// Armed with a known WebView2 `NavigationId`; only the matching
+    /// `NavigationCompleted` disarms it.
+    Id(u64),
+    /// Armed when `NavigationId()` could not be read; any
+    /// `NavigationCompleted` disarms it.
+    Any,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HtmlDocument {
     base: String,
     html: Arc<str>,
     /// Armed by top-level `NavigationStarting` to `base` and disarmed once
-    /// that document request is answered or navigation ends/stops, so
-    /// `<iframe>` document requests to `base` are never intercepted.
-    expecting_document: bool,
+    /// that document request is answered, its navigation completes, or loading
+    /// stops, so `<iframe>` document requests to `base` are never intercepted.
+    armed: Option<ArmedNavigation>,
 }
 
 impl HtmlDocument {
@@ -4680,16 +4672,28 @@ impl HtmlDocument {
         Self {
             base,
             html,
-            expecting_document: false,
+            armed: None,
         }
     }
 
-    fn arm(&mut self) {
-        self.expecting_document = true;
+    fn arm(&mut self, navigation_id: Option<u64>) {
+        self.armed = Some(navigation_id.map_or(ArmedNavigation::Any, ArmedNavigation::Id));
     }
 
     fn disarm(&mut self) {
-        self.expecting_document = false;
+        self.armed = None;
+    }
+
+    fn disarm_navigation(&mut self, navigation_id: Option<u64>) {
+        match (self.armed, navigation_id) {
+            (Some(ArmedNavigation::Id(armed)), Some(completed)) if armed == completed => {
+                self.armed = None;
+            }
+            (Some(ArmedNavigation::Any), _) | (Some(_), None) => {
+                self.armed = None;
+            }
+            _ => {}
+        }
     }
 
     fn take_response(
@@ -4708,10 +4712,10 @@ impl HtmlDocument {
         if sec_fetch_dest.is_some_and(|dest| !dest.eq_ignore_ascii_case("document")) {
             return None;
         }
-        if !self.expecting_document || !same_document(uri, &self.base) {
+        if self.armed.is_none() || !same_document(uri, &self.base) {
             return None;
         }
-        self.expecting_document = false;
+        self.armed = None;
         Some(self.html.clone())
     }
 }
@@ -5476,7 +5480,7 @@ mod tests {
         );
 
         // Top-level navigation arms the document.
-        doc.arm();
+        doc.arm(Some(1));
 
         // Non-document contexts and non-GET methods are ignored without disarming.
         for context in [
@@ -5516,6 +5520,9 @@ mod tests {
             );
         }
 
+        // A completion for an older navigation does not disarm the current one.
+        doc.disarm_navigation(Some(0));
+
         // First matching top-level GET document request receives the HTML and disarms.
         assert_eq!(
             doc.take_response(
@@ -5539,8 +5546,21 @@ mod tests {
             None
         );
 
-        // Disarming (e.g. on navigation completion or StopLoading) clears a pending arm.
-        doc.arm();
+        // Matching NavigationCompleted disarms an unconsumed arm.
+        doc.arm(Some(2));
+        doc.disarm_navigation(Some(2));
+        assert_eq!(
+            doc.take_response(
+                "http://example.com/page",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+                "GET",
+                None,
+            ),
+            None
+        );
+
+        // Unconditional disarm (StopLoading) clears any pending arm.
+        doc.arm(Some(3));
         doc.disarm();
         assert_eq!(
             doc.take_response(
@@ -5552,8 +5572,16 @@ mod tests {
             None
         );
 
+        // Unknown NavigationId values disarm conservatively.
+        doc.arm(Some(4));
+        doc.disarm_navigation(None);
+        assert_eq!(doc.armed, None);
+        doc.arm(None);
+        doc.disarm_navigation(Some(5));
+        assert_eq!(doc.armed, None);
+
         // Reload re-arms and serves the HTML again (including when Sec-Fetch-Dest is absent).
-        doc.arm();
+        doc.arm(Some(6));
         assert_eq!(
             doc.take_response(
                 "http://example.com/page",
@@ -5653,19 +5681,13 @@ mod tests {
             ]
         );
 
-        // Refusing an external link preserves the active HTML document and filter.
+        // `clear_html_with` removes the active HTML document, handler, and filter.
         target.ops.borrow_mut().clear();
         *item.html.borrow_mut() = Some(HtmlDocument::new(
             "https://other.example/docs".into(),
             Arc::from("<p>v2</p>"),
         ));
-        item.on_top_level_navigation_refused_with(Some(&target), "https://blocked.example/");
-        assert!(item.html.borrow().is_some());
-        assert!(item.html_filter.borrow().is_some());
-        assert!(target.ops.borrow().is_empty());
-
-        // Refusing the baseUrl itself clears HTML and tears down the filter and handler.
-        item.on_top_level_navigation_refused_with(Some(&target), "https://other.example/docs#h");
+        item.clear_html_with(Some(&target));
         assert!(item.html.borrow().is_none());
         assert!(item.html_filter.borrow().is_none());
         assert_eq!(
@@ -5717,19 +5739,25 @@ mod tests {
         );
         assert!(item.html_filter.borrow().is_some());
 
-        // Navigating to the baseUrl arms `expecting_document` without tearing down.
+        // Navigating to the baseUrl arms that navigation id without tearing down.
         target.ops.borrow_mut().clear();
-        item.on_top_level_navigation_starting_with(Some(&target), "https://retry.example/#start");
-        assert!(
-            item.html
-                .borrow()
-                .as_ref()
-                .is_some_and(|doc| doc.expecting_document)
+        item.on_top_level_navigation_starting("https://retry.example/#start", Some(10));
+        assert_eq!(
+            item.html.borrow().as_ref().and_then(|doc| doc.armed),
+            Some(ArmedNavigation::Id(10))
         );
         assert!(target.ops.borrow().is_empty());
 
-        // Navigating away clears HTML and removes the filter and handler immediately.
-        item.on_top_level_navigation_starting_with(Some(&target), "https://away.example/");
+        // Navigating to another URL keeps `html` and the filter intact so Back
+        // and non-committing navigations still serve the app's document.
+        item.on_top_level_navigation_starting("https://away.example/", Some(11));
+        assert!(item.html.borrow().is_some());
+        assert!(item.html_filter.borrow().is_some());
+        assert!(target.ops.borrow().is_empty());
+
+        // `clear_html_with` (used by source changes, download blanking, and close)
+        // removes the filter and handler.
+        item.clear_html_with(Some(&target));
         assert!(item.html.borrow().is_none());
         assert!(item.html_filter.borrow().is_none());
         assert_eq!(
@@ -5739,27 +5767,140 @@ mod tests {
                 "-filter:https://retry.example/".to_owned(),
             ]
         );
+    }
 
-        // `clear_html_with` (used by source changes, download blanking, and close)
-        // removes the filter and handler as well.
-        target.ops.borrow_mut().clear();
-        *item.html.borrow_mut() = Some(HtmlDocument::new(
-            "https://done.example/".into(),
-            Arc::from("<p>done</p>"),
-        ));
-        item.serve_html_with(&target, "https://done.example/");
-        item.clear_html_with(Some(&target));
-        assert!(item.html.borrow().is_none());
-        assert!(item.html_filter.borrow().is_none());
+    #[test]
+    fn base_url_html_survives_leave_back_and_non_committing_navigation() {
+        let (_surface, item) = test_web_item();
+        let target = FakeHtmlFilterTarget::default();
+        let base = "https://app.example/";
+        let take = |item: &WebItem, url: &str, dest: Option<&str>| {
+            item.html.borrow_mut().as_mut().and_then(|doc| {
+                doc.take_response(url, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, "GET", dest)
+            })
+        };
+
+        *item.html.borrow_mut() = Some(HtmlDocument::new(base.into(), Arc::from("<p>app</p>")));
+        item.serve_html_with(&target, base);
+
+        // Initial load serves HTML and disarms.
+        item.on_top_level_navigation_starting(base, Some(1));
         assert_eq!(
-            *target.ops.borrow(),
-            vec![
-                "+filter:https://done.example/".to_owned(),
-                "+handler:5".to_owned(),
-                "-handler:5".to_owned(),
-                "-filter:https://done.example/".to_owned(),
-            ]
+            take(&item, base, Some("document")).as_deref(),
+            Some("<p>app</p>")
         );
+        item.on_navigation_completed(
+            Some(1),
+            Ok(Navigation {
+                url: base.into(),
+                ..Navigation::default()
+            }),
+        );
+
+        // Leave -> goBack(): HTML and filter remain active and serve again on Back,
+        // while a follow-up iframe request to `base` is still ignored.
+        target.ops.borrow_mut().clear();
+        item.on_top_level_navigation_starting("https://other.example/", Some(2));
+        item.on_navigation_completed(
+            Some(2),
+            Ok(Navigation {
+                url: "https://other.example/".into(),
+                ..Navigation::default()
+            }),
+        );
+        assert!(item.html.borrow().is_some());
+        assert!(item.html_filter.borrow().is_some());
+        assert!(target.ops.borrow().is_empty());
+
+        item.on_top_level_navigation_starting(base, Some(3));
+        assert_eq!(
+            take(&item, base, Some("document")).as_deref(),
+            Some("<p>app</p>")
+        );
+        assert_eq!(take(&item, base, None), None);
+
+        // Non-committing navigation (e.g. HTTP 204 or download) -> reload():
+        // HTML and filter remain active and serve again on Reload.
+        item.on_top_level_navigation_starting("https://other.example/no-content", Some(4));
+        assert!(item.html.borrow().is_some());
+        assert!(item.html_filter.borrow().is_some());
+        assert!(target.ops.borrow().is_empty());
+
+        item.on_top_level_navigation_starting(base, Some(5));
+        assert_eq!(take(&item, base, None).as_deref(), Some("<p>app</p>"));
+    }
+
+    #[test]
+    fn base_url_html_ignores_stale_navigation_starting_and_completed() {
+        let (_surface, item) = test_web_item();
+        let target = FakeHtmlFilterTarget::default();
+        let base1 = "https://base1.example/";
+        let base2 = "https://base2.example/";
+        let take = |item: &WebItem, url: &str| {
+            item.html.borrow_mut().as_mut().and_then(|doc| {
+                doc.take_response(url, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, "GET", None)
+            })
+        };
+
+        // Case A: late `about:blank` NavigationStarting/Completed from a prior
+        // source does not clear newly set `base1` HTML or filter.
+        *item.html.borrow_mut() = Some(HtmlDocument::new(base1.into(), Arc::from("<p>one</p>")));
+        item.serve_html_with(&target, base1);
+        target.ops.borrow_mut().clear();
+
+        item.on_top_level_navigation_starting("about:blank", Some(1));
+        item.on_navigation_completed(Some(1), Err(13));
+        assert!(item.html.borrow().is_some());
+        assert!(item.html_filter.borrow().is_some());
+        assert!(target.ops.borrow().is_empty());
+
+        item.on_top_level_navigation_starting(base1, Some(2));
+        assert_eq!(take(&item, base1).as_deref(), Some("<p>one</p>"));
+
+        // Case B: quick switch `base1` -> `base2`; late `base1` events leave
+        // `base2` intact and unarmed.
+        *item.html.borrow_mut() = Some(HtmlDocument::new(base2.into(), Arc::from("<p>two</p>")));
+        item.serve_html_with(&target, base2);
+        target.ops.borrow_mut().clear();
+
+        item.on_top_level_navigation_starting(base1, Some(3));
+        item.on_navigation_completed(Some(3), Err(13));
+        assert_eq!(
+            item.html
+                .borrow()
+                .as_ref()
+                .map(|doc| (doc.base.as_str(), doc.armed)),
+            Some((base2, None))
+        );
+        assert!(item.html_filter.borrow().is_some());
+        assert!(target.ops.borrow().is_empty());
+
+        // Case C: stale NavigationCompleted between NavigationStarting(base2)
+        // and WebResourceRequested(base2) does not disarm the new navigation;
+        // the matching NavigationCompleted disarms an unconsumed arm.
+        item.on_top_level_navigation_starting(base2, Some(10));
+        item.on_navigation_completed(
+            Some(9),
+            Ok(Navigation {
+                url: "https://previous.example/".into(),
+                ..Navigation::default()
+            }),
+        );
+        assert_eq!(
+            item.html.borrow().as_ref().and_then(|doc| doc.armed),
+            Some(ArmedNavigation::Id(10))
+        );
+        assert_eq!(take(&item, base2).as_deref(), Some("<p>two</p>"));
+
+        item.on_top_level_navigation_starting(base2, Some(11));
+        item.on_navigation_completed(
+            Some(11),
+            Ok(Navigation {
+                url: base2.into(),
+                ..Navigation::default()
+            }),
+        );
+        assert_eq!(take(&item, base2), None);
     }
 
     #[test]
@@ -6671,14 +6812,17 @@ mod tests {
             );
             let _ = surface.take_events();
 
-            web.on_navigation_completed(Ok(Navigation {
-                url: "https://example.test/".into(),
-                title: "Example".into(),
-                loading: false,
-                can_go_back: false,
-                can_go_forward: false,
-            }));
-            web.on_navigation_completed(Err(13));
+            web.on_navigation_completed(
+                None,
+                Ok(Navigation {
+                    url: "https://example.test/".into(),
+                    title: "Example".into(),
+                    loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
+                }),
+            );
+            web.on_navigation_completed(None, Err(13));
             web.on_web_message("hello".into());
             let kinds: Vec<_> = surface
                 .take_events()
@@ -6738,14 +6882,17 @@ mod tests {
             deactivate(&web);
             assert!(!web.is_active(), "{label}: expected inactive");
 
-            web.on_navigation_completed(Ok(Navigation {
-                url: "https://example.test/".into(),
-                title: "Example".into(),
-                loading: false,
-                can_go_back: false,
-                can_go_forward: false,
-            }));
-            web.on_navigation_completed(Err(13));
+            web.on_navigation_completed(
+                None,
+                Ok(Navigation {
+                    url: "https://example.test/".into(),
+                    title: "Example".into(),
+                    loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
+                }),
+            );
+            web.on_navigation_completed(None, Err(13));
             web.on_web_message("stale".into());
             assert!(
                 surface.take_events().is_empty(),
