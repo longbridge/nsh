@@ -32,9 +32,9 @@ use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSProcessInfo, NSStr
 use objc2_ui_kit::{
     UIAction, UIButton, UIColor, UIContextMenuConfiguration,
     UIContextMenuConfigurationElementOrder, UIContextMenuInteraction,
-    UIContextMenuInteractionAnimating, UIControl, UIImage, UIMenu, UIMenuElement,
+    UIContextMenuInteractionAnimating, UIControl, UIImage, UIInteraction, UIMenu, UIMenuElement,
     UIMenuElementAttributes, UIMenuElementState, UIMenuOptions, UIPreviewParameters, UIResponder,
-    UITargetedPreview, UIView, UIWindow,
+    UIScrollView, UITargetedPreview, UIView, UIWindow,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -264,9 +264,48 @@ pub(crate) fn update_open(interaction: &UIContextMenuInteraction, menu: &UIMenu)
             NonNull::new(Retained::autorelease_return(new)).unwrap_or(shown)
         })
     });
+    let before: Vec<_> = lists(interaction)
+        .into_iter()
+        .map(|list| (list.contentOffset(), list))
+        .collect();
     // SAFETY: the block returns a valid menu: the one passed, or one the
     // autorelease pool keeps for the caller.
     unsafe { interaction.updateVisibleMenuWithBlock(&block) };
+    // UIKit shows the changed menu in a new list, beside the old one it
+    // fades out, and scrolls it to center the row chosen last: the new list
+    // goes back to where the user had scrolled, before it is first drawn.
+    for list in lists(interaction) {
+        if before.iter().any(|(_, old)| *old == list) {
+            continue;
+        }
+        let place = list.superview();
+        if let Some((offset, _)) = before.iter().find(|(_, old)| old.superview() == place) {
+            let last = (list.contentSize().height + list.adjustedContentInset().bottom
+                - list.bounds().size.height)
+                .max(0.0);
+            list.setContentOffset(CGPoint::new(offset.x, offset.y.min(last)));
+        }
+    }
+}
+
+/// The lists of the menus `interaction` has open: the scroll views of the
+/// view UIKit lays them out in, over all others in the window.
+fn lists(interaction: &UIContextMenuInteraction) -> Vec<Retained<UIScrollView>> {
+    fn walk(view: &UIView, out: &mut Vec<Retained<UIScrollView>>) {
+        if let Some(list) = view.downcast_ref::<UIScrollView>() {
+            out.push(list.retain());
+            return;
+        }
+        for sub in view.subviews().iter() {
+            walk(&sub, out);
+        }
+    }
+    let mut out = Vec::new();
+    let window = interaction.view().and_then(|view| view.window());
+    if let Some(top) = window.and_then(|window| window.subviews().lastObject()) {
+        walk(&top, &mut out);
+    }
+    out
 }
 
 /// `new` made of the elements `shown` has already, changed to say what the
