@@ -420,7 +420,9 @@ pub(crate) struct SessionParts {
     schema: Schema,
     commands: Arc<CommandRegistry>,
     hooks: Arc<HookRef>,
-    pending: Arc<std::sync::Mutex<Vec<(u64, Transaction)>>>,
+    /// Not kept: a transaction waiting there may hold view decorations,
+    /// which hold these parts.
+    pending: std::sync::Weak<std::sync::Mutex<Vec<(u64, Transaction)>>>,
 }
 
 impl RichEditorSession {
@@ -430,7 +432,7 @@ impl RichEditorSession {
             schema: self.schema.clone(),
             commands: self.commands.clone(),
             hooks: self.hooks.clone(),
-            pending: self.pending.clone(),
+            pending: Arc::downgrade(&self.pending),
         }
     }
 
@@ -442,7 +444,7 @@ impl RichEditorSession {
             schema: parts.schema.clone(),
             commands: parts.commands.clone(),
             hooks: parts.hooks.clone(),
-            pending: parts.pending.clone(),
+            pending: parts.pending.upgrade().unwrap_or_default(),
             subscriptions: std::rc::Rc::new(Subscriptions {
                 session,
                 ids: std::cell::RefCell::default(),

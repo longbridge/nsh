@@ -627,6 +627,7 @@ at the end of a line, a preview of a linked image. It is not part of the documen
 undone. For content that is, use a [node view](#node-views).
 
 ```tsx
+import { Text } from "nsh";
 import { Button, RichEditorPlugin, StarterKit, createRichEditor, type RichDecorationViewProps } from "nsh/base";
 
 function ReferenceCount(props: RichDecorationViewProps) {
@@ -647,8 +648,8 @@ editor.setDecorations("references", [
 - The component gets `editor` and `getPos()`, where it is now (`null` once it is gone).
 - `side` says where content inserted at the same position goes: after the component when it is negative, before it
   otherwise.
-- `spec.key` names the component across calls. Set again with the same key, the one shown stays as it is, with its
-  state; without a key it is made anew. When it should show something else, read a signal in it or change the key.
+- `spec.key` (a string or a number) names the component across calls. Set again with the same key in the same block of
+  text, the one shown stays as it is, with its state; without a key it is made anew. When it should show something else, read a signal in it or change the key.
 - `spec.class` styles the box around it.
 
 A screen reader reads the document's text, not a component drawn in it: offer what its buttons do elsewhere too, such

@@ -971,6 +971,13 @@ fn a_view_decoration_is_kept_and_follows_its_place() {
     app.press("text:3 references").unwrap();
     app.wait_for("text:/abcd!!/").unwrap();
     assert_eq!(session.state().doc().child(0).text_content(), "abcd!!");
+    // An edit that changes the text on both sides of it keeps it too.
+    let mut tr = session.state().tr();
+    tr.insert_text("Go ", Some(1), Some(1));
+    session.dispatch(tr).unwrap();
+    app.wait_for("text:/Go abcd!!/").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/Go abcd!!!/").unwrap();
     assert_eq!(CHIPS_MADE.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 

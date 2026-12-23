@@ -436,6 +436,7 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 `kind: "view"` 的装饰在 `from` 所在的那一行里绘制一个组件：标题后的引用数、行尾的运行按钮、图片链接的预览。它不属于文档，因此不会被复制、保存，也不进入撤销记录。属于文档的内容请用[节点视图](#node-views)。
 
 ```tsx
+import { Text } from "nsh";
 import { Button, RichEditorPlugin, StarterKit, createRichEditor, type RichDecorationViewProps } from "nsh/base";
 
 function ReferenceCount(props: RichDecorationViewProps) {
@@ -455,7 +456,7 @@ editor.setDecorations("references", [
 
 - 组件得到 `editor` 和 `getPos()`：它现在的位置，消失后为 `null`。
 - `side` 决定在同一位置插入的内容放在哪边：为负时在组件之后，否则在组件之前。
-- `spec.key` 是组件在多次调用之间的标识。用相同的 key 再次设置时，已显示的组件连同状态原样保留；没有 key 就重新创建。需要显示别的内容时，在组件里读取 signal，或者换一个 key。
+- `spec.key`（字符串或数字）是组件在多次调用之间的标识。在同一块文字里用相同的 key 再次设置时，已显示的组件连同状态原样保留；没有 key 就重新创建。需要显示别的内容时，在组件里读取 signal，或者换一个 key。
 - `spec.class` 是组件外层盒子的样式。
 
 屏幕阅读器读的是文档的文字，不读画在其中的组件：按钮能做的事，在菜单等其他地方也要提供。

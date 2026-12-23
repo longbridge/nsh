@@ -5870,10 +5870,10 @@ expect DecorationViewMounts: 1 pos none
 tap text:TypeBeforeReferences
 tap text:ReadReferencesPos
 expect DecorationViewMounts: 1 pos 8 in Go Plan
-# Set again with the same key, it is kept.
-tap text:SetReferencesAgain
-wait 50
-expect DecorationViewMounts: 1 pos 8 in Go Plan
+# Set again elsewhere with the same key, it is kept.
+tap text:MoveReferences
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos 3 in Go Plan
 tap text:ClearReferences
 absent 3 references
 tap text:ReadReferencesPos

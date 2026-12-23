@@ -894,8 +894,13 @@ fn decoration_from_json(item: &Value) -> Option<Decoration> {
             .unwrap_or_default()
     };
     let decoration = match item.get("kind").and_then(Value::as_str).unwrap_or("inline") {
-        // JSON holds no component.
-        "view" => return None,
+        "view" => {
+            log::warn!(
+                "RichEditor: a transaction made from JSON holds no component for its `view` \
+                 decorations; pass on the transaction itself or call setDecorations"
+            );
+            return None;
+        }
         "node" => Decoration::node(from, to, attrs("attrs")),
         _ => Decoration::inline(from, to, attrs("attrs")).inclusive(
             item.get("inclusiveStart")

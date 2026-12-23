@@ -374,7 +374,7 @@ impl RichDecorationViewProps {
         self.shared.editor.clone()
     }
 
-    /// Where it is in the current document; `undefined` once it is gone.
+    /// Where it is in the current document; `null` once it is gone.
     pub(crate) fn get_pos(&self) -> Option<f64> {
         self.shared.pos.get().map(|p| p as f64)
     }

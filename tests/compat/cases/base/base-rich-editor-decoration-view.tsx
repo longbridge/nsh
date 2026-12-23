@@ -2,7 +2,7 @@
 // decoration that draws the app's component in the text (`setDecorations`'
 // `kind: "view"`). The component gets `RichDecorationViewProps` (`editor`,
 // `getPos()`), is not in the document, follows an edit before it, is kept
-// while its `spec.key` is the same, and arrives with a transaction the app
+// where a call with its `spec.key` puts it, and arrives with a transaction the app
 // commits later (`dispatchTransaction`). One without a `view` throws.
 import { Text, View, signal } from "nsh";
 import {
@@ -68,8 +68,8 @@ export default function BaseRichEditorDecorationView() {
       <View onPress={() => pos.set(`${shown?.getPos()} in ${editor.getText()}`)}>
         <Text>ReadReferencesPos</Text>
       </View>
-      <View onPress={() => show(8)}>
-        <Text>SetReferencesAgain</Text>
+      <View onPress={() => show(3)}>
+        <Text>MoveReferences</Text>
       </View>
       <View onPress={() => editor.setDecorations("refs", [])}>
         <Text>ClearReferences</Text>

@@ -98,9 +98,12 @@ impl PartialEq for Decoration {
 }
 
 impl Decoration {
-    /// The `key` of its `spec`: which view it is across redraws.
-    pub(crate) fn key(&self) -> Option<&str> {
-        self.spec.get("key").and_then(Value::as_str)
+    /// The `key` of its `spec`, a string or a number: which view it is
+    /// across redraws.
+    pub(crate) fn key(&self) -> Option<&Value> {
+        self.spec
+            .get("key")
+            .filter(|key| key.is_string() || key.is_number())
     }
 
     /// Attributes on the inline content of `from..to`.
