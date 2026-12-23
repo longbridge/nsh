@@ -2585,6 +2585,8 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
     // menu's trigger moves it there.
     if let Some(menus) = around.as_ref().map(|b| b.open_menu.clone()) {
         let me = change.clone();
+        let gone = me.clone();
+        let clear_menus = menus.clone();
         effect(move || {
             let on = open.get();
             let mut menu = menus.borrow_mut();
@@ -2594,10 +2596,17 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
                 *menu = None;
             }
         });
+        cleanup(move || {
+            let mut menu = clear_menus.borrow_mut();
+            if menu.as_ref().is_some_and(|m| Rc::ptr_eq(m, &gone)) {
+                *menu = None;
+            }
+        });
     }
     view()
         .child(props.trigger.place(move |trigger| {
             let toggle = toggle.clone();
+            let bar = around.clone();
             let menus = around.as_ref().map(|b| b.open_menu.clone());
             let me = toggle.clone();
             let trigger = trigger
@@ -2614,6 +2623,9 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
                     toggle(!open.get_untracked(), OpenChangeReason::TriggerPress)
                 })
                 .on_mouse_enter(move |_: &MouseEvent| {
+                    if bar.as_ref().is_some_and(crate::roving::Bar::is_disabled) {
+                        return;
+                    }
                     let shown = menus.as_ref().and_then(|m| m.borrow().clone());
                     if let Some(shown) = shown
                         && !Rc::ptr_eq(&shown, &me)

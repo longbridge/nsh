@@ -24,7 +24,7 @@ use std::{
 
 use nsh_base::{
     ContextMenuEvents, MenuButtonItem, MenuEvent, SubmenuEvent, context_menu, dialog, input, menu,
-    menu_item, submenu,
+    menu_item, submenu, toolbar, toolbar_group,
 };
 use nsh_core::{
     Checked, Command, MountItem, NodeId, Size,
@@ -2952,4 +2952,116 @@ fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
         before + 1,
         "a menu without a trigger warns once"
     );
+}
+
+#[component]
+fn UnmountableBarMenus() -> impl IntoElement {
+    let show_file = move || !nsh_core::element::reduce_motion();
+    view().child(nsh_core::element::catch_error(
+        move || {
+            toolbar()
+                .flex_row()
+                .child(
+                    menu()
+                        .trigger(view().w(px(60.0)).h(px(32.0)).child(text("Edit")))
+                        .child(menu_item().child(text("Undo"))),
+                )
+                .child(when(show_file, || {
+                    menu()
+                        .trigger(view().w(px(60.0)).h(px(32.0)).child(text("File")))
+                        .child(menu_item().child(text("New File")))
+                }))
+        },
+        |err, _| text(format!("PANICKED: {}", err.message)),
+    ))
+}
+
+#[test]
+fn unmounting_open_bar_menu_clears_bar_handle_without_panic_on_hover() {
+    let mut app = start_on(
+        nsh_testing::windowed_root::<UnmountableBarMenus>(),
+        Os::MacOs,
+    );
+    // Open Edit first, then hover File to verify both menus share the bar's `open_menu`.
+    app.app.press("text:Edit").unwrap();
+    app.app.wait_for("text:Undo").unwrap();
+    app.app.hover("text:File").unwrap();
+    app.app.wait_for("text:New File").unwrap();
+
+    // Unmount the open File menu while `bar.open_menu` still referenced it.
+    app.app
+        .set_environment("hide-file", |env| env.reduce_motion = true)
+        .unwrap();
+    app.app.settle();
+    assert!(!app.app.shows("File"));
+
+    // Hovering Edit must not invoke the disposed File menu's handle (panic)
+    // and must not open Edit since no menu is currently open.
+    app.app.hover("text:Edit").unwrap();
+    app.app.settle();
+    assert!(
+        app.app
+            .screen()
+            .texts()
+            .iter()
+            .all(|t| !t.starts_with("PANICKED")),
+        "unmounted bar menu caused a panic on hover: {:?}",
+        app.app.screen().texts()
+    );
+    assert!(!app.app.shows("Undo"));
+
+    // Pressing Edit still opens it normally afterward.
+    app.app.press("text:Edit").unwrap();
+    app.app.wait_for("text:Undo").unwrap();
+}
+
+#[component]
+fn DisabledGroupBarMenus() -> impl IntoElement {
+    view().child(
+        toolbar()
+            .flex_row()
+            .child(
+                toolbar_group()
+                    .flex_row()
+                    .child(
+                        menu()
+                            .trigger(view().w(px(60.0)).h(px(32.0)).child(text("File")))
+                            .child(menu_item().child(text("New File"))),
+                    )
+                    .child(
+                        menu()
+                            .trigger(view().w(px(60.0)).h(px(32.0)).child(text("Edit")))
+                            .child(menu_item().child(text("Undo"))),
+                    ),
+            )
+            .child(
+                toolbar_group().flex_row().disabled(true).child(
+                    menu()
+                        .trigger(view().w(px(60.0)).h(px(32.0)).child(text("Admin")))
+                        .child(menu_item().child(text("Danger"))),
+                ),
+            ),
+    )
+}
+
+#[test]
+fn hovering_disabled_bar_menu_trigger_does_not_open_it_or_close_active_menu() {
+    let mut app = start_on(
+        nsh_testing::windowed_root::<DisabledGroupBarMenus>(),
+        Os::MacOs,
+    );
+    app.app.press("text:File").unwrap();
+    app.app.wait_for("text:New File").unwrap();
+
+    // Hovering a menu inside a disabled ToolbarGroup must neither close File
+    // nor force open the disabled Admin menu.
+    app.app.hover("text:Admin").unwrap();
+    app.app.settle();
+    assert!(app.app.shows("New File"));
+    assert!(!app.app.shows("Danger"));
+
+    // Hovering an enabled sibling menu in the same bar still switches menus.
+    app.app.hover("text:Edit").unwrap();
+    app.app.wait_for("text:Undo").unwrap();
+    assert!(!app.app.shows("New File"));
 }
