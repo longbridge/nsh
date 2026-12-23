@@ -1345,9 +1345,10 @@ fn content(
         .child(rows);
     // A popup fits its items, not what else it holds: what `empty` and the
     // footer say often follows the query (`Create "…"`), and the popup would
-    // change its width under the user's typing. They are as wide as the
-    // popup's inside, which a margin as wide takes back from what they ask
-    // of it.
+    // change its width under the user's typing; a header's title longer
+    // than every row would widen it past its trigger's side of the window.
+    // They are as wide as the popup's inside, which a margin as wide takes
+    // back from what they ask of it.
     let fitted = !is_terminal() && !sheet;
     let inside = signal(None::<Points>);
     let given = move || inside.get().or(width.get()).unwrap_or_default();
@@ -1372,7 +1373,12 @@ fn content(
     );
     let sizer = fitted.then(|| sizer(lb, width, inside, parts));
     let mut content = vec![
-        parts.header.place(|h| h),
+        parts.header.place(move |h| match fitted {
+            true => h
+                .w(move || Length::from(given()))
+                .me(move || Length::from(-given())),
+            false => h,
+        }),
         search.into_element(),
         rule.into_element(),
         list.into_element(),

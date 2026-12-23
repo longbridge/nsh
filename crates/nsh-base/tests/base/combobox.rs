@@ -1830,6 +1830,9 @@ fn DynamicComboboxWidthHarness() -> impl IntoElement {
             .w(px(80.0))
             .h(px(30.0))
             .popup_class("p-1 border")
+            .header(text(
+                "A header longer than the widest of the titles in the list below",
+            ))
             .empty(text(
                 "No model of this name was found in the whole catalog of models",
             ))
@@ -1899,6 +1902,19 @@ fn filtering_keeps_the_popup_width_and_replacing_items_resizes_it() {
             && footer.size.width < wide
             && footer.size.height > px(30.0),
         "the footer wraps in the popup's width: {footer:?} in {wide:?}"
+    );
+    // So does the header's: it does not widen the popup either.
+    let header = app
+        .screen()
+        .layout("text:A header longer than the widest of the titles in the list below")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        header.size.width > wide - px(30.0)
+            && header.size.width < wide
+            && header.size.height > px(30.0),
+        "the header wraps in the popup's width: {header:?} in {wide:?}"
     );
 
     // Filtering down to "Zig", then to nothing: the popup does not jump
