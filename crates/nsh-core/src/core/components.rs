@@ -9731,10 +9731,14 @@ impl<M: TextEngine> Core<M> {
                 // grant a page there would, so a redirect cannot carry it to
                 // a host the web view may not show. One of the page's own
                 // content (`data:`, `blob:`) reaches no host, and stays
-                // allowed as it was.
+                // allowed as it was. So does one of a URL scheme the web
+                // view serves, whichever page asks: its bytes are the app's.
                 let refused = (!self.access.is_unrestricted()
                     && !page_content(&offer.url)
-                    && !self.access.allows_webview(&offer.url))
+                    && !self.access.allows_webview(&offer.url)
+                    && !self
+                        .key(id)
+                        .is_ok_and(|key| self.serves_web_url(key, &offer.url)))
                 .then(|| super::not_granted("the download", &offer.url, "webview.hosts"));
                 if let Some(message) = &refused {
                     self.deny(message.clone());
