@@ -1862,3 +1862,108 @@ mount(() => {
 "#,
     );
 }
+
+/// The app root > a Rust component > a `<Window>`: a Rust component in it
+/// is in that window, not in the app root the outer one is in.
+#[test]
+fn a_rust_component_above_a_window_element_does_not_hide_the_window() {
+    use nsh_core::desktop::CloseReason;
+    let (engine, rx, windows) = windows_hearing_close_presses(
+        r#"import { mount, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { ClosePresses, Group } from "test/ui";
+
+mount(() => (
+  <Group><Window id="inner"><View><ClosePresses keep /></View></Window></Group>
+));
+"#,
+        "rust inner 0",
+    );
+    let [(id, inner, Some(false))] = &windows[..] else {
+        panic!("one window opens and stays open on a press: {windows:?}");
+    };
+    assert_eq!(id, "inner");
+    press_close(&engine, *inner, CloseReason::CloseButton);
+    assert_eq!(changed_texts(&rx), ["rust inner 1 CloseButton"]);
+}
+
+/// A `<Window>` > a Rust component > another `<Window>`: a Rust component
+/// in each hears the presses of its own and sets its own.
+#[test]
+fn a_rust_component_between_two_windows_hides_neither() {
+    use nsh_core::desktop::CloseReason;
+    let (engine, rx, windows) = windows_hearing_close_presses(
+        r#"import { mount, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { ClosePresses, Group } from "test/ui";
+
+mount(() => (
+  <Window id="outer">
+    <View>
+      <ClosePresses />
+      <Group><Window id="inner"><View><ClosePresses keep /></View></Window></Group>
+    </View>
+  </Window>
+));
+"#,
+        "rust inner 0",
+    );
+    let window = |wanted: &str| {
+        windows
+            .iter()
+            .find(|(id, ..)| id == wanted)
+            .unwrap_or_else(|| panic!("{wanted} opens: {windows:?}"))
+    };
+    let (outer, inner) = (window("outer"), window("inner"));
+    assert_eq!(inner.2, Some(false), "it stays open");
+    assert_ne!(outer.2, Some(false), "it closes on a press");
+    press_close(&engine, inner.1, CloseReason::CloseButton);
+    assert_eq!(changed_texts(&rx), ["rust inner 1 CloseButton"]);
+    press_close(&engine, outer.1, CloseReason::Shortcut);
+    assert_eq!(changed_texts(&rx), ["rust outer 1 Shortcut"]);
+}
+
+/// What a Rust component provides reaches the Rust components in a window
+/// JS opens in its children, the nearest first; only the window is their
+/// own. In a window Rust opens around JS children it is that one.
+#[test]
+fn windows_in_a_rust_component_keep_what_it_provides() {
+    let (engine, rx) = crate::components::start_with(
+        r#"import { mount, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { Provides, ProvidesWindow, ReadsProvided } from "test/ui";
+
+mount(() => (
+  <Provides value="far">
+    <ReadsProvided />
+    <Window id="first"><View><ReadsProvided /></View></Window>
+    <Window id="second">
+      <Provides value="near">
+        <ReadsProvided />
+        <Window id="third"><ReadsProvided /></Window>
+      </Provides>
+    </Window>
+    <ProvidesWindow><ReadsProvided /></ProvidesWindow>
+  </Provides>
+));
+"#,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    assert_eq!(
+        changed_texts(&rx),
+        [
+            "in first: far",
+            "in main: far",
+            "in rust: far",
+            "in second: near",
+            "in third: near",
+        ]
+    );
+    drop(engine);
+}

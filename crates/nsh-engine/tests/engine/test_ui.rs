@@ -31,6 +31,9 @@ pub(crate) fn registry() -> Registry {
         .register::<WindowArea>()
         .register::<HidesTitleBar>()
         .register::<ClosePresses>()
+        .register::<Provides>()
+        .register::<ProvidesWindow>()
+        .register::<ReadsProvided>()
         .register::<ThemeToggle>();
     registry
 }
@@ -672,6 +675,54 @@ pub(crate) fn ClosePresses(props: ClosePressesProps) -> impl IntoElement {
             None => format!("rust {} {count}", window.id()),
         }
     })
+}
+
+// --- Provides: a context around JS children ----------------------------------
+
+/// What [`Provides`] provides.
+#[derive(Clone)]
+struct Provided(SharedString);
+
+/// A value for the [`ReadsProvided`] in its children.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct ProvidesProps {
+    /// The value.
+    pub(crate) value: Prop<SharedString>,
+    /// What reads it.
+    pub(crate) children: Prop<Children>,
+}
+
+/// Provides a value to its children ([`ProvidesProps`]).
+#[component]
+pub(crate) fn Provides(props: ProvidesProps) -> impl IntoElement {
+    provide_context(Provided(props.value.get_untracked()));
+    view().child(props.children)
+}
+
+/// What a [`ProvidesWindow`] shows.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct ProvidesWindowProps {
+    /// Its window's content.
+    pub(crate) children: Prop<Children>,
+}
+
+/// Shows its children in a window Rust opens, `rust`.
+#[component]
+pub(crate) fn ProvidesWindow(props: ProvidesWindowProps) -> impl IntoElement {
+    let children = props.children;
+    view().child(
+        nsh_core::element::desktop::window()
+            .id("rust")
+            .content(move || view().child(children)),
+    )
+}
+
+/// `in <window id>: <the provided value>` where it renders.
+#[component]
+pub(crate) fn ReadsProvided() -> impl IntoElement {
+    let window = nsh_core::element::desktop::current_window();
+    let provided = use_context::<Provided>().map_or("nothing".into(), |p| p.0);
+    text(format!("in {}: {provided}", window.id()))
 }
 
 /// Switches the app's appearance from Rust (`set_color_scheme`) when pressed.

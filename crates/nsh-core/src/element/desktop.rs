@@ -208,7 +208,8 @@ pub fn current_window() -> WindowRef {
 }
 
 /// The ref of a window JS opened (`<Window>` of `nsh/desktop`) at node
-/// `node`, under its own owner, for the Rust components rendered inside it:
+/// `node`, under its own owner, for the Rust components rendered inside it
+/// (which read the rest of their context from `above`):
 /// [`current_window`] finds it as it finds a [`window`]'s, with the state
 /// and title bar area `reported` gives and [`WindowRef::report`] keeps, and
 /// the close presses it passes on.
@@ -218,8 +219,9 @@ pub(crate) fn js_window(
     node: crate::NodeId,
     executor: &Rc<super::Executor>,
     reported: (Option<WindowState>, Edges<Points>),
+    above: Owner,
 ) -> (Owner, WindowRef) {
-    Owner::detached().run(|| {
+    above.run(|| {
         super::create_root(|| {
             let element = ElementRef::new(executor);
             if let Some(target) = element.target() {

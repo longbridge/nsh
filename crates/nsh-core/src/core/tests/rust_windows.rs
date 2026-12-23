@@ -780,6 +780,133 @@ fn a_close_press_that_closes_a_js_window_is_heard_first() {
     owner.dispose();
 }
 
+/// JS may remove a window's node before the platform reports it closed, or
+/// without such a report: its ref goes with the node, and a late report
+/// keeps nothing.
+#[test]
+fn the_ref_of_a_js_window_goes_with_its_node() {
+    let mut c = js_windows_with_components();
+    let area = WindowEvent::TitleBar(crate::geometry::Edges {
+        top: px(28.0),
+        ..Default::default()
+    });
+    report(&mut c, 2, area.clone());
+    assert!(c.keeps_js_window(2) && c.keeps_js_window(6));
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            Op::Release { id: 2 },
+        ],
+    );
+    while c.commit().is_some() {}
+    assert!(!c.keeps_js_window(2), "nothing is kept of it");
+    report(&mut c, 2, area);
+    assert!(!c.keeps_js_window(2), "nor of a late report");
+    let reason = crate::desktop::CloseReason::CloseButton;
+    assert_eq!(
+        report(&mut c, 6, WindowEvent::ClosePress { reason }).1,
+        ["right close CloseButton"]
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct AroundWindowProps {
+    children: crate::element::Prop<crate::element::Children>,
+}
+
+/// Provides a signal of its own to what JS places in it.
+#[component]
+fn AroundWindow(props: AroundWindowProps) -> impl IntoElement {
+    crate::element::provide_context(signal(7));
+    view().child(props.children)
+}
+
+/// Reads the [`AroundWindow`]'s signal as it goes.
+#[component]
+fn ReadsAsItGoes() -> impl IntoElement {
+    let around = crate::element::use_context::<Signal<i32>>().expect("provided");
+    let id = current_window().id().to_owned();
+    crate::element::cleanup(move || {
+        HEARD.with(|h| {
+            h.borrow_mut()
+                .push(format!("{id} goes, {:?}", around.try_get()))
+        });
+    });
+    text("Window")
+}
+
+/// A component in a window JS opened goes before what the component around
+/// the window made, whichever node JS releases first.
+#[test]
+fn what_a_js_window_shows_goes_before_the_component_around_it() {
+    const AROUND: NodeId = 2;
+    const WINDOW: NodeId = 4;
+    const INSIDE: NodeId = 6;
+    for order in [
+        [AROUND, WINDOW, INSIDE],
+        [WINDOW, AROUND, INSIDE],
+        [INSIDE, WINDOW, AROUND],
+    ] {
+        HEARD.with(|h| h.borrow_mut().clear());
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        let mut registry = crate::element::Registry::new();
+        registry.register::<AroundWindow>();
+        registry.register::<ReadsAsItGoes>();
+        c.set_components(registry);
+        let mut open = OpenWindow::default();
+        open.options.id = "inner".into();
+        let create = |id, tag| Op::Create { id, tag };
+        let host = |id, name: &str| Op::SetProp {
+            id,
+            prop: crate::Prop::Component(name.into()),
+        };
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        apply(
+            &mut c,
+            vec![
+                create(AROUND, Tag::View),
+                host(AROUND, std::any::type_name::<AroundWindow>()),
+                create(WINDOW, Tag::Modal),
+                Op::Command {
+                    id: WINDOW,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                },
+                create(INSIDE, Tag::View),
+                host(INSIDE, std::any::type_name::<ReadsAsItGoes>()),
+                insert(WINDOW, INSIDE),
+                insert(AROUND, WINDOW),
+                insert(ROOT_ID, AROUND),
+            ],
+        );
+        while c.commit().is_some() {}
+        let mut ops = vec![Op::Remove {
+            parent: ROOT_ID,
+            child: AROUND,
+        }];
+        ops.extend(order.map(|id| Op::Release { id }));
+        apply(&mut c, ops);
+        while c.commit().is_some() {}
+        assert_eq!(
+            HEARD.with(|h| h.borrow().clone()),
+            ["inner goes, Some(7)"],
+            "{order:?}"
+        );
+        assert!(!c.keeps_js_window(WINDOW));
+    }
+}
+
 /// The root's desktop commands that are not about a window.
 fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
     batch
