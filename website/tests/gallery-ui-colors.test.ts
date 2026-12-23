@@ -36,6 +36,10 @@ const allowed: Record<string, string> = {
   'website/demos/home-chat.tsx': "the home page's chat, drawn in that showcase's own system palette",
 };
 
+/** The Effects pages' demos: artwork on a stage that is always dark, whose
+ * colors are the content, not the interface's look. */
+const isEffect = (file: string) => /^website\/demos\/fx-[\w-]+\.tsx$/.test(file);
+
 /** Color literals and spliced token values, by what each is. */
 const rules: [string, RegExp][] = [
   ['a hex color', /#[0-9a-fA-F]{3,8}\b/],
@@ -91,7 +95,7 @@ test('the guard finds color literals and spliced values, not comments or tokens'
 test('the shared looks and the demo adapters take their colors from the theme', () => {
   const report: string[] = [];
   for (const file of scanned.flatMap(files)) {
-    if (Object.hasOwn(allowed, file)) continue;
+    if (Object.hasOwn(allowed, file) || isEffect(file)) continue;
     for (const line of violations(readFileSync(join(root, file), 'utf8'))) report.push(`${file}:${line}`);
   }
   expect(report).toEqual([]);

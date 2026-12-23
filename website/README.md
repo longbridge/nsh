@@ -217,6 +217,26 @@ and the catalog's workflow dispatches
 `website.yml` after each merge and its weekly star refresh, with its
 `DOCS_DISPATCH_TOKEN` secret.
 
+## Effects
+
+`/effects` (`src/components/EffectsWall.astro`, `EffectDetail.astro`) shows motion
+and visual effects, each a demo in `demos/fx-<id>.tsx`. To add one, write the demo
+and give it an entry in `src/lib/effects.ts`; an entry whose demo is missing is left
+out, and so is the nav's link when a version has none. `platforms` lists only the
+platforms the effect has been run on. The pages' text is English in both languages.
+
+The wall's stills and loops are recorded from the running demos into
+`public/effects/<id>.webp` and `<id>.mp4`; without them a tile shows its name.
+Record an effect again after changing its demo, and give a new one a scene in the
+script (what to press and drag, ending as it began):
+
+```sh
+bun run play                                # the player and the demos
+python3 scripts/effects-media.py [id ...]   # Chrome, ffmpeg, Python's playwright and Pillow
+```
+
+`src/lib/masonry.ts` places the tiles, at build time and again when a filter changes.
+
 ## Playground
 
 `/playground` (`src/components/Playground.astro`, `src/lib/playground-client.ts`)
@@ -318,6 +338,7 @@ player, or editing a demo, invalidates Astro's content cache automatically
 | `src/lib/code-tabs-client.ts` | Switches code tabs, page-wide, and remembers the choice |
 | `src/lib/demo.js` | Demo sources, the demo frame and the demo panel markup |
 | `src/lib/showcases.ts`, `showcase-browser.ts` | App Stories: the catalog, its READMEs and media; search, sorting and pages |
+| `src/lib/effects.ts`, `masonry.ts`, `effects-client.ts`, `effects-markdown.ts` | Effects: the list, the wall's layout, playing and filtering, the Markdown |
 | `src/lib/markdown-endpoint.ts`, `llms.ts` | `<page>.md`, `llms.txt`, `llms-full.txt` |
 | `src/pages/[section]/[...slug].astro` | Content pages (and `zh-CN/`); `[section].md.ts` / `[...slug].md.ts` the Markdown |
 | `src/components/Home.astro` | The home page in both languages |

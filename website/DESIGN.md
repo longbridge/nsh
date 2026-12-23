@@ -246,6 +246,25 @@ in the room `--arch-room` keeps.
 - Code shown as "a file you wrote" uses the macOS window frame
   (`.code-window`): traffic lights, centred title.
 
+## Effects
+
+`/effects` is a wall of pictures, and `/effects/<id>` one effect on a big
+stage. Both are always dark: `BaseLayout`'s `theme="dark"` keeps the dark
+tokens whatever the reader chose, and the nav's theme switch stays in place,
+disabled on Dark.
+
+- The wall shows no title (its `h1` is for screen readers) and no copy: one
+  row of categories, then tiles 8px apart with 6px corners, in 4, 3, 2 or 1
+  columns by the wall's width. Each tile goes to the shortest column, in order;
+  the page is laid out when it is built, so nothing moves as it loads.
+- A tile is a still. A short silent loop plays while it is pointed at or
+  focused, and on touch in the tile nearest the middle; reduced motion and data
+  saving keep the still. The player never runs in a tile.
+- The name is a glass chip at the lower start corner, shown on hover and focus,
+  and always on touch.
+- The stage's height follows the screen, not the demo, with the effect's name
+  in view below it. The app fills it, unframed, as on the reader's own device.
+
 ## Motion
 
 Entrances: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,

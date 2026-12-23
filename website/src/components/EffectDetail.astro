@@ -1,0 +1,189 @@
+---
+// An effect's page: the demo running on a big stage, what it is and where it
+// helps, its source, and the effects next to it. The stage is the site's demo
+// player (`play/index.html#<demo>`) without a frame or an idiom of our
+// choosing: the app sees the reader's own device.
+import EffectTile from './EffectTile.astro';
+import Badge from './ui/Badge.astro';
+import Button from './ui/Button.astro';
+import { demoSource, hasPlayer, highlight } from '../lib/demo.js';
+import { relatedEffects, slugOf, type Effect } from '../lib/effects';
+import { BASE, type Lang } from '../lib/site';
+
+export interface Props {
+  effect: Effect;
+  /** Every effect of the wall, in its order. */
+  effects: Effect[];
+  lang?: Lang;
+}
+
+const { effect, effects, lang = 'en' } = Astro.props;
+const link = (path: string) => `${BASE}${lang === 'zh-CN' ? 'zh-CN/' : ''}${path}`;
+const at = effects.findIndex((other) => other.id === effect.id);
+const around = (step: number) => effects[(at + step + effects.length) % effects.length];
+const related = relatedEffects(effect, effects);
+const player = `${BASE}play/index.html?theme=dark#${effect.demo}`;
+const file = `${effect.demo}.tsx`;
+const code = await highlight(demoSource(effect.demo) ?? '');
+const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+const external = arrow('M7 7h10v10M7 17 17 7');
+---
+
+<div class="effect" lang="en">
+  <div class="effect__bar">
+    <Button variant="ghost" size="sm" href={link('effects')}>
+      <Fragment set:html={arrow('m12 19-7-7 7-7M19 12H5')} />
+      All effects
+    </Button>
+    {effects.length > 1 && (
+      <nav aria-label="Effects">
+        <Button variant="ghost" size="sm" href={link(`effects/${around(-1).id}`)} rel="prev" title={around(-1).name}>
+          <Fragment set:html={arrow('m15 18-6-6 6-6')} />
+          Previous
+        </Button>
+        <Button variant="ghost" size="sm" href={link(`effects/${around(1).id}`)} rel="next" title={around(1).name}>
+          Next
+          <Fragment set:html={arrow('m9 18 6-6-6-6')} />
+        </Button>
+      </nav>
+    )}
+  </div>
+
+  <div class="effect__stage">
+    {hasPlayer()
+      ? <iframe src={player} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
+      : <p>Run it on a simulator or device: <code>nsh run website/demos/{file}</code></p>}
+  </div>
+
+  <header class="effect__about">
+    <div data-pagefind-body>
+      <h1 data-pagefind-meta="title">{effect.name}</h1>
+      <p>{effect.description}</p>
+      <p class="effect__good">{effect.goodFor}</p>
+    </div>
+    <div class="effect__actions">
+      <Button variant="secondary" href={link(`playground#demo=${effect.demo}`)}>Playground</Button>
+      {hasPlayer() && (
+        <Button variant="outline" size="icon" href={player} target="_blank" rel="noopener" aria-label="Open in new tab" title="Open in new tab">
+          <Fragment set:html={external} />
+        </Button>
+      )}
+    </div>
+  </header>
+
+  <div class="effect__body">
+    <section aria-labelledby="effect-source">
+      <div class="effect__head">
+        <h2 id="effect-source">Source</h2>
+        <code>{file}</code>
+        <Button variant="secondary" size="sm" data-copy><span aria-live="polite">Copy</span></Button>
+      </div>
+      <div class="effect__code" data-code set:html={code} />
+    </section>
+    <dl class="effect__facts">
+      <div>
+        <dt>Techniques</dt>
+        <dd class="effect__techniques">
+          {effect.techniques.map((name) => <Badge variant="outline" href={link(`effects?technique=${slugOf(name)}`)}>{name}</Badge>)}
+        </dd>
+      </div>
+      <div>
+        <dt>Platforms</dt>
+        <dd>{effect.platforms.join(', ')}</dd>
+      </div>
+      <div>
+        <dt>Inspired by</dt>
+        <dd><a href={effect.inspiredBy.url} target="_blank" rel="noopener noreferrer">{effect.inspiredBy.name}</a></dd>
+      </div>
+    </dl>
+  </div>
+
+  {related.length > 0 && (
+    <section class="effect__related" aria-labelledby="effect-related">
+      <h2 id="effect-related">Related effects</h2>
+      <div>{related.map((other) => <EffectTile effect={other} lang={lang} />)}</div>
+    </section>
+  )}
+</div>
+
+<script>
+  import { playSound } from '../lib/sound';
+
+  for (const root of document.querySelectorAll<HTMLElement>('.effect')) {
+    const button = root.querySelector<HTMLButtonElement>('[data-copy]')!;
+    const label = button.querySelector('span')!;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    button.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(root.querySelector('[data-code] code')?.textContent ?? '');
+      } catch {
+        return;
+      }
+      playSound('success', 0.3);
+      label.textContent = 'Copied';
+      clearTimeout(timer);
+      timer = setTimeout(() => (label.textContent = 'Copy'), 1600);
+    });
+  }
+</script>
+
+<style is:global>
+  .effect { width: min(100% - 3rem, var(--layout-max-width)); margin-inline: auto; padding-bottom: 5rem; }
+  .effect__bar { display: flex; align-items: center; justify-content: space-between; height: 3.25rem; margin-inline: -0.6rem; }
+  .effect__bar nav { display: flex; }
+
+  /* Fixed for the screen, so nothing below moves while the demo loads; the
+     name shows under it on the first screen. `svh`: a phone's address bar
+     coming and going does not resize the app. */
+  .effect__stage {
+    height: clamp(30rem, 100svh - var(--nav-height) - 11rem, 48rem);
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--background);
+  }
+  .effect__stage iframe { display: block; width: 100%; height: 100%; border: 0; color-scheme: dark; }
+  .effect__stage p { display: grid; place-content: center; gap: 0.5rem; height: 100%; margin: 0; padding: 1rem; color: var(--muted-foreground); font-size: 0.875rem; text-align: center; }
+  .effect__stage code { color: var(--foreground); font: 0.8125rem/1.5 var(--font-mono); overflow-wrap: anywhere; }
+
+  .effect__about { display: flex; align-items: start; justify-content: space-between; gap: 1rem 2rem; padding-block: 1.5rem 2.5rem; }
+  .effect__about h1 { margin: 0; font-size: clamp(1.9rem, 3vw, 2.4rem); font-weight: 600; line-height: 1.1; letter-spacing: -0.03em; }
+  .effect__about p { max-width: 40rem; margin: 0.6rem 0 0; font-size: 1.05rem; line-height: 1.6; }
+  .effect__about .effect__good { margin-top: 0.15rem; color: var(--muted-foreground); }
+  .effect__actions { display: flex; flex-shrink: 0; gap: 0.5rem; padding-top: 0.25rem; }
+
+  .effect__body { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 2.5rem 3rem; align-items: start; }
+  .effect h2 { margin: 0; font-size: 1.125rem; font-weight: 600; line-height: 1.3; }
+  .effect__head { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
+  .effect__head code { overflow: hidden; color: var(--muted-foreground); font: 0.75rem/1.4 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+  .effect__head button { min-width: 4.75rem; margin-inline-start: auto; }
+  .effect__code pre { max-height: 36rem; margin: 0; padding: 1rem 1.25rem; overflow: auto; border: 1px solid var(--border); border-radius: 14px; font: 0.8125rem/1.65 var(--font-mono); overscroll-behavior: auto; }
+
+  .effect__facts { display: grid; gap: 1.5rem; margin: 0; font-size: 0.875rem; line-height: 1.5; }
+  .effect__facts dt { margin-bottom: 0.5rem; color: var(--foreground); font-weight: 600; }
+  .effect__facts dd { margin: 0; color: var(--muted-foreground); }
+  .effect__facts dd > a:not([data-slot]) { color: var(--doc-link); text-underline-offset: 3px; }
+  .effect__facts dd > a:not([data-slot]):hover { text-decoration: underline; }
+  .effect__techniques { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+  .effect__techniques a:hover { border-color: var(--border-hover); color: var(--foreground); }
+
+  .effect__related { margin-top: 3.5rem; }
+  .effect__related > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 0.75rem; }
+  .effect__related .effect-tile { aspect-ratio: 4 / 3; }
+
+  @media (max-width: 860px) {
+    .effect__body { grid-template-columns: minmax(0, 1fr); }
+    .effect__facts { grid-row: 1; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); }
+  }
+  @media (max-width: 640px) {
+    .effect { width: calc(100% - 2rem); }
+    .effect__bar :is(a) { min-height: 2.75rem; }
+    /* Room beside and below to scroll the page past the demo. */
+    .effect__stage { height: clamp(28rem, 100svh - var(--nav-height) - 9rem, 44rem); }
+    .effect__about { flex-direction: column; }
+    .effect__actions [data-slot="button"] { min-height: 2.75rem; }
+    .effect__actions [data-size="icon"] { min-width: 2.75rem; }
+    .effect__techniques a { min-height: 2.25rem; padding-inline: 0.75rem; }
+    .effect__related > div { grid-template-columns: minmax(0, 1fr); }
+  }
+</style>

@@ -1,0 +1,101 @@
+---
+// The Effects wall: one row of categories, then the tiles in columns
+// (`lib/masonry.ts`). The page is laid out when it is built; the script only
+// filters. `?category=` and `?technique=` open it filtered.
+import EffectTile from './EffectTile.astro';
+import Button from './ui/Button.astro';
+import ToggleGroup from './ui/ToggleGroup.astro';
+import ToggleGroupItem from './ui/ToggleGroupItem.astro';
+import { CATEGORIES, TECHNIQUES, TILE_WIDTH, slugOf, type Effect } from '../lib/effects';
+import { styleText, wallStyles } from '../lib/masonry';
+import type { Lang } from '../lib/site';
+
+export interface Props {
+  effects: Effect[];
+  lang?: Lang;
+}
+
+const { effects, lang = 'en' } = Astro.props;
+const layout = wallStyles(effects.map((effect) => effect.height / TILE_WIDTH));
+const categories = CATEGORIES.filter((category) => effects.some((effect) => effect.category === category));
+const techniques = JSON.stringify(Object.fromEntries(TECHNIQUES.map((name) => [slugOf(name), name])));
+---
+
+<div class="effects" data-effects lang="en">
+  <h1 class="sr-only">Effects</h1>
+  <div class="effects__bar">
+    <ToggleGroup type="multiple" size="sm" spacing={1} aria-label="Category">
+      <ToggleGroupItem type="multiple" on data-filter="">All</ToggleGroupItem>
+      {categories.map((category) => <ToggleGroupItem type="multiple" data-filter={slugOf(category)}>{category}</ToggleGroupItem>)}
+    </ToggleGroup>
+    <Button variant="secondary" size="sm" hidden data-technique data-names={techniques}>
+      <span></span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+    </Button>
+    <p class="sr-only" role="status" data-status></p>
+  </div>
+  <div class="effects__columns">
+    <div class="effects__wall" data-wall style={styleText(layout.wall)}>
+      {effects.map((effect, i) => <EffectTile effect={effect} lang={lang} eager={i < 4} style={styleText(layout.tiles[i])} />)}
+    </div>
+  </div>
+</div>
+<!-- An address with a filter: the tiles stay unseen until the script below has placed them. -->
+<script is:inline>
+  if (/[?&](category|technique)=/.test(location.search)) document.querySelector('[data-effects]').dataset.pending = '';
+</script>
+<script>
+  import { initWall } from '../lib/effects-client';
+  for (const root of document.querySelectorAll<HTMLElement>('[data-effects]')) initWall(root);
+</script>
+
+<style is:global>
+  .effects {
+    width: min(100% - 3rem, var(--layout-max-width));
+    /* The footer stays below the first screen, however few tiles a filter leaves. */
+    min-height: calc(100vh - var(--nav-height));
+    margin-inline: auto;
+    padding-block: 1.25rem 5rem;
+  }
+  .effects__bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 1rem; }
+  .effects__bar [data-slot="toggle-group-item"] { padding-inline: 0.85rem; }
+  .effects__bar [hidden] { display: none; }
+
+  .effects__columns { container-type: inline-size; }
+  .effects__wall {
+    --gap: 8px;
+    --n: 1;
+    --column: calc((100cqw - (var(--n) - 1) * var(--gap)) / var(--n));
+    position: relative;
+    height: var(--height-1);
+  }
+  .effects__wall > .effect-tile {
+    --x: var(--x-1);
+    position: absolute;
+    top: var(--y-1);
+    left: calc(var(--x) * (var(--column) + var(--gap)));
+    width: var(--column);
+    height: calc(var(--ratio) * var(--column));
+  }
+  @container (min-width: 520px) {
+    .effects__wall { --n: 2; height: var(--height-2); }
+    .effects__wall > .effect-tile { --x: var(--x-2); top: var(--y-2); }
+  }
+  @container (min-width: 760px) {
+    .effects__wall { --n: 3; height: var(--height-3); }
+    .effects__wall > .effect-tile { --x: var(--x-3); top: var(--y-3); }
+  }
+  @container (min-width: 1080px) {
+    .effects__wall { --n: 4; height: var(--height-4); }
+    .effects__wall > .effect-tile { --x: var(--x-4); top: var(--y-4); }
+  }
+  .effects[data-pending] :is(.effects__bar, .effects__wall) { visibility: hidden; }
+
+  @media (max-width: 640px) {
+    .effects { width: calc(100% - 2rem); padding-top: 0.75rem; }
+    /* Touch targets of 44px. */
+    .effects__bar [data-slot] { min-height: 2.75rem; }
+    .effects__bar [data-slot="toggle-group"] { flex-wrap: nowrap; }
+    .effects__bar [data-slot="toggle-group-item"] { padding-inline: 0.6rem; }
+  }
+</style>
