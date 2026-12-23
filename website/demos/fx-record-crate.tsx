@@ -727,13 +727,8 @@ function App() {
 
   // A press takes the keyboard with it, so Escape and the arrows work after a pointer too.
   let stage: ViewRef | undefined;
-  /** Whether the keyboard is on the crate: a press focuses it too, and shows no frame. */
-  const ring = signal(false);
-  let pointer = false;
-  const pointed = () => {
-    pointer = true;
-    ring.set(false);
-  };
+  /** After a press, Escape closes what it has opened and brings no frame; any other key does. */
+  const pressed = signal(false);
   let button: ViewRef | undefined;
 
   const colors = (index: number) => [ROOMS[index].wall, ROOMS[index].floor, ROOMS[index].wood, ROOMS[index].mist];
@@ -753,22 +748,15 @@ function App() {
         accessibilityLabel="Records in the crate"
         accessibilityValue={{ min: 1, max: RECORDS.length, now: at() + 1, text: `${RECORDS[at()].title} by ${RECORDS[at()].artist}` }}
         focusable
-        onFocus={() => ring.set(!pointer)}
-        onBlur={() => {
-          pointer = false;
-          ring.set(false);
-        }}
-        onTouchStart={pointed}
+        class="group"
+        onBlur={() => pressed.set(false)}
+        onTouchStart={() => pressed.set(true)}
         onKeyDown={(e) => {
-          // Escape also closes what a press has opened: that brings no frame.
-          if (e.key !== "Escape") ring.set(true);
+          if (e.key !== "Escape") pressed.set(false);
           key(e.key);
         }}
         pan={away() ? undefined : { y: drag }}
-        onPanStart={() => {
-          pointed();
-          stage?.focus();
-        }}
+        onPanStart={() => stage?.focus()}
         onPanEnd={(e) => {
           if (away()) return;
           const y = Math.min(Math.max(e.value?.y ?? 0, 0), LAST * STEP);
@@ -798,7 +786,6 @@ function App() {
           accessibilityElementsHidden
           focusable={false}
           onPress={() => {
-            pointed();
             stage?.focus();
             take(!out());
           }}
@@ -806,7 +793,8 @@ function App() {
         />
         {/* Where the keyboard is: a frame round the crate, as the stage itself is the whole window. */}
         <View
-          style={{ position: "absolute", left: width() / 2 - 165 * scale(), top: height() / 2 - 150 * scale(), width: 330 * scale(), height: 370 * scale(), borderRadius: 18, borderWidth: 2, borderColor: text(), opacity: ring() ? 1 : 0, pointerEvents: "none" }}
+          class={pressed() ? "opacity-0" : "opacity-0 group-focus-visible:opacity-100"}
+          style={{ position: "absolute", left: width() / 2 - 165 * scale(), top: height() / 2 - 150 * scale(), width: 330 * scale(), height: 370 * scale(), borderRadius: 18, borderWidth: 2, borderColor: text(), pointerEvents: "none" }}
         />
       </View>
 
