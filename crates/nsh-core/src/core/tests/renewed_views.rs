@@ -415,3 +415,121 @@ fn a_child_that_left_a_component_in_a_kept_ones_view_stays_where_it_went() {
 fn a_child_that_left_a_kept_components_root_stays_where_it_went() {
     a_child_that_left_stays_where_it_went::<RootedWrapper>();
 }
+
+/// [`Placer`] whose view's root is another component.
+#[component]
+fn RootedPlacer(props: PlacerProps) -> impl IntoElement {
+    placer().child(props.children)
+}
+
+/// Content 4 of [`mounted`] goes from component `old` to a new one, `ops`
+/// making it as `new`.
+fn move_content(
+    c: &mut Core<FakeEngine>,
+    old: NodeId,
+    new: NodeId,
+    mut ops: Vec<Op>,
+    old_first: bool,
+) {
+    let mut go = vec![remove(ROOT_ID, old), Op::Release { id: old }];
+    ops.extend([insert(new, 4), insert(ROOT_ID, new)]);
+    if old_first {
+        go.append(&mut ops);
+        apply(c, go);
+    } else {
+        ops.append(&mut go);
+        apply(c, ops);
+    }
+    c.commit().unwrap();
+}
+
+/// A component that provides nothing does not end the views in it: they go
+/// on, with their state, in the next one that provides nothing, and are made
+/// again under one that provides something, after any number of moves.
+fn kept_until_the_context_changes<P: Component<Props = PlacerProps>>() {
+    for old_first in [false, true] {
+        let what = format!("{}, old first: {old_first}", std::any::type_name::<P>());
+        let mut c = mounted::<Provider, Leaf>();
+        let mut registry = Registry::new();
+        registry
+            .register::<Provider>()
+            .register::<P>()
+            .register::<Leaf>();
+        c.set_components(registry);
+        let texts = |accent: u32, a: u32, b: u32| {
+            [
+                format!("a accent {accent} presses {a}"),
+                "region".into(),
+                format!("b accent {accent} presses {b}"),
+                "region".into(),
+            ]
+        };
+
+        // Out of the provider: made again, without its accent.
+        move_content(&mut c, 2, 10, host::<P>(10), old_first);
+        assert_eq!(shown(&c, 10), texts(0, 0, 0), "{what}");
+        press(&mut c, 6);
+        press(&mut c, 8);
+        let instances = c.components.instances.len();
+        for (old, new) in [(10, 12), (12, 10), (10, 12)] {
+            move_content(&mut c, old, new, host::<P>(new), old_first);
+            assert_eq!(shown(&c, new), texts(0, 1, 1), "{what}");
+            assert_eq!(c.components.instances.len(), instances, "{what}");
+        }
+
+        // Into a provider again: they see its accent.
+        move_content(&mut c, 12, 2, provider_ops::<Provider>(2, 3), old_first);
+        assert_eq!(shown(&c, 2), texts(3, 0, 0), "{what}");
+        press(&mut c, 6);
+        press(&mut c, 8);
+        assert_eq!(shown(&c, 2), texts(3, 1, 1), "{what}");
+        assert!(c.components.displaced.is_empty(), "{what}");
+        assert!(c.components.ended.is_empty(), "{what}");
+    }
+}
+
+#[test]
+fn kept_content_keeps_its_state_until_the_context_changes() {
+    kept_until_the_context_changes::<Placer>();
+    kept_until_the_context_changes::<RootedPlacer>();
+}
+
+/// Its view stays while JS keeps it out of the tree, and sees where it is
+/// placed next; released there, nothing is left of it.
+#[test]
+fn content_kept_out_of_the_tree_sees_where_it_is_placed_next() {
+    let out = || {
+        let mut c = mounted::<Provider, Leaf>();
+        let mut registry = Registry::new();
+        registry
+            .register::<Provider>()
+            .register::<Placer>()
+            .register::<Leaf>();
+        c.set_components(registry);
+        move_content(&mut c, 2, 10, host::<Placer>(10), false);
+        press(&mut c, 6);
+        apply(&mut c, vec![remove(ROOT_ID, 10), Op::Release { id: 10 }]);
+        c.commit();
+        c.commit();
+        c
+    };
+    let mut c = out();
+    apply(&mut c, vec![insert(ROOT_ID, 4)]);
+    c.commit();
+    assert_eq!(shown(&c, 4)[0], "a accent 0 presses 1");
+
+    let mut c = out();
+    let mut ops = provider_ops::<Provider>(2, 3);
+    ops.extend([insert(2, 4), insert(ROOT_ID, 2)]);
+    apply(&mut c, ops);
+    c.commit();
+    assert_eq!(shown(&c, 2)[0], "a accent 3 presses 0");
+
+    let mut c = out();
+    for id in [8, 6, 4] {
+        apply(&mut c, vec![Op::Release { id }]);
+        c.commit();
+    }
+    assert!(c.components.instances.is_empty());
+    assert!(c.components.displaced.is_empty());
+}

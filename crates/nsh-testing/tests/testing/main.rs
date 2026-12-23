@@ -1317,7 +1317,7 @@ fn content_kept_as_the_component_around_it_is_made_again_works() {
         .unwrap()
         .join("queries/KeptContent.test.tsx");
     let results = run_file(&run, &file, &mut |_| {}).unwrap();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
     for result in &results {
         assert!(result.failure.is_none(), "{result:?}");
     }
