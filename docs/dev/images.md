@@ -132,6 +132,9 @@
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).
+- **Natural size on Android** (`ImageFit.naturalPoints`), for `none` and `scale-down`: in points, the size the source declares
+  (`ImageSource::size`), an SVG's own, or the source's pixels before it was decoded smaller over the density in its file name; never
+  over the screen's. The image and its placeholder each carry their own (`Mounter`'s `IMAGE`).
 - **Disk cache** (`nsh_core::image::DiskCache`, `image/cache.rs`): the encoded bytes of every `http(s)://` image (views,
   canvases, `getSize` / `prefetch`) are kept on disk on every native backend, so an app reopened shows what it showed
   without a download, and offline. One implementation in the core; each loader keeps its own networking and routes a
