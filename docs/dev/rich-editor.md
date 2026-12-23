@@ -299,7 +299,8 @@ next key or a caret the editor follows (`follow_sink_caret`), so an edit whose t
 move there from being followed.
 While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
-text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`
+text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays
+at its start. The commit is one transaction tagged with the composition's id (`composition`
 meta, which the history groups). `RichEditorEvent::CompositionChange(bool)` (Rust
 `.on_composition_change`, JS `onCompositionChange({ composing })`) reports each view's start/end transitions,
 including cancellation, after its session flag, held input and composition signal are updated. Updates within an
@@ -388,7 +389,9 @@ The range a gesture made is the touch selection; while it is the selection and t
 (a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's, and, but on
 Android, a 2-point stem of the knob's color along the line) stands at
 each end and moves that end as a finger drags it, scrolling the end into view. Anything else that changes the
-selection drops it (`Rv::touch_follow`, from `take_state`). The system's edit menu opens on the sink
+selection drops it (`Rv::touch_follow`, from `take_state`). On Android a tap also shows the insertion handle under the
+caret (`caret_handle`), whose hit area covers the caret's line: a double tap's taps that land on
+it are handed to the text (`Rv::end_caret_drag`) and select the word on that line. The system's edit menu opens on the sink
 (`ElementRef::open_edit_menu`, `Command::OpenEditMenu`: `UIEditMenuInteraction` on iOS, a floating `ActionMode`
 on Android) over the selection when the long press's finger lifts, after a sweep, a double tap, a handle let go and
 a tap on the selection, and at the caret after a long press on blank space or a tap on the caret. As gpui-kit's

@@ -421,6 +421,42 @@ test("a screen effect pictures each frame of an animated shader, whichever mount
   }
 });
 
+test("each frame shows an effect and the views the engine's frame moved at the same moment", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    // One that draws all the time: it asked for its frame before the animation starts.
+    mount(add(root, [0, 200, 50, 50]), 0, null, true);
+    const effect = mount(add(root, [0, 0, 200, 40], '', '<div style="left:0;top:0;width:20px;height:20px;background:rgb(255,0,0)"></div>'), 1, 0);
+    const child = effect.firstElementChild;
+    await frames(4);
+    const { drawShader } = Player.prototype;
+    let draws = 0;
+    player.drawShader = function (el, t) { if (el === effect) draws++; return drawShader.call(this, el, t); };
+    const apart = [], drawn = [];
+    let at = 0;
+    await new Promise((done) => {
+      player.wasm = {
+        nsh_frame() {
+          at += 10;
+          child.style.left = at + 'px';
+          // What this frame shows, once all its callbacks ran.
+          setTimeout(() => {
+            apart.push(ink(effect._shaderCanvas)[0] - at);
+            drawn.push(draws);
+            draws = 0;
+            if (at < 100) player.requestFrame();
+            else done();
+          }, 0);
+        },
+      };
+      player.requestFrame();
+    });
+    draws = 0;
+    await frames(5);
+    return { apart, drawn, rest: draws };
+  `);
+  assert.deepEqual(got, { apart: Array(10).fill(0), drawn: Array(10).fill(1), rest: 0 });
+});
+
 test("the pictures of a frame list the browser's animations once", { skip: !chromium }, async () => {
   const got = await inPage(`
     const list = root.getAnimations.bind(root);
@@ -541,4 +577,103 @@ test("a picture taken after a color's transition ended shows it in the text that
   assert.equal(got[0], '255,0,0,255');
   assert.ok(!['255,0,0,255', '0,0,255,255'].includes(got[1]), `${got[1]} on the way`);
   assert.equal(got[2], '0,0,255,255');
+});
+
+test('a picture shows a scroll, a zoom, a pull and a pan where they are, beside a native animation', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    // A spinner: the engine wants every frame, and moves nothing here.
+    let spins = true;
+    player.wasm = { nsh_frame() { if (spins) player.requestFrame(); }, nsh_pull() {}, nsh_scroll() {}, nsh_zoom() {} };
+    Object.assign(player, { depth: 0, drive() {}, ownEnd() {}, snapMarkers() {}, scrollEvent() {}, scrolled() {}, updateSpinner() {} });
+    player.requestFrame();
+    // Lines of 10 points, each its own shade: what is at the top says how far it is scrolled.
+    const list = () => {
+      const el = add(root, [0, 0, 100, 100], 'overflow:auto');
+      for (let i = 0; i < 200; i++) add(el, [0, i * 10, 100, 10], 'background:rgb(' + i + ',0,0)');
+      return el;
+    };
+    const line = (c) => Number(pixel(c, 50, 5).split(',')[0]);
+    /** The lines the picture is behind its content by, after each frame of \`start\`'s motion. */
+    const behind = async (kind, start, where) => {
+      const effect = kind === 'effect' ? add(root, [0, 0, 100, 100]) : null;
+      const el = list();
+      effect?.append(el);
+      const view = effect ? mount(effect, 1, 0) : mount(add(root, [0, 0, 100, 100]), 0, 1);
+      await frames(4);
+      const apart = [], places = new Set();
+      start(el);
+      for (let i = 0; i < 12; i++) {
+        await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+        const at = Math.floor((where(el) + 5) / 10);
+        places.add(at);
+        apart.push(line(view._shaderCanvas) - at);
+      }
+      player.endScrollAnimation(el, false);
+      player.cancelGlide(el);
+      player.stopPanGlide(el);
+      player.stopZoom(el);
+      player.stopPull(el);
+      player.dropShader(view);
+      view.remove();
+      el.remove();
+      await frames(2);
+      return { moved: places.size > 5, apart };
+    };
+    const top = (el) => el.scrollTop;
+    const out = {};
+    for (const kind of ['effect', 'backdrop']) {
+      out[kind + ', animated scroll'] = await behind(kind, (el) => player.animateScroll(el, 0, 900), top);
+      out[kind + ', keys'] = await behind(kind, (el) => player.scrollSmoothly(el, 0, 900, true), top);
+      out[kind + ', pan'] = await behind(kind, (el) => player.glide(el, 0, 3000), top);
+      const moves = (el, at) => { el._at = at; el.scrollTop = at; };
+      out[kind + ', pull'] = await behind(kind, (el) => { player.setPull = moves; player.animatePull(el, 900); }, top);
+      out[kind + ', zoom'] = await behind(kind, (el) => {
+        el._zoom = 1;
+        player.contentPoint = () => [0, 0];
+        player.zoomContent = moves;
+        player.animateZoom(el, 900, 0, 0, 0, 0);
+      }, top);
+    }
+    spins = false;
+    return out;
+  `);
+  for (const [name, { moved, apart }] of Object.entries(got)) {
+    assert.ok(moved, `${name} moves`);
+    assert.deepEqual(apart, Array(12).fill(0), name);
+  }
+});
+
+test('a picture shows a view the engine scrolls at once in its frame where it is', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    Object.assign(player, { depth: 0, drive() {}, ownEnd() {} });
+    const out = {};
+    for (const kind of ['effect', 'backdrop']) for (const [name, move] of [
+      ['scrollBy', (el, by) => player.op_sb(['sb', 1, 0, by])],
+      ['scrollTo', (el, by) => player.scrollCommand(el, 0, el.scrollTop + by, false)],
+    ]) {
+      const host = add(root, [0, 0, 100, 100]);
+      const el = add(kind === 'effect' ? host : root, [0, 0, 100, 100], 'overflow:auto');
+      el._applied = 0;
+      if (kind === 'backdrop') root.append(host);
+      for (let i = 0; i < 100; i++) add(el, [0, i * 10, 100, 10], 'background:rgb(' + i + ',0,0)');
+      const view = kind === 'effect' ? mount(host, 1, 0) : mount(host, 0, 1);
+      await frames(4);
+      player.view = () => el;
+      const apart = [];
+      for (let i = 0; i < 4; i++) {
+        player.wasm = { nsh_frame() { move(el, 30); } };
+        player.requestFrame();
+        await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
+        apart.push(Number(pixel(view._shaderCanvas, 50, 5).split(',')[0]) - el.scrollTop / 10);
+        await frames(3);
+      }
+      out[kind + ', ' + name] = [el.scrollTop, ...apart];
+      player.dropShader(view);
+      host.remove();
+      el.remove();
+    }
+    return out;
+  `);
+  const still = [120, 0, 0, 0, 0];
+  assert.deepEqual(got, { 'effect, scrollBy': still, 'effect, scrollTo': still, 'backdrop, scrollBy': still, 'backdrop, scrollTo': still });
 });

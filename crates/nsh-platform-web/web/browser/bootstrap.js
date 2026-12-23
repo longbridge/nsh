@@ -3506,6 +3506,7 @@
 			}
 		};
 		const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
+		const readChildren = (props) => computed(() => memoize(props.children));
 		const context = (defaultValue) => {
 			const key = {}, fallback = { value: defaultValue };
 			const read = () => call(112, key, fallback.value);
@@ -3515,7 +3516,7 @@
 				return root((dispose) => {
 					if (parent) runWithOwner(parent, () => cleanup(dispose));
 					call(113, key, props.value);
-					return untracked(() => memoize(props.children));
+					return readChildren(props);
 				});
 			};
 			return read;
@@ -3527,7 +3528,7 @@
 				if (state) return untracked(() => typeof props.fallback === "function" ? props.fallback(state[0], () => failed.set(void 0)) : props.fallback);
 				return computed(() => {
 					call(113, boundaryKey, failed);
-					return untracked(() => memoize(props.children));
+					return readChildren(props);
 				});
 			});
 		};
@@ -3561,7 +3562,7 @@
 			const count = signal(0);
 			const view = computed(() => {
 				call(113, loadingKey, count);
-				return untracked(() => memoize(props.children));
+				return readChildren(props);
 			});
 			untracked(view);
 			let shown = false, fallback, made = false;
