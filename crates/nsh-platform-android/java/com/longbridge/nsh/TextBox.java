@@ -20,7 +20,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
     // children, only inside it (`Decor.drawClipped`, `Decor.clipsOut`).
     @Override
     public void draw(android.graphics.Canvas canvas) {
-        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+        decor.drawClipped(canvas, this, () -> {
+            decor.drawUnder(canvas, this);
+            super.draw(canvas);
+        });
     }
 
     /**
@@ -111,8 +114,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         this.mounter = mounter;
         setWillNotDraw(false);
         setClipChildren(false);
-        setBackground(decor);
+        decor.decorate(this);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+    }
+
+    @Override
+    protected boolean verifyDrawable(android.graphics.drawable.Drawable who) {
+        return who == decor || super.verifyDrawable(who);
     }
 
     @Override
@@ -161,7 +169,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private Integer selectionColor;
     /** The selection (UTF-16 offsets), or -1 when there is none. */
     private int selStart = -1, selEnd = -1;
-    private android.view.ActionMode mode;
+    android.view.ActionMode mode;
     private SelectionHandle startHandle, endHandle;
     private android.graphics.Paint highlightPaint;
     // Made at first use, like the paints and paths below: most texts are
@@ -504,18 +512,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     return true;
                 }
                 if (itemId == android.R.id.shareText) {
-                    android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND)
-                            .setType("text/plain")
-                            .putExtra(android.content.Intent.EXTRA_TEXT, selectedText());
-                    android.content.Intent chooser = android.content.Intent.createChooser(send, null);
-                    if (SystemUi.activity(getContext()) == null) {
-                        chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                    }
-                    try {
-                        getContext().startActivity(chooser);
-                    } catch (android.content.ActivityNotFoundException ignored) {
-                        // Nothing can share text.
-                    }
+                    SystemUi.shareText(getContext(), selectedText());
                     clearSelection();
                     return true;
                 }

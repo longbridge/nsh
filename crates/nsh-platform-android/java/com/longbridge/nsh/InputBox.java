@@ -65,6 +65,8 @@ final class InputBox extends FrameLayout implements Node {
     private int submit = SUBMIT_AND_BLUR;
     private boolean applying;
     private boolean configured;
+    /** The input type of the last props ({@link InputType}). */
+    private int inputType;
     /** {@link #configure} gives the focus back to the EditText, which has kept it for the app. */
     private boolean refocusing;
 
@@ -503,7 +505,7 @@ final class InputBox extends FrameLayout implements Node {
                    boolean multiline, int maxLength, boolean editable, boolean autoFocus, boolean selectOnFocus,
                    boolean hasSelectionColor, int selectionColor, boolean hasCaretColor, int caretColor,
                    int submit, boolean rtl, String fontFeatures) {
-        boolean wasEditable = this.editable;
+        boolean wasEditable = this.editable, wasMultiline = this.multiline;
         boolean restart = ((this.submit != submit && multiline) || (!wasEditable && editable)) && configured;
         this.multiline = multiline;
         this.editable = editable;
@@ -549,11 +551,17 @@ final class InputBox extends FrameLayout implements Node {
             type |= InputType.TYPE_NUMBER_VARIATION_PASSWORD;
         }
         int selectionStart = edit.getSelectionStart(), selectionEnd = edit.getSelectionEnd();
-        // Before the input type: setSingleLine replaces a password's
-        // transformation (the text would show).
-        edit.setSingleLine(!multiline);
-        if (multiline) edit.setMaxLines(Integer.MAX_VALUE);
-        setInputType(type);
+        // Only as they change: each of these restarts the input method, which ends the word it is composing (the
+        // pinyin typed so far stays as letters). A field that turns red as its text changes keeps the composition.
+        boolean retyped = !configured || type != inputType || multiline != wasMultiline || editable != wasEditable;
+        inputType = type;
+        if (retyped) {
+            // Before the input type: setSingleLine replaces a password's
+            // transformation (the text would show).
+            edit.setSingleLine(!multiline);
+            if (multiline) edit.setMaxLines(Integer.MAX_VALUE);
+            setInputType(type);
+        }
         // After the input type: password types reset the typeface to monospace.
         edit.setTypeface(TextLayouts.typeface(family, weight, italic));
         edit.setFontFeatureSettings(fontFeatures);
@@ -571,13 +579,14 @@ final class InputBox extends FrameLayout implements Node {
             case 5: ime = EditorInfo.IME_ACTION_SEND; break;
             default: ime = multiline && submit == NEWLINE ? EditorInfo.IME_ACTION_NONE : EditorInfo.IME_ACTION_DONE;
         }
+        restart |= configured && ime != edit.getImeOptions();
         edit.setImeOptions(ime);
         edit.setFilters(maxLength >= 0 ? new InputFilter[] {new CharLengthFilter(maxLength)} : new InputFilter[0]);
         // `readonly` keeps focus and selection, as the docs say: the text selects as a selectable TextView's does (a
         // long press on a word, the handles, Copy) while no key listener edits it and no keyboard comes up. Disabling
         // the EditText instead, as before, took the selection away too.
-        // Every time: the input type set above brings back a key listener.
-        if (!editable) edit.setKeyListener(null);
+        // The input type set above brings back a key listener.
+        if (!editable && retyped) edit.setKeyListener(null);
         if (editable == edit.isTextSelectable()) {
             // Either way TextView sets the text again, which puts the caret at 0: the selection stays where it was
             // (an editor's hidden input keeps the caret its editor has), and the move there and back is not one to
@@ -709,7 +718,7 @@ final class InputBox extends FrameLayout implements Node {
         };
         if (java.util.Arrays.equals(now, caret)) return;
         System.arraycopy(now, 0, caret, 0, 4);
-        mounter.eventMap(id, Native.CARET_MOVE, new String[] {"caretX", "caretY", "caretWidth", "caretHeight"},
+        mounter.eventMap(id, Native.CARET_MOVE, new String[] {"boundsX", "boundsY", "boundsWidth", "boundsHeight"},
                 new Object[] {(double) now[0], (double) now[1], (double) now[2], (double) now[3]});
     }
 

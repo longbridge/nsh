@@ -275,7 +275,7 @@ view()
 <Text class="bg-clip-text text-transparent bg-linear-to-r from-sky-500 to-purple-600">Gradient</Text>
 ```
 
-GPUI 无法用渐变填充字形：文字以渐变的第一个可见颜色绘制，背后不画渐变框。Windows 只用最上层的渐变填充字形。
+GPUI 无法用渐变填充字形：文字以渐变的第一个可见颜色绘制，背后不画渐变框。Windows 只用最上层的渐变填充字形。终端里每个字符取渐变在其位置的颜色。
 
 ## 滤镜与混合
 

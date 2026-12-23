@@ -275,7 +275,7 @@ Text elements do not draw gradients on iOS.
 <Text class="bg-clip-text text-transparent bg-linear-to-r from-sky-500 to-purple-600">Gradient</Text>
 ```
 
-GPUI cannot fill glyphs with a gradient: it draws the text in the gradient's first visible color, and no box behind it. Windows fills the glyphs with the top gradient layer only.
+GPUI cannot fill glyphs with a gradient: it draws the text in the gradient's first visible color, and no box behind it. Windows fills the glyphs with the top gradient layer only. In a terminal each character takes the gradient's color at its place.
 
 ## Filters and blending
 

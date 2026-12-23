@@ -312,7 +312,8 @@ DOM name) and `code` only from a real scan code, so a synthetic `adb shell input
 A `focusable` view takes the hardware keyboard's focus; Tab and Shift+Tab move between the stops and go to the
 embedding Android host at the first and last one, and while no view has the focus the first arrow key moves it to the
 first stop on screen. A `keymap` binding on that arrow keeps the key for the app, as does a `captureKeys` rule of a
-view that hears it. See `docs/dev/tooling.md` and each platform's development page
+view that hears it. On a page with nothing to focus the arrows scroll it, as do Space, Page Up, Page Down, Home and
+End. See `docs/dev/tooling.md` and each platform's development page
 for what its source reports.
 
 On iOS, a hardware keyboard reports `UIKey.characters` as `key` (its case and layout kept) and maps

@@ -254,4 +254,6 @@ to a host that is not granted is cancelled before it is requested. A download of
 - iOS loads WebKit the first time a web view is created, so it costs an app something only once it shows one.
 - On macOS `onDownload` saves downloads with WebKit's `WKDownload`.
 - On Android the page's `postMessage` calls arrive on a background thread and are forwarded to the app in order.
+- On Android the page's `prefers-color-scheme` is the appearance the app shows: the system's, or the one
+  `setColorScheme` set.
 - To round the corners of a web view, give it a corner radius and `overflow: "hidden"` (`.overflow_hidden()`).

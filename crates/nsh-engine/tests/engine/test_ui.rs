@@ -30,6 +30,7 @@ pub(crate) fn registry() -> Registry {
         .register::<Shortcut>()
         .register::<WindowArea>()
         .register::<HidesTitleBar>()
+        .register::<ClosePresses>()
         .register::<ThemeToggle>();
     registry
 }
@@ -638,6 +639,38 @@ pub(crate) fn WindowArea() -> impl IntoElement {
             area.left.0,
             area.right.0
         )
+    })
+}
+
+// --- ClosePresses: a component that hears its window's close presses ---------
+
+/// Whether a [`ClosePresses`] keeps its window open.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct ClosePressesProps {
+    /// Sets the window's `close_on_press` to `false`.
+    #[prop(default)]
+    pub(crate) keep: Prop<bool>,
+}
+
+/// `rust <window id> <close presses> <the last one's reason>` of the window
+/// it renders in.
+#[component]
+pub(crate) fn ClosePresses(props: ClosePressesProps) -> impl IntoElement {
+    use nsh_core::desktop::WindowAttributes;
+    let window = nsh_core::element::desktop::current_window();
+    if props.keep.get_untracked() {
+        let mut attributes = WindowAttributes::default();
+        attributes.close_on_press = Some(false);
+        window.set(attributes);
+    }
+    let heard = signal((0, None));
+    window.on_close_press(move |reason| heard.update(|h| *h = (h.0 + 1, Some(reason))));
+    text(move || {
+        let (count, reason) = heard.get();
+        match reason {
+            Some(reason) => format!("rust {} {count} {reason:?}", window.id()),
+            None => format!("rust {} {count}", window.id()),
+        }
     })
 }
 
