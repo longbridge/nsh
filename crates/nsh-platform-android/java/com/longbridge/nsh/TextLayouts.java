@@ -982,6 +982,13 @@ final class TextLayouts {
             // Text that fits lays out as at its natural width: same layout.
             width = Math.min(width, toPixels(maxWidthDp, p.density, false));
         }
+        // An ellipsis after a hard-broken line has no room at the natural
+        // width: only then lay out again, in all the width there is.
+        if (width == p.desired() && ellipsizesNatural(p, p.layout(width))) {
+            width = Float.isNaN(maxWidthDp)
+                    ? width + (int) Math.ceil(p.paint.measureText("\u2026")) + 1
+                    : toPixels(maxWidthDp, p.density, false);
+        }
         for (int i = 0; i < p.measuredWidths.length; i++) {
             if (p.measuredWidths[i] == width) return p.measuredSizes[i];
         }
@@ -1017,15 +1024,24 @@ final class TextLayouts {
     static Object layout(Object prepared, float widthDp, float heightDp) {
         Prepared p = (Prepared) prepared;
         int width = toPixels(widthDp, p.density, true);
-        // Left-aligned LTR text that fits draws the same in a wider box:
-        // keep the measured layout. Not text a paragraph span aligns to the
-        // right: laid out at its natural width, it would stay on the left.
+        // Left-aligned LTR text that fits draws the same in a wider box: keep
+        // its natural layout, unless it ellipsizes there (an ellipsis on a
+        // hard-broken line then needs the wider box's room, not its own width).
         if (p.alignment == Layout.Alignment.ALIGN_NORMAL && !p.justify && !p.endAligned
                 && width >= p.desired()) {
             StaticLayout natural = p.layout(p.desired());
-            if (natural.getParagraphDirection(0) == Layout.DIR_LEFT_TO_RIGHT) return natural;
+            if (natural.getParagraphDirection(0) == Layout.DIR_LEFT_TO_RIGHT && !ellipsizesNatural(p, natural)) {
+                return natural;
+            }
         }
         return p.layout(width);
+    }
+
+    /** Whether {@code l}, laid out at its natural width, has an ellipsis: there is no room for one beside its line. */
+    private static boolean ellipsizesNatural(Prepared p, StaticLayout l) {
+        if (p.maxLines <= 0 || p.ellipsize == null) return false;
+        for (int i = 0; i < l.getLineCount(); i++) if (l.getEllipsisCount(i) > 0) return true;
+        return false;
     }
 
     /** Floats per line of {@link #lines}. */
