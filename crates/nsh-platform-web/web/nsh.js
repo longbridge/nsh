@@ -867,6 +867,14 @@ function charLength(text) {
 
 let graphemes;
 
+/** The user-perceived characters of `text`; without `Intl.Segmenter`, its code points. */
+function clusters(text) {
+  graphemes ??= typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+  return graphemes ? Array.from(graphemes.segment(text), (part) => part.segment) : [...text];
+}
+
 /** The longest prefix of `text` of at most `max` characters
  * ({@link charLength}) that ends between user-perceived characters, as the
  * core's `clip_chars` cuts: a letter with its accent or an emoji with its
@@ -1201,7 +1209,8 @@ function longhandFont(cs) {
  * character is a piece then).
  */
 function placePieces(cx, text, w, tabular, apart) {
-  const pieces = apart ? [...text] : text.split(/([0-9])/).filter(Boolean);
+  // A digit with a mark on it (a keycap emoji) is not a figure.
+  const pieces = apart ? clusters(text) : text.split(/([0-9](?!\p{M}))/u).filter(Boolean);
   const digit = (piece) => tabular && piece >= "0" && piece <= "9" && piece.length === 1;
   const widths = pieces.map((piece) => cx.measureText(piece).width + apart);
   let rest = w;
