@@ -1591,8 +1591,8 @@ where
         let images = view.images_in(node);
         let image = images.natural();
         if inputs.axis == RequestedAxis::Horizontal {
-            // An image that takes a percentage of the height has its width
-            // from it.
+            // An image or an `aspectRatio` that takes a percentage of the
+            // height has its width from it.
             if image
                 && !images.read_height()
                 && n.style.aspect_ratio.is_none()
@@ -1701,8 +1701,8 @@ impl Images {
         self.0.get() & 2 != 0
     }
 
-    /// Whether one takes a percentage of its parent's height, and its width
-    /// from it.
+    /// Whether one, or a box with an `aspectRatio`, takes a percentage of
+    /// its parent's height, and its width from it.
     fn read_height(self) -> bool {
         self.0.get() & 4 != 0
     }
@@ -2069,7 +2069,13 @@ where
             self.child_ids(node)
                 .filter(|&child| !self.node(child).style.position.is_out_of_flow())
                 .map(|child| self.images_in(child))
-                .fold(Images::NONE, |a, b| Images(a.0 | b.0))
+                .fold(
+                    Images::new(
+                        false,
+                        n.style.aspect_ratio.is_some() && n.reads_parent.height,
+                    ),
+                    |a, b| Images(a.0 | b.0),
+                )
         };
         n.images.set(Some(images));
         images

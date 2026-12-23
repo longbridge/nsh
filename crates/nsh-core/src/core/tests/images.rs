@@ -1884,6 +1884,57 @@ fn a_box_of_known_height_is_as_wide_as_its_image_there() {
     }
 }
 
+/// So does a box with an `aspectRatio` around an image.
+#[test]
+fn a_box_of_known_height_is_as_wide_as_a_ratio_there() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let mut c = core();
+    let mut ops = Vec::new();
+    for (id, parent, tag, style) in [
+        (
+            2,
+            ROOT_ID,
+            Tag::View,
+            &[
+                ("alignSelf", text("flex-start")),
+                ("alignItems", text("flex-start")),
+                ("height", number(200.0)),
+            ][..],
+        ),
+        (
+            3,
+            2,
+            Tag::View,
+            &[("height", text("50%")), ("aspectRatio", number(2.0))],
+        ),
+        (4, 3, Tag::Image, &[("height", number(10.0))]),
+    ] {
+        ops.extend([Op::Create { id, tag }, style_op(id, style)]);
+        if tag == Tag::Image {
+            ops.push(Op::SetProp {
+                id,
+                prop: Prop::Source(Some(ImageSource {
+                    uri: "asset:/logo.png".into(),
+                    size: Some(size_pt(30.0, 90.0)),
+                    scales: ImageScales::NONE,
+                    data: None,
+                })),
+            });
+        }
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        [2, 3].map(|id| frame_of(&batch, id).unwrap().size),
+        [size_pt(200.0, 200.0), size_pt(200.0, 100.0)]
+    );
+}
+
 /// An image shown, hidden or given another natural size in a box sized by
 /// its content lays out as in a new tree.
 #[test]
