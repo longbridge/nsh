@@ -127,7 +127,10 @@ opens again with that room still set, it goes above as soon as it fits there who
 An overlay reports what usually closes a popup and leaves the decision to you:
 
 - `onPressOutside` fires when a finger or a mouse button goes down outside the overlay, its anchor and the overlays
-  inside it. The press goes on to what is under it.
+  inside it. The press goes on to what is under it. A secondary (right) click on the desktops and the web is the
+  exception: it only tells the overlay, so a click that closes an open menu opens no other one. Set
+  `passSecondaryPress` when the user keeps working with what is outside, beside a side panel for example: the click
+  then also opens the context menu there.
 - `onCancel` fires on Escape, the Android back button and VoiceOver's escape gesture on iOS, for the top overlay that
   listens to it only, in the window where the key is pressed: each window of the app's own closes its own overlays. It
   takes them before the pages and `BackHandler`. A [Dialog](./dialog.md) opened above the overlay takes them first;
@@ -156,6 +159,7 @@ the back button go to what is under it, as if it were already gone.
 | `offset` | `.offset(px(..))` | `number` | `0` | The gap between the anchor and the overlay. |
 | `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area (on the desktops, of the screen's work area). |
 | `closing` | `.closing(..)` | `boolean` | `false` | It is on its way out: presses outside, Escape and back go to what is under it. |
+| `passSecondaryPress` | `.pass_secondary_press(..)` | `boolean` | `false` | A secondary click outside it also goes on to the view under the pointer, which hears `onContextMenu`. |
 | `children` | `.child(..)` | `JSX.Element` | none | What it shows. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Its look and, without an anchor, where it is. |
 

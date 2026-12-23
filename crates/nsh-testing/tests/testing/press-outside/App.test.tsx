@@ -102,3 +102,19 @@ for (const platform of ["macos", "windows", "linux", "web"] as const) {
     expect(app.shows("Changes: A+A-B+")).toBe(true);
   });
 }
+
+for (const platform of ["macos", "windows", "linux", "web"] as const) {
+  test(`on ${platform} an overlay that passes secondary clicks lets the views outside open their menus`, async () => {
+    const app = await open("./SidePanel.tsx", { platform });
+    await app.rightClick("id:list");
+    await app.rightClick("id:panel");
+    await app.waitFor("Menus: list panel .");
+    expect(app.shows("Outside: 2")).toBe(true);
+    // Turned off, the click is only the overlay's again.
+    await app.press("id:keep");
+    await app.waitFor("Outside: 3");
+    await app.rightClick("id:list");
+    await app.waitFor("Outside: 4");
+    expect(app.shows("Menus: list panel .")).toBe(true);
+  });
+}

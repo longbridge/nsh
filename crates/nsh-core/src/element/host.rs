@@ -1520,10 +1520,12 @@ impl Overlay {
         )
     }
 
-    /// Internal (components): [`Self::on_press_outside`] leaves it open
-    /// (a `Popover` or `Menu` with `closeOnPressOutside={false}`), so a
-    /// secondary click outside it still opens the menu it asks for.
-    #[doc(hidden)]
+    /// A secondary click outside it goes on to what is under the pointer, as
+    /// a primary press does, and still opens the menu it asks for. By
+    /// default it only tells [`Self::on_press_outside`], as one outside an
+    /// open menu. For an overlay that stays open on a press outside, or one
+    /// beside content the user keeps working with (a side panel). Default
+    /// `false`.
     pub fn pass_secondary_press(self, pass: impl IntoReactive<bool>) -> Self {
         self.bind_prop(pass, |p| Prop::Overlay(OverlayProp::PassSecondaryPress(p)))
     }

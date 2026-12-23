@@ -108,7 +108,7 @@ fn more_button() -> impl IntoElement {
 
 浮层报告通常会关闭弹出层的操作，由你来决定是否关闭：
 
-- 手指或鼠标按键在浮层、它的锚点以及它内部的浮层之外按下时，触发 `onPressOutside`。这次按压会继续传给下面的内容。
+- 手指或鼠标按键在浮层、它的锚点以及它内部的浮层之外按下时，触发 `onPressOutside`。这次按压会继续传给下面的内容。桌面平台和 Web 上的右键点击例外：它只通知浮层，因此关闭已打开菜单的那次点击不会再打开另一个菜单。如果用户还要继续操作浮层外的内容（例如旁边开着侧边面板），设置 `passSecondaryPress`，这次点击就会同时打开那里的上下文菜单。
 - 按下 Escape、Android 返回键或在 iOS 上使用 VoiceOver 的退出手势时触发 `onCancel`，只发给按键所在窗口中监听它的最上层浮层：应用自己的每个窗口各自关闭自己的浮层。它先于页面和 `BackHandler` 收到这些按键。在浮层之上打开的 [Dialog](./dialog.md) 会先收到这些按键；上面不再有打开的对话框时，浮层才会再次收到。
 
 要挡住弹出层后面的屏幕，在它下面再放一个 `class="inset-0"`、带有关闭两者的 `onPress` 的浮层：[Sheet](./sheet.md) 和 [Popover](./popover.md) 在手机上的呈现方式就是这样实现的。
@@ -133,6 +133,7 @@ fn more_button() -> impl IntoElement {
 | `offset` | `.offset(px(..))` | `number` | `0` | 锚点与浮层之间的间距。 |
 | `margin` | `.margin(px(..))` | `number` | `0` | 它与安全区边缘保持的距离（在桌面平台上是屏幕工作区的边缘）。 |
 | `closing` | `.closing(..)` | `boolean` | `false` | 它正在关闭：外部的按下、Escape 和返回键交给它下面的内容。 |
+| `passSecondaryPress` | `.pass_secondary_press(..)` | `boolean` | `false` | 在它之外的右键点击也会传给指针下的视图，由该视图收到 `onContextMenu`。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 它显示的内容。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 它的外观，以及没有锚点时它的位置。 |
 

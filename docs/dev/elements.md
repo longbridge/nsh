@@ -894,8 +894,9 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
 - **Dismissal is reported, never decided**: `onPressOutside` (a finger or button went down outside the overlay, its
   anchor and the overlays inside it, skipping overlays on their way out (`OverlayProp::Closing`, which `nsh-base`'s
   popups set through `PopupPresence::part`): while an open overlay listens, the shown overlays, its anchor and root
-  view listen to touches, the root view gets `onPressOutside` for secondary-click dismiss, and the core reads each
-  touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
+  view listen to touches, the root view gets `onPressOutside` for secondary-click dismiss unless the overlay sets
+  `passSecondaryPress` (`OverlayProp::PassSecondaryPress`: the click also goes on to the view under the pointer), and
+  the core reads each touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
   VoiceOver's escape gesture on iOS (`RootView`'s `accessibilityPerformEscape`, as the back button), to the top
   overlay listening only, not one on its way out (`OverlayProp::Closing`, which `nsh-base`'s popups set through
   `PopupPresence::part`), for the back button and the escape gesture, not one that hears only Escape

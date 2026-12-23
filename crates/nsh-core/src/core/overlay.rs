@@ -202,8 +202,8 @@ pub(super) struct OverlayState {
     /// (or nothing when `Some(None)`) counts as inside alongside the overlay
     /// for `onPressOutside`, instead of the placement anchor.
     pub(super) trigger: Option<Option<NodeId>>,
-    /// Internal (`OverlayProp::PassSecondaryPress`): a press outside leaves
-    /// it open, so a secondary click outside it is not only its.
+    /// `OverlayProp::PassSecondaryPress`: a secondary click outside it is
+    /// not only its.
     pub(super) pass_secondary_press: bool,
     /// Internal (`OverlayProp::Closing`): on its way out, it takes no
     /// Escape, back or presses outside.
@@ -2631,8 +2631,8 @@ impl<M: TextEngine> Core<M> {
 
     /// A press outside shown overlay `id` closes it: it hears
     /// `onPressOutside`, is not on its way out (`OverlayProp::Closing`)
-    /// and is no `Popover` or `Menu` a press outside leaves open
-    /// (`OverlayProp::PassSecondaryPress`). A secondary click that only
+    /// and does not pass the click on (`OverlayProp::PassSecondaryPress`,
+    /// as a `Popover` or `Menu` a press outside leaves open). A secondary click that only
     /// reached such overlays still opens its menu.
     #[doc(hidden)]
     pub fn closes_on_press_outside(&self, id: NodeId) -> bool {

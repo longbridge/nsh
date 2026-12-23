@@ -475,3 +475,10 @@ event id:row-B onContextMenu position.x=5 position.y=5 pointerType=mouse
 expect ItemB
 absent ItemA
 covers [props] ContextMenu.closeOnPressOutside
+# overlay-pass-secondary-press-desktop
+tap id:case-overlay-pass-secondary-press-desktop
+# The click tells the overlay and opens the row's menu.
+event id:passed-row onContextMenu position.x=5 position.y=5 pointerType=mouse
+expect Outside: heard
+expect PassedRow: menu
+covers [props] passSecondaryPress

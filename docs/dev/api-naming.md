@@ -1084,6 +1084,7 @@ and `Input`'s React Native names follow the rules as well.
 | `<Overlay>` (`nsh`) | | none (GPUI's `deferred` / `anchored`, the web's top layer) | A primitive: what shows above the root view, not a component with a look |
 | `anchor`, `placement`, `align`, `offset`, `margin` | | `positioner.rs` `Positioner::placement` / `align` / `offset` / `margin`, `Placement`, `Align` | `placement`'s values are `Placement`'s (`"top"`, `"bottom"`, `"left"`, `"right"`), `align`'s `Align`'s (`"start"`, `"center"`, `"end"`) |
 | `onPosition` | | `Positioner::on_position` (`ResolvedPosition`) | The payload is `OverlayPosition`: the side it went on, its frame, the room on that side |
+| `passSecondaryPress` (new) | | none | An overlay decides nothing itself, so not `closeOnPressOutside`: it says where a secondary click outside goes. The core's and the Rust builder's name, `pass_secondary_press`, unchanged |
 | `onPressOutside` | | none (`DialogChangeReason::*Press`) | The act, a press, named after where it went down |
 | `onCancel` | | `Dialog::on_cancel`, `actions::Cancel` (Escape in `Popover`) | Escape and the Android back button, as for dialogs |
 | `Popover`, `HoverCard`, `Tooltip`, `Sheet` (`nsh/base`) | | `popover.rs`, `hover_card.rs`, `tooltip.rs`, `sheet.rs` | Parts as `Dialog`'s: `popupClass` / `popupStyle`, `backdropClass` / `backdropStyle`; `trigger` and `content` slots |

@@ -15,6 +15,7 @@ import BasePopupLooks from "./base-popup-looks";
 import BasePopupsDesktop from "./base-popups-desktop";
 import BaseSelectDesktop from "./base-select-desktop";
 import BaseTooltipGracePeriodDesktop from "./base-tooltip-grace-period-desktop";
+import OverlayPassSecondaryPressDesktop from "./overlay-pass-secondary-press-desktop";
 import PropsPlatformWeb from "./props-platform-web";
 import PropsViewWebElement from "./props-view-web-element";
 import PropsTextScaling from "./props-text-scaling";
@@ -39,6 +40,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-tooltip-grace-period-desktop": BaseTooltipGracePeriodDesktop,
   "base-menu-press-outside-desktop": BaseMenuPressOutsideDesktop,
   "base-context-menu-press-outside-desktop": BaseContextMenuPressOutsideDesktop,
+  "overlay-pass-secondary-press-desktop": OverlayPassSecondaryPressDesktop,
 };
 const shown = signal("");
 
