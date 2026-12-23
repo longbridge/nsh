@@ -12376,11 +12376,20 @@ test("a view styled again in its batch with a transition starts it from the styl
   }
 });
 
-test("a view at opacity 0 that takes no pointer events sleeps once its fade has ended", (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("a view at opacity 0 that takes no pointer events sleeps once its fade has finished", async () => {
   const { player } = fakePlayer();
   const names = new Set();
   const inline = new Map();
+  // The opacity transition the browser runs: it finishes when the test says.
+  let fade = null;
+  const startFade = () => {
+    let finish, cancel;
+    const finished = new Promise((resolve, reject) => ((finish = resolve), (cancel = reject)));
+    // As the browser's: its rejection on a cancel is marked handled.
+    finished.catch(() => {});
+    fade = { transitionProperty: "opacity", playState: "running", finished, finish: () => ((fade = null), finish()), cancel: () => ((fade = null), cancel()) };
+    return fade;
+  };
   const el = {
     _id: 1,
     _animation: {},
@@ -12400,6 +12409,7 @@ test("a view at opacity 0 that takes no pointer events sleeps once its fade has 
       contains: (n) => names.has(n),
       toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
     },
+    getAnimations: () => (fade ? [fade] : []),
     hasAttribute: () => false,
     removeAttribute() {},
     setAttribute() {},
@@ -12407,12 +12417,13 @@ test("a view at opacity 0 that takes no pointer events sleeps once its fade has 
     matches: () => false,
   };
   player.views = new Map([[1, el]]);
-  const fade = { transitionProperty: "opacity", transitionDuration: "90ms", transitionDelay: "0s" };
-  CLASSES.rules.set("nsh-z-shown", { style: { opacity: "1", ...fade } });
-  CLASSES.rules.set("nsh-z-faded", { style: { opacity: "0", ...fade } });
+  const transition = { transitionProperty: "opacity", transitionDuration: "90ms", transitionDelay: "0s" };
+  CLASSES.rules.set("nsh-z-shown", { style: { opacity: "1", ...transition } });
+  CLASSES.rules.set("nsh-z-faded", { style: { opacity: "0", ...transition } });
   CLASSES.rules.set("nsh-z-off", { style: { opacity: "0" } });
   globalThis.document = { activeElement: null };
   const asleep = () => names.has("nsh-asleep");
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
   // One style a batch, as the engine sends a fade.
   let batch = 0;
   const style = (name) => {
@@ -12423,30 +12434,41 @@ test("a view at opacity 0 that takes no pointer events sleeps once its fade has 
     // Shown, then out of the hit test: still drawn.
     style("nsh-z-shown");
     player.op_vp([, 1, { pointerEvents: "none" }]);
+    await settled();
     assert.equal(asleep(), false);
-    // Faded out: drawn until the fade has ended, then asleep.
+    // Faded out: drawn while the fade runs, however long it is held, then asleep.
     style("nsh-z-faded");
-    t.mock.timers.tick(89);
-    assert.equal(asleep(), false, "asleep before its fade ended");
-    t.mock.timers.tick(1);
+    startFade();
+    await settled();
+    assert.equal(asleep(), false, "asleep while its fade runs");
+    fade.finish();
+    await settled();
     assert.equal(asleep(), true);
     // Shown again: awake in the same batch, so the fade in is drawn.
     style("nsh-z-shown");
     assert.equal(asleep(), false);
-    // A target again before the fade out ended: it stays awake.
+    // A target again before the fade out finished: it stays awake.
     style("nsh-z-faded");
+    const out = startFade();
     player.op_vp([, 1, {}]);
-    t.mock.timers.tick(200);
+    out.finish();
+    await settled();
     assert.equal(asleep(), false, "a view that takes pointer events slept");
+    // A fade cancelled by another: asleep once the one after it finishes.
     player.op_vp([, 1, { pointerEvents: "none" }]);
-    t.mock.timers.tick(90);
+    startFade().cancel();
+    const next = startFade();
+    await settled();
+    assert.equal(asleep(), false);
+    next.finish();
+    await settled();
     assert.equal(asleep(), true);
     // An animation writes its opacity: awake while it does.
     player.op_a([, 1, "opacity", "0.5"]);
     assert.equal(asleep(), false);
     player.op_a([, 1, "opacity", ""]);
-    t.mock.timers.tick(90);
-    assert.equal(asleep(), true);
+    await settled();
+    assert.equal(asleep(), true, "no fade runs: asleep once the batch is applied");
     // At opacity 0 without a transition: asleep at once.
     style("nsh-z-shown");
     style("nsh-z-off");

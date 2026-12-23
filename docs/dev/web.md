@@ -813,8 +813,9 @@ shared by the document's players (the doubled class wins over the runtime's rule
 snapping, fits, hidden states, the press cursor `nsh-pointer`, `nsh-inert` for `pointerEvents`), or classes it names
 the same way from the CSS it makes (`cssClass`: a blur, an image's tint and mask, the latter over the
 view's own background with a tripled class). A view whose style's opacity is 0, with no animated opacity and no pointer events, is also
-marked `nsh-asleep` (`content-visibility: hidden`) once its opacity transition has ended, so the browser skips
-its subtree's style, layout and paint (`updateAsleep`). A second hash of each text in Rust tells two texts with the same name
+marked `nsh-asleep` (`content-visibility: hidden`) once its opacity transition has finished (the browser's own end of
+it, which a clock that holds the page's animations holds too), so the browser skips its subtree's style, layout and
+paint (`updateAsleep`, `sleepAfterFade`). A second hash of each text in Rust tells two texts with the same name
 apart: the later one then gets a view's own rule.
 
 `borderCurve: "continuous"` is a tripled class of `border-radius` and `corner-shape` that `nsh.js` makes from the

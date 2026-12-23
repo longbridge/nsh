@@ -9283,29 +9283,39 @@ class Player {
    * of them for each frame a spinner on one of them draws. Nothing else
    * changes: the engine lays it out (its frames are inline), its texts and
    * accessibility labels stay. It falls asleep once its opacity transition
-   * has ended, and wakes in the batch that shows it or makes it a target.
+   * has finished (`sleepAfterFade`), and wakes in the batch that shows it or
+   * makes it a target.
    */
   updateAsleep(el) {
     const style = CLASSES.rules.get(el._class)?.style;
     const asleep = style?.opacity === "0" && !el._animation?.opacity && el.classList.contains("nsh-inert");
     if (asleep === !!el._asleep) return;
     el._asleep = asleep;
-    clearTimeout(el._asleepTimer);
-    if (!asleep) {
-      el.classList.remove("nsh-asleep");
-      return;
-    }
-    const wait = transitionEnd(style, "opacity");
-    if (!wait) {
+    if (!asleep) el.classList.remove("nsh-asleep");
+    else if (!transitionEnd(style, "opacity")) el.classList.add("nsh-asleep");
+    else queueMicrotask(() => this.sleepAfterFade(el._id));
+  }
+
+  /**
+   * Puts view `id` to sleep once the opacity transition its style started
+   * has finished: the browser's own end of it, so a clock that holds the
+   * page's animations (a frame capture, a paused test clock) holds this too.
+   * Run after the batch that styled it, so the browser takes in the batch's
+   * styles once. Looked up by id: `retag` may have replaced the element.
+   */
+  sleepAfterFade(id) {
+    const el = this.views.get(id);
+    if (!el?._asleep) return;
+    const fade = el.isConnected ? el.getAnimations?.().find((a) => a.transitionProperty === "opacity") : null;
+    if (!fade || fade.playState === "finished") {
       el.classList.add("nsh-asleep");
       return;
     }
-    // Looked up when it fires: `retag` may have replaced the element.
-    const id = el._id;
-    el._asleepTimer = setTimeout(() => {
-      const now = this.views.get(id);
-      if (now?._asleep) now.classList.add("nsh-asleep");
-    }, wait);
+    // Cancelled (restyled meanwhile): asleep still, it waits for the next one.
+    fade.finished.then(
+      () => this.sleepAfterFade(id),
+      () => this.sleepAfterFade(id),
+    );
   }
 
   /** `back`, for an entry the browser went back over (`popState`). */
