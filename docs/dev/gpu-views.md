@@ -39,9 +39,11 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   renders into a `FrameTarget` (`frames.rs`, the shaders' frame targets), whose lock is held only to pick a destination
   and to submit, never while the renderer encodes. A view with no destination free (the GPU is behind) waits for the
   next tick: the main thread never waits for the GPU or a renderer. Events the renderer emits come back with
-  `take_events` and reach the view's `NativeEvent` listeners. Renderers that are driven by external threads (such as a
-  media clock or off-screen producer) clone [`GpuContext::waker`] in `prepare` and call `GpuWaker::wake()` to schedule
-  a single frame on demand without setting `animating() == true`; multiple wakes before the next render coalesce into
+  `take_events` and reach the view's `NativeEvent` listeners. A surface left without views closes its device after a
+  while and gives its memory back; the next view opens another, so a renderer never relies on an earlier one's device.
+  Renderers that are driven by external threads (such as a media clock or off-screen producer) clone
+  [`GpuContext::waker`] in `prepare` and call `GpuWaker::wake()` to schedule a single frame on demand without setting
+  `animating() == true`; multiple wakes before the next render coalesce into
   one host wake-up (`GpuViews::on_ready`, gated by each backend's `ticking` flag so running clocks avoid extra
   main-thread hops), and per-renderer generation counters invalidate stale wakers on replacement, removal or drop.
   Callbacks registered via `GpuFrame::on_gpu_done` run via `wgpu::Queue::on_submitted_work_done`, and the render thread
