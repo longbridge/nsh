@@ -1723,23 +1723,25 @@ impl AreaResponder {
                 );
             }
         });
-        let image = action
-            .symbol
-            .as_deref()
-            .and_then(|name| objc2_ui_kit::UIImage::systemImageNamed(&NSString::from_str(name)));
+        // `symbol` is for header menus, not this selection menu.
         // SAFETY: UIKit copies the handler; the block stays while the action does.
         let element = unsafe {
             UIAction::actionWithTitle_image_identifier_handler(
                 &NSString::from_str(&label),
-                image.as_deref(),
+                None,
                 None,
                 (&*handler as *const block2::DynBlock<_>).cast_mut(),
                 mtm,
             )
         };
-        if !action.enabled || !role_enabled {
-            element.setAttributes(UIMenuElementAttributes::Disabled);
+        let mut attributes = UIMenuElementAttributes::empty();
+        if action.destructive {
+            attributes |= UIMenuElementAttributes::Destructive;
         }
+        if !action.enabled || !role_enabled {
+            attributes |= UIMenuElementAttributes::Disabled;
+        }
+        element.setAttributes(attributes);
         Retained::into_super(element)
     }
 

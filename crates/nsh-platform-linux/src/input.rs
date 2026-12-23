@@ -1221,7 +1221,7 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
         .unwrap_or_else(|| graphene::Point::new(x, y));
     let (model, actions) = match context {
         Some(items) => {
-            let Some((menu, actions)) = app_menu(surface, &items) else {
+            let Some((menu, actions)) = app_menu(surface, target, selected, &items) else {
                 return true;
             };
             (menu, Some(actions))
@@ -1246,12 +1246,51 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
     true
 }
 
+/// A selection role and its action, which forwards to the target's own
+/// selection action so `disabled` stays local to this menu.
+fn role_item(
+    target: &NshView,
+    selected: bool,
+    index: usize,
+    role: nsh_core::desktop::MenuRole,
+    item: &nsh_core::desktop::MenuAction,
+) -> Option<(String, gio::SimpleAction)> {
+    use nsh_core::desktop::MenuRole;
+    let (label, target_action) = match role {
+        MenuRole::Copy => (
+            glib::dgettext(Some("gtk40"), "_Copy").to_string(),
+            "clipboard.copy",
+        ),
+        MenuRole::SelectAll => (
+            glib::dgettext(Some("gtk40"), "Select _All").to_string(),
+            "selection.select-all",
+        ),
+        _ => return None,
+    };
+    let action = gio::SimpleAction::new(&format!("role-{index}"), None);
+    action.set_enabled(item.enabled && (role != MenuRole::Copy || selected));
+    let target = target.downgrade();
+    action.connect_activate(move |_, _| {
+        if let Some(target) = target.upgrade() {
+            let _ = target.activate_action(target_action, None);
+        }
+    });
+    let label = if item.label.is_empty() {
+        label
+    } else {
+        item.label.replace('_', "__")
+    };
+    Some((label, action))
+}
+
 /// The app's items of a selectable view's context menu (`contextMenu`): a
 /// section of them and the `selection-menu` actions they run, each
 /// reporting its item's id as the root's `Menu` event. `None` without
 /// items (selectable text alone has none).
 fn app_menu(
     surface: &Rc<Surface>,
+    target: &NshView,
+    selected: bool,
     items: &[nsh_core::desktop::MenuItem],
 ) -> Option<(gio::Menu, gio::SimpleActionGroup)> {
     use nsh_core::desktop::MenuItem;
@@ -1265,24 +1304,12 @@ fn app_menu(
         match item {
             MenuItem::Action(item) => {
                 if let Some(role) = item.role {
-                    // The target's own selection actions, with GTK's labels.
-                    let (label, name) = match role {
-                        nsh_core::desktop::MenuRole::Copy => (
-                            glib::dgettext(Some("gtk40"), "_Copy").to_string(),
-                            "clipboard.copy",
-                        ),
-                        nsh_core::desktop::MenuRole::SelectAll => (
-                            glib::dgettext(Some("gtk40"), "Select _All").to_string(),
-                            "selection.select-all",
-                        ),
-                        _ => continue,
+                    let Some((label, action)) = role_item(target, selected, index, role, item)
+                    else {
+                        continue;
                     };
-                    let label = if item.label.is_empty() {
-                        label
-                    } else {
-                        item.label.replace('_', "__")
-                    };
-                    section.append(Some(&label), Some(name));
+                    actions.add_action(&action);
+                    section.append(Some(&label), Some(&format!("selection-menu.role-{index}")));
                     continue;
                 }
                 let name = format!("item-{index}");
