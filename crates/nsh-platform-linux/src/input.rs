@@ -68,8 +68,8 @@ use nsh_core::{
     geometry::{Points, point},
     input::{
         self, AuxClickTracker, Candidate, ContextMenuTarget, Gate, Grab, GrabOptions, HitArea,
-        Link, PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, VelocityTracker, WheelLatch,
-        WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds, transforms,
+        Link, PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TapCounter, VelocityTracker,
+        WheelLatch, WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds, transforms,
     },
     tailwind::state::{HOVERED, PRESSED},
 };
@@ -135,6 +135,8 @@ pub(crate) struct Input {
     control_press: RefCell<Option<(NshView, WindowControl)>>,
     /// The pointers that are down.
     pointers: RefCell<Vec<Pointer>>,
+    /// The taps of fingers, for their presses' click count.
+    taps: RefCell<TapCounter>,
     /// Non-primary mouse button presses tracked for `onAuxClick`.
     aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, u32>>,
     /// The views shown with the arrow while the mouse is on a scroll bar
@@ -221,6 +223,8 @@ struct Pointer {
     x: f32,
     y: f32,
     start: (f32, f32),
+    /// When it went down (ms).
+    start_time: f64,
     time: f64,
     velocity: VelocityTracker,
     /// The innermost view under it when it went down.
@@ -405,6 +409,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.window_press.borrow_mut().take();
     input.control_press.borrow_mut().take();
     input.pointers.borrow_mut().clear();
+    input.taps.take();
     input.aux_clicks.borrow_mut().cancel_all();
     input.two.borrow_mut().take();
     input.pinch.borrow_mut().take();
@@ -2242,6 +2247,7 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
             x,
             y,
             start: (x, y),
+            start_time: time,
             time,
             velocity: VelocityTracker::default(),
             target: view.clone(),
@@ -2335,19 +2341,25 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
     let press = if native && !input_view {
         None
     } else {
-        let clicks = if touch {
-            1
-        } else {
-            click_count(input, x, y, time)
-        };
+        // A press that finds no view still counts for the mouse.
+        let mouse_clicks = (!touch).then(|| click_count(input, x, y, time));
         let pressable = if input_view {
             std::slice::from_ref(&hit.view)
         } else {
             &views[..]
         };
-        find_press(surface, &hit.view, pressable, x, y)
-            .map(|p| p.clicked(self::modifiers(modifiers), clicks))
+        find_press(surface, &hit.view, pressable, x, y).map(|p| {
+            let clicks = mouse_clicks.unwrap_or_else(|| {
+                let start = point(Points(x), Points(y));
+                let mut taps = input.taps.borrow_mut();
+                taps.press(p.node, start, time, double_click_time())
+            });
+            p.clicked(self::modifiers(modifiers), clicks)
+        })
     };
+    if touch && press.is_none() {
+        input.taps.take();
+    }
     if let Some(area) = &area {
         // Over a press target in the area a drag selects only once the
         // press is over.
@@ -2365,6 +2377,7 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         x,
         y,
         start: (x, y),
+        start_time: time,
         time,
         velocity: VelocityTracker::default(),
         target: hit.view,
@@ -2562,6 +2575,14 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                         press_in(surface, &mut press, at);
                     }
                     let inside = can_release && released_inside(surface, &press.view, p.x, p.y);
+                    if matches!(p.key, Key::Touch(_)) && inside && !press.long {
+                        surface.input.taps.borrow_mut().tapped(
+                            press.node,
+                            point(Points(p.start.0), Points(p.start.1)),
+                            p.start_time,
+                            press.clicks,
+                        );
+                    }
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -2847,14 +2868,16 @@ pub(crate) fn modifiers(state: gdk::ModifierType) -> nsh_core::keymap::Modifiers
     }
 }
 
+/// The system's double-click time (ms).
+fn double_click_time() -> f64 {
+    gtk::Settings::default().map_or(400, |s| s.gtk_double_click_time()) as f64
+}
+
 /// A mouse press's click count: 2 or 3 when it follows the last one
 /// quickly and close by, as GTK counts double clicks.
 fn click_count(input: &Input, x: f32, y: f32, time: f64) -> u32 {
-    let settings = gtk::Settings::default();
-    let interval = settings.as_ref().map_or(400, |s| s.gtk_double_click_time()) as f64;
-    let distance = settings
-        .as_ref()
-        .map_or(5, |s| s.gtk_double_click_distance()) as f32;
+    let interval = double_click_time();
+    let distance = gtk::Settings::default().map_or(5, |s| s.gtk_double_click_distance()) as f32;
     let count = match input.click.get() {
         Some((t, cx, cy, n))
             if time - t >= 0.0
@@ -4668,6 +4691,94 @@ mod tests {
             assert!(surface.input.two.borrow().is_none());
             up(&surface, Key::Touch(1), 50.0, 100.0, 32.0, false);
             assert_eq!(scroll.state().scroll.as_ref().unwrap().zoom, 2.0);
+            window.destroy();
+        });
+    }
+
+    /// A finger's quick taps on a view count up in its presses' `clicks`, as
+    /// on iOS and Android.
+    #[test]
+    fn a_fingers_consecutive_taps_count_up() {
+        use nsh_core::MountItem;
+
+        use super::*;
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let mut items = Vec::new();
+            for (id, y) in [(2, 0.0), (4, 100.0)] {
+                items.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                });
+                items.push(MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                });
+                items.push(MountItem::Frame {
+                    id,
+                    frame: frame(0.0, y, 200.0, 100.0),
+                });
+            }
+            apply(&surface, &items);
+            for id in [2, 4] {
+                let v = view(&surface, id);
+                v.state_mut().events.set(EventKind::Press, true);
+                v.state_mut().events.set(EventKind::LongPress, true);
+            }
+            let window = show(&surface);
+            let last = view(&surface, 4);
+            assert!(wait_until(|| last.is_mapped() && last.width() == 200));
+            let settings = gtk::Settings::default().unwrap();
+            settings.set_gtk_double_click_time(400);
+
+            let press = |finger, x, y, time| {
+                let none = gdk::ModifierType::empty();
+                down(&surface, Key::Touch(finger), x, y, time, none);
+                let pointers = surface.input.pointers.borrow();
+                pointers.last().unwrap().press.as_ref().unwrap().clicks
+            };
+            let lift = |finger, x, y, time| up(&surface, Key::Touch(finger), x, y, time, false);
+            let tap = |x, y, time| {
+                let clicks = press(1, x, y, time);
+                lift(1, x, y, time + 50.0);
+                clicks
+            };
+            // Quick taps at one place (as near as a finger lands), a pause.
+            assert_eq!(tap(50.0, 50.0, 0.0), 1);
+            assert_eq!(tap(62.0, 56.0, 200.0), 2);
+            assert_eq!(tap(50.0, 50.0, 1000.0), 1);
+            // Elsewhere on the view, then on another one close by.
+            assert_eq!(tap(150.0, 95.0, 1200.0), 1);
+            assert_eq!(tap(150.0, 105.0, 1400.0), 1);
+            // A tap on nothing pressable between two breaks the run.
+            assert_eq!(tap(50.0, 50.0, 2000.0), 1);
+            last.state_mut().events.set(EventKind::Press, false);
+            last.state_mut().events.set(EventKind::LongPress, false);
+            let none = gdk::ModifierType::empty();
+            down(&surface, Key::Touch(1), 50.0, 150.0, 2100.0, none);
+            lift(1, 50.0, 150.0, 2120.0);
+            assert_eq!(tap(50.0, 50.0, 2200.0), 1);
+            // Two fingers down together are no double tap.
+            assert_eq!(press(1, 50.0, 50.0, 3000.0), 1);
+            assert_eq!(press(2, 55.0, 50.0, 3010.0), 1);
+            lift(1, 50.0, 50.0, 3050.0);
+            lift(2, 55.0, 50.0, 3060.0);
+            // A drag is no tap to count on from, nor is a long press.
+            assert_eq!(press(1, 50.0, 50.0, 5000.0), 1);
+            motion(&surface, Key::Touch(1), 50.0, 80.0, 5050.0);
+            lift(1, 50.0, 50.0, 5100.0);
+            assert_eq!(tap(50.0, 50.0, 5200.0), 1);
+            assert_eq!(press(1, 50.0, 50.0, 7000.0), 1);
+            let long = || {
+                let pointers = surface.input.pointers.borrow();
+                pointers[0].press.as_ref().is_some_and(|p| p.long)
+            };
+            assert!(wait_until(long), "the finger's long press comes");
+            lift(1, 50.0, 50.0, 7100.0);
+            assert_eq!(tap(50.0, 50.0, 7200.0), 1);
             window.destroy();
         });
     }
