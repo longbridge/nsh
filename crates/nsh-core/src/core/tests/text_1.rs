@@ -4110,3 +4110,95 @@ fn nested_spans_do_not_redefine_the_root_line_height() {
         );
     }
 }
+
+/// A view 2 of `parent` classes holding a text 3 of `text` classes (the
+/// characters "label"), committed.
+fn label_in_a_view(parent: &str, text: &str) -> Core<FakeEngine> {
+    let mut c = Core::new(FakeEngine::default(), size_pt(320.0, 480.0));
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        class_op(2, parent),
+        Op::Create {
+            id: 3,
+            tag: Tag::Text,
+        },
+        class_op(3, text),
+        Op::CreateText {
+            id: 4,
+            text: "label".into(),
+        },
+        insert(3, 4),
+        insert(2, 3),
+        insert(ROOT_ID, 2),
+    ];
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    c
+}
+
+/// The content box text 3 was mounted in by the next commit, if it was.
+fn label_content(c: &mut Core<FakeEngine>) -> Option<Bounds<Points>> {
+    c.commit()?.items.iter().rev().find_map(|i| match i {
+        MountItem::Text { id: 3, content, .. } => Some(*content),
+        _ => None,
+    })
+}
+
+/// A box of a fixed size keeps its frame when its padding or border
+/// changes, but its text goes elsewhere in it: it is placed again.
+#[test]
+fn text_moves_in_a_box_whose_frame_stays() {
+    for (before, after, content) in [
+        ("w-20", "w-20 px-2", rect(8.0, 0.0, 64.0, 16.0)),
+        ("w-20 px-2", "w-20", rect(0.0, 0.0, 80.0, 16.0)),
+        ("w-20 pl-2", "w-20 pr-2", rect(0.0, 0.0, 72.0, 16.0)),
+        ("w-20", "w-20 border-x-2", rect(2.0, 0.0, 76.0, 16.0)),
+        ("w-20 h-10", "w-20 h-10 py-2", rect(0.0, 8.0, 80.0, 24.0)),
+    ] {
+        let mut c = label_in_a_view("w-40", before);
+        let frame = c.measure(3).unwrap().frame;
+        apply(&mut c, vec![class_op(3, after)]);
+        assert_eq!(label_content(&mut c), Some(content), "{before} to {after}");
+        assert_eq!(c.measure(3).unwrap().frame, frame, "{before} to {after}");
+        assert!(c.commit().is_none(), "{before} to {after}: placed once");
+    }
+    // A share of the width of the view around it, which alone changes.
+    let mut c = label_in_a_view("w-40", "w-20 pl-[10%]");
+    apply(&mut c, vec![class_op(2, "w-60")]);
+    assert_eq!(label_content(&mut c), Some(rect(24.0, 0.0, 56.0, 16.0)));
+}
+
+/// A text laid out again in the content box it has is not even looked at
+/// for its final layout, also when its lines are placed in less than that
+/// box (`align-middle`, `text-pretty`, `text-nowrap`).
+#[test]
+fn text_whose_content_box_stays_is_not_queued() {
+    for class in ["", "align-middle", "text-pretty", "text-nowrap"] {
+        let mut c = label_in_a_view("w-40", &format!("w-20 h-10 px-2 {class}"));
+        let made = |c: &Core<FakeEngine>| {
+            let engine = &c.text_engine;
+            (engine.prepares.get(), engine.layouts.get())
+        };
+        let before = made(&c);
+        // Its frame is looked at again, as after a layout of its box.
+        let key = c.key(3).unwrap();
+        c.nodes[key as usize].emitted = None;
+        c.emit_frames(key);
+        assert!(c.pending_text.is_empty(), "{class}: queued");
+        // Laid out again: a margin that nothing gives way to.
+        apply(
+            &mut c,
+            vec![class_op(3, &format!("w-20 h-10 px-2 mb-1 {class}"))],
+        );
+        assert_eq!(label_content(&mut c), None, "{class}: mounted");
+        assert_eq!(made(&c), before, "{class}: typeset");
+    }
+}
