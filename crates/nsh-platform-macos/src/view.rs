@@ -1536,7 +1536,7 @@ define_class!(
                     let composing = crate::text_input::custom_composing(surface, &view);
                     let typing = crate::keyboard::types_text_input(event);
                     if composing || typing {
-                        let _ = surface.measure(false, || {
+                        surface.measure(false, || {
                             self.interpret(event);
                             surface.revisit_if_moved();
                         });
