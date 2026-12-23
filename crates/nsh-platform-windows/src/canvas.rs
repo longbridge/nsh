@@ -1074,8 +1074,14 @@ thread_local! {
     static POOL: RefCell<Pool> = RefCell::new(Pool::default());
 }
 
+/// Drops the bitmaps kept for the next tiles of a panned drawing.
+pub(crate) fn clear_spare_tiles() {
+    tiles::clear_spares();
+}
+
 pub(crate) fn clear_thread_cache() {
     let _ = POOL.try_with(|p| *p.borrow_mut() = Pool::default());
+    clear_spare_tiles();
 }
 
 /// Replays `ops` into a new command list; the ones before `from` only set
