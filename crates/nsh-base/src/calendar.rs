@@ -816,6 +816,9 @@ pub(crate) struct Grid {
     /// An in-progress half range (`!Date::is_complete`) held locally until
     /// completed or replaced by a change to [`Grid::value`].
     draft: Signal<Option<Date>>,
+    /// The value the user just picked on a day of the shown months, and that
+    /// day: the value coming back does not turn the months from under it.
+    picked: Stored<Option<(Date, NaiveDate)>>,
     view: Signal<Mode>,
     /// The first shown month (its first day).
     page: Signal<NaiveDate>,
@@ -865,7 +868,8 @@ pub(crate) struct Grid {
 
 impl Grid {
     /// A grid showing `value` (tracked: a value the app sets turns the
-    /// page to it, as `CalendarState::set_date`).
+    /// page to it, as `CalendarState::set_date`; a shown day the user picks
+    /// does not).
     pub(crate) fn new(config: Config, value: impl Fn() -> Date + 'static) -> Self {
         let today = today();
         let value = computed(value);
@@ -881,6 +885,7 @@ impl Grid {
             config,
             value,
             draft: signal(None),
+            picked: stored(None),
             view: signal(Mode::Day),
             page: signal(shown_month),
             year_page: signal(0),
@@ -909,7 +914,13 @@ impl Grid {
             }
             untracked(|| {
                 grid.draft.set(None);
-                grid.turn_to(date);
+                let stays = grid
+                    .picked
+                    .replace(None)
+                    .is_some_and(|(value, day)| value == date && grid.shows(day));
+                if !stays {
+                    grid.turn_to(date);
+                }
             });
         });
         grid.light_stop();
@@ -1060,9 +1071,13 @@ impl Grid {
             return;
         }
         let next = self.shown_untracked().picked(day);
+        let shown = self.shows(day);
+        self.picked.replace(shown.then_some((next, day)));
         if !next.is_complete() {
             self.draft.set(Some(next));
-            self.turn_to(next);
+            if !shown {
+                self.turn_to(next);
+            }
             changed(next);
             return;
         }
@@ -1070,7 +1085,7 @@ impl Grid {
             // Re-picking the already-committed date from an outside cell leaves
             // `value` unchanged so the value effect does not turn: turn here
             // before `changed` can close and dispose a DatePicker popup.
-            if self.value.get_untracked() == next {
+            if !shown && self.value.get_untracked() == next {
                 self.turn_to(next);
             }
             self.draft.set(None);
@@ -2674,6 +2689,7 @@ mod tests {
             config,
             value: computed(move || shown.get()),
             draft: signal(None),
+            picked: stored(None),
             view: signal(Mode::Day),
             page: signal(page),
             year_page: signal(0),
