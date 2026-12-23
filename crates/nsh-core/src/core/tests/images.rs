@@ -649,14 +649,18 @@ fn native_header_heights_are_measured_when_a_screen_first_needs_them() {
     let _ = c.commit();
     assert_eq!(measured.get(), 0, "no native header is shown");
 
-    let height = |batch: Option<MountBatch>| {
-        batch.unwrap().items.iter().find_map(|item| match item {
+    c.apply(header(true)).unwrap();
+    let batch = c.commit().unwrap();
+    // The option's change goes out first, then the laid out height.
+    let heights: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
             MountItem::ScreenConfig { id: 3, config } => Some(config.header_height),
             _ => None,
         })
-    };
-    c.apply(header(true)).unwrap();
-    assert_eq!(height(c.commit()), Some(Points(54.0)));
+        .collect();
+    assert_eq!(heights, [Points::ZERO, Points(54.0)]);
     c.set_viewport(size_pt(500.0, 800.0));
     let _ = c.commit();
     assert_eq!(measured.get(), 1, "measured once");

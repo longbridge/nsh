@@ -2,7 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     io,
     ptr::NonNull,
-    sync::{Arc, Condvar},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
 use block2::RcBlock;
@@ -1370,7 +1370,13 @@ impl RootView {
 /// adds before the first frame; an app that opens without a header does not
 /// need them.
 #[derive(Clone, Default)]
-struct HeaderHeights(Arc<(std::sync::Mutex<Option<(Points, Points)>>, Condvar)>);
+struct HeaderHeights(Arc<HeaderAnswer>);
+
+#[derive(Default)]
+struct HeaderAnswer {
+    heights: Mutex<Option<(Points, Points)>>,
+    answered: Condvar,
+}
 
 impl HeaderHeights {
     /// What the engine has until it asks, and what a surface that stops
@@ -1387,21 +1393,21 @@ impl HeaderHeights {
                 this.answer(header_heights(mtm));
             }
         });
-        let (_, answered) = &*self.0;
-        answered
+        self.0
+            .answered
             .wait_while(self.known(), |heights| heights.is_none())
             .unwrap_or_else(|e| e.into_inner())
             .unwrap_or(Self::FALLBACK)
     }
 
-    fn known(&self) -> std::sync::MutexGuard<'_, Option<(Points, Points)>> {
-        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    fn known(&self) -> MutexGuard<'_, Option<(Points, Points)>> {
+        self.0.heights.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The first answer stays.
     fn answer(&self, heights: (Points, Points)) {
         self.known().get_or_insert(heights);
-        self.0.1.notify_all();
+        self.0.answered.notify_all();
     }
 }
 
