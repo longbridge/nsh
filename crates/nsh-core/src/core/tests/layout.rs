@@ -1645,6 +1645,83 @@ fn a_card_holds_its_flex_one_body() {
     }
 }
 
+/// The height of a container sized by its content (`container`), 120 wide
+/// by its first item, holding a second one styled `item` around a 40 × 10
+/// box, in a 200pt column.
+fn hug_height(container: &[(&str, StyleValue)], item: &[(&str, StyleValue)]) -> f32 {
+    let mut c = core();
+    let view = |id| Op::Create { id, tag: Tag::View };
+    let number = StyleValue::Number;
+    let mut own = vec![("alignSelf", StyleValue::Str("flex-start"))];
+    own.extend_from_slice(container);
+    let mut ops = vec![
+        view(2),
+        style_op(2, &[("width", number(200.0))]),
+        view(3),
+        style_op(3, &own),
+        view(4),
+        style_op(4, &[("width", number(120.0)), ("height", number(10.0))]),
+        view(5),
+        style_op(5, item),
+        view(6),
+        style_op(6, &[("width", number(40.0)), ("height", number(10.0))]),
+    ];
+    for (parent, child) in [(5, 6), (3, 4), (3, 5), (2, 3), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    frame_of(&batch, 3).unwrap().size.height.0
+}
+
+/// A container sized by its content is as tall as its items are once their
+/// percentages are resolved against its width, as in a browser: it kept the
+/// height measured before its width was known, and the items painted past it.
+#[test]
+fn a_box_sized_by_its_content_holds_what_percentages_add() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let row = ("flexDirection", text("row"));
+    let absolute = ("position", text("absolute"));
+    // 10%, 20% and 50% of the 120 the first item makes the container.
+    let cases: [(&[_], &[_], f32); 9] = [
+        (&[], &[("padding", text("10%"))], 10.0 + 34.0),
+        (&[], &[("marginTop", text("10%"))], 10.0 + 22.0),
+        (
+            &[],
+            &[("width", text("50%")), ("aspectRatio", number(2.0))],
+            10.0 + 30.0,
+        ),
+        (
+            &[("padding", number(10.0))],
+            &[("paddingTop", text("20%"))],
+            30.0 + 34.0,
+        ),
+        (
+            &[("maxWidth", number(80.0))],
+            &[("paddingTop", text("20%"))],
+            10.0 + 26.0,
+        ),
+        (&[absolute], &[("paddingTop", text("20%"))], 10.0 + 34.0),
+        // 160 wide: both items side by side.
+        (&[row], &[("marginTop", text("10%"))], 26.0),
+        // What does not read the width keeps its size, and what is out of
+        // the flow does not count.
+        (&[], &[("padding", number(5.0))], 10.0 + 20.0),
+        (&[], &[absolute, ("paddingTop", text("20%"))], 10.0),
+    ];
+    for (container, item, height) in cases {
+        let got = hug_height(container, item);
+        assert!(
+            (got - height).abs() < 0.01,
+            "{container:?} around {item:?}: {got}, not {height}"
+        );
+    }
+}
+
 #[test]
 fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
