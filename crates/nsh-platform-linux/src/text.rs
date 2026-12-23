@@ -153,6 +153,19 @@ pub(crate) fn font_description(
         pango::Style::Normal
     });
     desc.set_absolute_size(f64::from(style.font_size.0) * f64::from(pango::SCALE));
+    if style.font_variation_settings != Default::default() {
+        // Over the weight's own `wght`, as in CSS.
+        use std::fmt::Write;
+        let mut axes = String::new();
+        for (tag, value) in style.font_variation_settings.axes() {
+            if !axes.is_empty() {
+                axes.push(',');
+            }
+            let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
+            let _ = write!(axes, "{tag}={value}");
+        }
+        desc.set_variations(Some(&axes));
+    }
     desc
 }
 

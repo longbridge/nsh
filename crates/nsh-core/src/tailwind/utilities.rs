@@ -1515,6 +1515,11 @@ pub(crate) fn parse(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
         let decoded = arbitrary(&format!("[{value}]"))?.into_owned();
         return one(arb(K::FontFeatureSettings, &decoded)?);
     }
+    if let Some(value) = utility.strip_prefix("[font-variation-settings:") {
+        let value = value.strip_suffix(']')?;
+        let decoded = arbitrary(&format!("[{value}]"))?.into_owned();
+        return one(arb(K::FontVariationSettings, &decoded)?);
+    }
     if theme.rem != REM_SIZE.0 && utility.contains('[') && utility.contains("rem") {
         let normalized = rem_lengths(utility, theme.rem);
         if normalized != utility {

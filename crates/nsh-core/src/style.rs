@@ -1342,6 +1342,148 @@ struct FeatureTable {
 static FEATURES: LazyLock<Mutex<FeatureTable>> =
     LazyLock::new(|| Mutex::new(FeatureTable::default()));
 
+/// Splits CSS's quoted four-byte tags with their values: the grammar of
+/// `font-feature-settings` and `font-variation-settings`. `value` reads what
+/// follows a tag (`""` when nothing does).
+fn tagged_settings(input: &str, value: impl Fn(&str) -> Option<u32>) -> Option<Vec<Feature>> {
+    let whitespace = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+    let mut rest = input.trim_matches(whitespace);
+    let mut features = Vec::new();
+    loop {
+        let quote = *rest.as_bytes().first()?;
+        if !matches!(quote, b'\'' | b'"') {
+            return None;
+        }
+        let mut bytes = rest.bytes().skip(1).peekable();
+        let mut tag = [0; 4];
+        let mut len = 0;
+        loop {
+            let mut b = bytes.next()?;
+            if b == quote {
+                break;
+            }
+            if b == b'\\' {
+                b = bytes.next()?;
+                // Escaped CSS newlines contribute no character to the tag.
+                if matches!(b, b'\n' | b'\r' | 12) {
+                    if b == b'\r' && bytes.peek() == Some(&b'\n') {
+                        bytes.next();
+                    }
+                    continue;
+                }
+                if b.is_ascii_hexdigit() {
+                    let mut code = (b as char).to_digit(16)?;
+                    for _ in 1..6 {
+                        if !bytes.peek().is_some_and(u8::is_ascii_hexdigit) {
+                            break;
+                        }
+                        code = code * 16 + (bytes.next()? as char).to_digit(16)?;
+                    }
+                    if bytes
+                        .peek()
+                        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 12))
+                        && bytes.next() == Some(b'\r')
+                        && bytes.peek() == Some(&b'\n')
+                    {
+                        bytes.next();
+                    }
+                    b = u8::try_from(code).ok()?;
+                }
+            }
+            if !b.is_ascii_alphanumeric() && b != b'_' {
+                return None;
+            }
+            *tag.get_mut(len)? = b;
+            len += 1;
+        }
+        if len != tag.len() {
+            return None;
+        }
+        rest = rest[rest.len() - bytes.count()..].trim_start_matches(whitespace);
+        let end = rest.find(',').unwrap_or(rest.len());
+        let value = value(rest[..end].trim_matches(whitespace))?;
+        features.push((tag, value));
+        if end == rest.len() {
+            break;
+        }
+        rest = rest[end + 1..].trim_start_matches(whitespace);
+    }
+    Some(features)
+}
+
+/// CSS's `font-variation-settings`: a variable font's axes and their values,
+/// interned as [`FontFeatureSettings`] are. The empty list (`normal`) resets
+/// inherited settings.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FontVariationSettings(u32);
+
+/// The interned lists: the axes with their values' bits, and their CSS.
+static VARIATIONS: LazyLock<Mutex<Vec<InternedFeatures>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+impl FontVariationSettings {
+    /// Parses CSS: quoted axis tags (four ASCII letters, digits or
+    /// underscores), each followed by a number, separated by commas; or
+    /// `normal`. A repeated axis takes its last value.
+    pub fn parse(input: &str) -> Option<Self> {
+        if input.len() > FontFeatureSettings::MAX_INPUT_BYTES {
+            return None;
+        }
+        if input.trim().eq_ignore_ascii_case("normal") {
+            return Some(Self::default());
+        }
+        let axes = tagged_settings(input, |value| {
+            // `-0` is `0`; no `inf`, `nan` or missing number.
+            let value: f32 = value.parse().ok()?;
+            value.is_finite().then_some((value + 0.0).to_bits())
+        })?;
+        let axes: BTreeMap<_, _> = axes.into_iter().collect();
+        let entries: Vec<Feature> = axes.into_iter().collect();
+        let mut table = VARIATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = table.iter().position(|v| v.entries == entries) {
+            return Some(Self(at as u32 + 1));
+        }
+        use std::fmt::Write;
+        let mut css = String::new();
+        for (tag, value) in &entries {
+            if !css.is_empty() {
+                css.push_str(", ");
+            }
+            let tag = std::str::from_utf8(tag).expect("validated ASCII tag");
+            write!(css, "\"{tag}\" {}", f32::from_bits(*value)).ok()?;
+        }
+        table.push(InternedFeatures {
+            entries: Box::leak(entries.into_boxed_slice()),
+            css: Box::leak(css.into_boxed_str()),
+        });
+        u32::try_from(table.len()).ok().map(Self)
+    }
+
+    /// The axes and their values, by tag.
+    pub fn axes(self) -> impl Iterator<Item = ([u8; 4], f32)> {
+        let entries: &'static [Feature] = match self.0 {
+            0 => &[],
+            at => VARIATIONS.lock().unwrap_or_else(|e| e.into_inner())[at as usize - 1].entries,
+        };
+        entries.iter().map(|&(tag, v)| (tag, f32::from_bits(v)))
+    }
+
+    /// The canonical CSS.
+    pub fn css(self) -> &'static str {
+        match self.0 {
+            0 => "normal",
+            at => VARIATIONS.lock().unwrap_or_else(|e| e.into_inner())[at as usize - 1].css,
+        }
+    }
+}
+
+impl std::fmt::Debug for FontVariationSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FontVariationSettings({:?})", self.css())
+    }
+}
+
 impl FontFeatureSettings {
     const MAX_INPUT_BYTES: usize = 1024;
     // Each canonical entry takes at least 10 bytes including the separator,
@@ -1419,73 +1561,12 @@ impl FontFeatureSettings {
         {
             return Some(Self::default());
         }
-        let mut rest = input.trim_matches(whitespace);
-        let mut features = Vec::new();
-        loop {
-            let quote = *rest.as_bytes().first()?;
-            if !matches!(quote, b'\'' | b'"') {
-                return None;
-            }
-            let mut bytes = rest.bytes().skip(1).peekable();
-            let mut tag = [0; 4];
-            let mut len = 0;
-            loop {
-                let mut b = bytes.next()?;
-                if b == quote {
-                    break;
-                }
-                if b == b'\\' {
-                    b = bytes.next()?;
-                    // Escaped CSS newlines contribute no character to the tag.
-                    if matches!(b, b'\n' | b'\r' | 12) {
-                        if b == b'\r' && bytes.peek() == Some(&b'\n') {
-                            bytes.next();
-                        }
-                        continue;
-                    }
-                    if b.is_ascii_hexdigit() {
-                        let mut code = (b as char).to_digit(16)?;
-                        for _ in 1..6 {
-                            if !bytes.peek().is_some_and(u8::is_ascii_hexdigit) {
-                                break;
-                            }
-                            code = code * 16 + (bytes.next()? as char).to_digit(16)?;
-                        }
-                        if bytes
-                            .peek()
-                            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 12))
-                            && bytes.next() == Some(b'\r')
-                            && bytes.peek() == Some(&b'\n')
-                        {
-                            bytes.next();
-                        }
-                        b = u8::try_from(code).ok()?;
-                    }
-                }
-                if !b.is_ascii_alphanumeric() && b != b'_' {
-                    return None;
-                }
-                *tag.get_mut(len)? = b;
-                len += 1;
-            }
-            if len != tag.len() {
-                return None;
-            }
-            rest = rest[rest.len() - bytes.count()..].trim_start_matches(whitespace);
-            let end = rest.find(',').unwrap_or(rest.len());
-            let value = match rest[..end].trim_matches(whitespace) {
-                "" => 1,
-                n if n.eq_ignore_ascii_case("on") => 1,
-                n if n.eq_ignore_ascii_case("off") => 0,
-                n => u32::try_from(n.parse::<i32>().ok()?).ok()?,
-            };
-            features.push((tag, value));
-            if end == rest.len() {
-                break;
-            }
-            rest = rest[end + 1..].trim_start_matches(whitespace);
-        }
-        Self::new(&features)
+        Self::new(&tagged_settings(input, |value| match value {
+            "" => Some(1),
+            n if n.eq_ignore_ascii_case("on") => Some(1),
+            n if n.eq_ignore_ascii_case("off") => Some(0),
+            n => u32::try_from(n.parse::<i32>().ok()?).ok(),
+        })?)
     }
 
     fn entries(self) -> &'static [Feature] {
@@ -1751,6 +1832,8 @@ pub struct TextStyle {
     pub font_variant: Option<FontVariant>,
     /// Explicit OpenType feature settings; None inherits.
     pub font_feature_settings: Option<FontFeatureSettings>,
+    /// `fontVariationSettings`; None inherits.
+    pub font_variation_settings: Option<FontVariationSettings>,
     /// `fontSmoothing`.
     pub font_smoothing: Option<FontSmoothing>,
     /// `writingDirection`: right to left (`Some(true)`), left to right, or
@@ -1797,6 +1880,7 @@ impl TextStyle {
         shadow_radius: None,
         font_variant: None,
         font_feature_settings: None,
+        font_variation_settings: None,
         font_smoothing: None,
         writing_direction: None,
         align_vertical: None,
@@ -2613,6 +2697,7 @@ style_keys! {
     WritingDirection = "writingDirection": Text "\"auto\" | \"ltr\" | \"rtl\"" "Base direction of the text; `auto` takes it from the content.",
     TextAlignVertical = "textAlignVertical": Text "\"auto\" | \"top\" | \"center\" | \"bottom\"" "Where text shorter than its box sits (`<Text>` with a height).",
     FontFeatureSettings = "fontFeatureSettings": Text "string" "CSS OpenType feature settings, or normal to reset.",
+    FontVariationSettings = "fontVariationSettings": Text "string" "The values of a variable font's axes, as CSS writes them (`\"'GRAD' 150, 'wdth' 75\"`), or `normal` to reset.",
     FontVariant = "fontVariant": Text "FontVariantName[] | (string & {})" "OpenType number and letter forms: a list (`[\"tabular-nums\"]`), or CSS's names separated by spaces (`\"tabular-nums small-caps\"`).",
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
@@ -2766,6 +2851,8 @@ pub enum PropertyValue {
     FontVariant(Option<FontVariant>),
     /// Explicit OpenType feature settings.
     FontFeatureSettings(Option<FontFeatureSettings>),
+    /// `fontVariationSettings`.
+    FontVariationSettings(Option<FontVariationSettings>),
     /// `textShadow`: the widest layer and whether it names its color.
     TextShadow(Option<(TextShadow, bool)>),
     /// `textTransform`.
@@ -2904,6 +2991,7 @@ impl std::hash::Hash for PropertyValue {
             V::TextDecoration(d) => d.hash(state),
             V::FontVariant(v) => v.hash(state),
             V::FontFeatureSettings(v) => v.hash(state),
+            V::FontVariationSettings(v) => v.hash(state),
             V::TextShadow(s) => s
                 .map(|(s, b)| (s.color, s.offset_x, s.offset_y, s.radius, b))
                 .hash(state),
@@ -4225,6 +4313,14 @@ impl StyleKey {
                 None => None,
                 Some(s) => Some(FontFeatureSettings::parse(s).ok_or(StyleError::InvalidValue)?),
             }),
+            K::FontVariationSettings => {
+                PropertyValue::FontVariationSettings(match keyword(value)? {
+                    None => None,
+                    Some(s) => {
+                        Some(FontVariationSettings::parse(s).ok_or(StyleError::InvalidValue)?)
+                    }
+                })
+            }
             K::FontVariant => PropertyValue::FontVariant(match keyword(value)? {
                 None => None,
                 Some(s) => Some(FontVariant::parse(s).ok_or(StyleError::InvalidValue)?),
@@ -5111,6 +5207,9 @@ impl Style {
             (K::FontVariant, V::FontVariant(v)) => self.text.font_variant = *v,
             (K::FontFeatureSettings, V::FontFeatureSettings(v)) => {
                 self.text.font_feature_settings = *v
+            }
+            (K::FontVariationSettings, V::FontVariationSettings(v)) => {
+                self.text.font_variation_settings = *v
             }
             (K::TextShadow, V::TextShadow(v)) => {
                 self.pending.current_text_shadow = v.is_some_and(|(_, colored)| !colored);
@@ -6121,6 +6220,32 @@ mod tests {
         assert_eq!(p("10PX 0").x, DefiniteLength::from(px(10.0)));
         assert_eq!(p("right 5 3Px").z, px(3.0));
         assert!(TransformOrigin::parse("sideways").is_none());
+    }
+
+    #[test]
+    fn font_variation_settings_parse_css() {
+        let parse = FontVariationSettings::parse;
+        let settings = parse("'wdth' 75, \"GRAD\" -12.5, 'wdth' 60").unwrap();
+        assert_eq!(
+            settings.axes().collect::<Vec<_>>(),
+            [(*b"GRAD", -12.5), (*b"wdth", 60.0)]
+        );
+        assert_eq!(settings.css(), "\"GRAD\" -12.5, \"wdth\" 60");
+        assert_eq!(parse(settings.css()), Some(settings));
+        assert_eq!(parse("'GRAD' -0"), parse("'GRAD' 0"));
+        assert_eq!(parse(" NORMAL "), Some(Default::default()));
+        for invalid in [
+            "",
+            "GRAD 1",
+            "'GRAD'",
+            "'GRAD' on",
+            "'GRA' 1",
+            "'GRAD' inf",
+            "'GRAD' nan",
+            "'GRAD' 1,",
+        ] {
+            assert!(parse(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]

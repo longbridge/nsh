@@ -13,8 +13,8 @@ use crate::{
     ops::{EventMask, NodeId},
     style::{
         Color, DecorationStyle, EllipsizeMode, FontFamily, FontFeatureSettings, FontSmoothing,
-        FontVariant, TextAlign, TextDecoration, TextShadow, TextStyle, TextTransform,
-        VerticalAlign,
+        FontVariant, FontVariationSettings, TextAlign, TextDecoration, TextShadow, TextStyle,
+        TextTransform, VerticalAlign,
     },
 };
 
@@ -58,6 +58,8 @@ pub struct ResolvedTextStyle {
     pub font_variant: FontVariant,
     /// Explicit OpenType features, overriding variant tags.
     pub font_feature_settings: FontFeatureSettings,
+    /// The variable font axes set (`fontVariationSettings`), `wght` over `fontWeight`.
+    pub font_variation_settings: FontVariationSettings,
     /// How glyph edges are smoothed. `None` leaves the rendering context's default in place.
     pub font_smoothing: Option<FontSmoothing>,
     /// The background of the nested text this run is in (drawing only).
@@ -215,6 +217,7 @@ impl Default for ResolvedTextStyle {
             transform: TextTransform::None,
             font_variant: FontVariant(0),
             font_feature_settings: FontFeatureSettings::default(),
+            font_variation_settings: FontVariationSettings::default(),
             font_smoothing: None,
             background: None,
             hidden: false,
@@ -271,6 +274,9 @@ impl ResolvedTextStyle {
             font_feature_settings: style
                 .font_feature_settings
                 .unwrap_or(self.font_feature_settings),
+            font_variation_settings: style
+                .font_variation_settings
+                .unwrap_or(self.font_variation_settings),
             font_smoothing: style.font_smoothing.or(self.font_smoothing),
             background: self.background,
             hidden: self.hidden,
@@ -320,6 +326,7 @@ impl ResolvedTextStyle {
             && self.letter_spacing == other.letter_spacing
             && self.font_variant == other.font_variant
             && self.font_feature_settings == other.font_feature_settings
+            && self.font_variation_settings == other.font_variation_settings
             && self.baseline_shift == other.baseline_shift
     }
 }
@@ -864,6 +871,7 @@ impl AttributedText {
             && a.italic == b.italic
             && a.font_variant == b.font_variant
             && a.font_feature_settings == b.font_feature_settings
+            && a.font_variation_settings == b.font_variation_settings
     }
 
     /// The largest clamped font size across spans (`14 pt` when empty) and
@@ -1528,6 +1536,7 @@ impl AttributedText {
             strut.italic,
             strut.font_variant,
             strut.font_feature_settings,
+            strut.font_variation_settings,
         )
             .hash(&mut h);
         (
@@ -1545,6 +1554,7 @@ impl AttributedText {
                 s.style.italic,
                 s.style.font_variant,
                 s.style.font_feature_settings,
+                s.style.font_variation_settings,
             )
                 .hash(&mut h);
             s.style.font_size.0.to_bits().hash(&mut h);

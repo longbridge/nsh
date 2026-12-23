@@ -4101,6 +4101,22 @@ pub trait Styled: Sized {
         self
     }
 
+    /// The values of a variable font's axes (CSS's `font-variation-settings`),
+    /// written as in CSS:
+    ///
+    /// ```
+    /// use nsh_core::prelude::*;
+    ///
+    /// text("Selected").font_variation_settings("'GRAD' 150, 'wdth' 75");
+    /// ```
+    fn font_variation_settings(mut self, settings: impl IntoReactive<SharedString>) -> Self {
+        self.style()
+            .bind_value(settings, |s, settings: SharedString| {
+                s.css(StyleKey::FontVariationSettings, &settings);
+            });
+        self
+    }
+
     /// Italic text.
     fn italic(mut self) -> Self {
         self.style()
