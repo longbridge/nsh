@@ -574,7 +574,9 @@ Things that were found the hard way. Read the section of the area you change bef
   continuous corner) as `TriangulatingPathOp`, antialiased through a path atlas that a page of them fills
   (`Atlas full` in a `gfx` trace) on every frame it draws. `Decor.drawBorders` fills square solid sides of one color
   as rectangles: a list row's separator or a table cell's border was such a ring. Opaque bands overlap at the corners
-  (no antialiased seam where they meet); a translucent color takes the bands for one side only.
+  (no antialiased seam where they meet); a translucent color takes the bands for one side only. Dashed and
+  dotted borders whose sides differ are stroked side by side (a square single side directly with no clip, other
+  pattern sides clipped to their parts), not filled as a solid ring.
 - **Android, API levels and lint**: hosts that compile the Java runtime run Android Lint over it (NewApi,
   WrongConstant), while NSH's own build runs only javac. A class or helper reached only behind `SDK_INT >= N` carries
   `@TargetApi(N)`, as `Backdrop` does; a guard lint cannot see through (a helper that returns the check) is written at
