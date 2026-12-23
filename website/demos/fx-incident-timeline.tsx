@@ -334,7 +334,7 @@ function Health(props: { incident: Incident; step: number | null }) {
   const slow = () => i.response() > NORMAL;
   return (
     <View>
-      <Text style={NOTE}>{i.mode() === "closed" ? `Incident 214, closed ${clock(i.closedAt())}` : "Incident 214, Fernway Stays"}</Text>
+      <Text style={NOTE}>{i.mode() === "closed" ? `Incident 214, closed ${clock(i.closedAt())}` : "Incident 214, booking site"}</Text>
       <Text role="header" accessibilityLiveRegion="polite" style={{ marginTop: 2, fontSize: 25, lineHeight: 32, fontWeight: "700", letterSpacing: -0.4, color: TEXT }}>{slow() ? "Search is slow" : "Search is back to normal"}</Text>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, marginTop: 10, marginBottom: 8 }}>
         <Text style={{ fontSize: 34, lineHeight: 40, fontWeight: "600", letterSpacing: -0.8, fontVariant: ["tabular-nums"], color: slow() ? SLOW : WELL }}>{`${i.response().toFixed(1)} s`}</Text>

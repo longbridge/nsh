@@ -273,7 +273,7 @@ function Way(props: { parcel: Parcel }) {
       ))}
       <View accessible style={{ height: HEAD, marginLeft: 8 + RAIL + NODE / 2 + 6, justifyContent: "center", gap: 1 }}>
         <Text style={TITLE}>Your door</Text>
-        <Text style={NOTE}>14 Rue des Tilleuls, 2nd floor</Text>
+        <Text style={NOTE}>2nd floor, ring twice</Text>
       </View>
     </View>
   );
@@ -304,7 +304,7 @@ function Tracking(props: { legs: Leg[]; start: number }) {
         <View style={{ width: "100%", maxWidth: COLUMN }}>
           <View style={{ flexDirection: "row", alignItems: "flex-start", paddingHorizontal: 6 }}>
             <View style={{ flex: 1 }}>
-              <Text style={{ ...NOTE, fontSize: 14 }}>Oak side table · Oficina Sal</Text>
+              <Text style={{ ...NOTE, fontSize: 14 }}>Oak side table, from the workshop</Text>
               <Text role="header" style={{ marginTop: 6, fontSize: 32, lineHeight: 38, fontWeight: "600", letterSpacing: -1, color: INK }}>
                 {delivered() ? "Delivered" : "Tomorrow, 2 to 4 pm"}
               </Text>

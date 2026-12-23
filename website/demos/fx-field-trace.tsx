@@ -44,7 +44,7 @@ const REQUESTS: Request[] = [
     sender: "Konstantin-Alexander von Hohenbrunn-Weidelstein",
     short: "Konstantin",
     received: "Mon 2 February",
-    text: "Hello,\n\nI am writing for the Tidewater Rowing Club. Our anniversary dinner is on 14 November and we expect 110 people, from seven in the evening.\n\nA standing buffet would suit us best. Last year we paid €45 a head and would like to stay there.\n\nPlease call me on 555 0188, mornings are good.\n\nKonstantin-Alexander von Hohenbrunn-Weidelstein",
+    text: "Hello,\n\nI am writing for our rowing club. Our anniversary dinner is on 14 November and we expect 110 people, from seven in the evening.\n\nA standing buffet would suit us best. Last year we paid €45 a head and would like to stay there.\n\nPlease call me on 555 0188, mornings are good.\n\nKonstantin-Alexander von Hohenbrunn-Weidelstein",
     fields: [
       { value: "Konstantin-Alexander von Hohenbrunn-Weidelstein", from: ["Konstantin-Alexander von Hohenbrunn-Weidelstein"] },
       { value: "Sat 14 November 2026", from: ["14 November"] },

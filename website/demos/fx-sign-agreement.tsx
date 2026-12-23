@@ -279,7 +279,7 @@ function Lease(props: { signing: Signing; writing: boolean; onSign: () => void; 
   return (
     <View style={{ backgroundColor: PAPER, borderRadius: 14, paddingHorizontal: 22, paddingTop: 24, paddingBottom: 14, boxShadow: "0 1px 2px rgba(20,28,38,0.07), 0 8px 24px rgba(20,28,38,0.06)" }}>
       <Text role="header" style={{ fontFamily: SERIF, fontSize: 23, lineHeight: 30, fontWeight: "700", color: TEXT }}>Studio lease renewal</Text>
-      <Text style={{ ...NOTE, marginTop: 3 }}>Alder Yard Workspaces</Text>
+      <Text style={{ ...NOTE, marginTop: 3 }}>Shared workshop building</Text>
       <View style={{ marginTop: 16, marginBottom: 14 }}>
         <Each of={TERMS}>
           {(term) => (

@@ -451,27 +451,27 @@ const years = (hue: Hue, name: string, from: string) =>
 
 const CABINET = folder("Cabinet", PLAIN, [
   folder("Home", CLAY, [
-    folder("Water", CLAY, years(CLAY, "Water bill", "Lowland Water")),
-    folder("Energy", CLAY, years(CLAY, "Energy bill", "Fen Power")),
-    folder("Repairs", CLAY, [], [paper("Roof inspection", "Tiles & Co", "Mar 2025")]),
-    folder("Rent and contracts", CLAY, [], [paper("Lease, signed copy", "Mill Row Homes", "Jun 2024")]),
+    folder("Water", CLAY, years(CLAY, "Water bill", "Water company")),
+    folder("Energy", CLAY, years(CLAY, "Energy bill", "Power company")),
+    folder("Repairs", CLAY, [], [paper("Roof inspection", "Roofer", "Mar 2025")]),
+    folder("Rent and contracts", CLAY, [], [paper("Lease, signed copy", "Landlord", "Jun 2024")]),
   ]),
   folder("Car", TEAL, [
-    folder("Insurance", TEAL, [], [paper("Policy 2025", "Beacon Mutual", "Dec 2025")]),
-    folder("Service", TEAL, [], [paper("Brakes and tyres", "Dock Road Garage", "Oct 2025")]),
+    folder("Insurance", TEAL, [], [paper("Policy 2025", "Insurer", "Dec 2025")]),
+    folder("Service", TEAL, [], [paper("Brakes and tyres", "Garage", "Oct 2025")]),
     folder("Parking and tolls", TEAL),
   ]),
-  folder("Health", PLUM, [folder("Dentist", PLUM), folder("Optician", PLUM, [], [paper("Eye test", "Clearview", "Sep 2025")])]),
-  folder("Work", OCHRE, [folder("Payslips", OCHRE, years(OCHRE, "Payslip", "Northgate Print")), folder("Expenses", OCHRE)]),
+  folder("Health", PLUM, [folder("Dentist", PLUM), folder("Optician", PLUM, [], [paper("Eye test", "Optician", "Sep 2025")])]),
+  folder("Work", OCHRE, [folder("Payslips", OCHRE, years(OCHRE, "Payslip", "Employer")), folder("Expenses", OCHRE)]),
   folder("Taxes 2024", PLAIN, [], [paper("Return, as filed", "Tax office", "Apr 2025"), paper("Receipt", "Tax office", "May 2025")], "lock", true),
 ], [], "layers");
 
 const INBOX = [
-  paper("Water bill, December", "Lowland Water", "Today"),
-  paper("Car insurance renewal", "Beacon Mutual", "Today"),
-  paper("Boiler service report and list of replaced parts", "Fen Power", "Mon"),
-  paper("Dentist invoice", "Quay Dental", "Mon"),
-  paper("Payslip, December", "Northgate Print", "Fri"),
+  paper("Water bill, December", "Water company", "Today"),
+  paper("Car insurance renewal", "Insurer", "Today"),
+  paper("Boiler service report and list of replaced parts", "Heating engineer", "Mon"),
+  paper("Dentist invoice", "Dentist", "Mon"),
+  paper("Payslip, December", "Employer", "Fri"),
 ];
 
 function App() {

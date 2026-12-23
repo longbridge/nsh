@@ -426,11 +426,11 @@ const KEPT = 5;
 type Check = "none" | "checking" | "free" | "taken";
 
 function createNaming() {
-  const name = signal("Fig & Thistle");
+  const name = signal("Fig & Gantry");
   const change = signal<Change>({ text: name(), from: 0, to: 0, turn: 0 });
   const settle = createAnimatedValue(1);
   const face = signal<Face>(FACES[0]);
-  const kept = signal<string[]>(["Oddment", "Paper Moth"]);
+  const kept = signal<string[]>(["Oddmentry", "Paper Newt"]);
   const check = signal<Check>("free");
   let asking: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(asking));

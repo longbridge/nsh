@@ -16,17 +16,6 @@ import {
 import { Button } from "nsh/base";
 import { focusRing, Icon } from "./palette";
 
-// A bar of glass at the foot of a long read: how far it is, the chapter on the
-// page and the minutes left. A tap or a pull upwards grows the same piece of
-// glass into the list of chapters. One shader draws it: it reads the page
-// behind (`sample_backdrop`), frosts and bends it, and lays the bar's own text
-// (`sample_content`) over it. The finger moves one animated value and a spring
-// finishes the move, so the glass can be caught and turned back on its way.
-//
-// The glass stays dark enough for white text over any page. A chapter is there
-// at once: pages of text do not fly past.
-//
-// Inspired by Liquid Glass tab bar with expanding status menu by rit3zh: https://kitesmotion.com/a/liquid-glass-tab-bar-with-expanding-status-menu-930074
 const BAR = 60;
 const ROW = 48;
 const PAD = 28; // how far around its box the shader draws: the shadow
@@ -120,7 +109,7 @@ fn shade(uv: vec2f) -> vec4f {
   return vec4f(color, inside + (1.0 - inside) * shadow);
 }`;
 
-// ---- The page: a story of ours ----
+// ---- The page: a sample story ----
 
 const MINUTES = 8;
 const CHAPTERS: { title: string; text: string[] }[] = [

@@ -61,36 +61,36 @@ const SLOTS = 24;
 const PRICE = { min: 10, max: 150, step: 5 };
 
 // name | kitchen | price | walk | seats | the first and the last free half hour, and one taken in every
-const PLACES: Place[] = `Tidewater Room|0|85|6|6|10|20|3
-Little Anchor|0|45|4|4|1|19|4
-Salt & Pier|0|60|9|8|11|21|5
-The Net Loft|0|110|12|6|12|19|2
-Oyster Yard|0|70|7|4|8|18|3
-Harbour Nine|0|55|3|8|0|20|4
-Ember & Oak|1|65|5|8|12|22|4
-Coal Street|1|50|8|6|10|21|3
-Third Fire|1|95|11|4|13|20|2
-Smoke Hall|1|40|6|8|2|22|5
-Butcher's Lamp|1|75|10|6|12|21|4
-Iron Table|1|130|14|4|13|19|3
-Long Noodle|2|20|2|4|0|22|6
-Paper Lantern|2|30|5|6|1|21|5
-Steam & Co|2|25|7|4|0|18|4
-Seven Bowls|2|35|4|8|2|22|5
-Night Broth|2|20|9|4|14|24|7
-Rice Bridge|2|40|6|6|10|20|4
-Green Hour|3|35|3|6|0|18|5
-The Orchard|3|55|8|8|9|20|3
-Fennel|3|45|6|4|10|20|4
-Rootstock|3|60|12|6|12|20|3
-Wild Sorrel|3|80|13|4|13|19|2
-Garden Gate|3|30|5|8|0|16|5
-Nonna Lina|4|35|4|6|10|21|4
-Semola|4|45|7|6|11|21|4
-Forno Blu|4|30|3|8|0|22|6
-Tre Fratelli|4|50|9|8|10|22|5
-Casa Grano|4|60|10|4|12|20|3
-Piccolo Mare|4|75|11|4|12|19|3`
+const PLACES: Place[] = `Brinemoor Room|0|85|6|6|10|20|3
+Little Grapnel|0|45|4|4|1|19|4
+Salt & Thole|0|60|9|8|11|21|5
+The Creel Loft|0|110|12|6|12|19|2
+Whelk Yard|0|70|7|4|8|18|3
+Halyard Nine|0|55|3|8|0|20|4
+Ember & Quoin|1|65|5|8|12|22|4
+Cinder Lantry|1|50|8|6|10|21|3
+Third Clinker|1|95|11|4|13|20|2
+Smoulder Hall|1|40|6|8|2|22|5
+Drover's Wick|1|75|10|6|12|21|4
+Iron Trivet|1|130|14|4|13|19|3
+Longest Slurp|2|20|2|4|0|22|6
+Paper Ladle|2|30|5|6|1|21|5
+Steam & Sieve|2|25|7|4|0|18|4
+Seventeen Bowls|2|35|4|8|2|22|5
+Nightjar Broth|2|20|9|4|14|24|7
+Ricebird Bridge|2|40|6|6|10|20|4
+Greenish Hour|3|35|3|6|0|18|5
+The Medlar Row|3|55|8|8|9|20|3
+Fennelwick|3|45|6|4|10|20|4
+Rootmarrow|3|60|12|6|12|20|3
+Sorrel & Dock|3|80|13|4|13|19|2
+Latchgarden|3|30|5|8|0|16|5
+Nonna Perlina|4|35|4|6|10|21|4
+Semolaia|4|45|7|6|11|21|4
+Forno Zaffiro|4|30|3|8|0|22|6
+Sei Cucchiaini|4|50|9|8|10|22|5
+Casa Farfallone|4|60|10|4|12|20|3
+Mare Piccolino|4|75|11|4|12|19|3`
   .split("\n")
   .map((line) => {
     const [name, ...rest] = line.split("|");

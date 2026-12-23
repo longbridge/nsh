@@ -39,7 +39,7 @@ const round = (cx: CanvasRenderingContext2D, x: number, y: number, r: number, fr
 
 const EVENTS: Event[] = [
   {
-    title: ["Paper", "Lanterns"], kind: "Concert", venue: "Harbor Hall", day: "Tonight", time: "20:00", doors: "19:15", gate: "C", row: "8", seat: "14",
+    title: ["Paper", "Lanterns"], kind: "Concert", venue: "Main Hall", day: "Tonight", time: "20:00", doors: "19:15", gate: "C", row: "8", seat: "14",
     ink: "#fbf3e2", paper: "#1f5a46", accent: "#f2b64c", haze: [0.80, 0.87, 0.83],
     draw(cx, e) {
       cx.fillStyle = e.accent;
@@ -51,7 +51,7 @@ const EVENTS: Event[] = [
     },
   },
   {
-    title: ["The Small", "Hours"], kind: "Theatre", venue: "The Annex", day: "Fri 14 Jan", time: "19:30", doors: "19:00", gate: "A", row: "3", seat: "21",
+    title: ["The Small", "Hours"], kind: "Theatre", venue: "Small Stage", day: "Fri 14 Jan", time: "19:30", doors: "19:00", gate: "A", row: "3", seat: "21",
     ink: "#fff1e8", paper: "#a8452f", accent: "#ffc9a3", haze: [0.90, 0.82, 0.77],
     draw(cx, e) {
       cx.fillStyle = e.accent;
@@ -61,7 +61,7 @@ const EVENTS: Event[] = [
     },
   },
   {
-    title: ["Open", "Water"], kind: "Film", venue: "Quay Cinema", day: "Sun 2 Feb", time: "17:45", doors: "17:20", gate: "2", row: "F", seat: "9",
+    title: ["Open", "Water"], kind: "Film", venue: "Screen 4", day: "Sun 2 Feb", time: "17:45", doors: "17:20", gate: "2", row: "F", seat: "9",
     ink: "#eef4fb", paper: "#24407a", accent: "#8fc1ee", haze: [0.80, 0.85, 0.91],
     draw(cx, e) {
       cx.fillStyle = e.accent;

@@ -533,7 +533,7 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
         <View style={{ height: head, flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
           <View style={{ flex: 1, gap: 1 }}>
             <Text role="header" style={{ numberOfLines: 1, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink }}>The Keeper's Lamp</Text>
-            <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 18, color: theme.quiet }}>Friday 19:30, Harbour Playhouse</Text>
+            <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 18, color: theme.quiet }}>Friday 19:30, main stage</Text>
           </View>
           <View role="group" accessibilityLabel="Seats together" style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 4 }}>
             <Step label="One seat fewer" text="−" off={party() === 1 || held()} theme={theme} onPress={() => change(-1)} />
