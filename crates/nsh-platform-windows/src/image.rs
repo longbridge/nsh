@@ -95,7 +95,9 @@ use windows::{
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Imaging::{
-                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
+                CLSID_WICImagingFactory, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat24bppBGR,
+                GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppBGR,
+                GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGB, IWICBitmapFrameDecode,
                 IWICBitmapSource, IWICImagingFactory, WICBitmapInterpolationModeFant,
                 WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
                 WICBitmapTransformOptions, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
@@ -113,7 +115,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{KillTimer, SetTimer},
     },
-    core::{Interface, w},
+    core::{GUID, Interface, w},
 };
 use windows_numerics::Matrix3x2;
 
@@ -548,6 +550,23 @@ fn exif_swaps_axes(orientation: u16) -> bool {
     matches!(orientation, 5..=8)
 }
 
+/// Whether `format` is a known non-alpha, non-indexed WIC pixel format that
+/// `IWICBitmapScaler` (`WICBitmapInterpolationModeFant`) scales directly.
+///
+/// Indexed formats are excluded because their palettes can carry alpha entries;
+/// alpha formats are excluded because scaling before premultiplication darkens
+/// transparent edges.
+fn is_opaque_wic_format(format: &GUID) -> bool {
+    [
+        GUID_WICPixelFormat24bppBGR,
+        GUID_WICPixelFormat24bppRGB,
+        GUID_WICPixelFormat32bppBGR,
+        GUID_WICPixelFormat32bppRGB,
+        GUID_WICPixelFormat8bppGray,
+    ]
+    .contains(format)
+}
+
 /// Decodes the first frame of an encoded image with WIC, as premultiplied
 /// BGRA with EXIF orientation applied, its longest side at most `longest`
 /// pixels (0: its own; WIC's scaler shrinks it).
@@ -564,33 +583,52 @@ fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
                 .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
                 .map_err(e)?;
             let frame = decoder.GetFrame(0).map_err(e)?;
-            let orientation = exif_orientation(&frame);
-            let swaps = exif_swaps_axes(orientation);
-            let mut source: IWICBitmapSource =
-                WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).map_err(e)?;
             let (mut raw_w, mut raw_h) = (0, 0);
-            source.GetSize(&mut raw_w, &mut raw_h).map_err(e)?;
+            frame.GetSize(&mut raw_w, &mut raw_h).map_err(e)?;
             if raw_w == 0 || raw_h == 0 {
                 return Err("empty image".into());
             }
+            let orientation = exif_orientation(&frame);
+            let swaps = exif_swaps_axes(orientation);
             let (w, h) = if swaps {
                 (raw_h, raw_w)
             } else {
                 (raw_w, raw_h)
             };
-            // Scaled after the conversion (on premultiplied pixels, so
-            // transparent edges do not darken) and before the flip-rotator
-            // (in the raw frame's axes, so 90°/270° rotations transpose only
-            // the scaled pixels).
             let (tw, th) = scaled((w, h), longest);
             let (raw_tw, raw_th) = if swaps { (th, tw) } else { (tw, th) };
-            if (raw_tw, raw_th) != (raw_w, raw_h) {
-                let scaler = wic.CreateBitmapScaler().map_err(e)?;
-                scaler
-                    .Initialize(&source, raw_tw, raw_th, WICBitmapInterpolationModeFant)
-                    .map_err(e)?;
-                source = scaler.cast().map_err(e)?;
-            }
+            let needs_scale = (raw_tw, raw_th) != (raw_w, raw_h);
+            // Scaling happens before the flip-rotator (in the raw frame's axes,
+            // so 90°/270° rotations transpose only the scaled pixels).
+            //
+            // Known opaque formats scale directly on `frame` before the
+            // 32bppPBGRA conversion so codecs such as JPEG can downscale
+            // natively via `IWICBitmapSourceTransform` (DCT downscaling) and
+            // only the scaled pixels are converted. Alpha and indexed formats
+            // convert to premultiplied 32bppPBGRA before scaling so
+            // transparent edges do not darken.
+            let mut source: IWICBitmapSource = if needs_scale {
+                let opaque = frame
+                    .GetPixelFormat()
+                    .is_ok_and(|format| is_opaque_wic_format(&format));
+                if opaque {
+                    let scaler = wic.CreateBitmapScaler().map_err(e)?;
+                    scaler
+                        .Initialize(&frame, raw_tw, raw_th, WICBitmapInterpolationModeFant)
+                        .map_err(e)?;
+                    WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &scaler).map_err(e)?
+                } else {
+                    let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)
+                        .map_err(e)?;
+                    let scaler = wic.CreateBitmapScaler().map_err(e)?;
+                    scaler
+                        .Initialize(&converted, raw_tw, raw_th, WICBitmapInterpolationModeFant)
+                        .map_err(e)?;
+                    scaler.cast().map_err(e)?
+                }
+            } else {
+                WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).map_err(e)?
+            };
             if let Some(transform) = exif_transform(orientation) {
                 let rotator = wic.CreateBitmapFlipRotator().map_err(e)?;
                 rotator.Initialize(&source, transform).map_err(e)?;
@@ -3032,6 +3070,291 @@ mod tests {
         assert_eq!(at(3, 0), [0, 255, 0, 255]); // TR: Green
         assert_eq!(at(0, 1), [255, 0, 0, 255]); // BL: Blue
         assert_eq!(at(3, 1), [0, 255, 255, 255]); // BR: Yellow
+    }
+
+    /// Reads the native WIC pixel format GUID reported by frame 0 of `bytes`.
+    fn wic_frame_pixel_format(bytes: &[u8]) -> GUID {
+        WIC.with(|wic| {
+            let wic = wic.as_ref().expect("WIC factory");
+            // SAFETY: COM calls on live WIC objects of this thread; `bytes`
+            // outlive the stream, decoder and frame.
+            unsafe {
+                let stream = wic.CreateStream().expect("WIC stream");
+                stream.InitializeFromMemory(bytes).expect("stream init");
+                let decoder = wic
+                    .CreateDecoderFromStream(
+                        &stream,
+                        std::ptr::null(),
+                        WICDecodeMetadataCacheOnDemand,
+                    )
+                    .expect("WIC decoder");
+                let frame = decoder.GetFrame(0).expect("WIC frame 0");
+                frame.GetPixelFormat().expect("frame pixel format")
+            }
+        })
+    }
+
+    fn png_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// Inserts a PNG `tRNS` transparency chunk for a truecolor RGB PNG before
+    /// the first `IDAT` chunk.
+    fn insert_rgb_trns_chunk(png: &[u8], rgb: [u16; 3]) -> Vec<u8> {
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");
+        assert_eq!(png[25], 2, "expected truecolor RGB PNG");
+        assert_eq!(png_crc32(b"IEND"), 0xAE42_6082);
+        let mut pos = 8usize;
+        while pos + 12 <= png.len() {
+            let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            let chunk_type = &png[pos + 4..pos + 8];
+            if chunk_type == b"IDAT" {
+                break;
+            }
+            pos += 12 + len;
+        }
+        assert!(pos + 8 <= png.len() && &png[pos + 4..pos + 8] == b"IDAT");
+
+        let mut body = Vec::with_capacity(10);
+        body.extend_from_slice(b"tRNS");
+        for sample in rgb {
+            body.extend_from_slice(&sample.to_be_bytes());
+        }
+        let crc = png_crc32(&body);
+
+        let mut out = Vec::with_capacity(png.len() + 18);
+        out.extend_from_slice(&png[..pos]);
+        out.extend_from_slice(&6u32.to_be_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&png[pos..]);
+        out
+    }
+
+    #[test]
+    fn is_opaque_wic_format_classifies_opaque_alpha_and_indexed_formats() {
+        use windows::Win32::Graphics::Imaging::{
+            GUID_WICPixelFormat8bppIndexed, GUID_WICPixelFormat32bppBGRA,
+            GUID_WICPixelFormat32bppRGBA, GUID_WICPixelFormat64bppRGBA,
+        };
+
+        for opaque in [
+            GUID_WICPixelFormat24bppBGR,
+            GUID_WICPixelFormat24bppRGB,
+            GUID_WICPixelFormat32bppBGR,
+            GUID_WICPixelFormat32bppRGB,
+            GUID_WICPixelFormat8bppGray,
+        ] {
+            assert!(is_opaque_wic_format(&opaque), "expected opaque: {opaque:?}");
+        }
+        for non_opaque in [
+            GUID_WICPixelFormat32bppBGRA,
+            GUID_WICPixelFormat32bppRGBA,
+            GUID_WICPixelFormat32bppPBGRA,
+            GUID_WICPixelFormat64bppRGBA,
+            GUID_WICPixelFormat8bppIndexed,
+            GUID::default(),
+        ] {
+            assert!(
+                !is_opaque_wic_format(&non_opaque),
+                "expected non-opaque: {non_opaque:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_wic_downscales_opaque_jpeg_and_exif_rotated_jpeg() {
+        const W: u32 = 256;
+        const H: u32 = 128;
+        let visual = |vx: u32, vy: u32| -> [u8; 3] {
+            // BGR order for 24bppBGR.
+            match (vx < W / 2, vy < H / 2) {
+                (true, true) => [0, 0, 255],     // TL: Red
+                (false, true) => [0, 255, 0],    // TR: Green
+                (true, false) => [255, 0, 0],    // BL: Blue
+                (false, false) => [0, 255, 255], // BR: Yellow
+            }
+        };
+
+        // Upright 256x128 JPEG downscaled 4x to 64x32.
+        let mut upright_bgr = Vec::with_capacity((W * H * 3) as usize);
+        for y in 0..H {
+            for x in 0..W {
+                upright_bgr.extend_from_slice(&visual(x, y));
+            }
+        }
+        let upright_jpeg = encode_jpeg_with_exif(W, H, &upright_bgr, 1, false);
+        let fmt = wic_frame_pixel_format(&upright_jpeg);
+        assert_eq!(fmt, GUID_WICPixelFormat24bppBGR);
+        assert!(is_opaque_wic_format(&fmt));
+
+        let upright = decode_wic(&upright_jpeg, 64).expect("downscale opaque JPEG");
+        assert_eq!(upright.natural, Natural::Pixels(W, H));
+        assert_eq!(upright.frame.size(), (64, 32));
+        assert_quadrants_upright(&upright, "opaque JPEG 256x128 -> 64x32");
+        assert!(
+            upright
+                .frame
+                .pixels
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255),
+            "downscaled opaque JPEG must remain fully opaque"
+        );
+
+        // EXIF orientation 6 (90° CW, swaps axes): stored as 128x256 raw,
+        // downscaled to 32x64 raw before rotation to 64x32 upright.
+        let mut rot6_bgr = Vec::with_capacity((W * H * 3) as usize);
+        for sy in 0..W {
+            for sx in 0..H {
+                rot6_bgr.extend_from_slice(&visual(W - 1 - sy, sx));
+            }
+        }
+        let rot6_jpeg = encode_jpeg_with_exif(H, W, &rot6_bgr, 6, false);
+        assert_eq!(
+            wic_frame_pixel_format(&rot6_jpeg),
+            GUID_WICPixelFormat24bppBGR
+        );
+
+        let rot6 = decode_wic(&rot6_jpeg, 64).expect("downscale EXIF 6 JPEG");
+        assert_eq!(rot6.natural, Natural::Pixels(W, H));
+        assert_eq!(rot6.frame.size(), (64, 32));
+        assert_quadrants_upright(&rot6, "opaque JPEG EXIF 6 256x128 -> 64x32");
+        assert!(
+            rot6.frame
+                .pixels
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255),
+            "downscaled EXIF 6 JPEG must remain fully opaque"
+        );
+    }
+
+    #[test]
+    fn decode_wic_downscales_opaque_grayscale_image() {
+        let gray =
+            image::GrayImage::from_fn(64, 32, |x, _| image::Luma([if x < 32 { 60 } else { 200 }]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        gray.write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode 8bppGray PNG");
+        let png = png.into_inner();
+
+        let fmt = wic_frame_pixel_format(&png);
+        assert_eq!(fmt, GUID_WICPixelFormat8bppGray);
+        assert!(is_opaque_wic_format(&fmt));
+
+        let pic = decode_wic(&png, 32).expect("downscale 8bppGray PNG");
+        assert_eq!(pic.natural, Natural::Pixels(64, 32));
+        assert_eq!(pic.frame.size(), (32, 16));
+        let p = &pic.frame.pixels;
+        assert!(
+            p.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[0] == px[1] && px[1] == px[2] && px[3] == 255),
+            "8bppGray decode must produce opaque gray BGRA pixels"
+        );
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * p.width + x) * 4) as usize;
+            p.data[i..i + 4].try_into().unwrap()
+        };
+        assert_eq!(at(4, 8), [60, 60, 60, 255]);
+        assert_eq!(at(27, 8), [200, 200, 200, 255]);
+    }
+
+    #[test]
+    fn decode_wic_preserves_premultiplied_edges_for_rgba_and_trns_png() {
+        let assert_no_dark_fringe = |pic: &Picture, label: &str| {
+            assert_eq!(pic.natural, Natural::Pixels(64, 16), "{label}: natural");
+            assert_eq!(pic.frame.size(), (32, 8), "{label}: scaled size");
+            let p = &pic.frame.pixels;
+            let at = |x: u32, y: u32| -> [u8; 4] {
+                let i = ((y * p.width + x) * 4) as usize;
+                p.data[i..i + 4].try_into().unwrap()
+            };
+            assert_eq!(at(2, 4), [255, 255, 255, 255], "{label}: opaque white");
+            assert_eq!(at(28, 4), [0, 0, 0, 0], "{label}: transparent black");
+
+            let mut semi_transparent = 0usize;
+            for &px in p.data.as_chunks::<4>().0 {
+                let [b, g, r, a] = px;
+                assert!(
+                    b <= a && g <= a && r <= a,
+                    "{label}: invalid premultiplied BGRA {px:?}"
+                );
+                if a > 0 && a < 255 {
+                    semi_transparent += 1;
+                    assert!(
+                        b.abs_diff(a) <= 1 && g.abs_diff(a) <= 1 && r.abs_diff(a) <= 1,
+                        "{label}: transparent edge darkened in {px:?}"
+                    );
+                }
+            }
+            assert!(
+                semi_transparent > 0,
+                "{label}: expected semi-transparent pixels along boundary"
+            );
+        };
+
+        // Standard 32bpp RGBA PNG: white on x < 31, transparent black on x >= 31.
+        // Downscaling 64x16 -> 32x8 places destination column 15 across source
+        // columns 30 (opaque white) and 31 (transparent black).
+        let rgba = image::RgbaImage::from_fn(64, 16, |x, _| {
+            if x < 31 {
+                image::Rgba([255, 255, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        });
+        let mut rgba_png = std::io::Cursor::new(Vec::new());
+        rgba.write_to(&mut rgba_png, image::ImageFormat::Png)
+            .expect("encode RGBA PNG");
+        let rgba_png = rgba_png.into_inner();
+        assert!(!is_opaque_wic_format(&wic_frame_pixel_format(&rgba_png)));
+        let rgba_pic = decode_wic(&rgba_png, 32).expect("downscale RGBA PNG");
+        assert_no_dark_fringe(&rgba_pic, "RGBA PNG");
+
+        // Truecolor RGB PNG with a `tRNS` transparency chunk marking black
+        // (0, 0, 0) as transparent. WIC exposes this frame as non-opaque so
+        // scaling stays on the premultiplied path.
+        let rgb = image::RgbImage::from_fn(64, 16, |x, _| {
+            if x < 31 {
+                image::Rgb([255, 255, 255])
+            } else {
+                image::Rgb([0, 0, 0])
+            }
+        });
+        let mut rgb_png = std::io::Cursor::new(Vec::new());
+        rgb.write_to(&mut rgb_png, image::ImageFormat::Png)
+            .expect("encode RGB PNG");
+        let rgb_png = rgb_png.into_inner();
+        assert!(
+            is_opaque_wic_format(&wic_frame_pixel_format(&rgb_png)),
+            "plain RGB PNG without tRNS should decode as opaque"
+        );
+        let trns_png = insert_rgb_trns_chunk(&rgb_png, [0, 0, 0]);
+        assert!(
+            !is_opaque_wic_format(&wic_frame_pixel_format(&trns_png)),
+            "RGB PNG with tRNS chunk must not be treated as opaque"
+        );
+        let trns_pic = decode_wic(&trns_png, 32).expect("downscale RGB+tRNS PNG");
+        assert_no_dark_fringe(&trns_pic, "RGB+tRNS PNG");
     }
 
     const SVG_LOGO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"><rect width="24" height="24" fill="#f00"/><rect x="24" width="24" height="24" fill="#00f" fill-opacity="0.5"/></svg>"##;
