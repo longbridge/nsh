@@ -7176,7 +7176,9 @@ class Player {
 
   /** The CSS `left` of `el` at frame `f`. */
   leftOf(el, f) {
-    return this.mirrorOf(el) ? `calc(var(--nsh-mirror) - ${f[0] + f[2]}px)` : `${f[0]}px`;
+    // The core parks cells it does not show 1,000,000 to the left (`HIDDEN`):
+    // to the right the list would scroll to them.
+    return f[0] > -500000 && this.mirrorOf(el) ? `calc(var(--nsh-mirror) - ${f[0] + f[2]}px)` : `${f[0]}px`;
   }
 
   /** `el`'s offset along x as the core counts it. */
@@ -7203,7 +7205,20 @@ class Player {
       el._mirrorMax = el._mirrorWidth - width;
       el.style.setProperty("--nsh-mirror", `${el._mirrorWidth}px`);
       if (el._mirrorMax !== was || el.scrollLeft !== x) this.shiftScroll(el, el._mirrorMax - was, 0, [x, el.scrollTop]);
+      this.mirrorMoved(el);
     }
+  }
+
+  /** Whether mirrored list `el` is elsewhere than the core was last told. */
+  mirrorUntold(el) {
+    return Math.abs(this.offsetX(el) - el._told) > 0.5;
+  }
+
+  /** Tells the core where mirrored list `el` is now, if it moved: with its
+   * content changed too, the browser's offset can be the same as before, and
+   * no scroll event follows. */
+  mirrorMoved(el) {
+    if (el._mirrored && this.mirrorUntold(el)) this.reportHeld(el);
   }
 
   setMirrored(el, mirrored) {
@@ -7212,6 +7227,7 @@ class Player {
     (this.mirrors ??= new Map()).delete(el);
     el._mirrored = mirrored;
     el._mirrorMax = 0;
+    el._told = offset;
     if (mirrored) this.mirrors.set(el, -offset);
     else el.scrollLeft = offset;
     for (const child of (el._layer ?? el).children) if (child._frame) this.placeFrame(child);
@@ -7250,6 +7266,7 @@ class Player {
     el._applied++;
     this.settleMirrors();
     this.shiftScroll(el, el._mirrored ? -dx : dx, dy);
+    this.mirrorMoved(el);
   }
 
   /** Moves `el` and the scrolls it is in by (`dx`, `dy`) of the browser's
@@ -7871,7 +7888,15 @@ class Player {
       // Kept for the fading edges, which then never read layout.
       el._offset = [scrollLeft, scrollTop];
       this.fadeEdges(el);
-      return w.nsh_scroll(el._id, el._mirrored ? el._mirrorMax - scrollLeft : scrollLeft, scrollTop - (el._pull ?? 0), el._applied);
+      let x = scrollLeft;
+      if (el._mirrored) {
+        // Its content changed, and it is as far from its start as before.
+        if (!this.mirrorUntold(el)) return;
+        x = el._told = this.offsetX(el);
+        cancelAnimationFrame(el._heldFrame);
+        el._heldFrame = 0;
+      }
+      return w.nsh_scroll(el._id, x, scrollTop - (el._pull ?? 0), el._applied);
     });
   }
 
@@ -14584,6 +14609,7 @@ class Player {
       if (el.scrollLeft === left && el.scrollTop === top && (Math.abs(left - x) >= 1 || Math.abs(top - y) >= 1)) {
         this.reportHeld(el);
       }
+      this.mirrorMoved(el);
       return;
     }
     // The animation below ends the scroll it takes over, so the glide
@@ -14598,7 +14624,8 @@ class Player {
     el._heldFrame ||= requestAnimationFrame(() => {
       el._heldFrame = 0;
       if (this.view(el._id) !== el) return;
-      this.call((w) => w.nsh_scroll(el._id, this.offsetX(el), el.scrollTop - (el._pull ?? 0), el._applied));
+      const x = (el._told = this.offsetX(el));
+      this.call((w) => w.nsh_scroll(el._id, x, el.scrollTop - (el._pull ?? 0), el._applied));
     });
   }
 

@@ -439,6 +439,27 @@ test('a horizontal right-to-left list starts at its right and scrolls to the lef
         player.wheel({ deltaMode:0, deltaX:0, deltaY:30, target:list, preventDefault() {} });
         expect('keys and a wheel',moves,[-40,-350,0,-800,-30]);
         expect('the keys the core hears of',reports,[[0,40],[1,1],[2,0],[3,0]]);
+        // The core hears where it is once that is elsewhere from its start,
+        // whatever the browser's offset did: 800 to 0 as items at its end go,
+        // the same as they come.
+        const told=[]; player.call=(f)=>f({ nsh_scroll:(id,x)=>void told.push(x), nsh_scroll_ended:()=>{} });
+        const frames=new Map(); window.requestAnimationFrame=(f)=>{ frames.set(frames.size+1,f); return frames.size; }; window.cancelAnimationFrame=(id)=>frames.delete(id);
+        const hears=(what,want,...ops)=>{
+          const left=list.scrollLeft; told.length=0; run(...ops);
+          if (list.scrollLeft!==left) player.scrolled(list); // As the browser's scroll event, before the frame.
+          for (const [id,f] of [...frames]) { frames.delete(id); f(); }
+          expect(what,told,want);
+        };
+        hears('longer content at its start',[],['scs',1,1400,50]);
+        hears('a wider list at its start',[],['f',1,0,0,300,50]);
+        hears('at its end',[1100],['cmd',1,'scrollToEnd',false]);
+        hears('items at its end go',[100],['scs',1,400,50]);
+        hears('items at its start come',[300],['scs',1,600,50],['sb',1,200,0]);
+        hears('items at its end come',[],['scs',1,1200,50]);
+        // Cells the core does not show are parked out of reach.
+        run(['f',5,-1e6,0,100,50],['cmd',1,'scrollTo',0,0,false]);
+        expect('its range',[list.scrollLeft,list.scrollWidth],[900,1200]);
+        run(['f',1,0,0,400,50]);
         // Shorter content than the list lies at its right.
         run(['scs',1,250,50]);
         expect('short',[at(0),at(1)],[300,200]);

@@ -970,7 +970,9 @@ browsers' touches into what phones report:
   `calc(var(--nsh-mirror) - x - width)`, `--nsh-mirror` the wider of the content and the list, so no cell is placed
   again as the content grows; offsets to and from the core are the largest one less `scrollLeft` (`offsetX`). As the
   content or the list changes width, `settleMirrors` keeps its distance from the right, at the end of the batch or
-  before the core's next scroll in it. The arrow keys go where they point; the other keys and a vertical wheel go
+  before the core's next scroll in it. The browser's offset and the core's then change apart, so the core is told when
+  its own does (`mirrorMoved`), with or without a `scroll` event. A cell the core parks far to the left stays there:
+  mirrored, the list would scroll to it. The arrow keys go where they point; the other keys and a vertical wheel go
   onward, to the left.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
