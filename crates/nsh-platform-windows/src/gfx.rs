@@ -204,12 +204,14 @@ pub(crate) fn lost() {
     let _ = TRIMMED.try_with(|t| t.set(false));
 }
 
-/// Drops this UI thread's cached Direct2D / Direct3D resources once its last
-/// surface closes, so main-thread callers never release COM devices inside
-/// `ExitProcess` TLS destructors or after `OleUninitialize`.
+/// Drops this UI thread's cached Direct2D / Direct3D resources and its
+/// backdrops' compositor once its last surface closes, so main-thread callers
+/// never release COM objects inside `ExitProcess` TLS destructors or after
+/// `OleUninitialize`.
 pub(crate) fn release_thread_resources() {
     clear_device_caches();
     crate::native::clear_thread_cache();
+    crate::backdrop::clear_thread_cache();
     let _ = GFX.try_with(|g| g.borrow_mut().take());
     let _ = GENERATION.try_with(|g| g.set(g.get() + 1));
     let _ = TRIMMED.try_with(|t| t.set(false));

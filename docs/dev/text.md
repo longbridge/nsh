@@ -177,7 +177,7 @@
   press target, so clicking a link still presses it), a double click words, a triple click the paragraph (drags go on by
   them), Shift+click extends; the highlight is drawn behind the glyphs in `selectionColor`, an opaque one at 30% (the system blue by
   default); the view takes keyboard focus only while it has a selection, for Ctrl+C (and Ctrl+Insert), Ctrl+A and
-  Escape, and a press anywhere else or losing focus ends it; a finished drag also sets the primary selection.
+  Escape, and a press anywhere else (but on a control, below) or losing focus ends it; a finished drag also sets the primary selection.
   Touchscreen drags scroll instead; there is no context menu. GPUI (`nsh-platform-gpui` `text.rs`): the same selection
   (Cmd instead of Ctrl on macOS), plus a right-click menu (Copy, Select All: `chrome::popup_actions`). Its text engine is
   built on GPUI's text system (`nsh-platform-gpui` `text.rs`). GPUI loads variable fonts at their default weight only, so on
@@ -207,7 +207,10 @@
   column (falling back to document order when no column has width). Words are runs of letters, digits and `_`
   with the apostrophes inside them (`don't`), runs of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
   a whole text. Desktops select as their single texts do (drag, double click words, triple click paragraphs, drags go
-  on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears; keys extend the
+  on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
+  link or a control that selects no text itself (`nsh_core::input::keeps_selection`), whose action may be about the
+  selected text, as native buttons leave it; an `Editor`, pressed or focused by the app, ends it; a dialog over the
+  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`); keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
   line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS so far), touch screens with a
   long press (a word) and then the platform's handles and edit menu (Copy, Select All). Texts with `userSelect: "none"`

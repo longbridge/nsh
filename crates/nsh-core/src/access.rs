@@ -60,7 +60,8 @@
 //! user's home directory. An app without `"capabilities"` (a standalone
 //! app, its developer's own) retains unrestricted HTTP, web views, the
 //! status bar, the clipboard, the picker, the share sheet, speech
-//! recognition, opening URLs, the application and the home directory; raw sockets, processes, the
+//! recognition, opening URLs, the application and the home directory; raw sockets, processes (but
+//! for the programs the installed app ships, [`TrustedPaths::installed_assets`]), the
 //! filesystem and the host's functions always require an explicit
 //! declaration.
 
@@ -312,6 +313,11 @@ pub struct TrustedPaths {
     /// This app's cache directory ([`crate::cache_dir`]), when it keeps
     /// one. `None` (the web, disk caching off) grants nothing.
     pub cache_dir: Option<PathBuf>,
+    /// The assets directory of the installed app, whose programs it runs
+    /// without a `process.execute` grant: they are its own code. Set by a
+    /// packaged app's launcher; `None` (development, a host that narrowed
+    /// the app before) leaves every program to the grants.
+    pub installed_assets: Option<PathBuf>,
 }
 impl TrustedPaths {
     /// Expand one manifest root against host anchors. Relative roots are
@@ -3212,8 +3218,7 @@ mod tests {
         let app = PathBuf::from(if cfg!(windows) { r"C:\app" } else { "/app" });
         let paths = super::TrustedPaths {
             plugin_dir: Some(app.clone()),
-            home_dir: None,
-            cache_dir: None,
+            ..Default::default()
         };
         let root = paths.resolve_root("${pluginDir}/a//b/", &app).unwrap();
         assert_eq!(root, app.join("a").join("b"));
@@ -3445,6 +3450,7 @@ mod tests {
             plugin_dir: Some(root.clone()),
             home_dir: Some(root.join("native-home")),
             cache_dir: Some(root.join("native-cache")),
+            ..Default::default()
         };
         let access = Access {
             declared: caps(

@@ -31,6 +31,7 @@ the stores on iOS and Android, and through [App Updates](./app-updates.md) or th
 | Screens, logic, styles, imported images and fonts (TSX) | Yes | |
 | A newer NSH version the TSX needs | | Yes |
 | The app's Rust code: its crate's components, modules and native views | | Yes |
+| The helper programs and files `nsh.json` [`assets`](./packaging.md#programs-and-other-files) lists | | Yes |
 | What the platform reads from the installed app: name, icon, URL schemes, `ios`, `android` and `macos` keys, permissions | | Yes |
 | More [capabilities](./sandbox-and-capabilities.md) than the installed app declares | | Yes: a package gets at most the installed app's |
 | `"updater"` in `nsh.json`: the manifest's source, the trusted roots | | Yes |
