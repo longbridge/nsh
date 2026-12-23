@@ -35,13 +35,14 @@
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
   `window`), the icon as `AppIcon.icns` (`sips`) or `Assets.car` and an `.icns` (`actool`), any `macos.extensions` in `Contents/PlugIns/`, signed only
   with `--sign` (`-` ad hoc; an identity adds `--options runtime --timestamp`, Hardened Runtime) and then verified with
-  `codesign --verify --deep --strict`. Without `--sign` it stays unsigned (the linker's ad hoc signature on the
+  `codesign --verify --deep --strict`. The assets' extended attributes are cleared first (`codesign` refuses Finder
+  information), then the code among them is signed (`app_assets.rs`). Without `--sign` it stays unsigned (the linker's ad hoc signature on the
   executable still runs it on the Mac that built it), its entitlements written next to it and no update archive made;
   `--run` opens it. `--profile <file.provisionprofile>` embeds the
   app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
   from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
-  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes
-  cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
+  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, the extended attributes of
+  all of it cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
   signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
   have added theirs.
   Windows: a directory `<stem>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)

@@ -3590,6 +3590,8 @@ type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
 
 渲染器实现 `nsh-gpu` crate 的 `GpuRenderer`（该 crate 再导出了 `wgpu`）：在 `prepare` 中一次性创建管线，在 `set_prop` 中接收属性，在 `render` 中把一帧编码到 `frame.target()`。属性、视图尺寸或缩放变化时会渲染一帧；`animating()` 返回 `true` 期间每个显示帧都渲染。`frame.emit(name, data)` 发送事件：`pick` 对应 `onPick`。
 
+在原生平台上，渲染器 panic 会写入日志，并且只停止这一个渲染器：它的视图通常保留最后一帧，直到重新挂载；其他 GPU 视图继续绘制。
+
 ```tsx tabs
 import { gpuView } from "nsh";
 
@@ -3648,7 +3650,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI 用 `gpu_view().renderer(Spinner::default)`（或 `.renderer_named("app/spinner")`）放置 GPU 视图，用 `.prop(name, value)` 设置属性，用 `.bind_animated_prop(name, &value)` 绑定动画值，用 `.on_native_event(…)` 接收事件。
 
-帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
+帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。窗口里不再有 GPU 视图一段时间后，设备占用的内存会归还，之后的视图在 `prepare` 中拿到新的设备：GPU 资源在 `prepare` 中创建，不要沿用之前渲染器的。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
 
 ## Accessibility
 

@@ -746,6 +746,25 @@ impl Headless {
         }
     }
 
+    /// The keyboard focus in a view the batch hid (`visibility: hidden` or
+    /// `display: none` on it or around it) leaves it on the desktops and the
+    /// web, as their backends and browsers take it off what cannot be seen:
+    /// the view hears its blur. Nothing gets it instead. A phone's field
+    /// stays the first responder, and a terminal keeps its focus.
+    pub(super) fn leave_hidden_views(&mut self) {
+        if !matches!(
+            self.environment.os,
+            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+        ) || self.environment.idiom == nsh_core::platform::Idiom::Terminal
+        {
+            return;
+        }
+        let current = self.screen.focused().or(self.screen.key_focus());
+        if current.is_some_and(|id| self.screen.in_hidden_view(id)) {
+            self.move_focus(None);
+        }
+    }
+
     /// The scroll views around `id`, which the keyboard focus reached,
     /// scroll so that it shows, innermost first, as the platforms scroll
     /// them for a focus Tab moves (at once here: no animation).

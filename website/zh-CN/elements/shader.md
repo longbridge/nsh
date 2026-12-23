@@ -250,7 +250,7 @@ const gone = createAnimatedValue(0);
 
 **`ScreenEffect`** 和 **`ScreenTransition`** 对整个界面（它的页面、对话框和浮层）做同样的事。它们不占空间，也没有子元素，可以放在应用中的任何位置。最后挂载且带 `source` 的屏幕效果生效。
 
-页面和对话框可以通过 **`transitionShader`** 经过 shader 出现和离开：在 `NavPage` 或 `Dialog` 上设置 `{ source, uniforms, duration }`（Rust：在 `nav_page()` 或 `dialog()` 上调用 `.transition_shader(TransitionShader::new(program))`）。页面入栈或出栈、对话框显示或关闭时，下层一侧（下面的页面、没有对话框的应用）是 `sample_from`，上层是 `sample_to`；页面或对话框出现时 `nsh.progress` 从 0 走到 1，离开时从 1 走到 0，因此一个 shader 就能画出两个方向。
+页面和对话框可以通过 **`transitionShader`** 经过 shader 出现和离开：在 `NavPage` 或 `Dialog` 上设置 `{ source, uniforms, duration }`（Rust：在 `nav_page()` 或 `dialog()` 上调用 `.transition_shader(TransitionShader::new(program))`）。页面入栈或出栈、对话框显示或关闭时，下层一侧（下面的页面、没有对话框的应用）是 `sample_from`，上层是 `sample_to`；页面或对话框出现时 `nsh.progress` 从 0 走到 1，离开时从 1 走到 0，因此一个 shader 就能画出两个方向。Web 上，`transitionShader` 这个键要直接写在应用代码里：只有应用代码里写到了 shader，Web 包才会带上它，所以只从数据里得到的键（`{...props}`）不会经过 shader，改用页面或对话框自己的 `animation`。根组件用 Rust 写的应用，它的 Web 包在第一次用到 shader 时才加载它，因此第一次这样的变化通常也用 `animation`。
 
 ```tsx tabs
 <NavPage title="详情" transitionShader={{ source: RIPPLE, duration: 500 }}>…</NavPage>

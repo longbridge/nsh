@@ -217,8 +217,9 @@ impl Headless {
     /// The mouse went down at `at` (root points) on `target`, `over_press`
     /// if a press target is under it: a selectable view around `target`
     /// puts the selection's anchor there (Shift held extends it), and a
-    /// press anywhere else clears the selection. The selectable view, if
-    /// any: the drag selects in it.
+    /// press anywhere else clears the selection, except on a control
+    /// ([`nsh_core::input::keeps_selection`]). The selectable view, if any:
+    /// the drag selects in it.
     pub(super) fn selection_down(
         &mut self,
         target: NodeId,
@@ -228,6 +229,9 @@ impl Headless {
         let area = (!self.screen.in_input(target))
             .then(|| self.screen.selection_area(target))
             .flatten();
+        if area.is_none() && self.screen.keeps_selection(target) {
+            return None;
+        }
         if self.selection.as_ref().map(|s| s.area) != area {
             self.clear_selection();
         }

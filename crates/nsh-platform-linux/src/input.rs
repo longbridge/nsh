@@ -2267,9 +2267,11 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         put(surface, p);
         return;
     }
-    // A press clears a selection anywhere else; the mouse selects in the
-    // selectable view it presses in (`selectable_view.rs`).
-    let area = crate::selectable_view::pressed(surface, &hit.view, !touch, native);
+    // A press clears a selection anywhere else, except on a control, which
+    // may act on it; the mouse selects in the selectable view it presses in
+    // (`selectable_view.rs`).
+    let keeps = !native && keeps_selection(&hit.view, local(surface, &hit.view, x, y));
+    let area = crate::selectable_view::pressed(surface, &hit.view, !touch, native, keeps);
     // Mouse drags over selectable text or in a selectable view select it
     // (`text.rs`) rather than pan.
     let selects =
@@ -2774,6 +2776,39 @@ fn release_pressed(surface: &Surface, p: &mut Pointer) {
 }
 
 // --- Presses ------------------------------------------------------------------------
+
+/// [`keeps_selection`] of a press at `(x, y)` in `root`'s coordinates, on
+/// the view under it.
+pub(crate) fn press_keeps_selection(root: &NshView, x: f32, y: f32) -> bool {
+    pick(root, x, y).is_some_and(|hit| {
+        let at = root.compute_point(&hit.view, &graphene::Point::new(x, y));
+        hit.native.is_none() && at.is_some_and(|p| keeps_selection(&hit.view, (p.x(), p.y())))
+    })
+}
+
+/// Whether a press at `(x, y)` (its coordinates) on `target` leaves the text
+/// selected elsewhere selected: it is on a link or a control
+/// ([`nsh_core::input::keeps_selection`]) and selects no text itself.
+fn keeps_selection(target: &NshView, (x, y): (f32, f32)) -> bool {
+    {
+        let s = target.state();
+        if crate::text::selectable(&s) || crate::selectable_view::area_of(target).is_some() {
+            return false;
+        }
+        let link = s
+            .text
+            .as_ref()
+            .filter(|text| !text.text.links.is_empty())
+            .and_then(|text| text.text.link_at(crate::text::char_at(&s, x, y)?));
+        if link.is_some_and(|l| has_press(l.events)) {
+            return true;
+        }
+    }
+    nsh_core::input::keeps_selection(chain(target).iter().map(|v| {
+        let s = v.state();
+        (s.kind, s.events, s.props.focusable)
+    }))
+}
 
 /// The press a pointer down at `(x, y)` on `target` starts: the pressable
 /// text span under it, else the innermost enabled view listening to

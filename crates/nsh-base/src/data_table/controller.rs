@@ -1458,6 +1458,16 @@ impl Dt {
         if delta.y != Points::ZERO {
             self.scroll_goal_y.set(None);
         }
+        // A browser's scaled axes follow an anchor, not the extent's ratio.
+        let anchored =
+            |axis: &Axis, by: Points| self.anchored && axis.scaled() && by != Points::ZERO;
+        let (anchored_x, anchored_y) = (anchored(&g.x, delta.x), anchored(&g.y, delta.y));
+        if anchored_x {
+            self.scroll_columns_to(&g, g.cx + f64::from(delta.x.0), false);
+        }
+        if anchored_y {
+            self.scroll_rows_to(&g, g.cy + f64::from(delta.y.0), false);
+        }
         let advance =
             |axis: &Axis, by: Points, pending: Signal<Option<Points>>, current: Signal<Points>| {
                 if by == Points::ZERO {
@@ -1474,10 +1484,10 @@ impl Dt {
                 pending.set(Some(to));
                 Some(to)
             };
-        if let Some(x) = advance(&g.x, delta.x, self.wheel_x, self.scroll_x) {
+        if !anchored_x && let Some(x) = advance(&g.x, delta.x, self.wheel_x, self.scroll_x) {
             self.hscroll.scroll_to(point(x, Points::ZERO), false);
         }
-        if let Some(y) = advance(&g.y, delta.y, self.wheel_y, self.scroll_y) {
+        if !anchored_y && let Some(y) = advance(&g.y, delta.y, self.wheel_y, self.scroll_y) {
             self.vscroll.scroll_to(point(Points::ZERO, y), false);
         }
     }

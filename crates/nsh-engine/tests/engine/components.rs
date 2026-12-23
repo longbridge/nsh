@@ -238,18 +238,29 @@ fn a_stateful_component_steps_while_held_on((engine, rx): (Engine, Receiver<Moun
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
 }
 
-/// The batches until `done` holds for one (or nothing came for 500ms).
+/// The batches until `done` holds for one. It has to hold in the end: a busy
+/// machine makes a batch late, so this gives up only after 10 seconds without
+/// one. [`settle`] takes what comes when nothing in particular is awaited.
 pub(crate) fn until(
     rx: &Receiver<MountBatch>,
     mut done: impl FnMut(&MountBatch) -> bool,
 ) -> Vec<MountBatch> {
     let mut batches = Vec::new();
-    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(500)) {
+    while let Ok(batch) = rx.recv_timeout(Duration::from_secs(10)) {
         let stop = done(&batch);
         batches.push(batch);
         if stop {
             break;
         }
+    }
+    batches
+}
+
+/// The batches that still come, until none did for 500ms.
+pub(crate) fn settle(rx: &Receiver<MountBatch>) -> Vec<MountBatch> {
+    let mut batches = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(500)) {
+        batches.push(batch);
     }
     batches
 }
@@ -536,7 +547,8 @@ mount(() => (
 #[test]
 fn a_components_props_from_one_update_apply_in_one_batch() {
     let (_engine, rx) = start(PAIR_UPDATE);
-    let batches = until(&rx, |b| shows(b, "method"));
+    let mut batches = until(&rx, |b| shows(b, "method (0,0)(1,1)"));
+    batches.extend(settle(&rx));
     let texts: Vec<String> = batches
         .iter()
         .flat_map(|b| &b.items)
@@ -587,7 +599,8 @@ mount(() => (
 #[test]
 fn two_writes_of_one_prop_each_reach_the_component() {
     let (_engine, rx) = start(PAIR_TWO_WRITES);
-    let batches = until(&rx, |b| shows(b, "method"));
+    let mut batches = until(&rx, |b| shows(b, "method (0,0)(1,0)(2,0)"));
+    batches.extend(settle(&rx));
     let texts: Vec<String> = batches
         .iter()
         .flat_map(|b| &b.items)
@@ -633,7 +646,8 @@ mount(() => (
 #[test]
 fn the_props_of_two_updates_are_never_one_batch() {
     let (_engine, rx) = start(PAIR_TWO_UPDATES);
-    let batches = until(&rx, |b| shows(b, "method"));
+    let mut batches = until(&rx, |b| shows(b, "method (0,0)(0,1)(2,2)"));
+    batches.extend(settle(&rx));
     let texts: Vec<String> = batches
         .iter()
         .flat_map(|b| &b.items)
@@ -672,7 +686,7 @@ fn a_components_event_handler_runs_in_one_batch() {
         "the effect ran after the handler"
     );
     // Anything the press still sends.
-    let rest = until(&rx, |b| shows(b, "runs 3"));
+    let rest = settle(&rx);
     assert!(
         !after.iter().chain(&rest).any(|b| shows(b, "runs 3")),
         "the effect ran once for both writes"
@@ -764,7 +778,7 @@ fn a_sheet_makes_its_content_when_it_opens() {
 fn status_bars(rx: &Receiver<MountBatch>, count: usize) -> Vec<(StatusBarStyle, bool)> {
     let mut configs = Vec::new();
     while configs.len() < count {
-        // Longer than `until` waits: a busy machine makes a batch late.
+        // As long as `until` waits: a busy machine makes a batch late.
         let Ok(batch) = rx.recv_timeout(Duration::from_secs(10)) else {
             break;
         };
@@ -3576,7 +3590,7 @@ fn menus_reach_the_platform_and_call_back() {
 
     // On a phone, nothing is sent.
     let (_engine, rx) = start(MENU);
-    let batches = until(&rx, |batch| shows(batch, "none"));
+    let batches = settle(&rx);
     assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
         i,
         MountItem::Command {
@@ -4675,7 +4689,7 @@ mount(App);"#;
         rx.recv_timeout(Duration::from_secs(5))
             .expect("first frame"),
     ];
-    batches.extend(until(&rx, |b| shows(b, "Pinned")));
+    batches.extend(settle(&rx));
     let (ctrl_id, initial_controls) = latest_controls(&batches, "ctrl");
     let (panel_id, _) = latest_controls(&batches, "panel");
     assert_eq!(initial_controls, vec![panel_id]);
@@ -4747,7 +4761,7 @@ mount(App);"#;
         rx.recv_timeout(Duration::from_secs(5))
             .expect("first frame"),
     ];
-    batches.extend(until(&rx, |b| shows(b, "Shown")));
+    batches.extend(settle(&rx));
     let (ctrl_id, initial_controls) = latest_controls(&batches, "ctrl");
     let (body_id, _) = latest_controls(&batches, "dialog-body");
     assert_eq!(initial_controls, vec![body_id]);
@@ -8096,7 +8110,7 @@ fn a_calendars_js_matcher_is_asked_once_per_date() {
     engine
         .control()
         .dispatch_event(previous, EventKind::Press, EventPayload::None);
-    let back = until(&rx, |_| false);
+    let back = settle(&rx);
     assert!(!back.is_empty(), "the months turned back");
     assert_eq!(
         asked(&back),
@@ -8148,7 +8162,7 @@ fn a_base_select_on_a_desktop_places_its_popup_at_the_apps_trigger() {
         },
     );
     let mut all = until(&rx, |b| shows(b, "Apple"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let trigger = test_view(&all, "trigger");
     let role_of = |id: u32| {
         all.iter()
@@ -9664,7 +9678,7 @@ fn base_plot_moves_natively_with_its_motion() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_MOTION, environment);
     let mut batches = until(&rx, |b| shows(b, "hover null"));
-    batches.extend(until(&rx, |_| false));
+    batches.extend(settle(&rx));
     assert!(!timings(&batches).contains(&(1.0, 300.0)));
     assert!(
         plot_drawings(&batches)
@@ -9728,7 +9742,7 @@ fn base_plot_marks_have_parts_of_their_own_and_the_tooltip_stays_inside() {
             .iter()
             .any(|op| matches!(op, CanvasOp::FillStyle(Paint::Gradient(_))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
 
     // The area's background: the gradient from its highest point (25) to
     // its baseline (100), filling its shape; the canvas's view draws no
@@ -9863,7 +9877,7 @@ fn base_plot_marks_have_parts_of_their_own_and_the_tooltip_stays_inside() {
     // inside the right edge (140 + 60), its offset below the top.
     hover(190.0, 10.0);
     all.extend(until(&rx, |b| shows(b, "hover 2 top")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let (at, size, moved) = placed(&all);
     near(at, (0.0, 8.0));
     near(size, (60.0, 20.0));
@@ -9877,14 +9891,14 @@ fn base_plot_marks_have_parts_of_their_own_and_the_tooltip_stays_inside() {
         .dispatch_event(pointer, EventKind::Press, EventPayload::None);
     all.extend(until(&rx, |b| shows(b, "hover 2 pointer")));
     hover(190.0, 80.0);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let (at, _, moved) = placed(&all);
     near(at, (-68.0, -28.0));
     near(moved, (200.0, 80.0));
     // In the upper left: right of the cross line, below the pointer.
     hover(10.0, 10.0);
     all.extend(until(&rx, |b| shows(b, "hover 0 pointer")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let (at, _, moved) = placed(&all);
     near(at, (8.0, 8.0));
     near(moved, (0.0, 10.0));
@@ -9996,7 +10010,7 @@ fn base_plot_pie_draws_a_slice_per_row_and_follows_the_pointer() {
         d.ops
             .contains(&CanvasOp::FillStyle(Paint::Color(Color(0x0000_ffff))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawings = plot_drawings(&all);
     // The ring and the gauge (made with the plot), and the slices (made
     // once the rows' values are read), in the order of their rows.
@@ -10130,13 +10144,13 @@ fn base_plot_pie_draws_a_slice_per_row_and_follows_the_pointer() {
     let over = until(&rx, |b| shows(b, "hover 0"));
     assert!(plot_drawings(&over).is_empty(), "no slice drawn again");
     all.extend(over);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     is(shown(&all, *s0), (1.0, 56.0));
     is(shown(&all, *s1), (0.6, 50.0));
     // Lower left: the last row's.
     hover(70.0, 70.0);
     all.extend(until(&rx, |b| shows(b, "hover 3")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     is(shown(&all, *s0), (0.6, 50.0));
     is(shown(&all, *s3), (1.0, 56.0));
     // In the hole: none; back on a slice; outside the ring: none.
@@ -10146,7 +10160,7 @@ fn base_plot_pie_draws_a_slice_per_row_and_follows_the_pointer() {
     all.extend(until(&rx, |b| shows(b, "hover 0")));
     hover(195.0, 5.0);
     all.extend(until(&rx, |b| shows(b, "hover null")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     // Gone: every slice whole again.
     is(shown(&all, *s0), (1.0, 50.0));
     is(shown(&all, *s3), (1.0, 50.0));
@@ -10220,7 +10234,7 @@ fn base_plot_pie_sweeps_in_and_lifts_on_the_pointer_spring() {
         )),
     );
     let mut over = until(&rx, |b| shows(b, "hover 1"));
-    over.extend(until(&rx, |_| false));
+    over.extend(settle(&rx));
     assert!(over.iter().flat_map(|b| b.items.iter()).any(|i| matches!(
         i,
         MountItem::Animation(AnimationOp::Start {
@@ -10236,7 +10250,7 @@ fn base_plot_pie_sweeps_in_and_lifts_on_the_pointer_spring() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_PIE_MOTION, environment);
     let mut all = until(&rx, |b| shows(b, "hover null"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawings = plot_drawings(&all);
     assert_eq!(drawings.len(), 2);
     assert!(drawings.iter().all(|(_, d)| {
@@ -10298,7 +10312,7 @@ fn base_plot_pie_radii_move_with_the_update_motion() {
 
     let (_engine, rx) = start(BASE_PLOT_PIE_UPDATE);
     let mut all = until(&rx, |b| shows(b, "pie"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(all.iter().any(updates), "the hole closes over the update");
     let switched = all.iter().position(|b| shows(b, "pie")).unwrap();
     let edges = inner_edges(&all[switched..]);
@@ -10323,7 +10337,7 @@ fn base_plot_pie_radii_move_with_the_update_motion() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_PIE_UPDATE, environment);
     let mut all = until(&rx, |b| shows(b, "pie"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!all.iter().any(updates));
     let switched = all.iter().position(|b| shows(b, "pie")).unwrap();
     let edges = inner_edges(&all[switched..]);
@@ -10359,7 +10373,7 @@ fn base_plot_arc_corners_are_rounded_and_clamped() {
     use std::f32::consts::{FRAC_PI_2, PI};
     let (_engine, rx) = start(BASE_PLOT_ARC_CORNERS);
     let mut all = until(&rx, |b| shows(b, "ready"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawings = plot_drawings(&all);
     let arcs: Vec<Vec<DrawnArc>> = drawings.iter().map(|(_, d)| drawn_arcs(&d.ops)).collect();
     let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
@@ -10483,7 +10497,7 @@ fn base_plot_sankey_layout() {
         d.ops
             .contains(&CanvasOp::FillStyle(Paint::Color(Color(0x0000_ffff))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let clipped =
         |d: &nsh_core::canvas::Drawing| d.ops.iter().any(|op| matches!(op, CanvasOp::Clip(..)));
     let raw = plot_canvases(&all);
@@ -10665,7 +10679,7 @@ fn base_plot_sankey_hovers_its_nodes_and_labels_them() {
     let (engine, rx) = start_in(BASE_PLOT_SANKEY_HOVER, environment);
     // The labels' texts come a turn after the rows and the links.
     let mut all = until(&rx, |b| shows(b, "v12"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let id_of = |text: &str| {
         all.iter()
             .find_map(|b| text_ids(b, text))
@@ -10750,12 +10764,12 @@ fn base_plot_sankey_hovers_its_nodes_and_labels_them() {
     let over = until(&rx, |b| shows(b, "hover 0"));
     assert!(plot_drawings(&over).is_empty(), "nothing drawn again");
     all.extend(over);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(near(opacity(&all, to_b), 1.0) && near(opacity(&all, to_c), 1.0));
     // Over `b`: the link to `c` fades by half.
     hover(195.0, 30.0);
     all.extend(until(&rx, |b| shows(b, "hover 1")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(near(opacity(&all, to_b), 1.0), "{}", opacity(&all, to_b));
     assert!(near(opacity(&all, to_c), 0.5), "{}", opacity(&all, to_c));
     // Over a ribbon, between the nodes: none.
@@ -10766,7 +10780,7 @@ fn base_plot_sankey_hovers_its_nodes_and_labels_them() {
         EventKind::MouseLeave,
         EventPayload::Mouse(nsh_core::MouseEvent::default()),
     );
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
 
     // The keys step through the nodes in the rows' order.
     let keymap = |all: &[MountBatch]| -> Option<std::sync::Arc<Keymap>> {
@@ -10803,7 +10817,7 @@ fn base_plot_sankey_hovers_its_nodes_and_labels_them() {
     all.extend(until(&rx, |b| shows(b, "hover 1")));
     press(&all, "end");
     all.extend(until(&rx, |b| shows(b, "hover 2")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     press(&all, "escape");
     all.extend(until(&rx, |b| shows(b, "hover null")));
 }
@@ -10885,12 +10899,12 @@ fn base_plot_sankey_moves_to_new_flows() {
         moved.recv_timeout(Duration::from_secs(10)).unwrap();
     };
     advance(20);
-    let mut all = until(&rx, |_| false);
+    let mut all = settle(&rx);
     assert!(!all.iter().any(|b| shows(b, "late")), "not switched yet");
     advance(40);
     all.extend(until(&rx, |b| shows(b, "late")));
     advance(300);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(all.iter().any(updates), "the flows move over the update");
     let switched = all.iter().position(|b| shows(b, "late")).unwrap();
     let before = plot_drawings(&all[..switched]);
@@ -10975,7 +10989,7 @@ fn base_plot_sankey_moves_to_new_flows() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_SANKEY_UPDATE, environment);
     let mut all = until(&rx, |b| shows(b, "late"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!all.iter().any(updates));
 }
 
@@ -11056,7 +11070,7 @@ fn base_plot_sankey_moves_on_from_where_it_is_drawn() {
             .collect(),
     );
     let answered = all.len();
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     // From there, not from the first move's target (32, 72 tall), to the
     // last flows' 68, 36 tall.
     let c = plot_drawings(&all[answered..])
@@ -11183,7 +11197,7 @@ fn base_plot_arc_and_pie_angles_move_with_the_update_motion() {
 
     let (_engine, rx) = start(BASE_PLOT_ARC_TWEEN);
     let mut all = until(&rx, |b| shows(b, "late"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(all.iter().any(updates), "the angles move over the update");
     let switched = all.iter().position(|b| shows(b, "late")).unwrap();
     let arc = rim_ends(&all[switched..], 40.0 + 10.0);
@@ -11213,7 +11227,7 @@ fn base_plot_arc_and_pie_angles_move_with_the_update_motion() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_ARC_TWEEN, environment);
     let mut all = until(&rx, |b| shows(b, "late"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!all.iter().any(updates));
     let arc = rim_ends(&all, 50.0);
     assert!(
@@ -11316,7 +11330,7 @@ fn base_plot_radial_line_draws_a_radar_and_follows_the_pointer_by_angle() {
             .count()
             >= 3
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert_eq!(plot_bleeds(&all), [8.0; 3]);
     // The marks by their paint: the grid's green stroke, the closed
     // line's red fill, and the smooth line.
@@ -11434,7 +11448,7 @@ fn base_plot_radial_line_draws_a_radar_and_follows_the_pointer_by_angle() {
     // point there.
     hover(140.0, 55.0);
     all.extend(until(&rx, |b| shows(b, "hover 1")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let dots = moved(&all);
     assert!(
         dots.iter()
@@ -11460,7 +11474,7 @@ fn base_plot_radial_line_draws_a_radar_and_follows_the_pointer_by_angle() {
             .any(|op| matches!(op, CanvasOp::Path(PathOp::LineTo(Num::Slot(_), _))))
     });
     all.extend(redrawn);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawn = plot_drawings(&all);
     let (_, a) = drawn.iter().find(|(id, _)| id == a_id).unwrap();
     // The first point that moves: the second row's, at 3 o'clock.
@@ -11512,7 +11526,7 @@ fn base_plot_radial_line_grows_out_as_the_plot_appears() {
             .iter()
             .any(|op| matches!(op, CanvasOp::Path(PathOp::MoveTo(_, Num::Slot(_)))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawn = plot_drawings(&all);
     let (id, line) = &drawn[0];
     let slot = line_ops(&line.ops)
@@ -11609,7 +11623,7 @@ fn base_plot_arc_and_pie_move_on_from_the_angles_drawn() {
             .collect(),
     );
     let answered = all.len();
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     // From there (the canvas's `PI / 4`, 12 o'clock its `-PI / 2`), not
     // from the first move's target (its `PI / 2`), to three quarters.
     let arc = rim_ends(&all[answered..], 50.0);
@@ -11633,7 +11647,6 @@ type Row = { v: number; n: string };
 
 function App() {
   const late = signal(false);
-  setTimeout(() => late.set(true), 100);
   const rows = (): Row[] =>
     late()
       ? [{ v: 1, n: "a" }, { v: 1, n: "b" }, { v: 0, n: "c" }]
@@ -11652,7 +11665,7 @@ function App() {
       <Plot data={[{ v: 1 }, { v: 3 }]} y="v" style={{ width: 100, height: 100 }}>
         <Pie outerRadius={40} label="v" hoverLift={6} labelLineStyle={{ stroke: "#00ff00" }} />
       </Plot>
-      <Text>{late() ? "late" : "early"}</Text>
+      <Text onPress={() => late.set(true)}>{late() ? "late" : "early"}</Text>
     </View>
   );
 }
@@ -11695,10 +11708,28 @@ fn base_plot_pie_labels_sit_outside_the_ring_with_leader_lines() {
         })
     };
 
-    let (_engine, rx) = start(BASE_PLOT_PIE_LABELS);
-    let mut all = until(&rx, |b| shows(b, "late"));
-    let late = all.len() - 1;
-    all.extend(until(&rx, |_| false));
+    let (engine, rx) = start(BASE_PLOT_PIE_LABELS);
+    // The values change once the first ones are drawn: a timer in the app
+    // comes due before that on a busy machine.
+    let mut all = until_drawn(&rx, |d| {
+        d.ops
+            .contains(&CanvasOp::StrokeStyle(Paint::Color(Color(0xff00_00ff))))
+    });
+    all.extend(settle(&rx));
+    let change = all
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the text to press");
+    engine
+        .control()
+        .dispatch_event(change, EventKind::Press, EventPayload::None);
+    let late = all.len();
+    all.extend(until(&rx, |b| shows(b, "late")));
+    all.extend(settle(&rx));
     let before = &all[..late];
     // Slice `a`, 12 to 3 o'clock: its middle up and right, the rim 40 out,
     // the elbow 50, then across to 50 right of the center. Slice `b`, the
@@ -11877,7 +11908,7 @@ fn base_plot_bars_stand_in_bands_and_stack() {
         bar_rects(&d.ops).contains(&[0.0, 20.0, 50.0, 20.0])
     });
     // The labels' function answers a turn later.
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert_eq!(plot_bleeds(&all), [8.0; 4]);
     let marks = plot_drawings(&all);
     let [(_, a), (_, b), (_, c), (_, across)] = &marks[..] else {
@@ -11992,7 +12023,7 @@ fn base_plot_bars_stand_in_bands_and_stack() {
     let hovered = until(&rx, |b| shows(b, "hover 1"));
     assert!(plot_drawings(&hovered).is_empty());
     all.extend(hovered);
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let line = all
         .iter()
         .flat_map(|b| b.items.iter())
@@ -12060,7 +12091,7 @@ fn base_plot_bars_grow_and_fade_natively() {
     };
     let (engine, rx) = start(BASE_PLOT_BAR_MOTION);
     let mut batches = until_drawn(&rx, grows);
-    batches.extend(until(&rx, |_| false));
+    batches.extend(settle(&rx));
     // The appear's time: linear over 300 ms, each bar easing its slice.
     assert!(
         batches
@@ -12102,7 +12133,7 @@ fn base_plot_bars_grow_and_fade_natively() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_BAR_MOTION, environment);
     let mut batches = until(&rx, |b| shows(b, "hover null"));
-    batches.extend(until(&rx, |_| false));
+    batches.extend(settle(&rx));
     let drawings = plot_drawings(&batches);
     assert!(drawings.iter().all(|(_, d)| !grows(d)));
     assert_eq!(bar_rects(&drawings[0].1.ops).len(), 3);
@@ -12151,7 +12182,7 @@ fn base_plot_bars_and_rules_span_a_base_per_row() {
     };
     let (_engine, rx) = start(BASE_PLOT_RANGES);
     let mut all = until_drawn(&rx, |d| path_points(&d.ops).contains(&(250.0, 45.0)));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [(_, body), (_, wick), (_, stem)] = &marks[..] else {
         panic!("a bar and two rules: {marks:?}")
@@ -12241,7 +12272,7 @@ fn base_plot_dots_place_size_and_hover() {
     };
     let (engine, rx) = start(BASE_PLOT_DOTS);
     let mut all = until_drawn(&rx, |d| !drawn_arcs(&d.ops).is_empty());
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [(_, bubbles), (_, across)] = &marks[..] else {
         panic!("two dot marks: {marks:?}")
@@ -12305,7 +12336,7 @@ fn base_plot_dots_place_size_and_hover() {
     // Inside the big bubble, far from its center.
     hover(285.0, 70.0);
     all.extend(until(&rx, |b| shows(b, "hover 1")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let dot = all
         .iter()
         .flat_map(|b| b.items.iter())
@@ -12321,7 +12352,7 @@ fn base_plot_dots_place_size_and_hover() {
     // Past the small one's edge, within the reach.
     hover(115.0, 80.0);
     all.extend(until(&rx, |b| shows(b, "hover 0")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let size = frame_of(&all, dot).expect("resized").size;
     assert_eq!(size.width.0, 20.0);
     // Far from both.
@@ -12382,7 +12413,7 @@ fn base_plot_cells_place_color_and_hover() {
     };
     let (engine, rx) = start(BASE_PLOT_CELLS);
     let mut all = until_drawn(&rx, |d| !bar_rects(&d.ops).is_empty());
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [(_, cells)] = &marks[..] else {
         panic!("one cell mark: {marks:?}")
@@ -12440,7 +12471,7 @@ fn base_plot_cells_place_color_and_hover() {
     };
     hover(150.0, 50.0);
     all.extend(until(&rx, |b| shows(b, "hover 1")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let cell = all
         .iter()
         .flat_map(|b| b.items.iter())
@@ -12528,7 +12559,7 @@ fn base_plot_colors_marks_through_an_ordinal_scale() {
             && d.ops
                 .contains(&CanvasOp::FillStyle(Paint::Color(Color(0x00ff_00ff))))
     });
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let drawings = plot_drawings(&all);
     let fills = |d: &nsh_core::canvas::Drawing| -> Vec<Color> {
         d.ops
@@ -12639,7 +12670,7 @@ fn base_plot_axis_labels_the_ticks_of_its_scale() {
     use nsh_core::Color;
     let (engine, rx) = start(BASE_PLOT_AXIS);
     let mut all = until(&rx, |b| shows(b, "top Apr"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let parent_of = |all: &[MountBatch], child: u32| {
         all.iter()
             .flat_map(|b| b.items.iter())
@@ -12745,7 +12776,7 @@ fn base_plot_axis_labels_the_ticks_of_its_scale() {
         .control()
         .dispatch_event(domain, EventKind::Press, EventPayload::None);
     all.extend(until(&rx, |b| shows(b, "10")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     near(&all, "10", "linear", (-20.0, 0.0));
     near(&all, "4", "linear", (-20.0, 54.0));
     near(&all, "0%", "linear", (180.0, 85.0));
@@ -12797,7 +12828,7 @@ fn base_plot_marks_go_on_a_second_y_scale() {
     use nsh_core::canvas::CanvasOp;
     let (engine, rx) = start(BASE_PLOT_DUAL_AXES);
     let mut all = until(&rx, |b| shows(b, "p30"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [
         (_, bars),
@@ -12885,7 +12916,7 @@ fn a_tsx_test_id_on_a_rust_component_follows_the_app() {
     // The test ids of the card's node, each time its props went.
     let mut card = None;
     let mut sent: Vec<Option<String>> = Vec::new();
-    for batch in until(&rx, |_| false) {
+    for batch in settle(&rx) {
         for item in &batch.items {
             if let MountItem::ViewProps { id, props } = item {
                 if card.is_none() && props.test_id.as_deref() == Some("a") {
@@ -12969,7 +13000,7 @@ fn base_plot_domains_move_with_the_update_motion() {
 
     let (_engine, rx) = start(BASE_PLOT_DOMAIN_UPDATE);
     let mut all = until(&rx, |b| shows(b, "top 200"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let switched = all.iter().position(|b| shows(b, "top 200")).unwrap();
     // The batches up to the move's start and its drawing through the
     // transform (the move's end draws without one, once the platform
@@ -13052,7 +13083,7 @@ fn base_plot_domains_move_with_the_update_motion() {
     };
     let (_engine, rx) = start_in(BASE_PLOT_DOMAIN_UPDATE, environment);
     let mut all = until(&rx, |b| shows(b, "top 200"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!all.iter().flat_map(|b| b.items.iter()).any(moves));
     assert!(
         plot_drawings(&all)
@@ -13098,7 +13129,7 @@ fn base_plot_axis_moves_with_the_domain() {
     use nsh_core::animation::Animator;
     let (_engine, rx) = start(BASE_PLOT_AXIS_GLIDE);
     let mut all = until(&rx, |b| shows(b, "top 4"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let mut animator = Animator::default();
     for item in all.iter().flat_map(|b| b.items.iter()) {
         animator.apply(item);
@@ -13190,7 +13221,7 @@ fn frame_within(all: &[MountBatch], id: u32, top: u32) -> (f32, f32) {
 fn base_plot_label_writes_texts_at_values_of_the_scales() {
     let (_engine, rx) = start(BASE_PLOT_LABEL);
     let mut all = until(&rx, |b| shows(b, "band"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let near = |text: &str, plot: &str, (x, y): (f32, f32)| {
         let id = all
             .iter()
@@ -13250,7 +13281,7 @@ fn base_plot_label_moves_with_the_domain() {
     use nsh_core::animation::Animator;
     let (_engine, rx) = start(BASE_PLOT_LABEL_GLIDE);
     let mut all = until(&rx, |b| shows(b, "top 4"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let text = all
         .iter()
         .rev()
@@ -13363,7 +13394,7 @@ fn base_plot_appear_scope_remembers_the_appears_that_finished() {
             .count()
     };
     let (engine, rx) = start(BASE_PLOT_APPEAR_SCOPE);
-    let settled = |batches: &mut Vec<MountBatch>| batches.extend(until(&rx, |_| false));
+    let settled = |batches: &mut Vec<MountBatch>| batches.extend(settle(&rx));
     let mut first = until(&rx, |b| shows(b, "state true a 1"));
     settled(&mut first);
     let (Some(inside), Some(outside)) = (started(&first, 300.0), started(&first, 200.0)) else {
@@ -13376,7 +13407,7 @@ fn base_plot_appear_scope_remembers_the_appears_that_finished() {
                 .map(|&animation| Finished::new(animation, true))
                 .collect(),
         );
-        until(&rx, |_| false)
+        settle(&rx)
     };
     let done = finish(&[inside, outside]);
     assert_eq!(plot_drawings(&done).len(), 2);
@@ -13492,7 +13523,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
     };
     let (engine, rx) = start_in(BASE_PLOT_KEYS, environment);
     let mut all = until(&rx, |b| shows(b, "hover null"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let (plot, spark) = (test_view(&all, "plot"), test_view(&all, "spark"));
     let props = |all: &[MountBatch], id: u32| {
         all.iter()
@@ -13575,7 +13606,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
     press(&all, "right");
     press(&all, "home");
     all.extend(until(&rx, |b| shows(b, "hover 0")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert_eq!(
         props(&all, plot)
             .accessibility
@@ -13587,7 +13618,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
     // A row hovered: Escape clears it, then Left starts at the last row.
     press(&all, "escape");
     all.extend(until(&rx, |b| shows(b, "hover null")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!bound(&all, "escape"));
     press(&all, "left");
     all.extend(until(&rx, |b| shows(b, "hover 3")));
@@ -13610,7 +13641,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
         .control()
         .dispatch_event(plot, EventKind::Blur, EventPayload::None);
     all.extend(until(&rx, |b| shows(b, "hover null")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     assert!(!bound(&all, "right"));
 
     // A pie: its slices in the rows' order, the row without one skipped.
@@ -13695,7 +13726,7 @@ fn base_plot_reversed_scales_run_from_the_other_edge() {
     let (engine, rx) = start_in(BASE_PLOT_REVERSE, environment);
     let mut all = until_drawn(&rx, |d| path_points(&d.ops).first() == Some(&(108.0, -8.0)));
     all.extend(until(&rx, |b| shows(b, "r2")));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     let marks = plot_drawings(&all);
     let [
         (_, down),
@@ -13917,7 +13948,7 @@ fn base_plot_treemap_lays_out_hovers_and_steps() {
     };
     let (engine, rx) = start_in(BASE_PLOT_TREEMAP, environment);
     let mut all = until(&rx, |b| shows(b, "v60"));
-    all.extend(until(&rx, |_| false));
+    all.extend(settle(&rx));
     // One canvas of leaves: Apple, Microsoft and JPMorgan, none for the
     // leaves of 0 and below.
     let rects: Vec<[f32; 4]> = plot_drawings(&all)
@@ -14526,7 +14557,7 @@ fn base_popups_take_platform_view_props_from_tsx() {
         }
     }
     // A little more for the styles mounted after the texts.
-    seen.extend(until(&rx, |_| false));
+    seen.extend(settle(&rx));
     let parents = |child: NodeId| -> Vec<NodeId> {
         seen.iter()
             .flat_map(|b| b.items.iter())
