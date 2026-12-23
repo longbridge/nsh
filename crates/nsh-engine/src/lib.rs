@@ -3155,8 +3155,9 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
 fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>) {
     // `recv` spins and yields for a while before each wait, for a message
     // that comes within microseconds. The next one here is a display frame
-    // or a timer away, milliseconds: an app animating from JS spent a third
-    // of this thread's time on it. A select of one channel waits at once.
+    // or a timer away, milliseconds: in an app animating from JS, a third of
+    // the samples that found this thread running were in it, about 4% of all.
+    // A select of one channel parks at once.
     let mut select = crossbeam_channel::Select::new();
     select.recv(rx);
     loop {

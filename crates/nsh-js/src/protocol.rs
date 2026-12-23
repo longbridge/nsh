@@ -2053,6 +2053,31 @@ mod tests {
     }
 
     #[test]
+    fn freeing_the_style_names_lets_their_strings_go() {
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        let mut names = StyleNames::default();
+        // Names are atoms: one no one holds leaves the runtime's table.
+        let atoms = || rt.memory_usage().atom_count;
+        let before = atoms();
+        cx.with(|cx| {
+            let style: Value = cx
+                .eval("({ borderTopLeftRadius: 1, letterSpacing: 2 })")
+                .unwrap();
+            let mut entries = StyleEntries::default();
+            style_entries(&style, &mut entries, 0, &mut { MAX_ARRAY_ITEMS }).unwrap();
+            for (name, _) in &entries.list {
+                assert!(names.key(&name.to_js_string().unwrap()).unwrap().is_some());
+            }
+        });
+        rt.run_gc();
+        assert_eq!(atoms(), before + 2);
+        cx.with(|cx| names.free_all(cx.as_raw().as_ptr()));
+        assert!(names.keys.borrow().is_empty());
+        assert_eq!(atoms(), before);
+    }
+
+    #[test]
     fn a_host_decodes_styles_set_again_as_the_first_time() {
         let host = crate::Host::new().unwrap();
         host.eval_source(
