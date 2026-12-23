@@ -502,8 +502,8 @@ impl<M: TextEngine> Core<M> {
             .flatten();
         let asked_instant = asked.and_then(|a| a.instant_target());
         let list = self.nodes[key as usize].list.as_mut().expect("list");
-        // A list inside it asked it to scroll: its offset is already where
-        // that goes, which may be past the last end.
+        // A scroll asked of it in this commit (`ask_outer`) is in its offset
+        // already, which may be past the last end.
         if asked.is_none() {
             list.clamp_to_anchored_end();
         }

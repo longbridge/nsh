@@ -1,28 +1,48 @@
-// A list at its end whose content gets shorter while a layout animation shrinks the list too.
+// A list at its end whose content and height change under a layout animation.
 import { LayoutAnimation, List, mount, signal, Text, View } from "nsh";
 
 const rows = Array.from({ length: 20 }, (_, i) => i);
 
 function App() {
-  const small = signal(false);
-  const past = signal(-1);
+  const height = signal(400);
+  const last = signal(2000);
+  const follows = signal(true);
+  const place = signal("");
+  const resize = (to: number) => {
+    LayoutAnimation.configureNext(LayoutAnimation.create(200, "linear"));
+    height.set(to);
+  };
+  const Button = (props: { id: string; onPress: () => void }) => (
+    <View testID={props.id} onPress={props.onPress} style={{ padding: 8, backgroundColor: "#ddd" }}>
+      <Text>{props.id}</Text>
+    </View>
+  );
   return (
     <View style={{ paddingTop: 40, gap: 8 }}>
-      <Text>{`end=${past()}`}</Text>
-      <View testID="shrink" onPress={() => {
-        LayoutAnimation.configureNext(LayoutAnimation.create(200, "linear"));
-        small.set(true);
-      }} style={{ padding: 8, backgroundColor: "#ddd" }}>
-        <Text>shrink</Text>
-      </View>
+      <Text>{place()}</Text>
+      <Button id="shrink" onPress={() => {
+        resize(200);
+        last.set(1000);
+      }} />
+      <Button id="grow-and-shrink" onPress={() => {
+        resize(600);
+        setTimeout(() => resize(200), 30);
+      }} />
+      <Button id="append" onPress={() => {
+        follows.set(false);
+        last.set(last() + 500);
+      }} />
       <List
         each={rows}
-        style={{ height: small() ? 200 : 400 }}
+        style={{ height: height() }}
         initialScrollAtEnd
-        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 48 }}
-        onScroll={(e) => past.set(Math.round(e.contentSize.height - e.size.height - e.offset.y))}
+        maintainVisibleContentPosition={follows() ? { autoscrollToBottomThreshold: 48 } : undefined}
+        onScroll={(e) => {
+          const content = e.contentSize.height;
+          place.set(`${Math.round(content - e.size.height - e.offset.y)} from the end of ${Math.round(content / 100) * 100}`);
+        }}
       >
-        {(row) => <View style={{ height: row() === 19 ? (small() ? 1000 : 2000) : 50 }}><Text>{`row ${row()}`}</Text></View>}
+        {(row) => <View style={{ height: row() === 19 ? last() : 50 }}><Text>{`row ${row()}`}</Text></View>}
       </List>
     </View>
   );

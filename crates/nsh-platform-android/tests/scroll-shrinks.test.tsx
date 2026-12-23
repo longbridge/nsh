@@ -1,11 +1,25 @@
-// Run with --target android: ScrollView clamps to the height it has while a layout animation shrinks it.
+// Run with --target android: ScrollView clamps to the height it has while a layout animation moves it to another.
 import { expect, open, test } from "nsh/test";
+
+/** Past the layout animations (200 ms). */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 800));
 
 test("a list at its end stays there as its content and its height shrink together", async () => {
   const app = await open("./ScrollShrinks.tsx");
-  await app.waitFor("end=0");
+  await app.waitFor("0 from the end of 2900");
   await app.press("id:shrink");
-  // Past the animation (200 ms): the list is at its end on the way too.
-  await new Promise((resolve) => setTimeout(resolve, 800));
-  expect(app.texts()).toContain("end=0");
+  await settle();
+  expect(app.texts()).toContain("0 from the end of 1900");
+});
+
+test("a scroll cut short by the list's height is not made up as content comes later", async () => {
+  const app = await open("./ScrollShrinks.tsx");
+  await app.waitFor("0 from the end of 2900");
+  await app.press("id:grow-and-shrink");
+  await settle();
+  expect(app.texts()).toContain("0 from the end of 2900");
+  const row = app.layout("row 19").y;
+  await app.press("id:append");
+  await settle();
+  expect(app.layout("row 19").y).toBe(row);
 });

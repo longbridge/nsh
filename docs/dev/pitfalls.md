@@ -130,7 +130,7 @@ Things that were found the hard way. Read the section of the area you change bef
   a `scrollBy` or `scrollTo` (a command, an initial `contentOffset`) could not reach yet is owed on Android and paid as
   the content grows (`ScrollBox.payOwed`), until the user scrolls: a pager's pages arriving after its offset.
   So is what the clamp takes when the content shrinks while a layout animation still holds the view taller than its
-  layout (`ScrollBox.oweShrinking`).
+  layout (`ScrollBox.oweShrinking`). A `ScrollBy` owes no more than the end at the laid-out height (`capOwed`).
 - **The platform's own clamp reaches the core late**: when a viewport grows (the keyboard goes away), the scroll view
   clamps the offset itself, over the frame's animation, and its reports arrive after commits that follow at once (a phone
   turned with the keyboard up). A relative `ScrollBy` from the offset before the clamp counts it twice, so a list that

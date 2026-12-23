@@ -1684,6 +1684,28 @@ fn follow_end_survives_a_viewport_growth_reported_late() {
     }
 }
 
+/// A list at its end folded to no height while a row above its viewport
+/// grows: the scroll that kept its rows in place counts once.
+#[test]
+fn a_list_folded_at_its_end_opens_there_without_scrolling_again() {
+    let (mut c, _) = list_following_its_end(false);
+    let above = cell_showing(&c, 2, 90);
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("height", StyleValue::Number(0.0))]),
+            style_op(above, &[("height", StyleValue::Number(90.0))]),
+        ],
+    );
+    let folded = scrolled(&c.commit().expect("the list folded"), 4600.0);
+    apply(
+        &mut c,
+        vec![style_op(2, &[("height", StyleValue::Number(400.0))])],
+    );
+    let opened = scrolled(&c.commit().expect("the list opened"), folded);
+    assert_eq!((folded, opened), (4640.0, 4640.0));
+}
+
 /// An inverted list at its end whose viewport and header grow by as much
 /// in one commit (a chat's bottom panel taking the software keyboard's
 /// place: the list grows under the panel, and the header that keeps its

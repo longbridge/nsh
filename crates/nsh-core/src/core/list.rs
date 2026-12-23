@@ -1592,12 +1592,14 @@ impl ListState {
     /// layout, and step by step while the resize animates). A list that
     /// follows its end is no further than the end it last anchored to:
     /// scrolling on from the offset before the clamp would count it twice.
-    /// Bottom-aligned lists scroll to the nearer end themselves.
+    /// Bottom-aligned lists scroll to the nearer end themselves, and a list
+    /// without a height does not anchor its end.
     pub(super) fn clamp_to_anchored_end(&mut self) {
         if self.follow_end.is_none()
             || self.parent
             || self.inverted
             || self.bottom()
+            || self.viewport <= 0.0
             || self.user_owns_scroll()
         {
             return;
