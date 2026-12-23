@@ -1150,6 +1150,15 @@ pub trait MountSink: Send + 'static {
         task.run();
     }
 
+    /// Measures the platform's header bar when a layout first needs its
+    /// height, in place of [`EngineConfig::header_heights`]: for a platform
+    /// where measuring is slow enough to delay the first frame. Called on
+    /// the engine's thread. `None` (the default): the configured heights.
+    #[doc(hidden)]
+    fn header_heights_source(&self) -> Option<nsh_core::HeaderHeightsSource> {
+        None
+    }
+
     /// The engine laid the app out at `size` ([`EngineControl::resize`]):
     /// called after the commit of the turn that applied the resize (if it
     /// changed anything, its batch came before), once per turn, with the
@@ -3765,6 +3774,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_font_scale(app_env.font_scale);
         core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
+        if let Some(source) = sink.header_heights_source() {
+            core.__set_header_heights_source(source);
+        }
         core.set_safe_area(insets(&app_env));
         core.set_environment(ui_environment(&app_env, config.viewport / app_env.ui_scale));
         // After the environment: a surface without a window takes no
