@@ -2032,7 +2032,8 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   with the element's static parts, `core/views.rs`), and each prop a signal (`element/prop.rs`); the rest of the core's
   time (node creation, styles, Taffy) is the same in both. Updates cost what they change: an update of one title runs
   its text's and label's bindings, and a large view with one changing value costs what that value costs
-  (`bench_view_tick`, below). The components' JS face must stay one effect per instance reading the props directly:
+  (`bench_view_tick`, below). The components' JS face must stay one effect per instance reading the props directly
+  (one more only for a `tooltip`, where one is given):
   the first version (Solid's `splitProps` / `mergeProps` / `spread` in the former JS runtime) cost 4.0ms of JS for
   the same first frame, more than the TSX button.
 - Rust components run once (`cargo test --release -p nsh-core bench_view_tick -- --ignored --nocapture`, a view of

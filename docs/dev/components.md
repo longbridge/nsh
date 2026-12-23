@@ -1156,7 +1156,8 @@ type Foreground = ...` for a `PropEnum`, `export interface AlertDialogAction` fo
 comment; `JsValue::ts_type(&mut TsTypes)` declares them), the props interfaces, the components, the module objects
 (each of type `<Name>Module`; a synchronous function returns its type, an op's or task's a `Promise`) and the
 classes (`export declare class`). The JS face runs for every instance, so it is kept minimal: **one render effect reading every prop
-directly** and sending the ones that changed, no `split` / `merge` / `spread` (their proxies made the first version, in
+directly** and sending the ones that changed (a second one only for a `tooltip`, where one is given: reading it builds
+the element, `docs/dev/elements.md`), no `split` / `merge` / `spread` (their proxies made the first version, in
 the former JS runtime, cost more JS than the TSX component it replaced), no node for an absent slot, no event listener
 when no handler is passed. Benchmarks against the same button in TSX: `docs/dev/performance.md` (`examples/bench`,
 `component_bench`).

@@ -845,6 +845,7 @@ test("virtualized lists make no new cell for a row past the end after data shrin
       prop() {}, append() {}, insert() {},
     },
     listen() {},
+    takesElement: () => false,
   };
   const reactive = {
     getOwner: () => null,
@@ -908,6 +909,7 @@ test("a keyed row a filter leaves at another index lives in one cell", () => {
       prop() {}, append() {}, insert() {},
     },
     listen() {},
+    takesElement: () => false,
   };
   const reactive = {
     getOwner: () => null,
@@ -1092,6 +1094,7 @@ test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as ch
         insert() {},
       },
       listen() {},
+      takesElement: () => false,
     };
     const lists = createLists(() => {}, values, reactive, dom, () => true, () => {});
     const data = reactive.signal(["a", "b", "c"].map(id => ({ id })));
@@ -1783,6 +1786,39 @@ test("merged props answer `in` from their sources, getters included", { skip: !p
   assert.ok("style" in props);
   assert.ok(!("missing" in props));
   assert.equal(props.children, "label");
+  close();
+});
+
+test("an element prop is built again only for what it reads, and goes with its view", { skip: !path }, async () => {
+  const { api, dom, components, values, invoke, live, close } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
+  const makers = {
+    component: components.make({ name: "Fixture", id: 0, props: [], events: [], methods: [], hostProps: ["testID", "tooltip"] }, () => {}),
+    spread: props => dom.rt.spread(dom.rt.element("view"), props),
+    list: props => lists.render(Object.defineProperties({ each: [], children: () => null }, Object.getOwnPropertyDescriptors(props))),
+  };
+  // `tooltip={<Tooltip />}` is a getter that builds the element; a function
+  // (`tooltip={() => <Tooltip />}`) is a plain value, which gives it.
+  for (const name of Object.keys(makers)) for (const kind of ["get", "value"]) {
+    const label = api.signal("a"), tip = api.signal("Save");
+    let built = 0, gone = 0, dispose;
+    const build = () => {
+      if (!tip()) return undefined;
+      built++;
+      api.cleanup(() => { gone++; });
+      return dom.rt.element("view");
+    };
+    const props = Object.defineProperty({ get testID() { return label(); } }, "tooltip", { enumerable: true, [kind]: build });
+    api.root(stop => { dispose = stop; makers[name](props); });
+    const seen = [[built, gone]];
+    for (const change of [
+      () => label.set("b"), () => label.set("c"),
+      // Followed as before the other prop changed: replaced, gone, back.
+      () => tip.set("Save all"), () => tip.set(""), () => tip.set("Save"),
+      dispose, () => { tip.set("Save all"); label.set("d"); },
+    ]) { change(); seen.push([built, gone]); }
+    assert.deepEqual(seen, [[1, 0], [1, 0], [1, 0], [2, 1], [2, 2], [3, 2], [3, 3], [3, 3]], `${name}, ${kind}`);
+  }
   close();
 });
 

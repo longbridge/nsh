@@ -42,7 +42,7 @@ export function createComponents(invoke, values, reactive, dom) {
       rt.append(node, holder);
       anchor ??= holder;
     }
-    const previous = new Map();
+    const previous = new Map(), bound = new Set();
     reactive.renderEffect(() => {
       let failed;
       const update = (name, set) => {
@@ -60,7 +60,12 @@ export function createComponents(invoke, values, reactive, dom) {
         for (const prop of spec.props) {
           if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, value => invoke(206, [spec.id, node, prop.name, value]));
         }
-        for (const name of spec.hostProps) update(name, value => rt.prop(node, name, value));
+        for (const name of spec.hostProps) {
+          if (!dom.takesElement(name)) { update(name, value => rt.prop(node, name, value)); continue; }
+          // Reading an element builds it: read here, a shown `Tooltip` would
+          // be replaced, and gone, each time another prop changed.
+          try { dom.bindElement(bound, node, name, props); } catch (error) { failed ??= error; }
+        }
       } finally { invoke(211, []); }
       if (failed) throw failed;
     });
