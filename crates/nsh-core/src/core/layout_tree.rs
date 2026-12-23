@@ -236,6 +236,9 @@ pub(crate) struct LayoutTree<C> {
     /// The style of an unstyled view (`crate::style::unstyled_layout()`),
     /// shared directly on node creation and by text-only nodes.
     default_style: Rc<Style>,
+    /// Whether what measures a leaf stands for a replaced element of CSS, an
+    /// image ([`LayoutTree::set_replaced`]).
+    replaced: fn(&C) -> bool,
     /// How many nodes currently in the tree have `align-items: baseline` or
     /// `align-self: baseline`: when 0, baseline alignment updates are skipped.
     baseline_nodes: usize,
@@ -301,10 +304,17 @@ impl<C> LayoutTree<C> {
             plain: Style::DEFAULT,
             shared: Vec::new(),
             default_style: Rc::new(crate::style::unstyled_layout()),
+            replaced: |_| false,
             baseline_nodes: 0,
             computed: 0,
             lookups: 0,
         }
+    }
+
+    /// Tells the leaves that are replaced elements by what measures them:
+    /// their height gives them a width.
+    pub(crate) fn set_replaced(&mut self, replaced: fn(&C) -> bool) {
+        self.replaced = replaced;
     }
 
     /// `style`, shared with nodes styled alike via a bounded 4-way
@@ -1568,14 +1578,31 @@ where
         let own = n.style.size.width.into_raw();
         // In a row an item's `flexBasis` and the gap between two of them are
         // widths too.
-        let reads_width = !is_definite_dim(own, inputs.parent_size.width.is_some())
-            && (!vertical && is_percent(n.style.gap.width.into_raw())
-                || view.child_ids(node).any(|child| {
-                    let n = view.node(child);
-                    !n.style.position.is_out_of_flow()
-                        && (n.reads_parent.width
-                            || !vertical && is_percent(n.style.flex_basis.into_raw()))
-                }));
+        let mut reads_width = false;
+        if !is_definite_dim(own, inputs.parent_size.width.is_some()) {
+            reads_width = !vertical && is_percent(n.style.gap.width.into_raw());
+            for child in view.child_ids(node) {
+                let n = view.node(child);
+                if n.style.position.is_out_of_flow()
+                    || !n.reads_parent.width
+                        && (vertical || !is_percent(n.style.flex_basis.into_raw()))
+                {
+                    continue;
+                }
+                reads_width = true;
+                // While the parent works out its own width, a height
+                // measured here comes back as the known one it asks the
+                // width for, and an image has the width its height gives: a
+                // percentage applied to its height would narrow the parent.
+                // The parent's own layout resolves it, at a known width.
+                if inputs.parent_size.width.is_none()
+                    && n.context.as_deref().is_some_and(view.tree.replaced)
+                {
+                    reads_width = false;
+                    break;
+                }
+            }
+        }
         let space = inputs.available_space.width.into_option();
         if reads_width || (vertical && space.is_some()) {
             let width = view

@@ -1836,6 +1836,11 @@ enum LeafContext<P> {
 }
 
 impl<P> LeafContext<P> {
+    /// Whether it measures an image, or a drawing sized as one.
+    fn is_image(&self) -> bool {
+        matches!(self, LeafContext::Image(_))
+    }
+
     /// A context measuring as this one does, for a copy of its node
     /// ([`TextContext::copy_for_layout`]).
     fn copy_for_layout(&self) -> Self {

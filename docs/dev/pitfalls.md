@@ -111,7 +111,9 @@ Things that were found the hard way. Read the section of the area you change bef
 - **A container sized by its content works out its width first, then lays its items out at it** (`layout_tree::compute_flex_layout`), when
   an item reads that width: a percentage in its size, limits, padding or margins, and in a row its `flexBasis` or the gap. In one pass
   Taffy measures the height while the width is unknown, with the percentages as nothing or the content's own, and the items paint past
-  the container (`a_box_sized_by_its_content_holds_what_percentages_add`). Items that read nothing take the one pass as before.
+  the container (`a_box_sized_by_its_content_holds_what_percentages_add`). Items that read nothing take the one pass as before,
+  and so does an image inside a box whose own width is still being worked out: its smaller height would come back as a smaller width
+  (`an_image_with_a_percentage_keeps_the_boxes_around_it`).
 - **`MountItem::Insert` positions by sibling (`before`), not by index**: platforms insert their own subviews into containers
   (`UIRefreshControl` at the bottom, scroll indicators), which would shift indices.
 - **Platforms clamp scroll offsets to the content**: UIKit clamps `contentOffset` when `contentSize` shrinks, Android's

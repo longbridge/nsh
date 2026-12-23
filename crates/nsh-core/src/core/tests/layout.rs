@@ -1726,6 +1726,68 @@ fn a_box_sized_by_its_content_holds_what_percentages_add() {
     }
 }
 
+/// An image sized by a percentage does not narrow the boxes around it that
+/// its natural width sizes: resolved while a box further out was still
+/// working out its width, the percentage gave the image a smaller height,
+/// and that height a smaller width for all of them.
+#[test]
+fn an_image_with_a_percentage_keeps_the_boxes_around_it() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    for depth in 1..=4 {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", number(300.0)),
+                    ("flexDirection", text("row")),
+                    ("alignItems", text("flex-start")),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        let image = 3 + depth;
+        for id in 3..=image {
+            let tag = if id == image { Tag::Image } else { Tag::View };
+            ops.push(Op::Create { id, tag });
+            ops.push(Op::Insert {
+                parent: id - 1,
+                child: id,
+                before: None,
+            });
+        }
+        ops.push(style_op(
+            image,
+            &[("width", text("50%")), ("flexShrink", number(1.0))],
+        ));
+        ops.push(Op::SetProp {
+            id: image,
+            prop: Prop::Source(Some(ImageSource {
+                uri: "asset:/photo.png".into(),
+                size: Some(size_pt(200.0, 100.0)),
+                scales: ImageScales::NONE,
+                data: None,
+            })),
+        });
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        for id in 3..image {
+            let size = frame_of(&batch, id).unwrap().size;
+            assert_eq!(size, size_pt(200.0, 50.0), "view {id} of {depth}");
+        }
+        let size = frame_of(&batch, image).unwrap().size;
+        assert_eq!(size, size_pt(100.0, 50.0), "image in {depth}");
+    }
+}
+
 #[test]
 fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
