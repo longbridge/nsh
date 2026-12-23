@@ -4235,12 +4235,12 @@ fn trailing_header_item_handlers_run_on_menu_and_drop_when_replaced() {
     assert_eq!(SELECTS.with(|c| c.get()), 2);
 }
 
-/// A selectable view's `selection_menu` reaches its view props as plain
-/// items and separators (roles, submenus and shortcuts left out), and a
-/// chosen item's `on_select` runs when the platform reports its id as
-/// the root's `Menu` event.
+/// A selectable view's `context_menu` reaches its view props as plain items,
+/// separators and the selection roles (other roles, submenus and shortcuts
+/// left out), and a chosen item's `on_select` runs when the platform reports
+/// its id as the root's `Menu` event.
 #[test]
-fn selection_menu_items_reach_the_view_and_run_when_chosen() {
+fn context_menu_items_reach_the_view_and_run_when_chosen() {
     use std::cell::Cell;
 
     use crate::{
@@ -4264,9 +4264,11 @@ fn selection_menu_items_reach_the_view_and_run_when_chosen() {
         fn view(_: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
             view()
                 .selectable(true)
-                .selection_menu(vec![
+                .context_menu(vec![
                     MenuItem::separator(),
                     MenuItem::role(MenuRole::Copy),
+                    MenuItem::role(MenuRole::SelectAll),
+                    MenuItem::role(MenuRole::Quit),
                     MenuItem::new("Highlight")
                         .shortcut("mod+h")
                         .on_select(|| CHOSEN.with(|c| c.set(c.get() + 1))),
@@ -4288,19 +4290,26 @@ fn selection_menu_items_reach_the_view_and_run_when_chosen() {
         .iter()
         .find_map(|i| match i {
             MountItem::ViewProps { props, .. } if props.selectable_view => {
-                Some(props.selection_menu.clone())
+                Some(props.context_menu.clone())
             }
             _ => None,
         })
-        .expect("the selectable view's props");
+        .expect("the selectable view's props")
+        .expect("its context menu");
     let [
+        PlatformItem::Action(copy),
+        PlatformItem::Action(select_all),
         PlatformItem::Action(highlight),
         PlatformItem::Separator,
         PlatformItem::Action(define),
     ] = &menu[..]
     else {
-        panic!("plain items and one separator between them: {menu:?}");
+        panic!("selection roles, plain items and one separator: {menu:?}");
     };
+    assert_eq!(copy.role, Some(MenuRole::Copy));
+    assert!(copy.label.is_empty());
+    assert_eq!(select_all.role, Some(MenuRole::SelectAll));
+    assert!(select_all.label.is_empty());
     assert_eq!(highlight.label, "Highlight");
     assert_eq!(highlight.shortcut, None);
     assert_ne!(highlight.id, 0);
@@ -6969,4 +6978,53 @@ fn an_elements_accessibility_value_follows_its_signals() {
     assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
     let batch = c.commit().unwrap();
     assert_eq!(value(&batch).map(|(_, v)| v), Some(Some(range(Some(0.0)))));
+}
+
+/// A selectable view's `context_menu` is unset by default (None keeps the
+/// platform's own menu), and set to `Some` replaces it, including an empty
+/// list (a menu with no items).
+#[test]
+fn context_menu_unset_keeps_the_system_menu_and_set_replaces_it() {
+    use crate::element::desktop::MenuItem;
+
+    #[derive(Default)]
+    struct Area;
+    #[derive(Clone, PartialEq, Props)]
+    struct AreaProps {
+        /// 0: never set, 1: None, 2: empty list, 3: one item.
+        mode: u32,
+    }
+    impl Component for Area {
+        type Props = AreaProps;
+        type Event = NoEvent;
+        fn view(props: AreaProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let view = view().selectable(true);
+            match props.mode {
+                1 => view.context_menu(None).child(text("Some words")),
+                2 => view.context_menu(Vec::new()).child(text("Some words")),
+                3 => view
+                    .context_menu(vec![MenuItem::new("Highlight")])
+                    .child(text("Some words")),
+                _ => view.child(text("Some words")),
+            }
+        }
+    }
+    let menus = |batch: &MountBatch| -> Vec<Option<usize>> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.selectable_view => {
+                    Some(props.context_menu.as_ref().map(|menu| menu.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    for (mode, expected) in [(0, None), (1, None), (2, Some(0)), (3, Some(1))] {
+        let mut c = core();
+        c.mount_root(&Root::new::<Area>(move || AreaProps { mode }));
+        assert_eq!(menus(&c.commit().unwrap()), vec![expected]);
+    }
 }

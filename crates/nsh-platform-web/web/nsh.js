@@ -480,6 +480,12 @@ const KEYFRAMES = `
 :where(.nsh-box-none > *) { pointer-events: auto; }
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
+/* A view that can show nothing and take nothing (\`updateAsleep\`). Its clip leaves nothing of it in sight, so the
+   browser skips its content's style, layout and paint, as it does off screen. \`auto\` rather than \`hidden\`: the content
+   can still take the focus, which has the browser draw it for as long as it holds it. On the view alone: Chromium checks
+   each element that has it against the viewport every frame, so a long list's rows would cost more than they save. Not
+   on a scroll view, which draws as before: skipped, Chromium has it report offset 0. */
+.nsh-asleep:not(.nsh-scroll) { clip-path: inset(100%) !important; content-visibility: auto; }
 .nsh-clip { overflow: clip; }
 /* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
 .nsh-move-clip.nsh-move-clip { overflow: clip; }
@@ -494,8 +500,13 @@ const KEYFRAMES = `
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
 .nsh-track > .nsh-v { position: sticky; margin-right: auto; }
+/* A scroll view's border stays on its edges as the content scrolls. It is the only box there with a height in the
+   flow, the viewport's, so it adds nothing to scroll. */
+.nsh-scroll > .nsh-border { position: sticky; box-sizing: border-box; width: 100%; height: 100%; }
 /* A list with sticky cells keeps their z-index to itself: above its other cells, never over the views after it. */
 .nsh-sticky { isolation: isolate; }
+/* Its border is over its sticky cells and a pinned bar too: after them, at the bar's z-index (op_sticky). */
+.nsh-sticky > .nsh-border { z-index: 6; }
 .nsh-fill { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; }
 img.nsh-fill { pointer-events: none; }
 .nsh-shader { pointer-events: none; border-radius: inherit; }
@@ -1156,6 +1167,20 @@ function restoreTransform(el) {
   el._transientTransform = false;
   const base = el._animation?.transform || el._transform || "";
   if (el.style.transform !== base) el.style.transform = base;
+}
+
+/** When a change of `prop` under the transitions of rule `style` has
+ * ended (ms after it): 0 when it does not transition. */
+function transitionEnd(style, prop) {
+  const props = (style.transitionProperty || "").split(",").map((p) => p.trim());
+  const i = props.findIndex((p) => p === prop || p === "all");
+  if (i < 0) return 0;
+  const ms = (list) => {
+    const all = (list || "0s").split(",");
+    const v = all[i % all.length].trim();
+    return (parseFloat(v) || 0) * (v.endsWith("ms") ? 1 : 1000);
+  };
+  return Math.max(0, ms(style.transitionDuration) + ms(style.transitionDelay));
 }
 
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
@@ -3547,6 +3572,7 @@ class Player {
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
+    if (this.woken) this.endOldTransitions(batch);
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -4281,6 +4307,7 @@ class Player {
     }
     el._styledIn = this.batchCount;
     swapClass(el, "_class", name);
+    this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
@@ -4435,6 +4462,7 @@ class Player {
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
     if (shown === value) return;
     el._animation[prop] = value;
+    if (prop === "opacity") this.updateAsleep(el);
     if (prop === "border-color") {
       // Borders are drawn by an overlay.
       if (el._border) el._border.style.borderColor = value;
@@ -5012,6 +5040,7 @@ class Player {
     else delete el.dataset.testid;
     const pe = props.pointerEvents;
     el.classList.toggle("nsh-inert", pe === "none");
+    this.updateAsleep(el);
     el.classList.toggle("nsh-box-none", pe === "box-none");
     el.classList.toggle("nsh-area", !!props.selectableView);
     // `hitSlop`, as [top, right, bottom, left]: the box around the view `.nsh-slop` draws for the hit test.
@@ -9250,6 +9279,75 @@ class Player {
     if (!browser || !top || !this.modalGoing(top)) return top;
     const modals = [...this.root.children].filter((el) => el._kind === "modal" && !this.modalGoing(el));
     return modals[modals.length - 1] ?? null;
+  }
+
+  /**
+   * Puts view `el` to sleep while it can show nothing and take nothing:
+   * its style's opacity is 0, no animation writes its opacity, and it takes
+   * no pointer events (a page stacked under the shown one, a menu closed
+   * with `opacity-0 pointer-events-none`). Asleep (`.nsh-asleep`), its
+   * subtree costs the browser no style, layout or paint, so the animations
+   * and changes inside it are free while no one can see them; a page of a
+   * few such screens otherwise repaints all of them for each frame a spinner
+   * on one of them draws. The engine still lays it out (its frames are
+   * inline), its texts and labels stay in the DOM (Chromium leaves them out
+   * of the accessibility tree), and a view in it can take the focus, by a
+   * command or by Tab, and keep it. It falls asleep once its opacity
+   * transition has finished (`sleepAfterFade`), and wakes in the batch that
+   * shows it or makes it a target.
+   */
+  updateAsleep(el) {
+    const style = CLASSES.rules.get(el._class)?.style;
+    const asleep = style?.opacity === "0" && !el._animation?.opacity && el.classList.contains("nsh-inert");
+    if (asleep === !!el._asleep) return;
+    el._asleep = asleep;
+    if (!asleep) {
+      if (el.classList.contains("nsh-asleep")) (this.woken ??= []).push(el);
+      el.classList.remove("nsh-asleep");
+    } else if (!transitionEnd(style, "opacity")) el.classList.add("nsh-asleep");
+    else queueMicrotask(() => this.sleepAfterFade(el._id));
+  }
+
+  /**
+   * Puts view `id` to sleep once the opacity transition its style started
+   * has finished: the browser's own end of it, so a clock that holds the
+   * page's animations (a frame capture, a paused test clock) holds this too.
+   * Run after the batch that styled it, so the browser takes in the batch's
+   * styles once. Looked up by id: `retag` may have replaced the element.
+   */
+  sleepAfterFade(id) {
+    const el = this.views.get(id);
+    if (!el?._asleep) return;
+    const fade = el.isConnected ? el.getAnimations?.().find((a) => a.transitionProperty === "opacity") : null;
+    if (!fade || fade.playState === "finished") {
+      el.classList.add("nsh-asleep");
+      return;
+    }
+    // Cancelled (restyled meanwhile): asleep still, it waits for the next one.
+    fade.finished.then(
+      () => this.sleepAfterFade(id),
+      () => this.sleepAfterFade(id),
+    );
+  }
+
+  /**
+   * Ends the transitions of what changed in the views `batch` woke while
+   * they slept. The browser takes in those styles only now, and would run
+   * their transitions in sight, long after the change. What the batch itself
+   * changed still transitions.
+   */
+  endOldTransitions(batch) {
+    const changed = new Set(batch.map((item) => item[1]));
+    for (const el of this.woken) {
+      for (const a of el.getAnimations?.({ subtree: true }) ?? []) {
+        if (!a.transitionProperty || !a.pending) continue;
+        const target = a.effect.target;
+        // The view's own `clip-path` comes back from the one that hid its content.
+        const own = target === el && a.transitionProperty === "clip-path";
+        if (own || !changed.has(target.closest(".nsh-v")?._id)) a.finish();
+      }
+    }
+    this.woken = null;
   }
 
   /** `back`, for an entry the browser went back over (`popState`). */
