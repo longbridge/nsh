@@ -760,7 +760,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   a digits field rejects, a text cut to its limit). An edit that no write answers stays as typed, so an app may take it
   later or never. A write that changes nothing runs no effect, so the graph keeps the bindings the user has typed over
   (`Graph::edited`, `nsh-core/src/reactive.rs`; almost always none), and only those are looked at: by a write that
-  changes nothing, and by a binding that ran and gave the same text. The hosts then send `Prop::Value` again
+  changes nothing, and by a binding that ran and gave the same text. A signal that holds an object counts as a whole.
+  In a spread, the text has an effect of its own, as when it is written as an attribute, so a write for another prop
+  is not one for the text; each run of the spread makes that effect again, and an edit goes over to the new one
+  (`Graph::rebound`). A function that reads the signals of all its props when it is called (`() => ({ value: code(),
+  placeholder: hint() })`, spread or merged) is left out (`shared_reads`): which prop a write is for cannot be told, and
+  a rejected letter that stays is better than lost text. The hosts then send `Prop::Value` again
   (`Host::take_ops` in `nsh-js` and on the web, `Core::drain_views` for Rust views), so the edit count, the
   composition and the caret are handled as for any `value`. When JS gives the text to a Rust component as a prop, the
   core tells JS that the component's input was edited (`JsEvent::Typed`, only for a component with both props and a

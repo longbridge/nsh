@@ -397,11 +397,7 @@ impl Runtime {
     pub(crate) fn edited(&self, value: Node, input: crate::NodeId) {
         let _entered = self.enter();
         let Handle { id, generation } = value.0;
-        let binding = r::TextBinding {
-            id,
-            generation,
-            whole: false,
-        };
+        let binding = r::TextBinding { id, generation };
         graph().edited(input, &[binding]);
     }
 

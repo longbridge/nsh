@@ -1680,6 +1680,12 @@ pub(crate) fn untracked_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R 
     r::untracked(Js::new(cx), f)
 }
 
+/// Runs `f`, a function that gives several props, for one of them
+/// ([`r::shared_reads`]).
+pub(crate) fn shared_reads_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
+    r::shared_reads(Js::new(cx), f)
+}
+
 /// Runs `f` in a new root owner, under the current one (context passes
 /// through it); returns the root and `f`'s result. The root is disposed
 /// with [`dispose_owner`].

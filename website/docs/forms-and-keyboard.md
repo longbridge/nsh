@@ -124,6 +124,10 @@ Because you control the value, you can transform what the user types: `.on_chang
 
 Writing the signal brings the input back to it, even when the signal already held that value: a letter typed into the digits field goes. While nothing writes the signal, the input keeps what the user typed, so you can take an edit later (after a debounce or a check) or leave it.
 
+This goes for every signal `value` reads, and a signal that holds an object counts as a whole: with `value={form().name}`, writing another field (`form.set({ ...form(), dirty: true })`) brings the input back to `form().name` too. Give an input whose edits you take later a signal of its own, or write the edit in the same handler.
+
+When a function gives the input its props, as in `<Input {...register("name")} />`, let it give `value` as a getter: `{ get value() { return name(); }, ... }`. In a function that reads all its signals when it is called (`{ value: name(), ... }`), NSH cannot tell which prop a write is for, and a letter you reject stays in the input.
+
 ### Input methods
 
 Chinese, Japanese and Korean input methods compose text before committing it: pinyin turns into 腾 once a character is chosen. `onCompositionChange` (Rust `.on_composition_change(..)`) reports the composition as it goes, `{ composing: true, text: "teng" }` while the user types and `{ composing: false, text: "" }` when it ends; the committed text reaches `onChange` before the end. On iOS, Android, macOS and the web, `onChange` also reports the text being composed, as those systems keep it in the input; on Windows, Linux and GPUI it reports the committed text. A controlled input keeps the composition going whatever the app does with the value: a `value` set while the user composes is shown once the composition ends, so an input that uppercases or filters its text takes pinyin as typed.

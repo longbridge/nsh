@@ -3489,6 +3489,7 @@
 		};
 		const batch = (fn) => call(107, fn);
 		const untracked = (fn) => call(108, fn);
+		const sharedReads = (fn) => call(115, fn);
 		const root = (fn) => call(105, (handle) => fn(() => {
 			if (handle && live()) call(106, handle);
 		}));
@@ -3629,6 +3630,7 @@
 			Loading
 		};
 		Object.defineProperty(api, "holdLoading", { value: holdLoading });
+		Object.defineProperty(api, "sharedReads", { value: sharedReads });
 		Object.defineProperty(api, "listen", { value: listen });
 		return api;
 	}
@@ -4178,13 +4180,12 @@
 				]));
 			});
 		};
-		const given = (source) => {
-			const value = typeof source === "function" ? source() : source;
-			return typeof value === "object" && value !== null ? value : void 0;
-		};
+		const object = (value) => typeof value === "object" && value !== null ? value : void 0;
+		const given = (source) => object(typeof source === "function" ? source() : source);
+		const givenOne = (source) => object(typeof source === "function" ? reactive.sharedReads(source) : source);
 		const sourceOf = (sources, name) => {
 			for (let i = sources.length - 1; i >= 0; i--) {
-				const source = given(sources[i]);
+				const source = givenOne(sources[i]);
 				if (source !== void 0 && name in source) return source;
 			}
 		};
@@ -4193,7 +4194,7 @@
 			const props = new Proxy(assigned, {
 				get: (_, name) => sourceOf(sources, name)?.[name],
 				has: (_, name) => sourceOf(sources, name) !== void 0,
-				ownKeys: () => [...new Set(sources.flatMap((source) => Reflect.ownKeys(given(source) ?? {})))],
+				ownKeys: () => [...new Set(sources.flatMap((source) => Reflect.ownKeys(givenOne(source) ?? {})))],
 				getOwnPropertyDescriptor(_, name) {
 					const source = sourceOf(sources, name);
 					const property = source && Object.getOwnPropertyDescriptor(source, name);
@@ -4213,19 +4214,16 @@
 			return props;
 		};
 		const spread = (node, source, skip = {}) => {
-			if (inputs.has(node) && typeof source !== "function" && !Object.hasOwn(skip, "value") && reactive.untracked(() => Object.hasOwn(given(source) ?? {}, "value"))) {
-				bindProp(node, "value", () => source.value);
-				skip = {
-					...skip,
-					value: 1
-				};
-			}
 			let keys = [];
 			reactive.renderEffect(() => {
 				const props = given(source) ?? {};
 				const next = Object.keys(props).filter((key) => !Object.hasOwn(skip, key));
 				for (const key of keys) if (!next.includes(key)) prop(node, key, void 0);
-				for (const key of next) if (key !== "children") prop(node, key, props[key], true);
+				for (const key of next) {
+					if (key === "children") continue;
+					if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
+					else prop(node, key, props[key]);
+				}
 				keys = next;
 			});
 		};

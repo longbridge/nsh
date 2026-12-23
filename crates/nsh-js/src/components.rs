@@ -596,7 +596,7 @@ fn typed(cx: *mut JsContext, host: nsh_core::NodeId) -> Result<(), JsValue> {
         }
         let read = dom::prop_reader(cx, props.1, key.name);
         let effect = reactive::with_owner(cx, owner, || reactive::render_effect_node(cx, read));
-        let binding = dom::text_binding(cx, effect, false);
+        let binding = dom::text_binding(cx, effect);
         if let Some(h) = c.handled.borrow_mut().get_mut(&host) {
             h.followed.push((at, binding));
         }

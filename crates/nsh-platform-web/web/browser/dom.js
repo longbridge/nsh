@@ -96,8 +96,8 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (typeof name === "string") throw new TypeError(`ref={${name}}: binding cannot be assigned and is neither a signal nor a function`);
     return false;
   };
-  // `bound`: the running effect sets it, and sets it again when what it
-  // reads changes.
+  // `bound`: the running effect sets it alone, and sets it again when what
+  // it reads changes.
   const prop = (node, name, value, bound = false) => {
     if (name === "children") return;
     // A write of a name a platform prop set: the platform prop sets it
@@ -254,14 +254,14 @@ export function createDom(invoke, values, reactive, live, wake) {
   // The object a spread's source gives: itself, or what a function (a spread
   // that changes, `{...props()}`) returns. What is no object (`{...undefined}`,
   // `{...(on && props)}`) gives none.
-  const given = source => {
-    const value = typeof source === "function" ? source() : source;
-    return typeof value === "object" && value !== null ? value : undefined;
-  };
+  const object = value => typeof value === "object" && value !== null ? value : undefined;
+  const given = source => object(typeof source === "function" ? source() : source);
+  // The same for merged props, which call a function for each prop that is read.
+  const givenOne = source => object(typeof source === "function" ? reactive.sharedReads(source) : source);
   // The source whose `name` the merged props have: the last that has one.
   const sourceOf = (sources, name) => {
     for (let i = sources.length - 1; i >= 0; i--) {
-      const source = given(sources[i]);
+      const source = givenOne(sources[i]);
       if (source !== undefined && name in source) return source;
     }
   };
@@ -276,7 +276,7 @@ export function createDom(invoke, values, reactive, live, wake) {
       // `"children" in props` (components with a children slot) asks the
       // sources, not the target.
       has: (_, name) => sourceOf(sources, name) !== undefined,
-      ownKeys: () => [...new Set(sources.flatMap(source => Reflect.ownKeys(given(source) ?? {})))],
+      ownKeys: () => [...new Set(sources.flatMap(source => Reflect.ownKeys(givenOne(source) ?? {})))],
       getOwnPropertyDescriptor(_, name) {
         const source = sourceOf(sources, name);
         const property = source && Object.getOwnPropertyDescriptor(source, name);
@@ -299,19 +299,19 @@ export function createDom(invoke, values, reactive, live, wake) {
   // passes them), which win over it: they are left out, or a run after theirs
   // would set the spread's values over them.
   const spread = (node, source, skip = {}) => {
-    // An input's text is followed by itself: set with the other props, it
-    // would go over what the user types whenever one of them changed.
-    if (inputs.has(node) && typeof source !== "function" && !Object.hasOwn(skip, "value") && reactive.untracked(() => Object.hasOwn(given(source) ?? {}, "value"))) {
-      bindProp(node, "value", () => source.value);
-      skip = { ...skip, value: 1 };
-    }
     let keys = [];
     reactive.renderEffect(() => {
       const props = given(source) ?? {};
       const next = Object.keys(props).filter(key => !Object.hasOwn(skip, key));
       for (const key of keys) if (!next.includes(key)) prop(node, key, undefined);
-      // `children` builds the content, which the element's own children render.
-      for (const key of next) if (key !== "children") prop(node, key, props[key], true);
+      for (const key of next) {
+        // `children` builds the content, which the element's own children render.
+        if (key === "children") continue;
+        // An input's text is followed by itself: set with the other props, it
+        // would go over what the user types whenever one of them changed.
+        if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
+        else prop(node, key, props[key]);
+      }
       keys = next;
     });
   };

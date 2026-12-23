@@ -102,7 +102,7 @@ test("platform props skip unchanged keys unless a base prop wrote over them", ()
 function propsRuntime(invoke = () => { throw new Error("unexpected native operation"); }) {
   const values = { nodeIds: new WeakMap(), nodes: new Map(), signals: new Map(), memos: new Map() };
   const runs = [];
-  const reactive = { getOwner: () => null, untracked: run => run(), renderEffect: run => { runs.push(run); run(); } };
+  const reactive = { getOwner: () => null, untracked: run => run(), sharedReads: run => run(), renderEffect: run => { runs.push(run); run(); } };
   const { rt } = createDom(invoke, values, reactive, () => true, () => {});
   return { rt, node: values.makeNode(2), runs };
 }

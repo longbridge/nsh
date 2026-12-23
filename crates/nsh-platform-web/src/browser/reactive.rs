@@ -224,16 +224,19 @@ impl Runtime {
     pub(super) fn dispose(&self, owner: u32) {
         r::dispose_owner(self.host(), owner);
     }
-    /// The running effect, as what gives a text: its runs return it, or,
-    /// with `whole`, do not.
-    pub(super) fn text_binding(&self, whole: bool) -> TextBinding {
+    /// The running effect, as what gives a text.
+    pub(super) fn text_binding(&self) -> TextBinding {
         let graph = unsafe { self.host().graph() };
         let id = graph.owner();
         TextBinding {
             id,
             generation: graph.generation(id),
-            whole,
         }
+    }
+    /// `binding` gives node `id` the text it had, maybe from one that went
+    /// ([`r::Graph::rebound`]).
+    pub(super) fn rebound(&self, id: NodeId, binding: TextBinding) {
+        unsafe { self.host().graph() }.rebound(id, binding, true);
     }
     /// The user typed over the texts `bindings` give node `id`
     /// ([`r::Graph::edited`]); with none, it shows what it was given.
@@ -405,6 +408,10 @@ impl Runtime {
                     held.free(h);
                 }
                 Ok(Value(0))
+            }
+            115 => {
+                let func = args.index(0)?;
+                r::shared_reads(h, || func.call0())
             }
             _ => Err(PropError("unknown reactive operation".into())),
         };

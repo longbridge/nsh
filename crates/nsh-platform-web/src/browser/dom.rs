@@ -585,24 +585,38 @@ impl Dom {
         drop(detached);
     }
     /// The running effect gives input `id` (at `slot`) its `text`, or, with
-    /// none, what gave it one no longer does.
-    fn keep_text(&self, slot: usize, id: NodeId, text: Option<&String>) {
+    /// none, what gave it one no longer does. Whether the input is to be sent
+    /// it: one that has that text already keeps what the user typed over it,
+    /// unless this run answers that ([`Self::rewrite_texts`]). In a spread the
+    /// effect is a new one on each run.
+    fn keep_text(&self, slot: usize, id: NodeId, text: Option<&String>) -> bool {
         let Some(reactive) = self.bindings.reactive.borrow().upgrade() else {
-            return;
+            return true;
         };
+        let mut nodes = self.nodes.borrow_mut();
+        let Some(node) = nodes.get_mut(slot) else {
+            return true;
+        };
+        if let Some(Texts::Input {
+            text: last,
+            binding,
+        }) = node.texts.as_deref_mut()
+            && text.is_some_and(|text| *text == *last)
+        {
+            *binding = reactive.text_binding();
+            reactive.rebound(id, *binding);
+            return false;
+        }
         // The text goes to the input whatever was typed: nothing is left to
         // watch for.
         reactive.edited(id, &[]);
-        let texts = text.map(|text| {
+        node.texts = text.map(|text| {
             Box::new(Texts::Input {
                 text: text.clone(),
-                // Its runs return nothing: they set the text, each one.
-                binding: reactive.text_binding(true),
+                binding: reactive.text_binding(),
             })
         });
-        if let Some(node) = self.nodes.borrow_mut().get_mut(slot) {
-            node.texts = texts;
-        }
+        true
     }
     /// The running effect returns prop `name` of the Rust component on `id`
     /// (of spec `spec`).
@@ -610,7 +624,7 @@ impl Dom {
         let Some(reactive) = self.bindings.reactive.borrow().upgrade() else {
             return;
         };
-        let binding = reactive.text_binding(false);
+        let binding = reactive.text_binding();
         let mut nodes = self.nodes.borrow_mut();
         let Some(node) = Self::slot(id).and_then(|slot| nodes.get_mut(slot)) else {
             return;
@@ -833,15 +847,19 @@ impl Dom {
                 )?;
                 self.warnings.borrow_mut().merge(warnings);
                 if let Some(op) = decoded {
-                    if tag == Some(Tag::Input)
+                    let sent = if tag == Some(Tag::Input)
                         && let Op::SetProp {
                             prop: Prop::Value(text),
                             ..
                         } = &op
                     {
-                        self.keep_text(slot, id, args.index(3)?.truthy().then_some(text));
+                        self.keep_text(slot, id, args.index(3)?.truthy().then_some(text))
+                    } else {
+                        true
+                    };
+                    if sent {
+                        self.bindings.ops.borrow_mut().push(op);
                     }
-                    self.bindings.ops.borrow_mut().push(op);
                 }
                 Ok(Value(0))
             }

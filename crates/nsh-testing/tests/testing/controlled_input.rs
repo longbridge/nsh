@@ -110,3 +110,10 @@ fn an_input_follows_the_value_its_app_writes() {
 fn a_rust_components_input_follows_the_value_its_app_writes() {
     run("Fields.test.tsx", 4);
 }
+
+/// So does one that gets its text in the props a function gives, which a
+/// write for another of them leaves alone.
+#[test]
+fn an_input_follows_the_value_a_function_gives_among_its_props() {
+    run("Spreads.test.tsx", 4);
+}

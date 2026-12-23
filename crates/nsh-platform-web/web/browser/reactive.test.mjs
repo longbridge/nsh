@@ -1657,22 +1657,95 @@ test("an input the user typed into goes back to its value for a write that chang
 });
 
 test("an input's value in a spread goes back as its own does, and no other prop puts it back", { skip: !path }, async () => {
-  const { api, values, dom, edit, given, close } = await inputs();
+  const { api, values, dom, edit, given, hasPendingOps, close } = await inputs();
+  const { merge, spread } = dom.rt;
+  const sources = [
+    getters => getters(),
+    getters => getters,
+    getters => merge(getters, { maxLength: 9 }),
+    getters => api.split(merge(getters, { maxLength: 9 }), ["maxLength"])[1],
+    (_, code, hint) => merge(() => ({ get value() { return code(); } }), { get placeholder() { return hint(); } }),
+  ];
   try {
-    const code = api.signal("12"), hint = api.signal("Code");
-    const own = { get value() { return code(); }, get placeholder() { return hint(); } };
-    const spreads = [own, dom.rt.merge(() => ({ value: code() }), { get placeholder() { return hint(); } }), () => ({ value: code() })];
-    for (const [i, source] of spreads.entries()) {
+    for (const source of sources) {
+      const code = api.signal("12"), hint = api.signal("Code");
+      const getters = () => ({ get value() { return code(); }, get placeholder() { return hint(); } });
       const input = dom.rt.element("input");
-      dom.rt.spread(input, source, { onChange: 1 });
+      const dispose = api.root(dispose => { spread(input, source(getters, code, hint)); return dispose; });
       const id = values.nodeIds.get(input);
       assert.deepEqual(given(), ["12"]);
-      edit(id, "12a");
-      hint.set(`Code ${i}`);
-      assert.deepEqual(given(), [], "what the user typed stays");
-      code.set("12");
-      assert.deepEqual(given(), ["12"]);
+      const writes = [
+        [() => hint.set("a"), []],
+        [() => hint.set("a"), []],
+        [() => code.set("12"), ["12"]],
+        [() => { hint.set("b"); code.set("12"); }, ["12"]],
+        [() => api.batch(() => { hint.set("c"); code.set("12"); }), ["12"]],
+        [() => api.batch(() => { code.set("12"); hint.set("d"); }), ["12"]],
+        // Another text goes to it by itself, once.
+        [() => api.batch(() => { code.set("34"); hint.set("e"); }), ["34"]],
+        [() => code.set("12"), ["12"]],
+      ];
+      for (const [write, texts] of writes) {
+        edit(id, "12a");
+        assert.deepEqual(given(), [], "nothing was written");
+        write();
+        assert.deepEqual(given(), texts, `${source}, ${write}`);
+        assert.ok(!hasPendingOps());
+      }
+      dispose();
     }
+  } finally { close(); }
+});
+
+// Which of its props a write is for cannot be told.
+test("a function that reads all its props at once leaves an input what the user typed", { skip: !path }, async () => {
+  const { api, values, dom, modules, edit, typed, given, takeOps, close } = await inputs();
+  const { bindProp, merge, spread } = dom.rt;
+  const give = [
+    (input, read) => spread(input, read),
+    (input, read) => spread(input, merge(read, { maxLength: 9 })),
+    (input, read) => spread(input, api.split(merge(read, { maxLength: 9 }), ["maxLength"])[1]),
+    // A component's, which gives its input the one.
+    (input, read) => { const props = merge(read, { maxLength: 9 }); bindProp(input, "value", () => props.value); },
+    (input, read) => { const props = merge(read, { maxLength: 9 }), text = api.computed(() => props.value); bindProp(input, "value", () => text()); },
+  ];
+  try {
+    for (const props of give) {
+      const code = api.signal("12"), hint = api.signal("Code");
+      const input = dom.rt.element("input");
+      const dispose = api.root(dispose => { props(input, () => ({ value: code(), placeholder: hint() })); return dispose; });
+      const id = values.nodeIds.get(input);
+      assert.deepEqual(given(), ["12"]);
+      const writes = [
+        [() => hint.set("a"), []],
+        [() => hint.set("a"), []],
+        [() => code.set("12"), []],
+        [() => api.batch(() => { code.set("12"); hint.set("b"); }), []],
+        [() => code.set("34"), ["34"]],
+      ];
+      for (const [write, texts] of writes) {
+        edit(id, "12a");
+        write();
+        assert.deepEqual(given(), texts, `${props}, ${write}`);
+      }
+      dispose();
+    }
+    // So does one that gives a component written in Rust its props.
+    const { Field } = modules().exports.get("test/browser");
+    const code = api.signal("12"), length = api.signal(4);
+    const field = props => values.nodeIds.get(api.root(() => Field(merge(props, { onChange() {} }))));
+    const read = field(() => ({ value: code(), length: length() }));
+    const getters = field(() => ({ get value() { return code(); }, get length() { return length(); } }));
+    const again = () => takeOps().filter(([op]) => op === "prop").map(([, id, name]) => [id === read ? "read" : "getters", name]);
+    again();
+    typed(read);
+    typed(getters);
+    length.set(4);
+    assert.deepEqual(again(), [["getters", "length"]]);
+    length.set(5);
+    assert.deepEqual(again(), [["read", "length"], ["getters", "length"]]);
+    code.set("12");
+    assert.deepEqual(again(), [["getters", "value"]]);
   } finally { close(); }
 });
 

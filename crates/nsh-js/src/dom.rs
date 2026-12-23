@@ -1259,14 +1259,28 @@ pub(crate) fn spread_except(
     props: JsValue,
     skip: &[&str],
 ) -> Result<(), JsValue> {
-    if skip.is_empty() {
-        return bind_spread(cx, node, props, UNDEFINED);
+    let func = if skip.is_empty() {
+        let mut data = [node, props];
+        // SAFETY: the function keeps dups of `data`.
+        unsafe { qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr()) }
+    } else {
+        let skip = skip_set(cx, skip)?;
+        let mut data = [node, props, skip];
+        // SAFETY: the function keeps dups of `data`; ours is freed.
+        unsafe {
+            let func = qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 1, 3, data.as_mut_ptr());
+            qjs::JS_FreeValue(cx, skip);
+            func
+        }
+    };
+    let r = reactive::render_effect(cx, func);
+    unsafe { qjs::JS_FreeValue(cx, r) };
+    let r = reactive::finish_value(cx, UNDEFINED);
+    if unsafe { qjs::JS_IsException(r) } {
+        Err(r)
+    } else {
+        Ok(())
     }
-    let skip = skip_set(cx, skip)?;
-    let r = bind_spread(cx, node, props, skip);
-    // SAFETY: ours.
-    unsafe { qjs::JS_FreeValue(cx, skip) };
-    r
 }
 
 /// The keys `keys` as the own properties of a new object with no
@@ -2962,7 +2976,7 @@ unsafe extern "C" fn bind_prop(
     if let Some(input) = input_id(cx, data[0])
         && with_str(cx, data[1], |name| name == "value") == Some(true)
     {
-        keep_text(cx, input, text_binding(cx, effect, false));
+        keep_text(cx, input, text_binding(cx, effect), false);
     }
     reactive::finish_value(cx, UNDEFINED)
 }
@@ -2975,22 +2989,27 @@ fn input_id(cx: *mut JsContext, node: JsValue) -> Option<NodeId> {
     (!p.is_null() && unsafe { (*p).tag } == Some(Tag::Input)).then(|| unsafe { (*p).id })
 }
 
-/// Effect `effect` as what gives a text: its runs return the text, or, with
-/// `whole`, the object of props that has it ([`spread_run`]).
-pub(crate) fn text_binding(cx: *mut JsContext, effect: u32, whole: bool) -> TextBinding {
+/// Effect `effect` as what gives a text: its runs return the text.
+pub(crate) fn text_binding(cx: *mut JsContext, effect: u32) -> TextBinding {
     // SAFETY: a short borrow of the graph.
     let generation = unsafe { reactive::graph(cx) }.generation(effect);
     TextBinding {
         id: effect,
         generation,
-        whole,
     }
 }
 
-/// `binding` gives input `input` its `value`.
-fn keep_text(cx: *mut JsContext, input: NodeId, binding: TextBinding) {
+/// `binding` gives input `input` its `value`, in place of the one that went
+/// with a run of a spread, if any ([`spread_text`]); `same` when it gave the
+/// text that one gave.
+fn keep_text(cx: *mut JsContext, input: NodeId, binding: TextBinding, same: bool) {
+    // SAFETY: a short borrow of the graph.
+    let graph = unsafe { reactive::graph(cx) };
     let mut texts = dom(cx).texts.borrow_mut();
-    texts.entry(input).or_default().push(binding);
+    let bindings = texts.entry(input).or_default();
+    bindings.retain(|binding| graph.is_bound(*binding));
+    bindings.push(binding);
+    graph.rebound(input, binding, same);
 }
 
 /// The user typed into input `id`: from here on, its own handler first, a
@@ -3032,15 +3051,8 @@ pub(crate) fn rewrite_texts(cx: *mut JsContext) -> Result<bool, JsValue> {
             let set = if (*p).tag != Some(Tag::Input) {
                 // The host of a Rust component, which has it as a prop.
                 crate::components::rewrite_prop(cx, id, node, binding.id, value)
-            } else if !binding.whole {
-                set_prop(cx, node, "value", value, UNDEFINED)
-            } else if has_own(cx, value, c"value").unwrap_or(false) {
-                let text = qjs::JS_GetPropertyStr(cx, value, c"value".as_ptr());
-                let set = set_prop(cx, node, "value", text, UNDEFINED);
-                qjs::JS_FreeValue(cx, text);
-                set
             } else {
-                Ok(())
+                set_prop(cx, node, "value", value, UNDEFINED)
             };
             qjs::JS_FreeValue(cx, value);
             qjs::JS_FreeValue(cx, node);
@@ -3050,25 +3062,6 @@ pub(crate) fn rewrite_texts(cx: *mut JsContext) -> Result<bool, JsValue> {
     }
     // SAFETY: as above.
     result.map(|()| unsafe { reactive::graph(cx) }.has_edits())
-}
-
-/// Whether `object` (borrowed; `false` for other values) has a property
-/// `key` of its own. A Proxy answers with its traps, which can throw.
-fn has_own(cx: *mut JsContext, object: JsValue, key: &CStr) -> Result<bool, JsValue> {
-    // SAFETY: a live value; the atom is freed.
-    unsafe {
-        if !qjs::JS_IsObject(object) {
-            return Ok(false);
-        }
-        let atom = qjs::JS_NewAtom(cx, key.as_ptr());
-        let has = qjs::JS_GetOwnProperty(cx, ptr::null_mut(), object, atom);
-        qjs::JS_FreeAtom(cx, atom);
-        if has < 0 {
-            Err(qjs::JS_EXCEPTION)
-        } else {
-            Ok(has > 0)
-        }
-    }
 }
 
 /// A run of a bound prop: `prev` in, the new value out (kept by the graph).
@@ -3120,74 +3113,20 @@ unsafe extern "C" fn spread(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let (node, props, skip) = (arg(argc, argv, 0), arg(argc, argv, 1), arg(argc, argv, 2));
-    bind_spread(cx, node, props, skip)
-        .err()
-        .unwrap_or(UNDEFINED)
-}
-
-/// Follows `props` (an object, or a function returning one) on `node`, but
-/// the keys `skip` has (not an object: none); all borrowed.
-fn bind_spread(
-    cx: *mut JsContext,
-    node: JsValue,
-    props: JsValue,
-    skip: JsValue,
-) -> Result<(), JsValue> {
-    let mut data = [node, props, skip];
-    let mut whole = None;
-    let mut left_out = UNDEFINED;
-    if let Some(input) = input_id(cx, node)
-        && !has_own(cx, skip, c"value")?
-    {
-        // SAFETY: inline checks of a live value.
-        let (called, proxy) = unsafe { (qjs::JS_IsFunction(cx, props), qjs::JS_IsProxy(props)) };
-        // A Proxy's traps may read signals, which the spread follows, not
-        // what makes the element.
-        if !called && reactive::untracked_with(cx, || has_own(cx, props, c"value"))? {
-            // An input's text is followed by itself: the input goes back to
-            // it when what it reads is written ([`edited`]), which what the
-            // other props read has no part in.
-            let get = prop_reader(cx, props, "value");
-            let bound = bind_prop_with(cx, node, "value", get);
-            // SAFETY: ours.
-            unsafe { qjs::JS_FreeValue(cx, get) };
-            bound?;
-            let value = skip_set(cx, &["value"])?;
-            left_out = merge_values(cx, &mut [skip, value]);
-            // SAFETY: ours; an inline check.
-            unsafe { qjs::JS_FreeValue(cx, value) };
-            if unsafe { qjs::JS_IsException(left_out) } {
-                return Err(left_out);
-            }
-            data[2] = left_out;
-        } else if called || proxy {
-            // What a function or a Proxy gives may have a text on some run.
-            whole = Some(input);
-        }
-    }
-    // SAFETY: the function keeps dups of `data`, ours is freed;
-    // [`spread_run`] reads the third value only with magic 1.
+    let skip = arg(argc, argv, 2);
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), skip];
+    // SAFETY: the function keeps dups of `data`; [`spread_run`] reads the
+    // third value only with magic 1.
     let func = unsafe {
-        let func = if qjs::JS_IsObject(data[2]) {
+        if qjs::JS_IsObject(skip) {
             qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 1, 3, data.as_mut_ptr())
         } else {
             qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr())
-        };
-        qjs::JS_FreeValue(cx, left_out);
-        func
+        }
     };
-    let effect = reactive::render_effect_node(cx, func);
-    if let Some(input) = whole {
-        keep_text(cx, input, text_binding(cx, effect, true));
-    }
-    let r = reactive::finish_value(cx, UNDEFINED);
-    // SAFETY: an inline check.
-    if unsafe { qjs::JS_IsException(r) } {
-        Err(r)
-    } else {
-        Ok(())
-    }
+    let r = reactive::render_effect(cx, func);
+    unsafe { qjs::JS_FreeValue(cx, r) };
+    reactive::finish_value(cx, UNDEFINED)
 }
 
 /// A run of a spread: the previous values (an object) in, the new ones
@@ -3275,6 +3214,7 @@ unsafe fn spread_props(
         // would build it once more on every run, and make this effect track
         // it).
         let children = qjs::JS_NewAtom(cx, c"children".as_ptr());
+        let input = input_id(cx, node).map(|id| (id, qjs::JS_NewAtom(cx, c"value".as_ptr())));
         let mut failed = None;
         for i in 0..len as usize {
             let atom = (*tab.add(i)).atom;
@@ -3286,6 +3226,15 @@ unsafe fn spread_props(
             if let Some(skip) = skip
                 && qjs::JS_GetOwnProperty(cx, ptr::null_mut(), skip, atom) > 0
             {
+                continue;
+            }
+            if let Some((input, value)) = input
+                && atom == value
+            {
+                if let Err(e) = spread_text(cx, node, input, props, prev, next) {
+                    failed = Some(e);
+                    break;
+                }
                 continue;
             }
             let v = qjs::JS_GetProperty(cx, props, atom);
@@ -3332,6 +3281,9 @@ unsafe fn spread_props(
             }
         }
         qjs::JS_FreeAtom(cx, children);
+        if let Some((_, value)) = input {
+            qjs::JS_FreeAtom(cx, value);
+        }
         qjs::JS_FreePropertyEnum(cx, tab, len);
         // What a function or a Proxy gives can lose keys between runs (an
         // object's keys stay): those it no longer has are unset.
@@ -3347,6 +3299,93 @@ unsafe fn spread_props(
                 e
             }
             None => next,
+        }
+    }
+}
+
+/// The `value` of `props` (borrowed), the text of input `input` (`node`), for
+/// a run of a spread that had `prev`'s values (an object of ours, or nothing)
+/// and gives `next`'s (ours). An effect of its own follows it, as it follows
+/// one written as an attribute: what the other props read has no part in the
+/// text, which goes over what the user types when what it reads is written
+/// ([`edited`]). The effect goes with the run, so the text it gave last is
+/// kept in `next`, for the next run to compare.
+///
+/// # Safety
+///
+/// Live values.
+unsafe fn spread_text(
+    cx: *mut JsContext,
+    node: JsValue,
+    input: NodeId,
+    props: JsValue,
+    prev: JsValue,
+    next: JsValue,
+) -> Result<(), JsValue> {
+    // SAFETY: per the contract; `prev` and `next` hold plain values, so
+    // reading them cannot throw; what is read is freed or taken, and the
+    // function keeps dups of `data`.
+    unsafe {
+        let last = if qjs::JS_IsObject(prev) {
+            qjs::JS_GetPropertyStr(cx, prev, c"value".as_ptr())
+        } else {
+            UNDEFINED
+        };
+        if qjs::JS_SetPropertyStr(cx, next, c"value".as_ptr(), qjs::JS_DupValue(cx, last)) < 0 {
+            qjs::JS_FreeValue(cx, last);
+            return Err(qjs::JS_EXCEPTION);
+        }
+        let mut data = [node, props, next];
+        let func = qjs::JS_NewCFunctionData(cx, Some(spread_text_run), 1, 0, 3, data.as_mut_ptr());
+        let effect = reactive::render_effect_node(cx, func);
+        let text = qjs::JS_GetPropertyStr(cx, next, c"value".as_ptr());
+        let same = qjs::JS_IsStrictEqual(cx, last, text);
+        qjs::JS_FreeValue(cx, text);
+        qjs::JS_FreeValue(cx, last);
+        keep_text(cx, input, text_binding(cx, effect), same);
+        Ok(())
+    }
+}
+
+/// A run of [`spread_text`]'s effect: the text out (kept by the graph).
+unsafe extern "C" fn spread_text_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: three data values (`spread_text`); every value got is freed or
+    // taken.
+    unsafe {
+        let (node, props, next) = (*data, *data.add(1), *data.add(2));
+        let text = qjs::JS_GetPropertyStr(cx, props, c"value".as_ptr());
+        if qjs::JS_IsException(text) {
+            return text;
+        }
+        let last = qjs::JS_GetPropertyStr(cx, next, c"value".as_ptr());
+        let set = if qjs::JS_IsStrictEqual(cx, last, text) {
+            Ok(())
+        } else {
+            set_prop(cx, node, "value", text, last)
+        };
+        qjs::JS_FreeValue(cx, last);
+        let kept = set.and_then(|()| {
+            let kept =
+                qjs::JS_SetPropertyStr(cx, next, c"value".as_ptr(), qjs::JS_DupValue(cx, text));
+            if kept < 0 {
+                Err(qjs::JS_EXCEPTION)
+            } else {
+                Ok(())
+            }
+        });
+        match kept {
+            Ok(()) => text,
+            Err(e) => {
+                qjs::JS_FreeValue(cx, text);
+                e
+            }
         }
     }
 }
@@ -4501,9 +4540,9 @@ fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
     let make = match state.merge_live.get() {
         Some(made) => made,
         None => {
-            const SOURCE: &str = "(...sources) => {\n\
+            const SOURCE: &str = "(call) => (...sources) => {\n\
                 const own = Object.prototype.propertyIsEnumerable;\n\
-                const read = (source) => { const value = typeof source === \"function\" ? source() : source; return value !== null && typeof value === \"object\" ? value : undefined; };\n\
+                const read = (source) => { const value = typeof source === \"function\" ? call(source) : source; return value !== null && typeof value === \"object\" ? value : undefined; };\n\
                 const find = (key) => { for (let i = sources.length - 1; i >= 0; i--) { const value = read(sources[i]); if (value !== undefined && own.call(value, key)) return value; } };\n\
                 const get = (key) => { const value = find(key); return value === undefined ? undefined : value[key]; };\n\
                 return new Proxy(Object.create(null), {\n\
@@ -4527,6 +4566,18 @@ fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
             if unsafe { qjs::JS_IsException(f) } {
                 return f;
             }
+            let mut call = [reactive::new_function(cx, c"", call_source, 1)];
+            // SAFETY: a borrowed argument; both functions are ours.
+            let f = unsafe {
+                let make = qjs::JS_Call(cx, f, UNDEFINED, 1, call.as_mut_ptr());
+                qjs::JS_FreeValue(cx, call[0]);
+                qjs::JS_FreeValue(cx, f);
+                make
+            };
+            // SAFETY: an inline tag check.
+            if unsafe { qjs::JS_IsException(f) } {
+                return f;
+            }
             state.merge_live.set(Some(f));
             f
         }
@@ -4534,6 +4585,21 @@ fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
     // SAFETY: borrowed arguments, passed on as they are; the result is
     // owned.
     unsafe { qjs::JS_Call(cx, make, UNDEFINED, argc, argv) }
+}
+
+/// `source()`, the object of props a source of [`merge_live`]'s gives, for
+/// the one that is read.
+unsafe extern "C" fn call_source(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let source = arg(argc, argv, 0);
+    // SAFETY: a borrowed function, called with nothing.
+    reactive::shared_reads_with(cx, || unsafe {
+        qjs::JS_Call(cx, source, UNDEFINED, 0, ptr::null_mut())
+    })
 }
 
 /// Defines `source`'s own property `atom` on `target` as it is: a getter
@@ -9079,62 +9145,107 @@ mod tests {
         assert_eq!(values(&host), ["12"]);
     }
 
+    /// An input (node 2) that `props`, an expression, are spread on, which
+    /// read the signals `code` ("12") and `hint`.
+    fn spread_input(props: &str) -> Host {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"
+            import {{ batch, signal, split }} from "nsh";
+            import {{ element, merge, spread }} from "nsh:rt";
+            globalThis.batch = batch;
+            globalThis.code = signal("12");
+            globalThis.hint = signal("Code");
+            const getters = () => ({{
+                get value() {{ return code(); }},
+                get placeholder() {{ return hint(); }},
+            }});
+            const read = () => ({{ value: code(), placeholder: hint() }});
+            spread(element("input"), {props});
+            "#
+        ))
+        .unwrap();
+        assert_eq!(values(&host), ["12"], "{props}");
+        host
+    }
+
     /// However an input's `value` comes among other props (an object's
-    /// getter, a function's result, a `merge` that reads through one), a
-    /// write of what it reads gives it to the input again.
+    /// getter, one a function gives, a `merge` or a `split` that reads
+    /// through either), a write of what it reads gives it to the input the
+    /// user typed into again, and a write of what another prop reads does
+    /// not.
     #[test]
     fn an_edited_input_is_given_the_value_of_its_spread() {
         for props in [
-            "{ get value() { return code(); }, get placeholder() { return hint(); } }",
-            "() => ({ value: code(), placeholder: hint() })",
-            "merge(() => ({ value: code() }), { get placeholder() { return hint(); } })",
+            "getters()",
+            "getters",
+            "merge(getters, { maxLength: 9 })",
+            "split(merge(getters, { maxLength: 9 }), ['maxLength'])[1]",
+            "merge(() => ({ get value() { return code(); } }), { get placeholder() { return hint(); } })",
         ] {
-            let host = Host::new().unwrap();
-            host.eval_source(&format!(
-                r#"
-                import {{ signal }} from "nsh";
-                import {{ element, merge, prop, spread }} from "nsh:rt";
-                globalThis.code = signal("12");
-                globalThis.hint = signal("Code");
-                const input = element("input");
-                spread(input, {props}, {{ onChange: 1 }});
-                prop(input, "onChange", () => code.set("12"));
-                "#
-            ))
-            .unwrap();
-            assert_eq!(values(&host), ["12"], "{props}");
-            edit(&host, "12a", 1);
-            assert_eq!(values(&host), ["12"], "{props}");
+            let host = spread_input(props);
+            for (count, (script, given)) in [
+                ("hint.set('a')", None),
+                ("hint.set('a')", None),
+                ("code.set('12')", Some("12")),
+                ("hint.set('b'); code.set('12')", Some("12")),
+                (
+                    "batch(() => { hint.set('c'); code.set('12'); })",
+                    Some("12"),
+                ),
+                (
+                    "batch(() => { code.set('12'); hint.set('d'); })",
+                    Some("12"),
+                ),
+                // Another text goes to it by itself, once.
+                (
+                    "batch(() => { code.set('34'); hint.set('e'); })",
+                    Some("34"),
+                ),
+                ("code.set('12')", Some("12")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                edit(&host, "12a", count as u32);
+                assert!(values(&host).is_empty(), "nothing was written");
+                host.eval_script("write.js", script).unwrap();
+                assert_eq!(values(&host), Vec::from_iter(given), "{props}, {script}");
+                assert!(!host.has_pending_ops(), "{props}, {script}");
+            }
+            // A spread that runs again leaves nothing of the runs before.
+            host.with_raw(|cx| {
+                assert_eq!(super::dom(cx).texts.borrow()[&2].len(), 1, "{props}");
+            });
         }
     }
 
-    /// A prop beside an input's `value` changes: the user's text is not the
-    /// `value`'s business until what that reads is written.
+    /// A function that reads all the props it gives when it is called: which
+    /// of them a write is for cannot be told, and what the user typed stays
+    /// until the text is another one.
     #[test]
-    fn a_prop_beside_an_edited_inputs_value_does_not_give_it_back() {
-        let host = Host::new().unwrap();
-        host.eval_source(
-            r#"
-            import { signal } from "nsh";
-            import { element, spread } from "nsh:rt";
-            globalThis.note = signal("");
-            globalThis.hint = signal("Note");
-            spread(element("input"), {
-                get value() { return note(); },
-                get placeholder() { return hint(); },
-            });
-            "#,
-        )
-        .unwrap();
-        assert_eq!(values(&host), [""]);
-        edit(&host, "ab", 1);
-        for hint in ["Notes", "Notes"] {
-            host.eval_script("hint.js", &format!("hint.set({hint:?})"))
-                .unwrap();
-            assert!(values(&host).is_empty());
+    fn a_function_that_reads_its_props_at_once_does_not_give_an_input_its_value_back() {
+        for props in [
+            "read",
+            "merge(read, { maxLength: 9 })",
+            "split(merge(read, { maxLength: 9 }), ['maxLength'])[1]",
+        ] {
+            let host = spread_input(props);
+            for (count, (script, given)) in [
+                ("hint.set('a')", None),
+                ("hint.set('a')", None),
+                ("code.set('12')", None),
+                ("batch(() => { code.set('12'); hint.set('b'); })", None),
+                ("code.set('34')", Some("34")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                edit(&host, "12a", count as u32);
+                host.eval_script("write.js", script).unwrap();
+                assert_eq!(values(&host), Vec::from_iter(given), "{props}, {script}");
+            }
         }
-        host.eval_script("note.js", "note.set('')").unwrap();
-        assert_eq!(values(&host), [""]);
     }
 
     /// A text field written in Rust.

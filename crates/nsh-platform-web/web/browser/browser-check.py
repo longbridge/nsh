@@ -216,7 +216,7 @@ control({role:'adjustable',accessibilityLabel:'Volume',accessibilityValue:{min:0
 return root;});
 ''')
         (root / "inputs.js").write_text('''import {mount,signal} from 'nsh';
-import {element,prop,bindProp,append,insert} from 'nsh:rt';
+import {element,prop,bindProp,append,insert,spread} from 'nsh:rt';
 import {Command} from 'nsh/base';
 mount(()=>{const root=element('view'),label=element('text'),heard=signal(0);
 prop(label,'testID','heard');insert(label,()=>String(heard()));append(root,label);
@@ -226,6 +226,11 @@ prop(input,'onChange',e=>{heard.update(n=>n+1);change(value,e.value);});append(r
 field('digits','',(value,typed)=>value.set(typed.replace(/[^0-9]/g,'')));
 field('short','',(value,typed)=>value.set(typed.slice(0,3)));
 const later=field('later','ok',()=>{});window.answer=()=>later.set('ok');
+const register=(name,change)=>{const value=signal(''),input=element('input');
+spread(input,()=>({testID:name,style:{width:200,height:30},get value(){return value();},get placeholder(){return 'edits: '+heard();},
+onChange:e=>{heard.update(n=>n+1);change(value,e.value);}}));append(root,input);};
+register('code',(value,typed)=>value.set(typed.replace(/[^0-9]/g,'')));
+register('draft',()=>{});
 const query=signal('');
 append(root,Command({testID:'search',items:[],searchStyle:{width:200,height:30},get query(){return query();},
 onQueryChange:e=>{heard.update(n=>n+1);query.set(e.query.replace(/[^0-9]/g,''));}}));
@@ -573,7 +578,8 @@ async def check_value_descriptions(page):
 async def check_rejected_typing(page):
     """An input goes back to the value the app writes, the one it held too: with the edit its handler writes it for,
     an input method's once it is done composing, and whenever the app writes it for one the handler left. So does the
-    input in a component written in Rust (`search`: a `Command`'s), whose text the app gives as a prop."""
+    input in a component written in Rust (`search`: a `Command`'s), whose text the app gives as a prop, and one with the
+    props a function gives (`code`), which keeps what the user types while only its other props change (`draft`)."""
     await page.evaluate("errors.length=0; player.options.onError=e=>errors.push(e); player.runModule('./inputs.js')")
     field = lambda name: page.locator(f"[data-testid={name}] input")
     await field("later").wait_for()
@@ -588,7 +594,8 @@ async def check_rejected_typing(page):
         heard = await page.evaluate(label)
         return await field(name).input_value()
 
-    for name, keys in [("digits", "12a3"), ("short", "abcd"), ("search", "12a3"), ("later", "x")]:
+    typing = {"digits": "12a3", "short": "abcd", "search": "12a3", "code": "12a3", "draft": "abc", "later": "x"}
+    for name, keys in typing.items():
         await field(name).click()
         seen[name] = []
         for key in keys:
@@ -614,6 +621,8 @@ async def check_rejected_typing(page):
         "digits": ["1", "12", "12", "123"],
         "short": ["a", "ab", "abc", "abc"],
         "search": ["1", "12", "12", "123"],
+        "code": ["1", "12", "12", "123"],
+        "draft": ["a", "ab", "abc"],
         "later": ["okx"],
         "composing": ["123n", "123ni"],
         "composed": "123",
