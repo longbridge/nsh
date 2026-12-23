@@ -2101,6 +2101,10 @@ where
                     let inner = self.images_in(child);
                     let nests = c.reads_parent.width && c.context.is_none() && inner.natural();
                     images = images.with(if nests { inner.nested() } else { inner });
+                    // A box that takes a percentage of the height gives it to
+                    // the image in it, and has its width from there.
+                    let from_height = inner.natural() && c.reads_parent.height;
+                    images = images.with(Images::new(false, from_height));
                 }
             }
             images

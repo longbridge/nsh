@@ -1882,6 +1882,49 @@ fn a_box_of_known_height_is_as_wide_as_its_image_there() {
             "an image {image:?} in {hug:?} in {outer:?}, beside another: {beside}"
         );
     }
+
+    // So is a box between them that takes a percentage of the height, which
+    // leaves the rest of the row to the view next to them.
+    let mut c = core();
+    let fixed = [
+        ("width", number(300.0)),
+        ("height", number(200.0)),
+        ("flexDirection", text("row")),
+    ];
+    let between = [("height", text("100%")), ("flexDirection", text("row"))];
+    let mut ops = Vec::new();
+    for (id, parent, tag, style) in [
+        (2, ROOT_ID, Tag::View, &fixed[..]),
+        (3, 2, Tag::View, &[height]),
+        (4, 3, Tag::View, &between),
+        (5, 4, Tag::Image, &[]),
+        (6, 2, Tag::View, &[("flexGrow", number(1.0)), height]),
+    ] {
+        ops.extend([Op::Create { id, tag }, style_op(id, style)]);
+        if tag == Tag::Image {
+            ops.push(Op::SetProp {
+                id,
+                prop: Prop::Source(Some(ImageSource {
+                    uri: "asset:/photo.png".into(),
+                    size: Some(size_pt(400.0, 200.0)),
+                    scales: ImageScales::NONE,
+                    data: None,
+                })),
+            });
+        }
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let wide = size_pt(80.0, 40.0);
+    assert_eq!(
+        [3, 4, 5, 6].map(|id| frame_of(&batch, id).unwrap().size),
+        [wide, wide, wide, size_pt(220.0, 40.0)]
+    );
 }
 
 /// So does a box with an `aspectRatio` around an image.
