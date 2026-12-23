@@ -251,7 +251,7 @@ struct Active {
 impl Active {
     fn new(area: &NshView) -> Self {
         Self {
-            area: objc2::rc::Weak::from(&**area),
+            area: area.weak(),
             model: SelectionModel::new(),
             shown: Vec::new(),
             dragging: Cell::new(false),
@@ -290,7 +290,7 @@ impl Active {
         for (view, part) in texts.views.iter().zip(parts) {
             crate::text::set_area_range(view, part);
             if part.is_some() {
-                self.shown.push(objc2::rc::Weak::from(&**view));
+                self.shown.push(view.weak());
             }
         }
     }
