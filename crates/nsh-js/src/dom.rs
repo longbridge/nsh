@@ -4541,12 +4541,34 @@ unsafe extern "C" fn cond(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: dups the memos and functions own.
-    let when = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
+    let args = [arg(argc, argv, 0), arg(argc, argv, 1), arg(argc, argv, 2)];
+    cond_with(cx, args, false)
+}
+
+/// [`cond`] of `[when, then, otherwise]` (borrowed). `tracked`: the
+/// branches are readers of props ([`prop_reader`]), whose getters hold the
+/// app's expression as written, so a branch is made again when what that
+/// expression reads changes. The compiler's branches are untracked: it
+/// gives an expression in one a function of its own.
+fn cond_with(cx: *mut JsContext, args: [JsValue; 3], tracked: bool) -> JsValue {
+    let [when, then, otherwise] = args;
+    // SAFETY: a dup the memo owns.
+    let when = unsafe { qjs::JS_DupValue(cx, when) };
     let condition = reactive::memo(cx, when, true);
-    let mut data = [condition, arg(argc, argv, 1), arg(argc, argv, 2)];
-    let func = unsafe { qjs::JS_NewCFunctionData(cx, Some(cond_run), 0, 0, 3, data.as_mut_ptr()) };
-    unsafe { qjs::JS_FreeValue(cx, condition) };
+    let mut data = [condition, then, otherwise];
+    // SAFETY: the function keeps dups of `data`; `condition` is ours.
+    let func = unsafe {
+        let f = qjs::JS_NewCFunctionData(
+            cx,
+            Some(cond_run),
+            0,
+            c_int::from(tracked),
+            3,
+            data.as_mut_ptr(),
+        );
+        qjs::JS_FreeValue(cx, condition);
+        f
+    };
     let branch = reactive::memo(cx, func, false);
     reactive::finish_value(cx, branch)
 }
@@ -4554,9 +4576,14 @@ unsafe extern "C" fn cond(
 /// `cond(when, then)` (borrowed values): `then()` while `when()` is truthy,
 /// nothing otherwise (owned; an exception value when it throws).
 pub(crate) fn cond_value(cx: *mut JsContext, when: JsValue, then: JsValue) -> JsValue {
-    let mut args = [when, then, UNDEFINED];
-    // SAFETY: borrowed arguments, as `cond` takes them.
-    unsafe { cond(cx, UNDEFINED, 3, args.as_mut_ptr()) }
+    cond_with(cx, [when, then, UNDEFINED], false)
+}
+
+/// What `reader` ([`prop_reader`], borrowed) reads while `when()` is
+/// truthy, read again when what the prop's expression reads changes;
+/// nothing otherwise (owned; an exception value when it throws).
+pub(crate) fn cond_prop(cx: *mut JsContext, when: JsValue, reader: JsValue) -> JsValue {
+    cond_with(cx, [when, reader, UNDEFINED], true)
 }
 
 unsafe extern "C" fn cond_run(
@@ -4564,10 +4591,10 @@ unsafe extern "C" fn cond_run(
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
-    _magic: c_int,
+    tracked: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: three data values (`cond`).
+    // SAFETY: three data values (`cond_with`).
     let (condition, then, otherwise) = unsafe { (*data, *data.add(1), *data.add(2)) };
     let c = unsafe { qjs::JS_Call(cx, condition, UNDEFINED, 0, ptr::null_mut()) };
     if unsafe { qjs::JS_IsException(c) } {
@@ -4579,9 +4606,13 @@ unsafe extern "C" fn cond_run(
     if !unsafe { qjs::JS_IsFunction(cx, branch) } {
         return UNDEFINED;
     }
-    reactive::untracked_with(cx, || unsafe {
-        qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut())
-    })
+    // SAFETY: a live function, kept by this one's data.
+    let render = || unsafe { qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut()) };
+    if tracked != 0 {
+        render()
+    } else {
+        reactive::untracked_with(cx, render)
+    }
 }
 
 /// A key rows are matched by: objects by identity, primitives by value.
@@ -6402,19 +6433,17 @@ unsafe extern "C" fn if_component(
     argv: *mut JsValue,
 ) -> JsValue {
     let props = arg(argc, argv, 0);
-    let mut args = [
+    let args = [
         prop_reader(cx, props, "when"),
         prop_reader(cx, props, "children"),
         prop_reader(cx, props, "else"),
     ];
-    // SAFETY: `cond` keeps dups of what it uses; ours are freed.
-    unsafe {
-        let r = cond(cx, UNDEFINED, 3, args.as_mut_ptr());
-        for v in args {
-            qjs::JS_FreeValue(cx, v);
-        }
-        r
+    let r = cond_with(cx, args, true);
+    for v in args {
+        // SAFETY: `cond_with` keeps dups of what it uses; ours are freed.
+        unsafe { qjs::JS_FreeValue(cx, v) };
     }
+    r
 }
 
 /// The global `Each` (`<Each of key>` called as a component: the compiler

@@ -1364,6 +1364,9 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 应用，或 `log stream --predicate 'subsystem == "com.example.notes"'`），Android 上是 logcat，Windows 上是调试器输出，Linux
 上是标准错误，Web 上是浏览器控制台。参见[打包应用的日志](./dev-server-and-debugging.md#a-packaged-apps-logs)。
 
+除 Web 外，TSX 应用代码的报错以 bundle 中的位置写入日志。`nsh package` 会在包旁边写出 `<Name>-<target>.map`，用它可以换成源码位置；
+请随每个发布版本保存一份（[打包应用的报错](./dev-server-and-debugging.md#errors-from-a-packaged-app)）。
+
 ## 查找运行时
 
 Rust 应用构建自己的 runner；机器上有 Cargo 时，TSX 应用打包也会构建自己的 runner。它们用生成工作区的 `runner` profile 构建，即 `release` 加 fat LTO、单个 codegen unit，并去掉符号表：改动后重新链接要几分钟而不是几秒，换来更小的可执行文件。去掉符号表后，打包出的应用的崩溃报告和 `RUST_BACKTRACE` 回溯只显示地址，不显示 Rust 函数名（panic 的消息和源码位置照样写入日志）；需要保留时，打包时设置 `CARGO_PROFILE_RUNNER_STRIP=false`。Android 的 `libnsh.so` 例外：APK 里的是去掉符号表的副本，带符号表的完整库留在 `symbols/<abi>/`，供 `ndk-stack` 和 Play Console 使用（见 [Android](./android.md#打包)）。Rust 应用的开发会话是另一条例外：`nsh run --target android` 每次 Rust 代码改动都要重建它的库，因此链接的是普通 `release`（没有 LTO、多个 codegen unit），产物写入独立的 `android-rust-run/` 目录；本节讲的 `runner` profile 只用于 `nsh package` 要发布的产物。对 TSX 应用，`nsh package` 会在 CLI 旁边查找预构建运行时（发行包中的 `bin/../runtime`）。在 NSH 的源码仓库中，它使用

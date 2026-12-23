@@ -104,7 +104,7 @@ scroll view by dragging it and would take the tabs' before the `claim_touches(on
 platform has to recognize the drag itself. The desktops' pointers do not drag a scroll view, so they keep the one
 claim; with the pan claim there too, a tab's drag as the compat scripts report it (`touch start` / `touch move`) no
 longer reaches the tab's responder.
-The grant starts the drag: every group's tab bar, tabs and content frame are measured in the root
+The grant starts the drag: every group's tab bar, strip, tab row, tabs and content frame are measured in the root
 view's coordinates in one task, answered with the next commit. Each move resolves the target from those bounds: over
 a tab bar, the slot between the tabs the pointer is past (counted without the dragged tab); over a content frame, its
 middle merges and its outer 35% on each side splits (`split_placement_at`), except back onto its own group when that would change
@@ -119,11 +119,17 @@ in the order they open, and the indicator opens once the drag has a target, so t
 row keyed by `AreaCx::indicator_shown`: a region run again keeps its node and its place), placed with the content frame the drag measured, so it draws above the handles, whose lines lie over
 the edges of the groups beside them, and no frame clips it, and the release applies one move (`PaneTree::move_panel` within a tree,
 detach and insert across trees) and one `onLayoutChange`. A gesture the system takes away drops nothing, and so does
-Escape: while a drag runs the area binds it (`tab_group.rs` `cancel_drag_on_escape`, `When::Always` and
+Escape: while a drag runs the area binds it (`tab_group.rs` `watch_drag`, `When::Always` and
 `OverFocused::Always`, so a focused field's own Escape does not keep it), the indicator, line and preview go, and the
 held pointer's moves and release do nothing. With no drag the binding is gone and Escape reaches what else takes it.
 An open overlay's Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
 and stays open; with no drag it dismisses the drawer.
+
+The drag watches each strip's scroll offset for its lifetime. Near an edge, the strip under the pointer
+scrolls at a quarter of the editors' edge speed. Each reported offset shifts the measured tabs in page
+coordinates and updates the insertion slot even when the pointer stays still. The clock stops outside
+the edge zone, at the scroll limit and when the drag ends.
+
 A release with no target past the root view's edges (the size `watch_measure` reports, kept in `AreaCx::root`) is a
 tab dropped outside the window: on the desktops it reports `onPanelDropOutside` with the panel and
 the window's `contentBounds.origin` plus the pointer as the screen point (the window kept from `current_window()` when

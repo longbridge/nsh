@@ -1176,6 +1176,56 @@ fn right_to_left_horizontal_scrolls() {
     )));
 }
 
+/// A right-to-left horizontal scroll view opens where the app says, its
+/// `contentOffset` or a scroll asked for as it mounts, and at its right end
+/// otherwise.
+#[test]
+fn a_right_to_left_scroll_view_opens_at_its_content_offset() {
+    let to = |x: f32| Command::ScrollTo {
+        x: Points(x),
+        y: Points::ZERO,
+        animated: false,
+    };
+    let offset = Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(ScrollProp::ContentOffset(point(Points(30.0), Points::ZERO))),
+    };
+    let asked = Op::Command {
+        id: 2,
+        command: to(30.0),
+    };
+    // Content 516 wide in a view of 236.
+    for (extra, at) in [
+        (None, vec![280.0]),
+        (Some(offset), vec![280.0, 30.0]),
+        (Some(asked), vec![280.0, 30.0]),
+    ] {
+        let mut ops = vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(236.0)),
+                ("height", StyleValue::Number(100.0)),
+                ("direction", StyleValue::Str("rtl")),
+                ("padding", StyleValue::Number(8.0)),
+            ],
+        )];
+        ops.extend(extra);
+        let batch = padded_scroll(true, 500.0, ops).commit().unwrap();
+        let scrolls: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { x, .. },
+                } => Some(x.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scrolls, at);
+    }
+}
+
 /// Content shorter than a right-to-left horizontal scroll view starts at the
 /// view's right, as a browser's does, as the view and the content change
 /// size, and scrolls only once it is longer.

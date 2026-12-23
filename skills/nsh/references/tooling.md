@@ -98,7 +98,7 @@ nsh dev --server-only            # TSX and mixed: serve hosts you start yourself
 
 - An unhandled rejection is logged as an error with a mapped stack. A handler attached in the same turn counts as handling it.
 - **Error overlay** in development: a build failure with a code frame, an error evaluating the bundle, an uncaught exception in a handler, timer or effect. Tap to dismiss.
-- `nsh symbolicate <map> [input]` maps `bundle.js:LINE:COL` from a reported error back to sources.
+- `nsh symbolicate <map> [input]` maps `bundle.js:LINE:COL` from a reported error back to sources. For a packaged app the map is `<Name>-<target>.map`, which `nsh package` writes next to the package; keep it with each release.
 
 ## Trace and performance
 
