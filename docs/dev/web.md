@@ -1320,6 +1320,9 @@ The glides of the wheel and the keys are nsh's too (`scrollSmoothly`, on animati
 the glide's offset: a `ScrollBy` moves the glide with the content, and `scrollTo` / `scrollToEnd` stop it where it
 is (`cancelGlide`) before they scroll, as the native backends interrupt theirs. The scroll a command that does not
 animate stops ends with the browser's `scrollend`, or at once when the command leaves the view where it is.
+A command past an end of the content that moves nothing (a list's `contentOffset` past the end of rows that all fit)
+gets no scroll event either: `scrollCommand` reports the offset itself in the next frame, as the desktop backends report
+every command's, or the core would show a list's rows where it asked to scroll.
 The stationary check uses exact clamped offsets: fractional movement can reach another physical pixel. If a
 fractional target instead rounds back to the current offset, a 200 ms quiet-period fallback ends the scroll;
 scroll events postpone it, and the browser's `scrollend` cancels it.
