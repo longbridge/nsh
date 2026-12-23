@@ -28,7 +28,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(crate) use self::css::{css_font, font_variant_numeric};
 use self::{
-    css::{figure_width, measured_by_char},
+    css::{FontSettings, figure_width, measured_by_char},
     hit::Stop,
 };
 use crate::ffi;
