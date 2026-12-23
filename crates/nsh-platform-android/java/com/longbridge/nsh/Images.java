@@ -290,6 +290,12 @@ final class Images {
      * drawn at its intrinsic size, a bitmap decoded to at most the display's longer side.
      */
     static final int UNSIZED = -1;
+    /**
+     * The size requested for a view that shows the image at its own size ({@code objectFit: none}), whatever the
+     * view's: an SVG drawn at its intrinsic size, a bitmap decoded pixel for pixel, as far as a bitmap may hold
+     * ({@link #pixelSample}).
+     */
+    static final int NATURAL = -2;
 
     static String key(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx) {
         String size = coverWidth > 0 ? maxPx + "c" + coverWidth + "x" + coverHeight : String.valueOf(maxPx);
@@ -386,6 +392,12 @@ final class Images {
         return sample;
     }
 
+    /** The sample size to decode a {@code width} × {@code height} image with, for a view as {@link CoverDecode#sample}'s. */
+    private static int sample(int width, int height, int maxPx, int coverWidth, int coverHeight) {
+        if (maxPx == NATURAL) return pixelSample(width, height);
+        return CoverDecode.sample(width, height, maxPx, coverWidth, coverHeight);
+    }
+
     /** `Image.getSize` / `prefetch`: the size of `uri` in pixels (an SVG's: in points), keeping its bytes. */
     void info(String uri, InfoCallback callback) {
         fetch(uri, null, callback);
@@ -470,7 +482,7 @@ final class Images {
         }
         if (request == null || inflight.get(request.key) != request) return;
         boolean unsized = request.maxPx == UNSIZED;
-        int svgPx = unsized ? 0 : request.maxPx, blurPx = request.blurPx;
+        int svgPx = Math.max(request.maxPx, 0), blurPx = request.blurPx;
         int maxPx = unsized ? displayPx() : request.maxPx;
         int coverWidth = unsized ? 0 : request.coverWidth, coverHeight = unsized ? 0 : request.coverHeight;
         POOL.submit(() -> {
@@ -592,7 +604,7 @@ final class Images {
             size[1] = info.getSize().getHeight();
             int[] exact = CoverDecode.size(size[0], size[1], maxPx, coverWidth, coverHeight);
             if (exact != null) decoder.setTargetSize(exact[0], exact[1]);
-            else decoder.setTargetSampleSize(CoverDecode.sample(size[0], size[1], maxPx, coverWidth, coverHeight));
+            else decoder.setTargetSampleSize(sample(size[0], size[1], maxPx, coverWidth, coverHeight));
         });
         return d instanceof android.graphics.drawable.AnimatedImageDrawable ? new Image(d, size[0], size[1]) : null;
     }
@@ -933,7 +945,7 @@ final class Images {
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
         BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inSampleSize = CoverDecode.sample(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
+        options.inSampleSize = sample(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
         Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
         if (bitmap == null) return null;
         // A covering decode, past the view's longer side, is scaled from its power-of-two sample to the size it needs.

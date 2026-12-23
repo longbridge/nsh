@@ -1732,6 +1732,7 @@ final class Mounter {
             decor.boxShadowColors = fx.shadowColors;
             decor.gradients = fx.gradients;
             decor.masks = fx.masks;
+            decor.clipText = fx.clipText && v instanceof TextBox;
             decor.outlineWidth = fx.outlineWidth;
             decor.outlineColor = fx.outlineColor;
             decor.outlineStyle = fx.outlineStyle;
@@ -3326,8 +3327,9 @@ final class Mounter {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
-        // A covering image decodes for its view's shape (`CoverDecode.side`), the other modes do not.
-        boolean sameDecode = (mode == 0) == (image.resizeMode == 0);
+        // A covering image decodes for its view's shape (`CoverDecode.side`), a centered one at its own size
+        // (`Images.NATURAL`), the other modes for the view's longer side.
+        boolean sameDecode = (mode == 0) == (image.resizeMode == 0) && (mode == 3) == (image.resizeMode == 3);
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
         boolean same = sameDecode
@@ -3392,6 +3394,8 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image, int maxPx) {
+        // `center` shows the image at its own size: decoded for the view's, it would shrink with the view.
+        if (image.resizeMode == 3) maxPx = Images.NATURAL;
         // A covering image fills its box, so it decodes for the box's shape, not just its longer side.
         Box.Frame f = Box.frame(image);
         boolean cover = image.resizeMode == 0 && maxPx > 0;
