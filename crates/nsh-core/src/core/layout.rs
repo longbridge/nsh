@@ -816,7 +816,8 @@ impl<M: TextEngine> Core<M> {
             let l = self.rounded_layout(list_layout);
             let size = l.size;
             let cross = if !state.parent {
-                if horizontal { size.height } else { size.width }
+                let size = if horizontal { size.height } else { size.width };
+                (size - self.list_border(key, &l).1.1).max(0.0)
             } else if horizontal {
                 // In its parent's viewport: the cells fill its content box.
                 (size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom)
