@@ -167,6 +167,15 @@ the marks drawn by their source, `design/mark.js`.
   one green gradient and a flat bead; `design/nsh-mono.svg` is the shape in
   `currentColor`. These four are drafts.
 
+Two glass materials (`design/glass-materials.png`), for surfaces and
+illustrations, not for the logo. They are glass first: even all the way
+through and in their own colour, without green in the arch or the bead.
+
+- **Clear**: the body is transparent and shows only the ground behind it; a
+  neutral wall and its lines of light carry the shape.
+- **White**: white throughout, with a faint cool wall. Its bead is white too
+  and mirrors a white arch.
+
 Variants (`design/mark-variants.png`) say something the logo does not, with
 the same glass, light and proportions. They never stand in for the logo:
 
@@ -178,7 +187,8 @@ the same glass, light and proportions. They never stand in for the logo:
   blood. Alerts use the status colours in their own components.
 - **Rainbow**: for many-coloured moments. The colours follow the rainbow's
   order along the arch and blend into each other; there are no blocks, seams
-  or dividers.
+  or dividers. The bead is white glass on light and dark alike and holds a
+  small rainbow: black beside so many colours looks heavy.
 - **Mascot**: the bead becomes two eyes, large black glass pupils with a
   bright highlight and a small second one. Enough white shows, as a crescent
   on one side, to read as eyes, and no more, or they stare. Both look the
