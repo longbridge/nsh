@@ -713,7 +713,7 @@ function App() {
           {RATIOS.map((r) => (
             <Button
               onPress={() => choose(r.ratio)}
-              accessibilityState={{ selected: ratio() === r.ratio }}
+              accessibilityState={{ pressed: ratio() === r.ratio }}
               class="focus-visible:outline-2 focus-visible:outline-white active:scale-97"
               style={{ width: 62, height: 44, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: ratio() === r.ratio ? "#f2f2f3" : "#212327" }}
             >
