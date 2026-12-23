@@ -5276,8 +5276,7 @@ mod tests {
             let narrow = engine.measure(&prepared, Some(Points(300.0)));
             let _ = engine.layout(&prepared, narrow);
             assert_eq!(engine.measure(&prepared, Some(Points(300.0))), narrow);
-            assert_eq!(prepared.layout.unknown_glyphs_count(), 0, "{parts:?}");
-            narrow.width
+            (narrow.width, prepared.layout.unknown_glyphs_count())
         };
         for (cut, whole) in [
             ("第一行\n第二行", "第一行…"),
