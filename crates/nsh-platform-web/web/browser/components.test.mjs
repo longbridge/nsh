@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createComponents } from "./components.js";
+import { createDom } from "./dom.js";
+import { createLists, itemsProps } from "./list.js";
 
 // A component with a TSX `on…` handler reports it to the core's presence
 // record (`Scope::has_listeners`, op 316), as the native JS host does:
@@ -97,4 +100,140 @@ test("each write of a component wakes the engine", () => {
   log.length = 0;
   for (const fn of cleanups) fn();
   assert.deepEqual(log, [316, "wake"]);
+});
+
+function listHarness() {
+  const values = { nodeIds: new WeakMap(), nodes: new Map(), signals: new Set(), memos: new Set() };
+  const calls = [];
+  const effects = [];
+  let nextId = 2;
+  const reactive = {
+    getOwner: () => null,
+    signal(value) {
+      const read = () => value;
+      read.set = next => { value = next; };
+      return read;
+    },
+    cleanup() {},
+    computed(fn) {
+      let previous;
+      return () => { previous = fn(previous); return previous; };
+    },
+    renderEffect(fn) { effects.push(fn); fn(); },
+    untracked: fn => fn(),
+    batch: fn => fn(),
+    listen: (_, fn) => fn(),
+  };
+  const invoke = (op, args) => {
+    calls.push([op, args.map(a => values.nodeIds.get(a) ?? a)]);
+    if (op === 300) {
+      const id = (nextId += 2);
+      const node = values.makeNode(id);
+      created.push([id, args[0]]);
+      return node;
+    }
+  };
+  const created = [];
+  const dom = createDom(invoke, values, reactive, () => true, () => {});
+  const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
+  dom.rt.list = lists.render;
+  const components = createComponents(invoke, values, reactive, dom, () => {});
+  const rerun = () => { for (const fn of effects) fn(); };
+  const propsOf = id => calls.filter(([op, args]) => op === 303 && args[0] === id).map(([, [, name, value]]) => [name, value]);
+  const eventsOf = id => calls.filter(([op, args]) => op === 305 && args[0] === id).map(([, [, name, on]]) => [name, on]);
+  return { values, calls, created, dom, lists, components, rerun, propsOf, eventsOf };
+}
+
+test("itemsProps matches nsh-js's ITEMS_PROPS", async () => {
+  const source = await readFile(new URL("../../../nsh-js/src/list.rs", import.meta.url), "utf8");
+  const start = source.indexOf("pub(crate) const ITEMS_PROPS: &[&str] = &[");
+  assert.ok(start >= 0, "list.rs has no ITEMS_PROPS");
+  const block = source.slice(start, source.indexOf("];", start));
+  const nativeItemsProps = [...block.matchAll(/"(\w+)"/g)].map(m => m[1]);
+  assert.deepEqual(itemsProps, nativeItemsProps);
+  assert.ok(itemsProps.includes("estimatedItemSize"));
+  assert.ok(itemsProps.includes("onLoadMoreAtStart"));
+  assert.ok(itemsProps.includes("loadMoreAtStartThreshold"));
+});
+
+test("items slots forward estimatedItemSize, onLoadMoreAtStart and loadMoreAtStartThreshold", () => {
+  const spec = { name: "Feed", id: 0, props: [{ name: "items", kind: "items" }], events: [], methods: [], hostProps: [] };
+
+  // Case A: custom values, non-itemsProps exclusion, callback dispatch, and reactive updates.
+  {
+    const h = listHarness();
+    const Feed = h.components.make(spec, () => {});
+    const fired = [];
+    const firstHandler = () => fired.push("first");
+    const secondHandler = () => fired.push("second");
+    let estimated = 80;
+    let threshold = 0.25;
+    let onStart = firstHandler;
+
+    Feed({
+      each: ["a", "b"],
+      children: () => null,
+      style: { flex: 1 },
+      separator: () => null,
+      get estimatedItemSize() { return estimated; },
+      get loadMoreAtStartThreshold() { return threshold; },
+      get onLoadMoreAtStart() { return onStart; },
+    });
+
+    const listId = h.created.find(([, tag]) => tag === "list")?.[0];
+    assert.ok(listId !== undefined, "expected a list element");
+    assert.ok(h.propsOf(listId).some(([k, v]) => k === "componentSlot" && v === "items"));
+    assert.ok(h.propsOf(listId).some(([k, v]) => k === "estimatedItemSize" && v === 80));
+    assert.ok(h.propsOf(listId).some(([k, v]) => k === "loadMoreAtStartThreshold" && v === 0.25));
+    assert.ok(!h.propsOf(listId).some(([k]) => k === "style" || k === "separator"));
+    assert.deepEqual(h.eventsOf(listId), [["onLoadMoreAtStart", true]]);
+
+    h.dom.event(listId, "onLoadMoreAtStart");
+    assert.deepEqual(fired, ["first"]);
+
+    h.calls.length = 0;
+    estimated = 64;
+    threshold = 0;
+    onStart = undefined;
+    h.rerun();
+    assert.ok(h.propsOf(listId).some(([k, v]) => k === "estimatedItemSize" && v === 64));
+    assert.ok(h.propsOf(listId).some(([k, v]) => k === "loadMoreAtStartThreshold" && v === 0));
+    assert.deepEqual(h.eventsOf(listId), [["onLoadMoreAtStart", false]]);
+    h.dom.event(listId, "onLoadMoreAtStart");
+    assert.deepEqual(fired, ["first"]);
+
+    h.calls.length = 0;
+    onStart = secondHandler;
+    h.rerun();
+    assert.deepEqual(h.eventsOf(listId), [["onLoadMoreAtStart", true]]);
+    h.dom.event(listId, "onLoadMoreAtStart");
+    assert.deepEqual(fired, ["first", "second"]);
+  }
+
+  // Case B: omitted props use defaults and do not attach onLoadMoreAtStart.
+  {
+    const h = listHarness();
+    const Feed = h.components.make(spec, () => {});
+    Feed({ each: ["a"], children: () => null });
+    const listId = h.created.find(([, tag]) => tag === "list")?.[0];
+    assert.ok(listId !== undefined, "expected a list element");
+    assert.ok(h.propsOf(listId).some(([k, v]) => k === "estimatedItemSize" && v === 50));
+    assert.ok(h.propsOf(listId).some(([k, v]) => k === "loadMoreAtStartThreshold" && v === 1));
+    assert.ok(!h.eventsOf(listId).some(([k]) => k === "onLoadMoreAtStart"));
+  }
+
+  // Case C: direct <List> still forwards onLoadMoreAtStart (not swallowed by own).
+  {
+    const h = listHarness();
+    let directCalls = 0;
+    const node = h.lists.render({
+      each: ["a"],
+      children: () => null,
+      onLoadMoreAtStart: () => { directCalls++; },
+    });
+    const listId = h.values.nodeIds.get(node);
+    assert.deepEqual(h.eventsOf(listId), [["onLoadMoreAtStart", true]]);
+    h.dom.event(listId, "onLoadMoreAtStart");
+    assert.equal(directCalls, 1);
+  }
 });
