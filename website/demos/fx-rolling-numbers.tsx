@@ -16,7 +16,7 @@ const PAGE = "#0e1016";
 const LINE = "#262a32";
 const TEXT = "#eceef1";
 const MUTED = "#a3a8b0";
-const FOCUS = { outlineStyle: "solid", outlineWidth: 3, outlineColor: "rgba(160,170,190,0.14)", outlineOffset: 0 } as const;
+const FOCUS = { outlineStyle: "solid", outlineWidth: 2, outlineColor: "#8fc1ff", outlineOffset: 2 } as const;
 
 /** A slot: a digit of a place (10 to the `place`), or a fixed character. */
 interface Slot {
