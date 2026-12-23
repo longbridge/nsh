@@ -797,6 +797,15 @@ impl FrameTarget {
         }
     }
 
+    /// The frame for the last [`Self::destination`] is not coming: Android's
+    /// window gets its texture back. The others are free until submitted to.
+    pub(crate) fn abandon(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(window) = &mut self.window {
+            window.current = None;
+        }
+    }
+
     /// Whether a frame is on its way back from the GPU.
     pub(crate) fn pending(&self) -> bool {
         #[cfg(any(target_vendor = "apple", windows))]

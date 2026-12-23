@@ -3590,6 +3590,8 @@ type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
 
 渲染器实现 `nsh-gpu` crate 的 `GpuRenderer`（该 crate 再导出了 `wgpu`）：在 `prepare` 中一次性创建管线，在 `set_prop` 中接收属性，在 `render` 中把一帧编码到 `frame.target()`。属性、视图尺寸或缩放变化时会渲染一帧；`animating()` 返回 `true` 期间每个显示帧都渲染。`frame.emit(name, data)` 发送事件：`pick` 对应 `onPick`。
 
+在原生平台上，渲染器 panic 会写入日志，并且只停止这一个渲染器：它的视图保留最后一帧，直到重新挂载；其他 GPU 视图继续绘制。
+
 ```tsx tabs
 import { gpuView } from "nsh";
 
