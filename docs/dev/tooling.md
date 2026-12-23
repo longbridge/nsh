@@ -336,6 +336,9 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   makes the host reload. Verified on the iOS simulator, the Android emulator and Mac Catalyst.
 - Stacks are symbolicated with source maps: bundling produces a hidden source map (the TSX→JSX→JS maps are composed with
   `rolldown_sourcemap::collapse_sourcemaps`), sent along with the bundle; the engine rewrites `bundle.js:L:C` to `App.tsx:L:C` before reporting.
+  `nsh package` compiles with `nsh_js::Strip::Source`, as `publish` does, and writes the map to
+  `<out>/<Name>-<target>.map` (`source_map_path`) instead of into the app: the app logs `bundle.js:L:C` and
+  `nsh symbolicate` maps it.
 
 ## `nsh build --split`
 
