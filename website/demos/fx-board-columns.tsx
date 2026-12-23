@@ -1,11 +1,14 @@
 // Our own idea.
+//
+// A florist's orders for the day, moved from column to column as the work goes on. The
+// card leans with the hand, and the others make room at once: `board` always holds the
+// order as it would be if the card were let go now. A column over its limit says so.
+//
+// What to take: `createBoard`, which holds the cards, what is held and undo, and `Card`.
+// `App` only says where the places are. `BUNCH` draws the flowers.
 
 import { announce, type AnimatedValue, cleanup, computed, createAnimatedValue, effect, keymap, mount, reduceMotion, Scroll, Shader, setColorScheme, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { Button } from "nsh/base";
-
-// A florist's orders for the day, moved from column to column as the work goes
-// on. `order` always holds the board as it would be if the card were let go now,
-// so the others make room by going to their places in it.
 
 const INK = "#1f2b24";
 const MUTED = "#57655c";
@@ -33,9 +36,17 @@ const ORDERS: Order[] = [
   { id: "g", flowers: "Yellow daisies", who: "Karim Haddad", time: "14:30", look: { kind: 2, deep: "#f0b62f", light: "#ffe08a", small: "#fdf6df", paper: "#cfae86" } },
   { id: "h", flowers: "Wedding table, six small bunches", who: "Alexandra Papadopoulou", time: "15:00", look: { kind: 0, deep: "#c99ab8", light: "#f8e6f0", small: "#9fb7d8", paper: "#f0ebe0" } },
 ];
-const byId = (id: string) => ORDERS.find((o) => o.id === id)!;
 
-const COLUMNS = [
+interface Column {
+  title: string;
+  /** On a phone. */
+  short: string;
+  /** The most cards it should hold; 0 for any number. */
+  limit: number;
+  empty: string;
+}
+
+const COLUMNS: Column[] = [
   { title: "To make", short: "To make", limit: 0, empty: "Nothing waits" },
   { title: "On the bench", short: "Bench", limit: 3, empty: "The bench is free" },
   { title: "Ready", short: "Ready", limit: 0, empty: "None ready yet" },
@@ -159,9 +170,17 @@ interface CardMotion {
 const GAP = 10;
 const HEAD = 46;
 
-function App() {
-  setColorScheme("light");
-  const board = signal<Board>(START);
+interface Geometry {
+  /** A card's size. */
+  size: () => { width: number; height: number };
+  /** From one column to the next. */
+  pitch: () => number;
+  slot: (column: number, index: number) => { x: number; y: number };
+}
+
+/** The cards in their columns, the one that is held, and what can be undone. */
+function createBoard(orders: Order[], columns: Column[], start: Board, { size, pitch, slot }: Geometry) {
+  const board = signal<Board>(start);
   const held = signal<{ id: string; by: "hand" | "keys" } | null>(null);
   /** A card put back by Escape while the hand still pulls: it stays where it is until the hand lets go. */
   const loose = signal("");
@@ -169,35 +188,25 @@ function App() {
   const top = signal("");
   const past = signal<Board[]>([]);
   const note = signal("");
-  let before: Board = START;
+  let before: Board = start;
   let timer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(timer));
 
-  const over = (column: number) => COLUMNS[column].limit > 0 && board()[column].length > COLUMNS[column].limit;
+  const over = (column: number) => columns[column].limit > 0 && board()[column].length > columns[column].limit;
 
-  // Where things are. On a phone the cards are upright and three abreast.
-  const small = () => windowSize().width < 940;
-  const room = () => Math.min(windowSize().width - (small() ? 16 : 64), 1020);
-  const between = () => (small() ? 6 : 16);
-  const inset = () => (small() ? 5 : 10);
-  const wide = () => (room() - 2 * between()) / 3;
-  const card = () => ({ width: wide() - 2 * inset(), height: small() ? 150 : 100 });
-  const slot = (column: number, index: number) => ({ x: column * (wide() + between()) + inset(), y: HEAD + index * (card().height + GAP) });
-  const longest = () => Math.max(...board().map((ids) => ids.length));
-  const tall = () => Math.max(HEAD + Math.max(longest(), small() ? 4 : 5) * (card().height + GAP) + (over(1) ? 30 : 4), small() ? windowSize().height - 190 : 0);
 
   const motions = new Map<string, CardMotion>();
   const cards = new Map<string, ViewRef>();
-  for (const { id } of ORDERS) {
-    const { column, index } = placeOf(START, id);
+  for (const { id } of orders) {
+    const { column, index } = placeOf(start, id);
     const at = slot(column, index);
     motions.set(id, { x: createAnimatedValue(at.x), y: createAnimatedValue(at.y), late: createAnimatedValue(at.x), raised: createAnimatedValue(0) });
   }
 
-  const name = (id: string) => byId(id).flowers;
+  const name = (id: string) => orders.find((o) => o.id === id)!.flowers;
   const place = (id: string) => {
     const { column, index } = placeOf(board(), id);
-    return `${COLUMNS[column].title}, ${index + 1} of ${board()[column].length}${over(column) ? `, over its limit of ${COLUMNS[column].limit}` : ""}`;
+    return `${columns[column].title}, ${index + 1} of ${board()[column].length}${over(column) ? `, over its limit of ${columns[column].limit}` : ""}`;
   };
 
   const tell = (text: string) => {
@@ -213,8 +222,8 @@ function App() {
     if (same(board(), before)) return;
     past.set([...past(), before].slice(-20));
     const { column } = placeOf(board(), now.id);
-    if (over(column)) tell(`${name(now.id)} moved. The bench holds ${COLUMNS[column].limit}`);
-    else tell(placeOf(before, now.id).column === column ? `${name(now.id)} moved` : `${name(now.id)} moved to ${COLUMNS[column].title}`);
+    if (over(column)) tell(`${name(now.id)} moved. The bench holds ${columns[column].limit}`);
+    else tell(placeOf(before, now.id).column === column ? `${name(now.id)} moved` : `${name(now.id)} moved to ${columns[column].title}`);
   };
   const cancel = () => {
     const now = held();
@@ -240,14 +249,14 @@ function App() {
 
   /** The place nearest to a card whose corner is at `x`, `y`. */
   const carry = (id: string, x: number, y: number) => {
-    const column = Math.min(2, Math.max(0, Math.floor((x + card().width / 2) / (wide() + between()))));
+    const column = Math.min(2, Math.max(0, Math.floor((x + size().width / 2) / pitch())));
     const others = board()[column].filter((other) => other !== id).length;
-    const index = Math.min(others, Math.max(0, Math.round((y - HEAD) / (card().height + GAP))));
+    const index = Math.min(others, Math.max(0, Math.round((y - HEAD) / (size().height + GAP))));
     const now = placeOf(board(), id);
     if (now.column === column && now.index === index) return;
     const was = now.column;
     board.set(moved(board(), id, column, index));
-    if (was !== column && over(column)) announce(`${COLUMNS[column].title} is over its limit of ${COLUMNS[column].limit}`);
+    if (was !== column && over(column)) announce(`${columns[column].title} is over its limit of ${columns[column].limit}`);
   };
 
   const keys = (id: string, key: string) => {
@@ -273,110 +282,131 @@ function App() {
   const unbind = [keymap.bind("mod+z", undo), keymap.bind("escape", cancel)];
   cleanup(() => unbind.forEach((off) => off()));
 
-  const Card = (props: { order: Order }) => {
-    const id = props.order.id;
-    const motion = motions.get(id)!;
-    const mine = () => held()?.id === id;
-    let origin = { x: 0, y: 0 };
-    let page = { x: 0, y: 0 };
-    let speed = { x: 0, y: 0 };
-    let width = wide();
-    effect(() => {
-      const { column, index } = placeOf(board(), id);
-      const to = slot(column, index);
-      const hand = mine() && held()?.by === "hand";
-      const quick = held()?.by === "keys" || width !== wide();
-      width = wide();
-      loose();
-      untracked(() => {
-        if (hand) return;
-        if (quick || reduceMotion()) {
-          motion.x.set(to.x);
-          motion.late.set(to.x);
-          motion.y.set(to.y);
-        } else {
-          motion.x.spring(to.x, { stiffness: 420, damping: 41, velocity: speed.x });
-          motion.y.spring(to.y, { stiffness: 420, damping: 41, velocity: speed.y });
-        }
-        speed = { x: 0, y: 0 };
-      });
-    });
-    effect(() => {
-      const up = mine() ? 1 : 0;
-      untracked(() => (reduceMotion() ? motion.raised.set(up) : motion.raised.timing(up, { duration: up ? 120 : 180, easing: "easeOut" })));
-    });
-    const lean = motion.x.sub(motion.late).mul(motion.raised).interpolate({ inputRange: [-70, 70], outputRange: reduceMotion() ? ["0deg", "0deg"] : ["-7deg", "7deg"] });
+  return { columns, slot, size, board, held, loose, top, past, note, motions, cards, over, place, lift, carry, drop, cancel, undo, keys };
+}
+type BoardState = ReturnType<typeof createBoard>;
 
-    // Only once this pull is over: the card must not take up what is left of it.
-    const free = () => loose() === id && setTimeout(() => loose.set(""), 60);
+/** An order, which is pulled to another place, or taken there by the keys. */
+function Card(props: { order: Order; state: BoardState; upright: boolean }) {
+  const { board, held, loose, top, motions, cards, size, slot, place, lift, carry, drop, cancel, keys } = props.state;
+  const id = props.order.id;
+  const motion = motions.get(id)!;
+  const mine = () => held()?.id === id;
+  let origin = { x: 0, y: 0 };
+  let page = { x: 0, y: 0 };
+  let speed = { x: 0, y: 0 };
+  let width = size().width;
+  effect(() => {
+    const { column, index } = placeOf(board(), id);
+    const to = slot(column, index);
+    const hand = mine() && held()?.by === "hand";
+    const quick = held()?.by === "keys" || width !== size().width;
+    width = size().width;
+    loose();
+    untracked(() => {
+      if (hand) return;
+      if (quick || reduceMotion()) {
+        motion.x.set(to.x);
+        motion.late.set(to.x);
+        motion.y.set(to.y);
+      } else {
+        motion.x.spring(to.x, { stiffness: 420, damping: 41, velocity: speed.x });
+        motion.y.spring(to.y, { stiffness: 420, damping: 41, velocity: speed.y });
+      }
+      speed = { x: 0, y: 0 };
+    });
+  });
+  effect(() => {
+    const up = mine() ? 1 : 0;
+    untracked(() => (reduceMotion() ? motion.raised.set(up) : motion.raised.timing(up, { duration: up ? 120 : 180, easing: "easeOut" })));
+  });
+  const lean = motion.x.sub(motion.late).mul(motion.raised).interpolate({ inputRange: [-70, 70], outputRange: reduceMotion() ? ["0deg", "0deg"] : ["-7deg", "7deg"] });
 
-    return (
-      <View
-        ref={(view) => view && cards.set(id, view)}
-        role="button"
-        focusable
-        accessibilityLabel={`${props.order.flowers} for ${props.order.who}, ${props.order.time}. ${place(id)}`}
-        accessibilityHint="Space picks it up, the arrows move it, Space puts it down"
-        accessibilityState={{ selected: mine() }}
-        captureKeys={["Space", "Enter", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]}
-        onKeyDown={(e) => {
-          if (e.key === " " || e.key === "Enter") {
-            if (e.repeat) return;
-            if (mine()) drop();
-            else if (!held()) lift(id, "keys");
-          } else keys(id, e.key);
-        }}
-        onBlur={() => mine() && held()?.by === "keys" && drop()}
-        pan={(held() && !mine()) || loose() === id ? undefined : { x: motion.x, y: motion.y }}
-        onTouchStart={(e) => (page = { x: e.pageX, y: e.pageY })}
-        onPanStart={(e) => {
-          origin = { x: (e.value?.x ?? 0) - e.translation.x, y: (e.value?.y ?? 0) - e.translation.y };
-          motion.late.set(origin.x);
-          lift(id, "hand");
-        }}
-        onTouchMove={(e) => {
-          if (!mine()) return;
-          const x = origin.x + e.pageX - page.x;
-          motion.late.spring(x, { stiffness: 130, damping: 20 });
-          carry(id, x, origin.y + e.pageY - page.y);
-        }}
-        onTouchEnd={free}
-        onTouchCancel={free}
-        onPanEnd={(e) => {
-          if (!mine()) return;
-          speed = { x: e.velocity.x, y: e.velocity.y };
-          if (e.cancelled) cancel();
-          else drop();
-        }}
-        class={`rounded-[14px] ${FOCUS}`}
-        style={{
-          position: "absolute",
-          left: 0,
-          top: 0,
-          ...card(),
-          zIndex: mine() ? 3 : top() === id ? 2 : 1,
-          cursor: mine() ? "grabbing" : "grab",
-          userSelect: "none",
-          translate: [motion.x, motion.y],
-          rotate: lean,
-          scale: motion.raised.interpolate({ inputRange: [0, 1], outputRange: [1, 1.03] }),
-        }}
-      >
-        <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, borderRadius: 14, boxShadow: "0 1px 2px rgba(24,44,32,0.14)" }} />
-        <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, borderRadius: 14, boxShadow: "0 4px 8px rgba(24,44,32,0.14), 0 18px 34px rgba(24,44,32,0.24)", opacity: motion.raised }} />
-        <View style={{ flex: 1, flexDirection: small() ? "column" : "row", borderRadius: 14, overflow: "hidden", backgroundColor: "#ffffff" }}>
-          <Shader source={BUNCH} uniforms={{ ...props.order.look, seed: ORDERS.indexOf(props.order) * 0.9 }} style={small() ? { height: 84 } : { width: 92 }} />
-          <View style={small() ? { flex: 1, paddingHorizontal: 9, paddingTop: 7 } : { flex: 1, paddingLeft: 14, paddingRight: 12, justifyContent: "center" }}>
-            <Text style={{ numberOfLines: small() ? 1 : 2, fontSize: small() ? 14 : 16, lineHeight: small() ? 19 : 21, fontWeight: "600", color: INK }}>{props.order.flowers}</Text>
-            <View style={{ flexDirection: small() ? "column" : "row", gap: small() ? 0 : 10, marginTop: small() ? 0 : 3 }}>
-              <Text style={{ flex: small() ? undefined : 1, numberOfLines: 1, fontSize: small() ? 12 : 14, lineHeight: small() ? 17 : 20, color: MUTED }}>{props.order.who}</Text>
-              <Text style={{ fontSize: small() ? 12 : 14, lineHeight: small() ? 17 : 20, fontVariant: ["tabular-nums"], color: INK }}>{props.order.time}</Text>
-            </View>
+  // Only once this pull is over: the card must not take up what is left of it.
+  const free = () => loose() === id && setTimeout(() => loose.set(""), 60);
+
+  return (
+    <View
+      ref={(view) => view && cards.set(id, view)}
+      role="button"
+      focusable
+      accessibilityLabel={`${props.order.flowers} for ${props.order.who}, ${props.order.time}. ${place(id)}`}
+      accessibilityHint="Space picks it up, the arrows move it, Space puts it down"
+      accessibilityState={{ selected: mine() }}
+      captureKeys={["Space", "Enter", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]}
+      onKeyDown={(e) => {
+        if (e.key === " " || e.key === "Enter") {
+          if (e.repeat) return;
+          if (mine()) drop();
+          else if (!held()) lift(id, "keys");
+        } else keys(id, e.key);
+      }}
+      onBlur={() => mine() && held()?.by === "keys" && drop()}
+      pan={(held() && !mine()) || loose() === id ? undefined : { x: motion.x, y: motion.y }}
+      onTouchStart={(e) => (page = { x: e.pageX, y: e.pageY })}
+      onPanStart={(e) => {
+        origin = { x: (e.value?.x ?? 0) - e.translation.x, y: (e.value?.y ?? 0) - e.translation.y };
+        motion.late.set(origin.x);
+        lift(id, "hand");
+      }}
+      onTouchMove={(e) => {
+        if (!mine()) return;
+        const x = origin.x + e.pageX - page.x;
+        motion.late.spring(x, { stiffness: 130, damping: 20 });
+        carry(id, x, origin.y + e.pageY - page.y);
+      }}
+      onTouchEnd={free}
+      onTouchCancel={free}
+      onPanEnd={(e) => {
+        if (!mine()) return;
+        speed = { x: e.velocity.x, y: e.velocity.y };
+        if (e.cancelled) cancel();
+        else drop();
+      }}
+      class={`rounded-[14px] ${FOCUS}`}
+      style={{
+        position: "absolute",
+        left: 0,
+        top: 0,
+        ...size(),
+        zIndex: mine() ? 3 : top() === id ? 2 : 1,
+        cursor: mine() ? "grabbing" : "grab",
+        userSelect: "none",
+        translate: [motion.x, motion.y],
+        rotate: lean,
+        scale: motion.raised.interpolate({ inputRange: [0, 1], outputRange: [1, 1.03] }),
+      }}
+    >
+      <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, borderRadius: 14, boxShadow: "0 1px 2px rgba(24,44,32,0.14)" }} />
+      <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, borderRadius: 14, boxShadow: "0 4px 8px rgba(24,44,32,0.14), 0 18px 34px rgba(24,44,32,0.24)", opacity: motion.raised }} />
+      <View style={{ flex: 1, flexDirection: props.upright ? "column" : "row", borderRadius: 14, overflow: "hidden", backgroundColor: "#ffffff" }}>
+        <Shader source={BUNCH} uniforms={{ ...props.order.look, seed: ORDERS.indexOf(props.order) * 0.9 }} style={props.upright ? { height: 84 } : { width: 92 }} />
+        <View style={props.upright ? { flex: 1, paddingHorizontal: 9, paddingTop: 7 } : { flex: 1, paddingLeft: 14, paddingRight: 12, justifyContent: "center" }}>
+          <Text style={{ numberOfLines: props.upright ? 1 : 2, fontSize: props.upright ? 14 : 16, lineHeight: props.upright ? 19 : 21, fontWeight: "600", color: INK }}>{props.order.flowers}</Text>
+          <View style={{ flexDirection: props.upright ? "column" : "row", gap: props.upright ? 0 : 10, marginTop: props.upright ? 0 : 3 }}>
+            <Text style={{ flex: props.upright ? undefined : 1, numberOfLines: 1, fontSize: props.upright ? 12 : 14, lineHeight: props.upright ? 17 : 20, color: MUTED }}>{props.order.who}</Text>
+            <Text style={{ fontSize: props.upright ? 12 : 14, lineHeight: props.upright ? 17 : 20, fontVariant: ["tabular-nums"], color: INK }}>{props.order.time}</Text>
           </View>
         </View>
       </View>
-    );
-  };
+    </View>
+  );
+}
+
+function App() {
+  setColorScheme("light");
+  // Where things are. On a phone the cards are upright and three abreast.
+  const small = () => windowSize().width < 940;
+  const room = () => Math.min(windowSize().width - (small() ? 16 : 64), 1020);
+  const between = () => (small() ? 6 : 16);
+  const inset = () => (small() ? 5 : 10);
+  const wide = () => (room() - 2 * between()) / 3;
+  const card = () => ({ width: wide() - 2 * inset(), height: small() ? 150 : 100 });
+  const slot = (column: number, index: number) => ({ x: column * (wide() + between()) + inset(), y: HEAD + index * (card().height + GAP) });
+  const state = createBoard(ORDERS, COLUMNS, START, { size: card, pitch: () => wide() + between(), slot });
+  const { board, held, past, note, over, undo } = state;
+  const longest = () => Math.max(...board().map((ids) => ids.length));
+  const tall = () => Math.max(HEAD + Math.max(longest(), small() ? 4 : 5) * (card().height + GAP) + (over(1) ? 30 : 4), small() ? windowSize().height - 190 : 0);
 
   const ready = computed(() => board()[2].length);
   const shade = () => {
@@ -396,7 +426,7 @@ function App() {
           </View>
           <View style={{ height: tall() }}>
             <Each of={COLUMNS.map((column, i) => ({ ...column, i }))}>
-              {(column: () => (typeof COLUMNS)[number] & { i: number }) => {
+              {(column: () => Column & { i: number }) => {
                 const count = () => board()[column().i].length;
                 return (
                   <View
@@ -433,7 +463,7 @@ function App() {
             <If when={shade() !== null}>
               <View style={{ position: "absolute", left: 0, top: 0, ...card(), borderRadius: 14, backgroundColor: "rgba(31,60,42,0.10)", translate: [shade()?.x ?? 0, shade()?.y ?? 0] }} />
             </If>
-            <Each of={ORDERS} key={(order: Order) => order.id}>{(order: () => Order) => <Card order={order()} />}</Each>
+            <Each of={ORDERS} key={(order: Order) => order.id}>{(order: () => Order) => <Card order={order()} state={state} upright={small()} />}</Each>
           </View>
         </View>
       </Scroll>
