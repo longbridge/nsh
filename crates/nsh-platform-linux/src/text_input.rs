@@ -249,11 +249,6 @@ pub(crate) struct InputState {
     cancelling_composition: Cell<bool>,
     /// A multiline editor's lines of the configured height.
     lines: RefCell<LineBoxes>,
-    /// Does the paragraphs off the screen after a width change.
-    rewrap: RefCell<Option<glib::SourceId>>,
-    /// Does those that scroll on screen before that, in the frame that shows
-    /// them.
-    scrolled: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
     /// JS's value set during a composition, with its count: setting the
     /// text then would reset the input method, so it is applied when the
     /// composition ends.
@@ -713,78 +708,10 @@ impl Drop for InputState {
         {
             window.disconnect(handler);
         }
-        if let Some(source) = self.rewrap.take() {
-            source.remove();
-        }
-        self.forget_scrolled();
     }
 }
 
 impl InputState {
-    /// Gives the paragraphs that came on screen their line boxes before they
-    /// are painted, if a width change left them for later.
-    ///
-    /// Not at once: GTK also scrolls while it lays lines out, and aborts when
-    /// a tag then invalidates one (`gtk_text_view_validate_onscreen`).
-    fn scrolled_lines(self: &Rc<Self>) {
-        if self.lines.borrow().pending.is_none() || self.scrolled.borrow().is_some() {
-            return;
-        }
-        let Some(clock) = self.editor.borrow().widget().frame_clock() else {
-            return;
-        };
-        let weak = Rc::downgrade(self);
-        let handler = clock.connect_layout(move |_| {
-            let Some(input) = weak.upgrade() else { return };
-            input.forget_scrolled();
-            if let Editor::Area { scroller, view } = &*input.editor.borrow() {
-                let composition = input.composition.borrow();
-                let preedit = composition.as_deref().unwrap_or_default();
-                let height = scroller.height() as f32;
-                input.lines.borrow_mut().on_screen(view, height, preedit);
-                // GTK lays the lines out in this frame's layout, not as it
-                // paints them.
-                view.queue_allocate();
-            }
-        });
-        clock.request_phase(gtk::gdk::FrameClockPhase::LAYOUT);
-        *self.scrolled.borrow_mut() = Some((clock, handler));
-    }
-
-    fn forget_scrolled(&self) {
-        if let Some((clock, handler)) = self.scrolled.take() {
-            clock.disconnect(handler);
-        }
-    }
-
-    /// Does the paragraphs a width change left for later once the main loop
-    /// is idle, a slice at a time.
-    fn rewrap(self: &Rc<Self>) {
-        if self.lines.borrow().pending.is_none() || self.rewrap.borrow().is_some() {
-            return;
-        }
-        let weak = Rc::downgrade(self);
-        let source = glib::idle_add_local_full(LineBoxes::PRIORITY.into(), move || {
-            let Some(input) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let more = match &*input.editor.borrow() {
-                Editor::Area { view, .. } => {
-                    let composition = input.composition.borrow();
-                    let preedit = composition.as_deref().unwrap_or_default();
-                    input.lines.borrow_mut().rest(view, preedit)
-                }
-                Editor::Line(_) => false,
-            };
-            if !more {
-                input.rewrap.take();
-                input.forget_scrolled();
-            }
-            more.into()
-        });
-        *self.rewrap.borrow_mut() = Some(source);
-    }
-
     /// Gives the paragraphs an edit touched their line boxes.
     fn edited_lines(&self) {
         let Editor::Area { view, .. } = &*self.editor.borrow() else {
@@ -968,8 +895,6 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         composition: RefCell::new(None),
         cancelling_composition: Cell::new(false),
         lines: RefCell::default(),
-        rewrap: RefCell::default(),
-        scrolled: RefCell::default(),
         held: RefCell::new(None),
         cx: std::cell::OnceCell::new(),
         window: RefCell::new(None),
@@ -1150,12 +1075,7 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
             // Scrolling the text moves the caret.
             let c = cx.clone();
             let adjustment = scroller.vadjustment();
-            adjustment.connect_value_changed(move |_| {
-                if let Some(input) = c.input.upgrade() {
-                    input.scrolled_lines();
-                }
-                c.caret_moved();
-            });
+            adjustment.connect_value_changed(move |_| c.caret_moved());
             // And moves a built-in bar's thumb, as the text's size does.
             let c = cx.clone();
             adjustment.connect_value_changed(move |_| c.scrolled());
@@ -1299,11 +1219,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         }
         *input.editor.borrow_mut() = editor.clone();
         // The tags are the old editor's.
-        let width = input.lines.borrow().width;
-        input.lines.replace(LineBoxes {
-            width,
-            ..Default::default()
-        });
+        input.lines.take();
         crate::access::editor_replaced(surface, view, &editor.widget());
         input.replace_text(&text);
         place(view, &input);
@@ -1456,7 +1372,7 @@ fn auto_focus(input: &Rc<InputState>, editor: &Editor) {
 }
 
 /// Places the editor and the placeholder at the content box.
-fn place(view: &NshView, input: &Rc<InputState>) {
+fn place(view: &NshView, input: &InputState) {
     let content = input.content.get().unwrap_or_else(|| {
         let f = view.state().frame;
         Bounds {
@@ -1552,13 +1468,6 @@ fn place(view: &NshView, input: &Rc<InputState>) {
             } else {
                 content
             };
-            // The width the view gives the scroller.
-            let width = content.size.width.0.ceil() as i32;
-            let composition = input.composition.borrow();
-            let preedit = composition.as_deref().unwrap_or_default();
-            let height = content.size.height.0;
-            input.lines.borrow_mut().wrap(text, width, height, preedit);
-            input.rewrap();
             view.set_native(scroller, content);
         }
     }
@@ -1583,78 +1492,47 @@ fn place(view: &NshView, input: &Rc<InputState>) {
 /// line gap, as [`crate::text`] measures the input's box: a text view, like
 /// Pango, leaves the gap out. The line height factor then stretches the runs
 /// too, as pixels are whole and the gap is not ([`natural_line`]). Here each
-/// run has a factor of its own, for the wrapped line it is on
-/// ([`natural_factors`]): one for the whole paragraph would squeeze the lines
-/// that hold only the main font.
-///
-/// Those lines depend on the width. As GTK does with its own line layout, a
-/// width change does the paragraphs on screen at once ([`Self::on_screen`])
-/// and the rest while the main loop is idle ([`Self::rest`]). Until then they
-/// keep the boxes of an older width, a few pixels off.
+/// font in a paragraph has a factor of its own ([`natural_factor`]): one for
+/// all would squeeze the lines that hold only the main font. The fonts shrink
+/// into the box of one of them ([`leading_font`]), wherever the text wraps, so
+/// a new width changes nothing; a wrapped line without that font is then lower
+/// than the others.
 ///
 /// GTK gives an input method's composition no line height: one in a taller
 /// fallback font makes its own line taller until it is committed, with
 /// either kind of line.
 #[derive(Default)]
 struct LineBoxes {
-    /// What the boxes were measured for.
-    measured: Option<Measured>,
-    /// The width the lines wrap at (0: not laid out yet).
-    width: i32,
+    /// The text view and what the boxes were measured for.
+    measured: Option<(gtk::TextView, gtk::pango::FontDescription, i32)>,
     /// The height of a line without a `lineHeight`.
     natural: f32,
     /// The main font's ascent and height.
     main: (f32, f32),
+    /// The fonts seen in text without a `lineHeight`.
+    fonts: Vec<(gtk::pango::Font, FontMetrics)>,
     /// The tags of the text that does not have the main font's box.
     tags: Vec<(ParagraphBox, gtk::TextTag)>,
-    /// A tag without a look, on the text whose boxes may be another width's.
-    /// It moves with the text as that is edited.
-    pending: Option<gtk::TextTag>,
     /// The character range edited, until the buffer says it has changed.
     edited: Option<(i32, i32)>,
 }
 
-/// What [`LineBoxes`] were measured for.
-#[derive(Clone, PartialEq)]
-struct Measured {
-    view: gtk::TextView,
-    font: gtk::pango::FontDescription,
-    /// The configured height (0: none).
-    height: i32,
-    /// What else changes where the lines wrap.
-    letter_spacing: f32,
-    features: String,
-}
-
 impl LineBoxes {
-    /// Just before GTK lays out the lines off the screen, which it then does
-    /// once, and after input and painting.
-    const PRIORITY: i32 = gtk::TEXT_VIEW_PRIORITY_VALIDATE as i32 - 1;
-    /// How long the main thread does paragraphs before it looks for input: a
-    /// quarter of a frame at 120 Hz.
-    const SLICE: std::time::Duration = std::time::Duration::from_millis(2);
-
     /// Measures the boxes for `style`, unless they are measured already.
     fn configure(&mut self, view: &gtk::TextView, style: &ResolvedTextStyle) {
         let font = crate::text::main_font_description(style);
         let height = style.line_height.0.round() as i32;
-        let measured = Measured {
-            view: view.clone(),
-            font,
-            height,
-            letter_spacing: style.letter_spacing.0,
-            features: font_features(style),
-        };
+        let measured = (view.clone(), font, height);
         if self.measured.as_ref() == Some(&measured) {
             return;
         }
         let table = view.buffer().tag_table();
-        let tags = self.tags.drain(..).map(|(_, tag)| tag);
-        for tag in tags.chain(self.pending.take()) {
+        for (_, tag) in self.tags.drain(..) {
             table.remove(&tag);
         }
-        self.main = font_line(view, &measured.font, "Ag");
-        let metrics = view.pango_context().metrics(Some(&measured.font), None);
+        self.fonts.clear();
+        self.main = font_line(view, &measured.1, "Ag");
+        let metrics = view.pango_context().metrics(Some(&measured.1), None);
         let gap = metrics.height() - metrics.ascent() - metrics.descent();
         self.natural = natural_line(self.main.1, gap.max(0) as f32 / gtk::pango::SCALE as f32);
         let main = self.plain_box(height);
@@ -1695,105 +1573,14 @@ impl LineBoxes {
         self.edited = Some((start, end));
     }
 
-    /// Notes the width the lines wrap at, in a view `height` high. What a run
-    /// beside others needs depends on the lines, so paragraphs with such runs
-    /// are done again: here those on screen, the others in [`Self::rest`].
-    fn wrap(&mut self, view: &gtk::TextView, width: i32, height: f32, preedit: &str) {
-        let wraps = self.measured.as_ref().is_some_and(|m| m.height <= 0);
-        if std::mem::replace(&mut self.width, width) != width && wraps {
-            let buffer = view.buffer();
-            let (start, end) = buffer.bounds();
-            if self.pending.is_none() && next_mixed(start).is_some() {
-                let tag = gtk::TextTag::new(None);
-                buffer.tag_table().add(&tag);
-                self.pending = Some(tag);
-            }
-            if let Some(pending) = &self.pending {
-                buffer.apply_tag(pending, &start, &end);
-            }
-            if !preedit.is_empty() {
-                let caret = buffer.iter_at_mark(&buffer.get_insert()).line();
-                self.apply(view, caret, caret, preedit);
-            }
-        }
-        self.on_screen(view, height, preedit);
-    }
-
-    /// Does the pending paragraphs on screen in a view `height` high.
-    ///
-    /// It adds up the heights the paragraphs have at the new width, as GTK
-    /// still has the old ones where it has not laid the text out again. One
-    /// that is not measured here counts as a single line, so some below the
-    /// screen are done too.
-    fn on_screen(&mut self, view: &gtk::TextView, height: f32, preedit: &str) {
-        if self.pending.is_none() {
-            return;
-        }
-        // GTK keeps the first paragraph where it is. Where that leaves the
-        // view past the end of the text it scrolls, and so comes back here.
-        let y = view.vadjustment().map_or(0.0, |a| a.value()) as i32;
-        let (first, top) = view.line_at_y(y);
-        let (first, over) = (first.line(), (y - top) as f32);
-        let mut below = 0.0;
-        for line in first..view.buffer().line_count() {
-            if below >= over + height {
-                break;
-            }
-            below += self.redo(view, line, preedit);
-        }
-    }
-
-    /// Does the paragraph `line` if it is pending: the least height it has.
-    fn redo(&mut self, view: &gtk::TextView, line: i32, preedit: &str) -> f32 {
-        let mut lines = 1;
-        if let Some(pending) = &self.pending
-            && let Some(start) = view.buffer().iter_at_line(line)
-            && start.has_tag(pending)
-            && next_mixed(start) == Some(line)
-        {
-            lines = self.apply(view, line, line, preedit);
-        }
-        // GTK rounds a paragraph's height.
-        (lines as f32 * self.natural).floor()
-    }
-
-    /// Does pending paragraphs from the top for [`Self::SLICE`]: whether any
-    /// are left.
-    fn rest(&mut self, view: &gtk::TextView, preedit: &str) -> bool {
-        let until = std::time::Instant::now() + Self::SLICE;
-        let buffer = view.buffer();
-        while let Some(pending) = self.pending.clone() {
-            let mut start = buffer.start_iter();
-            if !start.has_tag(&pending) && !start.forward_to_tag_toggle(Some(&pending)) {
-                buffer.tag_table().remove(&pending);
-                self.pending = None;
-                break;
-            }
-            start.set_line_offset(0);
-            let mixed = next_mixed(start).and_then(|line| buffer.iter_at_line(line));
-            let end = mixed.unwrap_or(buffer.end_iter());
-            buffer.remove_tag(&pending, &start, &end);
-            if let Some(mixed) = mixed.filter(|at| *at == start || at.has_tag(&pending)) {
-                self.apply(view, mixed.line(), mixed.line(), preedit);
-            }
-            if std::time::Instant::now() >= until {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Gives the paragraphs `first` to `last` their boxes. `preedit` is the
-    /// input method's composition, shown at the caret. Returns how many lines
-    /// they have at least.
-    fn apply(&mut self, view: &gtk::TextView, first: i32, last: i32, preedit: &str) -> usize {
-        let Some(measured) = self.measured.clone() else {
-            return 0;
+    /// input method's composition, shown in the caret's paragraph.
+    fn apply(&mut self, view: &gtk::TextView, first: i32, last: i32, preedit: &str) {
+        let Some((_, font, height)) = self.measured.clone() else {
+            return;
         };
-        let mut lines = 0;
-        let height = measured.height;
         let buffer = view.buffer();
-        let caret = buffer.iter_at_mark(&buffer.get_insert());
+        let caret = buffer.iter_at_mark(&buffer.get_insert()).line();
         let plain = self.plain_box(height);
         for line in first..=last {
             let Some(start) = buffer.iter_at_line(line) else {
@@ -1804,34 +1591,25 @@ impl LineBoxes {
                 end.forward_to_line_end();
             }
             let mut text = buffer.text(&start, &end, true).to_string();
-            let mut composed = 0..0;
-            if line == caret.line() && !preedit.is_empty() {
-                let at = buffer.text(&start, &caret, true).len();
-                text.insert_str(at, preedit);
-                composed = at..at + preedit.len();
-            }
+            let composing = line == caret && !preedit.is_empty();
             // The boxes, and the character of the paragraph each starts at.
-            let mut wrapped = 1;
             let boxes = if height > 0 {
+                if composing {
+                    text.push_str(preedit);
+                }
                 let metrics = if text.is_ascii() {
                     self.main
                 } else {
-                    font_line(view, &measured.font, &text)
+                    font_line(view, &font, &text)
                 };
                 vec![(0, paragraph_box(height, self.main, metrics))]
             } else if text.is_ascii() {
                 vec![(0, natural_main_box(self.natural, self.main))]
             } else {
-                let runs = font_runs(view, &measured, self.width, &text);
-                wrapped = runs.len();
-                self.natural_boxes(&runs, &text, composed)
+                self.natural_boxes(view, &font, &text, composing)
             };
-            lines += wrapped;
             let mut next = start;
             next.forward_line();
-            if let Some(pending) = &self.pending {
-                buffer.remove_tag(pending, &start, &next);
-            }
             let tags: Vec<_> = boxes
                 .iter()
                 .map(|(_, b)| (*b != plain).then(|| self.tag(&buffer, *b)))
@@ -1860,74 +1638,67 @@ impl LineBoxes {
                 }
             }
         }
-        lines
     }
 
     /// The boxes of a paragraph of `text` without a `lineHeight`, each with
-    /// the character it starts at, from the runs of its `lines`. The bytes
-    /// `composed` of the text are an input method's, not the buffer's.
+    /// the character it starts at. An input method is `composing` in it.
     fn natural_boxes(
-        &self,
-        lines: &[Vec<FontRun>],
+        &mut self,
+        view: &gtk::TextView,
+        font: &gtk::pango::FontDescription,
         text: &str,
-        composed: std::ops::Range<usize>,
+        composing: bool,
     ) -> Vec<(i32, ParagraphBox)> {
-        // GTK does not shrink the composition, so pixels would come on top of
-        // its own line's height.
-        let (above, mut below) = if composed.is_empty() {
-            natural_pixels(self.natural, self.main, lines.iter().flatten())
-        } else {
-            (0, 0)
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrFontDesc::new(font));
+        // Finds the fonts without shaping the text, as a layout would.
+        let context = view.pango_context();
+        let items = gtk::pango::itemize(&context, text, 0, text.len() as i32, &attrs, None);
+        let runs: Vec<_> = items
+            .iter()
+            .map(|item| (self.font_metrics(item.analysis().font()), item.num_chars()))
+            .collect();
+        let Some(lead) = leading_font(self.main, &runs) else {
+            return vec![(0, natural_main_box(self.natural, self.main))];
         };
+        let (mut above, mut below) = natural_pixels(self.natural, self.main, lead);
         let inside = above + below;
-        // Without pixels a line of fallback fonts alone has its baseline too
-        // low. The last one can still have pixels below: the box would cut off
-        // what hangs under it.
-        let last = lines.iter().rposition(|line| !line.is_empty());
-        if let Some(last) = last.filter(|_| inside == 0 && composed.is_empty()) {
-            below = natural_pixels(self.natural, self.main, &lines[last]).1;
+        let height = self.natural - inside as f32;
+        if composing {
+            // GTK does not shrink the composition: its line takes them.
+            (above, below) = (0, 0);
         }
-        let mut factors: Vec<(usize, f32)> = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            let pixels = if Some(i) == last {
-                above + below
-            } else {
-                inside
-            };
-            let height = self.natural - pixels as f32;
-            let shrinks = natural_factors(height, self.main, line);
-            factors.extend(line.iter().zip(shrinks).map(|(run, f)| (run.start, f)));
-        }
-        // A line's runs come in the order they are drawn.
-        factors.sort_unstable_by_key(|(start, _)| *start);
         let mut boxes: Vec<(i32, ParagraphBox)> = Vec::new();
-        let (mut chars, mut byte) = (0, 0);
-        for (start, shrink) in factors {
-            // Where the run starts in the buffer's text.
-            let to = start.max(byte);
-            let skip = composed.start.clamp(byte, to)..composed.end.clamp(byte, to);
-            chars += text[byte..skip.start].chars().count() + text[skip.end..to].chars().count();
-            byte = to;
+        let mut start = 0;
+        for (font, chars) in runs {
             let b = ParagraphBox {
                 above,
                 below,
                 inside,
-                shrink,
+                shrink: natural_factor(height, lead, font),
             };
-            // A run of the composition alone has no text to tag.
-            if boxes.last().is_some_and(|(at, _)| *at == chars as i32) {
-                boxes.pop();
-            }
             if boxes.last().is_none_or(|(_, last)| *last != b) {
-                boxes.push((chars as i32, b));
+                boxes.push((start, b));
             }
-        }
-        // A paragraph takes the pixels of its first character, in a run or not.
-        match boxes.first_mut() {
-            Some((at, _)) => *at = 0,
-            None => boxes.push((0, natural_main_box(self.natural, self.main))),
+            start += chars;
         }
         boxes
+    }
+
+    /// The metrics of `font`, measured once.
+    fn font_metrics(&mut self, font: gtk::pango::Font) -> FontMetrics {
+        if let Some((_, metrics)) = self.fonts.iter().find(|(f, _)| *f == font) {
+            return *metrics;
+        }
+        // Every glyph's logical box is as high as the font.
+        let (_, logical) = font.glyph_extents(gtk::pango::GLYPH_EMPTY);
+        let pixels = |units: i32| units as f32 / gtk::pango::SCALE as f32;
+        let metrics = FontMetrics {
+            ascent: pixels(-logical.y()),
+            height: pixels(logical.height()),
+        };
+        self.fonts.push((font, metrics));
+        metrics
     }
 
     /// The tag of `paragraph`.
@@ -1949,17 +1720,6 @@ impl LineBoxes {
     }
 }
 
-/// The next paragraph from the start of one, `at`, that has a tag on a part of
-/// it: several fonts. The others need the same boxes at any width.
-fn next_mixed(mut at: gtk::TextIter) -> Option<i32> {
-    while at.forward_to_tag_toggle(None::<&gtk::TextTag>) && !at.is_end() {
-        if !at.starts_line() {
-            return Some(at.line());
-        }
-    }
-    None
-}
-
 /// The ascent and height of a line of `text` in `font`, with its fallback
 /// fonts.
 fn font_line(view: &gtk::TextView, font: &gtk::pango::FontDescription, text: &str) -> (f32, f32) {
@@ -1969,69 +1729,19 @@ fn font_line(view: &gtk::TextView, font: &gtk::pango::FontDescription, text: &st
     (pixels(layout.baseline()), pixels(layout.size().1))
 }
 
-/// A run of a line in one font.
-#[derive(Clone, Copy, Debug)]
-struct FontRun {
-    /// Its first byte in the paragraph.
-    start: usize,
+/// How high a font's text is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FontMetrics {
     ascent: f32,
     height: f32,
 }
 
-impl FontRun {
+impl FontMetrics {
     /// How far its center, which a line height factor leaves in place, is
     /// above the baseline.
     fn center(&self) -> f32 {
         self.ascent - self.height / 2.0
     }
-}
-
-/// The runs of each line of `text`, with its fallback fonts, as a text view
-/// `width` pixels wide wraps it (0: not wrapped).
-fn font_runs(
-    view: &gtk::TextView,
-    measured: &Measured,
-    width: i32,
-    text: &str,
-) -> Vec<Vec<FontRun>> {
-    let layout = view.create_pango_layout(Some(text));
-    layout.set_font_description(Some(&measured.font));
-    if width > 0 {
-        // The view keeps a pixel for its caret.
-        layout.set_width((width - 1).max(1).saturating_mul(gtk::pango::SCALE));
-        layout.set_wrap(gtk::pango::WrapMode::WordChar);
-    }
-    let attrs = gtk::pango::AttrList::new();
-    if measured.letter_spacing != 0.0 {
-        let spacing = (measured.letter_spacing * gtk::pango::SCALE as f32) as i32;
-        attrs.insert(gtk::pango::AttrInt::new_letter_spacing(spacing));
-    }
-    if !measured.features.is_empty() {
-        attrs.insert(gtk::pango::AttrFontFeatures::new(&measured.features));
-    }
-    layout.set_attributes(Some(&attrs));
-    let pixels = |units: i32| units as f32 / gtk::pango::SCALE as f32;
-    let mut lines = vec![Vec::new()];
-    let mut iter = layout.iter();
-    loop {
-        if let Some(run) = iter.run_readonly() {
-            let (_, logical) = iter.run_extents();
-            lines.last_mut().expect("a line").push(FontRun {
-                start: run.item().offset() as usize,
-                ascent: pixels(iter.baseline() - logical.y()),
-                height: pixels(logical.height()),
-            });
-        } else {
-            // Each line ends with no run.
-            lines.push(Vec::new());
-        }
-        if !iter.next_run() {
-            break;
-        }
-    }
-    // Nothing follows the last line.
-    lines.pop_if(|line| line.is_empty());
-    lines
 }
 
 /// What puts a paragraph's lines on the main font's baseline.
@@ -2071,32 +1781,32 @@ fn natural_main_box(height: f32, main: (f32, f32)) -> ParagraphBox {
     }
 }
 
-/// The run that sets the box of lines with `runs`, the others shrinking into
-/// it: one in the `main` font (ascent, height), else the one that puts the
-/// baseline the nearest to that font's.
-fn leading_run<'a>(
-    main: (f32, f32),
-    runs: impl IntoIterator<Item = &'a FontRun>,
-) -> Option<&'a FontRun> {
-    let center = main.0 - main.1 / 2.0;
-    let off = |run: &FontRun| (run.center() - center).abs();
-    runs.into_iter().min_by(|a, b| off(a).total_cmp(&off(b)))
+/// The font that sets the box of a paragraph's lines, the others shrinking
+/// into it, from its `runs` and their characters: the highest one, as the
+/// Chinese of a text with a few Latin words. The `main` one (ascent, height)
+/// where so much stands without the highest that it may fill a line, which
+/// would lose its spacing.
+fn leading_font(main: (f32, f32), runs: &[(FontMetrics, i32)]) -> Option<FontMetrics> {
+    // About 8 em of Latin text: a wrapped line has room for more.
+    const SHORT: i32 = 16;
+    let fonts = runs.iter().map(|(font, _)| *font);
+    let highest = fonts.clone().max_by(|a, b| a.height.total_cmp(&b.height))?;
+    let (mut longest, mut stretch) = (0, 0);
+    for (font, chars) in runs {
+        stretch = if *font == highest { 0 } else { stretch + chars };
+        longest = longest.max(stretch);
+    }
+    let main = fonts.clone().find(|font| font.height == main.1);
+    Some(main.filter(|_| longest > SHORT).unwrap_or(highest))
 }
 
-/// The pixels above and below the lines of a paragraph with `runs`, part of
-/// their `height`, that put a line of fallback fonts alone on the `main`
-/// font's baseline, to a quarter of a pixel. A paragraph with text in the main font
-/// has none: a line of that font has no room for them.
-fn natural_pixels<'a>(
-    height: f32,
-    main: (f32, f32),
-    runs: impl IntoIterator<Item = &'a FontRun>,
-) -> (i32, i32) {
-    // The main font's height tells it: Pango may move its baseline a little on
-    // a line that starts in another font.
-    let Some(lead) = leading_run(main, runs).filter(|run| run.height != main.1) else {
+/// The pixels above and below the lines of a paragraph, part of their
+/// `height`, that put its `lead` font on the `main` font's baseline, to a
+/// quarter of a pixel. The main font itself needs none.
+fn natural_pixels(height: f32, main: (f32, f32), lead: FontMetrics) -> (i32, i32) {
+    if lead.height == main.1 {
         return (0, 0);
-    };
+    }
     // Each pixel on one side moves the center of the rest by half of one.
     let off = 2.0 * (lead.center() - (main.0 - main.1 / 2.0));
     // The rest reaches from the baseline at least: pixels stay on their side.
@@ -2110,26 +1820,18 @@ fn natural_pixels<'a>(
     if off > 0.0 { (0, pixels) } else { (pixels, 0) }
 }
 
-/// The line height factor of each of a line's `runs` for the line to be
-/// `height` high. The factor scales a run around its center.
-fn natural_factors(height: f32, main: (f32, f32), runs: &[FontRun]) -> Vec<f32> {
-    let Some(lead) = leading_run(main, runs) else {
-        return Vec::new();
-    };
+/// The line height factor of `font` in a paragraph whose `lead` font makes
+/// lines `height` high. The factor scales a run around its center.
+fn natural_factor(height: f32, lead: FontMetrics, font: FontMetrics) -> f32 {
     let center = lead.center();
     // A line reaches to its baseline, also from a run scaled off it.
     let scaled = height.min(2.0 * (height - center.abs())).max(1.0);
-    let (above, below) = (scaled / 2.0 + center, scaled / 2.0 - center);
-    runs.iter()
-        .map(|run| {
-            if (run.ascent, run.height) == (lead.ascent, lead.height) {
-                return scaled / run.height.max(1.0);
-            }
-            // As much as fits on either side of its center; 0 is no factor.
-            let half = (above - run.center()).min(below + run.center());
-            (2.0 * half / run.height.max(1.0)).clamp(0.01, 1.0)
-        })
-        .collect()
+    if font == lead {
+        return scaled / font.height.max(1.0);
+    }
+    // As much as fits on either side of its center; 0 is no factor.
+    let half = (scaled / 2.0 - (center - font.center()).abs()).max(0.0);
+    (2.0 * half / font.height.max(1.0)).clamp(0.01, 1.0)
 }
 
 /// The box of a paragraph whose line has `metrics` (ascent, height) among
@@ -2246,9 +1948,17 @@ fn css(config: &InputConfig) -> String {
         if s.italic { "italic" } else { "normal" },
         s.letter_spacing.0,
     );
-    let features = font_features(s);
-    if !features.is_empty() {
-        let _ = write!(font, " font-feature-settings: {features};");
+    let mut features = s.font_feature_settings.effective(s.font_variant).peekable();
+    if features.peek().is_some() {
+        font.push_str(" font-feature-settings: ");
+        for (i, (tag, value)) in features.enumerate() {
+            if i != 0 {
+                font.push_str(", ");
+            }
+            let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
+            let _ = write!(font, "\"{tag}\" {value}");
+        }
+        font.push(';');
     }
     if s.font_variation_settings != Default::default() {
         let _ = write!(
@@ -2293,21 +2003,6 @@ fn css(config: &InputConfig) -> String {
          background-color: {selection}; color: {color}; }}"
     );
     css
-}
-
-/// The OpenType features of `style` as CSS and Pango write them, empty for
-/// none.
-fn font_features(style: &ResolvedTextStyle) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for (tag, value) in style.font_feature_settings.effective(style.font_variant) {
-        if !out.is_empty() {
-            out.push_str(", ");
-        }
-        let tag = std::str::from_utf8(&tag).expect("validated ASCII tag");
-        let _ = write!(out, "\"{tag}\" {value}");
-    }
-    out
 }
 
 /// The rule that makes the placeholder's lines `height` pixels high.
@@ -2892,45 +2587,43 @@ mod tests {
         let main = (14.5, 18.0);
         assert_eq!(natural_main_box(18.0, main).shrink, 1.0);
         assert_eq!(natural_main_box(18.5, main).shrink, 18.5 / 18.0);
-        let run = |(ascent, height)| FontRun {
-            start: 0,
-            ascent,
-            height,
+        let font = |(ascent, height)| FontMetrics { ascent, height };
+        // How far a line of `fonts` reaches above and below its baseline.
+        let reach = |height: f32, lead: FontMetrics, fonts: &[FontMetrics]| {
+            fonts.iter().fold((0f32, 0f32), |(above, below), font| {
+                let half = font.height * natural_factor(height, lead, *font) / 2.0;
+                (
+                    above.max(half + font.center()),
+                    below.max(half - font.center()),
+                )
+            })
         };
-        // How far a line reaches above and below its baseline.
-        let reach = |runs: &[FontRun], factors: &[f32]| {
-            let sides = runs.iter().zip(factors).map(|(run, f)| {
-                let half = run.height * f / 2.0;
-                (half + run.center(), half - run.center())
-            });
-            sides.fold((0f32, 0f32), |(a, d), (up, down)| (a.max(up), d.max(down)))
-        };
-        let (latin, cjk, emoji) = (run(main), run((18.5, 23.0)), run((15.0, 19.0)));
+        let (latin, cjk, emoji) = (font(main), font((18.5, 23.0)), font((15.0, 19.0)));
+        // The highest font leads, unless a line may do without it; with no
+        // text in the main one it does.
+        let lead = |runs: &[(FontMetrics, i32)]| leading_font(main, runs).expect("a font");
+        assert_eq!(lead(&[(cjk, 9), (latin, 6), (cjk, 1), (latin, 16)]), cjk);
+        assert_eq!(lead(&[(cjk, 90), (latin, 17), (cjk, 90)]), latin);
+        assert_eq!(lead(&[(latin, 9), (emoji, 1), (latin, 9), (cjk, 1)]), latin);
+        assert_eq!(lead(&[(emoji, 90), (cjk, 1)]), cjk);
         // Beside the main font the others shrink into its box, which is as
         // on a line of its own.
-        assert_eq!(natural_pixels(18.5, main, &[cjk, latin]), (0, 0));
-        assert_eq!(natural_factors(18.5, main, &[latin]), [18.5 / 18.0]);
-        // Also with its baseline moved by a line that starts in another font.
-        let moved = run((main.0 + 0.42, main.1));
-        assert_eq!(natural_pixels(18.5, main, &[cjk, moved]), (0, 0));
-        for runs in [[latin, cjk, emoji], [emoji, cjk, latin]] {
-            let factors = natural_factors(18.5, main, &runs);
-            let (above, below) = reach(&runs, &factors);
-            assert!((above - 14.75).abs() < 0.01, "{factors:?}: {above}");
-            assert!((below - 3.75).abs() < 0.01, "{factors:?}: {below}");
-        }
-        // Alone they fill the height, and pixels put them on its baseline.
-        for (main, runs) in [
+        assert_eq!(natural_pixels(18.5, main, latin), (0, 0));
+        assert_eq!(natural_factor(18.5, latin, latin), 18.5 / 18.0);
+        let (above, below) = reach(18.5, latin, &[latin, cjk, emoji]);
+        assert!((above - 14.75).abs() < 0.01, "{above}");
+        assert!((below - 3.75).abs() < 0.01, "{below}");
+        // A higher one fills the height, and pixels put it on its baseline.
+        for (main, fonts) in [
             (main, &[cjk][..]),
-            (main, &[cjk, emoji]),
+            (main, &[cjk, emoji, latin]),
             // One whose scaled run ends above the baseline.
             ((13.25, 18.0), &[cjk]),
         ] {
-            let (over, under) = natural_pixels(18.5, main, runs);
+            let (over, under) = natural_pixels(18.5, main, cjk);
             let height = 18.5 - (over + under) as f32;
-            let factors = natural_factors(height, main, runs);
-            let (above, below) = reach(runs, &factors);
-            assert!((above + below - height).abs() < 0.01, "{runs:?}");
+            let (above, below) = reach(height, cjk, fonts);
+            assert!((above + below - height).abs() < 0.01, "{fonts:?}");
             assert!((over as f32 + above - main.0 - 0.25).abs() <= 0.5);
         }
     }
@@ -2965,6 +2658,7 @@ mod tests {
             let with_emoji = format!("{wrapped}\u{1f600}");
             let cjk = "\u{4e2d}\u{6587}".repeat(30);
             let cjk_with_latin = format!("{cjk} wrapped {cjk}");
+            let cjk_with_phrase = format!("{cjk} wrapped wrapped {cjk}");
             let cjk_with_emoji = format!("{cjk}\u{1f600}{cjk}");
             let ten = ["Line"; 10].join("\n");
             let mut areas = Vec::new();
@@ -2997,6 +2691,7 @@ mod tests {
                         (&with_emoji, 0),
                         (&cjk, 0),
                         (&cjk_with_latin, 0),
+                        (&cjk_with_phrase, 0),
                         (&cjk_with_emoji, 0),
                     ] {
                         if !chinese && text.contains(['\u{4e2d}', '\u{4f60}']) {
@@ -3013,9 +2708,6 @@ mod tests {
                         let buffer = view.buffer();
                         buffer.set_text(text);
                         boxes.apply(&view, 0, buffer.line_count() - 1, "");
-                        // Laid out narrower first: other runs share a line then.
-                        boxes.wrap(&view, 120, f32::MAX, "");
-                        boxes.wrap(&view, 220, f32::MAX, "");
                         let mut measured = nsh_core::AttributedText::default();
                         measured.push(text, style);
                         if text.is_empty() || text.ends_with('\n') {
@@ -3065,27 +2757,6 @@ mod tests {
                 }
                 out
             };
-            // The last line's caret hangs as far under its paragraph, whether
-            // or not the lines above it hold the main font too: to a pixel.
-            for (family, size, text, _, view, _) in &areas {
-                if text != &cjk_with_latin {
-                    continue;
-                }
-                let hang = |view: &gtk::TextView| {
-                    let mut at = view.buffer().end_iter();
-                    let (y, height) = view.line_yrange(&at);
-                    at.backward_char();
-                    let caret = view.cursor_locations(Some(&at)).0;
-                    caret.y() + caret.height() - y - height
-                };
-                let alone = areas
-                    .iter()
-                    .find(|(f, s, t, ..)| (f, s, t) == (family, size, &cjk))
-                    .map(|(.., view, _)| hang(view))
-                    .expect("an area");
-                let off = hang(view) - alone;
-                assert!(off.abs() <= 1, "{family} at {size}: {off}");
-            }
             // The character at the end moves none of the lines above its own.
             for (family, size, text, _, view, _) in &areas {
                 if ![&with_cjk, &with_emoji].contains(&text) {
@@ -3108,10 +2779,18 @@ mod tests {
                 .collect();
             window.destroy();
             for (name, lines, got, height) in heights {
-                // A text view's paragraphs are whole pixels high.
-                let slack = 0.51 * lines.max(1) as f32;
+                // A text view's paragraphs are whole pixels high, and Pango
+                // rounds each of their lines a little.
+                let slack = 0.55 * lines.max(1) as f32;
+                let off = got as f32 - height;
+                // Beside more Latin text the lines of Chinese alone shrink too.
+                let least = if name.contains("\u{6587} wrapped wrapped \u{4e2d}") {
+                    -0.2 * height
+                } else {
+                    -slack
+                };
                 assert!(
-                    (got as f32 - height).abs() <= slack,
+                    (least..=slack).contains(&off),
                     "{name}: {got}, and {height} as a text"
                 );
             }
@@ -3204,7 +2883,6 @@ mod tests {
             add_provider(&view, &provider);
             let boxes = Rc::new(RefCell::new(LineBoxes::default()));
             boxes.borrow_mut().configure(&view, &style);
-            boxes.borrow_mut().wrap(&view, 220, f32::MAX, "");
             // As `preedit_changed` does, before the view shows the text.
             let b = boxes.clone();
             view.connect_preedit_changed(move |view, text| {
@@ -3265,21 +2943,17 @@ mod tests {
         });
     }
 
-    /// A shown area of paragraphs in two fonts.
+    /// A multiline input in a surface, with 30 paragraphs in two fonts.
     struct Area {
         surface: Rc<Surface>,
-        window: gtk::Window,
         input: Rc<InputState>,
-        scroller: gtk::ScrolledWindow,
-        view: gtk::TextView,
         config: InputConfig,
     }
 
     impl Area {
         const ID: nsh_core::NodeId = 2;
 
-        /// `count` paragraphs in a box `width` × `height`, all laid out.
-        fn new(count: usize, width: f32, height: f32) -> Area {
+        fn new() -> Area {
             use nsh_core::{MountItem, ROOT_ID, ViewKind};
             let config = InputConfig {
                 multiline: true,
@@ -3311,44 +2985,25 @@ mod tests {
                 ],
             );
             let input = crate::gtk_test::view(&surface, id).state().input.clone();
-            let input = input.expect("input state");
-            let Editor::Area { scroller, view } = input.editor.borrow().clone() else {
-                panic!("a multiline editor");
-            };
-            let window = gtk::Window::new();
-            window.set_default_size(700, 500);
-            window.set_child(Some(&surface.root));
-            window.present();
             let area = Area {
                 surface,
-                window,
-                input,
-                scroller,
-                view,
+                input: input.expect("input state"),
                 config,
             };
-            let text: Vec<_> = (0..count).map(paragraph).collect();
-            area.view.buffer().set_text(&text.join("\n"));
-            area.resize(width, height);
-            area.settle();
+            // Chinese with a Latin word somewhere in it.
+            let cjk = |n| "\u{4e2d}\u{6587}".repeat(n);
+            let text: Vec<_> = (0..30)
+                .map(|i| format!("{} wrapped {}", cjk(5 + i), cjk(56 - i)))
+                .collect();
+            area.view().buffer().set_text(&text.join("\n"));
             area
         }
 
-        fn resize(&self, width: f32, height: f32) {
-            let frame = crate::gtk_test::frame(0.0, 0.0, width, height);
-            crate::gtk_test::apply(
-                &self.surface,
-                &[
-                    nsh_core::MountItem::Frame {
-                        id: Area::ID,
-                        frame,
-                    },
-                    nsh_core::MountItem::InputContent {
-                        id: Area::ID,
-                        content: frame,
-                    },
-                ],
-            );
+        fn view(&self) -> gtk::TextView {
+            let Editor::Area { view, .. } = &*self.input.editor.borrow() else {
+                panic!("a multiline editor");
+            };
+            view.clone()
         }
 
         fn configure(&self, config: &InputConfig) {
@@ -3356,449 +3011,95 @@ mod tests {
             super::config(&self.surface, &view, config);
         }
 
-        fn pending(&self) -> bool {
-            self.input.lines.borrow().pending.is_some()
-        }
-
-        /// Waits until the editor has the size of the box and nothing is left
-        /// to do, by it or by GTK.
-        fn settle(&self) {
-            assert!(crate::gtk_test::wait_until(|| {
-                let content = self.input.content.get().expect("a box").size;
-                self.view.width() as f32 == content.width.0
-                    && self.scroller.height() as f32 == content.height.0
-                    && !self.pending()
-                    && self.input.rewrap.borrow().is_none()
-            }));
-            // GTK is through once an idle of a lower priority runs.
-            let idle = Rc::new(Cell::new(false));
-            let set = idle.clone();
-            glib::idle_add_local_once(move || set.set(true));
-            assert!(crate::gtk_test::wait_until(|| idle.get()));
-        }
-
-        /// Runs the main loop until a part of the pending work is done.
-        fn begin(&self) {
-            let before = self.pending_start().expect("pending work");
-            assert!(crate::gtk_test::wait_until(
-                || self.pending_start() != Some(before)
-            ));
-            assert!(self.pending(), "too little text to stop in the middle");
-        }
-
-        /// Whether one of the paragraphs `lines` is pending.
-        fn waits(&self, mut lines: std::ops::RangeInclusive<usize>) -> bool {
-            let pending = self.input.lines.borrow().pending.clone();
-            let buffer = self.view.buffer();
-            pending.is_some_and(|tag| {
-                lines.any(|i| {
-                    buffer
-                        .iter_at_line(i as i32)
-                        .is_some_and(|at| at.has_tag(&tag))
-                })
-            })
-        }
-
-        /// The first pending character.
-        fn pending_start(&self) -> Option<i32> {
-            let pending = self.input.lines.borrow().pending.clone()?;
-            let mut at = self.view.buffer().start_iter();
-            (at.has_tag(&pending) || at.forward_to_tag_toggle(Some(&pending))).then(|| at.offset())
-        }
-
-        /// The boxes of each paragraph: where they start, and what they are.
-        fn boxes(&self) -> Vec<Vec<(i32, Option<ParagraphBox>)>> {
-            boxes(&self.view, &self.input.lines.borrow())
-        }
-
-        /// The boxes a new editor `width` wide gives this text.
-        fn expected(&self, width: i32) -> Vec<Vec<(i32, Option<ParagraphBox>)>> {
+        /// Checks that the text has the boxes a new editor gives it.
+        fn check(&self, name: &str) {
             let view = gtk::TextView::new();
-            view.set_wrap_mode(gtk::WrapMode::WordChar);
             add_providers(&view, &self.input);
-            let mut lines = LineBoxes {
-                width,
-                ..Default::default()
-            };
             view.buffer().set_text(&self.input.editor.borrow().text());
+            let mut lines = LineBoxes::default();
             lines.configure(&view, &self.input.config.borrow().style);
-            boxes(&view, &lines)
-        }
-
-        /// The first and last paragraph on screen, where GTK has them now.
-        fn shown(&self) -> std::ops::RangeInclusive<usize> {
-            let y = self.scroller.vadjustment().value() as i32;
-            let line = |y| self.view.line_at_y(y).0.line() as usize;
-            line(y)..=line(y + self.view.height() - 1)
-        }
-
-        /// Checks each frame painted from now on: the paragraphs it shows have
-        /// the boxes of a new editor `width` wide.
-        fn watch(&self, width: i32) -> Watch {
-            let expected = self.expected(width);
-            let clock = self.view.frame_clock().expect("a shown view");
-            let (input, view) = (self.input.clone(), self.view.clone());
-            let bar = self.scroller.vadjustment();
-            let frames = Rc::new(Cell::new(0));
-            let wrong = Rc::new(RefCell::new(Vec::new()));
-            let (count, found) = (frames.clone(), wrong.clone());
-            let handler = clock.connect_after_paint(move |_| {
-                if view.width() != width {
-                    return;
-                }
-                let lines = input.lines.borrow();
-                frames.set(frames.get() + 1);
-                let y = bar.value() as i32;
-                let line = |y| view.line_at_y(y).0.line();
-                for i in line(y)..=line(y + view.height() - 1) {
-                    if paragraph_boxes(&view, &lines, i) != expected[i as usize] {
-                        wrong.borrow_mut().push((i, y));
-                    }
-                }
-            });
-            Watch {
-                clock,
-                handler: Some(handler),
-                frames: count,
-                wrong: found,
-            }
-        }
-
-        fn close(self) {
-            self.window.destroy();
+            let got = boxes(&self.view(), &self.input.lines.borrow());
+            assert_eq!(got, boxes(&view, &lines), "{name}");
         }
     }
 
-    /// The frames painted since [`Area::watch`].
-    struct Watch {
-        clock: gtk::gdk::FrameClock,
-        handler: Option<glib::SignalHandlerId>,
-        frames: Rc<Cell<i32>>,
-        /// The paragraphs painted with other boxes, and the scroll offsets.
-        wrong: Rc<RefCell<Vec<(i32, i32)>>>,
-    }
-
-    impl Watch {
-        /// Waits for another frame.
-        fn frame(&self) {
-            let before = self.frames.get();
-            assert!(crate::gtk_test::wait_until(|| self.frames.get() > before));
-        }
-
-        fn end(mut self) {
-            self.clock
-                .disconnect(self.handler.take().expect("a handler"));
-            assert_eq!(*self.wrong.borrow(), [], "paragraphs painted wrong");
-        }
-    }
-
-    /// About 130 Chinese characters with a Latin word somewhere in them.
-    fn paragraph(i: usize) -> String {
-        let cjk = |n| "\u{4e2d}\u{6587}".repeat(n);
-        let before = 5 + i * 7 % 50;
-        format!("{} wrapped {}", cjk(before), cjk(61 - before))
-    }
-
-    fn boxes(view: &gtk::TextView, lines: &LineBoxes) -> Vec<Vec<(i32, Option<ParagraphBox>)>> {
-        (0..view.buffer().line_count())
-            .map(|line| paragraph_boxes(view, lines, line))
-            .collect()
-    }
-
-    fn paragraph_boxes(
-        view: &gtk::TextView,
-        lines: &LineBoxes,
-        line: i32,
-    ) -> Vec<(i32, Option<ParagraphBox>)> {
-        let at = |at: &gtk::TextIter| {
+    /// The boxes of a text: the characters they start at, and what they are.
+    fn boxes(view: &gtk::TextView, lines: &LineBoxes) -> Vec<(i32, Option<ParagraphBox>)> {
+        let mut out = Vec::new();
+        let mut at = view.buffer().start_iter();
+        loop {
             let mut on = lines.tags.iter().filter(|(_, tag)| at.has_tag(tag));
-            let found = on.next().map(|(b, _)| *b);
+            out.push((at.offset(), on.next().map(|(b, _)| *b)));
             assert!(on.next().is_none(), "two boxes at {}", at.offset());
-            found
-        };
-        let mut iter = view.buffer().iter_at_line(line).expect("a line");
-        let mut out = vec![(0, at(&iter))];
-        while iter.forward_to_tag_toggle(None::<&gtk::TextTag>) && iter.line() == line {
-            out.push((iter.line_offset(), at(&iter)));
+            if !at.forward_to_tag_toggle(None::<&gtk::TextTag>) {
+                break;
+            }
         }
         out.dedup_by_key(|(_, b)| *b);
         out
     }
 
-    /// A width change does the paragraphs on screen at once and the rest when
-    /// idle, for the newest width, and then stops.
+    /// Edits, pastes, new styles and a new editor leave the boxes that the
+    /// text gets when it is set at once.
     #[test]
-    fn a_width_change_does_the_screen_first() {
+    fn boxes_follow_edits_and_styles() {
         crate::gtk_test::run(|| {
             if !has_chinese_font() {
                 return;
             }
-            let area = Area::new(300, 220.0, 200.0);
-            let bar = area.scroller.vadjustment();
-            let old = area.boxes();
-            assert_eq!(old, area.expected(220));
-            // Scrolled to the top, the middle, and the end, where a wider
-            // view shows more paragraphs above.
-            for part in [0.0, 0.5, 1.0] {
-                area.resize(220.0, 200.0);
-                area.settle();
-                bar.set_value((bar.upper() - bar.page_size()) * part);
-                area.settle();
-                let watch = area.watch(600);
-                area.resize(600.0, 400.0);
-                let expected = area.expected(600);
-                let done = area.boxes();
-                let off = (0..300).filter(|i| done[*i] != expected[*i]).count();
-                assert!(off > 100, "{off} paragraphs left at {part}");
-                watch.frame();
-                area.settle();
-                watch.end();
-                assert_eq!(area.boxes(), expected, "at {part}");
-            }
-            // The newest width wins, also over work half done.
-            area.resize(300.0, 400.0);
-            area.begin();
-            area.resize(350.0, 400.0);
-            area.resize(400.0, 400.0);
-            area.settle();
-            assert_eq!(area.boxes(), area.expected(400));
-            // Back to the old width.
-            area.resize(220.0, 200.0);
-            area.settle();
-            area.resize(500.0, 200.0);
-            area.begin();
-            area.resize(220.0, 200.0);
-            area.settle();
-            assert_eq!(area.boxes(), old);
-            area.close();
-        });
-    }
-
-    /// What scrolls on screen before its turn is done as it does.
-    #[test]
-    fn scrolling_does_the_paragraphs_it_shows() {
-        crate::gtk_test::run(|| {
-            if !has_chinese_font() {
-                return;
-            }
-            let area = Area::new(600, 220.0, 200.0);
-            let bar = area.scroller.vadjustment();
-            let mut width = 400;
-            for part in [0.6, 0.62, 0.3, 1.0, 0.8] {
-                bar.set_value(0.0);
-                area.settle();
-                let watch = area.watch(width);
-                area.resize(width as f32, 200.0);
-                watch.frame();
-                bar.set_value((bar.upper() - bar.page_size()) * part);
-                let shown = area.shown();
-                assert!(area.waits(shown), "too little text to scroll in time");
-                watch.frame();
-                area.settle();
-                watch.end();
-                assert_eq!(area.boxes(), area.expected(width), "at {part}");
-                width = 700 - width;
-            }
-            // A box that grows shows more of them.
-            let watch = area.watch(width);
-            area.resize(width as f32, 100.0);
-            watch.frame();
-            area.resize(width as f32, 480.0);
-            watch.frame();
-            area.settle();
-            watch.end();
-            area.close();
-        });
-    }
-
-    /// Paragraphs above the screen that change height leave what is on screen
-    /// where it is, the caret too.
-    #[test]
-    fn paragraphs_above_the_screen_move_nothing() {
-        crate::gtk_test::run(|| {
-            if !has_chinese_font() {
-                return;
-            }
-            let area = Area::new(300, 220.0, 200.0);
-            let bar = area.scroller.vadjustment();
-            for part in [0.5, 1.0] {
-                area.resize(220.0, 200.0);
-                area.settle();
-                bar.set_value((bar.upper() - bar.page_size()) * part);
-                area.settle();
-                // The caret goes on the paragraph in the middle of the screen.
-                let middle = area.view.line_at_y(bar.value() as i32 + 100).0;
-                area.view.buffer().place_cursor(&middle);
-                area.settle();
-                area.resize(300.0, 200.0);
-                assert!(crate::gtk_test::wait_until(|| area.view.width() == 300));
-                let caret = || {
-                    let caret = area.view.cursor_locations(None).0;
-                    (caret.y() - bar.value() as i32, caret.height())
-                };
-                let (at, first) = (caret(), *area.shown().start());
-                let (value, mut moved) = (bar.value(), 0.0f64);
-                let mut frames = 0;
-                assert!(area.pending());
-                let idle = Rc::new(Cell::new(false));
-                let set = idle.clone();
-                glib::idle_add_local_once(move || set.set(true));
-                assert!(crate::gtk_test::wait_until(|| {
-                    assert_eq!((caret(), *area.shown().start()), (at, first), "at {part}");
-                    moved = moved.max((bar.value() - value).abs());
-                    frames += 1;
-                    idle.get() && !area.pending()
-                }));
-                assert!(frames > 5, "{frames} turns of the main loop");
-                // The paragraphs above did change.
-                assert!(moved > 100.0, "{moved} px at {part}");
-                area.settle();
-                assert_eq!(area.boxes(), area.expected(300));
-            }
-            area.close();
-        });
-    }
-
-    /// The text and its style can change while paragraphs wait.
-    #[test]
-    fn edits_and_styles_while_paragraphs_wait() {
-        crate::gtk_test::run(|| {
-            if !has_chinese_font() {
-                return;
-            }
-            let area = Area::new(300, 220.0, 200.0);
-            let buffer = area.view.buffer();
-            let line = |line| buffer.iter_at_line(line).expect("a line");
-            type Edit<'a> = &'a dyn Fn();
-            let edits: [(&str, Edit); 6] = [
-                ("typing in one that waits", &|| {
-                    buffer.insert(&mut line(200), "\u{4e2d} word \u{6587}");
-                }),
-                ("a paragraph at the top", &|| {
-                    buffer.insert(&mut line(0), "word \u{4e2d}\n\n");
-                }),
-                ("joining one done and one that waits", &|| {
-                    let waits = buffer.iter_at_offset(area.pending_start().expect("work"));
-                    let mut before = waits;
-                    before.backward_chars(3);
-                    buffer.delete(&mut before.clone(), &mut waits.clone());
-                }),
-                ("deleting many", &|| {
-                    buffer.delete(&mut line(20), &mut line(120));
-                }),
-                ("pasting text that waits", &|| {
-                    let (from, to) = (line(100), line(103));
-                    buffer.insert_range(&mut line(1), &from, &to);
-                }),
-                ("deleting the end", &|| {
-                    buffer.delete(&mut line(150), &mut buffer.end_iter());
-                }),
-            ];
-            let mut width = 400;
-            for (name, edit) in edits {
-                area.resize(width as f32, 200.0);
-                area.begin();
-                edit();
-                area.settle();
-                assert_eq!(area.boxes(), area.expected(width), "{name}");
-                width = 700 - width - 10;
-            }
-            // Text pasted from beside a Latin word to a line without one leaves
-            // its boxes behind.
-            let at = |i, chars| {
-                let mut at = line(i);
+            let area = Area::new();
+            area.check("set");
+            let buffer = area.view().buffer();
+            let at = |line, chars| {
+                let mut at = buffer.iter_at_line(line).expect("a line");
                 at.forward_chars(chars);
                 at
             };
-            buffer.insert_range(&mut at(1, 110), &at(10, 48), &at(10, 50));
-            assert_eq!(area.boxes(), area.expected(700 - width - 10), "pasting");
-            area.close();
-
-            let area = Area::new(300, 220.0, 200.0);
+            type Edit<'a> = &'a dyn Fn();
+            let edits: [(&str, Edit); 7] = [
+                ("typing", &|| {
+                    buffer.insert(&mut at(20, 0), "\u{4e2d} word \u{6587}");
+                }),
+                ("a Latin and an empty paragraph", &|| {
+                    buffer.insert(&mut at(0, 0), "word\n\n");
+                }),
+                ("joining two", &|| {
+                    buffer.delete(&mut at(4, 3), &mut at(5, 2));
+                }),
+                ("taking the Latin word out", &|| {
+                    buffer.delete(&mut at(2, 10), &mut at(2, 19));
+                }),
+                ("pasting paragraphs", &|| {
+                    buffer.insert_range(&mut at(1, 0), &at(10, 0), &at(13, 0));
+                }),
+                // From beside a Latin word to a line without one: the text
+                // leaves its boxes behind.
+                ("pasting a part", &|| {
+                    buffer.insert_range(&mut at(5, 60), &at(10, 1), &at(10, 3));
+                }),
+                ("deleting the end", &|| {
+                    buffer.delete(&mut at(15, 0), &mut buffer.end_iter());
+                }),
+            ];
+            for (name, edit) in edits {
+                edit();
+                area.check(name);
+            }
             let mut config = area.config.clone();
-            for (width, size, height) in [(400, 20.0, 0.0), (300, 20.0, 30.0), (400, 16.0, 0.0)] {
-                area.resize(width as f32, 200.0);
-                if size != 16.0 && height == 0.0 {
-                    area.begin();
-                }
+            for (size, height) in [(20.0, 0.0), (20.0, 30.0), (16.0, 0.0)] {
                 config.style.font_size = Points(size);
                 config.style.line_height = Points(height);
                 area.configure(&config);
-                assert!(!area.pending(), "a new style does all");
-                area.settle();
-                assert_eq!(
-                    area.boxes(),
-                    area.expected(width),
-                    "{size} px, {height} high"
-                );
+                area.check(&format!("{size} px, {height} high"));
             }
-            area.close();
-        });
-    }
-
-    /// Nothing is left in the main loop, nor in the text, once the work is
-    /// done or its input goes.
-    #[test]
-    fn waiting_paragraphs_end_with_their_input() {
-        crate::gtk_test::run(|| {
-            if !has_chinese_font() {
-                return;
-            }
-            let source = |area: &Area| {
-                let id = area.input.rewrap.borrow().as_ref().map(|id| id.as_raw())?;
-                // SAFETY: only looks the source up.
-                let found = unsafe {
-                    glib::ffi::g_main_context_find_source_by_id(std::ptr::null_mut(), id)
-                };
-                (!found.is_null()).then_some(id)
-            };
-            let gone = |id| {
-                // SAFETY: only looks the source up.
-                unsafe {
-                    glib::ffi::g_main_context_find_source_by_id(std::ptr::null_mut(), id).is_null()
-                }
-            };
-            // Done: the tag that marks the text goes too.
-            let area = Area::new(300, 220.0, 200.0);
-            area.resize(400.0, 200.0);
-            let id = source(&area).expect("a source");
-            let tags = area.view.buffer().tag_table();
-            let size = tags.size();
-            area.settle();
-            assert!(gone(id));
-            assert_eq!(tags.size(), size - 1);
-
             // A single line in the meantime, and back.
-            area.resize(300.0, 200.0);
-            area.begin();
-            let id = source(&area).expect("a source");
-            let mut config = area.config.clone();
             config.multiline = false;
             area.configure(&config);
-            assert!(crate::gtk_test::wait_until(|| gone(id)));
-            assert!(area.input.rewrap.borrow().is_none());
             area.configure(&area.config);
-            let Editor::Area { view, .. } = area.input.editor.borrow().clone() else {
-                panic!("a multiline editor");
-            };
-            assert_eq!(boxes(&view, &area.input.lines.borrow()), area.expected(300));
-
-            // The input goes.
-            let area = Area::new(300, 220.0, 200.0);
-            area.resize(400.0, 200.0);
-            area.begin();
-            let id = source(&area).expect("a source");
-            let input = Rc::downgrade(&area.input);
-            crate::gtk_test::apply(
-                &area.surface,
-                &[
-                    nsh_core::MountItem::Remove { id: Area::ID },
-                    nsh_core::MountItem::Delete { id: Area::ID },
-                ],
-            );
-            area.close();
-            assert!(input.upgrade().is_none(), "the input is freed");
-            assert!(gone(id));
+            area.view()
+                .buffer()
+                .set_text("\u{4e2d} word\nword \u{4e2d}");
+            area.check("another editor");
         });
     }
 

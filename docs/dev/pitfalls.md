@@ -1046,17 +1046,14 @@ Things that were found the hard way. Read the section of the area you change bef
 - **A text view ignores CSS `line-height`**: only labels apply it. An `Input`'s lines get their height from the view's
   `pixels-above-lines`, `pixels-below-lines` and `pixels-inside-wrap` (`text_input.rs`'s `LineBoxes`), which also keep
   the caret at the font's height. These are added to a line's own height, which leaves out the font's line gap and is
-  taller in a fallback font (CJK): a tag's `line-height`, a factor of each run's height, makes up the difference. The
-  factor belongs to a run beside others on its wrapped line, not to the paragraph: one for all squeezes the lines
-  without the fallback font. The view wraps a pixel narrower than it is (it keeps one for the caret). GTK gives an
-  input method's composition no line height (`add_preedit_attrs`), so one in a taller fallback font makes its own
-  line taller until it is committed. A tag needs a character, so the empty line at the end of the text only has the
-  view's pixels, and a paragraph's height is rounded to whole pixels. In a label a fallback font moves the line's baseline down instead, so
-  a multiline placeholder is placed by its baseline (`placeholder_lift`).
-- **Never tag a text view's text, or change it, from its adjustment's `value-changed`**: GTK also scrolls while it lays
-  out the lines on screen (to keep them in place when text above changes height), and aborts when one of them is invalid
-  after that (`gtk_text_view_validate_onscreen`). Do it in the frame clock's layout phase and queue an allocation, as
-  `scrolled_lines` (`text_input.rs`) does: the text is then right in the frame that shows it.
+  taller in a fallback font (CJK): a tag's `line-height`, a factor of each run's height, makes up the difference. One
+  factor for a whole paragraph squeezes its lines without the fallback font, so each font has its own. Do not make it
+  depend on the wrapped line a run is on: that takes a second layout of the text for each width, which doubled the
+  time of a resize. GTK gives an input method's composition no line height (`add_preedit_attrs`), so one in a taller
+  fallback font makes its own line taller until it is committed. A tag needs a character, so the empty line at the end
+  of the text only has the view's pixels, and a paragraph's height is rounded to whole pixels. In a label a fallback
+  font moves the line's baseline down instead, so a multiline placeholder is placed by its baseline
+  (`placeholder_lift`).
 - **A text view draws its caret with its own node's `caret-color`**, not its `text` child's: a rule that hides the caret
   has to name `textview` as well (`nsh-composing`).
 
