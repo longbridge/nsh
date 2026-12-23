@@ -794,7 +794,9 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, outlines on clipped boxes**: a `Box` that clips its children and has a visible outline but no outer
   shadow leaves `clipToOutline` off and clips its children by path in `drawChildren` (`outlinePathClip`), so `Decor`
   draws the outline outside the border box without a content wrapper. Moving children into a wrapper on focus/active
-  outline changes would drop input focus and cancel touches.
+  outline changes would drop input focus and cancel touches. Because `clipToOutline` is also off for `onDraw` and
+  `dispatchDraw`, a `CanvasBox` picture and a `drawFrame` effect/transition frame clip to `decor.shape` themselves
+  when `outlinePathClip` is true.
 - **Android, JNI event maps intern their keys from a fixed list** (`Java_com_longbridge_nsh_Native_eventMap`): a new payload key must be
   added there or it is dropped silently.
 - **Android, inputs' `pointerEvents`**: `InputBox` is a `FrameLayout`, not a `Box`: it keeps `pointerEvents` itself and

@@ -1303,11 +1303,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     /**
      * Whether an `overflow: hidden` (or move-clipped) box that draws a visible outline and no
-     * outer shadow clips only its children by path while its render node stays unclipped. Unlike
-     * the shadow's content wrapper this never moves children, so a focus/active outline toggle
-     * cannot drop an input's focus, close the keyboard or cancel a touch.
+     * outer shadow clips its children and self-drawn content by path while its render node stays
+     * unclipped. Unlike the shadow's content wrapper this never moves children, so a focus/active
+     * outline toggle cannot drop an input's focus, close the keyboard or cancel a touch.
      */
-    private boolean outlinePathClip() {
+    boolean outlinePathClip() {
         return clip && content == null && !decor.hasOuterShadows() && decor.hasVisibleOutline();
     }
 
@@ -1324,6 +1324,17 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     protected void dispatchDraw(Canvas canvas) {
         // An effect, or a running transition, shows its frame instead (the
         // children still take touches and stay accessible).
+        if (!screen() && outlinePathClip()) {
+            // clipToOutline is off while the outline shows, and drawFrame reaches
+            // into shaderOverflow with no clip of its own: clip it to the shape.
+            int save = canvas.save();
+            canvas.clipPath(decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, clipPath()));
+            boolean drawn = drawFrame(canvas);
+            canvas.restoreToCount(save);
+            if (drawn) return;
+            drawChildren(canvas);
+            return;
+        }
         if (!screen() && drawFrame(canvas)) return;
         drawChildren(canvas);
     }
