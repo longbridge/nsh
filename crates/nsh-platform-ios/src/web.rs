@@ -337,8 +337,17 @@ impl WebHandler {
             within(offset.x, inset.left, content.width, view.width),
             within(offset.y, inset.top, content.height, view.height),
         );
-        if kept != offset {
-            scroll.setContentOffset(kept);
+        if kept == offset {
+            return;
+        }
+        scroll.setContentOffset(kept);
+        // WebKit scrolls within the keyboard's animation, which is added to
+        // the offset set here: the page would still slide in from below.
+        let layer = scroll.layer();
+        for key in layer.animationKeys().into_iter().flatten() {
+            if key.to_string().starts_with("bounds.origin") {
+                layer.removeAnimationForKey(&key);
+            }
         }
     }
 
