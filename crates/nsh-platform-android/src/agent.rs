@@ -344,6 +344,59 @@ impl Native for AndroidNative {
         self.tap(at.x.0, at.y.0, hold);
     }
 
+    fn plugs_mouse(&self) -> bool {
+        true
+    }
+
+    fn right_click(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "rightClick",
+                "(Lcom/longbridge/nsh/NshView;FF)V",
+                &[JValue::Object(view), JValue::Float(x), JValue::Float(y)],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
+    fn hover(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "hover",
+                "(Lcom/longbridge/nsh/NshView;FF)V",
+                &[JValue::Object(view), JValue::Float(x), JValue::Float(y)],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let (x, y) = (self.px(at.x.0), self.px(at.y.0));
+        let (dx, dy) = (self.px(delta.x.0), self.px(delta.y.0));
+        self.call(|env, class, view| {
+            env.call_static_method(
+                class,
+                "wheel",
+                "(Lcom/longbridge/nsh/NshView;FFFF)V",
+                &[
+                    JValue::Object(view),
+                    JValue::Float(x),
+                    JValue::Float(y),
+                    JValue::Float(dx),
+                    JValue::Float(dy),
+                ],
+            )
+            .map(drop)
+        });
+        Ok(())
+    }
+
     fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
         // The content moves towards its end as the finger moves the other
         // way.

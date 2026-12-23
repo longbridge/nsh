@@ -61,7 +61,7 @@ export function NotificationsDemo() {
         () => (
           <Card title="Badge" subtitle="The count on the app's icon, in the Dock on macOS">
             <Row first>
-              <Button label="Add one" onPress={() => setBadge(badge() + 1)} />
+              <Button variant="secondary" label="Add one" onPress={() => setBadge(badge() + 1)} />
               <Button label="Clear" variant="ghost" onPress={() => setBadge(0)} />
               <Badge label={String(badge())} />
             </Row>

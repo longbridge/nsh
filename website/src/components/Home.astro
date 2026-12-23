@@ -20,11 +20,16 @@ export interface Props {
 }
 const { lang = 'en', locale = lang } = Astro.props;
 const zh = lang === 'zh-CN';
+// A note's link follows its text after a space, except after a full-width
+// mark (Chinese, Japanese), which carries its own room.
+const before = (text: string) => (/[\u3000-\u303f\uff00-\uffef]$/.test(text) ? text : `${text} `);
 const machine = locale !== lang;
 const { copy } = homeCopy(locale);
 // Machine locales have the documentation's sections; every other page is English.
 const link = (path: string) =>
   url(zh ? `zh-CN/${path}` : machine && /^(docs|elements|modules)(\/|$)/.test(path) ? `${locale}/${path}` : path);
+// The command in the caption is one unbroken piece of code.
+const formCaption = copy.formCaption.replace('nsh run --target tui', '<code>$&</code>');
 const player = hasPlayer();
 // Structured data for search engines and AI answers: the site, the
 // framework as a free developer application, and its source code.
@@ -60,8 +65,7 @@ const chatSrc = (idiom: string) => `${BASE}play/index.html?theme=dark&idiom=${id
 
 // The measured numbers and commands, the same in every language; the words
 // beside them are `copy`'s, in the same order.
-const heroStats = ['120', '~1 ms', '8'].map((n, i) => [n, copy.heroStats[i]]);
-const stats = ['120 FPS', '~0.1 ms', '~1 ms', '~0.12 ms', '< 1 KB', '~1.1 MB'].map((n, i) => ({ n, label: copy.stats[i] }));
+const stats = [['120', 'FPS'], ['~0.1', 'ms'], ['~1', 'ms'], ['~0.12', 'ms'], ['<\u20091', 'KB'], ['~1.1', 'MB']].map(([n, unit], i) => ({ n, unit, label: copy.stats[i] }));
 const compareRows = [
   ['~27 MB', '~22 MB', '~19 MB'],
   ['~48 MB', '~44 MB', '~38 MB'],
@@ -128,8 +132,9 @@ const snippets: Record<string, string> = {
     `${cm('$')} nsh init my-app`,
     `${cm('$')} nsh run my-app ${k('--target')} macos`,
     `${cm('$')} nsh package my-app ${k('--target')} windows`,
-    `${cm('# --template mixed adds Rust in ext/; rust for a Rust app')}`,
-    `${cm('# ios · android · macos · windows · linux · web · tui')}`,
+    ``,
+    `${cm('# --template mixed adds Rust in ext/')}`,
+    `${cm('# --template rust is Rust alone')}`,
   ].join('\n'),
 };
 
@@ -193,24 +198,24 @@ const langs = [
     <HeroArches />
     <div class="band__inner hero__inner">
       <div class="hero__title" data-fit>
-        <h1 class="rise">Native Shell</h1>
+        <h1 class="rise"><span>Native Shell</span></h1>
         <p class="hero__slogan rise"><span>{copy.slogan}</span></p>
-        <ul class="hero__platforms rise" aria-label={copy.platforms}>
-          {surfaces.map((p, i) => (
-            <li><button type="button" data-arch={i} data-stack={`${p.views}, ${p.text}, ${p.needs}`}>{p.name}</button></li>
-          ))}
-        </ul>
       </div>
-      <p class="hero__readout rise" data-readout data-idle={copy.idle} aria-live="polite">{copy.idle}</p>
       <p class="hero__lead rise">{copy.lead}</p>
       <div class="hero__actions rise">
         <Button size="lg" href={link('docs')}>{copy.start}</Button>
         <Button size="lg" variant="secondary" href={link('gallery')}>{copy.gallery}</Button>
         <Button size="lg" variant="secondary" href={link('playground')}>{copy.try}</Button>
       </div>
-      <dl class="hero__stats rise">
-        {heroStats.map(([n, label]) => <div><dt>{label}</dt><dd>{n}</dd></div>)}
-      </dl>
+      <!-- The arches' legend: naming a platform lights its arch, and the line under it says what it is built from. -->
+      <div class="hero__legend rise">
+        <ul class="hero__platforms" aria-label={copy.platforms}>
+          {surfaces.map((p, i) => (
+            <li><button type="button" data-arch={i} data-stack={`${p.views}, ${p.text}, ${p.needs}`}>{p.name}</button></li>
+          ))}
+        </ul>
+        <p class="hero__readout" data-readout data-idle={copy.idle} aria-live="polite">{copy.idle}</p>
+      </div>
     </div>
   </section>
 
@@ -221,22 +226,22 @@ const langs = [
         <p>{copy.numbersLead}</p>
       </header>
       <dl class="stats">
-        {stats.map((x) => <div><dd>{x.n}</dd><dt>{x.label}</dt></div>)}
+        {stats.map((x) => <div><dd>{x.n}<small>{x.unit}</small></dd><dt>{x.label}</dt></div>)}
       </dl>
+      <h3 class="compare__head">{copy.compareHead}</h3>
       <div class="compare" role="region" tabindex="0" aria-label={copy.compareHead}>
-        <table>
-          <caption>{copy.compareHead}</caption>
+        <table aria-label={copy.compareHead}>
           <thead><tr>{copy.compareCols.map((c, i) => <th scope="col" class:list={[{ 'is-tsx': i === 1 }]}>{c}</th>)}</tr></thead>
           <tbody>
             {compareRows.map(([name, ...cells]) => (
-              <tr><th scope="row">{name}</th>{cells.map((c, i) => <td class:list={[{ 'is-tsx': i === 0 }]}>{c}</td>)}</tr>
+              <tr><th scope="row">{name}</th>{cells.map((c, i) => <td class:list={[{ 'is-tsx': i === 0 }]}>{c || '—'}</td>)}</tr>
             ))}
           </tbody>
         </table>
       </div>
+      <h3 class="compare__head">{copy.sizeHead}</h3>
       <div class="compare compare--sizes" role="region" tabindex="0" aria-label={copy.sizeHead}>
-        <table>
-          <caption>{copy.sizeHead}</caption>
+        <table aria-label={copy.sizeHead}>
           <thead><tr>{copy.sizeCols.map((c, i) => <th scope="col" class:list={[{ 'is-tsx': i === 1 || i === 2 }]}>{c}</th>)}</tr></thead>
           <tbody>
             {sizeRows.map(([name, ...cells]) => (
@@ -245,7 +250,7 @@ const langs = [
           </tbody>
         </table>
       </div>
-      <p class="note">{copy.numbersNote} <a href={link('docs/performance-report')}>{copy.numbersCta}</a></p>
+      <p class="note">{before(copy.numbersNote)}<a href={link('docs/performance-report')}>{copy.numbersCta}</a></p>
     </div>
   </section>
 
@@ -294,7 +299,7 @@ my-app/
           </tbody>
         </table>
       </div>
-      <p class="note">{copy.embedNote} <a href={link('docs/platforms')}>{copy.embedCta}</a></p>
+      <p class="note">{before(copy.embedNote)}<a href={link('docs/platforms')}>{copy.embedCta}</a></p>
     </div>
   </section>
 
@@ -351,7 +356,7 @@ my-app/
                      <span class="d">│</span> <span class="d">╰───────────────────────────────────────────────────────────────╯</span></pre>
         </figure>
       </div>
-      <p class="note">{copy.formCaption}</p>
+      <p class="note note--wide" set:html={formCaption} />
     </div>
   </section>
 
@@ -494,19 +499,19 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
     hero.addEventListener('arch-hover', ((e: CustomEvent<{ index: number }>) => show(e.detail.index)) as EventListener);
   }
 
-  // The title, the slogan and the platforms are one width: the title's. The
-  // slogan's type is scaled to it once the fonts are in, and again on resize;
-  // the platforms spread across it (CSS).
+  // The title and the slogan are one width: the title's. The slogan's type is
+  // scaled to it once the fonts are in, and again on resize.
   for (const title of document.querySelectorAll<HTMLElement>('[data-fit]')) {
-    const h1 = title.querySelector('h1')!;
+    // The text's own width: the h1 is a block, as wide as the wider of the two.
+    const name = title.querySelector('h1 > span')!;
     const slogan = title.querySelector<HTMLElement>('.hero__slogan')!;
     const text = slogan.querySelector('span')!;
     const fit = () => {
       // Measured free: a width left from a narrower window would hold the
-      // platforms to it as their type grows with the window, and wrap them.
+      // title to it as its type grows with the window.
       slogan.style.fontSize = '';
       title.style.width = '';
-      const width = h1.getBoundingClientRect().width;
+      const width = name.getBoundingClientRect().width;
       const natural = text.getBoundingClientRect().width;
       if (!width || !natural) return;
       const size = parseFloat(getComputedStyle(slogan).fontSize);
@@ -707,7 +712,8 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
 
 <style>
   .home {
-    --section-gap: 7rem;
+    --section-gap: 8rem;
+    --hero-ground: var(--background);
     --halftone: radial-gradient(circle, color-mix(in srgb, var(--foreground) 16%, transparent) 1.1px, transparent 1.6px);
     /* The room the arches take at the hero's foot on narrow screens (HeroArches.astro). */
     --arch-room: calc(min(46vw, 290px) * 1.26);
@@ -716,67 +722,73 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   /* Light: the site is white; the hero keeps the banners' pale green, the
      tinted bands and the closing answer it, and panels on a green band are
      white with a green hairline. */
-  :global(html.light) .home { --halftone: radial-gradient(circle, rgb(52 60 78 / 20%) 1.1px, transparent 1.6px); }
-  :global(html.light) :is(.hero, .closing) { background: linear-gradient(180deg, #f6f7f9, #fbfbfc); }
+  :global(html.light) .home { --hero-ground: #f8f9fa; --halftone: radial-gradient(circle, rgb(52 60 78 / 20%) 1.1px, transparent 1.6px); }
+  :global(html.light) :is(.hero, .closing) { background: var(--hero-ground); }
   :global(html.light) .band--tinted { background: #f7f8fa; --code-bg: #ffffff; --border: #e2e4e9; --line: #e9ebef; }
   .band { border-top: 1px solid var(--line); }
   .band__inner { position: relative; width: min(1280px, calc(100% - 3rem)); margin: 0 auto; padding: var(--section-gap) 0; }
   .band--tinted { background: var(--band-tinted); }
-  .band--dots::before { content: ""; position: absolute; inset: 0; background-image: var(--halftone); background-size: 15px 15px; mask-image: radial-gradient(52% 70% at 88% 12%, black, transparent); pointer-events: none; }
+  .band--dots::before { content: ""; position: absolute; inset: 0; background-image: var(--halftone); background-size: 15px 15px; mask-image: radial-gradient(46% 24rem at 100% 0, black, transparent); pointer-events: none; }
 
   h1, h2, h3, h4 { font-family: var(--font-display); text-wrap: balance; }
   html[lang^="zh"] h2 { letter-spacing: 0; line-height: 1.2; word-break: keep-all; overflow-wrap: anywhere; }
-  .head { max-width: 40rem; margin-bottom: 3.25rem; }
-  /* The section's mark: a short citrus rule, the logo's tube in a line. */
-  .head::before { content: ""; display: block; width: 28px; height: 3px; margin-bottom: 1.25rem; border-radius: 2px; background: var(--citrus); }
-  :global(html.light) .head::before { background: #8cc01d; }
-  .head--wide { max-width: 48rem; }
+  .head { max-width: 40rem; margin-bottom: 3.5rem; }
+  /* A band that takes the page's width opens on both its halves: the title,
+     and beside it the lead, their last lines level. */
+  .head--wide { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); column-gap: 4rem; align-items: end; max-width: none; }
+  .head--wide p { max-width: 34rem; margin: 0 0 0.3rem; justify-self: end; }
   .head h2, .closing h2 { margin: 0; font-size: clamp(2rem, 4vw, 3.25rem); font-weight: 600; line-height: 1.06; letter-spacing: -0.03em; }
-  .head p { margin: 1.1rem 0 0; color: var(--muted-foreground); font-size: 1.05rem; line-height: 1.6; }
+  .head p { margin: 1.1rem 0 0; color: var(--muted-foreground); font-size: 1.05rem; line-height: 1.6; text-wrap: pretty; }
   .head .note { margin-top: 1.25rem; }
   .note { margin: 1.5rem 0 0; max-width: 48rem; color: var(--muted-foreground); font-size: 0.92rem; line-height: 1.6; }
+  .note--wide { max-width: none; }
   .note a, .ways a, .found a, figcaption a { color: var(--doc-link); text-decoration: none; }
+  .note :global(code) { color: var(--foreground); font: 0.86em/1 var(--font-mono); white-space: nowrap; }
   .note a:hover, .ways a:hover, figcaption a:hover { text-decoration: underline; text-underline-offset: 3px; }
 
   /* Hero: the banner's composition. Name, slogan, platforms; the arches at
      the right, standing on the hero's foot. */
   .hero { overflow: hidden; display: flex; align-items: center; min-height: clamp(640px, calc(100svh - var(--nav-height)), 880px); }
   .hero__inner { z-index: 1; padding: 4rem 0; }
+  /* The field opens behind the copy, so no dot runs under a word. */
+  .hero__inner::before { content: ""; position: absolute; z-index: -1; top: -10rem; bottom: -10rem; inset-inline-start: -14rem; width: min(66rem, 100% + 28rem); background: radial-gradient(closest-side, var(--hero-ground) 66%, transparent); pointer-events: none; }
   .hero h1 { margin: 0; font-size: clamp(3.4rem, 8.1vw, 7.25rem); font-weight: 500; line-height: 0.98; letter-spacing: -0.035em; }
   .hero__title { width: max-content; max-width: 100%; }
   .hero__slogan { white-space: nowrap; margin: 1rem 0 0; color: var(--citrus); font-family: var(--font-display); font-size: clamp(1.5rem, 3.4vw, 3rem); font-weight: 400; line-height: 1.12; letter-spacing: -0.02em; }
-  html[lang^="zh"] .hero__slogan { letter-spacing: 0; }
-  .hero__platforms { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; margin: 1.5rem -0.45rem 0; padding: 0; list-style: none; }
-  /* Spread across the title's width, each slash centred in its gap. */
-  .hero__platforms li + li { display: flex; flex: 1 1 auto; align-items: center; }
-  .hero__platforms li + li::before { content: "/"; margin: 0 auto; padding: 0 0.15rem; color: var(--faint); font-weight: 300; }
-  .hero__platforms button { padding: 0.2rem 0.45rem; border: 0; border-radius: 6px; background: none; color: var(--foreground); font-family: var(--font-display); font-size: clamp(1rem, 1.5vw, 1.25rem); font-weight: 300; cursor: default; transition: color 0.15s; }
+  html[lang^="zh"] .hero__slogan { letter-spacing: 0; font-feature-settings: "halt"; }
+  html[lang^="zh"] .hero__lead { word-break: keep-all; overflow-wrap: anywhere; }
+  .hero__legend { width: fit-content; max-width: 100%; margin-top: 3.5rem; padding-top: 1.1rem; border-top: 1px solid var(--border); }
+  .hero__platforms { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0; margin: 0 -0.45rem; padding: 0; list-style: none; }
+  .hero__platforms li + li { display: flex; align-items: center; }
+  .hero__platforms li + li::before { content: "/"; padding: 0 0.3rem; color: var(--faint); font-weight: 300; }
+  .hero__platforms button { padding: 0.2rem 0.45rem; border: 0; border-radius: 6px; background: none; color: var(--foreground); font-size: 0.95rem; font-weight: 500; cursor: default; transition: color 0.15s; }
   .hero__platforms button.is-on { color: var(--citrus); }
   .hero__platforms button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
-  .hero__readout { min-height: 3em; max-width: 32rem; margin: 0.6rem 0 0; color: var(--muted-foreground); font-size: 0.92rem; line-height: 1.5; }
-  .hero__lead { max-width: 33rem; margin: 0.75rem 0 0; font-size: 1.08rem; line-height: 1.6; }
-  .hero__actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.75rem; }
-  .hero__stats { display: flex; flex-wrap: wrap; gap: 0.75rem 0; margin: 2.25rem 0 0; }
-  .hero__stats div + div { margin-left: 1.75rem; padding-left: 1.75rem; border-left: 1px solid var(--border); }
-  .hero__stats div { display: flex; flex-direction: column-reverse; gap: 0.1rem; }
-  .hero__stats dd { margin: 0; font-family: var(--font-display); font-size: 2rem; font-weight: 500; line-height: 1.05; letter-spacing: -0.025em; }
-  .hero__stats :is(dt, dd) { text-shadow: 0 0 3px var(--background), 0 0 8px var(--background), 0 0 14px var(--background); }
-  .hero__stats dt { margin-top: 0.3rem; color: var(--muted-foreground); font-size: 0.875rem; }
+  .hero__readout { min-height: 1.5em; margin: 0.35rem 0 0; color: var(--muted-foreground); font-size: 0.875rem; line-height: 1.5; }
+  .hero__lead { max-width: 34rem; margin: 1.75rem 0 0; color: color-mix(in srgb, var(--foreground) 82%, var(--background)); font-size: 1.125rem; line-height: 1.6; text-wrap: pretty; }
+  .hero__actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 2rem; }
 
   /* The numbers: large, on hairlines, then TSX against Rust. */
-  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.5rem 2rem; margin: 0; }
+  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3rem 2rem; margin: 0; }
   .stats div { padding-top: 1.1rem; border-top: 1px solid var(--border); }
   .stats dd { margin: 0; font-family: var(--font-display); font-size: clamp(2.4rem, 4.6vw, 3.75rem); font-weight: 500; line-height: 1; letter-spacing: -0.035em; white-space: nowrap; }
+  /* The unit reads after the figure, not at its size. */
+  .stats small { margin-inline-start: 0.22em; color: var(--muted-foreground); font-size: 0.42em; font-weight: 500; letter-spacing: 0; }
   .stats dt { max-width: 22rem; margin-top: 0.6rem; color: var(--muted-foreground); font-size: 0.92rem; line-height: 1.5; }
-  .compare { margin-top: 4rem; overflow-x: auto; }
-  .compare table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 0.95rem; }
-  .compare caption { padding-bottom: 1rem; font-family: var(--font-display); font-size: 1.4rem; font-weight: 500; letter-spacing: -0.015em; text-align: left; }
-  .compare th, .compare td { padding: 0.7rem 1rem 0.7rem 0; text-align: left; font-weight: 400; }
+  .compare { overflow-x: auto; }
+  /* The figures end on one line under their heads; the names take what is left. */
+  .compare table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 0.95rem; }
+  .compare thead th:first-child { width: 36%; }
+  .compare table:not(.compare--sizes *) :is(td, thead th:not(:first-child)) { width: 21.33%; }
+  .compare--sizes table :is(td, thead th:not(:first-child)) { width: 16%; }
+  .compare__head { margin: 5rem 0 1rem; font-size: 1.4rem; font-weight: 500; letter-spacing: -0.015em; }
+  .compare th, .compare td { padding: 0.8rem 0 0.8rem 1rem; text-align: end; font-weight: 400; }
+  .compare :is(th:first-child) { padding-inline: 0 1rem; text-align: start; }
   .compare thead th { border-bottom: 1px solid var(--border); color: color-mix(in srgb, var(--foreground) 62%, var(--muted-foreground)); font-size: 0.8125rem; font-weight: 600; }
   .compare tbody tr { border-bottom: 1px solid var(--line); }
-  .compare tbody th { color: var(--muted-foreground); }
+  .compare tbody th { color: var(--foreground); }
   .compare td { color: var(--muted-foreground); }
-  .compare .is-tsx { color: var(--citrus); font-weight: 600; }
+  .compare .is-tsx { color: var(--foreground); font-weight: 600; }
 
   /* TSX and nothing else: the files beside the code. */
   .zero { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1fr); gap: 4rem; align-items: start; }
@@ -795,7 +807,7 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   .stack tbody th { padding: 0.8rem 1rem 0.8rem 0; font-family: var(--font-display); font-size: clamp(1.25rem, 2vw, 1.6rem); font-weight: 500; letter-spacing: -0.015em; text-align: left; white-space: nowrap; }
   .stack td { padding: 0.8rem 1rem 0.8rem 0; color: var(--muted-foreground); }
   .stack td:nth-child(2) { color: var(--foreground); }
-  .stack td code { color: var(--citrus); font: 0.86rem/1.4 var(--font-mono); }
+  .stack td code { color: var(--muted-foreground); font: 0.86rem/1.4 var(--font-mono); }
   .stack tbody tr { border-bottom: 1px solid var(--line); }
 
   /* One chat app in three forms: a desktop frame and a terminal stacked beside a
@@ -867,7 +879,8 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   .flow li:nth-last-child(2)::after { right: -0.6rem; }
   .flow h3 { margin: 0; font-size: 1.4rem; font-weight: 500; letter-spacing: -0.015em; }
   .flow p { flex: 1; margin: 0.6rem 0 1.1rem; color: var(--muted-foreground); font-size: 0.92rem; line-height: 1.6; }
-  .flow code { color: var(--citrus); font: 0.8rem/1.6 var(--font-mono); white-space: pre; }
+  .flow code { color: var(--foreground); font: 0.8rem/1.6 var(--font-mono); white-space: pre; }
+  .flow li:not(.flow__device) code { min-height: 3.2em; }
   /* The device: a panel past the trust boundary, its marker lit and the
      boundary named beside it. */
   .flow__device { margin-left: 0.6rem; padding: 3.1rem 1.75rem 1.5rem !important; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--band-tinted); }
@@ -892,7 +905,7 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   .found h3 { margin: 0; font-size: 1.15rem; font-weight: 600; }
   .found h3 a { color: inherit; }
   .found p { margin: 0.5rem 0 0.9rem; color: var(--muted-foreground); font-size: 0.92rem; line-height: 1.6; }
-  .found code { color: var(--citrus); font: 0.78rem/1.5 var(--font-mono); }
+  .found code { color: var(--faint); font: 0.78rem/1.5 var(--font-mono); }
 
   .closing { overflow: hidden; }
   /* The mark beside the title, as tall as its two lines. */
@@ -915,8 +928,11 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
   @media (max-width: 999px) {
     .home { --section-gap: 5rem; }
     .hero { align-items: flex-start; min-height: 0; }
+    /* The arches stand under the copy here, and the field keeps clear of it by itself. */
+    .hero__inner::before { content: none; }
     .hero__inner { padding: 3rem 0 calc(var(--arch-room) + 2rem); }
-    .hero__readout { min-height: 0; }
+    .head--wide { grid-template-columns: minmax(0, 1fr); row-gap: 1.1rem; }
+    .head--wide p { margin: 0; justify-self: start; max-width: 40rem; }
     .forms { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
     .form--phone { grid-column: auto; grid-row: auto; }
     .form--desktop .form__screen { flex: none; height: 340px; }
@@ -930,10 +946,20 @@ perf commit: <b>10 ops, 7 mount items</b>, 18 nodes</code></pre>
     .ways article { grid-row: auto; grid-template-rows: none; }
   }
   @media (max-width: 640px) {
-    /* Two even rows: a separator would open the second line. */
+    /* Two even rows: a slash would open the second line. */
     .hero__platforms { display: grid; grid-template-columns: repeat(4, auto); justify-content: start; column-gap: 0.5rem; }
     .hero__platforms li + li::before { content: none; }
     .band__inner { width: calc(100% - 2rem); }
-    .flow, .stats { grid-template-columns: minmax(0, 1fr); }
+    .flow { grid-template-columns: minmax(0, 1fr); }
+    .stats { gap: 2rem 1.25rem; }
+    /* Every column of the figures in the width of a phone. */
+    .compare__head { margin-top: 3.5rem; font-size: 1.25rem; }
+    .compare table { min-width: 0; font-size: 0.8125rem; }
+    .compare thead th { font-size: 0.75rem; vertical-align: bottom; }
+    .compare :is(th, td) { padding-inline-start: 0.35rem; }
+    .compare--sizes table { font-size: 0.75rem; }
+    .compare--sizes thead th { font-size: 0.6875rem; }
+    .compare--sizes thead th:first-child { width: 24%; }
+    .compare--sizes table :is(td, thead th:not(:first-child)) { width: 19%; }
   }
 </style>

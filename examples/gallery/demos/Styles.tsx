@@ -384,6 +384,89 @@ function Shadows() {
   );
 }
 
+/**
+ * The colors of each gradient, for dark and light mode. The light sets are
+ * deeper: a bright yellow or mint is lost on white.
+ */
+const gradients = {
+  rainbow: {
+    dark: ["#ff5f6d", "#ff9f43", "#ffd93d", "#4ade80", "#38bdf8", "#818cf8", "#d680ff"],
+    light: ["#f5274e", "#ff7a00", "#f7b500", "#2dbd4e", "#0a9bf0", "#5558f5", "#b52df0"],
+  },
+  sunset: { dark: ["#ffe066", "#ff9f43", "#ff4d6d"], light: ["#ffbe0b", "#ff7a00", "#f0244f"] },
+  aurora: { dark: ["#4aa8ff", "#2fd6a3", "#f4e04d"], light: ["#0a7cff", "#00b88a", "#7cc71f", "#f5bd00"] },
+  orchid: { dark: ["#ff8fa3", "#f27adf", "#a78bfa"], light: ["#f5386f", "#cc2bdc", "#7440f5"] },
+  lagoon: { dark: ["#5eead4", "#4cc3ff", "#8b9cff"], light: ["#00a896", "#0a8cf0", "#5558f5"] },
+};
+
+/** The gradient `name` along `angle`, between the positions `from` and `to`. */
+function gradient(name: keyof typeof gradients, angle: string, from = "0%", to = "100%") {
+  const [first, ...rest] = gradients[name][isDark() ? "dark" : "light"];
+  return `linear-gradient(${angle}, ${first} ${from}, ${rest.join(", ")} ${to})`;
+}
+
+/** A message whose author's name and avatar share a gradient, as chat apps color a role. */
+function Message(props: { initials: string; name: string; role: keyof typeof gradients; time: string; children: string }) {
+  return (
+    <View style={{ flexDirection: "row", gap: 12 }}>
+      <View style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundImage: gradient(props.role, "135deg") }}>
+        <Text style={{ fontSize: 13, fontWeight: "700", color: isDark() ? "#0c1020" : "#ffffff" }}>{props.initials}</Text>
+      </View>
+      <View style={{ flex: 1, gap: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+          <Text style={{ fontSize: 15, fontWeight: "700", color: "transparent", backgroundImage: gradient(props.role, "90deg"), backgroundClip: "text" }}>{props.name}</Text>
+          <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.time}</Text>
+        </View>
+        <Text style={{ fontSize: 14, lineHeight: 20, color: colors.text }}>{props.children}</Text>
+      </View>
+    </View>
+  );
+}
+
+/**
+ * `backgroundClip: "text"`: the text's own `backgroundImage` fills its
+ * glyphs, here with a different gradient for each use.
+ */
+function GradientText() {
+  const headline = { fontSize: 34, lineHeight: 40, fontWeight: "700", letterSpacing: -1, textAlign: "center" } as const;
+  return (
+    <Card icon="text" title="Gradient text" subtitle="backgroundImage · backgroundClip">
+      <View style={{ ...stage(), height: 168 }}>
+        <Text style={{ ...headline, color: colors.text }}>Write it once.</Text>
+        <Text style={{ ...headline, color: "transparent", backgroundImage: gradient("rainbow", "90deg"), backgroundClip: "text" }}>Native everywhere.</Text>
+      </View>
+      <Grid>
+        <Tile label="Top to bottom" code="180deg" note="Yellow above, red below">
+          <Text
+            style={{
+              fontSize: 56,
+              lineHeight: 64,
+              fontWeight: "700",
+              letterSpacing: -2,
+              fontVariant: ["tabular-nums"],
+              color: "transparent",
+              backgroundImage: gradient("sunset", "180deg", "18%", "82%"),
+              backgroundClip: "text",
+            }}
+          >
+            120
+          </Text>
+        </Tile>
+        <Tile label="Any script" code="90deg" note="One gradient across the line">
+          <Text style={{ fontSize: 34, lineHeight: 44, fontWeight: "700", color: "transparent", backgroundImage: gradient("aurora", "90deg"), backgroundClip: "text" }}>渐变文字</Text>
+        </Tile>
+      </Grid>
+      <View style={{ height: 1, backgroundColor: colors.line }} />
+      <Message initials="MC" name="Mira Chen" role="orchid" time="09:41">
+        The role colors are in. Each name is one Text with its own gradient.
+      </Message>
+      <Message initials="JO" name="Jonas Okafor" role="lagoon" time="09:42">
+        Dark mode looks right too. It has brighter colors of its own.
+      </Message>
+    </Card>
+  );
+}
+
 /** Clipping, stacking order and opacity, each one tap away. */
 function Layers() {
   const clip = signal(true);
@@ -653,7 +736,7 @@ function Transforms() {
             <Label color={colors.accent}>X axis</Label>
           </View>
         </Tile>
-        <Tile label="Skew" code="skewX(-12deg)" note="iOS">
+        <Tile label="Skew" code="skewX(-12deg)">
           <View style={{ ...box(), borderRadius: 10, backgroundColor: tints.warn, borderWidth: 1, borderColor: colors.warn, transform: "skewX(-12deg)" }}>
             <Label color={colors.warn}>Skew</Label>
           </View>
@@ -778,6 +861,6 @@ export function Styles() {
   const sections =
     platform.idiom === "terminal"
       ? [Borders, Layers, Numerals, RightToLeft]
-      : [Corners, LiquidGlass, ProgressiveBlur, Borders, Shadows, Layers, ClipPath, MaskFade, Transforms, Numerals, RightToLeft];
+      : [Corners, LiquidGlass, ProgressiveBlur, Borders, Shadows, GradientText, Layers, ClipPath, MaskFade, Transforms, Numerals, RightToLeft];
   return <DemoPage cards={sections} />;
 }

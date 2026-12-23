@@ -805,7 +805,6 @@ fn canvas_local_images_are_resolved_on_every_draw() {
 /// A drawing that names a local image many times (a map's tiles from one
 /// sheet) resolves it on the disk once, not once per draw: still on every
 /// drawing, each draw keeps it.
-#[cfg(unix)]
 #[test]
 fn a_canvas_local_image_is_resolved_once_per_drawing() {
     let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
@@ -1442,6 +1441,18 @@ fn drawn_header_sits_inside_screen_borders() {
     assert_eq!(body.page.x.0, header.page.x.0);
     assert_eq!(body.frame.size.width.0, header.frame.size.width.0);
     assert_eq!(body.page.y.0, header.page.y.0 + header.frame.size.height.0);
+
+    for ratio in [1.25, 1.5, 1.75, 2.0, 1.0] {
+        at_ratio(&mut c, ratio);
+        drop(c.commit());
+        let header = c.measure(4).unwrap();
+        let body = c.measure(8).unwrap();
+        let close =
+            |a: Points, b: Points| assert!((a.0 - b.0).abs() < 0.001, "{ratio}: {a:?} != {b:?}");
+        close(header.page.x, body.page.x);
+        close(header.frame.size.width, body.frame.size.width);
+        close(header.page.y + header.frame.size.height, body.page.y);
+    }
 }
 
 /// A recorded `fillStyle`/`strokeStyle` of `currentColor` is the canvas

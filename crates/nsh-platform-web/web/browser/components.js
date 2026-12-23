@@ -53,10 +53,15 @@ export function createComponents(invoke, values, reactive, dom) {
           previous.set(name, value);
         } catch (error) { failed ??= error; }
       };
-      for (const prop of spec.props) {
-        if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, value => invoke(206, [spec.id, node, prop.name, value]));
-      }
-      for (const name of spec.hostProps) update(name, value => rt.prop(node, name, value));
+      // The ops of one run are the props this update wrote: the core applies
+      // them in one batch (op 210 starts the run, 211 ends it).
+      invoke(210, []);
+      try {
+        for (const prop of spec.props) {
+          if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, value => invoke(206, [spec.id, node, prop.name, value]));
+        }
+        for (const name of spec.hostProps) update(name, value => rt.prop(node, name, value));
+      } finally { invoke(211, []); }
       if (failed) throw failed;
     });
     if (typeof props.ref === "function") {
@@ -76,24 +81,28 @@ export function createComponents(invoke, values, reactive, dom) {
     component(id, name, value) {
       const current = state(id);
       if (!current) return;
-      reactive.batch(() => reactive.runWithOwner(current.owner, () => reactive.untracked(() => reactive.protect(() => {
+      reactive.batch(() => reactive.listen(current.owner, () => {
         const fn = current.props[handler(name)];
         if (typeof fn === "function") return fn(value);
-      }))));
+      }));
     },
     children(id, wanted) { state(id)?.lazy.set(wanted); },
     // `func`: a function the component holds itself, called once per key
     // with props reading the latest value, which later renders set in place.
     // `spread`: the value (an array) is the function's arguments (an `InContext`'s).
-    render(id, prop, key, value, spread, inline, func) {
+    // `call`: with `func`, call it again for each value, as a prop's (a
+    // function given in data, a table column's `renderCell`).
+    render(id, prop, key, value, spread, inline, func, call) {
       const current = state(id);
       if (!current) return;
       const isInline = Boolean(inline);
+      let given;
+      if (typeof func === "function" && call) [given, func] = [func, undefined];
       const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : undefined;
       if (held?.value && held.inline === isInline) return held.value.set(value);
       reactive.runWithOwner(current.owner, () => reactive.protect(() => {
         this.unrender(id, prop, key);
-        const render = typeof func === "function" ? func : current.props[prop];
+        const render = typeof func === "function" ? func : given ?? current.props[prop];
         if (typeof render !== "function") return;
         return reactive.root(dispose => {
           const signal = typeof func === "function" ? reactive.signal(value) : undefined;

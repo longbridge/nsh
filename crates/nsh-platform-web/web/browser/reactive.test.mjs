@@ -75,6 +75,26 @@ test("a spread of a function sets what it gives on each run and unsets what it n
   ]);
 });
 
+test("a spread never reads `children`, which the element's own render", () => {
+  const values = new Values();
+  const calls = [];
+  const runs = [];
+  const reactive = { getOwner: () => null, renderEffect: fn => { runs.push(fn); fn(); } };
+  const dom = createDom((op, args) => calls.push([op, args]), values, reactive, () => true, () => {});
+  let built = 0;
+  dom.rt.spread(values.makeNode(2), {
+    class: "p-2",
+    get children() { built++; return "content"; },
+    cursor: "pointer",
+  });
+  runs[0]();
+  assert.equal(built, 0);
+  assert.deepEqual(calls.filter(([op]) => op === 303).map(([, [, name]]) => name), [
+    "class", "cursor",
+    "class", "cursor",
+  ]);
+});
+
 test("platform backdrops set, update and clear with the matching decoder key", () => {
   const mac = { blending: "behindWindow" };
   const macUpdated = { material: "sidebar" };
@@ -1553,6 +1573,30 @@ test("a listener whose owner went runs unowned, as QuickJS runs it", { skip: !pa
   assert.equal(api.runWithOwner(owner, () => api.getOwner()), null);
   assert.doesNotThrow(() => dom.event(values.nodeIds.get(node), "onPress", 1));
   assert.deepEqual(heard, [[1, null]]);
+  close();
+});
+
+test("a listener runs unowned while its view's owner lives, as QuickJS runs it", { skip: !path }, async () => {
+  const { api, values, dom, close } = await fixture();
+  const count = api.signal(1);
+  let node, dispose, doubled, owner = "not called";
+  api.root(stop => {
+    dispose = stop;
+    node = dom.rt.element("view");
+    // A press that closes the view it belongs to (a page switch), then
+    // makes state that outlives it.
+    dom.rt.prop(node, "onPress", () => {
+      owner = api.getOwner();
+      dispose();
+      doubled = api.computed(() => count() * 2);
+      api.cleanup(() => assert.fail("a listener's cleanup has no owner to run with"));
+    });
+  });
+  dom.event(values.nodeIds.get(node), "onPress", 1);
+  assert.equal(owner, null);
+  assert.equal(doubled(), 2);
+  count.set(5);
+  assert.equal(doubled(), 10);
   close();
 });
 

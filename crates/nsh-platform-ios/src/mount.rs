@@ -2200,8 +2200,12 @@ impl Mounter {
             }
             MountItem::Refreshing { id, refreshing } => self.set_refreshing(id, refreshing),
             MountItem::Canvas { id, drawing } => self.set_drawing(id, drawing),
-            MountItem::ShaderTransition { id, duration } => {
-                self.shaders.start_transition(id, duration);
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
+                self.shaders.start_transition(id, duration, reverse);
             }
             MountItem::ShaderInput { id } => self.shaders.input_changed(id),
             MountItem::NavShader { id, shader } => match shader {
@@ -2615,9 +2619,12 @@ impl Mounter {
                 },
                 Native::Scroll(scroll),
             ) => {
-                if crate::zoom::zoom_view(scroll).is_some() {
+                if let Some(zoom) = crate::zoom::zoom_view(scroll) {
                     let center = center.map(|c| (c.x.0, c.y.0));
-                    crate::zoom::zoom_to(scroll, scale, center, animated);
+                    let shared = self.shared.clone();
+                    crate::zoom::zoom_to(scroll, &zoom, scale, center, animated, move |scale| {
+                        Self::end_zoom(shared, id, scale)
+                    });
                 }
             }
             (Command::StatusBar(config), native) if id == nsh_core::ROOT_ID => {
@@ -2714,6 +2721,8 @@ impl Mounter {
                 input.select(start, end)
             }
             (Command::InsertText(text), Native::Input(input)) => input.insert_text(&text),
+            // The caret stays where the focus before it put it.
+            (Command::SetSelectionAt(_), _) => {}
             (Command::OpenEditMenu { bounds, actions }, Native::Input(input)) => {
                 let view = input.editor_view();
                 let rect = CGRect::new(
@@ -3310,13 +3319,10 @@ impl Mounter {
         None
     }
 
-    /// How a touch on `view` treats the keyboard, when it is up and the
-    /// touch is outside the focused input: its scroll view's
+    /// How a touch on `view` treats the focused input's editing, when the
+    /// touch is outside that input: its scroll view's
     /// `keyboardShouldPersistTaps`.
     pub(crate) fn keyboard_tap(&self, view: &UIView) -> Option<nsh_core::KeyboardTaps> {
-        if self.keyboard <= 0.0 {
-            return None;
-        }
         let Some(Slot {
             native: Native::Input(input),
             ..
@@ -3513,6 +3519,25 @@ impl Mounter {
             root.native.view().window().map(|w| w.endEditing(true));
         }
         self.restore_root_focus();
+    }
+
+    /// The input being edited.
+    pub(crate) fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    /// Ends the editing of `input`, if it is still the first responder:
+    /// `focused` lags a focus moved while the mounter is borrowed
+    /// (`focus_node`).
+    pub(crate) fn end_editing(&self, input: NodeId) {
+        if let Some(Slot {
+            native: Native::Input(input),
+            ..
+        }) = self.slot(input)
+            && input.editor_view().isFirstResponder()
+        {
+            self.dismiss_keyboard();
+        }
     }
 
     /// Where a fling of scroll view `id` ends when it snaps: `target` is
@@ -3926,12 +3951,22 @@ impl Mounter {
     /// Files `uris` were dropped on listener `id` at `in_window` (the
     /// window's coordinates), then the drag is over: `onFileDrop`, then
     /// `onFileDragLeave`, as the desktop backends report them.
-    pub(crate) fn files_dropped(&mut self, id: NodeId, in_window: CGPoint, uris: Vec<String>) {
+    pub(crate) fn files_dropped(
+        &mut self,
+        id: NodeId,
+        pending: crate::native_view::FileDrop,
+        in_window: CGPoint,
+        uris: Vec<String>,
+    ) {
         let Some(slot) = self.slot(id) else { return };
-        let events = slot.events;
-        let view = slot.native.view().retain();
-        if !uris.is_empty() && events.contains(EventKind::FileDrop) {
-            let (_, page_position) = self.pointer_positions(&view, in_window);
+        let Some(current) = slot.native.nsh().and_then(NshView::current_file_drop) else {
+            return;
+        };
+        if !pending.same_listener(&current) {
+            return;
+        }
+        if !uris.is_empty() {
+            let (_, page_position) = self.pointer_positions(slot.native.view(), in_window);
             self.control.dispatch_event(
                 id,
                 EventKind::FileDrop,
@@ -3941,7 +3976,9 @@ impl Mounter {
                 },
             );
         }
-        self.file_drag(id, false);
+        if pending.same_drag(&current) {
+            self.file_drag(id, false);
+        }
     }
 
     /// Text (`text`, and `html` when the drag had some) was dropped on view
@@ -4174,6 +4211,10 @@ impl Mounter {
         true
     }
 
+    /// A zoom of scroll view `id` ended at `scale` (a pinch, UIKit's zoom
+    /// animation or a zoom command's, [`Self::end_zoom`]): the texts and
+    /// canvases in it draw again at that resolution, and its inline images
+    /// decode again at their zoomed size.
     pub(crate) fn zoom_ended(&mut self, id: NodeId, scale: CGFloat) {
         if let Some(zoom) = self.slot(id).and_then(Slot::zoom_view) {
             crate::zoom::sharpen(&zoom, scale, |child| {
@@ -4183,6 +4224,18 @@ impl Mounter {
             });
             self.start_image_loads();
         }
+    }
+
+    /// Ends the zoom a zoom command set ([`crate::zoom::zoom_to`]), which
+    /// UIKit does not report, on the main queue's next turn: one without
+    /// animation ends while its batch is still being applied.
+    fn end_zoom(shared: SharedMounter, id: NodeId, scale: CGFloat) {
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Some(m) = shared.get(mtm).borrow_mut().as_mut() {
+                m.zoom_ended(id, scale);
+            }
+        });
     }
 
     /// Starts loads queued during the batch, now that frames are known so
@@ -5392,7 +5445,9 @@ impl Mounter {
             return;
         };
         let c = &screen.config;
-        nav.setNavigationBarHidden_animated(!c.header_visible, animated);
+        if !(c.header_visible && animated && crate::navigation::show_bar_along_transition(nav)) {
+            nav.setNavigationBarHidden_animated(!c.header_visible, animated);
+        }
         crate::navigation::style_bar(&nav.navigationBar(), c);
     }
 
@@ -6522,7 +6577,7 @@ impl Mounter {
     /// Whether the software keyboard is up for the focused input: a touch
     /// on a control leaves it there, as UIKit's controls do, so the
     /// keyboard stays and the layout does not move under the finger.
-    fn typing(&self) -> bool {
+    pub(crate) fn typing(&self) -> bool {
         self.focused.is_some() && self.keyboard > 0.0
     }
 
@@ -8012,7 +8067,22 @@ fn apply_dynamic(slot: &mut Slot, animator: &Animator, force: bool) -> (bool, bo
         let bg = bound_background.unwrap_or(slot.style.background_color);
         if force || slot.applied.background != Some(bg) {
             slot.applied.background = Some(bg);
-            slot.decor.set_background(view, bg);
+            // `backgroundClip: "text"`: the text paints it inside its
+            // glyphs, the box none.
+            let clipped = slot
+                .style
+                .effects
+                .as_deref()
+                .filter(|e| e.background_clip_text);
+            if let Native::Text(text) = &slot.native {
+                text.set_clipped_background(clipped.map(|e| (bg, &e.background_images[..])));
+            }
+            let box_bg = if clipped.is_some() {
+                Color::TRANSPARENT
+            } else {
+                bg
+            };
+            slot.decor.set_background(view, box_bg);
             changed = true;
         }
     }

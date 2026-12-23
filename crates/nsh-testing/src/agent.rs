@@ -938,8 +938,9 @@ pub trait Scene: Send + Sync {
     fn long_press_delay(&self, id: NodeId) -> Result<Option<f32>, String>;
     /// Whether scroll view `id` scrolls horizontally.
     fn horizontal(&self, id: NodeId) -> Result<bool, String>;
-    /// The texts on screen, in order.
-    fn texts(&self) -> Result<Vec<String>, String>;
+    /// The texts on screen, in order; with a selector, the text each view
+    /// it matches shows ([`Screen::match_texts`]).
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String>;
     /// How many views `selector` matches.
     fn count(&self, selector: &str) -> Result<usize, String>;
     /// Whether a view matches `selector`.
@@ -1181,14 +1182,17 @@ impl Scene for Model {
     fn horizontal(&self, id: NodeId) -> Result<bool, String> {
         Ok(self.lock().screen.scroll(id).is_some_and(|s| s.horizontal))
     }
-    fn texts(&self) -> Result<Vec<String>, String> {
-        Ok(self
-            .lock()
-            .screen
-            .texts()
-            .into_iter()
-            .map(str::to_owned)
-            .collect())
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        let model = self.lock();
+        match selector {
+            Some(selector) => model.screen.match_texts(selector),
+            None => Ok(model
+                .screen
+                .texts()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()),
+        }
     }
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.lock().screen.count(selector)
@@ -1431,7 +1435,7 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
     use serde_json::{Value, to_value};
     let json = |r: Result<Value, serde_json::Error>| r.map_err(|e| e.to_string());
     Some(match step {
-        TestStep::Texts => model.texts().map(Value::from),
+        TestStep::Texts { selector } => model.texts(selector.as_deref()).map(Value::from),
         TestStep::Count { selector } => model.count(selector).map(Value::from),
         TestStep::Shows { selector } => model.matches(selector).map(Value::from),
         TestStep::Enabled { selector } => model.enabled(selector).map(Value::from),
@@ -1616,8 +1620,10 @@ impl Scene for RemoteScene {
     fn horizontal(&self, id: NodeId) -> Result<bool, String> {
         self.query(SceneQuery::Horizontal { id })
     }
-    fn texts(&self) -> Result<Vec<String>, String> {
-        self.get(TestStep::Texts)
+    fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        self.get(TestStep::Texts {
+            selector: selector.map(Into::into),
+        })
     }
     fn count(&self, selector: &str) -> Result<usize, String> {
         self.get(TestStep::Count {
@@ -1884,26 +1890,32 @@ pub trait Native: Send + Sync {
     fn mouse(&self) -> bool {
         false
     }
+    /// A mouse can be plugged in here although fingers scroll and drag
+    /// (Android, whose tablets and Chromebooks take one): [`Native::hover`]
+    /// moves it. The desktops and the web answer as [`Native::mouse`].
+    fn plugs_mouse(&self) -> bool {
+        self.mouse()
+    }
     /// Moves the mouse to `at`, without a button: what is under it is
-    /// hovered. Only asked when the platform has a mouse
-    /// ([`Native::mouse`]).
+    /// hovered. Only asked when a mouse can be here ([`Native::plugs_mouse`]).
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
     }
     /// Turns a mouse wheel at `at` by `delta` points (positive: content moves
     /// up / left, as DOM's `deltaY`/`deltaX`), carrying any held modifier
-    /// keys ([`Native::hold_keys`]). Only asked when the platform has a mouse
-    /// ([`Native::mouse`]).
+    /// keys ([`Native::hold_keys`]). Only asked when a mouse can be here
+    /// ([`Native::plugs_mouse`]).
     fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
         let _ = (at, delta);
         Err(crate::failure::unsupported_here(
             "wheel",
-            "it runs headless and on Windows for now",
+            "it runs headless, on Windows and on Android for now",
         ))
     }
     /// The mouse's secondary button pressed and released at `at` (a
-    /// context menu). Only asked when the platform has a mouse.
+    /// context menu). Only asked when a mouse can be here
+    /// ([`Native::plugs_mouse`]).
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
@@ -2578,7 +2590,7 @@ impl Agent {
                 }
                 done(self.check())
             }
-            TestStep::Texts => Ok(Value::from(self.scene.texts()?)),
+            TestStep::Texts { selector } => Ok(Value::from(self.scene.texts(selector.as_deref())?)),
             TestStep::Count { selector } => {
                 let count = self.scene.count(&selector)?;
                 let count = if count == 0 && self.system_control(&selector).is_some() {
@@ -2709,7 +2721,9 @@ impl Agent {
             }
             TestStep::Scene { query } => self.scene_query(query),
             // A step a newer nsh-dev added: this host does not know it yet.
-            step => Err(format!("this host does not support the step {step:?}; update nsh")),
+            step => Err(format!(
+                "this host does not support the step {step:?}; update nsh"
+            )),
         }
     }
 
@@ -3503,10 +3517,10 @@ impl Agent {
     }
 
     fn right_click(&self, selector: &str) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to right-click with: run the test headless \
-                        as a desktop (`platform`), or on a desktop or the web"
+                        as a desktop (`platform`), or on a desktop, Android or the web"
                     .into(),
             );
         }
@@ -3563,10 +3577,10 @@ impl Agent {
     }
 
     fn hover(&self, selector: &str) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to hover with: run the test headless as a \
-                        desktop (`platform`), or on a desktop or the web"
+                        desktop (`platform`), or on a desktop, Android or the web"
                     .into(),
             );
         }
@@ -3576,10 +3590,10 @@ impl Agent {
     }
 
     fn wheel(&self, selector: &str, delta: Point<Points>) -> Result<(), String> {
-        if !self.native.mouse() {
+        if !self.native.plugs_mouse() {
             return Err(
                 "this platform has no mouse to turn a wheel with: run the test headless as a \
-                 desktop (`platform`), or on Windows"
+                 desktop (`platform`), or on Windows or Android"
                     .into(),
             );
         }
@@ -3812,7 +3826,7 @@ impl Agent {
     }
 
     fn on_screen(&self) -> String {
-        let texts = self.scene.texts().unwrap_or_default();
+        let texts = self.scene.texts(None).unwrap_or_default();
         format!(
             "on screen: [{}]",
             crate::failure::screen_texts(&texts, Some(crate::failure::SCREEN_TEXT_LIMIT))
@@ -4822,14 +4836,14 @@ mod tests {
         let (old, batch) = first(&model);
         model.apply(&batch);
         model.engine_started(old.control());
-        assert!(model.texts().unwrap().contains(&"Count: 0".to_owned()));
+        assert!(model.texts(None).unwrap().contains(&"Count: 0".to_owned()));
         // The app reloads: the next engine's first batch comes before it
         // started, as on the web.
         model.set_up_engine(&mut config);
         let (new, batch) = first(&model);
         model.apply(&batch);
         model.engine_started(new.control());
-        let texts = model.texts().unwrap();
+        let texts = model.texts(None).unwrap();
         assert_eq!(
             texts.iter().filter(|t| *t == "Count: 0").count(),
             1,
@@ -5142,7 +5156,7 @@ mod tests {
         };
         assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 0", "Add"])
             }
@@ -5249,6 +5263,111 @@ mod tests {
             );
         }
         assert!(did.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_and_remote_scenes_read_the_text_each_match_shows() {
+        use nsh_core::{MountItem, ViewKind, ViewProps};
+        let model = Arc::new(Model::default());
+        let frame = |id, y| MountItem::Frame {
+            id,
+            frame: Bounds::new(point(px(0.0), px(y)), size(px(200.0), px(20.0))),
+        };
+        let row = |id| MountItem::ViewProps {
+            id,
+            props: Box::new(ViewProps {
+                test_id: Some("row".into()),
+                ..ViewProps::default()
+            }),
+        };
+        let text = |id, text: &str| MountItem::Text {
+            id,
+            text: Arc::new(nsh_core::AttributedText {
+                text: text.into(),
+                ..Default::default()
+            }),
+            layout: nsh_core::TextLayout(Arc::new(())),
+            content: Bounds::default(),
+        };
+        let hidden = nsh_core::ViewStyle {
+            hidden: true,
+            ..Default::default()
+        };
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        // Row 2 holds "One " and, hidden, " two"; row 6 holds nothing.
+        model.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Create {
+                    id: 4,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: 5,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Create {
+                    id: 6,
+                    kind: ViewKind::View,
+                },
+                frame(2, 0.0),
+                frame(3, 0.0),
+                frame(4, 0.0),
+                frame(5, 0.0),
+                frame(6, 40.0),
+                row(2),
+                row(6),
+                text(3, "One "),
+                text(5, " two"),
+                MountItem::ViewStyle {
+                    id: 4,
+                    style: Box::new(hidden),
+                },
+                insert(1, 2),
+                insert(2, 3),
+                insert(2, 4),
+                insert(4, 5),
+                insert(1, 6),
+            ],
+        });
+        let remote_model = model.clone();
+        let remote = Arc::new(RemoteScene::new(move |step| {
+            answer(&remote_model, &step).unwrap()
+        }));
+        for scene in [model as Arc<dyn Scene>, remote] {
+            let agent = Agent::new(
+                scene,
+                Box::new(Field {
+                    did: Arc::default(),
+                    focused: Mutex::new(false),
+                }),
+            );
+            // Without a selector, the texts on screen; with one, what each
+            // match shows, the hidden text left out.
+            for (selector, texts) in [
+                (None, serde_json::json!(["One "])),
+                (Some("id:row"), serde_json::json!(["One ", ""])),
+                (Some("id:none"), serde_json::json!([])),
+            ] {
+                assert_eq!(
+                    agent.take(TestStep::Texts {
+                        selector: selector.map(Into::into)
+                    }),
+                    StepOutcome::Done { value: texts }
+                );
+            }
+        }
     }
 
     #[test]
@@ -5478,8 +5597,8 @@ mod tests {
         fn horizontal(&self, id: NodeId) -> Result<bool, String> {
             self.inner.horizontal(id)
         }
-        fn texts(&self) -> Result<Vec<String>, String> {
-            self.inner.texts()
+        fn texts(&self, selector: Option<&str>) -> Result<Vec<String>, String> {
+            self.inner.texts(selector)
         }
         fn count(&self, selector: &str) -> Result<usize, String> {
             self.inner.count(selector)
@@ -5619,7 +5738,7 @@ mod tests {
             assert_eq!(scene.take_waits(), 0);
         }
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 10", "Add"])
             }
@@ -5852,7 +5971,7 @@ mod tests {
             ok
         );
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 1", "Add"])
             }
@@ -5901,7 +6020,7 @@ mod tests {
         );
         assert_eq!(*lost.lock().unwrap(), 0);
         assert_eq!(
-            agent.take(TestStep::Texts),
+            agent.take(TestStep::Texts { selector: None }),
             StepOutcome::Done {
                 value: serde_json::json!(["Count: 1", "Add"])
             }
@@ -6744,7 +6863,7 @@ mod tests {
             StepOutcome::Failed {
                 message: crate::failure::unsupported_here(
                     "wheel",
-                    "it runs headless and on Windows for now",
+                    "it runs headless, on Windows and on Android for now",
                 ),
             }
         );
@@ -7054,7 +7173,7 @@ mod tests {
             ok
         );
         assert_eq!(agent.take(TestStep::PendingPick), ok);
-        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts { selector: None }) else {
             panic!("texts failed");
         };
         let texts: Vec<String> = serde_json::from_value(value).unwrap();
@@ -7090,7 +7209,7 @@ mod tests {
             }),
             ok
         );
-        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts { selector: None }) else {
             panic!("texts failed");
         };
         let texts: Vec<String> = serde_json::from_value(value).unwrap();
@@ -7109,7 +7228,7 @@ mod tests {
             ok
         );
         assert_eq!(agent.take(TestStep::AnswerPick { files: Vec::new() }), ok);
-        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts { selector: None }) else {
             panic!("texts failed");
         };
         let texts: Vec<String> = serde_json::from_value(value).unwrap();

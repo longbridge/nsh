@@ -732,6 +732,21 @@ fn shadows_and_rings() {
 }
 
 #[test]
+fn bg_clip_text() {
+    let s = styled("bg-clip-text text-transparent bg-linear-to-r from-blue-500 to-pink-500");
+    let e = s.view.effects.as_ref().unwrap();
+    assert!(e.background_clip_text);
+    assert_eq!(e.background_images.len(), 1);
+    let s = styled("bg-clip-text bg-clip-border");
+    assert!(
+        s.view
+            .effects
+            .as_ref()
+            .is_none_or(|e| !e.background_clip_text)
+    );
+}
+
+#[test]
 fn gradients() {
     let s = styled("bg-linear-to-r from-blue-500 via-purple-500 via-40% to-pink-500");
     let g = &s.view.effects.as_ref().unwrap().background_images[0];
@@ -2402,6 +2417,60 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
     );
 }
 
+#[test]
+fn font_number_and_generic_name_hints_disambiguate_weight_and_family() {
+    let mut theme = Theme::default();
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("heading-weight", 650.0);
+    theme.set_tokens(&tokens);
+
+    for class in [
+        "font-[number:650]",
+        "font-(number:--heading-weight)",
+        "font-[number:var(--heading-weight)]",
+    ] {
+        let parsed = parse(&theme, class);
+        assert!(
+            parsed.unknown().is_empty(),
+            "{class}: {:?}",
+            parsed.unknown()
+        );
+        let style = styled_in(&theme, class);
+        assert_eq!(style.text.font_weight, Some(650), "{class}");
+        assert_eq!(style.text.font_family, None, "{class}");
+    }
+
+    let style = styled_in(&theme, "font-[number:700]");
+    assert_eq!(style.text.font_weight, Some(700));
+    assert_eq!(style.text.font_family, None);
+
+    // Invalid `number:` hints and empty family hints are rejected rather than
+    // silently applied as a literal `fontFamily`.
+    for bad in [
+        "font-[number:bold]",
+        "font-[number:-100]",
+        "font-[number:]",
+        "font-[family-name:]",
+        "font-[generic-name:]",
+    ] {
+        let parsed = parse(&theme, bad);
+        assert_eq!(parsed.unknown(), &[Box::from(bad)], "{bad}");
+        assert!(parsed.is_empty(), "{bad}");
+    }
+
+    // `generic-name:` sets `fontFamily` without leaking the hint prefix.
+    let style = styled_in(&theme, "font-[generic-name:monospace]");
+    assert_eq!(style.text.font_family, Some(FontFamily::new("monospace")));
+    assert_eq!(style.text.font_weight, None);
+
+    // Bare arbitrary numbers and family names continue to work.
+    assert_eq!(styled_in(&theme, "font-[700]").text.font_weight, Some(700));
+    assert_eq!(
+        styled_in(&theme, "font-['Inter']").text.font_family,
+        Some(FontFamily::new("Inter"))
+    );
+}
+
 /// `rounded-<step>` and `text-<step>` read the numbers `radius-<step>` and
 /// `text-<step>` when the tokens have them, as Tailwind 4's `--radius-*`
 /// and `--text-*`; without them they are the theme's steps, and do not
@@ -2787,6 +2856,136 @@ fn configured_rem_reaches_composite_css_values() {
     assert_eq!(effects.box_shadows[0].offset_y, px(20.0));
     assert_eq!(effects.box_shadows[0].blur, px(40.0));
     assert_eq!(effects.box_shadows[0].spread, px(3.0));
+}
+
+#[test]
+fn arbitrary_rem_breakpoints_and_container_queries_use_configured_rem() {
+    let mut theme = themed();
+    theme.rem = 20.0;
+    let p = taffy::LengthPercentage::length;
+
+    let at_window = |classes: &str, width: f32| {
+        let list = parse(&theme, classes);
+        assert!(list.unknown().is_empty(), "{classes}: {:?}", list.unknown());
+        let group = |_: &str| 0;
+        let cx = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(width, 844.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let mut style = Style::default();
+        list.apply(&cx, &theme, &mut style, &mut ClassProps::default(), |_| {});
+        style.layout.padding.left
+    };
+
+    let at_container = |classes: &str, width: f32| {
+        let list = parse(&theme, classes);
+        assert!(list.unknown().is_empty(), "{classes}: {:?}", list.unknown());
+        let group = |_: &str| 0;
+        let cx = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(1024.0, 768.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let data = |_: Option<&str>, _: &str| false;
+        let container = |_: &str| Some(width);
+        let tree = Tree {
+            data: &data,
+            container: &container,
+        };
+        let mut style = Style::default();
+        list.apply_with(
+            &cx,
+            &tree,
+            &theme,
+            CurrentColor::default(),
+            DEFAULT_CH,
+            &mut style,
+            &mut ClassProps::default(),
+            |_| {},
+        );
+        style.layout.padding.left
+    };
+
+    // Viewport breakpoints: 40rem * 20pt/rem = 800pt (not 640pt).
+    assert_eq!(at_window("p-2 min-[40rem]:p-4", 640.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[40rem]:p-4", 799.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[40rem]:p-4", 800.0), p(16.0));
+    assert_eq!(at_window("p-2 max-[40rem]:p-4", 640.0), p(16.0));
+    assert_eq!(at_window("p-2 max-[40rem]:p-4", 799.0), p(16.0));
+    assert_eq!(at_window("p-2 max-[40rem]:p-4", 800.0), p(8.0));
+    // Case-insensitive units and non-rem units remain consistent.
+    assert_eq!(at_window("p-2 min-[40REM]:p-4", 799.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[40REM]:p-4", 800.0), p(16.0));
+    assert_eq!(at_window("p-2 min-[600px]:p-4", 599.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[600px]:p-4", 600.0), p(16.0));
+    assert_eq!(at_window("p-2 min-[600PX]:p-4", 599.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[600PX]:p-4", 600.0), p(16.0));
+    assert_eq!(at_window("p-2 min-[300pt]:p-4", 399.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[300pt]:p-4", 400.0), p(16.0));
+    assert_eq!(at_window("p-2 sm:p-4", 639.0), p(8.0));
+    assert_eq!(at_window("p-2 sm:p-4", 640.0), p(16.0));
+
+    // Container queries: 30rem * 20pt/rem = 600pt (not 480pt).
+    for classes in [
+        "p-2 @[30rem]:p-4",
+        "p-2 @min-[30rem]:p-4",
+        "p-2 @[30REM]:p-4",
+    ] {
+        assert_eq!(at_container(classes, 480.0), p(8.0), "{classes}");
+        assert_eq!(at_container(classes, 599.0), p(8.0), "{classes}");
+        assert_eq!(at_container(classes, 600.0), p(16.0), "{classes}");
+    }
+    assert_eq!(at_container("p-2 @max-[30rem]:p-4", 480.0), p(16.0));
+    assert_eq!(at_container("p-2 @max-[30rem]:p-4", 599.0), p(16.0));
+    assert_eq!(at_container("p-2 @max-[30rem]:p-4", 600.0), p(8.0));
+
+    // Unsupported, negative, and non-finite values are rejected.
+    for invalid in [
+        "min-[40em]:p-4",
+        "min-[-40rem]:p-4",
+        "min-[30000000000000000000000000000000000000rem]:p-4",
+        "@[30em]:p-4",
+    ] {
+        assert_eq!(parse(&theme, invalid).unknown().len(), 1, "{invalid}");
+    }
+}
+
+#[test]
+fn arbitrary_rem_stroke_width_uses_configured_rem() {
+    let mut theme = themed();
+    theme.rem = 20.0;
+    for (classes, expected) in [
+        ("stroke-[0.5rem]", 10.0),
+        ("stroke-[length:0.5rem]", 10.0),
+        ("stroke-[0.5REM]", 10.0),
+        ("stroke-[length:0.5REM]", 10.0),
+        ("stroke-[1.5px]", 1.5),
+        ("stroke-[1.5pt]", 2.0),
+        ("stroke-[2]", 2.0),
+        ("stroke-[number:2.5]", 2.5),
+    ] {
+        assert_eq!(
+            styled_in(&theme, classes).paint.stroke_width,
+            Some(px(expected)),
+            "{classes}"
+        );
+    }
+    for invalid in [
+        "stroke-[-0.5rem]",
+        "stroke-[-0.5REM]",
+        "stroke-[0.5em]",
+        "stroke-[1e38rem]",
+        "stroke-[1e38REM]",
+    ] {
+        assert_eq!(parse(&theme, invalid).unknown().len(), 1, "{invalid}");
+    }
 }
 
 #[test]

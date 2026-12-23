@@ -181,6 +181,10 @@ pub(crate) struct RootViewIvars {
     on_hot_failed: SharedHandler,
     /// Keyboard state and its published animation duration in milliseconds.
     keyboard: Cell<(Keyboard, f32)>,
+    /// The keyboard's end frame, in screen coordinates, as the last frame
+    /// notification said (`None` once it hides): what stands in for the
+    /// keyboard layout guide before iOS 26 ([`RootView::keyboard_guide`]).
+    keyboard_frame: Cell<Option<CGRect>>,
     /// Whether the app is in use where the surface shows, as the
     /// notifications of its window's scene said last (the application's
     /// while it has none: [`RootView::observe_lifecycle`]).
@@ -448,6 +452,7 @@ impl RootView {
             on_error: Arc::new(MainThreadBound::new(RefCell::new(None), mtm)),
             on_hot_failed: Arc::new(MainThreadBound::new(RefCell::new(None), mtm)),
             keyboard: Cell::new((Keyboard::Hidden, 250.0)),
+            keyboard_frame: Cell::new(None),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
             host: Cell::default(),
@@ -591,6 +596,8 @@ impl RootView {
 
     /// What JS sees through `windowSize()`, `safeArea()`, `keyboard()`...
     fn environment(&self) -> Environment {
+        // Chinese and Japanese words for long presses (once per process).
+        nsh_platform_apple::words::install();
         let size = self.bounds().size;
         let (keyboard, keyboard_duration) = self.ivars().keyboard.get();
         // SAFETY: plain getters.
@@ -893,8 +900,13 @@ impl RootView {
     /// Tracks the software keyboard: JS sees its height, and the mounter
     /// keeps the focused input clear of it.
     fn observe_keyboard(this: &Retained<Self>) {
-        // Start tracking the docked keyboard before the first frame notification.
-        let _ = this.keyboardLayoutGuide();
+        // Start tracking the docked keyboard before the first frame
+        // notification. Before iOS 26, the guide on a view above a
+        // navigation controller breaks its interactive pop from a collapsed
+        // large title (#6855): the frame notifications stand in for it.
+        if uses_keyboard_layout_guide(this.mtm()) {
+            let _ = this.keyboardLayoutGuide();
+        }
         let center = NSNotificationCenter::defaultCenter();
         let weak = Weak::from_retained(this);
         let block = RcBlock::new(move |note: NonNull<NSNotification>| {
@@ -981,6 +993,11 @@ impl RootView {
                 .map_or(7, |n| n.integerValue());
             (frame, duration, curve)
         };
+        if hiding {
+            self.ivars().keyboard_frame.set(None);
+        } else if frame.is_some() {
+            self.ivars().keyboard_frame.set(frame);
+        }
         let target = if hiding {
             None
         } else {
@@ -1069,8 +1086,33 @@ impl RootView {
     /// surface's content clear of the keyboard (`set_pan`): compared with
     /// the panned bounds as it is, the guide would cover the pan's height
     /// more, and each pan would ask for a larger one.
+    ///
+    /// Before iOS 26 this is the docked keyboard's last notified frame
+    /// instead ([`notified_guide`]).
     fn keyboard_guide(&self) -> CGRect {
-        guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), self.bounds())
+        let bounds = self.bounds();
+        if uses_keyboard_layout_guide(self.mtm()) {
+            let guide = guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), bounds);
+            return match self.window() {
+                Some(window) => guide_across_window(
+                    guide,
+                    self.convertRect_fromView(window.bounds(), Some(&window)),
+                ),
+                None => guide,
+            };
+        }
+        let frame = self.ivars().keyboard_frame.get().and_then(|frame| {
+            let window = self.window()?;
+            let space = window.windowScene()?.screen().coordinateSpace();
+            // SAFETY: `convertRect:fromCoordinateSpace:` of UICoordinateSpace.
+            let frame: CGRect =
+                unsafe { msg_send![self, convertRect: frame, fromCoordinateSpace: &*space] };
+            Some((
+                self.convertRect_fromView(window.bounds(), Some(&window)),
+                frame,
+            ))
+        });
+        notified_guide(bounds, frame)
     }
 
     fn publish_keyboard(&self, keyboard: Keyboard, motion: crate::mount::KeyboardMotion) {
@@ -1688,6 +1730,32 @@ pub(crate) fn os_version(mtm: MainThreadMarker) -> (u16, u16) {
     })
 }
 
+/// Whether the surface reads the docked keyboard from `UIKeyboardLayoutGuide`
+/// (iOS 26 and later) rather than from the keyboard's frame notifications.
+fn uses_keyboard_layout_guide(mtm: MainThreadMarker) -> bool {
+    os_version(mtm).0 >= 26
+}
+
+/// What the keyboard layout guide would be, in the coordinates of `bounds`,
+/// from the keyboard's last notified frame and the window (both already in
+/// those coordinates): the frame while it shows at the window's bottom
+/// (docked), else empty at the bounds' bottom, as the guide is with no
+/// docked keyboard.
+fn notified_guide(bounds: CGRect, keyboard: Option<(CGRect, CGRect)>) -> CGRect {
+    match keyboard {
+        // Half a point of slack for the conversion between coordinate spaces.
+        Some((window, frame))
+            if frame.origin.y < window.max().y && frame.max().y >= window.max().y - 0.5 =>
+        {
+            frame
+        }
+        _ => CGRect::new(
+            CGPoint::new(bounds.origin.x, bounds.max().y),
+            CGSize::new(bounds.size.width, 0.0),
+        ),
+    }
+}
+
 fn keyboard_inset(
     window: CGRect,
     bounds: CGRect,
@@ -1727,6 +1795,17 @@ fn guide_in_bounds(guide: CGRect, bounds: CGRect) -> CGRect {
             guide.origin.y + bounds.origin.y,
         ),
         guide.size,
+    )
+}
+
+/// The docked keyboard's `guide` with the horizontal span of the `window`,
+/// which a docked keyboard covers. After a navigation transition brings the
+/// surface back, UIKit can leave the guide a screen to the side, at the
+/// right height, and it would seem not to cover the surface at all.
+fn guide_across_window(guide: CGRect, window: CGRect) -> CGRect {
+    CGRect::new(
+        CGPoint::new(window.origin.x, guide.origin.y),
+        CGSize::new(window.size.width, guide.size.height),
     )
 }
 
@@ -1796,6 +1875,14 @@ mod tests {
     }
 
     #[test]
+    fn docked_guide_left_beside_the_surface_by_a_transition_still_insets_it() {
+        let iphone = rect(0.0, 0.0, 402.0, 874.0);
+        let inset = |guide| docked_guide_inset(iphone, guide_across_window(guide, iphone), 34.0);
+        assert_eq!(inset(rect(402.0, 545.0, 402.0, 329.0)), 329.0);
+        assert_eq!(inset(rect(402.0, 840.0, 402.0, 34.0)), 0.0);
+    }
+
+    #[test]
     fn keyboard_completion_reconciles_with_the_docked_guide() {
         let iphone = rect(0.0, 0.0, 874.0, 402.0);
         let full = rect(0.0, 130.0, 874.0, 272.0);
@@ -1845,6 +1932,50 @@ mod tests {
             let docked = docked_guide_inset(bounds, guide_in_bounds(guide, bounds), 34.0);
             assert_eq!(docked, 359.0, "panned by {pan}");
         }
+    }
+
+    #[test]
+    fn notified_frames_stand_in_for_the_guide() {
+        // An iPhone 13 Pro in portrait (iOS 18), with a 34-point home
+        // indicator, whose content the mounter panned up by 40 points.
+        let window = rect(0.0, 40.0, 390.0, 844.0);
+        let bounds = rect(0.0, 40.0, 390.0, 844.0);
+        let docked = rect(0.0, 548.0, 390.0, 336.0);
+        let guide = notified_guide(bounds, Some((window, docked)));
+        assert_eq!(guide, docked);
+        assert_eq!(docked_guide_inset(bounds, guide, 34.0), 336.0);
+        assert_eq!(
+            keyboard_inset(window, bounds, docked, 0.0, guide, 34.0),
+            Some(336.0)
+        );
+
+        // No frame yet, a keyboard moved below the window and an undocked
+        // iPad keyboard all read as no docked keyboard.
+        let ipad = rect(0.0, 0.0, 1024.0, 1366.0);
+        let floating = rect(312.0, 700.0, 400.0, 300.0);
+        let below = rect(0.0, 1366.0, 1024.0, 300.0);
+        for keyboard in [None, Some((ipad, floating)), Some((ipad, below))] {
+            let guide = notified_guide(ipad, keyboard);
+            assert_eq!(guide.size.height, 0.0);
+            assert_eq!(docked_guide_inset(ipad, guide, 20.0), 0.0);
+            assert_eq!(
+                keyboard_inset(ipad, ipad, floating, 0.25, guide, 20.0),
+                None
+            );
+        }
+
+        // The surface shrinks under an open keyboard: the frame, converted
+        // again, reconciles the inset as the guide would.
+        let short = rect(0.0, 0.0, 390.0, 700.0);
+        let window = rect(0.0, 0.0, 390.0, 844.0);
+        let docked = rect(0.0, 508.0, 390.0, 336.0);
+        let guide = notified_guide(short, Some((window, docked)));
+        assert_eq!(
+            Keyboard::Shown(336.0)
+                .settle(|| docked_guide_inset(short, guide, 34.0))
+                .inset(),
+            192.0
+        );
     }
 
     #[test]

@@ -20,6 +20,16 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 | `controller.rs` | `Dt` and `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
 | `view.rs` | The view, in layers (below) |
 
+## Choosing cell content
+
+A cell is drawn by its column's `renderCell`, else the table's, else shown as native text. In `view.rs`, `cell`
+follows the recycled slot's current column (`layout_rev`) with one boolean memo whose `when` picks `cell_content`'s
+custom or native path; tables with no renderer anywhere skip it. Native cells get no renderer holder, render key or
+`CustomCells` registration, and never call JavaScript. A column's renderer comes from column data
+(`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
+`columns` value decoded again holds new renderers, so its custom cells render again.
+`tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
+
 ## Layers
 
 The table is a body, a hit layer over it and a header (`view.rs`), from the bottom:
@@ -64,6 +74,12 @@ Rows come from `RowWindow::following` (`window.rs`): the rows and columns in vie
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
 scrolling columns are *slots* (`Slots`, `view.rs`): views made once and reused for the items the window brings into
 reach, so no view is made or dropped while scrolling, however far, and the cost of a scroll is the cells that change.
+
+`onScroll` and `scrollOffset()` use the body's logical offsets (`Geo.cx`, `Geo.cy`).
+`Dt::report` reads the same geometry for visible ranges, content and viewport sizes,
+and reports changes even within a single row or column. The sizes cover the scrolling
+columns between the fixed ones and the rows below the titles. `scrollToOffset` maps
+both coordinates through the same axes as `scrollToRow` and `scrollToColumn`.
 
 ## Huge tables
 
@@ -110,6 +126,19 @@ keeps its rows and shows them again as they were. A width set by a drag, `setCol
 and no longer grows. `autoFit` (`Dt::auto_fit`, run when the columns or the rows change) measures as `fitColumn` does
 and sets the base without settling or reporting, once per column; `Columns::updated` carries the bases, the settled
 and the fitted columns over by key, as it does the widths the user dragged.
+Native cells and column fits fold runs of mandatory line breaks (`TextLineBreak::is_mandatory`) into spaces.
+`copy`, `dump` and `renderCell` read the original text.
+
+## Updating columns
+
+`Columns::updated` matches widths by key. If the key sequence changed, it uses the new definition order within
+each fixed zone; otherwise it keeps the user's moves, including when titles or visibility change. `onColumnMove`
+reports visible positions but includes hidden keys in `order`. To reset or restore an order after a drag, the app
+keeps `columns` in sync with that event: passing the previous input sequence again does not move columns.
+
+The header window lists definition indexes, not column identities. A retained index can point at a different
+key. Its title and controls are rebuilt when the key, title, alignment, sortability or resize setting changes,
+not for width changes alone.
 
 ## Hidden columns
 
@@ -174,6 +203,34 @@ text input edits or a control inside the table has the focus; a terminal binds t
 `focus()` and `blur()` set the same flag. Tab stops at pressables and `focusable(true)` views on macOS and the web
 (`ViewProps::focus_stop`).
 
+### App-owned selection checkboxes
+
+No additional component API is needed to keep selection checkboxes out of Tab.
+`Checkbox` already inherits `ComponentHostProps.focusable` in TSX and
+`ComponentBuilder::focusable` in Rust. These override its root's focus stop,
+without changing the root's press handler or accessibility state. Do not add a
+second `CheckboxProps.focusable` or change the default for standalone checkboxes.
+
+TSX can observe the table's subtree through inherited `onFocusIn` / `onFocusOut`.
+Rust can watch an enclosing view's `ElementRef::on_focus_in` / `on_focus_out`.
+An app effect can bind Space while that subtree has focus and `selection` is a
+row alone. Use `When::NotEditing`, `for_focus: true` and
+`over_focused: OverFocused::Always`: the override is needed because the table
+already binds Space for sorting. Removing the binding when no row is selected
+preserves Space on a selected column, Enter activation and Escape's two stages.
+The checked-row set and select-all policy remain app-owned.
+
+Focus-in/out tracks a subtree, not solely the hit layer. A composition with
+other focusable cell controls must suspend its row binding while those controls
+have focus; `NotEditing` protects text inputs but not buttons. The user-facing
+[example](../../website/elements/data-table.md#checkboxes-and-the-keyboard)
+uses only selection checkboxes in its cells.
+
+`crates/nsh-base/tests/base/data_table_keyboard.rs` covers the Rust composition headless,
+including Tab/Shift+Tab, row checking, default Checkbox activation, pointer
+presses, input isolation, Escape and column sorting. The TSX counterpart is
+`tests/compat/cases/macos/base-data-table-keyboard.tsx`, with steps in `script.txt`.
+
 ## Compared with gpui-component
 
 The API is gpui-component's `DataTable` / `TableState` / `TableDelegate` as data: the delegate's methods are props
@@ -201,4 +258,3 @@ methods the ref's. Deliberate differences:
   no column visibility.
 - A fit measures the cells' texts natively; `fitPadding` adds what the app's drawing adds to them (gpui-component
   asks its delegate to measure).
-

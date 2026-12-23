@@ -9,7 +9,7 @@ a whole app in Rust. A whole Rust app is native code, no JavaScript VM ships wit
 - [rust-recipe.md](rust-recipe.md): a complete app (store, pages, list, dialog, tests).
 
 Start with the bundled [rust-recipe.md](rust-recipe.md) for a complete app. For a specific
-component, use [rust-ui.md](rust-ui.md) and `https://nsh.dev/elements/{name}.md`,
+component, use [rust-ui.md](rust-ui.md) and `https://nsh.dev/elements/{kebab-case-name}.md`,
 then confirm the API against the project’s resolved crate source. In an NSH checkout,
 `examples/gallery-rs/native/src` and `crates/nsh-base/tests/base` provide more compiled uses.
 

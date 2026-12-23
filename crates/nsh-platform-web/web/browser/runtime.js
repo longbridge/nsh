@@ -1,4 +1,5 @@
 import { createWebPage } from "./page.js";
+import { createModuleRewriter } from "./rewrite.js";
 
 // A module given as source text, as a blob URL; its source map inline, so
 // DevTools maps it.
@@ -249,7 +250,7 @@ export function createBrowserHost(player) {
         delete realm.__nsh_browser_bootstrap;
         const { Values, createReactive, createModules, createDom, createComponents, createGestures,
           createCanvas, createAnimation, createNavigation, createKeymap, createEnvironment, createI18n,
-          createHost, createStandard, createResource, createLists, configureAPIs, createHot } = scope;
+          createHost, createStandard, createResource, createLists, configureAPIs, createHot, createBackHandler } = scope;
         values = new Values();
         values.trace = () => player.wasm.nsh_browser_trace();
         values.attachReactive(player.wasm, values.trace);
@@ -285,6 +286,7 @@ export function createBrowserHost(player) {
             case "unrender": components.unrender(...args); break;
             case "environment": env.update(args[0]); break;
             case "inputModality": env.setInputModality(args[0]); break;
+            case "appearance": env.setAppearance(args[0]); break;
             case "tokens": env.changedTokens(); break;
             case "animationsFinished": animation?.finished(args[0]); break;
             // A gate ran after the start (`nsh_after_gate`).
@@ -353,6 +355,7 @@ export function createBrowserHost(player) {
         const namespaces = new Map([...modules.exports, ...createStandard(call, active)]);
         const mobile = namespaces.get("nsh/mobile") ?? {};
         mobile.isAvailable = false;
+        mobile.BackHandler = createBackHandler(mobile.BackHandler, reactive, dom, hot);
         namespaces.set("nsh/mobile", mobile);
         namespaces.set("nsh/android", { ...mobile, isAvailable: false });
         namespaces.set("nsh/ios", { ...mobile, isAvailable: false });
@@ -381,11 +384,21 @@ export function createBrowserHost(player) {
           urls.push(url);
           map[specifier] = url;
         }
-        if (!linked) addImportMap(doc, { imports: map });
+        // The page's own document has loaded a module already (this one),
+        // and Firefox ignores an import map added after that: there the
+        // modules are rewritten to name what the map would give.
+        let rewriter = null;
+        if (!linked && !frame) {
+          rewriter = createModuleRewriter(map, new Set(urls), "__nsh_page_import", { owned: urls });
+          Object.defineProperty(realm, "__nsh_page_import", { value: (base, specifier) => rewriter.import(base, specifier), configurable: true });
+          stopped.push(() => { delete realm.__nsh_page_import; });
+        } else if (!linked) addImportMap(doc, { imports: map });
+        const entryModule = rewriter ? await rewriter.module(entryURL.href) : entryURL.href;
+        if (!active()) throw new Error("the app was disposed");
         const finished = new Promise((resolve, reject) => {
           rejectLoad = reject;
           Object.defineProperty(realm, "__nsh_browser_realm", { value: Object.freeze({
-            entry: entryURL.href, base: chunkBase.href, modules: namespaces, watch: watcher => { watchers.push(watcher); },
+            entry: entryModule, base: chunkBase.href, import: rewriter && (async url => import(await rewriter.module(url))), modules: namespaces, watch: watcher => { watchers.push(watcher); },
             // A chunk's URL by the one its id resolves to (the import map's
             // keys), for the chunk loader of a linked app.
             resolve: url => map[url] ?? url,

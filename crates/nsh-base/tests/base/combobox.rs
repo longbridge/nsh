@@ -1792,7 +1792,7 @@ fn DynamicComboboxWidthHarness() -> impl IntoElement {
 }
 
 #[test]
-fn filtering_and_replacing_items_resizes_popup_width() {
+fn filtering_keeps_the_popup_width_and_replacing_items_resizes_it() {
     let frames = Arc::new(Mutex::new(std::collections::HashMap::<
         NodeId,
         Bounds<Points>,
@@ -1839,35 +1839,26 @@ fn filtering_and_replacing_items_resizes_popup_width() {
         "initial combobox popup expands for wide item: {wide:?}"
     );
 
-    // Filtering down to "Zig" shrinks the popup to match its rows (>= field width).
+    // Filtering down to "Zig", then to nothing: the popup does not jump
+    // under the typing.
     app.type_text("role:combobox", "zig").unwrap();
     app.wait_for("role:option[Zig]").unwrap();
     app.idle(Duration::from_millis(100)).unwrap();
     assert_eq!(app.screen().count("role:option").unwrap(), 1);
-    let filtered = popup_width();
-    assert!(
-        filtered < wide && filtered == px(80.0),
-        "filtering to short item shrinks popup to field width: wide={wide:?} filtered={filtered:?}"
-    );
-
-    // Filtering to zero matches keeps the popup at the field's width.
+    assert_eq!(popup_width(), wide, "one match");
     app.type_text("role:combobox", "zzz").unwrap();
     app.idle(Duration::from_millis(100)).unwrap();
     assert_eq!(app.screen().count("role:option").unwrap(), 0);
-    assert_eq!(popup_width(), px(80.0));
+    assert_eq!(popup_width(), wide, "no match");
 
-    // Clearing the filter expands the popup back to fit the wide item.
+    // Clearing the filter brings the wide item back into the same popup.
     for _ in 0..6 {
         app.press_key("backspace").unwrap();
     }
     app.wait_for("role:option[anthropic/claude-sonnet-4-5-20250929]")
         .unwrap();
     app.idle(Duration::from_millis(100)).unwrap();
-    assert_eq!(
-        popup_width(),
-        wide,
-        "clearing filter restores wide popup width"
-    );
+    assert_eq!(popup_width(), wide, "the filter cleared");
 
     // Replacing `items` with shorter titles (even with the same key) shrinks the popup.
     app.press_key("f5").unwrap();

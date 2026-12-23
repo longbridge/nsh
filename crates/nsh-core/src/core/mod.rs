@@ -22,6 +22,7 @@ mod list;
 mod list_motion;
 mod lists;
 mod measure;
+use measure::PressTarget;
 mod mount;
 mod nodes;
 mod order;
@@ -68,6 +69,8 @@ use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
 
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
+#[doc(hidden)]
+pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
@@ -673,6 +676,14 @@ struct ShaderNode {
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,
     shown: Option<crate::shader::TransitionKey>,
+    /// The run the platform shows, if it may still go: the value it left,
+    /// when it started and for how long. A change back to that value turns
+    /// the run around (`MountItem::ShaderTransition::reverse`).
+    run: Option<(
+        crate::shader::TransitionKey,
+        crate::time::Instant,
+        std::time::Duration,
+    )>,
     /// `duration` in milliseconds (transitions).
     duration: Option<f32>,
     /// `fallback` (transitions).
@@ -2290,8 +2301,11 @@ pub struct Core<M: TextEngine> {
     /// Lists whose laid-out content size changed and need an
     /// `onContentSizeChange` check at the end of the commit (reused buffer).
     list_content_changed: Vec<NodeId>,
-    /// Reused buffer of `(item index, cell)` for list updates.
-    cells_scratch: Vec<(u32, Key)>,
+    /// Inputs whose text or composition changed without triggering a relayout
+    /// and need an `onContentSizeChange` check in this commit (reused buffer).
+    input_content_changed: Vec<NodeId>,
+    /// Cell geometry by recycling slot, reused within one list update.
+    cells_scratch: Vec<Option<lists::CellGeometry>>,
     /// The list cells whose content waits for the app's render functions
     /// this round (sorted; [`Core::cells_awaiting_renders`]): not measured.
     awaiting_renders: Vec<Key>,

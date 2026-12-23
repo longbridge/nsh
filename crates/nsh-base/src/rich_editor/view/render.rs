@@ -64,6 +64,44 @@ pub(crate) fn part<E: Element>(el: E, rv: &Rv, part: Part) -> E {
         })
 }
 
+/// `el`, the box the document's blocks stand in, with the gap the app gave
+/// the content part: that part's box holds this one, not the blocks.
+fn block_gap<E: Element>(el: E, rv: &Rv) -> E {
+    let props = rv.props;
+    el.app_class(move || {
+        props.classes.with(|c| {
+            let gaps: Vec<&str> = c
+                .part(Part::Content)?
+                .split_whitespace()
+                .filter(|class| is_gap_class(class))
+                .collect();
+            (!gaps.is_empty()).then(|| SharedString::from(gaps.join(" ")))
+        })
+    })
+    .inline_style(move || {
+        props.styles.with(|s| {
+            Style::from_decls(
+                s.part(Part::Content)
+                    .into_iter()
+                    .flat_map(|style| style.decls())
+                    .filter(|decl| {
+                        matches!(decl, StyleDecl::Set(StyleKey::Gap | StyleKey::RowGap, _))
+                    })
+                    .cloned(),
+            )
+        })
+    })
+}
+
+/// Whether `class` sets the gap between rows, under any variants (`md:gap-4`).
+fn is_gap_class(class: &str) -> bool {
+    let utility = class.rsplit(':').next().unwrap_or(class);
+    let utility = utility.trim_start_matches('!');
+    utility
+        .strip_prefix("gap-")
+        .is_some_and(|value| !value.starts_with("x-"))
+}
+
 /// `el` with the classes and styles of each part of `list`, in order.
 pub(crate) fn parts<E: Element>(el: E, rv: &Rv, list: &'static [Part]) -> E {
     let props = rv.props;
@@ -395,7 +433,7 @@ fn content(rv: Rv) -> impl IntoElement {
     // to shrink an overestimated height and discover offscreen blocks
     // without progressively enlarging the editor.
     .child(
-        view()
+        block_gap(view(), &rv)
             .flex_shrink_0()
             .on_layout({
                 let extent = rv.clone();
@@ -2340,7 +2378,10 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
                 // caret, select and open the link (`handleClickLink`). An
                 // app's `MarkView` of a mark here renders the piece itself,
                 // above, and owns its hint.
-                let hint = (!crate::terminal::is_terminal())
+                // `link({ hint: false })` leaves the hint to the app.
+                let hinted = crate::rich_editor::extensions::link::link_options(&rv.st.borrow())
+                    .is_none_or(|o| o.hint);
+                let hint = (hinted && !crate::terminal::is_terminal())
                     .then(|| link_destination(&marks))
                     .flatten()
                     .map(|(href, title)| {
@@ -2472,7 +2513,7 @@ fn leaf(
             effect(move || {
                 rv.doc_rev.get();
                 offset.get();
-                moved.update(|m| *m += 1);
+                untracked(|| moved.update(|m| *m += 1));
             });
         }
         cleanup(move || live.set(false));

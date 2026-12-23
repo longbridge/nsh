@@ -613,6 +613,8 @@ pub(super) struct Instance {
     pub(super) fills: Vec<Fill>,
     /// Version of the latest slot-fill placement in this view.
     fill_placements: u32,
+    /// Version of the latest `Part::Children` placement in this view.
+    children_placement: u32,
     /// What the view this one is in gives its element besides styles (its
     /// inline style, animated values, insets): they apply to its root,
     /// after the root's own, as the styles do.
@@ -839,6 +841,7 @@ impl Instance {
             above: None,
             fills: Vec::new(),
             fill_placements: 0,
+            children_placement: 0,
             given: None,
             given_changed: false,
             root_insets_applied: (None, None),
@@ -1526,6 +1529,10 @@ pub(super) struct Components {
     /// Old elements scanned by unkeyed matching in `Core::match_child`.
     #[cfg(test)]
     pub(super) match_child_scans: std::cell::Cell<usize>,
+    /// `Each` rows reported as kept that were not among the old elements
+    /// (`Core::match_children`).
+    #[cfg(test)]
+    pub(super) kept_rows_gone: std::cell::Cell<usize>,
     /// Slot nodes (`componentSlot`) -> their slot's name.
     slot_names: FxHashMap<NodeId, Arc<str>>,
     /// Slot nodes in a host -> the host.
@@ -1561,6 +1568,9 @@ pub(super) struct Components {
     /// rows: only a watch whose elements share one of them (or an ancestor
     /// of one) looks again.
     pub(super) moved: Vec<NodeId>,
+    /// The parents nodes left, or came to from outside the tree, since: for
+    /// the watches that follow their elements' placement.
+    pub(super) relinked: Vec<NodeId>,
     /// The lists components place (the glue's, of `Items` props) -> the
     /// row function the component's view gave last, and the number of rows
     /// its wrappers last saw.
@@ -1807,6 +1817,8 @@ impl Default for Components {
             region_release_work: Default::default(),
             #[cfg(test)]
             match_child_scans: Default::default(),
+            #[cfg(test)]
+            kept_rows_gone: Default::default(),
             slot_names: FxHashMap::default(),
             slot_hosts: FxHashMap::default(),
             slot_targets: FxHashMap::default(),
@@ -1819,6 +1831,7 @@ impl Default for Components {
             filling: None,
             flipping: false,
             moved: Vec::new(),
+            relinked: Vec::new(),
             lists: FxHashMap::default(),
             environment: Environment::default(),
             executor: Rc::new(Executor::default()),
@@ -2517,9 +2530,11 @@ impl<M: TextEngine> Core<M> {
             self.repick_images(ratio, environment.pixel_ratio);
         }
         // Frames and text measurements are rounded to device pixels.
+        let old_border_ratio = self.border_ratio();
         self.pixel_ratio_changed(environment.pixel_ratio);
         // On a grid surface, lengths and frames are put on its Cells.
         self.cell_changed(environment.cell, environment.dark);
+        self.resnap_borders(old_border_ratio);
         if changed {
             // What reads a part that changed runs again.
             self.components.runtime.set_environment(environment);
@@ -2780,20 +2795,22 @@ impl<M: TextEngine> Core<M> {
                 // what is given it.
                 let base = self.base_of(id);
                 let cx = self.root_context_of(base).expect("a host");
+                let inst = &self.components.instances[&base];
                 let app = if cx.combined {
-                    cx.app
+                    cx.app.as_ref()
                 } else {
-                    self.components.instances[&base].app_style.clone()
+                    inst.app_style.as_ref()
                 };
-                let (inline, animated) = match &self.components.instances[&base].root {
-                    Some(root) => (root.attrs.inline.clone(), root.attrs.animated().to_vec()),
-                    None => (None, Vec::new()),
-                };
+                let attrs = inst
+                    .bound
+                    .get(&base)
+                    .map(|node| &node.attrs)
+                    .or_else(|| inst.root.as_ref().map(|root| &root.attrs));
                 Ok(Some(inline_style(
                     id,
-                    inline.as_deref(),
-                    &animated,
-                    app.as_ref(),
+                    attrs.and_then(|a| a.inline.as_deref()),
+                    attrs.map_or(&[], |a| a.animated()),
+                    app,
                 )))
             }
             // A render's holder joins its host: placed in its placeholder.
@@ -5027,6 +5044,10 @@ impl<M: TextEngine> Core<M> {
         if new.is_empty() && old.is_empty() {
             return Vec::new();
         }
+        // The JS children were placed directly in this element: placed again below.
+        if old.iter().any(|e| e.part == Part::Children) {
+            inst.children_at = Placement::None;
+        }
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
         let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
@@ -5035,7 +5056,7 @@ impl<M: TextEngine> Core<M> {
         if nested {
             if let Some(at) = placeholder {
                 let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
-                inst.children_at = Placement::Nested(parent, anchor);
+                self.place_children(&mut out, at, inst, Placement::Nested(parent, anchor));
             }
             self.place_filled(&mut out, inst, Anchor::End, |anchor| {
                 Placement::Nested(parent, anchor)
@@ -5046,7 +5067,7 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(at) = placeholder {
             let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
-            inst.children_at = Placement::At(parent, anchor);
+            self.place_children(&mut out, at, inst, Placement::At(parent, anchor));
         }
         self.place_filled(&mut out, inst, Anchor::End, |anchor| {
             Placement::At(parent, anchor)
@@ -5505,7 +5526,13 @@ impl<M: TextEngine> Core<M> {
                         old[at].take()
                     }) {
                         Some(e) => out.push(e),
-                        None => log::error!("a kept row is gone"),
+                        None => {
+                            #[cfg(test)]
+                            self.components
+                                .kept_rows_gone
+                                .set(self.components.kept_rows_gone.get() + 1);
+                            log::error!("a kept row is gone");
+                        }
                     }
                     continue;
                 }
@@ -5546,6 +5573,7 @@ impl<M: TextEngine> Core<M> {
                     self.forget_nested(parent, node);
                 }
             }
+            self.unplace_children(&o, inst);
             self.release_expanded(o);
         }
         (out, placeholder)
@@ -6161,6 +6189,46 @@ impl<M: TextEngine> Core<M> {
                 fill.placement_version = inst.fill_placements;
                 e.filled_placement = inst.fill_placements;
                 fill.at = at;
+            }
+        }
+    }
+
+    /// Stamps the latest `Part::Children` placement version on `out[at]` and
+    /// records `inst.children_at`.
+    pub(super) fn place_children(
+        &self,
+        out: &mut [Expanded],
+        at: usize,
+        inst: &mut Instance,
+        at_place: Placement,
+    ) {
+        inst.children_placement = inst.children_placement.wrapping_add(1).max(1);
+        out[at].filled_placement = inst.children_placement;
+        inst.children_at = at_place;
+    }
+
+    /// `e` and what it holds leave this view: if it held the active
+    /// `Part::Children` placement (including inside a nested region), clear
+    /// `inst.children_at` without clobbering a newer placement made in the
+    /// same commit.
+    pub(super) fn unplace_children(&self, e: &Expanded, inst: &mut Instance) {
+        match e.part {
+            Part::Children => {
+                if e.filled_placement != 0 && inst.children_placement == e.filled_placement {
+                    inst.children_at = Placement::None;
+                }
+            }
+            Part::Region(region) => {
+                if let Some(state) = self.components.regions.get(&region) {
+                    for c in &state.children {
+                        self.unplace_children(c, inst);
+                    }
+                }
+            }
+            _ => {
+                for c in &e.children {
+                    self.unplace_children(c, inst);
+                }
             }
         }
     }
@@ -10455,6 +10523,11 @@ impl<M: TextEngine> Core<M> {
     fn keymap(&self) -> Arc<crate::keymap::Keymap> {
         let mut keys = self.components.executor.keys.borrow_mut();
         let overlay = self.overlay_key_bindings();
+        if keys.suspended > 0 {
+            // A shortcut recorder has the focus: every key is its own,
+            // apart from a popup's Escape.
+            return Arc::new(crate::keymap::Keymap::new(overlay));
+        }
         if keys.list.is_empty() && overlay.is_empty() {
             keys.unplaced = false;
             keys.clear_host_windows();

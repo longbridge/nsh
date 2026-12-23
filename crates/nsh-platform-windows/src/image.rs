@@ -12,9 +12,10 @@
 //! pixels, never above its natural size nor [`MAX_DIMENSION`] a side):
 //! with WIC (COM initialized on each decoding thread) for PNG / JPEG /
 //! BMP / TIFF / ICO / HEIF / WebP when a codec is installed, shrunk by
-//! WIC's scaler; GIF and WebP animations, and what WIC cannot read, with
-//! the `image` crate (WebP with the feature `webp`: without it only WIC
-//! reads one). A view that grows past its bucket loads the next one.
+//! WIC's scaler and oriented from EXIF metadata; GIF and WebP animations,
+//! and what WIC cannot read, with the `image` crate (WebP with the feature
+//! `webp`: without it only WIC reads one). A view that grows past its bucket
+//! loads the next one.
 //! SVG images (sniffed from their bytes) are drawn by [`nsh_core::svg`] at
 //! the bucket's size; their picture keeps their intrinsic size in points,
 //! which they are laid out with and report. Canvases draw them as their
@@ -62,13 +63,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    geom::Mat4,
-    render::{DrawCx, rect_f},
-    surface::Surface,
-    view::{NshView, ViewState},
-    window::UiThread,
-};
 pub use nsh_core::image::loader::AssetBase;
 use nsh_core::{
     Command, EventKind, EventPayload, ImageData, ImageOptions, ImageSource, NodeId, ObjectPosition,
@@ -101,19 +95,35 @@ use windows::{
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Imaging::{
-                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
-                IWICImagingFactory, WICBitmapInterpolationModeFant, WICConvertBitmapSource,
+                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
+                IWICBitmapSource, IWICImagingFactory, WICBitmapInterpolationModeFant,
+                WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
+                WICBitmapTransformOptions, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+                WICBitmapTransformRotate270, WICConvertBitmapSource,
                 WICDecodeMetadataCacheOnDemand,
             },
         },
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                CoUninitialize,
+                StructuredStorage::{PROPVARIANT, PropVariantClear},
+            },
+            Variant::{VT_I2, VT_I4, VT_INT, VT_UI1, VT_UI2, VT_UI4, VT_UINT},
         },
         UI::WindowsAndMessaging::{KillTimer, SetTimer},
     },
-    core::Interface,
+    core::{Interface, w},
 };
 use windows_numerics::Matrix3x2;
+
+use crate::{
+    geom::Mat4,
+    render::{DrawCx, rect_f},
+    surface::Surface,
+    view::{NshView, ViewState},
+    window::UiThread,
+};
 
 /// The longest side of a decoded image, in pixels: larger images are
 /// scaled down as they decode (every Direct3D 10+ device draws bitmaps
@@ -464,9 +474,83 @@ thread_local! {
     };
 }
 
+/// The EXIF orientation (1..=8) stored on `frame`, or `1` when the format or
+/// file carries none (or an out-of-range value).
+///
+/// Queries WIC's container-agnostic `System.Photo.Orientation` policy first
+/// (JPEG, TIFF, HEIF, WebP, etc.), then falls back to the raw EXIF IFD tag
+/// paths for codecs that expose EXIF blocks without the photo policy.
+fn exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+    // SAFETY: COM calls on the live WIC frame decoder; every `PROPVARIANT`
+    // populated by `GetMetadataByName` is cleared with `PropVariantClear`.
+    unsafe {
+        let Ok(reader) = frame.GetMetadataQueryReader() else {
+            return 1;
+        };
+        for query in [
+            w!("System.Photo.Orientation"),
+            w!("/app1/ifd/{ushort=274}"),
+            w!("/ifd/{ushort=274}"),
+        ] {
+            let mut prop = PROPVARIANT::default();
+            if reader.GetMetadataByName(query, &mut prop).is_ok() {
+                let raw = &*prop.Anonymous.Anonymous;
+                let value = match raw.vt {
+                    VT_UI2 => Some(raw.Anonymous.uiVal),
+                    VT_UI1 => Some(u16::from(raw.Anonymous.bVal)),
+                    VT_UI4 => u16::try_from(raw.Anonymous.ulVal).ok(),
+                    VT_UINT => u16::try_from(raw.Anonymous.uintVal).ok(),
+                    VT_I2 => u16::try_from(raw.Anonymous.iVal).ok(),
+                    VT_I4 => u16::try_from(raw.Anonymous.lVal).ok(),
+                    VT_INT => u16::try_from(raw.Anonymous.intVal).ok(),
+                    _ => None,
+                };
+                let _ = PropVariantClear(&mut prop);
+                if let Some(orientation @ 1..=8) = value {
+                    return orientation;
+                }
+            }
+        }
+        1
+    }
+}
+
+/// The `IWICBitmapFlipRotator` transform that brings an image with EXIF
+/// `orientation` (1..=8) upright, or `None` when it is already upright.
+///
+/// WIC applies the flip before the clockwise rotation.
+fn exif_transform(orientation: u16) -> Option<WICBitmapTransformOptions> {
+    let combine = |a: WICBitmapTransformOptions, b: WICBitmapTransformOptions| {
+        WICBitmapTransformOptions(a.0 | b.0)
+    };
+    match orientation {
+        2 => Some(WICBitmapTransformFlipHorizontal),
+        3 => Some(WICBitmapTransformRotate180),
+        4 => Some(WICBitmapTransformFlipVertical),
+        // EXIF 5 (transpose): flip horizontally, then rotate 270° CW (90° CCW).
+        5 => Some(combine(
+            WICBitmapTransformRotate270,
+            WICBitmapTransformFlipHorizontal,
+        )),
+        6 => Some(WICBitmapTransformRotate90),
+        // EXIF 7 (transverse): flip horizontally, then rotate 90° CW.
+        7 => Some(combine(
+            WICBitmapTransformRotate90,
+            WICBitmapTransformFlipHorizontal,
+        )),
+        8 => Some(WICBitmapTransformRotate270),
+        _ => None,
+    }
+}
+
+/// Whether EXIF `orientation` swaps width and height (90°/270° turns: 5..=8).
+fn exif_swaps_axes(orientation: u16) -> bool {
+    matches!(orientation, 5..=8)
+}
+
 /// Decodes the first frame of an encoded image with WIC, as premultiplied
-/// BGRA, its longest side at most `longest` pixels (0: its own; WIC's
-/// scaler shrinks it).
+/// BGRA with EXIF orientation applied, its longest side at most `longest`
+/// pixels (0: its own; WIC's scaler shrinks it).
 fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
     WIC.with(|wic| {
         let wic = wic.as_ref().ok_or("no WIC factory")?;
@@ -480,36 +564,110 @@ fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
                 .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
                 .map_err(e)?;
             let frame = decoder.GetFrame(0).map_err(e)?;
+            let orientation = exif_orientation(&frame);
+            let swaps = exif_swaps_axes(orientation);
             let mut source: IWICBitmapSource =
                 WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).map_err(e)?;
-            let (mut w, mut h) = (0, 0);
-            source.GetSize(&mut w, &mut h).map_err(e)?;
-            if w == 0 || h == 0 {
+            let (mut raw_w, mut raw_h) = (0, 0);
+            source.GetSize(&mut raw_w, &mut raw_h).map_err(e)?;
+            if raw_w == 0 || raw_h == 0 {
                 return Err("empty image".into());
             }
-            // Scaled after the conversion: on premultiplied pixels, so
-            // transparent edges do not darken.
+            let (w, h) = if swaps {
+                (raw_h, raw_w)
+            } else {
+                (raw_w, raw_h)
+            };
+            // Scaled after the conversion (on premultiplied pixels, so
+            // transparent edges do not darken) and before the flip-rotator
+            // (in the raw frame's axes, so 90°/270° rotations transpose only
+            // the scaled pixels).
             let (tw, th) = scaled((w, h), longest);
-            if (tw, th) != (w, h) {
+            let (raw_tw, raw_th) = if swaps { (th, tw) } else { (tw, th) };
+            if (raw_tw, raw_th) != (raw_w, raw_h) {
                 let scaler = wic.CreateBitmapScaler().map_err(e)?;
                 scaler
-                    .Initialize(&source, tw, th, WICBitmapInterpolationModeFant)
+                    .Initialize(&source, raw_tw, raw_th, WICBitmapInterpolationModeFant)
                     .map_err(e)?;
                 source = scaler.cast().map_err(e)?;
             }
-            let stride = tw * 4;
-            let mut data = vec![0u8; stride as usize * th as usize];
+            if let Some(transform) = exif_transform(orientation) {
+                let rotator = wic.CreateBitmapFlipRotator().map_err(e)?;
+                rotator.Initialize(&source, transform).map_err(e)?;
+                source = rotator.cast().map_err(e)?;
+            }
+            let (mut out_w, mut out_h) = (0, 0);
+            source.GetSize(&mut out_w, &mut out_h).map_err(e)?;
+            let stride = out_w * 4;
+            let mut data = vec![0u8; stride as usize * out_h as usize];
             source
                 .CopyPixels(std::ptr::null(), stride, &mut data)
                 .map_err(e)?;
             let pixels = Pixels {
-                width: tw,
-                height: th,
+                width: out_w,
+                height: out_h,
                 data,
             };
             Ok(Picture::still(pixels, Natural::Pixels(w, h)))
         }
     })
+}
+
+/// Reads an image's oriented pixel size from its header via WIC without
+/// decoding pixels, using a local WIC factory so callers on UI threads never
+/// retain TLS COM objects across `OleUninitialize`.
+fn wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    // SAFETY: initializes COM on this thread when needed; balanced below if it
+    // succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let size = read_wic_size(bytes);
+    if com {
+        // SAFETY: every COM object created in `read_wic_size` has dropped.
+        unsafe { CoUninitialize() };
+    }
+    size
+}
+
+fn read_wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    // SAFETY: COM is initialized on this thread; `bytes` outlives the WIC
+    // stream and decoder, and all COM objects drop before returning.
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        if exif_swaps_axes(exif_orientation(&frame)) {
+            Some((h, w))
+        } else {
+            Some((w, h))
+        }
+    }
+}
+
+/// The natural size of encoded `bytes` from their header, as displayed
+/// (EXIF orientations 5–8 turn it a quarter); an SVG's, parsed.
+fn info_size(bytes: &[u8]) -> Option<Natural> {
+    if nsh_core::svg::sniff(bytes) {
+        return Natural::of(bytes);
+    }
+    // GIF logical screen dimensions come from the container header, whereas
+    // WIC frame 0 reports only the first frame's sub-rectangle.
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Natural::of(bytes);
+    }
+    if let Some((w, h)) = wic_size(bytes) {
+        return Some(Natural::Pixels(w, h));
+    }
+    Natural::of(bytes)
 }
 
 /// Draws an SVG, its longest side `longest` pixels, as premultiplied BGRA.
@@ -566,7 +724,16 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
              built without, or a WebP codec in Windows"
         ));
     }
-    let image = image::load_from_memory(bytes).map_err(|e| format!("{wic_error}; {e}"))?;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("{wic_error}; {e}"))?
+        .into_decoder()
+        .map_err(|e| format!("{wic_error}; {e}"))?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder)
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image =
+        image::DynamicImage::from_decoder(decoder).map_err(|e| format!("{wic_error}; {e}"))?;
+    image.apply_orientation(orientation);
     let (w, h) = (image.width(), image.height());
     let image = match scaled((w, h), longest) {
         s if s == (w, h) => image,
@@ -907,7 +1074,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             &context,
             Priority::Prefetch,
             None,
-            Box::new(move |bytes| match bytes.map(|b| Natural::of(&b)) {
+            Box::new(move |bytes| match bytes.map(|b| info_size(&b)) {
                 Ok(Some(natural)) => report(Ok(natural)),
                 Ok(None) => images()
                     .load(decode, Box::new(move |r| report(r.map(|(d, _)| d.natural))))
@@ -1735,6 +1902,38 @@ fn fade_tick(surface: &Rc<Surface>, id: NodeId, generation: u64, now: f64) -> bo
     running
 }
 
+/// The images a picture of `root` would miss, by URI: those of its shown
+/// image views still loading (a first load or a larger size), waiting for
+/// the view's first frame, or fading in. Views out of sight (hidden, or a
+/// screen under the top one) are left out, as failed images are: the view
+/// shows what it shows on error. A test's screenshot waits for none to be
+/// left ([`crate::agent`]).
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(root: &NshView) -> Vec<String> {
+    fn walk(view: &NshView, uris: &mut Vec<String>) {
+        {
+            let s = view.state();
+            if s.style.hidden || s.concealed {
+                return;
+            }
+            if let Some(image) = s.image.as_ref()
+                && let Some(source) = &image.source
+                && (image.deferred || image.load.is_some() || image.fade.is_some())
+            {
+                uris.push(source.uri.to_string());
+            }
+        }
+        view.with_children(|children| {
+            for child in children {
+                walk(child, uris);
+            }
+        });
+    }
+    let mut uris = Vec::new();
+    walk(root, &mut uris);
+    uris
+}
+
 /// The natural size in points of a picture of `own` size loaded from
 /// `source`: the size the source declares, an SVG's intrinsic size, or its
 /// pixels over the file name's density.
@@ -2523,6 +2722,316 @@ mod tests {
         assert_eq!(w.max(h), 16);
         assert_eq!(small.natural, picture.natural);
         assert_eq!(small.cost(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn exif_orientation_transform_and_axis_mapping() {
+        assert_eq!(exif_transform(0), None);
+        assert_eq!(exif_transform(1), None);
+        assert_eq!(exif_transform(2), Some(WICBitmapTransformFlipHorizontal));
+        assert_eq!(exif_transform(3), Some(WICBitmapTransformRotate180));
+        assert_eq!(exif_transform(4), Some(WICBitmapTransformFlipVertical));
+        assert_eq!(
+            exif_transform(5),
+            Some(WICBitmapTransformOptions(
+                WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0
+            ))
+        );
+        assert_eq!(exif_transform(6), Some(WICBitmapTransformRotate90));
+        assert_eq!(
+            exif_transform(7),
+            Some(WICBitmapTransformOptions(
+                WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0
+            ))
+        );
+        assert_eq!(exif_transform(8), Some(WICBitmapTransformRotate270));
+        assert_eq!(exif_transform(9), None);
+
+        for o in 0..=9 {
+            assert_eq!(exif_swaps_axes(o), (5..=8).contains(&o));
+        }
+    }
+
+    /// Encodes 24bpp BGR pixels as a JPEG via WIC and inserts a standard EXIF
+    /// APP1 Orientation tag (`orientation`, in little- or big-endian TIFF).
+    fn encode_jpeg_with_exif(
+        width: u32,
+        height: u32,
+        bgr: &[u8],
+        orientation: u16,
+        big_endian: bool,
+    ) -> Vec<u8> {
+        use windows::Win32::{
+            Graphics::Imaging::{
+                GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, WICBitmapEncoderNoCache,
+            },
+            System::Com::{STREAM_SEEK_END, STREAM_SEEK_SET, StructuredStorage::IPropertyBag2},
+            UI::Shell::SHCreateMemStream,
+        };
+
+        let jpeg = WIC.with(|wic| {
+            let wic = wic.as_ref().expect("WIC factory");
+            // SAFETY: COM calls on live WIC objects; `bgr` holds `height`
+            // rows of `width * 3` bytes.
+            unsafe {
+                let stream = SHCreateMemStream(None).expect("mem stream");
+                let encoder = wic
+                    .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+                    .expect("JPEG encoder");
+                encoder
+                    .Initialize(&stream, WICBitmapEncoderNoCache)
+                    .expect("encoder init");
+                let mut frame = None;
+                encoder
+                    .CreateNewFrame(&mut frame, std::ptr::null_mut())
+                    .expect("new frame");
+                let frame = frame.expect("frame");
+                frame
+                    .Initialize(None::<&IPropertyBag2>)
+                    .expect("frame init");
+                frame.SetSize(width, height).expect("frame size");
+                let mut fmt = GUID_WICPixelFormat24bppBGR;
+                frame.SetPixelFormat(&mut fmt).expect("pixel format");
+                assert_eq!(fmt, GUID_WICPixelFormat24bppBGR);
+                frame
+                    .WritePixels(height, width * 3, bgr)
+                    .expect("write pixels");
+                frame.Commit().expect("frame commit");
+                encoder.Commit().expect("encoder commit");
+                let mut size = 0u64;
+                stream
+                    .Seek(0, STREAM_SEEK_END, Some(&raw mut size))
+                    .expect("seek end");
+                stream.Seek(0, STREAM_SEEK_SET, None).expect("seek start");
+                let mut out = vec![0u8; size as usize];
+                let mut read = 0u32;
+                stream
+                    .Read(out.as_mut_ptr().cast(), size as u32, Some(&raw mut read))
+                    .ok()
+                    .expect("read stream");
+                out.truncate(read as usize);
+                out
+            }
+        });
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]), "valid JPEG SOI");
+
+        // Build a 36-byte APP1 EXIF segment (2-byte marker + 34-byte payload).
+        let mut app1 = Vec::with_capacity(36);
+        app1.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x22]);
+        app1.extend_from_slice(b"Exif\0\0");
+        if big_endian {
+            app1.extend_from_slice(b"MM");
+            app1.extend_from_slice(&42u16.to_be_bytes());
+            app1.extend_from_slice(&8u32.to_be_bytes());
+            app1.extend_from_slice(&1u16.to_be_bytes());
+            app1.extend_from_slice(&0x0112u16.to_be_bytes());
+            app1.extend_from_slice(&3u16.to_be_bytes());
+            app1.extend_from_slice(&1u32.to_be_bytes());
+            app1.extend_from_slice(&orientation.to_be_bytes());
+            app1.extend_from_slice(&[0, 0]);
+            app1.extend_from_slice(&0u32.to_be_bytes());
+        } else {
+            app1.extend_from_slice(b"II");
+            app1.extend_from_slice(&42u16.to_le_bytes());
+            app1.extend_from_slice(&8u32.to_le_bytes());
+            app1.extend_from_slice(&1u16.to_le_bytes());
+            app1.extend_from_slice(&0x0112u16.to_le_bytes());
+            app1.extend_from_slice(&3u16.to_le_bytes());
+            app1.extend_from_slice(&1u32.to_le_bytes());
+            app1.extend_from_slice(&orientation.to_le_bytes());
+            app1.extend_from_slice(&[0, 0]);
+            app1.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert_eq!(app1.len(), 36);
+
+        // Insert right after JFIF APP0 when present, otherwise after SOI.
+        let insert_at = if jpeg.len() >= 6 && jpeg[2] == 0xFF && jpeg[3] == 0xE0 {
+            4 + u16::from_be_bytes([jpeg[4], jpeg[5]]) as usize
+        } else {
+            2
+        };
+        let mut out = Vec::with_capacity(jpeg.len() + app1.len());
+        out.extend_from_slice(&jpeg[..insert_at]);
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&jpeg[insert_at..]);
+        out
+    }
+
+    /// Builds a 64x32 upright 4-quadrant test image stored in the raw pixel
+    /// layout of EXIF `orientation` (1..=8), encoded as JPEG with that tag.
+    ///
+    /// Upright visual quadrants (64 wide x 32 tall):
+    ///   TL = Red, TR = Green, BL = Blue, BR = Yellow.
+    fn oriented_quadrant_jpeg(orientation: u16, big_endian: bool) -> Vec<u8> {
+        const W: u32 = 64;
+        const H: u32 = 32;
+        let visual = |vx: u32, vy: u32| -> [u8; 3] {
+            // BGR order for 24bppBGR.
+            match (vx < W / 2, vy < H / 2) {
+                (true, true) => [0, 0, 255],     // TL: Red
+                (false, true) => [0, 255, 0],    // TR: Green
+                (true, false) => [255, 0, 0],    // BL: Blue
+                (false, false) => [0, 255, 255], // BR: Yellow
+            }
+        };
+        let (raw_w, raw_h) = if exif_swaps_axes(orientation) {
+            (H, W)
+        } else {
+            (W, H)
+        };
+        let mut bgr = Vec::with_capacity((raw_w * raw_h * 3) as usize);
+        for sy in 0..raw_h {
+            for sx in 0..raw_w {
+                let (vx, vy) = match orientation {
+                    1 => (sx, sy),
+                    2 => (W - 1 - sx, sy),
+                    3 => (W - 1 - sx, H - 1 - sy),
+                    4 => (sx, H - 1 - sy),
+                    5 => (sy, sx),
+                    6 => (W - 1 - sy, sx),
+                    7 => (W - 1 - sy, H - 1 - sx),
+                    8 => (sy, H - 1 - sx),
+                    _ => (sx, sy),
+                };
+                bgr.extend_from_slice(&visual(vx, vy));
+            }
+        }
+        encode_jpeg_with_exif(raw_w, raw_h, &bgr, orientation, big_endian)
+    }
+
+    fn assert_quadrants_upright(picture: &Picture, label: &str) {
+        let p = &picture.frame.pixels;
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * p.width + x) * 4) as usize;
+            p.data[i..i + 4].try_into().unwrap()
+        };
+        let near = |px: [u8; 4], expected: [u8; 4], corner: &str| {
+            for c in 0..4 {
+                assert!(
+                    px[c].abs_diff(expected[c]) <= 24,
+                    "{label} {corner}: got BGRA {px:?}, expected ~{expected:?}"
+                );
+            }
+        };
+        let (qx1, qx2) = (p.width / 4, p.width * 3 / 4);
+        let (qy1, qy2) = (p.height / 4, p.height * 3 / 4);
+        near(at(qx1, qy1), [0, 0, 255, 255], "TL(Red)");
+        near(at(qx2, qy1), [0, 255, 0, 255], "TR(Green)");
+        near(at(qx1, qy2), [255, 0, 0, 255], "BL(Blue)");
+        near(at(qx2, qy2), [0, 255, 255, 255], "BR(Yellow)");
+    }
+
+    #[test]
+    fn decode_wic_applies_exif_orientation_for_all_eight_values() {
+        for orientation in 1..=8u16 {
+            let jpeg = oriented_quadrant_jpeg(orientation, false);
+
+            // Header size probe matches oriented natural dimensions.
+            assert_eq!(
+                info_size(&jpeg),
+                Some(Natural::Pixels(64, 32)),
+                "info_size for orientation {orientation}"
+            );
+
+            // Full-resolution WIC decode.
+            let full = decode_wic(&jpeg, 0).expect("decode_wic full");
+            assert_eq!(
+                full.natural,
+                Natural::Pixels(64, 32),
+                "natural size for orientation {orientation}"
+            );
+            assert_eq!(
+                full.frame.size(),
+                (64, 32),
+                "decoded size for orientation {orientation}"
+            );
+            assert_quadrants_upright(&full, &format!("orientation {orientation} full"));
+
+            // Downscaled WIC decode (exercises Scaler -> FlipRotator).
+            let half = decode_wic(&jpeg, 32).expect("decode_wic half");
+            assert_eq!(
+                half.natural,
+                Natural::Pixels(64, 32),
+                "scaled natural size for orientation {orientation}"
+            );
+            assert_eq!(
+                half.frame.size(),
+                (32, 16),
+                "scaled decoded size for orientation {orientation}"
+            );
+            assert_quadrants_upright(&half, &format!("orientation {orientation} half"));
+        }
+
+        // Big-endian EXIF TIFF header ("MM") works identically.
+        let be_jpeg = oriented_quadrant_jpeg(6, true);
+        assert_eq!(info_size(&be_jpeg), Some(Natural::Pixels(64, 32)));
+        let be = decode_wic(&be_jpeg, 0).expect("decode_wic big-endian EXIF 6");
+        assert_eq!(be.natural, Natural::Pixels(64, 32));
+        assert_eq!(be.frame.size(), (64, 32));
+        assert_quadrants_upright(&be, "orientation 6 big-endian");
+
+        // Out-of-range orientation value falls back cleanly to identity.
+        let invalid = oriented_quadrant_jpeg(9, false);
+        assert_eq!(info_size(&invalid), Some(Natural::Pixels(64, 32)));
+        let decoded_invalid = decode_wic(&invalid, 0).expect("decode_wic out-of-range");
+        assert_eq!(decoded_invalid.natural, Natural::Pixels(64, 32));
+        assert_eq!(decoded_invalid.frame.size(), (64, 32));
+        assert_quadrants_upright(&decoded_invalid, "orientation 9 fallback");
+    }
+
+    #[test]
+    fn decode_wic_applies_exif_orientation_for_tiff() {
+        // Minimal Baseline uncompressed 2x4 RGB little-endian TIFF with
+        // Orientation = 6 (90° CW -> visual 4x2: top [R, R, G, G], bottom [B, B, Y, Y]).
+        let mut tiff = Vec::with_capacity(164);
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        let entry = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        tiff.extend_from_slice(&10u16.to_le_bytes());
+        entry(&mut tiff, 256, 4, 1, 2); // ImageWidth = 2
+        entry(&mut tiff, 257, 4, 1, 4); // ImageLength = 4
+        entry(&mut tiff, 258, 3, 3, 134); // BitsPerSample -> [8, 8, 8] at offset 134
+        entry(&mut tiff, 259, 3, 1, 1); // Compression = uncompressed
+        entry(&mut tiff, 262, 3, 1, 2); // PhotometricInterpretation = RGB
+        entry(&mut tiff, 273, 4, 1, 140); // StripOffsets = 140
+        entry(&mut tiff, 274, 3, 1, 6); // Orientation = 6 (Rotate 90 CW)
+        entry(&mut tiff, 277, 3, 1, 3); // SamplesPerPixel = 3
+        entry(&mut tiff, 278, 4, 1, 4); // RowsPerStrip = 4
+        entry(&mut tiff, 279, 4, 1, 24); // StripByteCounts = 2 * 4 * 3
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0
+        assert_eq!(tiff.len(), 134);
+        for bps in [8u16, 8, 8] {
+            tiff.extend_from_slice(&bps.to_le_bytes());
+        }
+        assert_eq!(tiff.len(), 140);
+        // Stored 2x4 RGB pixels:
+        // row 0: [G, Y], row 1: [G, Y], row 2: [R, B], row 3: [R, B]
+        let (r, g, b, y) = ([255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]);
+        for px in [g, y, g, y, r, b, r, b] {
+            tiff.extend_from_slice(&px);
+        }
+        assert_eq!(tiff.len(), 164);
+
+        assert_eq!(info_size(&tiff), Some(Natural::Pixels(4, 2)));
+        let pic = decode_wic(&tiff, 0).expect("decode_wic TIFF orientation 6");
+        assert_eq!(pic.natural, Natural::Pixels(4, 2));
+        assert_eq!(pic.frame.size(), (4, 2));
+        let p = &pic.frame.pixels;
+        let at = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * p.width + x) * 4) as usize;
+            p.data[i..i + 4].try_into().unwrap()
+        };
+        // Exact lossless BGRA pixels after 90° CW rotation.
+        assert_eq!(at(0, 0), [0, 0, 255, 255]); // TL: Red
+        assert_eq!(at(3, 0), [0, 255, 0, 255]); // TR: Green
+        assert_eq!(at(0, 1), [255, 0, 0, 255]); // BL: Blue
+        assert_eq!(at(3, 1), [0, 255, 255, 255]); // BR: Yellow
     }
 
     const SVG_LOGO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"><rect width="24" height="24" fill="#f00"/><rect x="24" width="24" height="24" fill="#00f" fill-opacity="0.5"/></svg>"##;
@@ -3351,5 +3860,62 @@ mod tests {
         })
         .join()
         .expect("app window svg scale thread panicked");
+    }
+
+    #[test]
+    fn loading_lists_only_visible_pending_images() {
+        use nsh_core::ViewKind;
+
+        let root = NshView::new(0, ViewKind::View);
+        let visible = NshView::new(2, ViewKind::Image);
+        let hidden = NshView::new(3, ViewKind::Image);
+        let concealed_box = NshView::new(4, ViewKind::View);
+        let concealed = NshView::new(5, ViewKind::Image);
+        let settled = NshView::new(6, ViewKind::Image);
+
+        visible.insert_before(&root, None);
+        hidden.insert_before(&root, None);
+        concealed_box.insert_before(&root, None);
+        concealed.insert_before(&concealed_box, None);
+        settled.insert_before(&root, None);
+
+        for (view, uri) in [
+            (&visible, "asset:/visible.png"),
+            (&hidden, "asset:/hidden.png"),
+            (&concealed, "asset:/concealed.png"),
+            (&settled, "asset:/settled.png"),
+        ] {
+            create(view);
+            let mut s = view.state_mut();
+            let image = s.image.as_mut().unwrap();
+            image.source = Some(ImageSource {
+                uri: uri.into(),
+                ..Default::default()
+            });
+        }
+        visible.state_mut().image.as_mut().unwrap().deferred = true;
+        hidden.state_mut().style.hidden = true;
+        hidden.state_mut().image.as_mut().unwrap().deferred = true;
+        concealed_box.state_mut().concealed = true;
+        concealed.state_mut().image.as_mut().unwrap().fade = Some(Fade {
+            start: None,
+            duration: 0.2,
+        });
+
+        assert_eq!(loading(&root), vec!["asset:/visible.png".to_owned()]);
+
+        {
+            let mut s = visible.state_mut();
+            let image = s.image.as_mut().unwrap();
+            image.deferred = false;
+            image.fade = Some(Fade {
+                start: None,
+                duration: 0.2,
+            });
+        }
+        assert_eq!(loading(&root), vec!["asset:/visible.png".to_owned()]);
+
+        visible.state_mut().image.as_mut().unwrap().fade = None;
+        assert!(loading(&root).is_empty());
     }
 }

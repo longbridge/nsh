@@ -142,6 +142,7 @@ impl<M: TextEngine> Core<M> {
         let rtl = self.resolved_rtl(key);
         let mut pending = pending;
         let sticky = prepare_layout(&mut layout, &mut view, &logical, &mut pending, rtl);
+        self.prepare_borders(&mut layout, &view);
         // An input always clips: it scrolls its own text, so text taller than
         // its box (a fixed height, a `maxHeight`) stays in it and must not
         // grow the content size of a scroll view around it.

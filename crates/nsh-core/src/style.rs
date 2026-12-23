@@ -205,6 +205,31 @@ pub enum FamilyName<'a> {
     Named(&'a str),
 }
 
+/// A family of a `fontFamily` list: a bare generic name is a keyword in any
+/// case (`Monospace`), as CSS keywords are and as [`css_font_families`]
+/// writes it; a quoted one always names a family.
+fn family_name(name: &str, quoted: bool) -> FamilyName<'_> {
+    const GENERIC: [(&str, FamilyName<'static>); 10] = [
+        ("system-ui", FamilyName::System),
+        ("sans-serif", FamilyName::System),
+        ("ui-sans-serif", FamilyName::System),
+        ("-apple-system", FamilyName::System),
+        ("BlinkMacSystemFont", FamilyName::System),
+        ("serif", FamilyName::Serif),
+        ("ui-serif", FamilyName::Serif),
+        ("monospace", FamilyName::Monospace),
+        ("ui-monospace", FamilyName::Monospace),
+        ("ui-rounded", FamilyName::Rounded),
+    ];
+    if quoted {
+        return FamilyName::Named(name);
+    }
+    GENERIC
+        .iter()
+        .find(|(keyword, _)| keyword.eq_ignore_ascii_case(name))
+        .map_or(FamilyName::Named(name), |(_, family)| *family)
+}
+
 /// Scans a quoted `fontFamily` item after its opening `quote`: returns the
 /// unescaped, trimmed family name (borrowing when no `\` escape appears) and
 /// the slice after the closing quote (or `""` if unclosed).
@@ -288,15 +313,7 @@ pub fn font_families(value: &str) -> impl Iterator<Item = FamilyName<'_>> {
                 if family.is_empty() {
                     continue;
                 }
-                return Some(match family {
-                    name if quoted => FamilyName::Named(name),
-                    "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                    | "BlinkMacSystemFont" => FamilyName::System,
-                    "serif" | "ui-serif" => FamilyName::Serif,
-                    "monospace" | "ui-monospace" => FamilyName::Monospace,
-                    "ui-rounded" => FamilyName::Rounded,
-                    name => FamilyName::Named(name),
-                });
+                return Some(family_name(family, quoted));
             }
         },
     )
@@ -333,15 +350,7 @@ pub fn for_each_font_family(value: &str, mut resolve: impl FnMut(FamilyName<'_>)
             (name, false)
         };
         if !family.is_empty() {
-            resolve(match family {
-                name if quoted => FamilyName::Named(name),
-                "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                | "BlinkMacSystemFont" => FamilyName::System,
-                "serif" | "ui-serif" => FamilyName::Serif,
-                "monospace" | "ui-monospace" => FamilyName::Monospace,
-                "ui-rounded" => FamilyName::Rounded,
-                name => FamilyName::Named(name),
-            });
+            resolve(family_name(family, quoted));
         }
     }
 }
@@ -1134,7 +1143,7 @@ impl TransformOrigin {
             if let Some(pct) = p.strip_suffix('%') {
                 return pct.trim().parse::<f32>().ok().map(|v| fraction(v / 100.0));
             }
-            p.strip_suffix("px")
+            css::strip_unit(p, "px")
                 .unwrap_or(p)
                 .parse::<f32>()
                 .ok()
@@ -1164,7 +1173,7 @@ impl TransformOrigin {
             }
         }
         let z = match parts.get(2) {
-            Some(p) => px(p.strip_suffix("px").unwrap_or(p).parse::<f32>().ok()?),
+            Some(p) => px(css::strip_unit(p, "px").unwrap_or(p).parse::<f32>().ok()?),
             None => Points::ZERO,
         };
         Some(Self {
@@ -2510,6 +2519,7 @@ style_keys! {
     ZIndex = "zIndex": Layout "number" "Order among siblings (stable); also the native stacking order.",
     BoxShadow = "boxShadow": View "string | BoxShadowLayer[]" "CSS `box-shadow`: offsets, blur, spread and color, several separated by commas, `inset` for inner shadows; or its layers (`[{ x: 0, y: 6, blur: 18, color: \"#0000004d\" }]`), which take numbers, not strings. A layer without a color is the text color (CSS's `currentColor`).",
     BackgroundImage = "backgroundImage": View "string" "CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas.",
+    BackgroundClip = "backgroundClip": View "\"border-box\" | \"text\"" "Where `backgroundImage` and `backgroundColor` are drawn: `\"border-box\"` (the default) fills the view, `\"text\"` fills only the glyphs of its text, so with `color: \"transparent\"` a gradient becomes the text's color.",
     Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
@@ -3611,9 +3621,9 @@ fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
         StyleValue::Null => Ok(0.0),
         StyleValue::Str(s) => {
             let s = s.trim();
-            let ms = if let Some(n) = s.strip_suffix("ms") {
+            let ms = if let Some(n) = css::strip_unit(s, "ms") {
                 css::number(n)
-            } else if let Some(n) = s.strip_suffix('s') {
+            } else if let Some(n) = css::strip_unit(s, "s") {
                 css::number(n).map(|n| n * 1000.0)
             } else {
                 css::number(s)
@@ -4084,6 +4094,11 @@ impl StyleKey {
                 Some("hidden") => true,
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
+            K::BackgroundClip => PropertyValue::Bool(match keyword(value)? {
+                None | Some("border-box") => false,
+                Some("text") => true,
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
             K::Visibility => PropertyValue::Bool(match keyword(value)? {
                 None | Some("visible") => false,
                 Some("hidden") | Some("collapse") => true,
@@ -4449,14 +4464,18 @@ fn line_height(value: StyleValue<'_>) -> Result<LineHeight, StyleError> {
     Ok(match value {
         StyleValue::Null | StyleValue::Str("normal") => LineHeight::Normal,
         StyleValue::Number(n) => LineHeight::Points(px(n)),
-        StyleValue::Str(s) if s.ends_with("px") || s.ends_with("pt") || s.ends_with("rem") => {
+        StyleValue::Str(s)
+            if ["px", "pt", "rem"]
+                .iter()
+                .any(|unit| css::strip_unit(s, unit).is_some()) =>
+        {
             LineHeight::Points(px(css::length(s).ok_or(StyleError::InvalidValue)?))
         }
-        StyleValue::Str(s) if s.ends_with('%') || s.ends_with("em") => {
+        StyleValue::Str(s) if s.ends_with('%') || css::strip_unit(s, "em").is_some() => {
             let n = if let Some(n) = s.strip_suffix('%') {
                 css::number(n).map(|n| n / 100.0)
             } else {
-                css::number(s.strip_suffix("em").unwrap_or(s))
+                css::number(css::strip_unit(s, "em").unwrap_or(s))
             }
             .filter(|n| *n >= 0.0)
             .ok_or(StyleError::InvalidValue)?;
@@ -5118,6 +5137,10 @@ impl Style {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.background_images = list);
             }
+            (K::BackgroundClip, V::Bool(v)) => {
+                let v = *v;
+                self.edit_effects(|e| e.background_clip_text = v);
+            }
             (K::MaskImage, V::Gradients(list)) => {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.mask_images = list);
@@ -5482,6 +5505,14 @@ mod tests {
     }
 
     #[test]
+    fn durations_read_their_unit_in_any_case() {
+        use super::{StyleValue, duration};
+        assert_eq!(duration(StyleValue::Str("150ms")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("150MS")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("0.2S")), Ok(200.0));
+    }
+
+    #[test]
     fn font_family_lists_name_their_families_in_order() {
         use super::{FamilyName, font_families};
         let list: Vec<_> =
@@ -5506,6 +5537,33 @@ mod tests {
             [FamilyName::Rounded]
         );
         assert_eq!(font_families(" , ").count(), 0);
+    }
+
+    #[test]
+    fn generic_families_are_keywords_in_any_case() {
+        use super::{FamilyName, css_font_families, font_families, for_each_font_family};
+        let value = "Monospace, SANS-SERIF, Serif, UI-Rounded, 'Monospace'";
+        let expected = [
+            FamilyName::Monospace,
+            FamilyName::System,
+            FamilyName::Serif,
+            FamilyName::Rounded,
+            FamilyName::Named("Monospace"),
+        ];
+        assert_eq!(font_families(value).collect::<Vec<_>>(), expected);
+        let mut resolved = Vec::new();
+        for_each_font_family(value, |family| {
+            resolved.push(match family {
+                FamilyName::Named(name) => format!("named {name}"),
+                generic => format!("{generic:?}"),
+            })
+        });
+        assert_eq!(
+            resolved,
+            ["Monospace", "System", "Serif", "Rounded", "named Monospace"]
+        );
+        // The web runtime already writes them as keywords.
+        assert_eq!(css_font_families("Monospace"), "Monospace");
     }
 
     #[test]
@@ -5732,6 +5790,11 @@ mod tests {
         assert_eq!(s.text.line_height_em, Some(1.5));
         s.set("lineHeight", StyleValue::Str("20px")).unwrap();
         assert_eq!(s.text.line_height, Some(px(20.0)));
+        // Units are ASCII case-insensitive.
+        s.set("lineHeight", StyleValue::Str("24PX")).unwrap();
+        assert_eq!(s.text.line_height, Some(px(24.0)));
+        s.set("lineHeight", StyleValue::Str("1.25EM")).unwrap();
+        assert_eq!(s.text.line_height_em, Some(1.25));
         s.set("lineHeight", StyleValue::Null).unwrap();
         assert_eq!(
             (
@@ -6049,6 +6112,8 @@ mod tests {
             p("0 0").offset(size(px(100.0), px(50.0))),
             (point(px(-50.0), px(-25.0)), Points::ZERO)
         );
+        assert_eq!(p("10PX 0").x, DefiniteLength::from(px(10.0)));
+        assert_eq!(p("right 5 3Px").z, px(3.0));
         assert!(TransformOrigin::parse("sideways").is_none());
     }
 
@@ -6923,6 +6988,30 @@ mod tests {
             s.set("fontStyle", StyleValue::Str("oblique")),
             Err(StyleError::InvalidValue)
         );
+    }
+
+    #[test]
+    fn background_clip_text_parses() {
+        let mut s = Style::default();
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        assert!(s.view.effects.as_ref().unwrap().background_clip_text);
+        s.set("backgroundClip", StyleValue::Str("border-box"))
+            .unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        s.set("backgroundClip", StyleValue::Null).unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
+        assert!(s.set("backgroundClip", StyleValue::Str("padding")).is_err());
     }
 
     #[test]

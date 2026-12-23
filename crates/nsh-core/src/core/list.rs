@@ -873,7 +873,7 @@ pub(super) struct ListState {
     /// it opens at is not an approach (`onLoadMoreAtStart`).
     moved_by_scroll: bool,
     /// `content_len - viewport` when the offset was last anchored
-    /// (inverted lists and `follow_end`; NaN before the first layout).
+    /// (inverted, bottom-aligned or following the end), or NaN until then.
     anchored_end: f32,
     /// Who holds the scroll while the list follows its end: a held drag
     /// or a settling glide keeps its place against the growing end.
@@ -923,25 +923,16 @@ pub(super) struct ListState {
     pub(super) parent: bool,
     /// The parent mode's view, once found.
     pub(super) outer: Option<Outer>,
+    /// A containing list already anchors the entire row above its viewport.
+    pub(super) outer_anchors: bool,
     /// Parent mode: where the list's content starts in its view's content
     /// (NaN until placed).
     outer_start: f32,
     /// Parent mode: the list offsets its view can scroll to.
     limits: (f32, f32),
     /// Parent mode: the spacer that gives the list its length in layout,
-    /// and the length (and natural cross size, when [`Self::fit_cross`] is
-    /// set) it was given.
-    pub(super) spacer: Option<(taffy::NodeId, f32, f32)>,
-    /// Parent mode: non-zero enables cross-axis fitting on the spacer for a
-    /// shrink-to-fit container (a dropdown popup); bumping the epoch resets
-    /// and re-measures when the underlying items change even with unchanged keys.
-    pub(super) fit_cross_epoch: u64,
-    /// Widest natural cross size measured for the current open / item set
-    /// while [`Self::fit_cross`] is enabled.
-    pub(super) content_cross: f32,
-    /// True once the current open / item set's first mounted batch has been
-    /// measured, so scrolling to later rows never resizes the popup mid-scroll.
-    pub(super) cross_settled: bool,
+    /// and the length it was given.
+    pub(super) spacer: Option<(taffy::NodeId, f32)>,
     /// What parent mode turned off (`inverted`, `follow_end`), given back
     /// if the list goes back to its own scroll view before it is made.
     set_aside: Option<Box<SetAside>>,
@@ -1016,31 +1007,15 @@ impl ListState {
             columns_anchor: None,
             parent: false,
             outer: None,
+            outer_anchors: false,
             outer_start: f32::NAN,
             limits: (0.0, 0.0),
             spacer: None,
-            fit_cross_epoch: 0,
-            content_cross: 0.0,
-            cross_settled: false,
             set_aside: None,
             ignored: 0,
             warned: 0,
             content_size: None,
             reported_content_size: None,
-        }
-    }
-
-    /// Whether cross-axis fitting on the parent-viewport spacer is active.
-    pub(super) fn fit_cross(&self) -> bool {
-        self.fit_cross_epoch != 0
-    }
-
-    /// Marks the cross-axis width unsettled so the next settled mounted batch
-    /// re-measures it after an item-set change, keeping the previous width in
-    /// place until re-measurement finishes.
-    pub(super) fn reset_fit_cross(&mut self) {
-        if self.fit_cross() {
-            self.cross_settled = false;
         }
     }
 
@@ -1053,6 +1028,7 @@ impl ListState {
         }
         self.parent = parent;
         self.outer = None;
+        self.outer_anchors = false;
         self.outer_start = f32::NAN;
         self.pin = None;
         self.dirty = true;
@@ -1151,7 +1127,6 @@ impl ListState {
             return;
         }
         self.items_changed = true;
-        self.reset_fit_cross();
         // The visible content keeps its place instead.
         self.pin = None;
         let anchor = self
@@ -1233,7 +1208,6 @@ impl ListState {
             return;
         }
         self.items_changed = true;
-        self.reset_fit_cross();
         self.prefetched = None;
         self.pin = None;
         self.reorder_sparse(diff);
@@ -1544,7 +1518,7 @@ impl ListState {
     }
 
     /// Whether changes before the viewport keep the visible rows in place:
-    /// always for lists that are not inverted. Inverted ones keep their
+    /// unless the view around the list already does so. Inverted lists keep their
     /// distance from the end (the bottom), unless they load at their start
     /// (`onLoadMoreAtStart`, which opts in) and are laid out and scrolled
     /// away from it: at the start they keep showing item 0 (a chat's newest
@@ -1555,12 +1529,24 @@ impl ListState {
 
     /// [`ListState::keeps_visible_rows`] with the viewport at `natural`.
     fn keeps_visible_rows_at(&self, natural: f32) -> bool {
+        if self.outer_anchors {
+            return false;
+        }
         // At rest, an inverted list's viewport starts the trailing inset
         // before item 0 (under a composer floating over it).
         !self.inverted
             || (self.loads_at_start
                 && !self.anchored_end.is_nan()
                 && natural + self.inset.1 > PIN_SLACK)
+    }
+
+    /// The inner list has already anchored a change inside a visible row.
+    /// Until its spacer reaches layout, a forward correction can put the
+    /// viewport beyond that row's old end. Measure against the earlier
+    /// edge so the row cannot also anchor its entire change in height.
+    pub(super) fn scroll_for_child(&mut self, by: f32) {
+        self.offset += by;
+        self.measured_scroll -= by.max(0.0);
     }
 
     /// Where the viewport starts in natural coordinates while a layout
@@ -1792,7 +1778,7 @@ impl ListState {
     /// from following the end. `Settling` quiet for [`SETTLE_QUIET`]
     /// heals to `Idle`: a release that never glides (or a `ScrollEnd` a
     /// platform never sent) still recovers.
-    fn user_owns_scroll(&mut self) -> bool {
+    pub(super) fn user_owns_scroll(&mut self) -> bool {
         match self.ownership {
             ScrollOwnership::Idle => false,
             ScrollOwnership::Dragging => true,
@@ -2218,7 +2204,6 @@ impl ListState {
         let old = self.count;
         self.count = count;
         self.items_changed = true;
-        self.reset_fit_cross();
         // The rows past the end went: a cell that showed one shows whatever
         // comes there next only once bound again.
         for s in &mut self.slots {
@@ -2386,7 +2371,9 @@ impl ListState {
         }
         if threshold != self.follow_end {
             self.follow_end = threshold;
-            self.anchored_end = f32::NAN;
+            if !self.bottom() && !self.inverted {
+                self.anchored_end = f32::NAN;
+            }
             self.dirty = true;
         }
         self.unwatch_scroll_ownership();

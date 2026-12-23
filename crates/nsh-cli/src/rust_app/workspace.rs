@@ -241,20 +241,29 @@ incremental = false
                 self.app_components(android, "nsh", "android"),
             ),
         )?;
-        self.follow_nsh_patches(ws);
+        self.share_nsh(ws);
         self.unify_features(ws);
         Ok(())
     }
 
     /// Has the lock of the generated workspace `ws` take nsh's crates from
-    /// the patches its manifest has for them ([`crate::nsh_lock`]), when it
-    /// has any: built against a checkout, or a nightly with nshm.
-    pub(super) fn follow_nsh_patches(&self, ws: &Path) {
-        let patched = self.nsh.source().is_some() || self.nightly_patched();
-        if patched {
-            let names: Vec<&str> = NSH_CRATES.iter().chain(OWN_NSHM).copied().collect();
-            crate::nsh_lock::follow_patches(ws, &names, VERSION);
+    /// the nsh that builds the app ([`crate::nsh_lock`]), so all its crates
+    /// share one core: from the patches its manifest has for them, when it
+    /// has any (built against a checkout, or a nightly with nshm), or at the
+    /// release its generated crates ask crates.io for.
+    pub(super) fn share_nsh(&self, ws: &Path) {
+        let names = || -> Vec<&str> { NSH_CRATES.iter().chain(OWN_NSHM).copied().collect() };
+        if self.nsh.source().is_some() || self.nightly_patched() {
+            crate::nsh_lock::follow_patches(ws, &names(), VERSION);
+        } else if self.nsh == Nsh::Registry && self.links_others() {
+            crate::nsh_lock::share_release(ws, &names(), VERSION);
         }
+    }
+
+    /// Whether crates other than nsh's own, which may ask for nsh from
+    /// crates.io, are linked: the app's own crates or its nshm.
+    fn links_others(&self) -> bool {
+        !self.modules.is_empty() || self.crates.iter().any(|c| !c.is_nsh())
     }
 
     /// Whether the workspace sends crates.io's nsh to a nightly's commit:
@@ -262,8 +271,7 @@ incremental = false
     /// ask for nsh from crates.io (the app's own crates, [`Nsh::for_app`],
     /// or its nshm).
     pub(super) fn nightly_patched(&self) -> bool {
-        matches!(self.nsh, Nsh::Nightly(_))
-            && (!self.modules.is_empty() || self.crates.iter().any(|c| !c.is_nsh()))
+        matches!(self.nsh, Nsh::Nightly(_)) && self.links_others()
     }
 
     /// Whether one of the app's crates ships an SVG file under its
@@ -447,7 +455,12 @@ incremental = false
                 self.bin("rust-web"),
                 self.rust_web_lib(),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-base", HIGHLIGHT),
+                // `rust-web/lib.rs` calls only `nsh_base::registry_of([])` for
+                // theme tokens, so it enables no optional `nsh-base` features
+                // of its own: whatever the app's crates turn on, plus what
+                // `rust_web_features` forwards from code use and `nsh.json`,
+                // stays on.
+                self.nsh.dep("nsh-base", ", default-features = false"),
                 self.nsh.dep(
                     "nsh-platform-web",
                     ", default-features = false, features = [\"rust-parts\"]"
@@ -461,8 +474,8 @@ incremental = false
     }
 
     /// Writes the library of a Rust app's web runtime (`<ws>/rust-web`),
-    /// right before it is built: its root and UI sets, `nsh/base`'s core
-    /// part and the app's sets as described (`described`,
+    /// right before it is built: its root and UI sets, `nsh/base`'s theme
+    /// tokens and the app's sets as described (`described`,
     /// [`crate::web::described_app_sets`]). A set registered in parts
     /// (`#[native_module]`) is registered by a gate per part
     /// ([`Self::part_gates`]), as in the TSX runtime, which `nsh package`
@@ -498,9 +511,10 @@ incremental = false
         };
         let (whole, parted): (Vec<&AppCrate>, Vec<&AppCrate>) =
             self.crates.iter().partition(|c| on_demand_of(c).is_empty());
-        let mut sets = vec![
-            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])".to_owned(),
-        ];
+        // The empty set still supplies the theme. A Rust scrollbar theme
+        // carries its own maker. Registering the core here would keep every
+        // control's factory reachable from nsh_app_init, past gate pruning.
+        let mut sets = vec!["nsh_base::registry_of([])".to_owned()];
         sets.extend(whole.iter().map(|c| format!("{}()", set_fn(c))));
         let sets = format!("vec![{}]", sets.join(", "));
         let mut on_demand = String::new();
@@ -522,7 +536,7 @@ incremental = false
         } else {
             format!(
                 "{wasm}nsh_platform_web::rust_app!(rust_web_sets(), app_root());\n\n\
-                 /// The UI sets the runtime starts with: `nsh/base`'s core part and the\n\
+                 /// The UI sets the runtime starts with: `nsh/base`'s theme and the\n\
                  /// app's sets registered whole. The parts of the others register through\n\
                  /// their gates; those of components the app makes only by name load the\n\
                  /// first time one is made.\n\
@@ -535,9 +549,8 @@ incremental = false
             &ws.join("rust-web/lib.rs"),
             &format!(
                 "//! The Rust app's web runtime: its root, which `nsh.js` runs, with the\n\
-                 //! `nsh/base` and the app's components; no QuickJS. `nsh/base` is its\n\
-                 //! core part: the app makes its components by type, which links\n\
-                 //! only those it uses.\n\n\
+                 //! app's components and the theme of `nsh/base`. Its components link\n\
+                 //! by type or load through their gates when made by name.\n\n\
                  {register}{gates}\n\
                  // Off WebAssembly it is empty, as nsh-platform-web is.\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
@@ -955,7 +968,7 @@ opt-level = \"s\"
             self.write_web_lib(&self.workspace, &crate::web::described_app_sets())?;
             false
         };
-        let mut cmd = Command::new(cargo());
+        let mut cmd = cargo_command();
         // The C code of the dependencies (zstd) needs an `ar` that knows
         // WebAssembly objects.
         let ar = format!("AR_{}", WASM.replace('-', "_"));
@@ -965,15 +978,18 @@ opt-level = \"s\"
         // A Rust app's runtime is one: it has no JS, so no hot updates.
         // The published one is linkable, as nsh's own (`runtime::WebKind`):
         // `nsh package` drops the parts and sets the app does not use.
-        let mut features: Vec<&str> = match kind {
-            crate::runtime::WebKind::Browser if rust => vec!["linkable"],
-            _ if rust => vec![],
-            crate::runtime::WebKind::Browser => vec!["browser", "linkable"],
-            crate::runtime::WebKind::Dev => vec!["dev"],
+        let mut features: Vec<String> = match kind {
+            crate::runtime::WebKind::Browser if rust => vec!["linkable".into()],
+            _ if rust => Vec::new(),
+            crate::runtime::WebKind::Browser => vec!["browser".into(), "linkable".into()],
+            crate::runtime::WebKind::Dev => vec!["dev".into()],
         };
+        if rust {
+            features.extend(rust_web_features(|| rust_code_features(self)));
+        }
         // A Rust app with parts of its own sets to load on demand.
         if app_parts {
-            features.push("app-parts");
+            features.push("app-parts".into());
         }
         let features = features.join(",");
         let features: &[&str] = if features.is_empty() {
@@ -1057,7 +1073,7 @@ opt-level = \"s\"
             true,
         )?;
         self.write_host(&ws, "gpui-host", "nsh-gpui-host", "development host", true)?;
-        self.follow_nsh_patches(&ws);
+        self.share_nsh(&ws);
         Ok(ws)
     }
 
@@ -1075,7 +1091,7 @@ opt-level = \"s\"
             false,
         )?;
         self.write_tui_host(&ws)?;
-        self.follow_nsh_patches(&ws);
+        self.share_nsh(&ws);
         Ok(ws)
     }
 
@@ -1486,18 +1502,9 @@ opt-level = \"s\"
         format!("vec![{}]", sets.join(", "))
     }
 
-    /// The UI sets of a Rust app's runners and web runtime: `nsh/base`'s core part
-    /// only, then the app's ([`Self::sets`]). A Rust app runs no JS: its
-    /// code makes each of `nsh/base`'s components by type
-    /// (`nsh_base::button()`), which links that component's code where it
-    /// is used. On the web, what it makes by name
-    /// (`ComponentElement::by_name`) registers when the page runs the
-    /// part's gate (`nsh_part_*`, the runtime's feature `rust-parts`),
-    /// from a side module that `nsh package` splits off. What the app
-    /// needs of the set itself is the theme's tokens, which every set of
-    /// `nsh/base` has, and the built-in scroll bars, the core part's.
-    /// Registering every part would link every component into the module,
-    /// the ones the app never makes included (`nsh_base::registry_of`).
+    /// The UI sets of a Rust app's native runners: the core controls,
+    /// then the app's sets. The web runtime registers its controls through
+    /// gates instead ([`Self::write_rust_web_lib`]).
     ///
     /// `update_window`: the `text_view` part too, whose setup installs the
     /// window of `prompt_for_update` (it shows the notes in a `TextView`).

@@ -1403,7 +1403,8 @@ impl Cx {
         let depth = self.list_depth.get();
         // A terminal's numbers right-aligned to the widest, so the items'
         // content stays in line.
-        let digits = (start as usize + n.saturating_sub(1)).to_string().len();
+        let digits = decimal_digits((start as usize).saturating_add(n.saturating_sub(1)));
+        let indent = ListIndent::Static(list_indent(ordered, start, n));
         self.list_depth.set(depth.saturating_add(1));
         let rows = range
             .map(|i| {
@@ -1412,7 +1413,7 @@ impl Cx {
                     (ordered, start, loose),
                     &items[i],
                     i,
-                    (depth, digits),
+                    (depth, digits, indent),
                     &key,
                     tail && i + 1 == n,
                 )
@@ -1430,7 +1431,7 @@ impl Cx {
         (ordered, start, loose): (bool, u32, bool),
         item: &ListItem,
         i: usize,
-        (depth, digits): (u8, usize),
+        (depth, digits, indent): (u8, usize, ListIndent),
         key: &str,
         tail: bool,
     ) -> View {
@@ -1455,10 +1456,12 @@ impl Cx {
         if item.checked.is_some() {
             self.task.set(self.task.get() + 1);
         }
-        let pressable = move |marker: View| match press.clone() {
-            Some((label, press)) => marker.label(label).on_press(press),
-            None => marker,
-        };
+        fn pressable<E: Accessible + Interactive>(
+            marker: E,
+            press: Option<(String, impl Fn() + 'static)>,
+        ) -> E {
+            marker.when_some(press, |m, (label, press)| m.label(label).on_press(press))
+        }
         let marker = match item.checked {
             // A ballot box and a space before the content.
             Some(checked) if terminal => {
@@ -1484,7 +1487,7 @@ impl Cx {
                         }),
                         ..AccessibilityState::default()
                     });
-                self.parts(marker, &parts).into_element()
+                self.parts(pressable(marker, press), &parts).into_element()
             }
             None if terminal => {
                 let marker = if ordered {
@@ -1536,7 +1539,7 @@ impl Cx {
                 } else {
                     marker.border_color(move || theme().muted_foreground)
                 };
-                self.parts(pressable(marker), &parts).into_element()
+                self.parts(pressable(marker, press), &parts).into_element()
             }
             None => {
                 let marker = if ordered {
@@ -1551,13 +1554,14 @@ impl Cx {
                 // out of text selection and pointer hit-testing so drags
                 // across the indent or past an item's end never capture
                 // the marker.
+                let marker_box = MARKER_BOX.max(list_indent(ordered, start, i + 1));
                 let marker = self
                     .chrome(text(marker))
                     .absolute()
                     .top(px(0.0))
                     .end(relative(1.0))
-                    .w(px(MARKER_BOX))
-                    .pe(px(6.0))
+                    .w(px(marker_box))
+                    .pe(px(MARKER_GAP))
                     .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
@@ -1588,7 +1592,10 @@ impl Cx {
                 } else if task {
                     v.gap(px(8.0)).ps(px(1.5))
                 } else {
-                    v.ps(px(LIST_INDENT))
+                    match indent {
+                        ListIndent::Static(indent) => v.ps(px(indent)),
+                        ListIndent::Reactive(indent) => v.ps(move || px(indent.get())),
+                    }
                 }
             });
         // Before the content when a box, inside it (placed over the
@@ -1727,7 +1734,7 @@ impl Cx {
                     view()
                         .flex_col()
                         .gap(px(ITEM_GAP))
-                        .ps(px(LIST_INDENT))
+                        .ps(px(list_indent(ordered, start, items.len())))
                         .children(rows)
                         .child(probe)
                         .into_element(),
@@ -2426,6 +2433,17 @@ impl Cx {
                 cache.borrow_mut().update(items, r.last)
             })
         });
+        let indent = computed(move || {
+            row.with(|r| match &*r.block {
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                    ..
+                } => list_indent(*ordered, *start, items.len()),
+                _ => LIST_INDENT,
+            })
+        });
         let key = row.with_untracked(|r| r.index.to_string());
         let depth = self.list_depth.get();
         let cx = self.clone();
@@ -2445,7 +2463,7 @@ impl Cx {
                             (ordered, start, loose),
                             &r.item,
                             r.index,
-                            (depth, 0),
+                            (depth, 0, ListIndent::Reactive(indent)),
                             &format!("{key}.{}", r.index),
                             r.tail,
                         );
@@ -2959,19 +2977,25 @@ impl Cx {
                 view().__fallback_image_button(&image.alt)
             };
             return match press {
-                Some(press) => wrapper
-                    .on_press(press)
-                    .when_some(link_menu, |v, menu| v.on_context_menu(menu))
+                Some(press) => {
                     // On its own, as wide as the text: the app's image
                     // sizes against this view, so a `w_full()` of its own
                     // fills the column and a `max_w(relative(1.0))` holds
                     // it to the column, as the document's own images are
                     // held (one of a fixed width keeps it, at the start).
-                    .when(matches!(flow, ImageFlow::Block), |v| v.w_full())
-                    .child(el)
-                    // The view taking the press is the image's anchor.
-                    .when_some(hint, |v, hint| v.child(hint.0))
-                    .into_element(),
+                    // Inline, shrink to fit up to the text's width.
+                    let wrapper = match flow {
+                        ImageFlow::Block => wrapper.w_full(),
+                        ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)),
+                    };
+                    wrapper
+                        .on_press(press)
+                        .when_some(link_menu, |v, menu| v.on_context_menu(menu))
+                        .child(el)
+                        // The view taking the press is the image's anchor.
+                        .when_some(hint, |v, hint| v.child(hint.0))
+                        .into_element()
+                }
                 None => el.into_element(),
             };
         }
@@ -3502,10 +3526,39 @@ const BLOCK_GAP: f32 = BODY_SIZE * 0.75;
 const ITEM_GAP: f32 = BODY_SIZE * 0.25;
 /// The indent of list items, their markers in it (1.4em).
 const LIST_INDENT: f32 = BODY_SIZE * 1.4;
-/// The width of the box a list marker is right-aligned in, before the
-/// content (its overflow reaches left of the indent, as numbers past 9 do
-/// in a browser).
+/// Extra leading indent per decimal digit past single-digit ordered markers
+/// (0.7em), keeping wide numbers inside the item's indent so clipping
+/// ancestors (such as scroll views or overflow-hidden containers) do not clip
+/// their leading digits.
+const ORDERED_DIGIT_STEP: f32 = BODY_SIZE * 0.7;
+/// Gap between a list marker and its item's content.
+const MARKER_GAP: f32 = 6.0;
+/// Minimum width of the box a list marker is right-aligned in before content.
 const MARKER_BOX: f32 = BODY_SIZE * 3.0;
+
+#[derive(Clone, Copy)]
+enum ListIndent {
+    Static(f32),
+    Reactive(Memo<f32>),
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn list_indent(ordered: bool, start: u32, total: usize) -> f32 {
+    if !ordered {
+        return LIST_INDENT;
+    }
+    let last = (start as usize).saturating_add(total.saturating_sub(1));
+    let extra = decimal_digits(last).saturating_sub(1);
+    LIST_INDENT + extra as f32 * ORDERED_DIGIT_STEP
+}
 /// The size of a task item's box.
 const TASK_BOX: f32 = 15.0;
 /// The size of an alert's icon.

@@ -219,10 +219,11 @@ const swatches = [
 </div>
 
 <style>
+  /* The nav's width, so the page's edge lines up with the logo. */
   .brand {
-    max-width: 1200px;
+    width: min(100% - 3rem, var(--layout-max-width));
     margin: 0 auto;
-    padding: 3rem clamp(1rem, 3vw, 2.5rem) 4rem;
+    padding: 3rem 0 4rem;
     color: var(--foreground);
   }
 
@@ -286,4 +287,5 @@ const swatches = [
 
   .brand__notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 2rem; }
   .brand__notes p { margin-top: 0.5rem; }
+  @media (max-width: 640px) { .brand { width: calc(100% - 2rem); } }
 </style>

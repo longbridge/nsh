@@ -22,13 +22,15 @@ pub(crate) fn registry() -> Registry {
         .register::<Field>()
         .register::<Group>()
         .register::<ListView>()
+        .register::<Pair>()
         .register::<Pick>()
         .register::<Stepper>()
         .register::<TextField>()
         .register::<Sheet>()
         .register::<Shortcut>()
         .register::<WindowArea>()
-        .register::<HidesTitleBar>();
+        .register::<HidesTitleBar>()
+        .register::<ThemeToggle>();
     registry
 }
 
@@ -454,6 +456,56 @@ pub(crate) fn TextField(props: TextFieldProps, cx: Scope<TextFieldEvent>) -> imp
         ))
 }
 
+// --- Pair: an effect reading two props -------------------------------------
+
+/// Two numbers of the app's.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct PairProps {
+    /// The first number.
+    #[prop(default)]
+    pub(crate) a: Prop<u32>,
+    /// The second number.
+    #[prop(default)]
+    pub(crate) b: Prop<u32>,
+}
+
+/// The events of a [`Pair`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub(crate) enum PairEvent {
+    /// The effect ran with both numbers (their values).
+    #[args(a, b)]
+    Seen(u32, u32),
+}
+
+/// What JS calls on a pair.
+pub(crate) struct PairApi {
+    seen: Signal<String>,
+}
+
+#[methods]
+impl PairApi {
+    /// What the effect has seen so far: `(a,b)` of each of its runs.
+    pub(crate) fn seen(&self) -> String {
+        self.seen.get_untracked()
+    }
+}
+
+/// Shows what an effect reading `a` and `b` saw (`pair (a,b)(a,b)…`), one
+/// `(a,b)` per run.
+#[component(methods = PairApi)]
+pub(crate) fn Pair(props: PairProps, cx: Scope<PairEvent>) -> impl IntoElement {
+    let seen = signal(String::new());
+    effect(move || {
+        let (a, b) = (props.a.get(), props.b.get());
+        untracked(|| {
+            seen.update(|s| s.push_str(&format!("({a},{b})")));
+            cx.emit(PairEvent::Seen(a, b));
+        });
+    });
+    cx.methods(PairApi { seen });
+    text(move || format!("pair {}", seen.get()))
+}
+
 // --- Pick: a value of its own until the app answers ------------------------
 
 /// A value of the app's.
@@ -587,4 +639,18 @@ pub(crate) fn WindowArea() -> impl IntoElement {
             area.right.0
         )
     })
+}
+
+/// Switches the app's appearance from Rust (`set_color_scheme`) when pressed.
+#[component]
+pub(crate) fn ThemeToggle() -> impl IntoElement {
+    nsh_base::button()
+        .on_press(|| {
+            set_color_scheme(if dark() {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            });
+        })
+        .child(text(move || if dark() { "to-light" } else { "to-dark" }))
 }

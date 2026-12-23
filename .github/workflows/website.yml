@@ -298,8 +298,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: bun scripts/versions.js
 
+      # Also after a failed build: the releases built so far are not built
+      # again by the next run.
       - name: Save the releases' builds
-        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
         uses: actions/cache/save@v4
         with:
           path: website/.versions

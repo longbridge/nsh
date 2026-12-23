@@ -4,6 +4,111 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Skip unchanged `<Input>` relayout on typing and IME composition (`nsh-core`
+`core/{input,nodes,text_measure,layout_tree,commit,mount,mod,config}.rs`, 2026-12-22, Apple M1 Max, release with
+`lto = "thin"`, against `cdffde3ad`):
+
+- `Core::measure_input_now` previously marked the input's layout dirty and set `self.needs_layout = true` on every
+  text/composition edit, triggering a full `relayout` pass (`relayout_boundaries`, `layout_main`, `emit_frames`,
+  `sync_culled`, `update_lists(true)`, `place_followers(true)`, `place_overlays`) on every keystroke even when the
+  input's dimensions and baseline did not change. `Core::input_composing` also forced a relayout on composition end
+  solely to re-report `onContentSizeChange`.
+- When an input is already created, laid out, visible, clean, off a terminal grid, and its `field` style sample is
+  unchanged (`same_field`), `measure_input_now` now skips `mark_dirty` and `needs_layout = true` immediately for
+  unchanged-text placeholder flips and non-baseline single-line inputs on `uniform_input_line_height()` engines, and
+  otherwise replays Taffy's recorded queries via `LayoutTree::measures_as_before` (releasing `cx.prepared` and
+  truncating `measure_cache.prepared_layouts` immediately when not resizing). `measure_leaf_size` clears phantom
+  `scrollable_overflow_rect` on input leaves and restores assigned positive heights in `PerformLayout` so fixed-height
+  inputs skip shaping the edited value in `measure_content` while preserving CSS Flexbox §4.5 `SizingMode::ContentSize`
+  automatic min-size checks. Inputs with `EventKind::ContentSizeChange` (including IME `settle`) queue into
+  `Core::input_content_changed` and flush via `Core::flush_input_content_sizes` before `flush_text`.
+
+`cargo test --release -p nsh-core --lib bench_input_typing_relayout -- --ignored --nocapture --test-threads=1`
+(1280×800 chat-like tree with a 40-item sidebar, 8-button toolbar, 2,000-row culled `<Scroll>`, and composer `<Input>`;
+three alternating rounds of saved baseline and optimized binaries, min–max of round medians):
+
+| Workload (2,000-row culled tree + composer `<Input>`) | Before | After | Speedup (median) | `layouts/iter` |
+|---|---:|---:|---:|---:|
+| `single_line_auto_uniform` (single-line, uniform line height) | 76.47–78.49 µs | 0.58–0.59 µs | 132.7× | 12.00 → 0.00 |
+| `single_line_fixed_height` (single-line, fixed `height: 36`, non-uniform) | 76.03–79.58 µs | 0.67–0.74 µs | 109.8× | 9.00 → 0.00 |
+| `single_line_auto_non_uniform` (single-line, auto height, non-uniform) | 76.38–80.67 µs | 0.82–0.86 µs | 93.8× | 12.00 → 0.00 |
+| `multiline_at_max_height` (multiline clamped at `maxHeight`) | 77.26–78.75 µs | 1.19–1.27 µs | 65.5× | 12.00 → 0.00 |
+| `multiline_same_line` (multiline typing on line 1, `flex-1 min-w-0`) | 77.19–78.40 µs | 4.80–5.15 µs | 16.0× | 12.00 → 0.59 |
+| `multiline_wrap_control` (control: multiline 1↔2 line wrap) | 77.61–77.82 µs | 79.18–81.25 µs | 0.97× | 14.00 → 14.00 |
+
+`single_line_input_typing_skips_relayout_across_sizing_modes`,
+`single_line_input_relayouts_when_non_uniform_line_height_grows`,
+`multiline_input_skips_unchanged_and_max_height_relayouts_and_grows_or_shrinks_on_wrap`,
+`skipped_relayout_still_reports_content_size_change_and_ime_settle`,
+`baseline_aligned_input_relayouts_when_baseline_changes_and_skips_when_unchanged`,
+`input_font_placeholder_and_multiline_prop_changes_still_relayout`, and
+`shrinking_fixed_height_input_relayouts_when_auto_min_size_grows` pin all sizing modes, fallback height/baseline shifts,
+`onContentSizeChange` / IME settle delivery, and post-commit `cx.prepared` release invariants.
+
+Windows drag-selection caching, delta damage, line culling, and rounded-interior partial clips (`nsh-platform-windows`
+`{selectable_view,text,mount,scroll,transition,animation,surface,render,render/corner_clip}.rs`, 2026-12-20, Windows 11
+x86_64, release, against `6e0bae860`):
+
+- **Drag hit-test cache and top-down `O(N)` collection (`selectable_view.rs`, `mount.rs`, `scroll.rs`, `transition.rs`,
+  `animation.rs`, `surface.rs`)**: `Texts::of` previously walked the subtree twice per `PointerKind::Move` (`drag` and
+  `report`), calling `view.to_root()` per text node (`O(N · depth)`) and four 3×3 `area.unproject()` inversions per
+  node. `Texts::of` now accumulates `to_area: Mat4` top-down in `O(N)` (fast-pathing pure translations and skipping
+  `hidden`/`concealed` subtrees) and caches `Texts` across a drag gesture (`Down` → `Move` → `Up` report), skipping
+  `report()` on unchanged moves and `Texts::of` on empty non-dragging `end_batch`. `mount.rs` uses a conservative
+  deny-list (`item_keeps_selection_geometry`, refining `ViewStyle`, `ViewProps`, and `Frame` inline), and native scroll
+  / animation / transition geometry mutations call `selectable_view::invalidate_cache`. `Current::apply` replaces
+  `O(K²)` `highlighted.contains` with a pointer-id `FxHashSet` when `old * new > 64`.
+- **Incremental selection delta damage, vertical line culling, and cached overflow (`text.rs`)**: `text::set_area_range`
+  and `text::select` compute the symmetric difference of `(old, new)` UTF-16 ranges and invalidate only the changed
+  highlight bands via `NshView::changed_rect`. `Line` records `stop_range`, `ink_y`, and `max_em` during `lay_out`;
+  `range_rects_clipped`, `background_rects_clipped`, and `Painter::paint_clipped` skip lines outside the range or
+  current visible/damage vertical bounds (with conservative glyph and decoration overhang padding), and `DrawnText`
+  caches `paint_overflow` and `decoration_reach`.
+- **Partial-damage interior rect clip for rounded containers (`render.rs`, `render/corner_clip.rs`)**: on opaque targets
+  with no open translucent layer, `DrawCx::clip_rounded` reuses `push_clip_rect` for both circular and continuous
+  rounded clips of any size when every partial-frame damage rect stays clear of the four curved corners and any
+  fractional straight edges, avoiding a Direct2D `PushLayer` copy on interior drag repaints.
+
+`cargo test --release -p nsh-platform-windows --lib bench_area_drag_selection -- --ignored --nocapture --test-threads=1`
+(three alternating rounds of saved baseline and optimized release binaries on an opaque `D2D1_ALPHA_MODE_IGNORE`
+Direct2D target simulating two-buffer `SwapChain::to_draw` partial frames with GPU readback sync; 60 drag steps per
+scenario, min–max and median speedup):
+
+| Scenario (60 drag steps) | Before total (min–max) | After total (min–max) | Speedup (median) | `collect_walks` | `lines_drawn` | `rounded_layers` | `avg_dmg` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `rows=200` (400×600 scrolled list) | 9.28–10.62 ms | 3.86–4.30 ms | 2.53× | 124 → 1 | 309 → 302 | 0 → 0 | 12.8% → 9.7% |
+| `rows=500` (400×600 scrolled list) | 17.40–18.38 ms | 4.91–5.11 ms | 3.68× | 124 → 1 | 309 → 302 | 0 → 0 | 12.8% → 9.7% |
+| `code_1000_rounded` (800×600, 1000-line `Text` in `rounded-xl` card) | 259.84–266.10 ms | 6.53–6.98 ms | 38.4× | 124 → 1 | 61,061 → 302 | 61 → 0 | 85.0% → 6.6% |
+| `diff_120_chrome` (800×600, 360 `Text` nodes in `rounded-xl` card) | 17.14–19.39 ms | 6.74–6.96 ms | 2.68× | 124 → 1 | 164 → 164 | 58 → 0 | 7.3% → 4.4% |
+
+`partial_drag_selection_matches_whole_frame_pixels_inside_rounded_card` (1.0× and 1.5× DPI) and
+`partial_drag_with_backgrounds_decorations_and_shadows_matches_whole_frame` verify byte-for-byte Direct2D equivalence
+against fresh whole frames; `native_scroll_invalidates_cached_drag_hit_test_geometry`,
+`non_geometry_mount_batch_preserves_drag_cache_and_geometry_batch_invalidates_it`,
+`top_down_collect_matches_root_unproject_under_transforms_and_skips_hidden`,
+`selection_delta_computes_exact_symmetric_difference`, and `range_rects_stop_range_matches_full_scan_on_edge_cases` pin
+cache invalidation, transform equivalence, and range-skip correctness.
+
+List cell geometry during rebinding (`nsh-core` `core/lists.rs`, 2026-12-19, AMD Ryzen AI 9 H 365, Linux under WSL,
+release against `eb7429f7a`). `Core::update_list` rounds a cell's size once per update and uses the same content
+coordinate for the overscan bounds and placement. No geometry is reused across updates.
+
+`cargo test --release -p nsh-engine --test engine bench_gallery_scroll -- --ignored --nocapture` and
+`nsh test --trace`: medians of eight alternating pairs of saved release binaries pinned to the same logical CPU.
+The benchmark times 196 rebinding frames per mode. Trace times are commit time, summed over the 48 scroll commits
+for the last row, not elapsed time including the gesture.
+
+| Workload | Before | After | Mount items before / after |
+|---|---:|---:|---:|
+| Gallery back to back | 49.75 µs/frame | 24.31 µs/frame | — |
+| Gallery with caches flushed | 195.73 µs/frame | 175.52 µs/frame | — |
+| Counter open (control) | 208.5 µs | 156 µs | 50 / 50 |
+| Gallery open | 4794.5 µs | 4510 µs | 1633 / 1633 |
+| Gallery `app.scroll("id:photos", 3000)` | 10352 µs | 8530 µs | 269 / 269 |
+
+The scroll's lists phase fell from 3110.5 to 1772 µs. The trace printed the same mount items in the same order.
+The counter does not exercise the changed path; its single-commit timings illustrate the noise in startup numbers.
+
 Local culling `Column` cache invalidation (`nsh-core`
 `core/{cull,frames,tree,mount,nodes,overlay,sticky,follow,style,props,mod,config}.rs`, 2026-12-18, Apple M3, release,
 against `d47f1f3c5`):
@@ -2459,7 +2564,8 @@ stopped, one turn applied them all, and the buffers along the commit path kept t
 
 The loop now takes queued messages for a frame at most (`COALESCE_LONGEST`, `nsh_core::time::FRAME`) before it turns.
 A quiet moment still collects only with nothing queued, but once the longest wait since the last collection is over
-(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames come one after another) the engine collects whatever the
+(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames, scrolls or drags come one after another:
+`Message::paces_frames`) the engine collects whatever the
 queue holds (`collection_overdue`). Messages that arrive together still share a turn; nothing changes unless taking
 them lasts longer than a frame, or the queue stays full past the longest wait.
 
@@ -2486,6 +2592,15 @@ frames / commits (mean, p95, max, the share over one refresh), the engine's busy
 first frames and commits are cold and not counted. Without a monitor nothing is timed (one `Option` per wake-up and
 per frame). Other platforms need only call `record_work` / `vsync` / `record_latency` where the macOS surface does and
 draw a panel.
+
+Android (`nsh-platform-android`'s `fps.rs`) logs the `nsh::fps` line iOS does, with no panel. The UI thread's work is
+Java's, so `NshView` times it while `measuring`: a batch applied (`Mounter.apply`, `drain`), the native animations of a
+`Choreographer` frame with their bound values (`tick`) and a scroll view's move with what follows it (`scroll`),
+each reported with `Native.perfWork`; a frame callback of its own closes a frame at every display refresh
+(`Native.perfVsync`, the period from `Display.getRefreshRate`). Off, the cost is one field read per batch, frame and
+scroll event. `NSH_FPS` (an `nsh.env.NSH_FPS` extra from `nsh run --fps` / `nsh test --fps`) turns it on when the
+view is made; the app's `setFpsEnabled` arrives as `Mounter` command kind 73; an engine started while it runs gets it
+in its setup.
 
 Commit phases and cache counters (`core/phases.rs`, `WorkCounts`, `perf.rs`, 2026-12-09, macOS arm64, against
 `340f32387`): `CommitTiming::layout` is split by phase (`CommitTiming::phases`, `nsh_core::CommitPhases`: `apply`,

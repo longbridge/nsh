@@ -296,7 +296,7 @@ export interface OtpCellOptions {
 }
 
 /**
- * A one-time code's cells (spread on `OtpInput`): wells that a digit (a
+ * A one-time code's cells (spread on `OtpInput`): wells with the fields' edge that a digit (a
  * bullet too) lifts out of (`data-filled:`), the cell taking the next digit
  * edged in the accent while the code has the keys (the fields' focus edge),
  * a verdict's tone over all of them, every change fading; the caret a
@@ -308,7 +308,7 @@ export function otpCellLook(o?: OtpCellOptions) {
   return {
     cellClass: terminal
       ? "w-10 h-12 items-center justify-center border border-line font-semibold text-foreground focus:border-brand disabled:opacity-50"
-      : `${cells} items-center justify-center rounded-lg border border-line bg-inset font-semibold text-foreground data-filled:border-input data-filled:bg-card data-filled:focus:border-brand disabled:opacity-50 ${edgeClass({ rest: "", focus: "focus" })}`,
+      : `${cells} items-center justify-center rounded-lg border border-input bg-inset font-semibold text-foreground data-filled:border-faint data-filled:bg-card data-filled:focus:border-brand disabled:opacity-50 ${edgeClass({ rest: "", focus: "focus" })}`,
     get cellStyle(): ViewStyle {
       const tone = read(o?.tone);
       if (terminal) return tone ? { borderColor: toneColor(tone) } : {};

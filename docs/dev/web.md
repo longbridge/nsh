@@ -295,7 +295,10 @@ the components it registers by name (`ComponentElement::by_name`, told apart per
 they reach, so making one component by name does not keep every part. The `nsh_feature_shader` gate (naga's GLSL ES
 back end) goes the same way when no code reachable from the other exports (and the part gates that stay) makes a shader view
 or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the function every `shader()`-like
-constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runtime with every
+constructor and `transition_shader` calls, kept by a test in `nsh-core`). A TSX app's runtime has it where the app's
+JS shows a shader, and also where the Rust code of the app's own UI sets does (`web::place_shader_gate`): in the main module
+when code linked there does, otherwise as a side module loaded before the parts that do, and not at all when nothing
+does. A runtime with every
 component (the website's, the development host's) serves every app.
 
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded
@@ -331,11 +334,14 @@ older shells lack without failing to link) counts those names: the runtime links
 A namespace used any other way, including as a method call's receiver (`base.method()`), keeps every gate
 and the full catalog (`web::whole_because` says why).
 
-Each part of `nsh/base` (`nsh_base::parts::ALL`) reaches the runtime through its gate, `nsh_part_<name>`, which
-`base_parts!` in `crates/nsh-platform-web/src/lib.rs` exports and `nsh.js` calls at instantiation; a part without
-one is never registered, so an app importing its exports fails to link in the browser ("does not provide an export
-named …"). The macro checks at compile time that it lists every part, so a new part of `nsh/base` adds its line
-there.
+Each part of `nsh/base` (`nsh_base::parts::ALL`) and each core control family (`nsh_base::parts::CONTROL_PART_NAMES`)
+reaches the runtime through its gate, `nsh_part_<name>`, which `base_parts!` and `base_control_parts!` in
+`crates/nsh-platform-web/src/lib.rs` export and `nsh.js` calls at instantiation; a part without one is never
+registered, so an app importing its exports fails to link in the browser ("does not provide an export named …"). The
+macros check at compile time that they list every part and control family, so a new one adds its line there. On TSX
+web runtimes, `nsh_part_core` registers only `core_base` (the `Scrollbar` and `AlertDialog` modules and the built-in
+scroll bar factory), while each core control family (`nsh_part_button`, `nsh_part_accordion`, etc.) links only when a
+chunk imports one of its components (or takes `nsh/base` whole).
 
 An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
 for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
@@ -470,15 +476,26 @@ reloads (one that finds none, a session still starting, connects again). Neither
 
 A Rust app (`nsh.json` `"root"`: `rust_app::RootConfig`, its entry the `nsh.json`, `rust_app::is_root`) has no JS
 at all: its member `rust-web` is `nsh-platform-web` **without the feature `browser-core`** (no browser host, the
-engine without `js`) and `nsh_platform_web::rust_app!(sets, app_root())`, whose `nsh_app_init` also registers the
-root (`set_root`); `app_root()` is generated from `"root"`, `"theme"` (compiled in with `include_str!`) and
-`"appearance"` (`Root::appearance`). Its `sets` take `nsh/base`'s core part only
-(`nsh_base::registry_of([parts::core])`, `RustApp::write_rust_web_lib`), not `nsh_base::registry()`: with no JS, the root
-makes each component by type (`nsh_base::select()`), which links that component where it is used, or by name for
-what loads on demand (above), and the set gives the theme's tokens and the built-in scroll bars. Registering every
-part would link every component of `nsh/base` into the module, and for the same reason the runtime (feature
-`rust-parts`) has no `nsh/base` default of its own: it serves the sets `rust_app!` gave, plus the parts, of
-`nsh/base` and of the app's own sets, whose gates ran. The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
+engine without `js`), `nsh-base` with `default-features = false`, and `nsh_platform_web::rust_app!(sets, app_root())`,
+whose `nsh_app_init` also registers the root (`set_root`); `app_root()` is generated from `"root"`, `"theme"` (compiled
+in with `include_str!`) and `"appearance"` (`Root::appearance`). Optional `nsh-platform-web` features (`shader`,
+`editor`, `emoji-picker`, `highlight`, `math`, `plot`, `rich-editor`, `term`) are off on `rust-parts` and forwarded at
+build time only when the app's crates, `rust_code_features`, or `nsh.json` `"features"` need them (`rust_web_features`),
+so an app that does not use shaders or optional `nsh-base` parts does not compile naga, syntect, or `math`'s C `zstd`
+library on wasm32. Its `sets` start with `nsh_base::registry_of([])`
+(`RustApp::write_rust_web_lib`), which supplies theme tokens. Rust scroll bar themes carry their maker
+(`ScrollbarSetting::ThemeValue` and `set_scrollbar_theme`). Registering `parts::core` here would make every
+control's factory reachable from `nsh_app_init`, even in a text-only app.
+
+A control made by type links where the app uses it. For `ComponentElement::by_name`, the Rust runtime
+(`rust-parts`) splits the controls of `parts::core` into families, such as `nsh_part_button` and
+`nsh_part_accordion`. The same list in `nsh-base` generates the registrations, the gates and the lookup
+by name. The lookup has no function pointers, so `prune::unused_gates` can drop unused families.
+The TSX runtime exports the same per-family `nsh_part_<control>` gates (`base_control_parts!`) and keeps
+`nsh_part_core` for `core_base` (the `Scrollbar` and `AlertDialog` modules and the source for JSON
+scroll bar themes), linking only the families and infrastructure each chunk imports.
+
+The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
 the packaged page when `app.rust` is set (no `app.js`), the dev page (`{{rust}}`) once the dev server greets it; the
 dev session publishes no bundles (`DevSession::rust_root`). The browser host's exports (`nsh_browser_*`) are
 `cfg(feature = "browser-core")`. The runtime builds to
@@ -922,7 +939,11 @@ browsers' touches into what phones report:
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
-  the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.
+  the view scrolls or the mouse reaches its draggable thumb and fades 700 ms after.   The thumb runs along the part of the view the scroll views and clips around it leave in sight, so a horizontal
+  scroll view taller than the vertical one it is in (an `Editor`'s lines) keeps its bar at the bottom of the
+  viewport; unnested views skip ancestor layout reads (`_clips` tracked on style/create), and nested updates walk
+  only live scroll views (`scrolls`) with reads batched before writes. A built-in bar is translated to that same
+  visible part.
   Hovering content leaves its visibility and fade timer unchanged. Views along one axis with `scrollbar`, and
   horizontal ones always, have one. A mouse press within 12 px of the edge on the thumb, faded or not, drags it
   (`grabBar`: `onScrollDragStart` / `EndDrag`, snapping off while it is held, a snapping view then settles on the
@@ -1081,8 +1102,12 @@ browsers' touches into what phones report:
   lands on their entry, the rest goes after it when it lands above (`settleStep`); the player's own steps still on
   their way are told apart. A page that intercepts its own cross-document navigation keeps them waiting until the next
   press. Without the Navigation API the steps go at once.
+  A modal still mounted only for its component's own exit motion (a `Sheet` sliding out) has no entry any more, as a
+  dismissed one: an address pushed in the turn that closes it takes its entry over, and the browser's back goes to what
+  is under it. Escape stays with it until it is gone.
   Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
-  which going back passes over (`history.back()` again) as if the app had been left from its first page. In an
+  which going back passes over (`history.back()` again) as if the app had been left from its first page. A reload, or a
+  return to the site from another document, keeps the browser's forward history. In an
   iframe (the website's demos) the app pushes nothing: each entry would be one of the embedding page's history.
   Only shown stacks count, for the entries and for what going back acts on (`stackShown`: in the tree, visible, and
   laid out with a size, since `display: none`, a tab not selected, is laid out by the core at zero size, which

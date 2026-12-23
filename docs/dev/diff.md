@@ -14,7 +14,7 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DiffViewClasses`, `DiffViewStyles` (each a `PartStyle`) and `DiffViewPart` |
 | `model.rs` | `DiffModel`: the line diff and its hunks, the pairs of changed lines that are alike, the words changed within a pair, reverting and accepting one hunk |
 | `layout.rs` | `rows`: the rows a diff shows (`Row::Line`, `Row::Separator`; `Row::File`, a file header, made by `files.rs`), `Expansions` (what the user expanded of each gap), patch hunk headers |
-| `files.rs` | A patch's files: each diffed on its own and joined into the two sides (`join`), their header rows (`Row::File`) and collapsing (`Files`), each file's highlighting (`Segment`), the default file header |
+| `files.rs` | A patch's files: each diffed on its own and joined into the two sides (`join`), their header rows (`Row::File`) and collapsing (`Files`), each hunk's highlighting (`Segment`), the default file header |
 | `patch.rs` | Unified diffs: `parse_patch` into `FilePatch`es and `PatchHunk`s, the texts a view shows of a file (`FilePatch::texts`), applying a patch (`FilePatch::apply`) |
 | `controller.rs` | `Dv` and `State`: the two sides (text, rope, line starts, highlighter, numbering, the app's decorations as `Piece`s), the model and rows, the revisions bindings subscribe to, what props and the ref do; the cells and spans of a row |
 | `highlight.rs` | Exact edits to a side's rope and cached syntax tokens |
@@ -68,7 +68,9 @@ set (`language` is every file's). A patch's texts are excerpts, so reverting and
 `oldValue` / `newValue`.
 
 Files (`files.rs`): each file's texts are diffed on their own, then joined into the view's two texts, so the rows,
-cells and ref work as for one file. `ignoreWhitespace` applies to each file's diff the same way: a hunk that changes
+cells and ref work as for one file. A patch is compared block by block (`FilePatch::blocks`: a run of changed lines
+between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares the whole
+texts, and applies to each file's diff the same way: a hunk that changes
 only whitespace shows its header and lines with no change counted. Indexes stay coherent this way:
 
 - **Lines.** File `i`'s lines start at its `old_at` / `new_at` in the joined texts; each file's text ends with a line
@@ -85,8 +87,9 @@ A header row (`Row::File`, one row tall) is above each file when the patch has s
 while a new patch still has them. `collapseFile`, `expandFile` and `toggleFile` (the ref, by path) collapse and
 expand, and each change is reported with `onFileToggle` (the default header toggles on a press; the app's calls
 `toggleFile`). `files()` lists the files, `scrollToFile(path)` scrolls a header to the top, and `goToHunk` expands a
-collapsed file first. Each file and side is highlighted on its own (`Segment`, a highlighter and rope per file), so
-one file's syntax state never runs into the next; a frame's budget is shared among the files in view.
+collapsed file first. Each hunk and side is highlighted on its own (`Segment`, a highlighter and rope per hunk): the
+lines between two hunks are not in the patch, so neither a file's nor a hunk's syntax state runs into the next (a
+comment left open at a hunk's end colors only that hunk); a frame's budget is shared among the hunks in view.
 `FilePatch::apply` applies a patch to the old file's text, giving the new one.
 
 ## The view
@@ -115,9 +118,27 @@ width (the new side's horizontal scroll view, reported by its layout) less the r
 Latin text, between CJK characters as Unicode's line breaking allows, never inside a grapheme) at the last
 opportunity that fits, else at the edge, whitespace hanging past it (`geometry::wrap_starts`); the view draws each
 wrapped line as a `Text` of its spans, so rows' heights and what they
-show agree. Annotations (`annotations`, drawn by `renderAnnotation`) all render, not only those in view (they are few
-and their heights move the rows below them); each reports its height from its layout, and a split row's annotations
-stack on their side, the row taking the taller stack.
+show agree. Annotations (`annotations`, drawn by `renderAnnotation`) are made the first time their row is among the rows made (the
+ones in view and a reach around them, as the rows are: `view.rs` `annotations`), as a thread-heavy review has far more of
+them than a screen shows, and stay made while their line is in the diff (`State::shown`: a card's own state, a comment
+being written, is not lost when the view scrolls away; a collapsed line or a card the app drops makes it start again: the card is made again, as it always was; a switch of `layout` between split and unified makes every card's wrapper again, as it did, and what the app renders in it, under the render key `annotation:{id}` that does not change, moves to the new wrapper in the same batch).
+Each reports its height from its layout; the rows of the annotations that reported are placed once for all the heights of a layout
+pass (`State::annotation_height`, then `State::place_reported` after the render, each row in O(log N)), not all the rows for each. An annotation
+that has not shown yet takes the mean height of those that did at the view's width (`State::annotation_estimate`;
+a new width and the annotations that are gone start it again), so the rows below it are about where they will be, and a
+split row's annotations stack on their side, the row taking the taller stack. A height of 0 is left out of the mean
+(an app that renders a card's content after the commit that places it lays out empty first); that card still places
+its own row. An app that renders a card's content after the commit that places it lays out the wrapper empty first: while the view aims at a target (below), an empty wrapper does not replace a height above 0 kept for its card (`State::annotation_height`'s `hold_empty`; the card that never had one takes it as it is), and the aim's end takes the empty wrappers held as the heights of their cards (`State::empties_released`), so a card that stays empty leaves no blank room. The view does not ask the core whether a card's content arrived: no signal of delivery, only the time below. The estimate is wrong by the difference to the real height, and the rows move when the annotation shows
+or the app's `annotations` change: `Dv::rows_moved` keeps the row at the top of the view where it was with a relative
+`ElementRef::scroll_by` (the core's `ScrollBy`, which keeps a drag, a glide and an animation going on, where a `ScrollTo`
+ends them), and when the view aims at a target (the change, file, line or end it scrolled to) and the target is not where
+the view goes now, it scrolls to the target again after it, animated while it is on its way. The aim holds only while the target
+settles: it ends when the view has been on the target for 500 ms of the app's clock with no annotation changing the rows (`Dv::aim_waits_for_quiet`; the time starts when the view reaches the target and again with each change that moves the rows at or above the target line or the top row of the view, or the annotations list: the cards near the target show, and their content comes after; a card fully below them restarts nothing, and a split row only when its height, the taller side's, changes). With no annotations the aim ends as the view reaches the target. It ends too when the user drags or turns the wheel (`Dv::user_scrolled` ends the aim only: the navigation ends when the view reports another offset, so a wheel that moves nothing keeps the selected change). Every end of a navigation (`Dv::end_nav`) takes the empty wrappers held. After that the rows moving never scrolls the view
+back, wherever a key, a scroll bar or the platform took it: the view has no listener for those, and the aim is bounded in time instead. Placing the cards of a layout pass is
+O(A + k log N): `place_reported` walks every annotation A for the ones that did not show (their estimate moved), and each
+row it places costs log N, for k rows. Aiming costs more: a pass that moves the rows of a view with a target looks the
+target up (`Dv::target_offset`: the change, file or line is found by a walk over the N rows), and the scroll after it
+looks it up once more, so O(N) twice at most per pass.
 
 Revisions: `rev` (texts, rows, font, layout options, wrapping), `hl_rev` (highlighting progressed) and `geo` (rows
 moved: an annotation's height).
@@ -144,8 +165,9 @@ stays on the side it began on; a unified view has one. Line selection on the gut
 the row window take their texts with them, as for any selectable view whose texts go: a selection whose end leaves
 is cleared.
 
-**Navigation.** `nextHunk` / `previousHunk` go on from the change navigated to last while the view stays there (it
-reached that place and has not scrolled from it, or is still scrolling to it), else from the top of the view, so a
+**Navigation.** `nextHunk` / `previousHunk` go on from the change navigated to last until the user drags the view or turns the
+wheel and the view moves (`Dv::user_scrolled` ends the aim, `Dv::scrolled_to` the navigation) or the view leaves the place it reached, the aim alive or not (a key, a bar, the platform:
+`Dv::scrolled_to` clears the navigation, as the base did), or, after a wheel or a drag start, reports another offset than it had (`Nav.seen`; the distance to the target does not decide there); while the view has not reached the target and the aim runs, an offset the scroll view reports ends the navigation only when it is farther than the view is tall from the target and the navigation is not an animation (its own animation starts from where the view was, however far the target is). A new target (`Dv::scroll_to_target`, `setScrollOffset` to the end) ends the navigation before it (`end_nav`, which takes the empty wrappers held); the rows moving aim at the same target again (`aim_at`) and keep them. Otherwise they go on from the top of the view, so a
 change near the end that cannot reach the top still counts; they wrap around. `currentHunk` is that change, else the
 one at the top of the view, else the first starting in view.
 
@@ -156,7 +178,8 @@ expanded from the nearer end with `Expansions::show` (never less than was expand
 `contextLines` lines past it show, the first gap only up and the last only down, as their separators expand; a
 line of a collapsed file expands the file. The row's box is `Geometry`'s (`top`, `text_height`: wrapped lines and
 the annotations above count, the line's own annotations are below the box), and `reveal_y` places it as
-`ScrollAlignment` says (`nearest` as CSSOM View's), clamped by `scroll_to_y`; without an animation it sets `scroll_y` at once, as `setScrollOffset` does, so the
+`ScrollAlignment` says (`nearest` as CSSOM View's); the scroll goes to a `Target::Line` (the line's top and where the reveal put it), so the
+view aims at it again while the annotations above it show, as it does at a change; without an animation it sets `scroll_y` at once, as `setScrollOffset` does, so the
 rows in view and a reveal right after it follow. Before the first layout it waits as the other jumps do
 (`Jump::Line`).
 
@@ -201,7 +224,7 @@ Each side has its own `editor::highlight::Highlighter` over a rope of its text, 
 engine's registered languages and highlighters first, then the built-in ones. The
 controller hands both sides' jobs (and guesses, for lines far past the parse) to one blocking thread at a time, up to
 1000 lines past each side's last line in view, as the `Editor` does; the syntaxes load in the first job (on
-WebAssembly after a frame, from the page). A patch's files each have a highlighter per side, in their own language
+WebAssembly after a frame, from the page). A patch's hunks each have a highlighter per side, in their file's language
 (`files::Segment`), whose jobs go out with the others'. Colors are `crate::syntax`'s tokens, as the `Editor`'s and
 `TextView`'s code blocks.
 

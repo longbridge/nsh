@@ -70,7 +70,7 @@ impl Data {
 
 /// The resource class: calls read the value; its methods are each
 /// object's own, bound to it (`const loading = user.loading` works).
-pub(crate) fn register(raw: *mut JsContext) -> qjs::JSClassID {
+pub(crate) fn register(raw: *mut JsContext) -> rquickjs::Result<qjs::JSClassID> {
     // SAFETY: registering a class on the context's runtime.
     unsafe {
         let rt = qjs::JS_GetRuntime(raw);
@@ -83,11 +83,13 @@ pub(crate) fn register(raw: *mut JsContext) -> qjs::JSClassID {
             call: Some(call),
             exotic: ptr::null_mut(),
         };
-        qjs::JS_NewClass(rt, id, &def);
+        if qjs::JS_NewClass(rt, id, &def) < 0 {
+            return Err(rquickjs::Error::Allocation);
+        }
         // Callable: `typeof user` is "function".
         let proto = qjs::JS_GetFunctionProto(raw);
         qjs::JS_SetClassProto(raw, id, proto);
-        id
+        Ok(id)
     }
 }
 
@@ -355,6 +357,13 @@ fn make(
             qjs::JS_FreeValue(cx, v);
         }
         let obj = qjs::JS_NewObjectClass(cx, reactive::resource_class(cx) as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: no object owns the data, so its values go now.
+            for v in data.values() {
+                qjs::JS_FreeValue(cx, v);
+            }
+            return obj;
+        }
         qjs::JS_SetOpaque(obj, Box::into_raw(data) as *mut c_void);
         // Own and bound: `onRefresh={user.refetch}` keeps its resource.
         for (name, f, length) in [

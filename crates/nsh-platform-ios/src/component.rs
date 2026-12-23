@@ -18,7 +18,6 @@ use std::{
 };
 
 use dispatch2::{DispatchQueue, MainThreadBound};
-
 use nsh_core::{
     EventKind, EventPayload, FocusDirection, JsonValue, NodeId, Points, Size,
     platform::{
@@ -28,9 +27,9 @@ use nsh_core::{
 use nsh_engine::EngineControl;
 use objc2::MainThreadMarker;
 use objc2_ui_kit::UIView;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::native_view::NshView;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 /// A native component made by a registered factory.
 pub trait NativeComponent {

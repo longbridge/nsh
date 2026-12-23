@@ -288,6 +288,35 @@ setTimeout(() => value.set("two"), 0);
     assert!(warned.is_empty(), "{warned:?}");
 }
 
+#[test]
+fn editor_fold_calls_follow_handler_order() {
+    let (_engine, rx) = start(
+        r#"import { mount, signal, Text, View } from "nsh";
+import { Editor, type EditorRef } from "nsh/base";
+
+const shown = signal("waiting");
+const value = signal("old");
+let editor!: EditorRef;
+const describe = (ranges) => ranges.map(({ startLine, endLine }) => startLine + "-" + endLine).join(" ");
+mount(() => (
+  <View>
+    <Editor ref={editor} value={value()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+setTimeout(async () => {
+    value.set("fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n");
+    editor.setFolds([{ startLine: 5, endLine: 6 }]);
+    const first = editor.folds();
+    editor.foldLevel(2);
+    shown.set(describe(await first) + " | " + describe(await editor.folds()));
+}, 0);
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "5-6 | 1-2 5-6"));
+    assert!(batches.iter().any(|b| shows(b, "5-6 | 1-2 5-6")));
+}
+
 /// `key` as pressed in the window the table's bindings belong to (a
 /// binding made in the app root is app-wide).
 fn find_in_any(
@@ -479,6 +508,146 @@ function App() {
 mount(App);
 "#;
 
+const PAIR_UPDATE: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  n.set(1);
+  // A call of the pair's methods comes after the props of the update: it
+  // sees what their effect wrote.
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={n()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// The props one element update changes from JS are set together, so an
+/// effect reading two of them runs once for the update and never sees one
+/// new and one old; a call of the component's methods after them still
+/// sees what the effect wrote.
+#[test]
+fn a_components_props_from_one_update_apply_in_one_batch() {
+    let (_engine, rx) = start(PAIR_UPDATE);
+    let batches = until(&rx, |b| shows(b, "method"));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"pair (0,0)(1,1)".to_owned()),
+        "the effect ran once for the update: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("(1,0)") || t.contains("(0,1)")),
+        "the effect saw a mix of old and new: {texts:?}"
+    );
+    assert!(
+        texts.contains(&"method (0,0)(1,1)".to_owned()),
+        "the method came after the effect: {texts:?}"
+    );
+}
+
+const PAIR_TWO_WRITES: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  await Promise.resolve();
+  n.set(1);
+  n.set(2);
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={0} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// Two writes of one prop, one after the other, each reach the component:
+/// the props set together are different ones.
+#[test]
+fn two_writes_of_one_prop_each_reach_the_component() {
+    let (_engine, rx) = start(PAIR_TWO_WRITES);
+    let batches = until(&rx, |b| shows(b, "method"));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"method (0,0)(1,0)(2,0)".to_owned()),
+        "the effect saw 1 and then 2: {texts:?}"
+    );
+}
+
+const PAIR_TWO_UPDATES: &str = r#"import { batch, mount, signal, Text, View } from "nsh";
+import { Pair, type PairRef } from "test/ui";
+
+const n = signal(0);
+const m = signal(0);
+const shown = signal("waiting");
+let pair!: PairRef;
+setTimeout(async () => {
+  await Promise.resolve();
+  m.set(1);
+  batch(() => {
+    n.set(2);
+    m.set(2);
+  });
+  shown.set(`method ${await pair.seen()}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <Pair ref={pair} a={n()} b={m()} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// The props of two element updates are two batches, though the second
+/// update starts with a prop the first did not set: the component never
+/// sees the new `a` with the `b` of the update before.
+#[test]
+fn the_props_of_two_updates_are_never_one_batch() {
+    let (_engine, rx) = start(PAIR_TWO_UPDATES);
+    let batches = until(&rx, |b| shows(b, "method"));
+    let texts: Vec<String> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"method (0,0)(0,1)(2,2)".to_owned()),
+        "the effect saw the second update whole: {texts:?}"
+    );
+}
+
 /// A Rust component's event handler runs in one handler batch, as a
 /// view's listener does: the effect that reads both signals it writes
 /// runs once after it, not once per write (#6525).
@@ -594,7 +763,11 @@ fn a_sheet_makes_its_content_when_it_opens() {
 /// The status bar configs the app sends, until there are `count`.
 fn status_bars(rx: &Receiver<MountBatch>, count: usize) -> Vec<(StatusBarStyle, bool)> {
     let mut configs = Vec::new();
-    until(rx, |batch| {
+    while configs.len() < count {
+        // Longer than `until` waits: a busy machine makes a batch late.
+        let Ok(batch) = rx.recv_timeout(Duration::from_secs(10)) else {
+            break;
+        };
         for item in &batch.items {
             if let MountItem::Command {
                 id: ROOT_ID,
@@ -604,8 +777,7 @@ fn status_bars(rx: &Receiver<MountBatch>, count: usize) -> Vec<(StatusBarStyle, 
                 configs.push((c.style, c.hidden));
             }
         }
-        configs.len() >= count
-    });
+    }
     configs
 }
 
@@ -2658,11 +2830,20 @@ type Route = { name: string };
 const nav = createNavStack<Route>([{ name: "home" }]);
 const home = signal<"auto" | "dark">("dark");
 const open = signal(false);
-setTimeout(() => nav.push({ name: "detail" }), 30);
-setTimeout(() => home.set("auto"), 50);
-setTimeout(() => open.set(true), 70);
-setTimeout(() => open.set(false), 100);
-setTimeout(() => nav.pop(), 130);
+// Each step waits for the one before it: timers of their own come due
+// together on a busy machine and run in one turn.
+const steps = [
+  () => nav.push({ name: "detail" }),
+  () => home.set("auto"),
+  () => open.set(true),
+  () => open.set(false),
+  () => nav.pop(),
+];
+const next = () => {
+  steps.shift()?.();
+  if (steps.length) setTimeout(next, 30);
+};
+setTimeout(next, 30);
 
 mount(() => (
   <View style={{ flex: 1 }}>
@@ -2687,8 +2868,10 @@ const STATUS_BAR_DEFAULT: &str = r##"import { signal, mount, View } from "nsh";
 import { Dialog } from "nsh/base";
 
 const open = signal(false);
-setTimeout(() => open.set(true), 30);
-setTimeout(() => open.set(false), 60);
+setTimeout(() => {
+  open.set(true);
+  setTimeout(() => open.set(false), 30);
+}, 30);
 
 mount(() => (
   <View>
@@ -2910,6 +3093,52 @@ fn the_accent_color_is_the_shade_of_the_appearance_shown() {
     let (_engine, rx) = start_with(ACCENT, Environment::default(), None, None);
     let none = until(&rx, |b| shows(b, "accent null"));
     assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
+}
+
+const RUST_APPEARANCE: &str = r#"import { accentColor, colorScheme, mount, Text, View } from "nsh";
+import { ThemeToggle } from "test/ui";
+
+mount(() => (
+  <View>
+    <ThemeToggle />
+    <Text>{`js ${colorScheme()} ${accentColor()}`}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn rust_set_color_scheme_updates_js_color_scheme_and_accent() {
+    let accent = Environment {
+        color_scheme: nsh_core::platform::ColorScheme::Dark,
+        accent_color: Some(nsh_core::element::AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+        ..Environment::default()
+    };
+    let (engine, rx) = start_with(RUST_APPEARANCE, accent, None, None);
+    let first = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    let toggle = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("ThemeToggle button");
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_light = until(&rx, |b| shows(b, "js light #005FB8"));
+    assert!(
+        after_light.iter().any(|b| shows(b, "js light #005FB8")),
+        "{after_light:?}"
+    );
+    engine
+        .control()
+        .dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let after_dark = until(&rx, |b| shows(b, "js dark #60CDFF"));
+    assert!(
+        after_dark.iter().any(|b| shows(b, "js dark #60CDFF")),
+        "{after_dark:?}"
+    );
 }
 
 const FONT_SCALE: &str = r#"import { colorScheme, fontScale, mount, setFontScale, signal, Text, View } from "nsh";
@@ -3462,6 +3691,13 @@ const add = (entry) => log.set([...log(), entry]);
 const where = ({ bounds }) =>
   bounds === null ? "null" : `${bounds.origin.x},${bounds.origin.y} ${bounds.size.width}x${bounds.size.height}`;
 Tray.set({
+  menu: [{ label: "Loading" }],
+  onMenuOpen: (...args) => {
+    if (args.length !== 0) throw new Error("expected no arguments");
+    Tray.set(mail);
+  },
+});
+const mail = {
   tooltip: "Mail",
   menu: [{ label: "Open", onSelect: (...args) => add(`open ${args.length}`) }],
   onClick: (event) => {
@@ -3474,7 +3710,7 @@ Tray.set({
       });
     }
   },
-});
+};
 
 mount(() => <Window id="main"><Text>{log().join(" | ") || "none"}</Text></Window>);
 "#;
@@ -3545,9 +3781,22 @@ fn tray_clicks_report_the_icons_bounds() {
     );
 
     let set = trays(&wait("none"));
-    let [Some(first)] = &set[..] else {
+    let [Some(initial)] = &set[..] else {
         panic!("one tray: {set:?}");
     };
+    assert_ne!(initial.menu_open, 0);
+    // The popup continuation must see the tray installed by the hook,
+    // even when that is the only command and no view changed.
+    let (tx, ready) = std::sync::mpsc::channel();
+    assert!(control.prepare_tray_menu(initial.menu_open, move || tx.send(()).unwrap()));
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let updated = trays(&rx.try_iter().collect::<Vec<_>>());
+    let [Some(first)] = &updated[..] else {
+        panic!("updated tray before popup: {updated:?}");
+    };
+    assert_eq!(first.menu_open, 0);
     assert_ne!(first.click, 0);
     click(first.click, Some(frame));
     wait("1200,0 30x24");

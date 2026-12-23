@@ -69,6 +69,9 @@ net = ["nsh-core/loader", "nsh-engine/net"]
 # message naming the feature.
 webp = ["nsh-core/animation", "image/webp"]
 
+[build-dependencies]
+cc.workspace = true
+
 [dependencies]
 log.workspace = true
 
@@ -86,6 +89,8 @@ webview2-com = { workspace = true, optional = true }
 image = { workspace = true, features = ["gif"] }
 rustc-hash.workspace = true
 serde_json.workspace = true
+unicode-bidi.workspace = true
+unicode-properties.workspace = true
 url.workspace = true
 skrifa.workspace = true
 crossbeam-channel.workspace = true

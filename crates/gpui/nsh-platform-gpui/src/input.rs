@@ -1548,7 +1548,8 @@ pub(crate) fn key_now_raw(
             let (x, y) = input.last.get().unwrap_or((-1.0, -1.0));
             crate::scroll::key(surface, &event, x, y)
         }
-        || tab(surface, &event);
+        || tab(surface, &event)
+        || crate::chrome::kept_from_menu_bar(surface, &event);
     if handled && event.modifiers.alt {
         input.alt_combo.set(true);
     }
@@ -1993,9 +1994,21 @@ struct Hit {
 }
 
 /// The innermost view at `(x, y)` (root coordinates); hosted items are
-/// looked at only with `items`.
+/// looked at only with `items`. The root view's overlays shown past its
+/// edges ([`crate::beyond`]) come first: they are drawn over everything,
+/// and the root view's own bounds do not hold them.
 fn pick(root: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
-    pick_in(root, x, y, items)
+    let beyond = root.with_children(|children| {
+        children
+            .iter()
+            .rev()
+            .filter(|child| crate::beyond::shows_beyond(child))
+            .find_map(|child| {
+                let (cx, cy) = root.state().child_matrix(&child.state()).unproject(x, y)?;
+                pick_in(child, cx, cy, items)
+            })
+    });
+    beyond.or_else(|| pick_in(root, x, y, items))
 }
 
 fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {

@@ -673,6 +673,8 @@ final class ModalHost {
             setFocusableInTouchMode(true);
             setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
             if (Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false);
+            // Holds the focus as `NshView` does, out of screen readers' tree for the same reason.
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             touches = new TouchTracker(mounter, this);
             mounter.touchTrackers.add(touches);
             // The core places the root (`Box.place`) inside it.
@@ -702,10 +704,20 @@ final class ModalHost {
 
         @Override
         public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+            if (mounter.contextClick(this, e)) return true;
             android.view.MotionEvent t = mounter.keyboardTap(e);
             boolean tracking = touches.onTouch(t);
             boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.holdsGlass();
             if (t != e) t.recycle();
+            return handled;
+        }
+
+        /** As {@link NshView#dispatchGenericMotionEvent}. */
+        @Override
+        public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+            if (mounter.wheel(this, e)) return true;
+            boolean handled = super.dispatchGenericMotionEvent(e);
+            mounter.wheelDispatched(e, handled);
             return handled;
         }
 
@@ -810,7 +822,7 @@ final class ModalHost {
         private int keyboardHeight(WindowInsets insets) {
             if (insets == null) return 0;
             if (Build.VERSION.SDK_INT >= 30) {
-                return insets.getInsets(WindowInsets.Type.ime()).bottom;
+                return mounter.keyboardHeight(this, insets);
             }
             int bottom = insets.getSystemWindowInsetBottom();
             int navigation = navigationBarHeight();

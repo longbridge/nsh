@@ -39,14 +39,17 @@
   --sidebar: #0c0e13;
   --sidebar-accent: var(--raised);
 
-  /* The one accent (text, lines and small fills), and the light primary
-     button. The bright citrus fill is `--finish-accent-bg` in both themes. */
+  /* The brand's green (text and lines), and the main action
+     (`--finish-primary*`), the citrus fill. */
   --citrus: var(--nsh-gallery-brand);
   --on-citrus: var(--nsh-gallery-on-brand);
   --brand: var(--nsh-gallery-primary);
   --brand-hover: #ffffff;
-  --brand-contrast: var(--nsh-gallery-primary-foreground);
+  --brand-contrast: var(--nsh-gallery-on-brand);
   --brand-line: color-mix(in srgb, var(--foreground) 26%, transparent);
+
+  /* A segmented control's track. The page here is darker than the gallery's, so the track is a step lighter than it. */
+  --segment-track: #1c1f27;
 
   --data-1: color-mix(in srgb, var(--nsh-gallery-info) 65%, var(--background));
   --data-2: var(--nsh-gallery-info);
@@ -73,11 +76,11 @@
   --finish-hover-bg: var(--nsh-gallery-finish-hover-background-image);
   --finish-hover: var(--nsh-gallery-finish-hover-box-shadow);
   --finish-hover-border: var(--nsh-gallery-finish-hover-border-color);
-  --finish-primary-bg: var(--nsh-gallery-finish-light-background-image);
+  --finish-primary-bg: var(--nsh-gallery-finish-accent-background-image);
   /* The gallery's primary hover is the fill at 94% opacity: the page shows through a touch. */
-  --finish-primary-hover-bg: linear-gradient(rgb(255 255 255 / 10%), rgb(255 255 255 / 10%)), var(--nsh-gallery-finish-light-background-image);
-  --finish-primary: var(--nsh-gallery-finish-light-box-shadow);
-  --finish-primary-border: var(--nsh-gallery-finish-light-border-color);
+  --finish-primary-hover-bg: linear-gradient(rgb(255 255 255 / 10%), rgb(255 255 255 / 10%)), var(--nsh-gallery-finish-accent-background-image);
+  --finish-primary: var(--nsh-gallery-finish-accent-box-shadow);
+  --finish-primary-border: var(--nsh-gallery-finish-accent-border-color);
   --finish-accent-bg: var(--nsh-gallery-finish-accent-background-image);
   --finish-accent: var(--nsh-gallery-finish-accent-box-shadow);
 
@@ -88,7 +91,7 @@
      ink's blue, strings a quiet sea green, numbers amber, comments gray. */
   --code-bg: #0a0c10;
   --code-fg: #d3d7de;
-  --code-keyword: #c8f26d;
+  --code-keyword: #bcdc7c;
   --code-string: #93cdbf;
   --code-comment: #6b717c;
   --code-fn: #8fb2f5;
@@ -130,7 +133,6 @@
   --logo-bead-hi: #ffffff;
   --logo-bead-rim: #7c838c;
   --code-surface: rgb(0 0 0 / 14%);
-  --code-shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 8px 22px rgb(0 0 0 / 22%);
   --chip-bg: rgb(255 255 255 / 6.5%);
   --chip-edge: rgb(255 255 255 / 5%);
   /* Liquid glass, for floating and layered surfaces only: a translucent
@@ -147,7 +149,6 @@
   --callout-base: var(--card);
   --callout-edge: rgb(255 255 255 / 6%);
   --active-shadow: 0 1px 2px rgb(0 0 0 / 35%);
-  --callout-shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 8px 24px -12px rgb(0 0 0 / 45%);
 
   /* One family for headings, prose and controls: the banner's Figtree. CJK falls back to the system faces. */
   --font-display: "Figtree Variable", var(--font-sans);
@@ -217,23 +218,23 @@ html.light {
   --logo-top: #a7d834;
   --logo-body: #7cb015;
   --logo-low: #8cc01d;
-  /* The primary is the logo's green: its gradient on buttons, and as text the
-     same hue deepened until it reads on white (4.6:1). */
-  --citrus: #4a840a;
-  --doc-link: #4a840a;
+  /* The logo's green as text and lines: the same hue, deepened and a little
+     quieter so it reads on white (5.1:1). */
+  --citrus: #4b7a1a;
+  --doc-link: #4b7a1a;
   --doc-link-hover: #3b6c06;
-  --important: #4a840a;
+  --important: #4b7a1a;
+  --segment-track: var(--nsh-gallery-well);
 }
 /* Over the gallery theme's light tokens, which load after this file. */
 html.light:root {
-  /* The primary button takes the shared theme's light finish: the logo's green as one flat fill. */
+  /* The primary button takes the shared theme's citrus fill (`accent`). */
   --logo-edge: #3f6606;
   --logo-shine: #d4f178;
   --logo-bead-lo: #1b1e24;
   --logo-bead-hi: #565c66;
   --logo-bead-rim: #07080a;
   --code-surface: rgb(24 24 27 / 2.5%);
-  --code-shadow: 0 1px 2px rgb(16 20 30 / 5%), 0 6px 18px rgb(16 20 30 / 5%);
   --chip-bg: rgb(21 22 26 / 5.5%);
   --chip-edge: rgb(21 22 26 / 4%);
   --glass-fill: rgb(255 255 255 / 62%);
@@ -247,7 +248,6 @@ html.light:root {
   --callout-base: var(--background);
   --callout-edge: var(--highlight);
   --active-shadow: 0 1px 2px rgb(40 40 20 / 8%);
-  --callout-shadow: 0 0 0 transparent;
 
   color-scheme: light;
 }
@@ -282,6 +282,23 @@ h1, h2, h3 { font-family: var(--font-display); }
 
 html[lang^="zh"] body { letter-spacing: normal; }
 html[lang^="zh"] :is(h1, h2, h3, h4) { letter-spacing: -0.01em; }
+/* Chinese typesetting.
+   - A full-width mark fills a whole em, half of it blank, which in a large
+     title opens a hole after the comma. Titles set their marks at half width
+     (`halt`; Chrome's `text-spacing-trim` does not reach the fallback CJK font).
+   - Chinese breaks between any two characters, so a page title or a short
+     lead could split a word ("运/行"). They break only at the spaces around
+     Latin words and after punctuation (`keep-all`), and anywhere if a run is
+     wider than the line. Section headings in articles keep normal breaking:
+     a long one would leave a single word on its first line ("用 / SharedString").
+   - Paragraphs avoid a last line of one character ("文。"). */
+html[lang^="zh"] :is(h1, h2, h3, h4, h5, h6) { font-feature-settings: "halt"; }
+html[lang^="zh"] :is(h1, .page-head p, .page-head__lead) { word-break: keep-all; overflow-wrap: anywhere; }
+/* The style longhand: the `text-wrap` shorthand would also reset the wrap mode a
+   `nowrap` table header sets. */
+html[lang^="zh"] :is(p, li, dd, td, th, figcaption, blockquote) { text-wrap-style: pretty; }
+/* Set by `rehype-cjk-punctuation.js` on a mark touching inline code. */
+.cjk-halt { font-feature-settings: "halt"; }
 /* Joined scripts (Arabic) and Devanagari's headline break apart when tracked. */
 html:is([lang^="ar"], [lang^="hi"]) :is(body, h1, h2, h3, h4, .doc-content h2, .doc-content h3, .doc-header h1) { letter-spacing: normal; }
 
@@ -290,6 +307,8 @@ html:is([lang^="ar"], [lang^="hi"]) :is(body, h1, h2, h3, h4, .doc-content h2, .
    parts stay left to right. */
 html[dir="rtl"] :is(pre, .code-tabs, .demo, .phone, kbd) { direction: ltr; }
 html[dir="rtl"] code { direction: ltr; unicode-bidi: isolate; }
+/* Inline code that wraps keeps its edge and corners on each line. */
+code { -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1); }
 
 :is(table, kbd, time, .num) { font-variant-numeric: tabular-nums; }
@@ -364,9 +383,9 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   height: var(--nav-height);
   border-bottom: 1px solid var(--nav-line);
   background: var(--nav-bg);
-  box-shadow: inset 0 1px 0 var(--highlight), var(--nav-shadow);
+  /* The standard property alone: the build writes Safari's prefix (`cssTarget`
+     in astro.config.mjs). */
   backdrop-filter: blur(18px) saturate(1.4);
-  -webkit-backdrop-filter: blur(18px) saturate(1.4);
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .site-nav { background: var(--background); }
@@ -467,6 +486,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 .site-nav__actions { display: flex; align-items: center; gap: 0.25rem; margin-inline-start: auto; }
 
 .site-nav__burger { display: none; }
+.site-nav__social { display: none; }
+.site-nav__languages-icon { display: none; }
 .site-nav__burger-close { display: none; }
 .site-nav__burger[aria-expanded="true"] .site-nav__burger-open { display: none; }
 .site-nav__burger[aria-expanded="true"] .site-nav__burger-close { display: block; }
@@ -532,7 +553,9 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .site-nav__inner { width: calc(100% - 2rem); }
   .site-nav__links { left: -1rem; right: -1rem; padding-inline: 1rem; }
   .site-nav__actions { gap: 0; }
-  .site-nav__actions > a:is([aria-label="GitHub"], [aria-label="X"]) { display: none; }
+  .site-nav__actions > a:is([aria-label="GitHub"], [aria-label="X"], [aria-label="Discord"]) { display: none; }
+  .site-nav__social { display: flex; flex-wrap: wrap; gap: 0.1rem; margin-top: 0.4rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
+  .site-nav__social .site-nav__link { color: var(--muted-foreground); font-size: 0.875rem; }
 }
 
 /* The name goes before the actions stop fitting, with room for a longer
@@ -543,6 +566,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .site-nav__projects-menu { position: fixed; top: 3.5rem; left: 1rem; right: 1rem; width: auto; }
   .site-nav__projects-menu a span { white-space: normal; }
   .site-nav__brand > span { display: none; }
+  .site-nav__languages summary .site-nav__languages-icon { display: block; width: 1rem; height: 1rem; }
+  .site-nav__languages-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 
 @media (max-width: 380px) {
@@ -550,7 +575,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 }
 
 @media (max-width: 340px) {
-  .site-nav__versions { display: none; }
+  .site-nav__versions:not(.site-nav__languages) { display: none; }
 }
 
 /* ====================================================================
@@ -572,7 +597,6 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   color: var(--foreground);
   box-shadow: var(--glass-edge), var(--shadow-dialog);
   backdrop-filter: blur(24px) saturate(1.4);
-  -webkit-backdrop-filter: blur(24px) saturate(1.4);
 }
 #search-modal::backdrop { background: rgb(6 7 8 / 60%); backdrop-filter: blur(6px); }
 #search-ui { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
@@ -631,28 +655,27 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 .sidebar-group__title {
   margin: 0 0 0.5rem;
   padding: 0.3rem 0;
-  color: var(--faint);
-  font: 620 0.68rem/1 var(--font-mono);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+  color: var(--foreground);
+  font-size: 0.8125rem;
+  font-weight: 600;
 }
 
-.sidebar-group__items { margin: 0; padding: 0; list-style: none; }
+/* A gap between the rows, so the current one and the one under the pointer never touch. */
+.sidebar-group__items { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
 .sidebar-subgroup {
-  margin: 1.1rem 0 0.3rem;
+  margin: 1.75rem 0 0.4rem;
   color: var(--foreground);
-  font-size: 0.75rem;
-  font-weight: 620;
+  font-size: 0.8125rem;
+  font-weight: 600;
 }
 .sidebar-subgroup:first-child { margin-top: 0.25rem; }
 
 .sidebar-item {
   display: block;
-  margin-inline: -0.5rem;
-  padding: calc(0.3rem - 1px) calc(0.6rem - 1px);
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background-clip: padding-box;
+  /* The fill reaches past the text on both sides, so names and group titles share one edge. */
+  margin-inline: -0.6rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 7px;
   color: var(--muted-foreground);
   font-size: 0.8125rem;
   line-height: 1.5;
@@ -660,18 +683,12 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   transition: color 140ms ease, background 140ms ease;
 }
 .sidebar-item:hover { background-color: var(--nav-hover); color: var(--foreground); }
-/* The current page: the important callout's finish (a citrus hairline, a faint tint, a top highlight), so the
-   selection reads as a lit surface rather than a grey block. */
+/* The current page: one quiet fill, the nav's. */
 .sidebar-item.active,
 .sidebar-item.active:hover {
-  border: 1px solid color-mix(in srgb, var(--important) 25%, transparent);
-  background: linear-gradient(
-    color-mix(in srgb, var(--important) calc(var(--callout-tint) + 4%), var(--callout-base)),
-    color-mix(in srgb, var(--important) var(--callout-tint-end), var(--callout-base))
-  );
-  box-shadow: inset 0 1px 0 var(--callout-edge), var(--active-shadow);
+  background-color: var(--nav-active);
   color: var(--foreground);
-  font-weight: 600;
+  font-weight: 550;
 }
 
 .docs-sidebar__toggle { display: none; }
@@ -697,7 +714,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   scrollbar-width: none;
 }
 .toc::-webkit-scrollbar { display: none; }
-.toc__label { margin: 0 0 0.7rem; color: var(--faint); font: 620 0.68rem/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; }
+.toc__label { margin: 0 0 0.7rem; color: var(--foreground); font-size: 0.8125rem; font-weight: 600; line-height: 1.2; }
 .toc ul { margin: 0; padding: 0; border-inline-start: 1px solid var(--line); list-style: none; }
 .toc__item a {
   display: block;
@@ -734,7 +751,6 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
     border-bottom: 1px solid var(--line);
     background: color-mix(in srgb, var(--background) 88%, transparent);
     backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
   }
   .docs-sidebar[data-nav-ready] .docs-sidebar__toggle {
     display: flex;
@@ -751,7 +767,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .docs-sidebar__toggle svg { flex-shrink: 0; color: var(--muted-foreground); transition: transform 160ms ease; }
   .docs-sidebar[data-mobile-open="true"] .docs-sidebar__toggle svg { transform: rotate(180deg); }
   .docs-sidebar__toggle-label { display: flex; align-items: baseline; gap: 0.6rem; min-width: 0; }
-  .docs-sidebar__toggle-section { color: var(--muted-foreground); font: 620 0.68rem/1 var(--font-mono); letter-spacing: 0.1em; text-transform: uppercase; }
+  .docs-sidebar__toggle-section { color: var(--muted-foreground); font-size: 0.875rem; }
   .docs-sidebar__toggle-page { overflow: hidden; font-size: 0.875rem; font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
   .docs-sidebar[data-nav-ready]:not([data-mobile-open="true"]) nav { display: none; }
   .docs-sidebar[data-mobile-open="true"] nav {
@@ -784,14 +800,10 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 .doc-header { margin-bottom: 1.25rem; }
 .doc-header__kicker {
   margin: 0 0 0.75rem;
-  color: var(--citrus);
-  font: 600 0.68rem/1 var(--font-mono);
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+  line-height: 1.4;
 }
-html[lang^="zh"] .doc-header__kicker,
-html[lang^="zh"] .sidebar-group__title,
-html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
 .doc-header h1 {
   margin: 0;
   font-size: clamp(1.9rem, 3vw, 2.5rem);
@@ -890,16 +902,16 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
   :is(h2, h3, h4) code { font-size: 0.88em; }
 
   /* Code blocks: one card (hairline, the card's light gradient and top
-     highlight, a soft outer shadow), a header row naming the language with
+     highlight, no outer shadow: a page holds many of them), a header row naming the language with
      the copy button, a hairline, and the code on a faintly tinted surface. */
   pre {
     position: relative;
     overflow: hidden;
     border: 1px solid var(--border);
-    border-radius: 14px;
+    border-radius: var(--radius-card);
     background: var(--finish-card-bg) !important;
     background-color: var(--card) !important;
-    box-shadow: inset 0 1px 0 var(--highlight), var(--code-shadow);
+    box-shadow: inset 0 1px 0 var(--highlight);
     font-size: 0.875rem;
   }
   pre::before {
@@ -942,7 +954,7 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
     place-items: center;
     width: 1.75rem;
     height: 1.75rem;
-    border-radius: 10px;
+    border-radius: 6px;
     background: transparent;
     color: var(--muted-foreground);
     cursor: pointer;
@@ -963,28 +975,27 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
     margin-block: 1rem;
     overflow: hidden;
     border: 1px solid var(--border);
-    border-radius: 14px;
+    border-radius: var(--radius-card);
     background: var(--finish-card-bg);
     background-color: var(--card);
-    box-shadow: inset 0 1px 0 var(--highlight), var(--code-shadow);
+    box-shadow: inset 0 1px 0 var(--highlight);
   }
   .code-tabs__head {
     display: flex;
     align-items: center;
-    min-height: 2.5rem;
-    /* One gap on every side, so the tabs' corners nest in the card's
-       (14px), and the tabs' in theirs: 14 - 6 = 8, 8 - 3 = 5. */
-    padding: 6px 2.6rem 6px 6px;
+    /* One gap on every side, so the corners nest: the card's 10px, the
+       track's 6px, the thumb's 4px. */
+    padding: 4px 2.6rem 4px 4px;
     border-bottom: 1px solid var(--divider);
     overflow-x: auto;
     scrollbar-width: none;
   }
-  .code-tabs__list { flex: none; border-radius: 8px; }
+  .code-tabs__list { flex: none; }
   .code-tabs__tab { white-space: nowrap; }
   /* Named tabs (`tab="…"`) differ in length: each takes its label's width
      instead of an equal share, which would clip the longer ones. */
   .code-tabs__tab[data-tab^="tab:"] { flex: none; }
-  .code-tabs .doc-code-copy { top: 6px; right: 6px; border-radius: 8px; }
+  .code-tabs .doc-code-copy { top: 4px; right: 4px; }
   .code-tabs__panel:focus-visible { outline-offset: -2px; }
   .code-tabs__panel[hidden] { display: none; }
   .code-tabs pre {
@@ -1007,11 +1018,10 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
     max-width: 100%;
     overflow-x: auto;
     border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: var(--radius-card);
     border-collapse: separate;
     border-spacing: 0;
     background: var(--card);
-    box-shadow: var(--code-shadow);
     font-size: 0.875rem;
   }
   thead tr { background: color-mix(in srgb, var(--foreground) 3.5%, var(--card)); }
@@ -1063,7 +1073,6 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
     border: 1px solid var(--border);
     border-radius: var(--radius-card);
     background: var(--finish-card-bg);
-    box-shadow: var(--finish-flat);
   }
   summary {
     display: flex;
@@ -1107,7 +1116,7 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
       color-mix(in srgb, var(--callout) var(--callout-tint), var(--callout-base)),
       color-mix(in srgb, var(--callout) var(--callout-tint-end), var(--callout-base))
     );
-    box-shadow: inset 0 1px 0 var(--callout-edge), var(--callout-shadow);
+    box-shadow: inset 0 1px 0 var(--callout-edge);
     color: var(--foreground);
   }
   .callout > * { margin-block: 0.45rem; }
@@ -1162,9 +1171,8 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
   gap: 0.3rem;
   padding: 0.9rem 1.1rem;
   border: 1px solid var(--border);
-  border-radius: var(--radius-surface);
+  border-radius: var(--radius-card);
   background: var(--finish-card-bg);
-  box-shadow: var(--finish-flat);
   color: var(--foreground);
   text-decoration: none;
   transition: border-color 150ms ease;
@@ -1287,9 +1295,8 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
 .demo {
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: var(--radius-surface);
+  border-radius: var(--radius-card);
   background: var(--card) var(--finish-card-bg);
-  box-shadow: var(--finish-card);
 }
 
 .doc-content .demo { margin-block: 1.5rem 2rem; }
@@ -1299,7 +1306,7 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
   align-items: center;
   gap: 0.75rem;
   min-height: 2.75rem;
-  padding: 0.4rem 0.5rem 0.4rem 0.75rem;
+  padding: 0.4rem 0.5rem;
   border-bottom: 1px solid var(--divider);
   background: transparent;
   font-size: 0.8rem;
@@ -1307,9 +1314,8 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
 
 .demo__label {
   color: var(--muted-foreground);
-  font: 600 0.66rem/1 var(--font-mono);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+  font-size: 0.75rem;
+  font-weight: 500;
 }
 
 .demo__file { color: var(--muted-foreground); font: 0.75rem/1 var(--font-mono); }
@@ -1361,25 +1367,30 @@ html[lang^="zh"] .toc__label { letter-spacing: 0.05em; }
 
 .site-footer {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 2rem 4rem;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 2fr);
+  gap: 3rem 4rem;
   width: min(100% - 3rem, var(--layout-max-width));
   margin: 0 auto;
-  padding: 2.5rem 0 3rem;
+  padding: 4rem 0 2.5rem;
   border-top: 1px solid var(--line);
   color: var(--muted-foreground);
   font-size: 0.8rem;
 }
 .site-footer__name { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--foreground) !important; font-size: 0.875rem; font-weight: 640; letter-spacing: -0.02em; text-decoration: none; }
 .site-footer__logo { width: 1.25rem; height: 1.25rem; }
-.site-footer__brand p { max-width: 32rem; margin: 0.5rem 0 0; line-height: 1.6; }
-.site-footer nav { display: flex; flex-wrap: wrap; justify-content: flex-end; align-content: start; gap: 0.5rem 1.25rem; }
+.site-footer__brand p { margin: 0.6rem 0 0; font-size: 0.875rem; line-height: 1.6; }
+.site-footer nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2rem; }
+.site-footer__group p { margin: 0 0 0.75rem; color: var(--foreground); font-size: 0.8125rem; font-weight: 600; }
+.site-footer__group ul { display: grid; gap: 0.55rem; margin: 0; padding: 0; list-style: none; font-size: 0.8125rem; }
+.site-footer__legal { display: flex; flex-wrap: wrap; grid-column: 1 / -1; justify-content: space-between; gap: 0.35rem 2rem; padding-top: 1.5rem; border-top: 1px solid var(--line); font-size: 0.8125rem; line-height: 1.6; }
+.site-footer__legal p { margin: 0; }
+.site-footer__legal a { text-decoration: underline; text-decoration-color: var(--brand-line); text-underline-offset: 3px; }
 .site-footer a { color: var(--muted-foreground); text-decoration: none; }
 .site-footer a:hover { color: var(--foreground); }
 
 @media (max-width: 640px) {
-  .site-footer { grid-template-columns: minmax(0, 1fr); width: calc(100% - 2rem); }
-  .site-footer nav { justify-content: flex-start; }
+  .site-footer { grid-template-columns: minmax(0, 1fr); width: calc(100% - 2rem); padding-top: 3rem; }
+  .site-footer nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1419,7 +1430,8 @@ html.light .page-head::before { background-image: radial-gradient(circle, rgb(52
 .page-head__lead { max-width: 40rem; color: var(--muted-foreground); font-size: 1.05rem; line-height: 1.6; }
 html[lang^="zh"] .page-head h1 { letter-spacing: 0; line-height: 1.2; }
 @media (max-width: 900px) {
-  .page-head::before { right: 0; width: 100%; }
+  /* The copy takes the width: the field stays in the corner above it. */
+  .page-head::before { right: 0; width: 100%; mask-image: radial-gradient(60% 9rem at 100% 0, black, transparent); }
 }
 
 /* Figures line up across rows and stay put when a value changes. */

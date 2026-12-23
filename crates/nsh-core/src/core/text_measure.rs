@@ -1119,6 +1119,7 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
         inset
     };
     let image = matches!(cx, Some(LeafContext::Image(_)));
+    let input_leaf = matches!(&cx, Some(LeafContext::Text(cx)) if cx.field.is_some());
     let bounded_text = matches!(
         &cx,
         Some(LeafContext::Text(cx))
@@ -1143,6 +1144,20 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
                 .width
                 .maybe_resolve(input.parent_size.width, |_, _| 0.0)
                 .is_some());
+    // Inputs clip and scroll their text inside their box (their scrollable
+    // overflow is cleared below). When an input's positive height is already
+    // assigned in `PerformLayout`, Taffy's final size and margin-collapsing
+    // flags do not read the measured text height, so restore `known.height`
+    // to avoid shaping the value solely for discarded overflow.
+    let assigned_height = input_leaf
+        && input.run_mode == taffy::RunMode::PerformLayout
+        && (input.known_dimensions.height.is_some_and(|h| h > 0.0)
+            || (input.sizing_mode == taffy::SizingMode::InherentSize
+                && style
+                    .size
+                    .height
+                    .maybe_resolve(input.parent_size.height, |_, _| 0.0)
+                    .is_some_and(|h| h > 0.0)));
     // An image with a natural size keeps its aspect ratio within its
     // minimum and maximum sizes, as CSS's replaced elements do: a 60 × 30
     // image with a 40 point maximum width is 40 × 20, not 40 × 30. Taffy
@@ -1195,7 +1210,14 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
                         .then(|| available.width.into_option())
                         .flatten()
                 }),
-                height: known.height.map(|h| (h - inset.height).max(0.0)),
+                height: known
+                    .height
+                    .map(|h| (h - inset.height).max(0.0))
+                    .or_else(|| {
+                        assigned_height
+                            .then(|| available.height.into_option())
+                            .flatten()
+                    }),
             };
             if let Some(LeafContext::Image(Some(natural))) = cx {
                 return image_size(*natural, known.width, known.height, &image_limits);
@@ -1207,14 +1229,14 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
             measure_content(engine, cache, cx, known, available, max)
         },
     );
-    // Images and wrapping text without inline views are drawn inside their
-    // box (only `no_wrap` text and inline views paint past it), so neither
+    // Images, inputs, and wrapping text without inline views are drawn inside
+    // their box (only `no_wrap` text and inline views paint past it), so none
     // adds scrollable overflow beyond its own border box. Taffy propagates a
     // leaf's border box independently and offsets `scrollable_overflow_rect`
     // by `border`, so clearing it to `ZERO` avoids phantom overflow from
     // `RunMode::PerformLayout` (including bordered fixed-height / `maxHeight`
-    // text and scaled images).
-    if image || bounded_text {
+    // text, inputs, and scaled images).
+    if image || bounded_text || input_leaf {
         output.scrollable_overflow_rect = taffy::ScrollableOverflow::ZERO;
     }
     output
@@ -1262,14 +1284,15 @@ pub(super) fn measure_content<M: TextEngine>(
                 _ => max_width,
             };
             let width = known.width.or(field_width.and(max_width));
-            // A single-line input uses the field sample's width. When its font
-            // determines the line height too, shaping the edited value would
-            // change neither dimension.
+            // An input uses the field sample's width. When its height is
+            // already known, or its single-line height depends only on its
+            // text style, shaping the edited value would change neither
+            // dimension.
             let measured = match field {
                 Some(sample)
                     if width.is_some()
-                        && cx.text.max_lines == 1
-                        && engine.uniform_input_line_height() =>
+                        && (known.height.is_some()
+                            || (cx.text.max_lines == 1 && engine.uniform_input_line_height())) =>
                 {
                     sample
                 }

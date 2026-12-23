@@ -204,6 +204,19 @@ impl<M: TextEngine> Core<M> {
             if let Some(size) = content {
                 self.set_scroll_content(key, size);
             }
+            // And its behavior, before any zoom it is made for: the
+            // platforms make it zoomable from its zoom limits and drop a
+            // zoom to a view that does not zoom. Marked, it would go out
+            // with the next round's flush, after this round's commands.
+            if flags & dirty::SCROLL_BEHAVIOR != 0
+                && let Some(scroll) = &self.nodes[key as usize].scroll
+            {
+                self.mount.push(MountItem::ScrollBehavior {
+                    id,
+                    behavior: Box::new(scroll.behavior.clone()),
+                });
+                flags &= !dirty::SCROLL_BEHAVIOR;
+            }
             if kind == Kind::Canvas
                 && self.nodes[key as usize]
                     .rare()
@@ -437,14 +450,9 @@ impl<M: TextEngine> Core<M> {
     /// Sets GPU view `key`'s renderer: sent with its `Create`, or now when
     /// it is made already, with every prop again (a new renderer starts
     /// from none).
-    pub(super) fn set_gpu_source(
-        &mut self,
-        key: Key,
-        id: NodeId,
-        source: Option<crate::gpu::GpuSource>,
-    ) {
+    pub(super) fn set_gpu_source(&mut self, key: Key, source: Option<crate::gpu::GpuSource>) {
         let node = &mut self.nodes[key as usize];
-        let created = node.created;
+        let (id, created) = (node.id, node.created);
         let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut()) else {
             return;
         };
@@ -861,6 +869,47 @@ impl<M: TextEngine> Core<M> {
         // Keep the allocation (unless flushing queued more).
         if self.queue.is_empty() {
             self.queue = queue;
+        }
+    }
+
+    /// Queues input `key` for an `onContentSizeChange` check in this commit
+    /// when layout was skipped.
+    pub(super) fn queue_input_content_size(&mut self, key: Key) {
+        let node = &self.nodes[key as usize];
+        if node.events.contains(EventKind::ContentSizeChange) {
+            let id = node.id;
+            if !self.input_content_changed.contains(&id) {
+                self.input_content_changed.push(id);
+            }
+        }
+    }
+
+    /// Reports `onContentSizeChange` for inputs whose text or composition
+    /// changed without triggering a relayout.
+    pub(super) fn flush_input_content_sizes(&mut self) {
+        if self.input_content_changed.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.input_content_changed);
+        for &id in &pending {
+            let Ok(key) = self.key(id) else {
+                continue;
+            };
+            let node = &self.nodes[key as usize];
+            if !node.created
+                || !node.events.contains(EventKind::ContentSizeChange)
+                || self.displays_none(key)
+            {
+                continue;
+            }
+            let Some(content) = node.input.as_ref().and_then(|i| i.content) else {
+                continue;
+            };
+            self.report_content_size(key, content.size.width.0);
+        }
+        pending.clear();
+        if self.input_content_changed.is_empty() {
+            self.input_content_changed = pending;
         }
     }
 

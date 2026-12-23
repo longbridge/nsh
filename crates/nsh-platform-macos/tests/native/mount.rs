@@ -341,6 +341,15 @@ struct Shown {
 
 impl Shown {
     fn new(mtm: MainThreadMarker, fps: bool) -> Shown {
+        let shown = Self::hidden(mtm);
+        shown.window.orderFrontRegardless();
+        if fps {
+            shown.app.set_fps_monitor(true);
+        }
+        shown
+    }
+
+    fn hidden(mtm: MainThreadMarker) -> Shown {
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 600.0));
         // SAFETY: a plain titled window, created on the main thread.
         let window = unsafe {
@@ -362,10 +371,6 @@ impl Shown {
             },
         );
         window.setContentView(Some(&app.view()));
-        window.orderFrontRegardless();
-        if fps {
-            app.set_fps_monitor(true);
-        }
         Shown { window, app }
     }
 
@@ -380,6 +385,83 @@ impl Drop for Shown {
         self.app.stop();
         self.window.close();
     }
+}
+
+#[component]
+fn NativeLayoutRoot() -> impl IntoElement {
+    view().test_id("parent").size_full().child(
+        nsh_core::element::native(COMPONENT)
+            .test_id("holder")
+            .size_full(),
+    )
+}
+
+/// A glass sibling brings Auto Layout into a window. A native component
+/// and its child must keep following the frame NSH gives the holder (#7199).
+pub(super) fn native_layout() {
+    use nsh_platform_macos::{
+        objc2::{msg_send, runtime::AnyClass},
+        objc2_app_kit::NSAutoresizingMaskOptions,
+    };
+
+    let mtm = MainThreadMarker::new().expect("the main thread");
+    let _app = NSApplication::sharedApplication(mtm);
+    let shown = Shown::hidden(mtm);
+    shown.app.register_component(
+        COMPONENT,
+        Rc::new(|_context: ComponentContext| -> Box<dyn NativeComponent> {
+            Box::new(TestBox::new())
+        }),
+    );
+    shown.app.load(Root::of::<NativeLayoutRoot>().into());
+    let root = shown.view();
+    let initial = root.bounds().size;
+    until("native mount", Duration::from_secs(5), || {
+        find(&root, "box").is_some_and(|v| v.frame().size == initial)
+    });
+    let hosted = find(&root, "box").unwrap();
+    let holder = find(&root, "holder").unwrap();
+    let mask =
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+    hosted.setAutoresizingMask(mask);
+    let inner = NSView::initWithFrame(NSView::alloc(mtm), hosted.bounds());
+    inner.setAutoresizingMask(mask);
+    hosted.addSubview(&inner);
+    let check = |size| {
+        shown.window.layoutIfNeeded();
+        assert_eq!(holder.frame().size, size);
+        assert_eq!(hosted.frame().size, size);
+        assert_eq!(inner.frame().size, size);
+    };
+    check(initial);
+
+    let glass = AnyClass::get(c"NSGlassEffectView").map(|class| {
+        // SAFETY: NSGlassEffectView is an NSView subclass, made on the main thread.
+        let glass: Retained<NSView> = unsafe { msg_send![class, new] };
+        glass.setFrame(NSRect::new(
+            NSPoint::new(10.0, 10.0),
+            NSSize::new(80.0, 30.0),
+        ));
+        root.addSubview(&glass);
+        glass
+    });
+    check(initial);
+    let resized = NSSize::new(320.0, 480.0);
+    shown.window.setContentSize(resized);
+    until("native resize", Duration::from_secs(5), || {
+        holder.frame().size == resized
+    });
+    check(resized);
+    if let Some(glass) = glass {
+        glass.removeFromSuperview();
+        check(resized);
+    }
+    assert!(holder.translatesAutoresizingMaskIntoConstraints());
+    assert!(
+        !find(&root, "parent")
+            .unwrap()
+            .translatesAutoresizingMaskIntoConstraints()
+    );
 }
 
 /// The view holding the rows of `parent`.

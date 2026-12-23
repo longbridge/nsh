@@ -813,7 +813,7 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .zip(&state.children)
             .take_while(|(element, previous)| {
-                matches!(element, RegionElement::Kept(key) if previous.key.as_ref() == Some(key))
+                matches!(element, RegionElement::Kept { key, .. } if previous.key.as_ref() == Some(key))
             })
             .count();
         let mut children = state.children;
@@ -828,7 +828,7 @@ impl<M: TextEngine> Core<M> {
                 .filter(RegionElement::applies)
                 .map(|element| match element {
                     RegionElement::Made { owner, element } => NewChild::Made(Some(owner), *element),
-                    RegionElement::Kept(key) => NewChild::Kept(key),
+                    RegionElement::Kept { key, .. } => NewChild::Kept(key),
                 })
                 .collect();
             // A `when` (or a `catch_error`) flipping, while a shared
@@ -882,7 +882,8 @@ impl<M: TextEngine> Core<M> {
         // regions, the JS children, what fills a slot.
         self.set_region_anchors(&out, &inst, state.anchor);
         if let Some(at) = placeholder {
-            inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, state.anchor));
+            let at_place = place(self.anchor_after(&out[at + 1..], &inst, state.anchor));
+            self.place_children(&mut out, at, &mut inst, at_place);
         }
         self.place_filled(&mut out, &mut inst, state.anchor, place);
         // In place: from the last, each before the next, from the anchor.
@@ -1142,7 +1143,8 @@ impl<M: TextEngine> Core<M> {
             };
             self.set_region_anchors(&out, &inst, tail_anchor);
             if let Some(at) = placeholder_at {
-                inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
+                let at_place = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
+                self.place_children(&mut out, at, &mut inst, at_place);
             }
             self.place_filled(&mut out, &mut inst, tail_anchor, place);
             let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
@@ -1378,7 +1380,8 @@ pub(super) fn region_placeholder(region: u32) -> Expanded {
 /// nothing and release them all, and the later run would make every node
 /// again (a scroll view in a `dynamic` read twice in one turn went back to
 /// its start, #6188). One that still holds something applicable (an
-/// `each` row made then and kept by the later run) is applied as before.
+/// `each` row made then and kept by the later run) is applied as before;
+/// rows it made or kept that a later run dropped are not.
 fn superseded_region_patches(patches: &[Patch]) -> rustc_hash::FxHashSet<usize> {
     let mut later = rustc_hash::FxHashSet::default();
     let mut skip = rustc_hash::FxHashSet::default();
@@ -1391,9 +1394,7 @@ fn superseded_region_patches(patches: &[Patch]) -> rustc_hash::FxHashSet<usize> 
         };
         if !later.insert(*region)
             && !elements.is_empty()
-            && elements
-                .iter()
-                .all(|element| matches!(element, RegionElement::Made { .. }) && !element.applies())
+            && elements.iter().all(|element| !element.applies())
         {
             skip.insert(i);
         }

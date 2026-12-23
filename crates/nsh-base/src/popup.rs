@@ -924,15 +924,14 @@ fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
 }
 
 /// A dropdown while it is open (`Select`'s and `Combobox`'s list,
-/// `DatePicker`'s calendar): a popup anchored to the trigger `anchor` names,
-/// at least `width` wide (the trigger's, once it is laid out), expanding to
-/// fit its content and never past the room on its side (unless the app's
-/// popup style overrides its width constraints); or a sheet at the bottom
-/// over a backdrop, as the frame's `presentation` has it
-/// ([`dropdown_is_sheet`]). It holds what `content` makes (`true` in a
-/// sheet). The popup comes in and goes with the app's transitions between
-/// its look and its states' looks ([`PopupPresence`]), the sheet with its
-/// motion.
+/// `DatePicker`'s calendar): a popup anchored to the trigger `anchor`
+/// names, at least `width` wide (the trigger's, once it is laid out) and as
+/// wide as its content needs up to the room on its side, unless the app's
+/// popup style sets its width; or a sheet at the bottom over a backdrop, as
+/// the frame's `presentation` has it ([`dropdown_is_sheet`]). It holds what
+/// `content` makes (`true` in a sheet). The popup comes in and goes with
+/// the app's transitions between its look and its states' looks
+/// ([`PopupPresence`]), the sheet with its motion.
 ///
 /// A change of presentation applies at its next opening: while it is open
 /// or on its way out it stays as it is, so its lifecycle (`open` once it
@@ -1007,6 +1006,7 @@ fn presented(
 ) -> AnyElement {
     let open = presence.open.clone();
     let motion = SheetMotion::new(move || sheet && open(), || Placement::Bottom);
+    let is_open = presence.open.clone();
     // The popup waits for the trigger's first layout: open at first
     // (`defaultOpen`), it would be made before the trigger is (a slot is
     // filled after the first render) and placed against nothing.
@@ -1086,6 +1086,7 @@ fn presented(
         };
         if sheet {
             let dismiss = presence.dismiss.clone();
+            let is_open = is_open.clone();
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&motion.fade)
@@ -1108,6 +1109,9 @@ fn presented(
                 .bind_translate_y(&motion.y)
                 .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
                 .on_cancel(cancel)
+                // On its way out, Escape and back go to what is under it,
+                // as with a popup's (`PopupPresence::part`).
+                .closing(move || !is_open())
                 .children(content);
             return vec![backdrop.into_element(), panel.into_element()];
         }
@@ -1124,46 +1128,47 @@ fn presented(
         } else {
             Points::ZERO
         };
+        // The room on its side; until the core says where it went, the
+        // window's size.
         let room_w = move || room.get().map_or_else(|| window().width, |r| r.width);
         let room_h = move || room.get().map_or_else(|| window().height, |r| r.height);
         let least = move || {
             let width = width.get().unwrap_or_default();
-            let base = if width > ring {
+            let width = if width > ring {
                 width - ring
             } else {
                 Points::ZERO
             };
-            base.min(room_w())
+            // A minimum wins over a maximum.
+            width.min(room_w())
         };
+        // At least as wide as the trigger, and as wide as its content up to
+        // the room. Set before the part takes the app's style, which then
+        // wins (#7287).
+        let sized = overlay()
+            .min_w(move || Length::from(least()))
+            .max_w(move || Length::from(room_w()));
         let popup = popup
-            .part(
-                overlay()
-                    // The trigger itself: in a TSX app the app's element, whose
-                    // box is what shows (not the slot's view, which a column
-                    // stretches).
-                    .anchor(&anchor)
-                    .placement(frame.placement)
-                    .align(frame.align)
-                    .offset(frame.offset)
-                    .margin(frame.margin)
-                    // At least as wide as the trigger, expanding to fit its
-                    // content (bounded by the room on its side), unless the
-                    // app's popup class or style overrides the width
-                    // constraints.
-                    .min_w(move || Length::from(least()))
-                    // A view inside over the trigger (a select's selected
-                    // item); on a side of it while there is none.
-                    .when_some(cover, |p, cover| {
-                        p.cover(&cover.view, move || cover.on.get() && cover.shown.get())
-                    })
-                    // Never past the room on its side: its rows scroll or clip.
-                    // Until the core says where it went, the window bounds it,
-                    // so the first layout already gives the rows a viewport to
-                    // virtualize against (unbounded, a list of thousands would
-                    // make every row).
-                    .max_w(move || Length::from(room_w()))
-                    .max_h(move || Length::from(room_h())),
-            )
+            .part(sized)
+            // The trigger itself: in a TSX app the app's element, whose
+            // box is what shows (not the slot's view, which a column
+            // stretches).
+            .anchor(&anchor)
+            .placement(frame.placement)
+            .align(frame.align)
+            .offset(frame.offset)
+            .margin(frame.margin)
+            // A view inside over the trigger (a select's selected item);
+            // on a side of it while there is none.
+            .when_some(cover, |p, cover| {
+                p.cover(&cover.view, move || cover.on.get() && cover.shown.get())
+            })
+            // Never past the room on its side: its rows scroll. Until
+            // the core says where it went, the window bounds it, so the
+            // first layout already gives the rows a viewport to
+            // virtualize against (unbounded, a list of thousands would
+            // make every row).
+            .max_h(move || Length::from(room_h()))
             .on_position(move |p: &OverlayPosition| {
                 room.set(Some(p.available));
                 if let Some(placed) = &placed {

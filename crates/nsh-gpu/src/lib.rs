@@ -149,6 +149,7 @@ impl GpuWaker {
 pub struct GpuContext<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
+    origin: Option<(&'a wgpu::Adapter, &'a wgpu::Instance)>,
     waker: GpuWaker,
 }
 
@@ -159,8 +160,16 @@ impl<'a> GpuContext<'a> {
         Self {
             device,
             queue,
+            origin: None,
             waker: GpuWaker::noop(),
         }
+    }
+
+    /// Attaches the adapter and instance that supplied this device (runtime internal).
+    #[doc(hidden)]
+    pub fn with_origin(mut self, adapter: &'a wgpu::Adapter, instance: &'a wgpu::Instance) -> Self {
+        self.origin = Some((adapter, instance));
+        self
     }
 
     /// Attaches a [`GpuWaker`] that wakes this view's frame clock on demand
@@ -179,6 +188,18 @@ impl<'a> GpuContext<'a> {
     /// The device's queue.
     pub fn queue(&self) -> &wgpu::Queue {
         self.queue
+    }
+
+    /// The adapter that created [`Self::device`], or `None` if the runtime
+    /// did not supply it (as with [`Self::new`] alone).
+    pub fn adapter(&self) -> Option<&wgpu::Adapter> {
+        self.origin.map(|(adapter, _)| adapter)
+    }
+
+    /// The instance that supplied [`Self::adapter`], or `None` if the runtime
+    /// did not supply it (as with [`Self::new`] alone).
+    pub fn instance(&self) -> Option<&wgpu::Instance> {
+        self.origin.map(|(_, instance)| instance)
     }
 
     /// A cloneable handle that schedules a frame for this view from any thread.

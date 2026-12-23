@@ -32,6 +32,11 @@ on:
       - "crates/nsh-platform-linux/**"
       - "crates/nsh-testing/**"
       - "crates/nsh-base/**"
+      - "crates/nsh-extra/**"
+      - "crates/nsh-platform-android/**"
+      - "crates/nsh-platform-apple/**"
+      - "crates/nsh-platform-ios/**"
+      - "crates/nsh-platform-macos/**"
       - "crates/xtask/**"
       - "examples/counter/**"
       - "examples/gallery/**"
@@ -227,6 +232,9 @@ jobs:
           # A press on a text view under a view with `can-focus` off focuses
           # it (the storage test's note is typed into this way).
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib input::tests::a_press_focuses -- --nocapture
+          # Two global Alt+Right shortcuts run in order, not round robin as
+          # mnemonics (#7329).
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib keymap::tests::alt_shortcuts -- --nocapture
 
       # The apps with Rust crates build a host of their own from the
       # workspace the steps above built, so they stay in this job.

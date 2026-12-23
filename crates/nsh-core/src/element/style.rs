@@ -3186,6 +3186,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Draws the background (color and gradients) only inside the glyphs of
+    /// its text (`backgroundClip: "text"`); with a transparent text color,
+    /// `.bg_linear(..)` becomes the text's gradient.
+    fn bg_clip_text(mut self) -> Self {
+        self.style()
+            .value(StyleKey::BackgroundClip, PropertyValue::Bool(true));
+        self
+    }
+
     /// How it blends with what is behind it.
     fn mix_blend_mode(mut self, mode: BlendMode) -> Self {
         self.style()
@@ -3501,14 +3510,14 @@ pub trait Styled: Sized {
         })
     }
 
-    /// Slants vertical edges by `angle` (iOS; Android has no skew).
+    /// Slants vertical edges by `angle` (on Android, from Android 10).
     fn skew_x(self, angle: impl IntoReactive<Radians>) -> Self {
         transform_with(self, angle, |a: Radians| {
             (TransformKind::SkewX, a.to_degrees())
         })
     }
 
-    /// Slants horizontal edges by `angle` (iOS).
+    /// Slants horizontal edges by `angle` (on Android, from Android 10).
     fn skew_y(self, angle: impl IntoReactive<Radians>) -> Self {
         transform_with(self, angle, |a: Radians| {
             (TransformKind::SkewY, a.to_degrees())

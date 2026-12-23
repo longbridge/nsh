@@ -3200,6 +3200,74 @@ test("Return a shortcut takes does not submit the field as well", () => {
   assert.deepEqual(sent.find(([name]) => name === "onSubmitEditing")[1], { text: "/rev", count: 4 });
 });
 
+test("a letter a binding of typed characters takes in a field is not the field's key press", () => {
+  const { player, sent } = fakePlayer();
+  player.wasm.nsh_key = () => -1;
+  // A binding that fires in text (a menu the pointer opened over the
+  // field, binding 4) takes letters while `open` says so.
+  let open = true;
+  const asked = [];
+  const text = (ptr, len) => new TextDecoder().decode(new Uint8Array(player.wasm.memory.buffer, ptr, len));
+  player.wasm.nsh_key_takes_typed = () => 1;
+  player.wasm.nsh_key_typed = (ptr, len, _mods, focus) => {
+    asked.push({ text: text(ptr, len), focus });
+    return open ? 4 : -1;
+  };
+  const fired = [];
+  player.call = (f) => f({ ...player.wasm, nsh_key_typed_command: (id, ptr, len) => fired.push([id, text(ptr, len)]) });
+  player.modifiersChanged = () => {};
+  player.selectionKey = () => false;
+  player.scrollKey = () => false;
+  player.back = () => false;
+  player.keyFocusView = () => null;
+  const body = { closest: () => null };
+  const listeners = {};
+  const field = {
+    tagName: "INPUT",
+    value: "ab",
+    _count: 2,
+    classList: { contains: () => true },
+    closest: (selector) => (selector.includes(".nsh-field") ? field : null),
+    addEventListener: (type, listener) => (listeners[type] = listener),
+  };
+  const root = { children: [], contains: (el) => el === field };
+  player.root = root;
+  player.wireInput({ _id: 9, _events: new Set(["onKeyPress"]), _config: {} }, field);
+  globalThis.document = { activeElement: field, body };
+  Player.active = player;
+  const press = (key) => {
+    const e = {
+      key,
+      code: "KeyS",
+      defaultPrevented: false,
+      composedPath: () => [field, root, body],
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    listeners.keydown(e);
+    player.keyDown(e);
+    return e.defaultPrevented;
+  };
+  const keyPresses = () => sent.filter(([name]) => name === "onKeyPress").length;
+  try {
+    // Taken: the binding's alone, matched once, while the field edits.
+    assert.equal(press("s"), true);
+    assert.deepEqual(fired, [[4, "s"]]);
+    assert.deepEqual(asked, [{ text: "s", focus: 1 }]);
+    assert.equal(keyPresses(), 0);
+    // Not taken: the field types it and reports its key press.
+    open = false;
+    assert.equal(press("t"), false);
+    assert.deepEqual(fired, [[4, "s"]]);
+    assert.equal(keyPresses(), 1);
+  } finally {
+    delete globalThis.document;
+    Player.active = null;
+  }
+});
+
 test("a submit that rebinds Return does not fire the new binding on the same key", () => {
   const { player, sent } = fakePlayer();
   // The app binds Return outside text fields (binding 7) until the field
@@ -5574,6 +5642,70 @@ test("a picture taken again reads the styles of what changed only", () => {
   }
 });
 
+test("paintTree draws CSS outlines and non-uniform per-side borders", () => {
+  const { player } = fakePlayer();
+  const node = (name, rect) => ({
+    name,
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => rect,
+  });
+  const outlined = node("outlined", { left: 10, top: 20, width: 100, height: 40 });
+  const chevron = node("chevron", { left: 200, top: 30, width: 8, height: 8 });
+  const host = { children: [outlined, chevron] };
+  const ops = [];
+  const cx = {
+    strokeStyle: "",
+    lineWidth: 0,
+    globalAlpha: 1,
+    save() {},
+    restore() {},
+    beginPath() {},
+    roundRect(x, y, w, h, radii) { ops.push(["roundRect", x, y, w, h, radii]); },
+    moveTo(x, y) { ops.push(["moveTo", x, y]); },
+    lineTo(x, y) { ops.push(["lineTo", x, y]); },
+    stroke() { ops.push(["stroke", this.strokeStyle, this.lineWidth]); },
+    fill() {},
+    clip() {},
+  };
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = (el) => {
+    if (el === outlined) {
+      return {
+        display: "block", opacity: "1", visibility: "visible", backgroundColor: "transparent",
+        overflowX: "visible", overflowY: "visible",
+        borderTopLeftRadius: "20px", borderTopRightRadius: "20px", borderBottomRightRadius: "20px", borderBottomLeftRadius: "20px",
+        borderTopWidth: "0px", borderRightWidth: "0px", borderBottomWidth: "0px", borderLeftWidth: "0px",
+        outlineWidth: "1px", outlineStyle: "solid", outlineColor: "rgb(122, 117, 127)", outlineOffset: "-1px",
+      };
+    }
+    return {
+      display: "block", opacity: "1", visibility: "visible", backgroundColor: "transparent",
+      overflowX: "visible", overflowY: "visible",
+      borderTopWidth: "0px", borderRightWidth: "2px", borderRightStyle: "solid", borderRightColor: "rgb(73, 69, 78)",
+      borderBottomWidth: "2px", borderBottomStyle: "solid", borderBottomColor: "rgb(73, 69, 78)", borderLeftWidth: "0px",
+      outlineWidth: "0px", outlineStyle: "none",
+    };
+  };
+  player.paintGen = player.paintReset = 0;
+  try {
+    player.paintTree(cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+  } finally {
+    globalThis.getComputedStyle = saved;
+  }
+  assert.deepEqual(ops, [
+    ["roundRect", 10.5, 20.5, 99, 39, [19.5, 19.5, 19.5, 19.5]],
+    ["stroke", "rgb(122, 117, 127)", 1],
+    ["moveTo", 207, 30],
+    ["lineTo", 207, 38],
+    ["stroke", "rgb(73, 69, 78)", 2],
+    ["moveTo", 200, 37],
+    ["lineTo", 208, 37],
+    ["stroke", "rgb(73, 69, 78)", 2],
+  ]);
+});
+
 test("a canvas that drew a cross-origin image is left out of shaders' pictures", () => {
   const { player } = fakePlayer();
   const image = (src, crossOrigin = null) => [src, { img: { src, currentSrc: src, crossOrigin }, ready: true, waiting: new Set() }];
@@ -6779,6 +6911,157 @@ test("an earlier load's entry is handed to the app as a link and becomes its fir
   }
 });
 
+/**
+ * A tab's history the page's loads share: `load()` starts a player on the
+ * current entry, as a reload or a page come back to from another document
+ * does (the entries stay, each with the state a load wrote). `app.depth`
+ * is the depth of the pages the app shows; an address the app sets goes on
+ * the entry `syncHistory` leaves current.
+ */
+function reloadingTab(t) {
+  const saved = { history: globalThis.history, location: globalThis.location, document: globalThis.document, window: globalThis.window, navigation: globalThis.navigation };
+  t.after(() => Object.assign(globalThis, saved));
+  const tab = { entries: [{ state: null, url: "https://a.test/" }], at: 0, steps: [] };
+  globalThis.location = { get href() { return tab.entries[tab.at].url; }, origin: "https://a.test" };
+  globalThis.document = { baseURI: "https://a.test/" };
+  globalThis.navigation = undefined;
+  const url = (u) => (u == null ? tab.entries[tab.at].url : new URL(u, "https://a.test/").href);
+  globalThis.history = {
+    get state() { return tab.entries[tab.at].state; },
+    get length() { return tab.entries.length; },
+    pushState(state, _, u) {
+      const entry = { state: structuredClone(state), url: url(u) };
+      tab.entries.length = ++tab.at;
+      tab.entries.push(entry);
+    },
+    replaceState(state, _, u) { tab.entries[tab.at] = { state: structuredClone(state), url: url(u) }; },
+    go(n) { tab.steps.push(n); },
+  };
+  const app = { depth: 0, told: [] };
+  let player;
+  const load = () => {
+    globalThis.window = new EventTarget();
+    app.depth = 0;
+    player = Object.create(Player.prototype);
+    Object.assign(player, {
+      history: true, pageUrl: null, backDepth: () => app.depth, syncHistorySoon() {},
+      tellAddress(how) { this.shownUrl = location.href; app.told.push(how); },
+      back: () => app.depth > 0 && (app.depth--, true),
+      // The answer to a back that popped pages is another test's matter.
+      awaitPopAnswer() {},
+      showError(m) { throw Error(m); },
+    });
+    player.installHistory();
+    return player;
+  };
+  // The app shows `depth` pages, at the address `u`.
+  const show = (depth, u) => {
+    app.depth = depth;
+    player.pageUrl = u == null ? null : url(u);
+    player.syncHistory();
+  };
+  // The user's back or forward to entry `index`.
+  const traverse = (index) => {
+    tab.at = index;
+    player.popState({ state: history.state });
+  };
+  // A step of the player's own lands.
+  const land = () => {
+    tab.at += tab.steps.shift();
+    player.popState({ state: history.state });
+  };
+  const urls = () => tab.entries.map((e) => e.url.slice("https://a.test".length));
+  return { tab, app, load, show, traverse, land, urls };
+}
+
+test("a reload on a pushed page keeps the entries after it", (t) => {
+  const { tab, app, load, show, traverse, land, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  show(2, "/b");
+  traverse(1);
+  assert.equal(app.depth, 1);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  // The reload starts the app again at `/a`, whose page it pushes over its
+  // root: the entry it reloaded on is that page's, and `/b` stays ahead.
+  load();
+  show(1, "/a");
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  assert.equal(tab.at, 1);
+  assert.equal(history.state.nsh, 1);
+  assert.equal(tab.entries[2].state.nshSession, history.state.nshSession);
+  // Forward reaches `/b` again, as a link the app opens.
+  app.told.length = 0;
+  traverse(2);
+  assert.deepEqual(app.told, [true]);
+  show(2);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  // The app's own backs go to the entries under it, the earlier load's.
+  show(1);
+  assert.deepEqual(tab.steps, [-1]);
+  land();
+  show(0);
+  assert.deepEqual(tab.steps, [-1]);
+  land();
+  assert.equal(tab.at, 0);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  // A page the user opens from there is a new navigation: it drops them.
+  show(1, "/c");
+  assert.deepEqual(urls(), ["/", "/c"]);
+});
+
+test("a page come back to through an earlier load's entries keeps the entries after them", (t) => {
+  const { tab, app, load, show, traverse, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  show(2, "/b");
+  // The user goes back to the first entry, leaves the page and comes back
+  // to it: a new load on that entry, whose app shows its root.
+  traverse(1);
+  traverse(0);
+  load();
+  show(0);
+  // Forward is to an earlier load's entry, which the app opens, and the
+  // page it pushes for it takes that entry.
+  app.told.length = 0;
+  traverse(1);
+  assert.deepEqual(app.told, [true]);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  traverse(2);
+  assert.deepEqual(app.told, [true, true]);
+  show(2);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  assert.equal(tab.at, 2);
+});
+
+test("a reload whose app shows only its root keeps the entry as its first", (t) => {
+  const { tab, app, load, show, traverse, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  show(2, "/b");
+  traverse(1);
+  // A wide layout shows the page of `/a` beside its root: no page is pushed.
+  const earlier = history.state.nshSession;
+  load();
+  show(0);
+  assert.equal(history.state.nsh, 0);
+  assert.notEqual(history.state.nshSession, earlier);
+  // The entries after it are an earlier load's, which the app opens.
+  app.told.length = 0;
+  traverse(2);
+  assert.deepEqual(app.told, [true]);
+  assert.equal(history.state.nsh, 0);
+  assert.deepEqual(urls(), ["/", "/a", "/b"]);
+  // A press before the app pushes its pages is the user's navigation.
+  traverse(1);
+  load();
+  window.dispatchEvent(new Event("pointerdown"));
+  show(1, "/a");
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  assert.equal(tab.at, 2);
+});
+
 test("a forward the app shows goes on from the entry the browser is at", () => {
   const calls = [];
   const saved = { history: globalThis.history, location: globalThis.location };
@@ -6915,7 +7198,7 @@ test("the app's own back stops at the page's first entry when the browser droppe
   assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), [["go", -1]]);
   // The entry it lands on takes the place of the app's first.
   assert.equal(at(), 2);
-  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0, nshDepths: [] });
   assert.equal(player.historyIndex, 0);
   assert.equal(player.historyDepth, 0);
 });
@@ -6933,7 +7216,7 @@ test("the app's own back stays put when the browser kept only the current entry 
   // No traversal (`history.go(0)` would reload the page).
   assert.deepEqual(calls.filter(([kind]) => kind === "go" || kind === "left"), []);
   assert.equal(at(), 1);
-  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0 });
+  assert.deepEqual(entries()[at()].state, { nsh: 0, nshSession: player.historySession, nshIndex: 0, nshDepths: [] });
   assert.equal(player.historyIndex, 0);
   assert.equal(player.ignoredPops, 0);
 });
@@ -7307,6 +7590,80 @@ test("a push in the turn that pops a page with an address of its own takes its e
   assert.deepEqual(calls.splice(0), [["go", -1], ["replace", 0, 1, "https://a.test/inbox?tab=all"]]);
   assert.equal(at(), 1);
   assert.deepEqual(entries().map((e) => e.url), ["https://a.test/inbox", "https://a.test/inbox?tab=all", "https://a.test/inbox?sheet=2"]);
+});
+
+/** `historyPlayer` with a sheet shown (a modal that slides in and out
+ * itself, `ModalConfig::closing`), its back depth and backs the real ones. */
+function sheetPlayer(t) {
+  const harness = historyPlayer(t);
+  const { player, calls } = harness;
+  const root = { _id: 1, _kind: "root", _events: new Set(), children: [] };
+  const sheet = { _id: 2, _kind: "modal", parentNode: root, isConnected: true, contains: (el) => el === sheet };
+  root.children.push(sheet);
+  player.root = root;
+  player.views = new Map([[1, root], [2, sheet]]);
+  player.placeModal = () => {};
+  delete player.backDepth;
+  delete player.back;
+  const closing = (on) => player.op_mc(["mc", 2, "none", false, on]);
+  closing(false);
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]], "the sheet's entry");
+  return { ...harness, root, sheet, closing };
+}
+
+test("a push in the turn a sheet starts to slide out takes its entry over, and its end takes nothing away", (t) => {
+  const { player, calls, sheet, closing, at, entries, user } = sheetPlayer(t);
+  inOneTurn(player, () => {
+    closing(true);
+    player.setPageUrl("?item=1", true);
+  });
+  assert.deepEqual(calls.splice(0), [["replace", 0, 1, "https://a.test/inbox?item=1"]]);
+  // The slide ended: the dialog goes.
+  sheet._leaving = true;
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  assert.equal(at(), 1);
+  assert.deepEqual(entries().map((e) => e.url), ["https://a.test/inbox", "https://a.test/inbox?item=1"]);
+  user(-1);
+  assert.deepEqual(calls.splice(0), [["event", "onUrlScheme", { url: "https://a.test/inbox", page: true, change: "back" }]]);
+});
+
+test("a sheet opened again on its way out has an entry again", (t) => {
+  const { calls, closing, player } = sheetPlayer(t);
+  closing(true);
+  assert.deepEqual(calls.filter(([kind]) => kind !== "event"), [["go", -1]]);
+  calls.splice(0);
+  closing(false);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]]);
+  assert.equal(player.historyDepth, 1);
+});
+
+test("the browser's back passes over a sheet sliding out, Escape does not", (t) => {
+  const { player, calls, root, sheet, closing, user } = sheetPlayer(t);
+  // A stack with a page over its first, under the sheet.
+  const stack = { _id: 3, _kind: "stack", parentNode: root, children: [], contains: () => false };
+  stack.children.push({ _id: 4, _kind: "screen" }, { _id: 5, _kind: "screen" });
+  // And one in the sheet, whose page goes with it.
+  const inner = { _id: 6, _kind: "stack", parentNode: sheet, children: [], contains: () => false };
+  inner.children.push({ _id: 7, _kind: "screen" }, { _id: 8, _kind: "screen" });
+  player.views.set(3, stack).set(6, inner);
+  player.stackShown = () => true;
+  const popped = [];
+  player.goBack = (screen) => {
+    popped.push(screen._id);
+    screen._popping = true;
+  };
+  assert.equal(player.backDepth(), 3);
+  player.syncHistory();
+  closing(true);
+  assert.equal(player.backDepth(), 1, "the page under it alone");
+  calls.splice(0);
+  assert.equal(player.back(), true);
+  assert.deepEqual(popped, [], "Escape is the sheet's until it is gone");
+  assert.deepEqual(calls.splice(0), [["event", "onRequestClose", { reason: "cancel" }]]);
+  user(-1);
+  assert.deepEqual(popped, [5]);
 });
 
 test("a push in the turn that pops two pages, or one the user went back onto, waits for the back over their entries, then makes its own", (t) => {
@@ -7695,6 +8052,70 @@ test("a released SVG keeps its text while another source shows the same data: UR
   player.forgetInlineUrl(url);
   assert.equal(player.svgTexts.has(url), false);
   assert.equal(player.coloredSvgs.size, 0);
+});
+
+test("recoloring an already-loaded SVG keeps it visible while the new data URL decodes", () => {
+  const { player } = fakePlayer();
+  player.svgTexts = new Map();
+  player.coloredSvgs = new Map();
+  player.views = new Map();
+  const makeEl = () => {
+    const classes = new Set();
+    return {
+      style: {},
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (n, force) => {
+          const on = force === undefined ? !classes.has(n) : Boolean(force);
+          on ? classes.add(n) : classes.delete(n);
+          return on;
+        },
+        contains: (n) => classes.has(n),
+      },
+      removeAttribute(k) { if (k === "src") this.src = ""; },
+      src: "",
+      complete: false,
+      naturalWidth: 0,
+      naturalHeight: 0,
+    };
+  };
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><path fill="currentColor" d="M0 0h1"/></svg>';
+  const uri = inlineUrl(svg, "image/svg+xml");
+  player.svgTexts.set(uri, svg);
+
+  const el = makeEl();
+  const img = makeEl();
+  img.classList.add("nsh-hidden");
+  el._img = img;
+  el._loaded = false;
+  el._events = new Set();
+  player.views.set(1, el);
+  player.setImageSource = (target, _uri, src) => {
+    target.src = src;
+    target.complete = false;
+    target.naturalWidth = 0;
+  };
+
+  // First load stays hidden until decoded.
+  player.op_img([, 1, uri, "contain", null, 0, 0, "", "rgb(29, 27, 32)"]);
+  assert.equal(img.classList.contains("nsh-hidden"), true, "hidden on initial load");
+  img.complete = true;
+  img.naturalWidth = 24;
+  img.naturalHeight = 24;
+  player.imageLoaded(el, img);
+  assert.equal(img.classList.contains("nsh-hidden"), false, "visible once loaded");
+
+  // Recoloring the same SVG keeps it visible while the new colored URL decodes.
+  player.op_img([, 1, uri, "contain", null, 0, 0, "", "rgb(230, 224, 233)"]);
+  assert.equal(img.classList.contains("nsh-hidden"), false, "stays visible while recolored SVG decodes");
+  assert.match(img.src, /rgb\(230%2C%20224%2C%20233\)|rgb%28230%2C%20224%2C%20233%29/);
+
+  // Switching to a different SVG URI still hides until loaded.
+  const other = inlineUrl('<svg xmlns="http://www.w3.org/2000/svg"><circle fill="currentColor" r="4"/></svg>', "image/svg+xml");
+  player.svgTexts.set(other, '<svg xmlns="http://www.w3.org/2000/svg"><circle fill="currentColor" r="4"/></svg>');
+  player.op_img([, 1, other, "contain", null, 0, 0, "", "rgb(230, 224, 233)"]);
+  assert.equal(img.classList.contains("nsh-hidden"), true, "different SVG hides while loading");
 });
 
 test("an offscreen canvas without a context, or the encoder's range error, answers too large", async (t) => {

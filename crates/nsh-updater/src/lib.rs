@@ -35,11 +35,11 @@ use sha2::{Digest as _, Sha256};
 ))]
 pub mod install;
 
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "macos",
-    windows
-))]
+/// Internal Android APK validation, digest-verified staging, and stale-file
+/// pruning used by `nsh-core`.
+#[doc(hidden)]
+pub mod apk;
+
 pub mod delta;
 
 /// The name of the manifest, next to the release's assets.
@@ -468,11 +468,49 @@ impl Config {
     /// What the manifest offers this machine (`platform`: [`platform`]), if
     /// it is newer than the running version. Fails on a bad signature, a
     /// manifest for another app, or a URL that is not HTTPS.
+    ///
+    /// On Android, passing `"android"` (what [`platform`] returns) checks
+    /// `android-<arch>` first and falls back to `"android"`; passing an
+    /// explicit `android-<arch>` also falls back to `"android"`.
     pub fn check(
         &self,
         manifest: &[u8],
         signature: Option<&[u8]>,
         platform: &str,
+    ) -> Result<Option<Available>, Error> {
+        let android_arch = if cfg!(target_os = "android") && platform == "android" {
+            Some(std::env::consts::ARCH)
+        } else {
+            None
+        };
+        self.check_with_android_arch(manifest, signature, platform, android_arch)
+    }
+
+    /// Internal Android check used by `nsh-core`: direct-APK builds pass
+    /// `Some(arch)` (checking `android-<arch>` then `"android"`), whereas
+    /// Play Store / `.aab` builds pass `None` (checking only `"android"` and
+    /// accepting only store links without `sha256`).
+    #[doc(hidden)]
+    pub fn check_android(
+        &self,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        arch: Option<&str>,
+    ) -> Result<Option<Available>, Error> {
+        match arch {
+            Some(arch) => self.check_with_android_arch(manifest, signature, "android", Some(arch)),
+            None => Ok(self
+                .check_with_android_arch(manifest, signature, "android", None)?
+                .filter(|available| available.sha256.is_none())),
+        }
+    }
+
+    fn check_with_android_arch(
+        &self,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        platform: &str,
+        android_arch: Option<&str>,
     ) -> Result<Option<Available>, Error> {
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
@@ -487,7 +525,19 @@ impl Config {
         if version <= current {
             return Ok(None);
         }
-        let Some(asset) = parsed.platforms.get(platform) else {
+        let asset = if let Some(arch) = android_arch {
+            parsed
+                .platforms
+                .get(&format!("android-{arch}"))
+                .or_else(|| parsed.platforms.get("android"))
+        } else {
+            parsed.platforms.get(platform).or_else(|| {
+                platform
+                    .strip_prefix("android-")
+                    .and_then(|_| parsed.platforms.get("android"))
+            })
+        };
+        let Some(asset) = asset else {
             return Ok(None);
         };
         let url = resolve(&self.manifest_url(), &asset.url);
@@ -616,6 +666,11 @@ impl Config {
         let check = |url: &str| self.check_feed_url(url, allow_http);
         check(&url).map_err(Error::Manifest)?;
         let localized_notes = self.localized_notes(parsed.localized_notes, check)?;
+        let mut deltas = package.deltas;
+        for delta in &mut deltas {
+            delta.url = resolve(&self.manifest_url(), &delta.url);
+            check(&delta.url).map_err(Error::Manifest)?;
+        }
         Ok(Some(AvailablePackage {
             version: package.version,
             build: package.build,
@@ -624,6 +679,7 @@ impl Config {
             url,
             sha256: package.sha256,
             size: package.size,
+            deltas,
         }))
     }
 
@@ -722,9 +778,9 @@ pub struct Manifest {
     /// which ignore this.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub localized_notes: BTreeMap<String, NotesFile>,
-    /// By [`platform`]: `linux-x86_64`, `macos-aarch64`, `android`, `ios`.
-    /// Empty in a release that only has a package (still written: older
-    /// runtimes require it).
+    /// By [`platform`]: `linux-x86_64`, `macos-aarch64`, `android-aarch64`
+    /// (or universal/store `android`), `ios`. Empty in a release that only
+    /// has a package (still written: older runtimes require it).
     #[serde(default)]
     pub platforms: BTreeMap<String, Asset>,
     /// A signed package of the app's code, for every platform: apps that
@@ -745,7 +801,9 @@ pub struct PackageAsset {
     pub build: u64,
     /// Where it is, absolute or relative to the manifest.
     pub url: String,
-    /// The package's SHA-256, in hex.
+    /// The SHA-256 (hex) of the file as downloaded, which checks the
+    /// download; not the package's identity (`nsh_package::identity`), which
+    /// revocation lists name.
     pub sha256: String,
     /// The package's size in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -761,6 +819,11 @@ pub struct PackageAsset {
     /// says. Omitted when empty; an entry without it needs none.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub parts: BTreeSet<String>,
+    /// Patches from earlier packages to this one ([`delta`]): a device
+    /// that has the package a patch's `base` names downloads the patch
+    /// instead of this file. Omitted when empty; older runtimes ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltas: Vec<Delta>,
 }
 
 impl PackageAsset {
@@ -794,6 +857,11 @@ pub struct AvailablePackage {
     pub sha256: String,
     /// Its size in bytes.
     pub size: Option<u64>,
+    /// The manifest's patches to it from earlier packages, their URLs
+    /// absolute: the downloader takes the one whose `base` is the identity
+    /// of a package it has ([`delta::package_identity`]), else the whole
+    /// package.
+    pub deltas: Vec<Delta>,
 }
 
 /// One language's notes in a [`Manifest`]: a text file beside it.
@@ -862,18 +930,22 @@ pub struct Asset {
     pub deltas: Vec<Delta>,
 }
 
-/// A zstd patch from the app of one version to the app of the
-/// [`Manifest`]'s ([`delta`]). The app rebuilds its installed files as
-/// [`delta::base`] does, checks them against `base`, applies the patch and
-/// checks the result against `result`; on any difference it downloads the
-/// archive instead.
+/// A zstd patch from an earlier release to the [`Manifest`]'s ([`delta`]),
+/// in a platform's [`Asset::deltas`] or the package's
+/// [`PackageAsset::deltas`]. The client rebuilds the patch's reference
+/// from what it has installed, checks it against `base`, applies the patch
+/// and checks the result against `result`; on any difference it downloads
+/// the whole archive or package instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Delta {
-    /// The version it patches.
+    /// The version it patches (the app's, or the package's version
+    /// string).
     pub from: String,
-    /// The SHA-256 of that version's files, as [`delta::base`] writes them.
+    /// The SHA-256 of the reference: of that version's files as
+    /// [`delta::base`] writes them for an app, the identity of the earlier
+    /// package for a package ([`delta::package_identity`]).
     pub base: String,
     /// Where the patch is, absolute or relative to the manifest.
     pub url: String,
@@ -881,7 +953,8 @@ pub struct Delta {
     pub sha256: String,
     /// The patch's size in bytes.
     pub size: u64,
-    /// The SHA-256 of what the patch makes: a `.tar` of the new app.
+    /// The SHA-256 of what the patch makes: a `.tar` of the new app, or
+    /// the raw encoding of the new package (its identity).
     pub result: String,
 }
 
@@ -906,9 +979,11 @@ pub struct Available {
     pub delta: Option<Delta>,
 }
 
-/// This machine's key in [`Manifest::platforms`]: `<os>-<arch>` on the
-/// desktop; `android`, `ios` or `harmonyos`, which update through a store or
-/// a page (HarmonyOS's Rust target counts as Linux: `target_env = "ohos"`).
+/// This machine's key in [`Manifest::platforms`]: `<os>-<arch>` on desktop;
+/// `ios`, `android`, or `harmonyos` (HarmonyOS's Rust target counts as
+/// Linux: `target_env = "ohos"`). On Android, [`Config::check`] automatically
+/// tries `android-<arch>` (such as `android-aarch64`) before falling back to
+/// `"android"`.
 pub fn platform() -> String {
     let os = if cfg!(target_env = "ohos") {
         "harmonyos"
@@ -917,7 +992,7 @@ pub fn platform() -> String {
     };
     let arch = std::env::consts::ARCH;
     match os {
-        "android" | "ios" | "harmonyos" => os.to_owned(),
+        "ios" | "android" | "harmonyos" => os.to_owned(),
         _ => format!("{os}-{arch}"),
     }
 }
@@ -1958,6 +2033,57 @@ mod tests {
     }
 
     #[test]
+    fn a_package_offers_its_patches_by_the_package_they_start_from() {
+        let delta = |build: u64| {
+            serde_json::json!({ "from": format!("1.2.{build}"), "base": format!("{build:02}"),
+                                "url": format!("app.nshpkg.from-{build}.nshpatch"),
+                                "sha256": "bb", "size": 3, "result": "cc" })
+        };
+        let manifest = |deltas: Option<serde_json::Value>| {
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&package_manifest(5, "0.1.0")).unwrap();
+            if let Some(deltas) = deltas {
+                json["package"]["deltas"] = deltas;
+            }
+            serde_json::to_vec(&json).unwrap()
+        };
+        let check = |bytes: Vec<u8>| {
+            takes_packages()
+                .check_package(&bytes, None, 3, &runtime_only())
+                .unwrap()
+                .unwrap()
+        };
+        let available = check(manifest(Some(serde_json::json!([delta(3), delta(4)]))));
+        // Every patch is offered: the client knows which package it has.
+        assert_eq!(available.deltas.len(), 2);
+        assert_eq!(available.deltas[1].base, "04");
+        assert_eq!(available.deltas[1].from, "1.2.4");
+        assert_eq!(
+            available.deltas[0].url,
+            "https://github.com/owner/repo/releases/latest/download/app.nshpkg.from-3.nshpatch"
+        );
+        // Older manifests have none, and none is written then.
+        assert!(check(manifest(None)).deltas.is_empty());
+        let entry: Manifest = serde_json::from_slice(&manifest(None)).unwrap();
+        let json = serde_json::to_value(entry.package.unwrap()).unwrap();
+        assert!(json.get("deltas").is_none());
+        let entry: Manifest =
+            serde_json::from_slice(&manifest(Some(serde_json::json!([delta(4)])))).unwrap();
+        let json = serde_json::to_value(entry.package.unwrap()).unwrap();
+        assert_eq!(json["deltas"][0]["base"], "04");
+        // A patch's URL is checked as the package's.
+        let insecure = manifest(Some(serde_json::json!([{
+            "from": "1.2.4", "base": "04", "url": "http://x.dev/p.nshpatch",
+            "sha256": "bb", "size": 3, "result": "cc",
+        }])));
+        assert!(
+            takes_packages()
+                .check_package(&insecure, None, 3, &runtime_only())
+                .is_err()
+        );
+    }
+
+    #[test]
     fn package_manifests_are_checked_as_others() {
         let signed = Config {
             public_key: Some(public()),
@@ -2544,5 +2670,98 @@ mod tests {
         let mut short = Download::new(&sha256(b"arc"), Some(7));
         short.update(b"arc").unwrap();
         assert!(short.finish().is_err());
+    }
+
+    #[test]
+    fn android_selects_abi_specific_entry_before_universal_or_store_fallback() {
+        let per_abi_and_universal = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+                "android": { "url": "app-2.0.0-android.apk", "sha256": "bb", "size": 20 },
+            },
+        }))
+        .unwrap();
+        let arm64 = config()
+            .check(&per_abi_and_universal, None, "android-aarch64")
+            .unwrap()
+            .unwrap();
+        assert!(arm64.url.ends_with("/app-2.0.0-android-aarch64.apk"));
+        assert_eq!(arm64.sha256.as_deref(), Some("aa"));
+
+        // An ABI without a dedicated entry falls back to universal `"android"`.
+        let arm32 = config()
+            .check(&per_abi_and_universal, None, "android-arm")
+            .unwrap()
+            .unwrap();
+        assert!(arm32.url.ends_with("/app-2.0.0-android.apk"));
+        assert_eq!(arm32.sha256.as_deref(), Some("bb"));
+
+        // Store-link manifests (`--link android=https://...`, no sha256) remain compatible.
+        let store_link = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android": { "url": "https://play.google.com/store/apps/details?id=com.example.app" },
+            },
+        }))
+        .unwrap();
+        let linked = config()
+            .check(&store_link, None, "android-aarch64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            linked.url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        assert!(linked.sha256.is_none());
+
+        // Without a universal `"android"` entry, a mismatched ABI is never offered.
+        let arm64_only = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+            },
+        }))
+        .unwrap();
+        assert!(
+            config()
+                .check(&arm64_only, None, "android-x86_64")
+                .unwrap()
+                .is_none()
+        );
+
+        // `check_android` mirrors Android runtime behavior: direct-APK builds
+        // pass `Some(arch)` and try `android-<arch>` before `"android"`, while
+        // store builds pass `None` and accept only store links under `"android"`.
+        let mixed = serde_json::to_vec(&serde_json::json!({
+            "id": "com.example.app",
+            "version": "2.0.0",
+            "platforms": {
+                "android-aarch64": { "url": "app-2.0.0-android-aarch64.apk", "sha256": "aa", "size": 10 },
+                "android": { "url": "https://play.google.com/store/apps/details?id=com.example.app" },
+            },
+        }))
+        .unwrap();
+        let direct = config()
+            .check_android(&mixed, None, Some("aarch64"))
+            .unwrap()
+            .unwrap();
+        assert!(direct.url.ends_with("/app-2.0.0-android-aarch64.apk"));
+        assert_eq!(direct.sha256.as_deref(), Some("aa"));
+        let store = config().check_android(&mixed, None, None).unwrap().unwrap();
+        assert_eq!(
+            store.url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        assert!(store.sha256.is_none());
+        assert!(
+            config()
+                .check_android(&per_abi_and_universal, None, None)
+                .unwrap()
+                .is_none()
+        );
     }
 }

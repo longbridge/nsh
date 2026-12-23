@@ -126,6 +126,7 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }
+        self.ready_focused();
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
@@ -294,11 +295,6 @@ impl<M: TextEngine> Core<M> {
         }
         self.flush_dirty();
         self.lap(Phase::Flush);
-        // Settle `fit_cross` parent-viewport dropdown spacers before layout so
-        // the popup and its newly bound cells lay out once at the final width.
-        if !self.parent_lists.is_empty() {
-            self.settle_fit_cross();
-        }
         let relayout = self.needs_layout;
         if relayout {
             self.needs_layout = false;
@@ -378,6 +374,7 @@ impl<M: TextEngine> Core<M> {
             self.send_fitted();
         }
         self.lap(Phase::Layout);
+        self.flush_input_content_sizes();
         self.flush_text();
         self.lap(Phase::Text);
         // What this turn's status bar settings add up to, once.
@@ -426,14 +423,24 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // Presses a component passes on, onto this commit's layout.
+        // An input there takes the focus and the caret instead, as under a
+        // pointer: its native view edits the press, not `onPress`.
         for (id, press, answer) in std::mem::take(&mut self.components.presses) {
             let target = self.press_target(id, press.page_position);
-            if let Some((node, position)) = target {
-                self.events.push(crate::element::JsEvent::Event(
-                    node,
-                    EventKind::Press,
-                    EventPayload::Press(crate::PressEvent { position, ..press }),
-                ));
+            match target {
+                Some(PressTarget::Press(node, position)) => {
+                    self.events.push(crate::element::JsEvent::Event(
+                        node,
+                        EventKind::Press,
+                        EventPayload::Press(crate::PressEvent { position, ..press }),
+                    ));
+                }
+                Some(PressTarget::Input(node, position)) => {
+                    self.commands.push((node, Command::FocusInPlace));
+                    self.commands
+                        .push((node, Command::SetSelectionAt(position)));
+                }
+                None => {}
             }
             answer.borrow_mut().deliver(target.is_some());
         }
@@ -502,6 +509,8 @@ impl<M: TextEngine> Core<M> {
         }
         // On laid out views; dropped for views that were never shown.
         let mut kept = Vec::new();
+        // The views a `ScrollBy` of this batch asked something of.
+        let mut by_asked: Vec<Key> = Vec::new();
         for (id, mut command) in std::mem::take(&mut self.commands) {
             // Answered here, with this commit's layout (null for views that
             // are gone or not shown).
@@ -721,6 +730,22 @@ impl<M: TextEngine> Core<M> {
                     };
                 }
                 Command::ScrollToIndex { .. } => continue,
+                // The view's own anchoring path (`ask_outer`) moves it:
+                // platforms keep a drag or a glide through it and never see
+                // the command. A list ignores it: it anchors its own rows.
+                Command::ScrollBy { x, y } => {
+                    let node = &self.nodes[key as usize];
+                    if node.kind == Kind::Scroll
+                        && let Some(scroll) = node.scroll.as_ref()
+                    {
+                        let by = if scroll.horizontal { x.0 } else { y.0 };
+                        if by != 0.0 {
+                            self.ask_outer(key, None, by);
+                            by_asked.push(key);
+                        }
+                    }
+                    continue;
+                }
                 _ => {}
             }
             // Platforms count the scrolls they applied; lists count theirs.
@@ -740,6 +765,17 @@ impl<M: TextEngine> Core<M> {
                     .is_some_and(|s| s.key_target().is_some() && s.asked.is_some())
                 {
                     self.edge_released(key);
+                }
+                // What a `ScrollBy` asked of the view before this command goes
+                // out before it (an edge asked waits for the end of the
+                // commit). A batch without one sends in the order it had.
+                if by_asked.contains(&key)
+                    && !self.nodes[key as usize]
+                        .scroll
+                        .as_ref()
+                        .is_some_and(|s| s.asked.is_some_and(|a| a.key))
+                {
+                    self.send_outer_scroll(key);
                 }
                 self.scroll_issued(
                     key,

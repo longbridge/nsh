@@ -410,10 +410,15 @@ pub(crate) fn encode(
                 }));
                 e.animation.push(MountItem::Shader { id, layer });
             }
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 e.int(SHADER_TRANSITION);
                 e.int(id as i32);
                 e.float(duration.as_secs_f32() * 1000.0);
+                e.int(i32::from(reverse));
             }
             MountItem::ShaderInput { id } => {
                 e.int(SHADER_INPUT);
@@ -883,11 +888,14 @@ pub(crate) fn encode(
                     Command::LayoutAnimation(_)
                     | Command::SetStatusBar(_)
                     | Command::CancelPress
+                    // The caret stays where the focus before it put it.
+                    | Command::SetSelectionAt(_)
                     | Command::ScrollToIndex { .. }
                     | Command::Reveal(_)
                     | Command::Measure { .. }
                     | Command::MeasureScrollPosition { .. }
                     | Command::ScrollToEnd { .. }
+                    | Command::ScrollBy { .. }
                     // Desktops only.
                     | Command::Desktop(_)
                     // The app's address: Android keeps none (App Links only
@@ -898,12 +906,35 @@ pub(crate) fn encode(
                     // the core rejects the calls first.
                     | Command::HostCall { .. }
                     | Command::HostPost { .. }
-                    // No desktop web view controls (`Environment::webview_requests`):
-                    // the core answers these first.
-                    | Command::WebViewRequest(_)
                     // No eyedropper (`Environment::screen_color`): the core
                     // answers no color first.
                     | Command::PickScreenColor { .. } => e.int(-1),
+                    // `WebBox.downloadRequest` (`WebDownloads.java`): the
+                    // request's id, the operation (0 start, 1 cancel, 2 one
+                    // this runtime does not know, answered as unsupported), the
+                    // download and the staging file.
+                    Command::WebViewRequest(request) => {
+                        use nsh_core::webview::WebViewOperation;
+                        e.int(74);
+                        e.string(request.id.to_string());
+                        match &request.operation {
+                            WebViewOperation::StartDownload { id, staging } => {
+                                e.int(0);
+                                e.string(id.clone());
+                                e.string(staging.to_string_lossy().into_owned());
+                            }
+                            WebViewOperation::CancelDownload { id } => {
+                                e.int(1);
+                                e.string(id.clone());
+                                e.string(String::new());
+                            }
+                            _ => {
+                                e.int(2);
+                                e.string(String::new());
+                                e.string(String::new());
+                            }
+                        }
+                    }
                     // `InputBox.insertText`: the text, in place of the
                     // selection as the user's edit (the input's line rules,
                     // `maxLength` and undo history apply there).
@@ -964,11 +995,31 @@ pub(crate) fn encode(
                         });
                         canvas(&mut e, &drawing);
                     }
-                    // Trusted web view input is macOS's for now.
-                    | Command::SendInput(_)
-                    // No performance monitor on Android yet.
-                    | Command::PerfMonitor(_)
-                    | Command::PerfMonitorMode(_) => e.int(-1),
+                    // `NshView.setMeasuring` (`Mounter`'s kind 73): on or off.
+                    Command::PerfMonitor(on) => {
+                        e.int(73);
+                        e.int(on as i32);
+                    }
+                    // `WebBox.sendInput`: what it is, its point, then its text.
+                    Command::SendInput(input) => {
+                        use nsh_core::{WebInput, WebKey};
+                        let (what, x, y, text) = match input {
+                            WebInput::Click { x, y } => (0, x.0, y.0, String::new()),
+                            WebInput::Text(text) => (1, 0.0, 0.0, text),
+                            WebInput::Key(WebKey::Enter) => (2, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Tab) => (3, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Escape) => (4, 0.0, 0.0, String::new()),
+                            WebInput::Key(WebKey::Backspace) => (5, 0.0, 0.0, String::new()),
+                            _ => (-1, 0.0, 0.0, String::new()),
+                        };
+                        e.int(75);
+                        e.int(what);
+                        e.float(x);
+                        e.float(y);
+                        e.string(text);
+                    }
+                    // The monitor shows no panel here, only its log lines.
+                    Command::PerfMonitorMode(_) => e.int(-1),
                     // `Audio.java`: the sub-opcode, then the command's
                     // fields (see `audio_command`).
                     Command::Audio(command) => {
@@ -1198,6 +1249,26 @@ pub(crate) fn kind_from(index: i32) -> Option<nsh_core::EventKind> {
         .copied()
 }
 
+/// The `panActivation` Java keeps (`Mounter.panActivation`), as it was
+/// encoded: its four offsets, its way and its edge (which the way follows).
+pub(crate) fn pan_activation(v: [f32; 6]) -> nsh_core::PanActivation {
+    let offset = |v: f32| (!v.is_nan()).then_some(nsh_core::Points(v));
+    nsh_core::PanActivation {
+        active_offset_x: offset(v[0]),
+        active_offset_y: offset(v[1]),
+        fail_offset_x: offset(v[2]),
+        fail_offset_y: offset(v[3]),
+        direction: match v[4] as i32 {
+            0 => Some(PanDirection::Left),
+            1 => Some(PanDirection::Right),
+            2 => Some(PanDirection::Up),
+            3 => Some(PanDirection::Down),
+            _ => None,
+        },
+        edge: None,
+    }
+}
+
 fn view_style(e: &mut Encoded, s: &ViewStyle) {
     e.int(argb(s.background_color));
     let radii = s.radii();
@@ -1351,6 +1422,8 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
     }
     gradients(e, fx.map_or(&[][..], |f| &f.background_images[..]));
     gradients(e, fx.map_or(&[][..], |f| &f.mask_images[..]));
+    // `backgroundClip: "text"`: the background fills a text's glyphs, not its box.
+    e.bool(fx.is_some_and(|f| f.background_clip_text));
     let filter_list = |e: &mut Encoded, list: &[Filter]| {
         // Color filters as one composed matrix, then blur, then the drop
         // shadow (what Android's render effects take): the widest of the
@@ -1542,6 +1615,7 @@ fn native_props(e: &mut Encoded, p: &NativeProps) {
             // One pattern per line, which `Native.allowsWebview` reads back.
             let hosts = w.allow_navigation.as_ref().map(ToString::to_string);
             e.opt_string(hosts.as_deref());
+            e.bool(w.defer_downloads);
         }
         NativeProps::Video(v) => {
             e.int(4);

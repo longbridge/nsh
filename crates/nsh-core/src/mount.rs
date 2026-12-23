@@ -515,11 +515,12 @@ pub struct ScreenConfig {
     /// back into when the page is popped, as the core pairs them for a pop
     /// it makes, in the order they stack, the lowest first: a hero inside
     /// another listed one above it, the others by the size their sources
-    /// end at. The order is the one when the links were last sent: sizes
-    /// changing alone do not send them again. A platform that pops the page
-    /// itself, following the user's back gesture or a back button, can move
-    /// each hero into its source along its own transition, and then tells
-    /// the engine so before the page's [`crate::EventKind::Dismiss`]
+    /// end at, equal ones in their sources' tree order. The order is the
+    /// one when the links were last sent: sizes changing alone do not send
+    /// them again. A platform that pops the page itself, following the
+    /// user's back gesture or a back button, can move each hero into its
+    /// source along its own transition, and then tells the engine so before
+    /// the page's [`crate::EventKind::Dismiss`]
     /// (`EngineControl::heroes_returned`):
     /// the core does not move them again when the app takes the page out.
     /// Empty on other pages, with reduced motion, and while no hero has a
@@ -686,6 +687,11 @@ pub struct ModalConfig {
     /// iOS sheets: up to this detent what is behind is not dimmed and
     /// takes touches (`largestUndimmedDetent`).
     pub largest_undimmed_detent: Option<crate::SheetDetent>,
+    /// Web: it is on its way out, mounted only for its component's own exit
+    /// motion ([`crate::ModalProp::Closing`]), so it is no page to go back
+    /// from any more.
+    #[doc(hidden)]
+    pub closing: bool,
 }
 
 impl Default for ModalConfig {
@@ -704,6 +710,7 @@ impl Default for ModalConfig {
             default_detent: None,
             grabber: false,
             largest_undimmed_detent: None,
+            closing: false,
         }
     }
 }
@@ -1145,6 +1152,11 @@ pub enum MountItem {
         id: NodeId,
         /// How long it runs.
         duration: std::time::Duration,
+        /// The value went back to the one the running transition left: the
+        /// platform turns that run around from where it is (`nsh.progress`
+        /// back toward 0, its `sample_from` kept and its `sample_to` held as
+        /// it is) instead of starting a new one from what shows.
+        reverse: bool,
     },
     /// The shader a page or a dialog comes and goes through
     /// (`transitionShader`; `None`: its `animation`): when it is pushed,

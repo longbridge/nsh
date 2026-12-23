@@ -285,6 +285,9 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.views.is_empty() {
             self.shared_leaving(old_key);
         }
+        if !self.shared.returned.is_empty() {
+            self.hero_marks_spent(old_key);
+        }
         if !self.pictured.is_empty() {
             self.unlinked_from.push(parent_id);
         }
@@ -447,6 +450,8 @@ impl<M: TextEngine> Core<M> {
         if from != NO_KEY {
             self.input_bar_moves(child);
             self.note_move(from, parent);
+        } else {
+            self.note_arrival(parent);
         }
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
@@ -746,14 +751,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     return Ok(());
                 }
-                let before = match self.nodes[parent as usize].list.as_ref() {
-                    // Below the sticky cells of a list in its parent's
-                    // viewport, which stay on top.
-                    Some(list) if list.parent && !list.sent_sticky.is_empty() => {
-                        self.below_sticky(parent, child)
-                    }
-                    _ => self.native_before_at(parent, child, pos),
-                };
+                let before = self.native_before_at(parent, child, pos);
                 // By the nodes' own ids (the ops may name an alias).
                 self.mount.push(MountItem::Insert {
                     parent: self.nodes[parent as usize].id,
@@ -810,6 +808,7 @@ impl<M: TextEngine> Core<M> {
             self.emit_screen_config(key);
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
+        self.note_departure(key);
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -827,6 +826,9 @@ impl<M: TextEngine> Core<M> {
         // Where the shared elements it takes away show, while it does.
         if !self.shared.views.is_empty() {
             self.shared_leaving(key);
+        }
+        if !self.shared.returned.is_empty() {
+            self.hero_marks_spent(key);
         }
         if self.nodes[key as usize].kind == Kind::Modal && self.nodes[key as usize].created {
             self.restoring_modal_focus = true;
@@ -1231,7 +1233,7 @@ impl<M: TextEngine> Core<M> {
             self.sticky_views.retain(|&k| k != key);
             self.sticky_scrollers.retain(|&k| k != key);
         }
-        if let Some((spacer, _, _)) = node.list.as_ref().and_then(|l| l.spacer) {
+        if let Some((spacer, _)) = node.list.as_ref().and_then(|l| l.spacer) {
             self.layout.remove(spacer);
         }
         if node.kind == Kind::Text {

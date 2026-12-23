@@ -146,11 +146,15 @@ final class Native {
     /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
     static native void trimCaches();
 
+    /** Drops the decoded images of extensions ({@code asset:/ext/…}), those in use too (UI thread). */
+    static native void forgetExtensionImages();
+
     /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
-     * not on disk), each in a directory named by its id.
+     * not on disk), each in a directory named by its id. {@code making}: the Rust {@code AppView} that makes the view,
+     * whose options it takes (0: none).
      */
-    static native long create(NshView view, float density, boolean trace, String dataDir, String cacheDir);
+    static native long create(NshView view, float density, boolean trace, String dataDir, String cacheDir, long making);
 
     static native void destroy(long handle);
 
@@ -251,8 +255,12 @@ final class Native {
      */
     static native boolean pixels(long handle, String uri, android.graphics.Bitmap bitmap, int sample);
 
-    /** {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}); null for none. */
-    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater);
+    /**
+     * {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}),
+     * {@code updater}: its {@code nsh-updater.json}, {@code extensions}: the directory of the extensions it ships
+     * ({@code *.nshpkg}); null for none.
+     */
+    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater, String extensions);
 
     static native boolean connectDevServer(long handle, String url);
 
@@ -413,10 +421,33 @@ final class Native {
      * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
-     * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s).
+     * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s; -1 none, the
+     * keyboard asking for {@code onContextMenu}).
      */
     static native void mouse(long handle, int id, int kind, float x, float y, float pageX, float pageY,
             int modifiers, int pointer);
+
+    /**
+     * Which view hears a mouse wheel as {@code onWheel} ({@code nsh_core::input::WheelLatch}): {@code views} from the
+     * one under the pointer outwards, {@code kinds} 1 listens, 2 scrolls natively, {@code pan} the
+     * {@code panActivation} of the first that listens ({@link Mounter#panActivation}) or null; {@code alive}: the view
+     * that took the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
+     * never), along {@code scrolledHorizontal}. Returns the view, plus {@link #WHEEL_TAKEN} when it takes the wheel
+     * and nothing scrolls; -1 for none.
+     */
+    static native long wheelTarget(long handle, int[] views, int[] kinds, float[] pan, boolean horizontal,
+            boolean control, boolean alive, boolean scrolledHorizontal, long scrolled, long time);
+
+    /** See {@link #wheelTarget}. */
+    static final long WHEEL_TAKEN = 1L << 32;
+
+    /**
+     * {@code onWheel} of view {@code id}: the wheel turned by {@code dx}, {@code dy} notches (positive toward the
+     * end) at ({@code x}, {@code y}) in it and at ({@code pageX}, {@code pageY}) in its root view (dp);
+     * {@code modifiers} as {@link #mouse}'s.
+     */
+    static native void wheel(long handle, int id, float x, float y, float pageX, float pageY, float dx, float dy,
+            int modifiers);
 
     /**
      * Press event {@code kind} ({@code onPress}, {@code onLongPress}, {@code onPressDown},
@@ -427,11 +458,35 @@ final class Native {
     static native void press(long handle, int id, int kind, float x, float y, float pageX, float pageY,
             int modifiers, int clicks);
 
+    /** {@code text} (and {@code html}, empty when none) dropped on view {@code id} at ({@code x}, {@code y}) of the surface (dp). */
+    static native void textDrop(long handle, int id, String text, String html, float x, float y);
+
     /**
      * An event with an object payload ({@code Double}, {@code Boolean} or
      * {@code String} values), or a single value when {@code keys} is null.
      */
     static native void eventMap(long handle, int id, int kind, String[] keys, Object[] values);
+
+    /**
+     * Web view {@code id}'s page started download {@code download} ({@code DownloadOffer}): its URL, the file name
+     * the page suggests, its type (null: unknown), and where its bytes come from ({@code "request"}: a request NSH
+     * makes; {@code "none"}: the page holds them).
+     */
+    static native void downloadOffer(long handle, int id, String download, String url, String filename, String mimeType,
+            String source);
+
+    /** Download {@code download} of web view {@code id} received {@code received} bytes ({@code DownloadProgress}). */
+    static native void downloadProgress(long handle, int id, String download, long received);
+
+    /**
+     * Download {@code download} of web view {@code id} stopped writing ({@code DownloadEnd}): {@code finished} with
+     * {@code bytes}, or failed with {@code code} (null: none) and {@code message}.
+     */
+    static native void downloadEnd(long handle, int id, String download, boolean finished, long bytes, String code,
+            String message);
+
+    /** The core's web view request {@code request} (its id) was carried out: {@code error} null, or why not. */
+    static native void webViewReply(long handle, int id, String request, String error);
 
     /**
      * `onPaste`: the pasted text, the images opened ({@link Picker.Handles}: read here into native memory, at most
@@ -459,6 +514,18 @@ final class Native {
     static native float[] afterBatch(long handle, long seq);
 
     static native float[] tick(long handle, long frameNanos);
+
+    /** Whether {@code NSH_FPS} asks for the performance monitor at launch. */
+    static native boolean perfMonitorAtLaunch();
+
+    /** Starts or stops the performance monitor ({@link NshView#setMeasuring}). */
+    static native void perfMonitor(long handle, boolean on);
+
+    /** The UI thread spent {@code nanos} on work of {@code kind} ({@code NshView.PERF_*}) while measuring. */
+    static native void perfWork(long handle, int kind, long nanos, boolean changed);
+
+    /** The display refreshed while measuring; {@code periodNanos}: its refresh period. */
+    static native void perfVsync(long handle, long periodNanos);
 
     /** Runs the functions the app asked to run on the UI thread. */
     static native void runMainThreadTasks(long handle);
@@ -501,7 +568,7 @@ final class Native {
      * Shader view {@code id}'s transition starts, {@code ms} long; whether it
      * runs (not without a GPU: the children show as they are).
      */
-    static native boolean shaderTransition(long handle, int id, float ms);
+    static native boolean shaderTransition(long handle, int id, float ms, boolean reverse);
 
     /**
      * Page or dialog {@code page} comes or goes ({@code reverse}) through

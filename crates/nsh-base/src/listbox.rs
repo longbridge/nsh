@@ -56,6 +56,8 @@
 //! combobox of several values toggles the item and stays open.
 
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     hash::{Hash, Hasher},
     rc::Rc,
     time::Duration,
@@ -69,6 +71,7 @@ use nsh_core::{
     time::{Instant, now},
 };
 use rustc_hash::FxHasher;
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     popup::{self, DropdownFrame, OpenChangeReason, Presence},
@@ -1024,7 +1027,21 @@ impl Listbox {
 /// changing (the list opening or closing, the focus moving) ends the
 /// string, as the components then start typeahead again.
 pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
+    bind_typeahead_when(active, || When::NotEditing, typed);
+}
+
+/// [`bind_typeahead`] taking the characters (and Space while a string is
+/// being typed) as `when` says: [`When::Always`] while a text input
+/// outside the list keeps editing under a list that takes its keys (a
+/// menu the pointer opened over a field), [`When::NotEditing`] otherwise.
+/// What `when` reads changing binds them again, with the string kept.
+pub(crate) fn bind_typeahead_when(
+    active: impl Fn() -> bool + 'static,
+    when: impl Fn() -> When + 'static,
+    typed: Rc<dyn Fn(char)>,
+) {
     let active = Rc::new(active);
+    let when = computed(when);
     let typing = signal(false);
     let pause = stored(None::<Spawned<()>>);
     {
@@ -1062,6 +1079,7 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
             let took = took.clone();
             on_key_char(
                 KeyOptions {
+                    when: when.get(),
                     repeat: false,
                     ..Default::default()
                 },
@@ -1081,7 +1099,7 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
         on_key_with(
             "space",
             KeyOptions {
-                when: When::NotEditing,
+                when: when.get(),
                 repeat: false,
                 // Over the focused control's press (a trigger's, an
                 // item's) and over the Space the components bind
@@ -1261,6 +1279,8 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
                 // The desktops type into it at once; a touch screen's
                 // keyboard comes when the user asks.
                 .auto_focus(!sheet)
+                // A filter matches what is typed, as in a combobox.
+                .auto_correct(false)
                 .app_class(field.class)
                 .inline_style(move || field.style.get())
                 .on_change(move |text: &str| {
@@ -1269,18 +1289,6 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
                 })
         },
     );
-    let terminal = is_terminal();
-    // Bump the cross-fit epoch whenever `items` changes so replacing items
-    // (even with identical keys and count) re-measures the popup width.
-    let fit_epoch = (!sheet && !terminal).then(|| {
-        let epoch = stored(0u64);
-        computed(move || {
-            lb.items.with(|_| {});
-            let next = epoch.get().wrapping_add(1).max(1);
-            epoch.replace(next);
-            next
-        })
-    });
     let rows = {
         let hooks = hooks.clone();
         list(
@@ -1289,7 +1297,6 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         )
         .keys(move || lb.shown.with(|s| s.keys.clone()))
         .viewport(ListViewport::Parent)
-        .when_some(fit_epoch, |l, epoch| l.fit_cross(move || epoch.get()))
         .viewability(Viewability {
             item_visible_threshold: Some(IN_VIEW),
             ..Viewability::default()
@@ -1318,12 +1325,11 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         })
         .flex_shrink(1.0)
         .min_h(px(0.0))
-        .min_w(px(0.0))
         // An option acts on the first tap while the software keyboard is
         // up (a combobox's own field, or an input outside): it does not
         // only dismiss the keyboard.
         .keyboard_taps(KeyboardTaps::Handled)
-        .when(terminal, |v| v.min_w(move || Length::from(widest())))
+        .when(is_terminal(), |v| v.min_w(move || Length::from(widest())))
         .app_class(parts.list_class)
         .inline_style(parts.list_style)
         .child(rows);
@@ -1339,12 +1345,14 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         move || field.is_some() && lb.searchable.get() && crate::terminal::is_terminal(),
         crate::terminal::rule_line,
     );
+    let sizer = (!is_terminal() && !sheet).then(|| sizer(lb, parts));
     let mut content = vec![
         search.into_element(),
         rule.into_element(),
         list.into_element(),
         empty.into_element(),
     ];
+    content.extend(sizer);
     if let Some(footer) = parts.footer {
         let part = when(
             move || footer.content.with(Option::is_some),
@@ -1358,6 +1366,128 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         content.push(part.into_element());
     }
     content
+}
+
+/// What `renderItem` draws of `entry`, under a key of its own for `place`.
+/// In the row's content box: it fills the row and shrinks to it, so the
+/// app's `min-w-0` / `flex-1` / a clamped text hold.
+fn drawn_item(parts: Parts, place: &'static str, entry: Memo<Option<SelectEntry>>) -> AnyElement {
+    dynamic(move || {
+        let render = parts.render_item.get()?;
+        let entry = entry.get()?;
+        Some(
+            render
+                .render(format!("{place}:{}", entry.index), entry)
+                .flex_auto(),
+        )
+    })
+}
+
+/// What `renderGroup` draws of a section's title and its first item, under
+/// a key of its own for `place`. In the header's box, as a child of its
+/// own: it fills and shrinks to the header (a view's default is
+/// `shrink-0`).
+fn drawn_group(
+    parts: Parts,
+    place: &'static str,
+    group: Memo<Option<(SharedString, usize)>>,
+) -> AnyElement {
+    dynamic(move || {
+        let render = parts.render_group.get()?;
+        let (title, first) = group.get()?;
+        Some(
+            render
+                .render(format!("{place}:{first}"), SelectGroup { title })
+                .flex_auto(),
+        )
+    })
+}
+
+/// How many of the longest titles [`widest`] measures.
+const MEASURED: usize = 8;
+
+/// Which of `titles` is the widest: the longest few by columns (a CJK
+/// character is two), measured. A list of thousands shapes no more text
+/// than that.
+fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
+    let mut longest = BinaryHeap::with_capacity(MEASURED + 1);
+    for (at, title) in titles {
+        longest.push(Reverse((title.width(), Reverse(at), title)));
+        if longest.len() > MEASURED {
+            longest.pop();
+        }
+    }
+    longest
+        .into_iter()
+        .map(|Reverse((_, Reverse(at), title))| (measure_text("", title), Reverse(at)))
+        .max_by(|a, b| a.0.0.total_cmp(&b.0.0).then(a.1.cmp(&b.1)))
+        .map(|(_, Reverse(at))| at)
+}
+
+/// What gives a popup its width: its rows are made as they come into view,
+/// so they tell none. Rows of no height, unseen and unheard, drawn as the
+/// item with the widest title and the header with the widest are. Of all
+/// the items rather than the ones the query leaves: the list keeps its
+/// width while the user types, as it does while they scroll.
+fn sizer(lb: Listbox, parts: Parts) -> AnyElement {
+    let entry = computed(move || {
+        lb.items.with(|items| {
+            let at = widest(items.iter().map(|i| &*i.title).enumerate())?;
+            Some(SelectEntry::of(&items[at], at))
+        })
+    });
+    let group = computed(move || {
+        lb.items.with(|items| {
+            let at = widest(items.iter().enumerate().filter_map(|(at, item)| {
+                let title = item.group.as_ref()?;
+                let first = at == 0 || items[at - 1].group.as_ref() != Some(title);
+                first.then_some((at, &**title))
+            }))?;
+            Some((items[at].group.clone()?, at))
+        })
+    });
+    let custom_item = computed(move || parts.render_item.with(Option::is_some));
+    let custom_group = computed(move || parts.render_group.with(Option::is_some));
+    let grouped = computed(move || group.with(Option::is_some));
+    view()
+        .flex_col()
+        .h(px(0.0))
+        .overflow_hidden()
+        .pointer_events(PointerEvents::None)
+        .accessible(false)
+        .accessibility_elements_hidden(true)
+        .child(
+            view()
+                .flex_shrink(0.0)
+                .focusable(false)
+                .app_class(parts.item_class)
+                .inline_style(move || parts.item_style.get())
+                .child(dynamic(move || match custom_item.get() {
+                    true => drawn_item(parts, "sizer", entry),
+                    false => text(move || {
+                        entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
+                    })
+                    .into_element(),
+                })),
+        )
+        .child(when(
+            move || grouped.get(),
+            move || {
+                view()
+                    .flex_shrink(0.0)
+                    .focusable(false)
+                    .app_class(parts.group_class)
+                    .inline_style(parts.group_style)
+                    .child(dynamic(move || match custom_group.get() {
+                        true => drawn_group(parts, "sizer", group),
+                        false => text(move || {
+                            group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
+                        })
+                        .into_element(),
+                    }))
+            },
+        ))
+        .into_element()
 }
 
 /// The row the list shows at `at`: a section's header or an item.
@@ -1391,18 +1521,7 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
         })
         .child(dynamic(move || {
             if custom.get() {
-                let content = dynamic(move || {
-                    let render = parts.render_group.get()?;
-                    let (title, first) = group.get()?;
-                    // In the header's box, as a child of its own: it fills and
-                    // shrinks to the header (a view's default is `shrink-0`).
-                    Some(
-                        render
-                            .render(format!("group:{first}"), SelectGroup { title })
-                            .flex_auto(),
-                    )
-                });
-                return content;
+                return drawn_group(parts, "group", group);
             }
             // A terminal's header reads apart from the rows under it:
             // bold, in the muted foreground.
@@ -1514,17 +1633,7 @@ fn item_row(lb: Listbox, entry: Memo<Option<Row>>, parts: Parts, hooks: Hooks) -
         })
         .child(dynamic(move || {
             if custom.get() {
-                return dynamic(move || {
-                    let render = parts.render_item.get()?;
-                    let entry = entry.get()?;
-                    // In the row's content box: it fills the row and shrinks to
-                    // it, so the app's `min-w-0` / `flex-1` / a clamped text hold.
-                    Some(
-                        render
-                            .render(format!("item:{}", entry.index), entry)
-                            .flex_auto(),
-                    )
-                });
+                return drawn_item(parts, "item", entry);
             }
             let title = text(move || {
                 item.with(|i| i.as_ref().map(|i| i.title.clone()).unwrap_or_default())

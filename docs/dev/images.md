@@ -4,7 +4,12 @@
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
   `BitmapFactory` power-of-two sampling, same coalescing; downloads and file and asset reads run on threads of their own
   apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
-  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. Android's reusable bitmaps are entries of the process
+  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. An image whose
+  view is laid out larger than it was decoded for (a thumbnail that opens, a Markdown image whose box grows once its size
+  is known) decodes again (iOS `Mounter::queue_sharper_image`, Android `Mounter.sharpenImage`): the one shown stays until
+  then, and the app gets no load events for it. On Android an animated image is a new drawable and plays from its first
+  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Android's
+  reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
   baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
@@ -112,7 +117,7 @@
   the image and the `objectPosition` style (`ObjectPosition`, CSS's `object-position`, parsed by
   `css::object_position`; `object-top`, ... set it) places it, both computed by one function, `ResizeMode::fit`
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
-  `scale-down`, on every platform). The
+  `scale-down`, on every platform). iOS and Android decode a `Center` image at its own size, not its view's. The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
   sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
   `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's
@@ -276,9 +281,10 @@
   (`logo@3x.png` probes nothing and ships alone; an SVG, drawn for the screen at any ratio, ships no variants). The ones
   found join `Bundle::assets`, so the dev server, `out/assets`, every package, `.nshpkg` and the web package's asset map
   carry them, and the module gains `scales` (1 first) only when there is one: an app without variants bundles byte for
-  byte as before. Width and height still come from the imported file; a variant that cannot be read fails the build as
-  the imported file does, and one whose pixels are off that size times its scale by a pixel or more is warned about on
-  `nsh::build`.
+  byte as before. Width and height still come from the imported file (with EXIF orientation applied for JPEG, PNG and
+  WebP, and `irot` for HEIC, so rotated bitmaps lay out upright and match their variants); a variant that cannot be read
+  fails the build as the imported file does, and one whose pixels are off that size times its scale by a pixel or more
+  is warned about on `nsh::build`.
   Rust's `asset!` does the same for a crate image (`nsh-macros` `assets.rs`): `ImageAsset::scales` lists the siblings it
   finds (`assets!()` already ships the whole directory) and `include_bytes!`s them, so a changed variant rebuilds the
   crate. It reads each variant's size: one that cannot be read, or whose pixels are off, fails the build (a proc macro

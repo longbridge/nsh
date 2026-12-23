@@ -65,11 +65,8 @@ struct Device {
     /// Set by wgpu's device-lost callback so idle completion polling stops
     /// instead of polling a dead device forever.
     lost: Arc<AtomicBool>,
-    /// Android: the instance and adapter the device came from, which make
-    /// and configure the surfaces of the views' windows.
-    #[cfg(target_os = "android")]
+    /// Shared with renderers during preparation and used for Android surfaces.
     instance: wgpu::Instance,
-    #[cfg(target_os = "android")]
     adapter: wgpu::Adapter,
     vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 }
@@ -132,20 +129,13 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                 device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
                     log::warn!("GPU views: {e}");
                 }));
-                let lost = Arc::new(AtomicBool::new(false));
-                let lost_cb = Arc::clone(&lost);
-                device.set_device_lost_callback(move |reason, msg| {
-                    lost_cb.store(true, Ordering::Release);
-                    log::warn!("GPU views: device lost ({reason:?}): {msg}");
-                });
+                let lost = crate::frames::track_device_loss(&device);
                 log::debug!("GPU views: {info:?}");
                 return Some(Device {
                     device,
                     queue,
                     lost,
-                    #[cfg(target_os = "android")]
                     instance,
-                    #[cfg(target_os = "android")]
                     adapter,
                     vulkan_guard: trying_vulkan.then_some(vulkan_guard).flatten(),
                 });
@@ -936,7 +926,10 @@ fn apply(
             view.shared.external_dirty.store(false, Ordering::Release);
             if let (Some(device), Some(renderer)) = (device, view.renderer.as_mut()) {
                 let waker = make_waker(&view.shared, wake);
-                renderer.prepare(&GpuContext::new(&device.device, &device.queue).with_waker(waker));
+                let cx = GpuContext::new(&device.device, &device.queue)
+                    .with_origin(&device.adapter, &device.instance)
+                    .with_waker(waker);
+                renderer.prepare(&cx);
             } else {
                 // Invalidate any waker owned by a previous renderer on this view.
                 view.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
@@ -1031,9 +1024,11 @@ fn show_on_window(view: &mut RenderView, device: Option<&Device>, window: Option
                 // view until the surface made on it is dropped (above, in
                 // `render`, and when the view goes).
                 if unsafe {
-                    frames
-                        .target
-                        .show_on_window(&device.instance, window.window)
+                    frames.target.show_on_window(
+                        &device.instance,
+                        Arc::clone(&device.lost),
+                        window.window,
+                    )
                 } {
                     view.window = Some(window);
                     true
@@ -1428,6 +1423,45 @@ mod tests {
         );
         // SAFETY: read only.
         assert!(unsafe { layer.0.contents() }.is_none());
+    }
+
+    #[test]
+    fn views_prepare_with_the_original_adapter_and_instance() {
+        struct Probe(Arc<Device>, Arc<AtomicUsize>);
+
+        impl GpuRenderer for Probe {
+            fn prepare(&mut self, cx: &GpuContext<'_>) {
+                assert!(std::ptr::eq(cx.device(), &self.0.device));
+                assert!(std::ptr::eq(cx.queue(), &self.0.queue));
+                assert!(std::ptr::eq(cx.adapter().unwrap(), &self.0.adapter));
+                assert!(std::ptr::eq(cx.instance().unwrap(), &self.0.instance));
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn render(&mut self, _: &mut GpuFrame<'_>) {}
+        }
+
+        let Some(device) = open_device(None).map(Arc::new) else {
+            eprintln!("Skipping GPU handle checks: no GPU available");
+            return;
+        };
+        let bare = GpuContext::new(&device.device, &device.queue);
+        assert!(bare.adapter().is_none());
+        assert!(bare.instance().is_none());
+
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let source = nsh_gpu::renderer_source({
+            let device = device.clone();
+            let prepared = prepared.clone();
+            move || Probe(device.clone(), prepared.clone())
+        });
+        let mut views = FxHashMap::default();
+        let wake = Default::default();
+        for id in [1, 2] {
+            let command = Command::Set(id, View::default().shared, Some(source.clone()));
+            apply(&mut views, Some(&device), command, &wake);
+        }
+        assert_eq!(prepared.load(Ordering::Relaxed), 2);
     }
 
     #[test]

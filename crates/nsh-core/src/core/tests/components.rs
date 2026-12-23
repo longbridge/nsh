@@ -2192,6 +2192,52 @@ fn nested_components_render_and_report_to_their_parent() {
     assert_eq!(shown, ["In 1", "outer 1"]);
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct ReactiveRootProps {
+    visible: crate::element::Prop<bool>,
+}
+
+#[component]
+fn ReactiveRoot(props: ReactiveRootProps) -> impl IntoElement {
+    view()
+        .h(px(80.0))
+        .inline_style(move || {
+            let display = if props.visible.get() {
+                taffy::Display::Flex
+            } else {
+                taffy::Display::None
+            };
+            crate::element::Style::default().with(
+                crate::StyleKey::Display,
+                crate::PropertyValue::Display(display),
+            )
+        })
+        .child(text("Body"))
+}
+
+#[test]
+fn app_style_update_preserves_reactive_root_inline_style() {
+    let mut c = mount_host::<ReactiveRoot>();
+    let padding = |left| style_op(2, &[("paddingLeft", StyleValue::Number(left))]);
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(0.0));
+
+    c.apply(padding(20.0)).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: rust_prop::<ReactiveRootProps>("visible", Some(json!(true))),
+    })
+    .unwrap();
+    c.commit().unwrap();
+    let body = child_ids(&c, 2)[0];
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(80.0));
+    assert_eq!(c.measure(body).unwrap().frame.origin.x, px(20.0));
+
+    c.apply(padding(48.0)).unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(80.0));
+    assert_eq!(c.measure(body).unwrap().frame.origin.x, px(48.0));
+}
+
 #[test]
 fn the_apps_class_goes_last_and_unknown_components_render_nothing() {
     let mut c = core_with_tally();
@@ -6293,6 +6339,121 @@ fn nested_lazy_children_close_together() {
     // And open again.
     assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
     assert_eq!(texts(&c.commit().unwrap()), ["deep"]);
+}
+
+/// A lazy component forwarding its children into a nested lazy component
+/// through an inner reactive region (`dynamic`).
+#[derive(Clone, Copy, PartialEq, Props)]
+struct WrappedDrawerProps {
+    #[prop(default)]
+    open: crate::element::Prop<bool>,
+    #[prop(lazy)]
+    children: crate::element::Prop<Children>,
+}
+
+#[component]
+fn WrappedDrawer(props: WrappedDrawerProps) -> impl IntoElement {
+    drawer()
+        .open(props.open)
+        .child(dynamic(move || props.children.get()))
+}
+
+#[test]
+fn nested_region_children_reset_on_close() {
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry.register::<WrappedDrawer>();
+    c.set_components(registry);
+    let set_open = |v: bool| Op::SetProp {
+        id: 2,
+        prop: rust_prop::<WrappedDrawerProps>("open", Some(json!(v))),
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Component(std::any::type_name::<WrappedDrawer>().into()),
+            },
+            set_open(true),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let take_children_wanted = |c: &mut Core<_>| {
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        events.into_iter().find_map(|e| match e {
+            crate::element::JsEvent::Children { host: 2, wanted } => Some(wanted),
+            _ => None,
+        })
+    };
+    c.commit();
+    assert_eq!(
+        take_children_wanted(&mut c),
+        Some(true),
+        "opening places children and requests lazy JS children"
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 100,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 100,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+
+    // Closing collapses the outer lazy region and releases the inner dynamic region:
+    // `children_at` must reset to `Placement::None` so `wanted: false` fires and
+    // reopening does not log "a view places its children once".
+    apply(&mut c, vec![set_open(false)]);
+    c.commit();
+    assert_eq!(
+        c.components.instances[&2].children_at,
+        crate::core::components::Placement::None,
+        "children_at cleared when nested region holding Part::Children is released"
+    );
+    assert_eq!(
+        take_children_wanted(&mut c),
+        Some(false),
+        "closing notifies JS to drop lazy children"
+    );
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 100,
+        }],
+    );
+    c.commit();
+
+    // Reopening places children cleanly again.
+    apply(&mut c, vec![set_open(true)]);
+    c.commit();
+    assert_ne!(
+        c.components.instances[&2].children_at,
+        crate::core::components::Placement::None,
+        "reopening places children again"
+    );
+    assert_eq!(
+        take_children_wanted(&mut c),
+        Some(true),
+        "reopening requests lazy JS children again"
+    );
 }
 
 /// Pastes the clipboard's text when pressed, if it holds some.

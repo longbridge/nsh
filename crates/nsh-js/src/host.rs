@@ -44,6 +44,9 @@ type ExitHandler = Rc<dyn Fn(i32)>;
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) ops: RefCell<Vec<Op>>,
+    /// Where in `ops` each run of one component's props begins and ends:
+    /// the ops one element update wrote together, as only the writer knows.
+    pub(crate) prop_runs: RefCell<nsh_core::PropRuns>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -222,25 +225,13 @@ impl Host {
                     .track(&cx, promise, reason, handled);
             },
         ))));
-        cx.with(|cx| {
-            crate::state::install(&cx, shared.clone(), &options.ui_sets, options.posts.clone());
-            web::web(cx.as_raw().as_ptr()).base_url = options
-                .base_url
-                .as_deref()
-                .and_then(|u| url::Url::parse(u).ok());
-            install(&cx, &shared)?;
-            crate::standard::install(&cx)?;
-            // Before hardening freezes the globals.
-            crate::clock::install(&cx)?;
-            if options.harden {
-                sandbox::harden(&cx)?;
-            }
-            Ok(())
-        })
-        .map_err(|e| cx.with(|cx| JsError::from_engine(&cx, e)))?;
         // SAFETY: the context is live; its runtime outlives it.
         let raw_rt = cx.with(|cx| unsafe { qjs::JS_GetRuntime(cx.as_raw().as_ptr()) });
-        Ok(Host {
+        // Construct `Host` before installing context state so any early error
+        // (or unwind) drops `Host` and runs `stop_work()` in the safe order:
+        // `state::uninstall`, `cx.retire`, clearing the rejection tracker and
+        // `shared.rejections`, then dropping `rt`.
+        let host = Host {
             raw_rt,
             auto_gcs: Cell::new((0, Duration::ZERO)),
             cx,
@@ -255,7 +246,58 @@ impl Host {
             evaluations: RefCell::new(Vec::new()),
             entry_depth: Cell::new(0),
             coverage: RefCell::new(None),
-        })
+        };
+        host.cx
+            .with(|cx| {
+                crate::state::install(
+                    &cx,
+                    host.shared.clone(),
+                    &options.ui_sets,
+                    options.posts.clone(),
+                )?;
+                web::web(cx.as_raw().as_ptr()).base_url = options
+                    .base_url
+                    .as_deref()
+                    .and_then(|u| url::Url::parse(u).ok());
+                install(&cx, &host.shared)?;
+                crate::standard::install(&cx)?;
+                // Before hardening freezes the globals.
+                crate::clock::install(&cx)?;
+                if options.harden {
+                    sandbox::harden(&cx)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                host.cx.with(|cx| {
+                    // Runtime-level C APIs (such as `JS_NewClass`) can fail on
+                    // OOM without setting a pending JS exception; map an
+                    // exception-less `Error::Exception` to `Error::Allocation`
+                    // instead of surfacing a misleading "uninitialized" error.
+                    let e = match e {
+                        rquickjs::Error::Exception
+                            // SAFETY: reading the exception flag of a live context.
+                            if unsafe { !qjs::JS_HasException(cx.as_raw().as_ptr()) } =>
+                        {
+                            rquickjs::Error::Allocation
+                        }
+                        other => other,
+                    };
+                    let err = JsError::from_engine(&cx, e);
+                    // On heap exhaustion, QuickJS may leave a `null` exception
+                    // or fail to allocate the error message string while
+                    // formatting it; surface an explicit allocation error.
+                    if host.exhausted.load(Ordering::Relaxed)
+                        && !err.message.to_ascii_lowercase().contains("memory")
+                        && !err.message.to_ascii_lowercase().contains("allocation")
+                    {
+                        JsError::from(rquickjs::Error::Allocation)
+                    } else {
+                        err
+                    }
+                })
+            })?;
+        Ok(host)
     }
 
     /// Aborts running JS (with an uncatchable exception) once `stop` is
@@ -299,20 +341,22 @@ impl Host {
         let running = self.budget.run(phase);
         let outer = self.entry_depth.get() == 1;
         let watch = (outer && self.rt.borrow().is_some()).then(|| {
+            // QuickJS resets the threshold after each collection it starts
+            // by itself, to 1.5 times the live heap; nothing else in a call
+            // into JS sets it. When the heap comes back to the same size (an
+            // animation's steady state) that is the value it had, so mark it
+            // first: one byte more, a value the reset does not write (it is
+            // even wherever `malloc` sizes are).
             // SAFETY: the live runtime of this host.
-            (
-                unsafe { qjs::JS_GetGCThreshold(self.raw_rt) },
-                Instant::now(),
-            )
+            let marked = unsafe { qjs::JS_GetGCThreshold(self.raw_rt) } | 1;
+            unsafe { qjs::JS_SetGCThreshold(self.raw_rt, marked) };
+            (marked, Instant::now())
         });
         let result = f();
-        if let Some((before, start)) = watch {
-            // QuickJS resets the threshold after each collection it starts
-            // by itself (to 1.5 times the live heap); nothing else in a call
-            // into JS sets it.
+        if let Some((marked, start)) = watch {
             // SAFETY: as above.
             if self.rt.borrow().is_some()
-                && unsafe { qjs::JS_GetGCThreshold(self.raw_rt) } != before
+                && unsafe { qjs::JS_GetGCThreshold(self.raw_rt) } != marked
             {
                 let (count, longest) = self.auto_gcs.get();
                 self.auto_gcs.set((count + 1, longest.max(start.elapsed())));
@@ -633,6 +677,79 @@ impl Host {
         });
     }
 
+    /// Sets the engine-internal handler for runtime extension events
+    /// (`Extensions.install`, `Extensions.uninstall`, activation, and restore).
+    #[doc(hidden)]
+    pub fn set_extension_runtime_handler(
+        &self,
+        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+    ) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_runtime_handler(handler)
+        });
+    }
+
+    /// Picks the next chunk specifier for extension `id` in this VM.
+    #[doc(hidden)]
+    pub fn next_extension_chunk(&self, id: &str) -> (String, bool) {
+        self.cx.with(|cx| {
+            let raw = cx.as_raw().as_ptr();
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(raw)).extensions }.next_chunk(raw, id)
+        })
+    }
+
+    /// Settles a pending runtime `Extensions.install` request and runs the
+    /// resulting microtasks.
+    #[doc(hidden)]
+    pub fn complete_extension_install(
+        &self,
+        request_id: u64,
+        result: Result<(nsh_core::runtime::ExtensionInfo, String), (String, Option<&'static str>)>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_install(raw, request_id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Settles a pending runtime `Extensions.uninstall` request and runs the
+    /// resulting microtasks.
+    #[doc(hidden)]
+    pub fn complete_extension_uninstall(
+        &self,
+        request_id: u64,
+        id: &str,
+        result: Result<(), (String, Option<&'static str>)>,
+    ) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                // SAFETY: the context's state, for this call.
+                unsafe { &(*crate::state::state(raw)).extensions }
+                    .complete_uninstall(raw, request_id, id, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Updates the reported state of extension `id` in `Extensions.list()`.
+    #[doc(hidden)]
+    pub fn set_extension_state(&self, id: &str, state: nsh_core::runtime::ExtensionState) {
+        self.cx.with(|cx| {
+            // SAFETY: the context's state, for this call.
+            unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
+                .set_state(id, state);
+        });
+    }
+
     /// Moves the ids of the chunks the app imports and the VM does not have
     /// (since the last call) into `out`: the host loads each and hands it
     /// over with [`Host::add_chunk_source`] or [`Host::chunk_failed`].
@@ -693,7 +810,16 @@ impl Host {
                 let raw = cx.as_raw().as_ptr();
                 // Nodes hold their handlers natively: check before allocating
                 // JS payload objects for unhandled events.
-                let Some(handler) = crate::dom::handler(raw, id, event) else {
+                let handler = crate::dom::handler(raw, id, event);
+                // An interrupted push can still send its opening end after
+                // removal. Only the closing end retires the callbacks.
+                if event == EventKind::TransitionEnd
+                    && let EventPayload::Map(fields) = payload
+                    && fields.contains(&("closing", PayloadValue::Bool(true)))
+                {
+                    crate::dom::forget_transition(raw, id);
+                }
+                let Some(handler) = handler else {
                     return;
                 };
                 // SAFETY: an owned function value of this context.
@@ -848,8 +974,16 @@ impl Host {
         });
     }
 
-    /// Moves the ops committed by JS since the last call into `out`.
-    pub fn take_ops(&self, out: &mut Vec<Op>) {
+    /// Takes the ops committed by JS since the last call, with the runs of
+    /// props that one element update wrote.
+    pub fn take_ops(&self) -> nsh_core::TakenOps {
+        let mut taken = nsh_core::TakenOps::default();
+        self.shared.prop_runs.borrow_mut().take(0, &mut taken.runs);
+        self.move_ops(&mut taken.ops);
+        taken
+    }
+
+    fn move_ops(&self, out: &mut Vec<Op>) {
         let mut ops = self.shared.ops.borrow_mut();
         if out.is_empty() {
             std::mem::swap(out, &mut ops);
@@ -1189,7 +1323,7 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn run_posted_without_core(&self) {
         let mut ops = Vec::new();
-        self.take_ops(&mut ops);
+        ops.extend(self.take_ops().ops);
         self.apply_posts(&mut ops);
         self.run_posted();
     }
@@ -1316,6 +1450,22 @@ impl Host {
             self.cx.with(|cx| {
                 let raw = cx.as_raw().as_ptr();
                 let result = match crate::env::set_input_modality(raw, modality) {
+                    Ok(()) => Ok(()),
+                    Err(()) => Err(rquickjs::Error::Exception),
+                };
+                self.report(&cx, result);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Publishes the app's appearance override (`set_color_scheme` in Rust)
+    /// to JS (`colorScheme()`, `accentColor()`).
+    pub fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                let result = match crate::env::apply_appearance(raw, appearance) {
                     Ok(()) => Ok(()),
                     Err(()) => Err(rquickjs::Error::Exception),
                 };
@@ -2213,7 +2363,7 @@ fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     console::install(cx)?;
     web::install(cx.as_raw().as_ptr())?;
     crate::chunks::install(cx.as_raw().as_ptr()).map_err(|_| rquickjs::Error::Exception)?;
-    crate::dom::install_globals(cx.as_raw().as_ptr());
+    crate::dom::install_globals(cx.as_raw().as_ptr())?;
 
     for (name, repeat) in [("setTimeout", false), ("setInterval", true)] {
         let s = shared.clone();
@@ -2311,6 +2461,34 @@ mod tests {
         assert_eq!(host.take_auto_gcs().0, 0);
     }
 
+    /// A collection that leaves the heap at the size the last one did
+    /// resets the threshold to the value it had; it is counted all the same
+    /// (an animation making the same cyclic garbage every frame).
+    #[test]
+    fn records_collections_that_leave_the_same_heap() {
+        let host = Host::new().unwrap();
+        host.eval_script(
+            "frame.js",
+            "globalThis.keep = Array.from({ length: 100000 }, (_, i) => ({ i }));
+             globalThis.frame = () => { for (let i = 0; i < 5000; i++) { const a = {}; const b = { a }; a.b = b; } };",
+        )
+        .unwrap();
+        // A call that shrinks the heap collected (the garbage it made is
+        // cyclic: only the collector frees it).
+        host.take_auto_gcs();
+        let mut collected = 0;
+        for _ in 0..200 {
+            let before = host.heap_bytes();
+            host.eval_script("call.js", "frame()").unwrap();
+            let counted = host.take_auto_gcs().0;
+            if host.heap_bytes() < before {
+                collected += 1;
+                assert_eq!(counted, 1, "collection {collected} not counted");
+            }
+        }
+        assert!(collected > 2, "only {collected} collections");
+    }
+
     /// A bundle names the release it is built for; one that names none, or
     /// one the runtime cannot read, is the first compatible release's.
     #[test]
@@ -2370,7 +2548,7 @@ mod tests {
         .unwrap();
         assert!(host.has_pending_ops());
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         assert!(!host.has_pending_ops());
         let mut children = Vec::new();
         let mut texts = std::collections::HashMap::new();
@@ -2677,7 +2855,7 @@ insert(root, cond(() => shown(), () => component(Ticker, {{}})));"#
 
     fn ops(host: &Host) -> Vec<Op> {
         let mut out = Vec::new();
-        host.take_ops(&mut out);
+        out.extend(host.take_ops().ops);
         out
     }
 
@@ -2916,6 +3094,90 @@ const report = (v) => text(String(v));
         assert_eq!(Rc::strong_count(&captured), 1);
         assert!(host.shared.system_exit_handler.borrow().is_none());
         host.stop("idempotent stop".into());
+    }
+
+    /// Two props of one component, which a getter reads.
+    #[derive(Default)]
+    struct Duo;
+
+    #[derive(Clone, PartialEq, nsh_core::prelude::Props)]
+    struct DuoProps {
+        #[prop(default)]
+        a: nsh_core::element::Prop<u32>,
+        #[prop(default)]
+        b: nsh_core::element::Prop<u32>,
+    }
+
+    impl nsh_core::prelude::Component for Duo {
+        type Props = DuoProps;
+        type Event = nsh_core::prelude::NoEvent;
+
+        fn view(
+            props: DuoProps,
+            _: nsh_core::prelude::Scope<nsh_core::prelude::NoEvent>,
+        ) -> impl nsh_core::prelude::IntoElement {
+            nsh_core::prelude::text(move || format!("{} {}", props.a.get(), props.b.get()))
+        }
+    }
+
+    /// A host callback that takes the ops while a component's props are being
+    /// written (a getter of the first prop calls `process.exit`, whose
+    /// handler takes them) leaves no run that ends before it starts: the
+    /// run is the ops queued after the take.
+    #[test]
+    fn a_take_in_the_middle_of_a_props_run_leaves_the_ops_after_it_as_the_run() {
+        let mut registry = nsh_core::element::Registry::ui_set("test/duo");
+        registry.register::<Duo>();
+        let host = Rc::new(
+            Host::with_options(HostOptions {
+                ui_sets: vec![registry],
+                ..HostOptions::default()
+            })
+            .unwrap(),
+        );
+        let mut declared = nsh_core::access::Capabilities::default();
+        declared.process.exit = true;
+        host.set_system_access(
+            nsh_core::access::Access {
+                declared,
+                granted: None,
+            },
+            None,
+        );
+        let taken = Rc::new(RefCell::new((Vec::new(), Vec::new())));
+        let (watching, into) = (Rc::downgrade(&host), taken.clone());
+        host.set_exit_handler(Rc::new(move |_| {
+            let taken = watching.upgrade().unwrap().take_ops();
+            let (ops, runs) = &mut *into.borrow_mut();
+            ops.extend(taken.ops);
+            runs.extend(taken.runs);
+        }));
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { exit } from "process";
+            import { Duo } from "test/duo";
+            mount(() => Duo({ get a() { exit(0); return 1; }, get b() { return 2; } }));
+        "#,
+        )
+        .unwrap();
+        assert!(
+            !taken.borrow().0.is_empty(),
+            "the handler took the ops queued so far"
+        );
+        let nsh_core::TakenOps { ops, runs } = host.take_ops();
+        assert_eq!(
+            runs.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+            [(0, 2)],
+            "the two props queued after the take: {ops:?}"
+        );
+        assert!(ops[..2].iter().all(|op| matches!(
+            op,
+            Op::SetProp {
+                prop: nsh_core::Prop::RustProp(..),
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -3362,6 +3624,13 @@ const report = (v) => text(String(v));
     /// `Asia/Singapore` (+07:30 at epoch 0), `JST-9`, and
     /// `CET-1CEST,M3.5.0,M10.5.0/3`, whose summer instant shows a zone
     /// named by one offset.
+    ///
+    /// The fixed-offset environment zones simulate other machines only
+    /// where this machine's zone is named or observes no daylight saving:
+    /// where neither the C library nor the platform names it (a bare host
+    /// on Windows), `resolvedOptions()` reports the current offset, local
+    /// time only in the half of the year it was taken from. The named-zone
+    /// iteration runs everywhere; it is what real hosts' platforms report.
     #[test]
     fn names_the_zone_it_formats_local_time_in() {
         let host = Host::new().unwrap();
@@ -3380,13 +3649,35 @@ const report = (v) => text(String(v));
             report(differ.length === 0 ? "agrees" : `${{zone}}: ${{differ.map((t) => named.format(t) + " vs " + local.format(t))}}`);
             "#
         );
-        for zone in ["UTC", "+08:00", "Asia/Tokyo"] {
+        // This machine's zone as the default environment reports it, and
+        // whether it observes daylight saving, by the engine's local times.
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(new Intl.DateTimeFormat().resolvedOptions().timeZone);
+            report(new Date(2026, 0, 15).getTimezoneOffset() !== new Date(2026, 6, 15).getTimezoneOffset());
+            "#
+        ))
+        .unwrap();
+        let probe = reported(&host);
+        let named = probe[0]
+            .chars()
+            .next()
+            .is_some_and(|c| c != '+' && c != '-');
+        let observes_dst = probe[1] == "true";
+        let mut zones = Vec::new();
+        if named || !observes_dst {
+            zones.extend(["UTC", "+08:00"]);
+        }
+        zones.push("Asia/Tokyo");
+        let mut expected = Vec::new();
+        for zone in zones {
             let mut env = Environment::default();
             env.locale_settings.time_zone = nsh_core::platform::TimeZone::parse(zone).unwrap();
             host.set_environment(&env);
             host.eval_source(&script).unwrap();
+            expected.push("agrees");
         }
-        assert_eq!(reported(&host), ["agrees", "agrees", "agrees"]);
+        assert_eq!(reported(&host), expected);
     }
 
     /// `Intl` and the `toLocaleString`s format natively, in the device's
@@ -4312,6 +4603,81 @@ const report = (v) => text(String(v));
         println!("dst-dates: {}", reported.join(""));
     }
 
+    /// On Windows a local `Date` uses the offset in force at its own instant,
+    /// not today's (ECMA-262 `UTC(t)`; the `_WIN32` offset lookup ignored its
+    /// instant, #6489). Expected offsets come from
+    /// `SystemTimeToTzSpecificLocalTime` for the machine's zone, so this
+    /// catches the bug only where the zone observes daylight time; Windows
+    /// reads the system zone, so unlike the Unix test above there is no
+    /// per-process zone to iterate.
+    #[cfg(all(windows, not(target_arch = "wasm32")))]
+    #[test]
+    fn local_dates_use_offset_at_their_instant_on_windows() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SystemTimeToTzSpecificLocalTime(
+                zone: *const core::ffi::c_void,
+                utc: *const SystemTime,
+                local: *mut SystemTime,
+            ) -> i32;
+        }
+        // Minutes from local time to UTC at the 15th of `month` in `year`,
+        // 16:00 UTC, as JS `getTimezoneOffset` returns it.
+        fn expected_offset(year: u16, month: u16) -> i64 {
+            let utc = SystemTime {
+                year,
+                month,
+                day: 15,
+                hour: 16,
+                ..Default::default()
+            };
+            let mut local = SystemTime::default();
+            // SAFETY: `utc` and `local` are valid `SYSTEMTIME` values, and a
+            // null zone selects the machine's time zone.
+            assert_ne!(
+                unsafe { SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc, &mut local) },
+                0
+            );
+            (15 - local.day as i64) * 1440 + 16 * 60
+                - (local.hour as i64 * 60 + local.minute as i64)
+        }
+
+        let mut script = String::from(REPORT);
+        let mut expected = Vec::new();
+        // Both halves of 2026, plus March 2006: US daylight time then began
+        // on the first Sunday of April, not the second Sunday of March, so
+        // the year's own rules decide it.
+        for (year, month) in [(2026, 1), (2026, 4), (2026, 7), (2026, 10), (2006, 3)] {
+            let offset = expected_offset(year, month);
+            let local_minutes = 16 * 60 - offset;
+            let (hour, minute) = (local_minutes.div_euclid(60), local_minutes.rem_euclid(60));
+            let js_month = month - 1;
+            script.push_str(&format!(
+                "report(new Date(Date.UTC({year}, {js_month}, 15, 16)).getTimezoneOffset());\n"
+            ));
+            script.push_str(&format!(
+                "report(new Date({year}, {js_month}, 15, {hour}, {minute}).toISOString());\n"
+            ));
+            expected.push(offset.to_string());
+            expected.push(format!("{year}-{month:02}-15T16:00:00.000Z"));
+        }
+        let host = Host::new().unwrap();
+        host.eval_source(&script).unwrap();
+        assert_eq!(reported(&host), expected);
+    }
+
     #[test]
     fn timers_fire_in_order_and_cancel() {
         let host = Host::new().unwrap();
@@ -4567,6 +4933,69 @@ const report = (v) => text(String(v));
             .count();
         assert_eq!(created, 1);
         assert!(host.fatal().is_none());
+    }
+
+    #[test]
+    fn a_popped_page_hears_its_interrupted_push_and_closing_transition_across_gc() {
+        use nsh_core::navigation::transition_payload;
+
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![nsh_base::registry()],
+            ..Default::default()
+        })
+        .unwrap();
+        host.eval_source(
+            r#"import { component, text } from "nsh:rt";
+            import { mount } from "nsh";
+            import { createNavStack, NavPage, NavStack } from "nsh/base";
+            const nav = createNavStack(["root", "detail"]);
+            globalThis.popDetail = () => nav.pop();
+            mount(() => component(NavStack, {
+                state: nav,
+                children: route => component(NavPage, {
+                    onTransitionStart: e => text(route + ":start:" + e.closing),
+                    onTransitionEnd: e => text(route + ":end:" + e.closing),
+                }),
+            }));"#,
+        )
+        .unwrap();
+        let detail = ops(&host)
+            .into_iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::Screen,
+                } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.dispatch_event(
+            detail,
+            EventKind::TransitionStart,
+            &transition_payload(false),
+        );
+        host.eval_source("popDetail();").unwrap();
+        host.collect_garbage();
+        host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(false));
+        host.dispatch_event(
+            detail,
+            EventKind::TransitionStart,
+            &transition_payload(true),
+        );
+        host.collect_garbage();
+        for _ in 0..2 {
+            host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(true));
+        }
+        assert_eq!(
+            reported(&host),
+            [
+                "detail:start:false",
+                "detail:end:false",
+                "detail:start:true",
+                "detail:end:true",
+            ]
+        );
     }
 
     #[test]
@@ -5263,7 +5692,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -5378,7 +5807,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -5426,7 +5855,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {
@@ -5461,6 +5890,91 @@ source.set(2);"#,
         );
     }
 
+    /// A failure after `state::install` (here, stack overflow during post-state
+    /// JS initialization such as LLRT standard globals / hardening) must
+    /// uninstall the context state and return the original `JsError` without
+    /// aborting inside `JS_FreeRuntime`.
+    #[test]
+    fn with_options_cleans_up_when_init_hits_stack_limit() {
+        let err = Host::with_options(HostOptions {
+            limits: Limits {
+                stack_bytes: 1,
+                ..Limits::default()
+            },
+            harden: true,
+            ..HostOptions::default()
+        })
+        .err()
+        .expect("tiny stack limit should fail after state::install");
+        assert!(
+            !err.message.contains("uninitialized"),
+            "unexpected uninitialized error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("stack"),
+            "expected stack overflow error, got: {}",
+            err.message
+        );
+    }
+
+    /// Sampling the heap limit across every initialization step (`Context::full`,
+    /// `state::install`, host globals, `standard::install`, manual clock, and
+    /// hardening) must always return a real allocation error cleanly rather than
+    /// aborting inside QuickJS, until enough memory is available for a working
+    /// host.
+    #[test]
+    fn with_options_cleans_up_on_oom_across_init() {
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _guard = clock.enter();
+        let mut saw_err = false;
+        let mut succeeded = false;
+        for kib in 64..=2048 {
+            let options = HostOptions {
+                limits: Limits {
+                    memory_bytes: kib * 1024,
+                    ..Limits::default()
+                },
+                harden: true,
+                ..HostOptions::default()
+            };
+            match Host::with_options(options) {
+                Ok(host) => {
+                    assert!(!host.has_exception());
+                    succeeded = true;
+                    break;
+                }
+                Err(err) => {
+                    saw_err = true;
+                    assert!(
+                        !err.message.is_empty() && !err.message.contains("uninitialized"),
+                        "misleading error at {kib} KiB: {}",
+                        err.message
+                    );
+                    let msg = err.message.to_ascii_lowercase();
+                    assert!(
+                        err.null || msg.contains("memory") || msg.contains("allocation"),
+                        "expected allocation/OOM error at {kib} KiB, got: {}",
+                        err.message
+                    );
+                }
+            }
+        }
+        assert!(saw_err, "expected at least one OOM failure during sweep");
+        assert!(succeeded, "expected Host::with_options to succeed by 2 MiB");
+
+        // Follow-up sanity check on a separate roomy host: thread-local state
+        // and runtime teardown must remain clean after repeated init failures.
+        let roomy = Host::with_options(HostOptions {
+            harden: true,
+            ..HostOptions::default()
+        })
+        .unwrap();
+        assert!(!roomy.has_exception());
+        let ok: bool = roomy.cx.with(|cx| cx.eval("true").unwrap());
+        assert!(ok);
+    }
+
     /// Micro-benchmark for handled events whose payload is no object of its
     /// own fields, or a size map nested in one (`cargo test --release -p nsh-js
     /// --lib bench_handled_event_payloads -- --ignored --nocapture`).
@@ -5488,7 +6002,7 @@ source.set(2);"#,
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let id = ops
             .iter()
             .find_map(|o| match *o {

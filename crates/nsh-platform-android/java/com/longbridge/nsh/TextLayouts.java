@@ -12,7 +12,6 @@ import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.style.AbsoluteSizeSpan;
-import android.text.style.ForegroundColorSpan;
 import android.text.style.LeadingMarginSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
@@ -68,6 +67,20 @@ final class TextLayouts {
     }
 
     private static final HashMap<String, List<Face>> FAMILIES = new HashMap<>();
+
+    /**
+     * The word that holds the character at UTF-16 offset {@code at} of {@code text}, as the
+     * system's text views find it ({@code BreakIterator}, with its Chinese and Japanese
+     * dictionaries): its start in the high 32 bits and its end in the low ones.
+     */
+    static long wordAt(String text, int at) {
+        java.text.BreakIterator words = java.text.BreakIterator.getWordInstance();
+        words.setText(text);
+        int end = words.following(at);
+        int start = end == java.text.BreakIterator.DONE ? end : words.previous();
+        if (start == java.text.BreakIterator.DONE) return -1;
+        return ((long) start << 32) | end;
+    }
 
     /** Registers a font file; returns an error message, or null. */
     static String registerFont(String family, byte[] data, int minWeight, int maxWeight, boolean italic) {
@@ -733,7 +746,7 @@ final class TextLayouts {
             }
             int f = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
             s.setSpan(new AbsoluteSizeSpan(Math.round(size)), start, end, f);
-            s.setSpan(new ForegroundColorSpan(color), start, end, f);
+            s.setSpan(new RunColor(color), start, end, f);
             s.setSpan(new FontSpan(typeface, spacing, features), start, end, f);
             if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
             runStarts[runs] = start;
@@ -1288,6 +1301,40 @@ final class TextLayouts {
             paint.setColor(0);
             paint.clearShadowLayer();
             paint.bgColor = 0;
+        }
+    }
+
+    /** Every run draws opaque, without its shadow ({@link #drawCoverage}). Drawing is on the main thread only. */
+    private static boolean coverage;
+
+    /**
+     * Draws the glyphs of {@code layout} opaque whatever their color (a transparent one too), without shadows or
+     * hidden runs: the shape `backgroundClip: "text"` fills. Not a color filter on the layout's paint: TextLine draws
+     * with a recycled copy of it, and {@code Paint.set} does not copy which filter the native paint has, so
+     * only the first text would get it.
+     */
+    static void drawCoverage(Layout layout, android.graphics.Canvas canvas) {
+        coverage = true;
+        try {
+            layout.draw(canvas);
+        } finally {
+            coverage = false;
+        }
+    }
+
+    /** A run's color, but as {@link #drawCoverage} draws. */
+    private static final class RunColor extends android.text.style.CharacterStyle
+            implements android.text.style.UpdateAppearance {
+        private final int color;
+
+        RunColor(int color) {
+            this.color = color;
+        }
+
+        @Override
+        public void updateDrawState(TextPaint paint) {
+            paint.setColor(coverage ? 0xff000000 : color);
+            if (coverage) paint.clearShadowLayer();
         }
     }
 

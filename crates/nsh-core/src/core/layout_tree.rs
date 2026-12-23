@@ -83,6 +83,15 @@ struct LayoutNode<C> {
     /// a page's views are laid out with one of a few styles, and a style is
     /// large.
     style: Rc<Style>,
+    /// The set of [`LayoutTree::shared`] its style was put in when it got
+    /// it, or [`NOT_SHARED`]: where to find the cache's hold on a style no
+    /// other node has ([`LayoutTree::own_style`]).
+    shared_set: u8,
+    /// How many of its last restyles in a row gave it a style no node had
+    /// ([`OWN_AFTER`]): a node restyled anew each time (an animated `left`)
+    /// keeps its later styles to itself, and shares again every
+    /// [`SHARE_EVERY`] restyles.
+    misses: u8,
     /// Whether its style reads its parent's width and height
     /// ([`reads_parent`]): its cached layouts are keyed by those it reads
     /// only.
@@ -162,6 +171,8 @@ impl<C> LayoutNode<C> {
         LayoutNode {
             reads_parent: reads_parent(&style),
             style,
+            shared_set: NOT_SHARED,
+            misses: 0,
             terminal: None,
             role: Role::default(),
             parent: Link::NONE,
@@ -245,6 +256,19 @@ const SHARED_WAYS: usize = 4;
 
 type SharedSet = [Option<(u64, Rc<Style>)>; SHARED_WAYS];
 
+/// [`LayoutNode::shared_set`] of a style not put in [`LayoutTree::shared`].
+const NOT_SHARED: u8 = u8::MAX;
+const _: () = assert!(SHARED_SETS <= NOT_SHARED as usize);
+/// Restyles in a row to styles no node had after which a node alone in its
+/// style keeps the next ones to itself ([`LayoutTree::set_style`]): three,
+/// so a node that made a style others then took, or toggles to a style of
+/// its own and back (hover), still shares.
+const OWN_AFTER: u8 = 3;
+/// A node keeping its styles to itself tries [`LayoutTree::shared`] again
+/// once in this many restyles, so one that settles on a common style shares
+/// it again.
+const SHARE_EVERY: u8 = 64;
+
 fn key(node: NodeId) -> usize {
     usize::from(node)
 }
@@ -287,14 +311,21 @@ impl<C> LayoutTree<C> {
     /// set-associative cache: rows of a list, cells of a table and runs of
     /// text repeat a bounded set of layout styles.
     pub(crate) fn share(&mut self, style: Style) -> Rc<Style> {
+        self.share_in(style).0
+    }
+
+    /// [`Self::share`], with the set of [`Self::shared`] the style is in
+    /// ([`NOT_SHARED`] for the default style) and whether it was there.
+    fn share_in(&mut self, style: Style) -> (Rc<Style>, u8, bool) {
         if *self.default_style == style {
-            return self.default_style.clone();
+            return (self.default_style.clone(), NOT_SHARED, true);
         }
         let hash = hash_taffy_style(&style);
         if self.shared.is_empty() {
             self.shared = vec![[const { None }; SHARED_WAYS]; SHARED_SETS];
         }
         let index = (hash as usize) & (SHARED_SETS - 1);
+        let at = index as u8;
         let set = &mut self.shared[index];
         for i in 0..SHARED_WAYS {
             let Some((h, ref s)) = set[i] else {
@@ -303,28 +334,55 @@ impl<C> LayoutTree<C> {
                 let rc = Rc::new(style);
                 set[i] = Some((hash, rc.clone()));
                 set[..=i].rotate_right(1);
-                return rc;
+                return (rc, at, false);
             };
             if h == hash && **s == style {
                 let rc = s.clone();
                 if i > 0 {
                     set[..=i].rotate_right(1);
                 }
-                return rc;
+                return (rc, at, true);
             }
         }
         // Evict the least-recently-used way (at the end) and insert at front.
         let rc = Rc::new(style);
         set[SHARED_WAYS - 1] = Some((hash, rc.clone()));
         set.rotate_right(1);
-        rc
+        (rc, at, false)
+    }
+
+    /// Whether `node` is the only node with its style, letting go of the
+    /// cache's hold on it.
+    fn own_style(&mut self, node: NodeId) -> bool {
+        let n = &mut self.nodes[key(node)];
+        match Rc::strong_count(&n.style) {
+            1 => true,
+            2 if n.shared_set != NOT_SHARED => {
+                let set = &mut self.shared[n.shared_set as usize];
+                let Some(i) = set
+                    .iter()
+                    .position(|e| e.as_ref().is_some_and(|(_, s)| Rc::ptr_eq(s, &n.style)))
+                else {
+                    // Evicted: the other holder is another node.
+                    return false;
+                };
+                // Keep the entries packed at the front of the set.
+                set[i] = None;
+                set[i..].rotate_left(1);
+                n.shared_set = NOT_SHARED;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn insert(&mut self, style: Style, context: Option<C>, children: &[NodeId]) -> NodeId {
         if has_baseline(&style) {
             self.baseline_nodes += 1;
         }
-        let mut node = LayoutNode::new(self.share(style), context);
+        let (style, shared_set, _) = self.share_in(style);
+        let mut node = LayoutNode::new(style, context);
+        node.shared_set = shared_set;
         node.children = children.to_vec();
         let id = NodeId::from(self.nodes.insert(node));
         for &child in children {
@@ -677,12 +735,35 @@ impl<C> LayoutTree<C> {
     /// laid out again (whether it is a boundary or not). The style it has
     /// already changes nothing (a restyle that only changed colors), and
     /// no layout is needed for it: returns whether the style changed.
+    /// A node whose last [`OWN_AFTER`] restyles were to styles no node had,
+    /// and that is alone in its style, keeps the new one to itself: a node
+    /// restyled every frame (an animated `left`) would otherwise hash each
+    /// style and evict a shared one from [`Self::shared`] for a style no
+    /// other node will have.
     pub(crate) fn set_style(&mut self, node: NodeId, style: Style) -> bool {
-        if *self.nodes[key(node)].style == style {
+        let n = &self.nodes[key(node)];
+        if *n.style == style {
             return false;
         }
-        let style = self.share(style);
+        let misses = n.misses;
+        let (style, shared_set, misses) = if (OWN_AFTER..SHARE_EVERY).contains(&misses)
+            && self.own_style(node)
+            && *self.default_style != style
+        {
+            (Rc::new(style), NOT_SHARED, misses + 1)
+        } else {
+            let (style, set, hit) = self.share_in(style);
+            let misses = match (hit, misses) {
+                (true, _) => 0,
+                (false, SHARE_EVERY..) => OWN_AFTER,
+                (false, m) => m + 1,
+            };
+            (style, set, misses)
+        };
         self.apply_shared_style(node, style);
+        let n = &mut self.nodes[key(node)];
+        n.shared_set = shared_set;
+        n.misses = misses;
         true
     }
 
@@ -694,6 +775,9 @@ impl<C> LayoutTree<C> {
             return false;
         }
         self.apply_shared_style(node, style);
+        let n = &mut self.nodes[key(node)];
+        n.shared_set = NOT_SHARED;
+        n.misses = 0;
         true
     }
 
@@ -1095,6 +1179,19 @@ impl<C> LayoutTree<C> {
             && n.aligned == Aligned::Edges
     }
 
+    /// Whether `node` has a recorded full layout and at least one recorded
+    /// leaf measurement since its cache was last cleared.
+    pub(crate) fn has_measured(&self, node: NodeId) -> bool {
+        let n = &self.nodes[key(node)];
+        n.last.is_some() && n.measured.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    /// Whether an ancestor's baseline alignment can read `node`'s first
+    /// baseline.
+    pub(crate) fn aligned(&self, node: NodeId) -> Aligned {
+        self.nodes[key(node)].aligned
+    }
+
     pub(crate) fn measures_as_before<M>(&mut self, node: NodeId, mut measure: M) -> bool
     where
         M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
@@ -1125,13 +1222,6 @@ impl<C> LayoutTree<C> {
     /// did, since it was last laid out.
     pub(crate) fn dirty(&self, node: NodeId) -> bool {
         self.nodes[key(node)].cache.is_empty()
-    }
-
-    /// Whether `node`'s last full layout (`PerformLayout`) still stands, even
-    /// if a `ComputeSize` probe (such as [`Self::max_content_extent`]) has
-    /// populated measuring entries in its cache.
-    pub(crate) fn is_laid_out(&self, node: NodeId) -> bool {
-        self.nodes[key(node)].cache.is_laid_out()
     }
 
     /// Calls `f` with each node under `root` (itself too) that has a
@@ -1281,52 +1371,6 @@ impl<C> LayoutTree<C> {
         })
     }
 
-    /// `node`'s unconstrained natural (max-content) extent along one axis
-    /// (`horizontal`, else vertical): a measuring pass (`RunMode::ComputeSize`,
-    /// `AvailableSpace::MaxContent`) that leaves `node`'s last full layout
-    /// untouched while keeping measuring answers cached.
-    pub(crate) fn max_content_extent<M>(
-        &mut self,
-        node: NodeId,
-        horizontal: bool,
-        measure: M,
-    ) -> f32
-    where
-        M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
-    {
-        let input = LayoutInput {
-            run_mode: RunMode::ComputeSize,
-            sizing_mode: SizingMode::InherentSize,
-            axis: if horizontal {
-                RequestedAxis::Horizontal
-            } else {
-                RequestedAxis::Vertical
-            },
-            known_dimensions: Size::NONE,
-            known_dimensions_are_definite: Size {
-                width: false,
-                height: false,
-            },
-            parent_size: Size::NONE,
-            available_space: Size {
-                width: AvailableSpace::MaxContent,
-                height: AvailableSpace::MaxContent,
-            },
-            vertical_margins_are_collapsible: taffy::Line::FALSE,
-        };
-        let mut view = View {
-            tree: self,
-            measure,
-            framed: false,
-        };
-        let output = view.compute_child_layout(node, input, None);
-        if horizontal {
-            output.size.width
-        } else {
-            output.size.height
-        }
-    }
-
     /// A detached copy of the subtree under `node`, to lay out at another
     /// size ([`Self::layout_copy`]) without touching the original's layouts
     /// or caches: the same styles (shared), holders laid out through as
@@ -1450,6 +1494,41 @@ impl<C> LayoutTree<C> {
             framed: false,
         };
         compute_root_layout(&mut view, root, available);
+    }
+
+    /// Lays out `root` within `available` at definite `width`, restoring its
+    /// own `style` afterward so an auto-width root capped by `max-width` gives
+    /// percentage-sized descendants a definite containing width.
+    pub(crate) fn compute_layout_with_width<M>(
+        &mut self,
+        root: NodeId,
+        width: f32,
+        available: Size<AvailableSpace>,
+        measure: M,
+    ) where
+        M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+    {
+        let n = &mut self.nodes[key(root)];
+        let mut style = Style::clone(&n.style);
+        style.size.width = taffy::Dimension::length(width);
+        let reads = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
+        let own = std::mem::replace(&mut n.style, Rc::new(style));
+        n.clear_cache();
+        let mut view = View {
+            tree: self,
+            measure,
+            framed: false,
+        };
+        compute_root_layout(&mut view, root, available);
+        let n = &mut self.nodes[key(root)];
+        n.reads_parent = reads;
+        n.style = own;
+        // Keep `cache.laid_out` so `dirty(root)` stays false, while dropping
+        // the synthetic-width answers so later passes under `own` cannot hit
+        // them.
+        n.last = None;
+        n.measured = None;
+        n.cache.clear_measures();
     }
 }
 
@@ -2731,6 +2810,51 @@ mod tests {
             retained <= cap,
             "cache retained {retained} styles, exceeding cap {cap}"
         );
+    }
+
+    #[test]
+    fn restyling_a_node_alone_in_its_style_keeps_it_out_of_the_shared_cache() {
+        let styles = distinct_row_styles(64);
+        let mut tree = LayoutTree::<()>::with_capacity(1);
+        let node = tree.new_leaf(styles[0].clone());
+        // Restyled anew every time (an animated `left`): after three misses
+        // the node keeps its styles to itself and stops filling the cache.
+        for (i, style) in styles[1..].iter().enumerate() {
+            assert!(tree.set_style(node, style.clone()));
+            let own = &tree.nodes[super::key(node)].style;
+            assert_eq!(**own, *style);
+            if i >= usize::from(super::OWN_AFTER) {
+                assert_eq!(Rc::strong_count(own), 1, "restyle {i} is the node's own");
+            }
+        }
+        // The creation style and the first two restyles' stay; the third's
+        // was let go of on the fourth.
+        let cached = tree.shared.iter().flatten().flatten().count();
+        assert_eq!(cached, 3);
+    }
+
+    #[test]
+    fn restyling_alike_nodes_to_one_style_still_shares_it() {
+        let styles = distinct_row_styles(2);
+        let mut tree = LayoutTree::<()>::with_capacity(100);
+        let nodes: Vec<_> = (0..100).map(|_| tree.new_leaf(styles[0].clone())).collect();
+        for &node in &nodes {
+            assert!(tree.set_style(node, styles[1].clone()));
+        }
+        let first = tree.nodes[super::key(nodes[0])].style.clone();
+        for &node in &nodes {
+            assert!(Rc::ptr_eq(&tree.nodes[super::key(node)].style, &first));
+        }
+        // Toggling between a style of its own (hover) and the common one
+        // shares the common one every time.
+        let hover = distinct_row_styles(3).pop().unwrap();
+        for _ in 0..3 {
+            for &node in &nodes {
+                assert!(tree.set_style(node, hover.clone()));
+                assert!(tree.set_style(node, styles[1].clone()));
+                assert!(Rc::ptr_eq(&tree.nodes[super::key(node)].style, &first));
+            }
+        }
     }
 
     #[test]

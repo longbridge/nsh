@@ -55,6 +55,10 @@ pub(crate) enum Handlers {
     SelectionMenu,
 }
 
+impl Handlers {
+    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::SelectionMenu];
+}
+
 pub(crate) struct MenuReleases {
     notify: Arc<dyn Fn(NodeId) + Send + Sync>,
     pub(crate) screens: mpsc::Receiver<NodeId>,
@@ -916,11 +920,30 @@ pub(crate) fn clear_screen(cx: *mut JsContext, id: NodeId) {
     clear_header(cx, id, Handlers::HeaderRight);
 }
 
-fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
+pub(crate) fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
     let removed = menus(cx).header.borrow_mut().remove(&(id, side));
     if let Some(old) = removed {
         for (_, f) in old.into_iter().flat_map(|b| b.functions) {
             free(cx, f);
+        }
+    }
+}
+
+/// The functions kept until [`clear_header_rt`] are edges from the node,
+/// not independent roots, even when several bindings share a function.
+pub(crate) fn mark_header_rt(rt: *mut qjs::JSRuntime, id: u32, mark: qjs::JS_MarkFunc) {
+    let Some(state) = crate::state::of_runtime(rt) else {
+        return;
+    };
+    // SAFETY: the state's menus, while the runtime lives.
+    let header = unsafe { &(*state).menus }.header.borrow();
+    for side in Handlers::ALL {
+        let Some(bindings) = header.get(&(id, side)) else {
+            continue;
+        };
+        for &(_, f) in bindings.iter().flat_map(|b| &b.functions) {
+            // SAFETY: each binding owns a reference in this runtime.
+            unsafe { qjs::JS_MarkValue(rt, f, mark) };
         }
     }
 }
@@ -933,11 +956,7 @@ pub(crate) fn clear_header_rt(rt: *mut qjs::JSRuntime, id: u32) {
     };
     // SAFETY: the state's menus, while the runtime lives.
     let menus = unsafe { &(*state).menus };
-    for side in [
-        Handlers::HeaderLeft,
-        Handlers::HeaderRight,
-        Handlers::SelectionMenu,
-    ] {
+    for side in Handlers::ALL {
         let Some(old) = menus.header.borrow_mut().remove(&(id, side)) else {
             continue;
         };
@@ -1214,16 +1233,20 @@ unsafe extern "C" fn set_tray(
             Err(e) => return e,
         }
     };
-    let on_click = get(cx, options, c"onClick");
-    // SAFETY: an inline check.
-    let click = if unsafe { qjs::JS_IsFunction(cx, on_click) } {
-        let id = next_id(cx);
-        functions.push((id, on_click));
-        id
-    } else {
-        free(cx, on_click);
-        0
+    let mut handler = |key| {
+        let callback = get(cx, options, key);
+        // SAFETY: an inline check.
+        if unsafe { qjs::JS_IsFunction(cx, callback) } {
+            let id = next_id(cx);
+            functions.push((id, callback));
+            id
+        } else {
+            free(cx, callback);
+            0
+        }
     };
+    let click = handler(c"onClick");
+    let menu_open = handler(c"onMenuOpen");
     keep_tray(cx, functions, click);
     let mut tray = Tray::default();
     tray.icon = icon;
@@ -1232,6 +1255,7 @@ unsafe extern "C" fn set_tray(
     tray.title_placement = title_placement;
     tray.menu = MenuItem::with_inline_expanded(&items).into();
     tray.click = click;
+    tray.menu_open = menu_open;
     listen(cx)
         .and_then(|()| send(cx, DesktopCommand::SetTray(Some(tray))))
         .err()
@@ -1918,6 +1942,9 @@ export interface TrayOptions {
   /** Called when the icon is clicked with the primary button (on Windows,
    * Enter or Space on the icon too), with where the icon is. */
   onClick?: (event: TrayClickEvent) => void;
+  /** Runs before the tray menu opens. Call `Tray.set` before returning to
+   * update this opening. The platform does not wait for a promise. */
+  onMenuOpen?: () => void;
 }
 
 /** The app's icon in the system tray: the notification area on Windows, the
@@ -2012,7 +2039,7 @@ mod tests {
             });"#,
         ).unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let mut actions = ops.into_iter().filter_map(|op| {
             let Op::SetProp {
                 prop: Prop::Screen(ScreenProp::HeaderLeftItems(items)),
