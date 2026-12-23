@@ -39,7 +39,7 @@ const TODAY: Omit<Notice, "id" | "where">[] = [
   { from: "club", title: "Water is off on Friday", text: "From 8:00 to noon. Fill your barrels tomorrow.", time: "11:12" },
   { from: "club", title: "Seed swap moved to the shed", text: "Same day, same time, less wind.", time: "10:20" },
   { from: "club", title: "Three bags of compost left", text: "By the gate, first come, first served.", time: "9:03" },
-  { from: "calendar", title: "Dentist tomorrow, 8:40", text: "Mill Street 12. Leave at 8:15.", time: "9:00" },
+  { from: "calendar", title: "Dentist tomorrow, 8:40", text: "Two stops by bus. Leave at 8:15.", time: "9:00" },
 ];
 /** What comes in while one looks, by the seconds it takes. */
 const LATER: [number, Omit<Notice, "id" | "where">][] = [

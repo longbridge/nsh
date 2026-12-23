@@ -121,7 +121,7 @@ const HOTEL = { at: "hotel" as Corner, leave: at(9) };
 const STOPS: Stop[] = [
   { id: "market", name: "Fish market", stay: 60, opens: at(7), shuts: at(13), at: "market" },
   { id: "tiles", name: "Museum of Painted Tiles", stay: 90, opens: at(10), shuts: at(17), at: "tiles" },
-  { id: "berta", name: "Lunch at Berta's", stay: 60, opens: at(11, 45), shuts: at(14, 30), at: "berta" },
+  { id: "berta", name: "Lunch on a terrace", stay: 60, opens: at(11, 45), shuts: at(14, 30), at: "berta" },
   { id: "tower", name: "Water tower", stay: 25, opens: at(9), shuts: at(15, 30), at: "tower" },
   { id: "garden", name: "Palm garden", stay: 70, opens: at(9), shuts: at(17), at: "garden" },
   { id: "lift", name: "Harbour lift", stay: 40, opens: at(10), shuts: at(19), at: "lift" },
