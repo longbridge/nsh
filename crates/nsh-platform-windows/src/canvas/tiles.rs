@@ -64,7 +64,11 @@ const FRAME_BUDGET: Duration = Duration::from_millis(4);
 /// A tile's bitmap: given back to this thread's spares when the tile goes
 /// (evicted, stale, a new overview), for the next tile to draw into rather
 /// than making a texture each time.
-pub(super) struct TileBitmap(Option<ID2D1Bitmap1>);
+pub(super) struct TileBitmap {
+    bitmap: Option<ID2D1Bitmap1>,
+    /// The device it belongs to ([`gfx::generation`]).
+    device: u64,
+}
 
 /// The most spare tile bitmaps kept.
 const MAX_SPARES: usize = 64;
@@ -75,9 +79,14 @@ thread_local! {
         const { std::cell::RefCell::new((0, Vec::new())) };
 }
 
+/// Drops this thread's spare tile bitmaps.
+pub(super) fn clear_spares() {
+    let _ = SPARES.try_with(|s| s.take());
+}
+
 impl TileBitmap {
     fn get(&self) -> &ID2D1Bitmap1 {
-        self.0.as_ref().expect("taken only on drop")
+        self.bitmap.as_ref().expect("taken only on drop")
     }
 
     /// A bitmap of [`TILE_PX`] pixels square to draw a tile into: a spare
@@ -95,19 +104,22 @@ impl TileBitmap {
             Some(b) => b,
             None => crate::render::target_bitmap(&gfx.dc, (TILE_PX, TILE_PX), 1.0).ok()?,
         };
-        Some(TileBitmap(Some(bitmap)))
+        Some(TileBitmap {
+            bitmap: Some(bitmap),
+            device,
+        })
     }
 }
 
 impl Drop for TileBitmap {
     fn drop(&mut self) {
-        let Some(bitmap) = self.0.take() else {
+        let Some(bitmap) = self.bitmap.take() else {
             return;
         };
-        let device = gfx::generation();
         let _ = SPARES.try_with(|s| {
             let mut s = s.borrow_mut();
-            if s.0 == device && s.1.len() < MAX_SPARES {
+            // Another canvas may have spares of a newer device already.
+            if s.0 == self.device && s.1.len() < MAX_SPARES {
                 s.1.push(bitmap);
             }
         });
@@ -290,6 +302,27 @@ impl Tiled {
             .unwrap_or_else(everywhere);
     }
 
+    /// The next frame draws at `pixel_ratio` on `device`: tiles and overviews
+    /// made for another one go, an overview still being made with them (its
+    /// tiles so far cannot be drawn with the rest).
+    fn show_on(&mut self, pixel_ratio: f32, device: u64) {
+        if pixel_ratio != self.pixel_ratio {
+            self.pixel_ratio = pixel_ratio;
+            self.cache.set_pixel_ratio(pixel_ratio);
+        }
+        if device != self.device {
+            self.device = device;
+            self.cache.clear();
+        }
+        let stale = |o: &Overview| o.pixel_ratio != pixel_ratio || o.device != device;
+        if stale(&self.overview) {
+            self.overview = Overview::default();
+        }
+        if self.building.as_ref().is_some_and(stale) {
+            self.building = None;
+        }
+    }
+
     /// The pan, in the view's points, and the zoom now.
     fn pan_zoom_now(&self, args: &[Option<AnimationValue>]) -> ((f32, f32), f32) {
         let n = |v: Num| v.get(|s| slot_number(args, s));
@@ -442,19 +475,8 @@ pub(super) fn draw(
     // Device pixels per view point: the display's, and the views' scale.
     let world_scale = (world.M11 * world.M22 - world.M12 * world.M21).abs().sqrt();
     let pixel_ratio = cx.scale * if world_scale > 0.0 { world_scale } else { 1.0 };
-    if pixel_ratio != t.pixel_ratio {
-        t.pixel_ratio = pixel_ratio;
-        t.cache.set_pixel_ratio(pixel_ratio);
-    }
     let device = gfx::generation();
-    if device != t.device {
-        t.device = device;
-        t.cache.clear();
-    }
-    // An overview of another pixel ratio or device is not drawn.
-    if t.overview.pixel_ratio != pixel_ratio || t.overview.device != device {
-        t.overview = Overview::default();
-    }
+    t.show_on(pixel_ratio, device);
     if zoom != t.zoom {
         if t.level.is_some() {
             t.zoomed_at = Some(now);
@@ -929,6 +951,69 @@ mod tests {
         };
         set(&mut canvas, &short, Weak::new(), 2);
         assert!(canvas.tiled.get_mut().is_none());
+    }
+
+    /// An overview still being made when the device is lost, or the pixel
+    /// ratio changes, is started over: its tiles so far are of the old one.
+    #[test]
+    fn an_unfinished_overview_does_not_outlive_its_device() {
+        let ops = dots(600);
+        let pz = pan_zoom(&ops, 1).expect("panned and zoomed");
+        let mut t = Tiled::new(pz, Weak::new(), 2);
+        t.invalidate(&ops, &args(&[0.0, 0.0, 1.0, 2.0]));
+        let unfinished = |t: &mut Tiled, pixel_ratio: f32, device: u64| {
+            t.show_on(pixel_ratio, device);
+            let mut o = Overview::start(t.content, pixel_ratio, t.generation, device)
+                .expect("a content with bounds");
+            let key = o.todo.remove(0);
+            let bitmap = TileBitmap {
+                bitmap: None,
+                device,
+            };
+            o.tiles.push((key, bitmap));
+            t.building = Some(o);
+        };
+        unfinished(&mut t, 1.0, 1);
+        t.show_on(1.0, 1);
+        assert!(t.building.is_some(), "nothing changed: it goes on");
+        t.show_on(1.0, 2);
+        assert!(t.building.is_none(), "another device");
+        unfinished(&mut t, 1.0, 2);
+        t.show_on(2.0, 2);
+        assert!(t.building.is_none(), "another pixel ratio");
+    }
+
+    /// The spare tile bitmaps go with the device, and when the windows are
+    /// hidden: they are textures of it.
+    #[test]
+    fn spare_tiles_go_with_the_device() {
+        if gfx::get().is_err() {
+            // No Direct3D device, not even WARP.
+            return;
+        }
+        let spares = || SPARES.with(|s| s.borrow().1.len());
+        for (what, release) in [
+            ("a trim", gfx::trim as fn()),
+            ("a lost device", gfx::lost),
+            ("the last surface", gfx::release_thread_resources),
+        ] {
+            let gfx = gfx::get().expect("the devices, made again");
+            drop(TileBitmap::take(&gfx).expect("a tile's bitmap"));
+            assert_eq!(spares(), 1, "a dropped tile is kept ({what})");
+            release();
+            assert_eq!(spares(), 0, "{what} keeps no tile");
+        }
+        // Two canvases: one draws on the new device before the other lets
+        // its tiles of the lost one go.
+        let gfx = gfx::get().expect("the devices, made again");
+        let old = TileBitmap::take(&gfx).expect("a tile's bitmap");
+        gfx::lost();
+        let gfx = gfx::get().expect("the devices, made again");
+        let new = TileBitmap::take(&gfx).expect("a tile's bitmap");
+        drop(old);
+        assert_eq!(spares(), 0, "a lost device's tile is no spare of the next");
+        drop(new);
+        assert_eq!(spares(), 1);
     }
 }
 
