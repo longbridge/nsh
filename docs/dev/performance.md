@@ -1916,6 +1916,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   line) still damage the window; there measuring the texts as their layouts are set costs ~16 µs each (timed:
   ~300 a second on Stocks, ~0.5% of a core), within the run-to-run spread. A 140-shot `shot_sweep` of the gallery
   differs only in live content.
+- Android, shaders' frames presented on a thread of their own (Pixel 10 Pro, Android 17, 60 Hz, packaged release, arm64;
+  2 and 8 `nsh.time` fills of 160 × 120 pt; per-thread CPU over 6 s with the buffers queued counted by `atrace`;
+  `Renderer::present_frames`, `docs/dev/shaders.md`). Both builds queue the same ~65 frames a second per view. The UI
+  thread takes 26.8–27.3 → 11.3–11.4% of a core with two and 47.9 → 11.9% with eight. The process's CPU time grows
+  (50.8–51.4 → 77.2–78.1%, 88.8 → 115.5%) as its clock falls: `simpleperf stat` over 5 s, two rounds each, reads
+  6.1–7.0 → 5.8–6.9 G cycles at 1.75 → 1.05–1.18 GHz with eight, and 2.6–2.9 → 2.8–3.1 G with two. Before, the window
+  drew only every other frame in most runs (8 of 11 samples); after, every one (11 of 11).
 - Android, batches posted while a frame is pending (vivo V2505A, Android 17, 60 Hz, packaged release, arm64; an endless
   `animate-spin` and a 16 ms JS timer that changes a text; a local probe timing each batch from `NshView.submit` to
   `Mounter.apply`, medians of 600 batches, four rounds each, alternated; `NshView.toUi`): the first 600 batches
