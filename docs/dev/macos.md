@@ -199,6 +199,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   (`release_later`) and the display link can rest (`tests/native/deleted_scroll.rs`, `NSH_DELETED_SCROLL_CHECK_ONLY=1`).
   Its hover and gesture tracking ends with it too (`input::deleted`: the tables are keyed by node id, which the core never
   updates after a delete; `tests/native/deleted_tracking.rs`, `NSH_DELETED_TRACKING_CHECK_ONLY=1` with `--features dev`).
+  What is selected in a view a batch deletes or removes goes as that batch ends (`Mounter::taken_out`, `text::end_batch`,
+  `selectable_view::end_batch`): the view lives on until it is freed, frames later, or until JS lets go of it, and Cmd+C
+  and the Services would copy from it meanwhile. A row animating out of a selectable view is no longer one of its texts.
 - **Web views and videos are views among the others**, so window composition needs no surfaces of its own (unlike
   Windows' child windows): a `WKWebView` is a layer-backed subview of its node's view, and the layer WebKit's process
   draws into is composited by Core Animation with the rest. What is above it in the view tree draws over it (later
