@@ -534,8 +534,14 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .any(|&(k, imp_id, _)| k == key && imp_id == id);
         let held = self.components.touch.pressed.contains(&Some(id)) || impulse_held;
+        // Another state of a view the core blurred as it left the window,
+        // reported before the platform took the focus off it: no new focus.
+        let blurred = self.blur_told(id, crate::ops::EventKind::Blur);
         let node = &mut self.nodes[key as usize];
         let mut new = node.states & !REPORTED | states & REPORTED;
+        if blurred {
+            new &= !state::FOCUSED;
+        }
         if held {
             new |= state::PRESSED;
         }
@@ -614,6 +620,7 @@ impl<M: TextEngine> Core<M> {
             let given_back = self.pointer_focus_back.take() == Some(id);
             self.focus_by_pointer = given_back || self.modality == Some(InputModality::Pointer);
             self.blur_held = false;
+            self.blur_told.take_if(|told| *told == id);
         } else if self.focus == Some((key, id)) {
             self.focus = None;
             self.blur_held = true;
@@ -809,11 +816,10 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // The focus inside a subtree taken out of the window but kept (a
-        // ref holds it): no platform reports it left, as it reports only
-        // another view taking it, so the core blurs it here (#4757).
-        if let (Some((key, id)), Some(&(top, top_id))) = (focus, chain.last())
-            && top != self.root
-            && !self.windows.contains_key(&top_id)
+        // ref holds it): not every platform reports it left, so the core
+        // blurs it here (#4757).
+        if let Some((key, id)) = focus
+            && self.out_of_window(key)
         {
             chain.clear();
             self.focus = None;
@@ -874,6 +880,25 @@ impl<M: TextEngine> Core<M> {
                 .push(JsEvent::Event(id, EventKind::Blur, EventPayload::None));
         }
         self.commands.push((id, Command::Blur));
+        self.blur_told = Some(id);
+    }
+
+    /// Whether `event`, which the platform reports on view `id`, is a blur
+    /// the core told already as the view left the window: some platforms
+    /// (UIKit, Android) report it too as the native view goes, and the app
+    /// hears it once. A blur of the view back in the window is a new one.
+    pub fn blur_told(&self, id: NodeId, event: EventKind) -> bool {
+        event == EventKind::Blur
+            && self.blur_told == Some(id)
+            && self.key(id).is_ok_and(|key| self.out_of_window(key))
+    }
+
+    /// Whether `key` is in a subtree that no window shows.
+    fn out_of_window(&self, mut key: Key) -> bool {
+        while self.nodes[key as usize].parent != NO_KEY {
+            key = self.nodes[key as usize].parent;
+        }
+        key != self.root && !self.windows.contains_key(&self.nodes[key as usize].id)
     }
 
     /// Whether the keyboard focus is on view `id` or a view inside it

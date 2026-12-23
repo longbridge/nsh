@@ -6875,6 +6875,9 @@ fn handle<M: TextEngine>(
                     return true;
                 }
             }
+            if state.core.blur_told(id, event) {
+                return true;
+            }
             // A built-in menu yields to the app's around it, to a JS
             // listener as to a Rust one.
             let (id, payload) = state.core.event_target(id, event, payload);

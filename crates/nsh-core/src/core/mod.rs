@@ -2428,6 +2428,9 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// The view the core blurred as it left the window, until it takes the
+    /// focus again (`classes::blur_detached_focus`).
+    blur_told: Option<NodeId>,
     /// The chain changed since the focus watches last looked
     /// (`ElementRef::on_focus_in`).
     focus_within_changed: bool,
