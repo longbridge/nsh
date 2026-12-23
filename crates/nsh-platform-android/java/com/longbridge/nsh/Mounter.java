@@ -2517,14 +2517,16 @@ final class Mounter {
         int selectionDocument = b.getInt();
         int documentLine = b.getInt();
         // `selectionMenu` (`encode.rs` `selection_menu`): the count, then per
-        // item its id (-1 a separator), whether it is enabled and its label.
+        // item its id (-1 a separator), whether it is enabled, its label and its
+        // icon's URI (-1: none).
         int menuCount = b.getInt();
         SelectableView.MenuEntry[] selectionMenu = new SelectableView.MenuEntry[menuCount];
         for (int i = 0; i < menuCount; i++) {
             int itemId = b.getInt();
             boolean enabled = b.getInt() != 0;
             String label = string(objects, b.getInt());
-            selectionMenu[i] = new SelectableView.MenuEntry(itemId, enabled, label);
+            String icon = string(objects, b.getInt());
+            selectionMenu[i] = new SelectableView.MenuEntry(itemId, enabled, label, icon);
         }
         // `captureKeys` (`encode.rs` `key_capture`): mode, then for keys
         // the count and each canonical key id and modifiers.
