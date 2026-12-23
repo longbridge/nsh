@@ -245,7 +245,9 @@ public class NshView extends FrameLayout {
         Permissions.track(context);
         // What is kept only to draw faster goes under memory pressure and in the background.
         Caches.watch(context);
-        mounter = new Mounter(this, new Images(this::readAsset, getContext().getContentResolver()));
+        // The application's resolver: an activity's holds that activity, which this view outlives (`enterActivity`).
+        mounter = new Mounter(this,
+                new Images(this::readAsset, context.getApplicationContext().getContentResolver()));
         root = mounter.root;
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         touches = new TouchTracker(mounter, this);
