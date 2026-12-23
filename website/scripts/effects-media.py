@@ -419,7 +419,7 @@ def attendance(hand):
     hand.wait(1.5)
     hand.press("button=Undo")
     hand.wait(0.8)
-    hand.page.keyboard.press("Escape")
+    hand.press("button=Cancel")
     hand.wait(0.7)
 
 
