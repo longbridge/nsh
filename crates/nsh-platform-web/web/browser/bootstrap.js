@@ -4400,7 +4400,7 @@
 				reactive.untracked(() => props.ref(api));
 			}
 			if (spec.props.some((prop) => prop.kind === "children") && "children" in props) {
-				const children = spec.lazy ? rt.cond(state.lazy, () => props.children) : reactive.computed(() => props.children);
+				const children = reactive.computed(() => spec.lazy && !state.lazy() ? void 0 : props.children);
 				rt.insert(node, children, anchor);
 			}
 			return node;

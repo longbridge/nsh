@@ -1657,6 +1657,40 @@ test("Rust component event callbacks retain their error boundary owner", { skip:
   dispose(); close();
 });
 
+// A lone child's getter holds the app's expression as written
+// (`{items().map(..)}`), with no effect of its own: the children are read
+// again when what it reads changes, while the component shows them.
+test("a lazy component's children follow what their expression reads while shown", { skip: !path }, async () => {
+  const { api, values, components, close } = await fixture();
+  const Component = components.make({ name: "Fixture", id: 0, props: [{ name: "children", kind: "children" }], events: [], methods: [], hostProps: [], lazy: true }, () => {});
+  const seen = [];
+  const cleaned = [];
+  let dispose, node, count;
+  api.root(stop => {
+    dispose = stop;
+    count = api.signal(1);
+    node = Component({ get children() {
+      const value = count();
+      seen.push(value);
+      api.cleanup(() => cleaned.push(value));
+      return `Item ${value}`;
+    } });
+  });
+  const id = values.nodeIds.get(node);
+  assert.deepEqual(seen, []);
+  components.children(id, true);
+  assert.deepEqual(seen, [1]);
+  count.set(2);
+  assert.deepEqual([seen, cleaned], [[1, 2], [1]]);
+  components.children(id, false);
+  count.set(3);
+  assert.deepEqual([seen, cleaned], [[1, 2], [1, 2]]);
+  components.children(id, true);
+  assert.deepEqual(seen, [1, 2, 3]);
+  dispose();
+  close();
+});
+
 test("Rust renderer getters retain their error boundary owner", { skip: !path }, async () => {
   const { api, values, components, close } = await fixture();
   const Component = components.make({ name: "Fixture", id: 0, props: [], events: [], methods: [], hostProps: [] }, () => {});
