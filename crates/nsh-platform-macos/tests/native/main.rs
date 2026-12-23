@@ -29,6 +29,8 @@ mod clamped_scroll;
 #[cfg(target_os = "macos")]
 mod component_focus;
 #[cfg(target_os = "macos")]
+mod cut_text;
+#[cfg(target_os = "macos")]
 mod deleted_scroll;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod deleted_tracking;
@@ -534,6 +536,8 @@ fn main() {
                 presenting::run();
             } else if std::env::var_os("NSH_UNBOUND_ANIMATION_CHECK_ONLY").is_some() {
                 unbound_animation::run();
+            } else if std::env::var_os("NSH_CUT_TEXT_CHECK_ONLY").is_some() {
+                cut_text::run();
             } else if std::env::var_os("NSH_TOOLTIP_HOVER_CHECK_ONLY").is_some() {
                 tooltip_hover::run();
             } else if std::env::var_os("NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY").is_some() {
@@ -642,6 +646,7 @@ fn main() {
                 scroll_indicator_hold::run();
                 scroll_hover::run();
                 tooltip_hover::run();
+                cut_text::run();
                 tooltip_panel_reuse::run();
                 transition_hover::run();
                 scroll_indicator_layout::run();
