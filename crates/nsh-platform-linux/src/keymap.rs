@@ -537,7 +537,7 @@ fn is_editing(focus: Option<&gtk::Widget>) -> bool {
     focus.is_some_and(|focus| {
         focus
             .downcast_ref::<NshView>()
-            .map_or(true, crate::keyboard::custom_ime_listening)
+            .is_none_or(crate::keyboard::custom_ime_listening)
     })
 }
 

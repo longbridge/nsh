@@ -51,6 +51,7 @@ use rustc_hash::FxHashMap;
 use crate::{surface::Surface, view::NshView};
 
 /// A surface's keyboard state.
+#[derive(Default)]
 pub(crate) struct Keyboard {
     /// The hardware keycodes held down, and the window each was pressed
     /// in, for auto-repeat detection (GDK does not mark repeats).
@@ -62,16 +63,6 @@ pub(crate) struct Keyboard {
     /// The input method composition of a focused view listening with
     /// `onTextInput`.
     custom_ime: RefCell<CustomIme>,
-}
-
-impl Default for Keyboard {
-    fn default() -> Self {
-        Self {
-            pressed: Default::default(),
-            modifiers: Default::default(),
-            custom_ime: Default::default(),
-        }
-    }
 }
 
 /// A focused listening view's GTK input method context and explicit
