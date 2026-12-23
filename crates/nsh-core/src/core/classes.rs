@@ -2903,6 +2903,7 @@ impl<M: TextEngine> Core<M> {
             font.italic,
             font.font_variant,
             font.font_feature_settings,
+            font.font_variation_settings,
         );
         if let Some(&w) = self.zero_advances.get(&at) {
             return w;

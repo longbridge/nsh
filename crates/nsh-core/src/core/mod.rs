@@ -112,6 +112,7 @@ type ZeroAdvanceKey = (
     bool,
     crate::style::FontVariant,
     crate::style::FontFeatureSettings,
+    crate::style::FontVariationSettings,
 );
 
 /// A font file registered while the WOFF decoder loads

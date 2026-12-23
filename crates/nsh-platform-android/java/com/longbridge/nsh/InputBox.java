@@ -513,7 +513,7 @@ final class InputBox extends FrameLayout implements Node {
                    boolean secure, int keyboard, int returnKey, int capitalize, boolean autoCorrect,
                    boolean multiline, int maxLength, boolean editable, boolean autoFocus, boolean selectOnFocus,
                    boolean hasSelectionColor, int selectionColor, boolean hasCaretColor, int caretColor,
-                   int submit, boolean rtl, String fontFeatures) {
+                   int submit, boolean rtl, String fontFeatures, String fontAxes) {
         boolean wasEditable = this.editable, wasMultiline = this.multiline;
         boolean restart = ((this.submit != submit && multiline) || (!wasEditable && editable)) && configured;
         this.multiline = multiline;
@@ -572,8 +572,9 @@ final class InputBox extends FrameLayout implements Node {
             setInputType(type);
         }
         // After the input type: password types reset the typeface to monospace.
-        edit.setTypeface(TextLayouts.typeface(family, weight, italic));
+        edit.setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
         edit.setFontFeatureSettings(fontFeatures);
+        edit.setFontVariationSettings(TextLayouts.paintAxes(weight, fontAxes));
         // The whole selection, not only its end: an update while the text is
         // selected (`selectTextOnFocus`, then a prop set from `onFocus`) keeps it.
         if (selectionStart >= 0 && selectionEnd >= 0 && Math.max(selectionStart, selectionEnd) <= edit.length()) {
@@ -615,7 +616,7 @@ final class InputBox extends FrameLayout implements Node {
                     edit.setTextIsSelectable(false);
                     setInputType(type);
                     // As above: a password type set again resets the typeface.
-                    edit.setTypeface(TextLayouts.typeface(family, weight, italic));
+                    edit.setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
                     edit.setMovementMethod(ArrowKeyMovementMethod.getInstance());
                     edit.setFocusableInTouchMode(true);
                     edit.setClickable(true);

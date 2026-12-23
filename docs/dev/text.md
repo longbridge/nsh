@@ -14,6 +14,9 @@
   Chrome and Android would slant them; a family without an italic face leans by CSS's oblique angle, 14°, as browsers
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
+  `fontVariationSettings` (CSS's `font-variation-settings`, interned as `fontFeatureSettings` is; part of every engine's
+  font key. A `wght` in it wins over `fontWeight`: on Apple the axes are set after the weight, Android and DirectWrite get
+  the weight among them, as either takes the place of the font's own coordinates. GPUI's `Font` has no axes),
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
   `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.

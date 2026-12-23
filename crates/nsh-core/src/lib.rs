@@ -236,11 +236,11 @@ pub use crate::{
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, EllipsizeMode,
         EnvVar, FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant,
-        GridTemplateValue, ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis,
-        PropertyValue, SkipInk, Style, StyleDecl, StyleError, StyleKey, StylePatch, StyleValue,
-        SvgPaint, TextAlign, TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin,
-        TransformProperty, VerticalAlign, ViewStyle, css_font_families, decoration_strokes,
-        font_families, for_each_font_family,
+        FontVariationSettings, GridTemplateValue, ImageRendering, LineHeight, ObjectPosition,
+        PaintStyle, PositionAxis, PropertyValue, SkipInk, Style, StyleDecl, StyleError, StyleKey,
+        StylePatch, StyleValue, SvgPaint, TextAlign, TextDecoration, TextShadow, TextStyle,
+        TextTransform, TransformOrigin, TransformProperty, VerticalAlign, ViewStyle,
+        css_font_families, decoration_strokes, font_families, for_each_font_family,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,

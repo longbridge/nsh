@@ -819,6 +819,7 @@ impl<M: TextEngine> Core<M> {
         );
         if !placeholder && !self.text_engine.supports_input_font_features() {
             style.font_feature_settings = Default::default();
+            style.font_variation_settings = Default::default();
         }
         text.paragraph_strut = Some(style);
         if multiline {
