@@ -760,11 +760,15 @@ function App() {
         }}
         onTouchStart={pointed}
         onKeyDown={(e) => {
-          ring.set(true);
+          // Escape also closes what a press has opened: that brings no frame.
+          if (e.key !== "Escape") ring.set(true);
           key(e.key);
         }}
         pan={away() ? undefined : { y: drag }}
-        onPanStart={() => stage?.focus()}
+        onPanStart={() => {
+          pointed();
+          stage?.focus();
+        }}
         onPanEnd={(e) => {
           if (away()) return;
           const y = Math.min(Math.max(e.value?.y ?? 0, 0), LAST * STEP);
@@ -794,6 +798,7 @@ function App() {
           accessibilityElementsHidden
           focusable={false}
           onPress={() => {
+            pointed();
             stage?.focus();
             take(!out());
           }}

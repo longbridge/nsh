@@ -470,7 +470,7 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
               go(Math.round((e.value?.x ?? aim * step) / step));
             }}
             style={{ marginLeft: -GRIP, marginRight: -GRIP, borderRadius: 12, height: height + 30, cursor: "pointer" }}
-            focusVisibleStyle={{ ...FOCUS, outlineOffset: 4 }}
+            focusVisibleStyle={{ ...FOCUS, outlineOffset: 0 }}
           >
             <Image accessibilityElementsHidden src={chart(width, height, foot, theme, y)} style={{ position: "absolute", left: GRIP - 6, top: 0, width: width + 12, height: height + 6, pointerEvents: "none" }} />
             <Each of={[0, 6, 12, 18, LAST]}>
