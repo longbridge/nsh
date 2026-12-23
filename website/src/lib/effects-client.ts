@@ -150,24 +150,33 @@ export function initWall(root: HTMLElement) {
 
 /**
  * Adds the rest of an effect's source to its first lines when the reader comes
- * to it. Returns the whole text, waiting for the rest if it is not there yet.
+ * to it. Returns the whole text, waiting for the rest if it is not there yet;
+ * when that fails, the next call asks for it again.
  */
 export function initSource(root: HTMLElement): () => Promise<string> {
   const code = root.querySelector('code')!;
   let rest: Promise<void> | undefined;
+  // The Markdown page has it all: its link shows while the rest is not here.
+  const link = root.querySelector<HTMLElement>('p');
   const load = () =>
     (rest ??= (async () => {
       if (!root.dataset.rest) return;
-      const answer = await fetch(root.dataset.rest);
-      if (!answer.ok) throw new Error(`${answer.status}`);
-      code.insertAdjacentHTML('beforeend', ((await answer.json()) as { rest: string }).rest);
+      try {
+        const answer = await fetch(root.dataset.rest);
+        if (!answer.ok) throw new Error(`${answer.status}`);
+        code.insertAdjacentHTML('beforeend', ((await answer.json()) as { rest: string }).rest);
+        if (link) link.hidden = true;
+      } catch (error) {
+        rest = undefined;
+        if (link) link.hidden = false;
+        throw error;
+      }
     })());
   const seen = new IntersectionObserver(
     ([entry]) => {
       if (!entry.isIntersecting) return;
       seen.disconnect();
-      // The Markdown page has it all: its link shows when the rest does not come.
-      load().catch(() => (root.querySelector<HTMLElement>('p')!.hidden = false));
+      load().catch(() => {});
     },
     { rootMargin: '200px' },
   );
@@ -178,20 +187,23 @@ export function initSource(root: HTMLElement): () => Promise<string> {
   };
 }
 
-/** A canvas that stays empty holds the still no longer than this after the app's first views. */
+/** A shader that does not draw holds the still no longer than this after the app's first views. */
 const LONGEST_WAIT = 2500;
 const SETTLE_FRAMES = 10;
 /** A player that still says "Loading…" this long after its page came is shown saying so. */
 const LONGEST_LOAD = 30_000;
 
-/** Whether anything is drawn on `canvas`; `probe` is a small one to look through. */
-function drawn(canvas: HTMLCanvasElement, probe: CanvasRenderingContext2D) {
-  if (canvas.width === 0 || canvas.height === 0) return false;
-  const { width, height } = probe.canvas;
-  probe.clearRect(0, 0, width, height);
-  probe.drawImage(canvas, 0, 0, width, height);
-  return probe.getImageData(0, 0, width, height).data.some((value, i) => i % 4 === 3 && value > 0);
-}
+/**
+ * What draws some time after the app's views: shaders, once they are compiled.
+ * A `Canvas` draws in the next frame, and one with nothing on it (a pad to
+ * sign on) not at all.
+ */
+const SHADERS = 'canvas.nsh-shader, canvas.nsh-fx-out';
+/**
+ * Whether the runtime has drawn a shader's `canvas`: it gives it its size as it
+ * first does. Its pixels do not tell, as an effect can be clear until it plays.
+ */
+const drawn = (canvas: HTMLCanvasElement) => canvas.hasAttribute('width');
 
 /** A phone shows no scrollbar at rest, as a browser with a mouse does. */
 const NO_SCROLLBARS = '.nsh-scroll { scrollbar-width: none !important; } .nsh-scroll::-webkit-scrollbar { display: none; }';
@@ -201,7 +213,6 @@ export function initStage(stage: HTMLElement) {
   const frame = stage.querySelector('iframe');
   const still = stage.querySelector<HTMLElement>('.effect__still');
   if (!frame || !still) return;
-  const probe = Object.assign(document.createElement('canvas'), { width: 16, height: 16 }).getContext('2d', { willReadFrequently: true })!;
   let since = 0;
   let loading = 0;
   let page: Document | undefined;
@@ -238,10 +249,10 @@ export function initStage(stage: HTMLElement) {
     if (!view || doc.defaultView!.getComputedStyle(view).visibility === 'hidden') return false;
     since ||= now;
     if (now - since > LONGEST_WAIT) return true;
-    return [...app.querySelectorAll('canvas')].every((canvas) => {
+    return [...app.querySelectorAll<HTMLCanvasElement>(SHADERS)].every((canvas) => {
       const box = canvas.getBoundingClientRect();
       const seen = box.width > 0 && box.height > 0 && box.bottom > 0 && box.top < doc.documentElement.clientHeight;
-      return !seen || drawn(canvas, probe);
+      return !seen || drawn(canvas);
     });
   };
   let frames = 0;

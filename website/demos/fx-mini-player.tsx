@@ -251,10 +251,12 @@ function Playing(props: { playing: boolean }) {
           <View
             style={{
               width: 3,
-              height: props.playing ? height() : 4,
+              height: height(),
               borderRadius: 1.5,
               backgroundColor: TEXT,
-              transitionProperty: "height",
+              transformOrigin: "bottom",
+              scale: [1, props.playing ? 1 : 4 / height()],
+              transitionProperty: "transform",
               transitionDuration: 180,
             }}
           />

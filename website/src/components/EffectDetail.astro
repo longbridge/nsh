@@ -127,16 +127,20 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     const button = root.querySelector<HTMLButtonElement>('[data-copy]')!;
     const label = button.querySelector('span')!;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const say = (text: string) => {
+      label.textContent = text;
+      clearTimeout(timer);
+      timer = setTimeout(() => (label.textContent = 'Copy'), 1600);
+    };
     button.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(await source());
       } catch {
+        say('Copy failed');
         return;
       }
       playSound('success', 0.3);
-      label.textContent = 'Copied';
-      clearTimeout(timer);
-      timer = setTimeout(() => (label.textContent = 'Copy'), 1600);
+      say('Copied');
     });
   }
 </script>
