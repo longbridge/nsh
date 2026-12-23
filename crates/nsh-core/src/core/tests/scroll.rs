@@ -1176,6 +1176,25 @@ fn short_right_to_left_scroll_content_starts_at_the_right() {
     let batch = c.commit().unwrap();
     assert_eq!(left(&batch), Some(0.0));
     assert_eq!(scrolled(&batch), Some(108.0));
+
+    // A zoomable view that centers its content adds the room beside it
+    // itself: the content lies in its own width.
+    let centered = |on| Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(ScrollProp::CenterContent(on)),
+    };
+    let zoom = Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(ScrollProp::MaxZoom(3.0)),
+    };
+    let mut c = padded_scroll(true, 50.0, vec![sized(236.0), zoom, centered(true)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2).unwrap().width, px(58.0));
+    assert_eq!(left(&batch), Some(0.0));
+    apply(&mut c, vec![centered(false)]);
+    assert_eq!(left(&c.commit().unwrap()), Some(236.0 - 8.0 - 50.0));
+    apply(&mut c, vec![centered(true)]);
+    assert_eq!(left(&c.commit().unwrap()), Some(0.0));
 }
 
 #[test]
