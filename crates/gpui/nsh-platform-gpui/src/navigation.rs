@@ -5,9 +5,9 @@
 //! [`ViewState::concealed`](crate::view::ViewState::concealed), so they are
 //! neither drawn nor hit. Changes of the app's screens are reconciled at
 //! the end of each batch, once every item is applied: a new top screen
-//! slides in from the right over the previous one (which moves left a bit
-//! and dims, as WinUI's and GNOME's navigation views do); a top screen the
-//! app removes slides out as it last showed.
+//! shows at once, or with its `animation`: a `"slide"` comes in from the
+//! right over the previous one (which moves left a bit and dims), and a top
+//! screen the app removes slides out as it last showed.
 //!
 //! GPUI has no offscreen pictures to record that last image into (the
 //! Windows backend draws it into a Direct2D command list), so a departing

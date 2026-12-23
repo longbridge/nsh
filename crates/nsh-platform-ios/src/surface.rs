@@ -826,10 +826,11 @@ impl RootView {
                 view.ivars().lifecycle.set(state);
                 // The keys held in a surface that stopped taking input lose
                 // their releases; forget them without inventing one.
-                if state != Lifecycle::Active
-                    && let Some(target) = view.target()
-                {
-                    target.keyboard().clear();
+                if state != Lifecycle::Active {
+                    if let Some(target) = view.target() {
+                        target.keyboard().clear();
+                    }
+                    crate::native_view::cancel_ime_composition_in(&view);
                 }
                 view.publish_environment();
                 // Nothing of the surface shows until it comes back: its

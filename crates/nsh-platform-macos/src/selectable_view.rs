@@ -28,8 +28,8 @@ use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Point, Points, ViewKind,
     geometry::{bounds, point, size},
     selection::{
-        Direction, KeptRows, Movement, SelectionModel, SelectionTexts, TextPosition, TextTree,
-        autoscroll_step, list_texts,
+        Direction, KeptRows, Movement, SelectionDocument, SelectionModel, SelectionTexts,
+        TextPosition, TextTree, autoscroll_step, list_texts,
     },
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -58,6 +58,8 @@ struct Texts {
     frames: Vec<Bounds<Points>>,
     /// The list marker beside each text (`selection::marker_of`).
     markers: Vec<Option<String>>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 impl SelectionTexts for Texts {
@@ -98,6 +100,14 @@ impl SelectionTexts for Texts {
         self.markers[i].as_deref()
     }
 
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.views[i].state().props().document_line
+    }
+
     fn range_bounds(&self, i: usize, range: Range<u32>) -> Option<Bounds<Points>> {
         let ((x, y), z) = self.origins[i];
         crate::text::range_rects(&self.views[i].state(), range.start, range.end)
@@ -126,7 +136,10 @@ static COLLECT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 fn collect(area: &NshView) -> Texts {
     #[cfg(test)]
     COLLECT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut texts = Texts::default();
+    let mut texts = Texts {
+        document: area.state().props().selection_document.clone(),
+        ..Texts::default()
+    };
     for listed in list_texts(&Views, area) {
         texts.views.push(listed.view);
         texts.contents.push(listed.text);
@@ -251,7 +264,7 @@ struct Active {
 impl Active {
     fn new(area: &NshView) -> Self {
         Self {
-            area: objc2::rc::Weak::from(&**area),
+            area: area.weak(),
             model: SelectionModel::new(),
             shown: Vec::new(),
             dragging: Cell::new(false),
@@ -290,7 +303,7 @@ impl Active {
         for (view, part) in texts.views.iter().zip(parts) {
             crate::text::set_area_range(view, part);
             if part.is_some() {
-                self.shown.push(objc2::rc::Weak::from(&**view));
+                self.shown.push(view.weak());
             }
         }
     }
@@ -443,6 +456,11 @@ impl AreaSelection {
                 send(surface, (id, Selected::default()));
             }
         }
+    }
+
+    /// The selectable view last pressed.
+    pub(crate) fn view(&self) -> Option<NshView> {
+        self.active.borrow().as_ref().and_then(Active::area)
     }
 
     /// Whether something is selected.

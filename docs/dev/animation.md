@@ -202,7 +202,9 @@
 
 ## Page transitions
 
-A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
+A page comes and goes with its `animation`. `"default"` is the system's push and pop on iOS and Android and no motion
+on the desktops (`navigation::screen_motion`) and in a browser's desktop idiom (`nsh.js` `screenMotion`); `"slide"`
+slides there too. `"shared"` is a fade around the page's shared elements (heroes):
 `core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
 below, noted as leaving without leaving, and on the pop that source with the leaving hero of the page that showed,
 as same-commit pairs (`pair_heroes`). Every pairing, and the iOS zoom source (`screen_config`), matches the key

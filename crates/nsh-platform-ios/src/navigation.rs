@@ -1569,9 +1569,15 @@ define_class!(
         fn did_show(
             &self,
             nav: &UINavigationController,
-            controller: &UIViewController,
+            controller: Option<&UIViewController>,
             _animated: bool,
         ) {
+            // UIKit passes nil for a stack laid out with no page: a column
+            // of a split that expands, before its pages come back from the
+            // compact stack. UIKit calls again once a page is shown.
+            let Some(controller) = controller else {
+                return;
+            };
             if let Some(editor) = self.ivars().editor.borrow_mut().take()
                 && let Some(editor) = editor.load()
                 && let Some(view) = controller.view()
@@ -2881,8 +2887,9 @@ impl StackHost {
             (Some(shader), Some(view)) => before(&view, shader, !pushing),
             _ => false,
         };
-        let animated =
-            !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Default;
+        // UIKit's own push or pop.
+        let slides = matches!(animation, ScreenAnimation::Default | ScreenAnimation::Slide);
+        let animated = !through && top_changed && current.count() > 0 && slides;
         // Without UIKit's animation no coordinator says when the change is
         // over: the pages hear its end after the motion run here.
         let settles_in = match shader {
@@ -4080,7 +4087,41 @@ pub(crate) fn controller_of(view: &UIView) -> Option<Retained<UIViewController>>
 mod tests {
     use nsh_core::{PanActivation, PanDirection, PanEdge, Points};
 
-    use super::{activation_competes_with_content_pop, badge_symbol};
+    use super::{
+        DefinedClass, SharedMounter, StackDelegate, UINavigationController,
+        activation_competes_with_content_pop, badge_symbol,
+    };
+
+    /// UIKit tells a stack laid out with no page that it shows nil (a column
+    /// of a split that expands, before its pages come back).
+    #[test]
+    fn a_stack_shown_with_no_page_is_left_alone() {
+        use std::cell::RefCell;
+
+        use dispatch2::MainThreadBound;
+        use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
+
+        // SAFETY: the controller and the delegate are made, told and dropped
+        // on this test thread only; the controller loads no view.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mounter = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        // Kept: the last one waits for the main queue as it drops, which a
+        // test never runs.
+        std::mem::forget(mounter.clone());
+        let delegate = StackDelegate::new(mtm, 1, mounter);
+        let nav = UINavigationController::new(mtm);
+        let page: Option<&AnyObject> = None;
+        // SAFETY: the delegate's own method, with the arguments UIKit gives.
+        let _: () = unsafe {
+            msg_send![
+                &*delegate,
+                navigationController: &*nav,
+                didShowViewController: page,
+                animated: false,
+            ]
+        };
+        assert!(delegate.ivars().top.borrow().is_none());
+    }
 
     #[test]
     fn the_badge_symbol_goes_before_fill() {

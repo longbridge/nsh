@@ -35,13 +35,14 @@
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
   `window`), the icon as `AppIcon.icns` (`sips`) or `Assets.car` and an `.icns` (`actool`), any `macos.extensions` in `Contents/PlugIns/`, signed only
   with `--sign` (`-` ad hoc; an identity adds `--options runtime --timestamp`, Hardened Runtime) and then verified with
-  `codesign --verify --deep --strict`. Without `--sign` it stays unsigned (the linker's ad hoc signature on the
+  `codesign --verify --deep --strict`. The assets' extended attributes are cleared first (`codesign` refuses Finder
+  information), then the code among them is signed (`app_assets.rs`). Without `--sign` it stays unsigned (the linker's ad hoc signature on the
   executable still runs it on the Mac that built it), its entitlements written next to it and no update archive made;
   `--run` opens it. `--profile <file.provisionprofile>` embeds the
   app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
   from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
-  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes
-  cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
+  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, the extended attributes of
+  all of it cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
   signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
   have added theirs.
   Windows: a directory `<stem>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
@@ -102,6 +103,11 @@
   keeps the whole package rather than a list that a new JNI lookup would have to extend, including the
   package-private `NshView.handle` field custom Rust hosts read. Hosts packaging the Java sources or `classes.jar`
   themselves include the same consumer rule, plus rules keeping their own JNI bridge names.
+- The AARs carry `baseline-prof.txt` (`AAR_BASELINE_PROFILE` in `crates/xtask/src/android.rs`), the runtime's Java code
+  as a baseline profile. An app's Gradle build merges it into the profile it packages. A store that installs apps with
+  their profile, as Google Play does, then has the code compiled at the install instead of interpreted until the
+  device next optimizes apps while idle; installed otherwise, `androidx.profileinstaller` has that optimization
+  compile all of it. Hosts packaging `classes.jar` themselves add the two rules to their own profile.
 - Fonts the host ships: `NshView.registerFont(byte[])` and `NshAppView.registerFont(_:)` register a TrueType, OpenType, WOFF or WOFF2 file with the view, before a load or while an app runs. Apps then set `fontFamily` to the family name in the file and do not import it, so the file is not packed into each bundle. The same file registered again is kept once.
 - Embedding: iOS apps link `NativeShell.xcframework` and `import NativeShell` (Swift: `NshAppView`, a `UIView`;
   `NshTrust`, `NshPackage`, `NshLimits`, `NshError`); Android apps add `nsh.aar` and use `com.longbridge.nsh.NshView`.

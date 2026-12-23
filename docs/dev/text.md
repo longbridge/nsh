@@ -14,6 +14,9 @@
   Chrome and Android would slant them; a family without an italic face leans by CSS's oblique angle, 14°, as browsers
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
+  `fontVariationSettings` (CSS's `font-variation-settings`, interned as `fontFeatureSettings` is; part of every engine's
+  font key. A `wght` in it wins over `fontWeight`: on Apple the axes are set after the weight, Android and DirectWrite get
+  the weight among them, as either takes the place of the font's own coordinates. GPUI's `Font` has no axes),
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
   `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
@@ -153,11 +156,14 @@
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
   The interaction plays no haptic for a custom `UITextInput`, so the view plays the selectable view's medium impact when
   UIKit sets a selection where there was none (the long press, a double tap), prepared as the finger lands.
-  Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android (`TextBox`): a long press
-  selects the word (`BreakIterator`) and the rest of the gesture extends it; handles are the theme's
+  Resigning first responder (another input focusing) ends the selection, and so does a tap around it that no view takes
+  as a press and no control takes (`OutsideTap`, a recognizer on the page while the text is first responder, for
+  selectable views too: UIKit ends none there). Android: a text outside a selectable
+  view is a `SelectableView` of one text (`TextBox.own`, made at the first touch; the shared model below). A long press
+  selects the word and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is
   `Layout.getSelectionPath` in `selectionColor` (an opaque one at 33% alpha, `TextBox.highlightColor`; the theme's `textColorHighlight` by default) and a floating
-  action mode offers Copy, Select all and Share. The phones' handles are `nsh_core::selection::handle_color` (Java:
+  action mode offers Copy, Select all, Share and the installed apps' text actions. The phones' handles are `nsh_core::selection::handle_color` (Java:
   `SelectionColors.handle`): `selectionColor` made opaque, a transparent one kept (it hides the selection: OTP and time
   fields). UIKit draws an input's or a single text's handles, caret and highlight in one tint, so that tint is the
   opaque color and the highlight there is UIKit's own of it; a selectable view's handles, drawn by the area, take the
@@ -171,7 +177,7 @@
   press target, so clicking a link still presses it), a double click words, a triple click the paragraph (drags go on by
   them), Shift+click extends; the highlight is drawn behind the glyphs in `selectionColor`, an opaque one at 30% (the system blue by
   default); the view takes keyboard focus only while it has a selection, for Ctrl+C (and Ctrl+Insert), Ctrl+A and
-  Escape, and a press anywhere else or losing focus ends it; a finished drag also sets the primary selection.
+  Escape, and a press anywhere else (but on a control, below) or losing focus ends it; a finished drag also sets the primary selection.
   Touchscreen drags scroll instead; there is no context menu. GPUI (`nsh-platform-gpui` `text.rs`): the same selection
   (Cmd instead of Ctrl on macOS), plus a right-click menu (Copy, Select All: `chrome::popup_actions`). Its text engine is
   built on GPUI's text system (`nsh-platform-gpui` `text.rs`). GPUI loads variable fonts at their default weight only, so on
@@ -198,10 +204,13 @@
   the vertically nearer text above or below in the column, but never a text below the end of the point's row, as
   the next row of a table whose wrapped cell makes this one taller); otherwise the horizontally nearest text on its row, above
   every text the first text's start, and between rows or below a column the vertically nearer edge in the point's
-  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`, runs
-  of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
+  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`
+  with the apostrophes inside them (`don't`), runs of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
   a whole text. Desktops select as their single texts do (drag, double click words, triple click paragraphs, drags go
-  on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears; keys extend the
+  on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
+  link or a control that selects no text itself (`nsh_core::input::keeps_selection`), whose action may be about the
+  selected text, as native buttons leave it; an `Editor`, pressed or focused by the app, ends it; a dialog over the
+  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`); keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
   line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS so far), touch screens with a
   long press (a word) and then the platform's handles and edit menu (Copy, Select All). Texts with `userSelect: "none"`
@@ -222,7 +231,18 @@
   (`TextView::in_selectable_view`). Resigning first responder clears, so a surface shows one selection. Android
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
-  as an end moves) and a floating `ActionMode` (Copy, Select all, Share).
+  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). Its items' Ctrl+C and Ctrl+A work for
+  areas and single texts alike (`Mounter.selectionShortcut`): from the root when a view has the focus and leaves the
+  key, and from the unhandled-key listener when none has, as after a touch. The box around the highlight places that
+  toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
+  each frame, so scrolling and layout report it again.
+- **Lines that are not mounted**: a component that mounts only the lines in view (`DiffView`) gives its selectable view
+  every line (`ViewProps::selection_document`, `nsh_core::selection::document`) and each mounted text the one it shows
+  (`ViewProps::document_line`). `SelectionModel` then keeps the selection in that document, and its own ends are where
+  the selection meets the mounted texts, which is all a backend draws and hit-tests: Select All, a copy and an end that
+  scrolled away cover the rest. A backend hands both props over (`SelectionTexts::document`, `document_line`)
+  and tells the model of a new document (`texts_changed`) even when no mounted text changed: a change far from the rows
+  in view can take a selection's end away.
 - **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
   view's selection is in (`{ key, offset }`). Backends report each end as its text's node and the offset in it
   (`SelectionModel::ends`, `selection::end_fields`) and keep the rows of the ends rendered (`KeptRows`). The engine
@@ -244,8 +264,9 @@
   the edit popover (`selection-menu.item-N` actions), iOS 16 and later to the edit menu
   (`editMenuInteraction:menuForConfiguration:suggestedActions:`; groups between separators are inline sections; iOS
   15's `UIMenuController` shows the system's items alone), Android to the floating `ActionMode` before the
-  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`). The web shows the browser's
-  menu alone: the browser's renderer drops the prop.
+  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`), with their icons
+  (`loadIcons`: AOSP's toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for
+  an item without one). The web shows the browser's menu alone: the browser's renderer drops the prop.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new

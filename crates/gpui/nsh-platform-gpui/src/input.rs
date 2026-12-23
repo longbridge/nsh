@@ -1211,9 +1211,12 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 }
                 return;
             }
-            // Any press elsewhere clears a text selection.
-            crate::text::window_pressed(surface, x, y);
-            crate::selectable_view::window_pressed(surface, x, y);
+            // Any press elsewhere clears a text selection, except on a
+            // control, which may act on it.
+            if !keeps_selection(surface, x, y, key != Key::Mouse) {
+                crate::text::window_pressed(surface, x, y);
+                crate::selectable_view::window_pressed(surface, x, y);
+            }
             if mouse {
                 surface.input.last.set(Some((x, y)));
                 surface
@@ -1895,7 +1898,7 @@ fn rects_in(
     // A `clipPath` bounds the view, its hit slop and what is in it.
     let limit = match s.style.clip_path() {
         Some(clip) => {
-            let b = clip.resolve(s.frame.size).0;
+            let b = clip.bounds(s.frame.size);
             let b = mapped(b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
             match b.and_then(|b| intersect(b, limit)) {
                 Some(l) => Some(l),
@@ -2686,6 +2689,35 @@ fn release_pressed(surface: &Surface, p: &mut Pointer) {
 }
 
 // --- Presses ------------------------------------------------------------------------
+
+/// Whether a press at `(x, y)` (root coordinates) leaves the text selected
+/// elsewhere selected: it is on a link or a control
+/// ([`nsh_core::input::keeps_selection`]) and selects no text itself.
+fn keeps_selection(surface: &Surface, x: f32, y: f32, touch: bool) -> bool {
+    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
+        return false;
+    };
+    if hit.item.is_some()
+        || !touch
+            && (area_press(surface, &hit.view).is_some()
+                || crate::text::selectable(&hit.view.state()))
+    {
+        return false;
+    }
+    let (lx, ly) = local(&hit.view, x, y);
+    let link = {
+        let s = hit.view.state();
+        s.text
+            .as_ref()
+            .filter(|text| !text.text.links.is_empty())
+            .and_then(|text| text.text.link_at(crate::text::char_at(&s, lx, ly)?))
+            .is_some_and(|l| has_press(l.events))
+    };
+    link || nsh_core::input::keeps_selection(chain(&hit.view).iter().map(|v| {
+        let s = v.state();
+        (s.kind, s.events, s.props.focusable)
+    }))
+}
 
 /// The press a pointer down at `(x, y)` on `target` starts: the pressable
 /// text span under it, else the innermost enabled view listening to
@@ -4180,7 +4212,7 @@ mod tests {
         // A `clipPath` inset by 10 cuts the view and what is in it.
         let cut = view(&fill, 24, ViewKind::View, rect(320.0, 20.0, 60.0, 60.0));
         cut.state_mut().style.effects = Some(std::sync::Arc::new(nsh_core::Effects {
-            clip_path: Some(nsh_core::ClipInset::new().inset(Points(10.0))),
+            clip_path: Some(nsh_core::ClipInset::new().inset(Points(10.0)).into()),
             ..Default::default()
         }));
         view(&cut, 26, ViewKind::View, rect(0.0, 40.0, 60.0, 60.0));
@@ -4190,7 +4222,7 @@ mod tests {
         {
             let mut w = wide.state_mut();
             w.style.effects = Some(std::sync::Arc::new(nsh_core::Effects {
-                clip_path: Some(nsh_core::ClipInset::new().inset(Points(-20.0))),
+                clip_path: Some(nsh_core::ClipInset::new().inset(Points(-20.0)).into()),
                 ..Default::default()
             }));
             w.overflow = Some(rect(0.0, 0.0, 80.0, 40.0));

@@ -58,6 +58,11 @@ test('measurement and caret geometry follow explicit font features and reset the
         if (getComputedStyle(probe).fontFeatureSettings !== 'normal') throw Error('font did not reset features');
         if (Math.abs(probe.getBoundingClientRect().width - widths[2]) > 0.01) throw Error('reset width mismatch');
         document.body.style.fontFeatureSettings = 'normal';
+        // The same for variable font axes.
+        document.body.style.fontVariationSettings = '"wdth" 75';
+        probe.style.cssText = 'position:absolute; font:48px Arial; white-space:pre';
+        if (getComputedStyle(probe).fontVariationSettings !== 'normal') throw Error('font did not reset variations');
+        document.body.style.fontVariationSettings = 'normal';
         const canvas = document.createElement('canvas').getContext('2d');
         const systemFont = '400 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
         for (const features of ['"tnum" 0', '"tnum" 1', '"liga" 0', 'normal']) {
@@ -699,6 +704,54 @@ test('measureDrawnBatch matches measureDrawnText across CJK, emoji, variants and
         textClusterBoxes(kernFont, 'normal', 10, 'AVAVAVAVH', [[0, 9]]);
         const after = measureDrawnText(kernFont, 'normal', 'AVAVAVAVH');
         if (Math.abs(after - plain) > 0.01) throw Error('stale letterSpacing: ' + after + ' != ' + plain);
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('text is measured with its variable font axes', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-text-axes-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureDrawnText, measureDrawnBatch };').toString('base64');
+    // Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+    const font = (await readFile(new URL('../tests/fonts/AdwaitaSans-Var-Subset.ttf', import.meta.url))).toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><body><script type="module">
+      import { measureDrawnText, measureDrawnBatch } from '${module}';
+      try {
+        const face = new FontFace('Var', 'url(data:font/ttf;base64,${font})', { weight: '100 900' });
+        document.fonts.add(await face.load());
+        const css = '400 48px Var';
+        const probe = document.createElement('span');
+        document.body.append(probe);
+        const drawn = (axes) => {
+          probe.style.cssText = 'position:absolute;white-space:pre;font:' + css + ';font-variation-settings:' + axes;
+          probe.textContent = 'HHHHHHHH';
+          return probe.getBoundingClientRect().width;
+        };
+        const styles = [], widths = [];
+        // At 48px the browser itself picks the largest optical size.
+        for (const axes of ['normal', '"opsz" 14', '"wght" 900', '"opsz" 14, "wght" 900']) {
+          const settings = axes === 'normal' ? 'normal' : 'normal;' + axes;
+          styles.push([css, 'normal', settings]);
+          widths.push(drawn(axes));
+          const measured = measureDrawnText(css, 'normal', 'HHHHHHHH', settings);
+          if (Math.abs(measured - widths.at(-1)) > 0.01) throw Error(axes + ': ' + measured + ', drawn ' + widths.at(-1));
+        }
+        if (new Set(widths.map(Math.round)).size !== 4) throw Error('axes did not change the width: ' + widths);
+        const plain = measureDrawnText(css, 'normal', 'HHHHHHHH', 'normal');
+        if (Math.abs(plain - widths[0]) > 0.01) throw Error('axes kept: ' + plain + ' != ' + widths[0]);
+        const out = new Float32Array(4);
+        if (!measureDrawnBatch(styles, Array(4).fill('HHHHHHHH'), Uint32Array.of(0, 1, 2, 3), out)) throw Error('expected DOM batch');
+        out.forEach((w, i) => {
+          if (Math.abs(w - widths[i]) > 0.01) throw Error('batch ' + i + ': ' + w + ' != ' + widths[i]);
+        });
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);

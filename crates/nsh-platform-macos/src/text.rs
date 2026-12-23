@@ -59,7 +59,8 @@ pub(crate) use raster::{
     prerender, trim_idle as trim_raster_pool,
 };
 
-/// Identifies a font: size bits, weight, family, italic, OpenType features.
+/// Identifies a font: size bits, weight, family, italic, OpenType features,
+/// variable font axes.
 type FontKey = (
     u32,
     u16,
@@ -67,6 +68,7 @@ type FontKey = (
     bool,
     u8,
     nsh_core::FontFeatureSettings,
+    nsh_core::FontVariationSettings,
 );
 
 /// Caches fonts, two generations of 64 ([`Generations`]): an app animating
@@ -91,6 +93,7 @@ impl FontCache {
             style.italic,
             style.font_variant.0,
             style.font_feature_settings,
+            style.font_variation_settings,
         )
     }
 
@@ -3666,7 +3669,7 @@ impl Selected {
     }
 
     fn set(&self, view: Option<&crate::view::NshView>) {
-        *self.view.borrow_mut() = view.map(|v| objc2::rc::Weak::from(&**v));
+        *self.view.borrow_mut() = view.map(crate::view::NshView::weak);
     }
 
     /// The selected view, if its text has a selection.
@@ -3854,6 +3857,10 @@ pub(crate) fn selection_key(
     event: &objc2_app_kit::NSEvent,
 ) -> bool {
     use objc2_app_kit::NSEventModifierFlags;
+    // A dialog over the selection, or another window, has keys of its own.
+    if !selection_in_scope(surface) {
+        return false;
+    }
     let command = event
         .modifierFlags()
         .contains(NSEventModifierFlags::Command);
@@ -3875,6 +3882,17 @@ pub(crate) fn selection_key(
         }
         _ => false,
     }
+}
+
+/// Whether what was last pressed to select is in the window the key is in,
+/// with no dialog over it ([`crate::navigation::focus_scope`]).
+fn selection_in_scope(surface: &crate::surface::Surface) -> bool {
+    surface
+        .selection
+        .area
+        .view()
+        .or_else(|| surface.selection.get())
+        .is_some_and(|view| view.is_within(&crate::navigation::focus_scope(surface)))
 }
 
 /// How a key extends a selection, as `NSTextView`'s standard key bindings
@@ -4897,6 +4915,44 @@ mod tests {
         assert_eq!(width("'liga' on"), enabled);
         assert_eq!(width("'liga' 0"), disabled);
         assert_eq!(width("normal"), default);
+    }
+
+    /// Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+    #[test]
+    fn font_variations_change_measured_width_and_cache_key() {
+        let engine = CoreTextEngine::default();
+        engine
+            .register_font(include_bytes!(
+                "../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf"
+            ))
+            .unwrap();
+        let width = |axes, font_weight| {
+            let mut text = AttributedText::default();
+            text.push(
+                "HHHHHHHH",
+                ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+                    font_size: Points(40.0),
+                    font_weight,
+                    font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let normal = width("normal", 400);
+        // Both ends of the axis: the platform may pick one by the font size.
+        let small = width("'opsz' 14", 400);
+        let display = width("'opsz' 32", 400);
+        assert!((display - small).abs() > 1.0, "{display} {small}");
+        // The weight stays, and a `wght` axis wins over it, as in CSS.
+        let bold = width("normal", 900);
+        assert!((bold - normal).abs() > 1.0, "{bold} {normal}");
+        assert!((width("'opsz' 32", 900) - display).abs() > 1.0);
+        assert_eq!(width("'wght' 900", 400), bold);
+        // Out of range is the nearest end; an axis the font lacks is ignored.
+        assert_eq!(width("'opsz' 1000, 'GRAD' 150", 400), display);
+        assert_eq!(width("normal", 400), normal);
     }
 
     #[test]

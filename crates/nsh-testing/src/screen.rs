@@ -13,11 +13,12 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
-    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
-    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, StickyCell,
-    ViewKind,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EdgeInsets,
+    EventKind, EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation,
+    MountBatch, MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size,
+    StickyCell, ViewKind,
     element::{ClipboardItem, PropEnum},
+    input::{HitArea, hit_area},
     keymap::Keystroke,
 };
 
@@ -392,6 +393,10 @@ struct View {
     /// soft-wrapped line's later parts): a copy joins them with nothing
     /// between.
     continues_text: bool,
+    /// Every line a selectable view shows (`ViewProps::selection_document`).
+    selection_document: Option<nsh_core::selection::SelectionDocument>,
+    /// The line of it a text shows (`ViewProps::document_line`).
+    document_line: Option<u32>,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
     /// The interaction states it is in (of those it tracks).
@@ -408,7 +413,7 @@ struct View {
     /// bottom left).
     corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
-    clip_path: Option<nsh_core::ClipInset>,
+    clip_path: Option<nsh_core::ClipPath>,
     /// Its `transform` and `transformOrigin`: where it is drawn, and so
     /// where a pointer finds it, unlike its frame.
     transform: nsh_core::Transform,
@@ -439,6 +444,8 @@ struct View {
     text_content: Bounds<Points>,
     /// Which touches it and its subtree receive (`pointerEvents`).
     pointer_events: PointerEvents,
+    /// How far around its bounds it takes touches (`hitSlop`).
+    hit_slop: EdgeInsets,
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
@@ -927,7 +934,7 @@ impl Screen {
                 let c = style.corner_radius;
                 view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
                     .map(|r| r.unwrap_or(style.border_radius));
-                view.clip_path = style.clip_path().copied();
+                view.clip_path = style.clip_path().cloned();
                 view.transform = style.transform;
                 view.transform_origin = style.transform_origin;
                 view.opacity = Some(style.opacity);
@@ -970,8 +977,12 @@ impl Screen {
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
                 view.continues_text = props.continues_text;
+                view.selection_document
+                    .clone_from(&props.selection_document);
+                view.document_line = props.document_line;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
+                view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
                 view.beyond_root = props.beyond_root;
             }
@@ -2983,6 +2994,20 @@ impl Screen {
         self.nodes.get(&id).is_some_and(|v| v.continues_text)
     }
 
+    /// Every line selectable view `area` shows, when it mounts only those
+    /// in view (`ViewProps::selection_document`).
+    pub(crate) fn selection_document(
+        &self,
+        area: NodeId,
+    ) -> Option<nsh_core::selection::SelectionDocument> {
+        self.nodes.get(&area)?.selection_document.clone()
+    }
+
+    /// The line of its area's document text view `id` shows.
+    pub(crate) fn document_line(&self, id: NodeId) -> Option<u32> {
+        self.nodes.get(&id)?.document_line
+    }
+
     /// The texts of selectable view `area` that take part in its selection,
     /// in document order, as the backends list them
     /// (`selection::list_texts`): each text view, its text, its content box
@@ -3396,31 +3421,28 @@ impl Screen {
     /// The view a pointer reaches in `id` (it or a view it holds), the
     /// pointer at `at` in `id`'s own box ([`Screen::local_point`]): each
     /// child takes it past its origin with its transform undone, as the
-    /// platforms hit views where they are drawn.
+    /// platforms hit views where they are drawn, their hit slop included.
     fn hit_in(&self, id: NodeId, at: Point<Points>, attached: &HashSet<NodeId>) -> Option<NodeId> {
         let view = self.nodes.get(&id);
         let receives = view.map_or(PointerEvents::Auto, |v| v.pointer_events);
         if receives == PointerEvents::None || view.is_some_and(|v| v.hidden) || self.unplaced(id) {
             return None;
         }
-        let inside = id == ROOT
-            || self.is_window(id)
-            || view.is_some_and(|v| Bounds::new(Point::default(), v.frame.size).contains(&at));
+        let window = id == ROOT || self.is_window(id);
         // Outside its clip path, neither it nor what it holds.
         if let Some(view) = view
-            && let Some(clip) = view.clip_path
+            && let Some(clip) = &view.clip_path
             && !clip.contains(view.frame.size, at)
         {
             return None;
         }
         // Unclipped children can receive a pointer outside their parent's box.
-        if !inside
-            && (receives == PointerEvents::BoxOnly
-                || view.is_some_and(|v| v.clips || v.scroll.is_some()))
-        {
-            return None;
-        }
+        let area = view.map_or_else(HitArea::default, |v| {
+            let clips = v.clips || v.scroll.is_some();
+            hit_area(at, v.frame.size, v.hit_slop, None, clips, false)
+        });
         if receives != PointerEvents::BoxOnly
+            && (window || area.children)
             && let Some(children) = self.children.get(&id)
         {
             // Header items are in the bar the platform draws over a
@@ -3464,7 +3486,7 @@ impl Screen {
                 }
             }
         }
-        (inside && receives != PointerEvents::BoxNone).then_some(id)
+        ((window || area.in_slop) && receives != PointerEvents::BoxNone).then_some(id)
     }
 
     /// The view a press on the selector's match goes to: it, or its nearest
@@ -3515,6 +3537,30 @@ impl Screen {
     /// controls.
     pub(crate) fn in_disabled_view(&self, id: NodeId) -> bool {
         self.disabled_from(id, Some(self.window_of(id)))
+    }
+
+    /// Whether `id` cannot be seen for its style or one around it: it has no
+    /// area (each view of a `display: none` subtree has an empty frame) or
+    /// is in a `visibility: hidden` view, as the desktops decide it
+    /// (`seen_by_keys` on macOS). Scrolled or clipped away it still can. A
+    /// link in a text is where its text is.
+    pub(crate) fn in_hidden_view(&self, id: NodeId) -> bool {
+        let id = self.span(id).map_or(id, |(text, ..)| text);
+        let Some(view) = self.nodes.get(&id) else {
+            return false;
+        };
+        let size = view.frame.size;
+        if size.width <= Points::ZERO || size.height <= Points::ZERO {
+            return true;
+        }
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id)) {
+            if view.hidden {
+                return true;
+            }
+            at = view.parent;
+        }
+        false
     }
 
     /// Whether `id` or a view around it, up to `until` (else the root), is
@@ -3753,6 +3799,15 @@ impl Screen {
             }),
             0,
         )
+    }
+
+    /// Whether a press on `target` leaves the text selected elsewhere
+    /// selected ([`nsh_core::input::keeps_selection`]).
+    pub(crate) fn keeps_selection(&self, target: NodeId) -> bool {
+        nsh_core::input::keeps_selection(self.chain(target).into_iter().filter_map(|id| {
+            let view = self.nodes.get(&id)?;
+            Some((view.kind?, view.events, view.focusable))
+        }))
     }
 
     /// Whether `id` is a sticky cell of the scroll view it is in: the
@@ -5048,6 +5103,44 @@ mod tests {
             insert(10, 12),
         ]));
         assert_eq!(screen.covering(6, at), Some(12));
+    }
+
+    #[test]
+    fn a_view_takes_a_pointer_in_its_hit_slop() {
+        let mut screen = Screen::default();
+        // 4 under 8, the child of 6: 8 is 4 points below 4, its slop 20.
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            create(8, ViewKind::View),
+            frame(2, 0.0, 0.0, 200.0, 200.0),
+            frame(4, 20.0, 20.0, 100.0, 20.0),
+            frame(6, 20.0, 44.0, 100.0, 20.0),
+            frame(8, 0.0, 0.0, 100.0, 20.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+            insert(6, 8),
+        ]));
+        screen.nodes.get_mut(&8).unwrap().hit_slop = EdgeInsets::all(Points(20.0));
+        let at = |x: f32, y: f32| Point::new(Points(x), Points(y));
+        // Past the parent that holds it, over what is drawn before it.
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), Some(8));
+        assert_eq!(screen.covering(8, at(70.0, 30.0)), None);
+        // Above the slop.
+        assert_eq!(screen.covering(4, at(70.0, 22.0)), None);
+        // A parent that clips cuts the slop, as it cuts what it holds.
+        screen.nodes.get_mut(&6).unwrap().clips = true;
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), None);
+        // A view's own clip path cuts its slop too.
+        let view = screen.nodes.get_mut(&6).unwrap();
+        view.clips = false;
+        view.hit_slop = EdgeInsets::all(Points(20.0));
+        screen.nodes.get_mut(&8).unwrap().hit_slop = EdgeInsets::default();
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), Some(6));
+        screen.nodes.get_mut(&6).unwrap().clip_path = Some(nsh_core::ClipInset::default().into());
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), None);
     }
 
     #[test]

@@ -56,6 +56,8 @@ use nsh_core::{
 use rustc_hash::FxHashMap;
 
 use crate::frames::{FrameTarget, Submission, Writes, texture_format};
+#[cfg(target_os = "android")]
+use crate::frames::{WindowFrame, write};
 #[cfg(windows)]
 pub use crate::shader_frame::SharedTexture;
 pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat};
@@ -150,6 +152,76 @@ pub struct Renderer {
     lost: Arc<std::sync::atomic::AtomicBool>,
     /// Android Vulkan crash guard when the opened device uses Vulkan.
     vulkan_guard: Option<Arc<VulkanGuard>>,
+    /// Android: the frames of this tick that go to windows, presented together
+    /// ([`Self::present_frames`]).
+    #[cfg(target_os = "android")]
+    frames: Mutex<Vec<ShaderFrame>>,
+    /// Android: the thread that presents them, started with the first ones (it
+    /// ends when the renderer is dropped).
+    #[cfg(target_os = "android")]
+    presenter: OnceLock<Option<mpsc::Sender<Vec<ShaderFrame>>>>,
+}
+
+/// Android: all a frame for a window needs, encoded where it is presented.
+#[cfg(target_os = "android")]
+struct ShaderFrame {
+    window: WindowFrame,
+    pipeline: Arc<wgpu::RenderPipeline>,
+    group: wgpu::BindGroup,
+    writes: Writes,
+}
+
+/// Renders `frames` in one submission (each has a cost of its own, whatever it
+/// carries) and presents them.
+#[cfg(target_os = "android")]
+fn present(device: &wgpu::Device, queue: &wgpu::Queue, frames: Vec<ShaderFrame>) {
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut acquired = Vec::with_capacity(frames.len());
+    for frame in &frames {
+        let Some(texture) = frame.window.acquire() else {
+            continue;
+        };
+        let view = texture.texture.texture.create_view(&Default::default());
+        draw(&mut encoder, &view, &frame.pipeline, &frame.group);
+        write(queue, &frame.writes);
+        acquired.push(texture);
+    }
+    if !acquired.is_empty() {
+        queue.submit([encoder.finish()]);
+    }
+    for texture in acquired {
+        texture.present(queue);
+    }
+    let _ = device.poll(wgpu::PollType::Poll);
+}
+
+/// Draws a shader's frame into `view`.
+fn draw(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("nsh shader"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 /// Work for the submitting thread ([`Renderer::submitter`]).
@@ -444,6 +516,10 @@ impl Renderer {
             #[cfg(target_os = "android")]
             lost,
             vulkan_guard: using_vulkan.then_some(vulkan_guard).flatten(),
+            #[cfg(target_os = "android")]
+            frames: Default::default(),
+            #[cfg(target_os = "android")]
+            presenter: OnceLock::new(),
         })
     }
 
@@ -650,6 +726,52 @@ impl Renderer {
             return;
         }
         submission.run(&self.queue);
+    }
+
+    /// Android: presents the frames rendered for windows since the last call
+    /// ([`ShaderView::show_on_window`]), on a thread of their own: a driver
+    /// takes milliseconds to submit and present one, which the UI thread does
+    /// not wait for. The backend calls it once it rendered a tick's views.
+    #[cfg(target_os = "android")]
+    pub fn present_frames(&self) {
+        let frames =
+            std::mem::take(&mut *self.frames.lock().unwrap_or_else(PoisonError::into_inner));
+        if frames.is_empty() {
+            return;
+        }
+        let frames = match self.presenter() {
+            Some(thread) => match thread.send(frames) {
+                Ok(()) => return,
+                Err(mpsc::SendError(frames)) => frames,
+            },
+            None => frames,
+        };
+        present(&self.device, &self.queue, frames);
+    }
+
+    #[cfg(target_os = "android")]
+    fn presenter(&self) -> Option<&mpsc::Sender<Vec<ShaderFrame>>> {
+        self.presenter
+            .get_or_init(|| {
+                let (tx, rx) = mpsc::channel::<Vec<ShaderFrame>>();
+                let (device, queue) = (self.device.clone(), self.queue.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("nsh-shader-present".into())
+                    .spawn(move || {
+                        // Ends once the renderer (the sender) is dropped.
+                        while let Ok(frames) = rx.recv() {
+                            present(&device, &queue, frames);
+                        }
+                    });
+                match spawned {
+                    Ok(_) => Some(tx),
+                    Err(e) => {
+                        log::warn!("shaders: no thread to present frames on ({e})");
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
     fn write_picture(&self, texture: &wgpu::Texture, pixels: &[u8], stride: u32) {
@@ -966,6 +1088,10 @@ pub struct ShaderView {
     refused_revision: u64,
     /// Last source installation whose first frame was submitted.
     drawn_revision: u64,
+    /// Android: the source installation of the last frame sent to the
+    /// presenting thread.
+    #[cfg(target_os = "android")]
+    sent_revision: u64,
     /// A first frame the backend was not told of yet ([`Self::take_first_frame`]).
     first_frame: Option<u64>,
     bindings: Option<Bindings>,
@@ -1474,8 +1600,20 @@ impl ShaderView {
         if self.collapsed() {
             return self.frames.clear_frame();
         }
-        let _ = renderer.device.poll(wgpu::PollType::Poll);
+        // The thread that presents to windows polls for them: here it could
+        // wait for a submission there.
+        #[cfg(target_os = "android")]
+        let poll = !self.on_window();
+        #[cfg(not(target_os = "android"))]
+        let poll = true;
+        if poll {
+            let _ = renderer.device.poll(wgpu::PollType::Poll);
+        }
         let collected = self.frames.collect();
+        #[cfg(target_os = "android")]
+        if collected && self.on_window() {
+            self.drew(self.sent_revision);
+        }
         if collected && let Some(guard) = &renderer.vulkan_guard {
             guard.note_frame_succeeded();
         }
@@ -1503,6 +1641,10 @@ impl ShaderView {
         let Some((box_size, box_scale)) = self.layout else {
             return false;
         };
+        #[cfg(target_os = "android")]
+        if self.frames.take_missed() {
+            self.dirty = true;
+        }
         let running = self.transitioning(now);
         let (width, height) = self.pixels_for(box_size, box_scale);
         if width == 0 || height == 0 {
@@ -1540,12 +1682,28 @@ impl ShaderView {
         let Some(pipeline) = self.ready_pipeline(renderer.pipeline(&layer, format), refused) else {
             return collected;
         };
-        // None free: the GPU is behind, skip this frame.
-        let Some(destination) =
-            self.frames
-                .destination(&renderer.device, renderer.format, width, height)
-        else {
+        #[cfg(target_os = "android")]
+        let window = self.frames.window_frame(width, height);
+        #[cfg(target_os = "android")]
+        if window.is_none() && self.on_window() {
+            // Its last frame is on its way: skip this one.
             return collected;
+        }
+        #[cfg(target_os = "android")]
+        let to_window = window.is_some();
+        #[cfg(not(target_os = "android"))]
+        let to_window = false;
+        // None free: the GPU is behind, skip this frame.
+        let destination = if to_window {
+            None
+        } else {
+            let destination =
+                self.frames
+                    .destination(&renderer.device, renderer.format, width, height);
+            if destination.is_none() {
+                return collected;
+            }
+            destination
         };
         let size = layer.shader.uniform_size();
         let layout = layout_index(&layer);
@@ -1578,59 +1736,59 @@ impl ShaderView {
                 (buffer.clone(), bytes)
             }),
         };
-        let view = self.frames.view(destination);
-        let mut encoder = renderer
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nsh shader"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bindings.group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        self.frames.submit_on(
-            &renderer.queue,
-            Some(&|frame| renderer.submit(frame)),
-            destination,
-            encoder,
-            writes,
-        );
-        #[cfg(target_os = "android")]
-        if self.on_window()
-            && let Some(guard) = &renderer.vulkan_guard
-        {
-            guard.note_frame_succeeded();
+        if let Some(destination) = destination {
+            let mut encoder = renderer
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            let view = self.frames.view(destination);
+            draw(&mut encoder, view, &pipeline, &bindings.group);
+            self.frames.submit_on(
+                &renderer.queue,
+                Some(&|frame| renderer.submit(frame)),
+                destination,
+                encoder,
+                writes,
+            );
+        } else {
+            #[cfg(target_os = "android")]
+            if let Some(window) = window {
+                let frame = ShaderFrame {
+                    window,
+                    pipeline,
+                    group: bindings.group.clone(),
+                    writes,
+                };
+                (renderer.frames.lock())
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(frame);
+            }
         }
         if let Some(hz) = layer.frame_rate {
             self.clock.submitted(now, hz, self.dirty);
         }
         self.dirty = false;
         let revision = layer.source_revision;
-        if revision != 0 && self.drawn_revision != revision {
-            self.drawn_revision = revision;
-            self.first_frame = Some(revision);
+        #[cfg(target_os = "android")]
+        if to_window {
+            // Drawn once the thread presented it, which a later tick collects.
+            self.sent_revision = revision;
+            return collected;
         }
+        self.drew(revision);
         let _ = renderer.device.poll(wgpu::PollType::Poll);
         let after_submit = self.frames.collect();
         if after_submit && let Some(guard) = &renderer.vulkan_guard {
             guard.note_frame_succeeded();
         }
         after_submit || collected
+    }
+
+    /// A frame of source installation `revision` was drawn.
+    fn drew(&mut self, revision: u64) {
+        if revision != 0 && self.drawn_revision != revision {
+            self.drawn_revision = revision;
+            self.first_frame = Some(revision);
+        }
     }
 
     /// The source revision whose first frame [`Self::render`] drew since the

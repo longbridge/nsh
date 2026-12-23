@@ -17,7 +17,7 @@
 
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{
-    ImageData, NodeId,
+    ImageData, ImageSource, NodeId, ResizeMode,
     geometry::{Points, Size},
     image::{CacheHeaders, DiskCache, Fetched, Lookup},
 };
@@ -834,7 +834,7 @@ pub(crate) struct Look {
 }
 
 /// How to decode: the longer side in pixels (0: natural), the pixel size
-/// of a `cover` view, the screen scale, the blur radius in pixels, a color
+/// of a view the image fills ([`fills`]), the screen scale, the blur radius in pixels, a color
 /// matrix.
 #[derive(Clone, Copy)]
 struct Decoding {
@@ -1222,16 +1222,30 @@ fn svg_max_raster(size: nsh_core::Size<nsh_core::Points>) -> (u32, u32) {
     (side((w * s).floor()), side((h * s).floor()))
 }
 
+/// Whether an image shown by `mode` fills both sides of its view, whatever
+/// its shape: it is then decoded large enough for both ([`decode_side`]).
+pub(crate) fn fills(mode: ResizeMode) -> bool {
+    matches!(mode, ResizeMode::Cover | ResizeMode::Stretch)
+}
+
+/// Whether zooming in on `source` decodes it again for its zoomed size: its
+/// bytes are in memory, in the app or on the device. One from the network
+/// keeps its pixels, a pinch being no reason to download it again.
+pub(crate) fn zooms_in(source: &ImageSource) -> bool {
+    let scheme = source.uri.get(..4);
+    source.data.is_some() || !scheme.is_some_and(|s| s.eq_ignore_ascii_case("http"))
+}
+
 /// Requests the unzoomed view's pixel size at the effective screen scale.
 pub(crate) fn display_pixels(side: f64, display_scale: f64, zoom: f64) -> u32 {
     ((side * display_scale * zoom.max(1.0)).ceil() as u32).min(MAX_THUMBNAIL_SIDE)
 }
 
 /// The longer side to decode an image of `width` × `height` pixels at, for
-/// a view `long` pixels on its longer side. A `cover` view of that pixel
-/// size shows the image scaled until it fills both sides, so an image of
-/// another shape than the view (a tall screenshot in a wide card) needs a
-/// longer side past the view's to stay sharp. [`thumbnail_limit`] still
+/// a view `long` pixels on its longer side. A `cover` or `fill` view of that
+/// pixel size (`cover`) shows the image scaled until it fills both sides, so
+/// an image of another shape than the view (a tall screenshot in a wide
+/// card) needs a longer side past the view's to stay sharp. [`thumbnail_limit`] still
 /// bounds it by the image's own size and the decoded byte budget.
 fn decode_side(long: u32, cover: Option<(u32, u32)>, (width, height): (u32, u32)) -> u32 {
     let Some((view_width, view_height)) = cover.filter(|_| long > 0 && width > 0 && height > 0)
@@ -1735,6 +1749,29 @@ mod tests {
         assert!(decoded.cost <= DECODED_BYTES);
     }
 
+    /// A zoom decodes again what needs no download.
+    #[test]
+    fn a_zoom_decodes_local_images_again() {
+        let source = |uri: &str| {
+            let mut source = ImageSource::default();
+            source.uri = uri.into();
+            source
+        };
+        for uri in ["asset:/a.png", "file:///a.png", "/var/a.png"] {
+            assert!(zooms_in(&source(uri)), "{uri}");
+        }
+        for uri in [
+            "https://a.com/a.png",
+            "http://a.com/a.png",
+            "HTTPS://a.com/a.png",
+        ] {
+            assert!(!zooms_in(&source(uri)), "{uri}");
+        }
+        assert!(zooms_in(
+            &source("data:image/gif;base64,R0lGODlhAQABAAAAACw=").inline()
+        ));
+    }
+
     /// A tall screenshot covering a wide card is decoded wide enough to fill
     /// the card's width, not to the card's longer side (which left it a few
     /// pixels wide and enlarged several times); other modes keep the
@@ -1756,6 +1793,15 @@ mod tests {
         );
         assert_eq!(decode_side(468, Some((468, 300)), (0, 0)), 468);
         assert_eq!(decode_side(0, Some((468, 300)), (780, 5064)), 0);
+        // `fill` stretches an image to both sides as `cover` crops it to.
+        let filling = [ResizeMode::Cover, ResizeMode::Stretch];
+        assert!(filling.into_iter().all(fills));
+        let fitting = [
+            ResizeMode::Contain,
+            ResizeMode::Center,
+            ResizeMode::ScaleDown,
+        ];
+        assert!(!fitting.into_iter().any(fills));
 
         let tall = encode(&solid_frame(780, 5064, 1.0), ImageFormat::Png).unwrap();
         let tall = CFData::from_bytes(&tall);

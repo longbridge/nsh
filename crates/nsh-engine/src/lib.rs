@@ -152,10 +152,11 @@ const IDLE_GC_QUIET: Duration = Duration::from_millis(300);
 /// The longest time between idle collections, quiet or not.
 const IDLE_GC_LONGEST: Duration = Duration::from_secs(5);
 
-/// The longest time between idle collections while display frames come
-/// one after another (an animation, a frame callback every frame): a
-/// collection there costs frames, one per [frame budget] it takes, so it
-/// waits for the frames to stop (then [`IDLE_GC_QUIET`]) up to this long.
+/// The longest time between idle collections while the engine answers one
+/// display frame after another ([`Message::paces_frames`]: an animation, a
+/// frame callback every frame, a scroll or a drag): a collection there
+/// costs frames, one per [frame budget] it takes, so it waits for them to
+/// stop (then [`IDLE_GC_QUIET`]) up to this long.
 /// Detached subtrees keep their views until then.
 ///
 /// [frame budget]: nsh_core::time::FRAME
@@ -2338,6 +2339,35 @@ enum Message {
     Shutdown,
 }
 
+impl Message {
+    /// Whether the platform sends this once a display frame while something
+    /// moves, for the engine to answer within that frame: a frame it asked
+    /// for, a scroll, a zoom, a window being resized, a gesture or a mouse
+    /// moving over a view that listens. A collection between two of them
+    /// drops frames ([`IDLE_GC_LONGEST_ANIMATING`]).
+    fn paces_frames(&self) -> bool {
+        matches!(
+            self,
+            Message::Frame(_)
+                | Message::Scroll(..)
+                | Message::InputScroll(..)
+                | Message::Zoom(..)
+                | Message::Resize(_)
+                | Message::RootSize(..)
+                | Message::Event(
+                    _,
+                    EventKind::Touch
+                        | EventKind::MouseMove
+                        | EventKind::Wheel
+                        | EventKind::Pinch
+                        | EventKind::BackProgress
+                        | EventKind::FloatingCursor,
+                    ..
+                )
+        )
+    }
+}
+
 /// A development update that replaces the app's changed modules in place,
 /// keeping the JS context, the views and the state of everything else
 /// (made by `nsh_bundler::HotBundle::patch`).
@@ -3480,8 +3510,8 @@ struct Driver<M: TextEngine + 'static> {
     /// When a message or a due timer last gave the engine work
     /// ([`IDLE_GC_QUIET`]).
     last_active: Instant,
-    /// When the platform's last display frame ran on the engine
-    /// ([`IDLE_GC_LONGEST_ANIMATING`]).
+    /// When the engine last took a message of a display frame
+    /// ([`Message::paces_frames`], [`IDLE_GC_LONGEST_ANIMATING`]).
     last_display_frame: Option<Instant>,
     /// The queue of the JS calls Rust posts: its notify wakes the engine,
     /// as the core's task notify does ([`LocalEngine::set_wake`]).
@@ -3603,6 +3633,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             App::Js(bundle) => bundle.trial.clone(),
             App::Rust(_) => None,
         };
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        updates::started();
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let system_tx = tx.clone();
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
@@ -4404,7 +4436,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// Handles one message; false on shutdown.
     fn handle(&mut self, message: Message, rx: &Receiver<Message>) -> bool {
         self.last_active = Instant::now();
-        if matches!(message, Message::Frame(_)) {
+        if message.paces_frames() {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
@@ -4965,7 +4997,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
     }
 
-    /// Whether display frames come one after another.
+    /// Whether the engine answers one display frame after another
+    /// ([`Message::paces_frames`]).
     fn animating(&self) -> bool {
         self.last_display_frame
             .is_some_and(|at| at.elapsed() < ANIMATING_GAP)
@@ -6843,6 +6876,9 @@ fn handle<M: TextEngine>(
                 if dismiss {
                     return true;
                 }
+            }
+            if state.core.blur_told(id, event) {
+                return true;
             }
             // A built-in menu yields to the app's around it, to a JS
             // listener as to a Rust one.

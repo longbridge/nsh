@@ -1408,6 +1408,8 @@ final class ScrollBox extends FrameLayout implements Node {
         private int shift;
         private int last;
         private boolean bounded;
+        /** An animated scroll ({@link #scrollTo}), not a fling. */
+        private boolean smooth;
         /** The bounded curve's end and direction. */
         private int max, dir;
 
@@ -1417,6 +1419,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         void start(int pos, int velocity, int max, boolean bounces) {
             bounded = bounces;
+            smooth = false;
             this.max = Math.max(0, max);
             dir = Integer.signum(velocity);
             shift = 0;
@@ -1443,9 +1446,15 @@ final class ScrollBox extends FrameLayout implements Node {
          */
         void scrollTo(int from, int to) {
             bounded = true;
+            smooth = true;
             shift = 0;
             last = 0;
             curve.startScroll(from, 0, to - from, 0, SMOOTH_SCROLL_MS);
+        }
+
+        /** Where a running animated scroll goes, else `at`; a fling is caught where it is. */
+        int goal(int at) {
+            return running() && smooth ? curve.getFinalX() + shift : at;
         }
 
         void shift(int d) {
@@ -1598,6 +1607,35 @@ final class ScrollBox extends FrameLayout implements Node {
         }
     }
 
+    boolean horizontal() {
+        return horizontal;
+    }
+
+    /** `sign` along this view's axis: Left and Right follow what a mirrored (right-to-left) list shows. */
+    private int keySign(int sign, boolean across) {
+        return across && mounter.mirrored(id) ? -sign : sign;
+    }
+
+    /** Whether a key can move this view towards `sign` ({@link KeyDispatch#scroll}); a zoomed one takes none. */
+    boolean keyScrolls(int sign, boolean across) {
+        if (scroller == null || !enabled || scroller instanceof ZScroll) return false;
+        int s = keySign(sign, across);
+        return horizontal ? scroller.canScrollHorizontally(s) : scroller.canScrollVertically(s);
+    }
+
+    /** Scrolls by a key as the user would, animated; a repeat goes on from where the running scroll goes. */
+    void keyScroll(int move, int sign, boolean across) {
+        Glide glide = scroller instanceof VScroll ? ((VScroll) scroller).glide : ((HScroll) scroller).glide;
+        int at = horizontal ? scroller.getScrollX() : scroller.getScrollY();
+        float[] room = scrollRoom();
+        int max = at + Math.round(horizontal ? room[1] : room[3]);
+        int to = ScrollKeys.target(move, keySign(sign, across), glide.goal(at),
+                horizontal ? scroller.getWidth() : scroller.getHeight(), max, mounter.density);
+        hostStop();
+        glide.scrollTo(at, to);
+        scroller.postInvalidateOnAnimation();
+    }
+
     /** Ends a fling or a smooth scroll where it is; nothing when at rest. */
     void hostStop() {
         if (scroller instanceof VScroll) ((VScroll) scroller).glide.stop();
@@ -1693,6 +1731,16 @@ final class ScrollBox extends FrameLayout implements Node {
         }
     }
 
+    /** How much larger the content shows than it is laid out. */
+    float zoom() {
+        return scroller instanceof ZScroll ? ((ZScroll) scroller).scale : 1;
+    }
+
+    /** Whether its content can be zoomed in. */
+    boolean zoomsIn() {
+        return zooms && maxZoom > 1;
+    }
+
     /** `zoomTo` (content point in dp). */
     void zoomTo(float scale, boolean hasCenter, float x, float y, boolean animated) {
         if (!(scroller instanceof ZScroll)) return;
@@ -1722,6 +1770,16 @@ final class ScrollBox extends FrameLayout implements Node {
         /** Panning at an edge, the drag outward is left to a scroll view around (a pager's next page). */
         private boolean yielding;
         private android.animation.ValueAnimator zoomAnimation;
+        /** How long nothing moves before the zoomed content counts as at rest (ms). */
+        private static final int REST_MS = 100;
+        private final Runnable rest = this::rested;
+        private final android.animation.AnimatorListenerAdapter zoomEnd = new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                // Not one stopped halfway: a touch or another zoom goes on from there.
+                if (zoomAnimation == animation && zoomAnimation.getAnimatedFraction() >= 1) restSoon();
+            }
+        };
 
         ZScroll(Context context) {
             super(context);
@@ -1846,15 +1904,33 @@ final class ScrollBox extends FrameLayout implements Node {
             int x = Math.round(px * s + getPaddingLeft() + offsetX(s) - fx);
             int y = Math.round(py * s + getPaddingTop() + offsetY(s) - fy);
             int sx = getScrollX(), sy = getScrollY();
+            // Before the offset, whose report the new scale goes out with.
+            if (changed) mounter.zoom(id, s);
             scrollTo(clamp(x, maxX()), clamp(y, maxY()));
-            if (changed) {
-                mounter.zoom(id, s);
-                // The new scale goes out with an offset report.
-                if (sx == getScrollX() && sy == getScrollY()) {
-                    float d = mounter.density;
-                    mounter.scroll(id, getScrollX() / d, getScrollY() / d, applied);
-                }
+            if (changed && sx == getScrollX() && sy == getScrollY()) {
+                float d = mounter.density;
+                mounter.scroll(id, getScrollX() / d, getScrollY() / d, applied);
             }
+        }
+
+        /** The content moved or a zoom ended: once it stays, the images in sight are decoded for its scale. */
+        private void restSoon() {
+            if (scale <= 1) return;
+            removeCallbacks(rest);
+            postDelayed(rest, REST_MS);
+        }
+
+        private void rested() {
+            // Fingers held still in a pan or a pinch: their release asks again.
+            if (scale <= 1 || panning || detector.isInProgress() || !glide.isFinished()) return;
+            if (zoomAnimation != null && zoomAnimation.isRunning()) return;
+            mounter.zoomRested(content);
+        }
+
+        @Override
+        protected void onScrollChanged(int l, int t, int oldl, int oldt) {
+            super.onScrollChanged(l, t, oldl, oldt);
+            restSoon();
         }
 
         private int clamp(int v, int max) {
@@ -1870,6 +1946,7 @@ final class ScrollBox extends FrameLayout implements Node {
             float toX = hasCenter ? x : fromX, toY = hasCenter ? y : fromY;
             if (!animated) {
                 place(to, toX, toY, w, h);
+                restSoon();
                 return;
             }
             float from = scale;
@@ -1880,6 +1957,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 float t = (float) a.getAnimatedValue();
                 place(from + (to - from) * t, fromX + (toX - fromX) * t, fromY + (toY - fromY) * t, w, h);
             });
+            zoomAnimation.addListener(zoomEnd);
             zoomAnimation.start();
         }
 
@@ -2040,6 +2118,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 zoomBack();
                 return;
             }
+            restSoon();
             int x = getScrollX(), y = getScrollY(), mx = maxX(), my = maxY();
             if (x < 0 || y < 0 || x > mx || y > my) {
                 glide.springBack(x, y, 0, mx, 0, my);
@@ -2067,6 +2146,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 float t = (float) a.getAnimatedValue();
                 place(from + (to - from) * t, px, py, fx, fy);
             });
+            zoomAnimation.addListener(zoomEnd);
             zoomAnimation.start();
         }
 
@@ -2097,6 +2177,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 else {
                     panning = false;
                     if (scale > maxZoom || scale < minZoom) zoomBack();
+                    else restSoon();
                 }
                 released();
             }

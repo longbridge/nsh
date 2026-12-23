@@ -58,32 +58,34 @@ use windows::{
                 ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             DirectWrite::{
-                DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_FEATURE,
-                DWRITE_FONT_FEATURE_TAG, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
-                DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
-                DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_GRID_FIT_MODE_DEFAULT,
-                DWRITE_HIT_TEST_METRICS, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
-                DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
-                DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
-                DWRITE_READING_DIRECTION, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_RENDERING_MODE_ALIASED,
-                DWRITE_RENDERING_MODE_DEFAULT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-                DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_AXIS_TAG,
+                DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG,
+                DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
+                DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+                DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION,
+                DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_HIT_TEST_METRICS,
+                DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, DWRITE_INLINE_OBJECT_METRICS,
+                DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX,
+                DWRITE_MEASURING_MODE, DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS,
+                DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_READING_DIRECTION,
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_DEFAULT,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH,
+                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                 DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_UNDERLINE, DWRITE_UNICODE_RANGE,
                 DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
-                IDWriteFactory2, IDWriteFactory5, IDWriteFont, IDWriteFontCollection,
-                IDWriteFontCollection1, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
+                IDWriteFactory2, IDWriteFactory6, IDWriteFont, IDWriteFontCollection,
+                IDWriteFontCollection2, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
                 IDWriteFontFile, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
                 IDWriteInlineObject_Impl, IDWriteLocalizedStrings, IDWriteNumberSubstitution,
                 IDWritePixelSnapping_Impl, IDWriteRenderingParams, IDWriteRenderingParams1,
                 IDWriteRenderingParams2, IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl,
                 IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1,
-                IDWriteTextRenderer, IDWriteTextRenderer_Impl, IDWriteTypography,
+                IDWriteTextLayout4, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+                IDWriteTypography,
             },
             Gdi::{AddFontMemResourceEx, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
         },
@@ -99,6 +101,7 @@ use crate::{
     view::{NshView, ViewState},
 };
 
+mod font_set;
 mod grown;
 
 /// The line pitch DirectWrite lays lines out on, and the baseline in each
@@ -151,10 +154,12 @@ struct Registry {
     /// The loader of in-memory font files (registered once with the
     /// shared factory).
     loader: Option<IDWriteInMemoryFontFileLoader>,
-    /// The registered files, with a hash of their data.
-    files: Vec<(u64, IDWriteFontFile)>,
-    /// A collection of all of them.
-    collection: Option<IDWriteFontCollection1>,
+    /// Hashes of the registered files' data.
+    files: Vec<u64>,
+    /// The faces of all of them, the last registered first.
+    faces: Option<font_set::Faces>,
+    /// The families of `faces`.
+    collection: Option<IDWriteFontCollection2>,
     /// Process-private GDI font handles for windowless RichEdit (`<Input>`),
     /// kept alive for the process lifetime.
     gdi_handles: Vec<HANDLE>,
@@ -166,6 +171,7 @@ struct Registry {
 static REGISTRY: Mutex<Shared<Registry>> = Mutex::new(Shared(Registry {
     loader: None,
     files: Vec::new(),
+    faces: None,
     collection: None,
     gdi_handles: Vec::new(),
     gdi_families: None,
@@ -188,13 +194,13 @@ fn hash(data: &[u8]) -> u64 {
 
 /// Adds the font in `data` to the registry's collection.
 fn add_font(data: &[u8]) -> Result<(), String> {
-    let factory: IDWriteFactory5 = crate::gfx::dwrite()
+    let factory: IDWriteFactory6 = crate::gfx::dwrite()
         .cast()
-        .map_err(|_| "custom fonts need Windows 10 1703 or later".to_owned())?;
+        .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
     let key = hash(data);
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut registry.0;
-    if r.files.iter().any(|(k, _)| *k == key) {
+    if r.files.contains(&key) {
         return Ok(());
     }
     // SAFETY: COM calls on live objects; without an owner object
@@ -222,18 +228,11 @@ fn add_font(data: &[u8]) -> Result<(), String> {
                 None::<&IUnknown>,
             )
             .map_err(|e| e.to_string())?;
-        let builder = factory.CreateFontSetBuilder().map_err(|e| e.to_string())?;
-        builder
-            .AddFontFile(&file)
+        let faces = font_set::add_faces(&factory, &file, data, r.faces.as_ref())
             .map_err(|e| format!("font rejected: {e}"))?;
-        for (_, f) in &r.files {
-            let _ = builder.AddFontFile(f);
-        }
-        let set = builder.CreateFontSet().map_err(|e| e.to_string())?;
-        let collection = factory
-            .CreateFontCollectionFromFontSet(&set)
-            .map_err(|e| e.to_string())?;
-        r.files.push((key, file));
+        let collection = font_set::collection(&factory, &faces).map_err(|e| e.to_string())?;
+        r.files.push(key);
+        r.faces = Some(faces);
         r.collection = Some(collection);
         // Also expose the decoded TrueType/OpenType bytes to GDI so windowless
         // RichEdit (`<Input>`) can resolve process-private memory fonts. A GDI
@@ -1305,6 +1304,12 @@ pub(crate) fn fallback_faces(
             {
                 let lower = name.to_lowercase();
                 if lower != primary && lower != gdi {
+                    // GDI has its own names for registered fonts.
+                    let name = if has_gdi_family(&name) {
+                        win32_family_name(&font).unwrap_or(name)
+                    } else {
+                        name
+                    };
                     match out.last_mut() {
                         Some((start, n, face)) if *start + *n == pos && *face == name => {
                             *n += mapped;
@@ -2498,6 +2503,35 @@ fn create_typography(
     }
 }
 
+/// Sets the variable font axes of `style` on a range of `layout`. The weight
+/// and the italic go with them: axis values take the place of the weight and
+/// style set on the layout.
+fn apply_axes(layout: &IDWriteTextLayout, style: &ResolvedTextStyle, r: DWRITE_TEXT_RANGE) {
+    let axes = style.font_variation_settings.axes();
+    if axes.is_empty() {
+        return;
+    }
+    // Windows 10 1709 and later: any Windows NSH runs on.
+    let Ok(layout) = layout.cast::<IDWriteTextLayout4>() else {
+        return;
+    };
+    let mut values = vec![(*b"wght", f32::from(style.font_weight))];
+    if style.italic {
+        values.extend([(*b"ital", 1.0), (*b"slnt", -20.0)]);
+    }
+    values.retain(|(tag, _)| axes.iter().all(|(set, _)| set != tag));
+    values.extend_from_slice(axes);
+    let values: Vec<_> = values
+        .into_iter()
+        .map(|(tag, value)| DWRITE_FONT_AXIS_VALUE {
+            axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(tag)),
+            value,
+        })
+        .collect();
+    // SAFETY: a COM call on a live object with a range of its text.
+    let _ = unsafe { layout.SetFontAxisValues(&values, r) };
+}
+
 /// Inputs draw their placeholders with DirectWrite, separately from the
 /// native RichEdit body. Keep the legacy placeholder typography unchanged
 /// when only `fontVariant` is set.
@@ -2512,6 +2546,7 @@ pub(crate) fn apply_placeholder_typography(
         // SAFETY: COM calls on live objects with the placeholder's text range.
         let _ = unsafe { layout.SetTypography(&typography, range(0, len)) };
     }
+    apply_axes(layout, style, range(0, len));
 }
 
 impl DWriteTextEngine {
@@ -2974,6 +3009,7 @@ impl DWriteTextEngine {
                 {
                     let _ = layout.SetTypography(&typography, r);
                 }
+                apply_axes(&layout, style, r);
             };
             // A merge walk: spans and pieces in order, whatever their
             // number (an indented text has a piece per paragraph).
@@ -4846,7 +4882,8 @@ impl TextEngine for DWriteTextEngine {
     type Prepared = Prepared;
 
     fn supports_input_font_features(&self) -> bool {
-        // Native RichEdit inputs do not apply explicit OpenType features.
+        // Native RichEdit inputs do not apply explicit OpenType features or
+        // variable font axes.
         false
     }
 
@@ -8362,6 +8399,151 @@ mod tests {
         assert_eq!(digits(0, "'pnum' 1"), proportional);
         assert_eq!(digits(variant, "'pnum' 0"), normal);
         assert_eq!(digits(variant, "normal"), proportional);
+    }
+
+    /// Adwaita Sans (OFL), subset to H with the `wght` and `opsz` axes, and
+    /// without a `STAT` table.
+    const BARE_VARIABLE: &[u8] =
+        include_bytes!("../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf");
+
+    #[test]
+    fn font_variations_apply() {
+        for (family, data) in [
+            ("Adwaita Sans", BARE_VARIABLE),
+            ("NSH Test Variable", VARIABLE),
+        ] {
+            add_font(data).unwrap();
+            let engine = engine();
+            let width = |axes: &str, weight| {
+                let style = ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new(family)),
+                    font_weight: weight,
+                    font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                    ..plain(40.0)
+                };
+                engine
+                    .measure(&engine.prepare(&text(&[("HHHHHHHH", style)])), None)
+                    .width
+            };
+            let normal = width("normal", 400);
+            // Both ends of the axis: the platform may pick one by the font size.
+            let small = width("'opsz' 14", 400);
+            let display = width("'opsz' 32", 400);
+            assert!((display - small).abs() > px(1.0), "{display} {small}");
+            // The weight stays, and a `wght` axis wins over it, as in CSS.
+            let bold = width("normal", 900);
+            assert!((bold - normal).abs() > px(1.0), "{bold} {normal}");
+            assert_eq!(width("'opsz' 14", 900), bold);
+            assert!((width("'opsz' 32", 900) - display).abs() > px(1.0));
+            let wght = width("'wght' 900", 400);
+            assert!((wght - bold).abs() < px(0.5), "{wght} {bold}");
+            // An axis the font lacks does nothing.
+            assert!((width("'GRAD' 150", 400) - normal).abs() < px(0.5));
+            assert_eq!(width("normal", 400), normal);
+        }
+    }
+
+    /// Subsets of Inter (OFL), renamed: H and Δ with the `wght` and `opsz` axes
+    /// and a `STAT` table, H in Black, and H in a family with a static face for
+    /// display sizes.
+    const VARIABLE: &[u8] = include_bytes!("../tests/fonts/InterVariable-Stat-Subset.ttf");
+    const BLACK: &[u8] = include_bytes!("../tests/fonts/Inter-Black-Subset.ttf");
+    const REGULAR: &[u8] = include_bytes!("../tests/fonts/Inter-Regular-Subset.ttf");
+    const DISPLAY: &[u8] = include_bytes!("../tests/fonts/Inter-Display-Subset.ttf");
+
+    #[test]
+    fn registered_variable_fonts_take_the_weights_of_the_file() {
+        use skrifa::{MetadataProvider as _, instance::Size};
+        // Without a `STAT` table, and with one.
+        for (family, data) in [
+            ("Adwaita Sans", BARE_VARIABLE),
+            ("NSH Test Variable", VARIABLE),
+        ] {
+            add_font(data).unwrap();
+            let engine = engine();
+            let file = parse_font(data).unwrap();
+            let glyph = file.charmap().map('H').unwrap();
+            for weight in (100..=900).step_by(100) {
+                let style = ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new(family)),
+                    font_weight: weight,
+                    ..plain(40.0)
+                };
+                let prepared = engine.prepare(&text(&[("HHHHHHHH", style)]));
+                let size = engine.measure(&prepared, None);
+                let at = file.axes().location([("wght", f32::from(weight))]);
+                let advance = file
+                    .glyph_metrics(Size::new(40.0), &at)
+                    .advance_width(glyph);
+                let expected = advance.unwrap() * 8.0;
+                assert!(
+                    (size.width.0 - expected).abs() <= 1.0,
+                    "{family} {weight}: {size:?}, {expected} in the file"
+                );
+                let layout = engine.layout(&prepared, size);
+                let layout = layout.downcast::<WinLayout>().unwrap();
+                // SAFETY: a COM call on a live font face.
+                let simulated = unsafe { layout.runs[0].font.face.0.GetSimulations() };
+                assert_eq!(simulated.0, 0, "{family} {weight}");
+            }
+        }
+    }
+
+    #[test]
+    fn registered_fonts_are_found_by_the_family_in_the_file() {
+        add_font(VARIABLE).unwrap();
+        add_font(BLACK).unwrap();
+        for family in ["NSH Test Variable", "NSH Test Black", "nsh test black"] {
+            for weight in [300, 400, 700] {
+                let found = resolve_family(Some(family), weight, false);
+                assert!(found.collection.is_some(), "{family} {weight}");
+                // Inputs draw it too.
+                assert!(found.gdi_custom, "{family} {weight}");
+            }
+        }
+        assert_eq!(
+            resolve_family(Some("NSH Test Black"), 400, false).gdi_name,
+            "NSH Test Black"
+        );
+        // What DirectWrite calls them.
+        for family in ["NSH Test Variable Text", "NSH Test"] {
+            let found = resolve_family(Some(family), 400, false);
+            assert!(found.collection.is_some(), "{family}");
+        }
+    }
+
+    /// DirectWrite has the display face in a family of its own, "NSH Test Serif
+    /// Display": the family in the file has it too, after its regular face.
+    #[test]
+    fn a_display_face_does_not_replace_the_regular_one() {
+        let engine = engine();
+        let width = |family| {
+            let style = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new(family)),
+                ..plain(40.0)
+            };
+            engine
+                .measure(&engine.prepare(&text(&[("HHHHHHHH", style)])), None)
+                .width
+        };
+        add_font(REGULAR).unwrap();
+        let regular = width("NSH Test Serif");
+        add_font(DISPLAY).unwrap();
+        assert_eq!(width("NSH Test Serif"), regular);
+        assert!(width("NSH Test Serif Display") < regular - px(5.0));
+    }
+
+    /// Inputs take the names GDI has for registered fonts.
+    #[test]
+    fn fallback_faces_of_registered_fonts_have_their_gdi_names() {
+        add_font(VARIABLE).unwrap();
+        add_font(BLACK).unwrap();
+        let family = resolve_family(Some("'NSH Test Black', 'NSH Test Variable'"), 400, false);
+        let text: Vec<u16> = "HΔ".encode_utf16().collect();
+        assert_eq!(
+            fallback_faces(&text, &family, 400, false, ""),
+            [(1, 1, "NSH Test Variable Text".to_owned())]
+        );
     }
 
     #[test]

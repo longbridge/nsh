@@ -464,6 +464,8 @@ pub const HOST_PROPS: &[&str] = &[
     "onFocusIn",
     "onFocusOut",
     "onAccessibilityAction",
+    "onTextInput",
+    "onCompositionChange",
     "ios",
     "android",
     "macos",

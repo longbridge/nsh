@@ -112,6 +112,7 @@ type ZeroAdvanceKey = (
     bool,
     crate::style::FontVariant,
     crate::style::FontFeatureSettings,
+    crate::style::FontVariationSettings,
 );
 
 /// A font file registered while the WOFF decoder loads
@@ -1584,6 +1585,11 @@ struct TextContext<P> {
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
+    /// The content box of its view when [`Core::flush_text`] last placed it:
+    /// another one in the same frame (its padding or border changed) places
+    /// it again ([`Core::emit_frames_in`]). [`LaidText::content`] is where
+    /// its lines went, which can differ (`align-middle`, `text-nowrap`).
+    content_box: Bounds<Points>,
     /// The width of the content box its attachments are laid out in (that
     /// of its last final layout, [`Core::fit_attachments`]); `None` until
     /// it has one, when they take their max-content width.
@@ -1744,6 +1750,7 @@ impl<P> TextContext<P> {
             cache: None,
             baseline: None,
             laid_out: None,
+            content_box: Bounds::default(),
             attachment_width: None,
             metadata_changed: false,
             pretty: None,
@@ -1773,6 +1780,7 @@ impl<P> TextContext<P> {
             deferred: self.deferred,
             estimated_at: self.estimated_at,
             laid_out: None,
+            content_box: Bounds::default(),
             attachment_width: self.attachment_width,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
@@ -2420,6 +2428,9 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// The view the core blurred as it left the window, until it takes the
+    /// focus again (`classes::blur_detached_focus`).
+    blur_told: Option<NodeId>,
     /// The chain changed since the focus watches last looked
     /// (`ElementRef::on_focus_in`).
     focus_within_changed: bool,
@@ -2519,6 +2530,9 @@ pub struct Core<M: TextEngine> {
     /// between calls for its capacity.
     inheriting: Vec<(Key, Rc<Inherited>)>,
     queue: Vec<Key>,
+    /// Texts changed in this flush whose boxes may resize, with the width
+    /// each was last measured in (`Core::remeasure_changed_texts`).
+    remeasure: Vec<(LayoutId, Option<Option<f32>>)>,
     /// Parents whose children moved, each once: their children's positions
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.

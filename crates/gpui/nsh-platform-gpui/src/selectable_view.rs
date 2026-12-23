@@ -27,7 +27,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Points,
     geometry::{Point, point},
-    selection::{KeptRows, SelectionModel, SelectionTexts, marker_of},
+    selection::{KeptRows, SelectionDocument, SelectionModel, SelectionTexts, marker_of},
 };
 use rustc_hash::FxHashSet;
 
@@ -51,15 +51,22 @@ thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
 
+/// What an area showed: its texts with their content, and its document.
+#[derive(Default)]
+struct Seen {
+    texts: Vec<(NshView, Arc<AttributedText>)>,
+    document: Option<SelectionDocument>,
+}
+
 /// The selection of one area.
 struct Active {
     /// Its surface's key.
     surface: u64,
     area: NshView,
     model: SelectionModel,
-    /// The texts and their content when the model last saw them: a batch
-    /// that changes them tells the model.
-    seen: Vec<(NshView, Arc<AttributedText>)>,
+    /// The texts, their content and their document when the model last saw
+    /// them: a batch that changes them tells the model.
+    seen: Seen,
     /// The texts with a highlighted range.
     highlighted: Vec<NshView>,
     /// The mouse button is down in the area.
@@ -106,6 +113,8 @@ struct AreaTexts {
     /// From the area's coordinates to the root's.
     area: Mat4,
     texts: Vec<AreaText>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 impl SelectionTexts for AreaTexts {
@@ -145,6 +154,14 @@ impl SelectionTexts for AreaTexts {
     fn continues(&self, i: usize) -> bool {
         self.texts[i].view.state().props.continues_text
     }
+
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.texts[i].view.state().props.document_line
+    }
 }
 
 impl AreaTexts {
@@ -156,6 +173,7 @@ impl AreaTexts {
         Some(AreaTexts {
             area: to_root,
             texts,
+            document: area.state().props.selection_document.clone(),
         })
     }
 
@@ -165,17 +183,23 @@ impl AreaTexts {
         point(Points(x), Points(y))
     }
 
-    fn seen(&self) -> Vec<(NshView, Arc<AttributedText>)> {
-        self.texts
-            .iter()
-            .map(|t| (t.view.clone(), t.text.clone()))
-            .collect()
+    fn seen(&self) -> Seen {
+        Seen {
+            texts: self
+                .texts
+                .iter()
+                .map(|t| (t.view.clone(), t.text.clone()))
+                .collect(),
+            document: self.document.clone(),
+        }
     }
 
-    /// Whether these are the texts `seen` lists, saying the same.
-    fn same(&self, seen: &[(NshView, Arc<AttributedText>)]) -> bool {
-        self.texts.len() == seen.len()
-            && self.texts.iter().zip(seen).all(|(t, (view, text))| {
+    /// Whether these are the texts `seen` lists, saying the same, of the
+    /// same document.
+    fn same(&self, seen: &Seen) -> bool {
+        self.document == seen.document
+            && self.texts.len() == seen.texts.len()
+            && self.texts.iter().zip(&seen.texts).all(|(t, (view, text))| {
                 t.view == *view && (Arc::ptr_eq(&t.text, text) || t.text.text == text.text)
             })
     }
@@ -299,7 +323,7 @@ fn with_area<R>(surface: u64, area: &NshView, f: impl FnOnce(&mut Active) -> R) 
             surface,
             area: area.clone(),
             model: SelectionModel::new(),
-            seen: Vec::new(),
+            seen: Seen::default(),
             highlighted: Vec::new(),
             gesture: None,
             reported: String::new(),
@@ -873,6 +897,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     }) else {
         return false;
     };
+    // A dialog over the selection has keys of its own.
+    if !crate::navigation::in_focus_scope(surface, &area) {
+        return false;
+    }
     let m = event.modifiers;
     let command = if cfg!(target_os = "macos") {
         m.meta && !m.ctrl

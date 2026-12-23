@@ -425,7 +425,8 @@ views that report it:
   is that point in the view the selector names, in points from its top left corner, checked against what draws over
   it there as the center is (`Screen::covering`, `Native::covered`); headless, the press and what covers it go by
   where the views are drawn, their transforms applied (animated entries at their value now), as the platforms hit
-  test; presses of one view within 500 ms count up
+  test, and each view takes a pointer in its `hitSlop` too, cut where a view around it clips
+  (`nsh_core::input::hit_area`, the desktops' own rule); presses of one view within 500 ms count up
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
   `Headless::press_with` places it headless;
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
@@ -518,7 +519,8 @@ views that report it:
   `focusable={false}` and `focusable={true}` views that take no presses, in tree order, around; only the newest
   dialog's while one is shown over the focus' window, `Screen::focus_scope`, as the platforms keep Tab inside it; on the
   desktops and the web a dialog presented takes the focus off the view under it and gives it back when it goes,
-  `Headless::modals_closed`), telling the
+  `Headless::modals_closed`; there a view a batch hides, `visibility: hidden` or `display: none` on it or around it,
+  gives the focus up, `Headless::leave_hidden_views`), telling the
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
   presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on
@@ -716,7 +718,10 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
   while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
-  step is answered within it; a function that throws fails the request and the step. With
+  step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
+  step itself runs on meanwhile, and an answer held longer is owed (`RouteServer::owed`) and passed on in a later step;
+  `nsh/host` and module fakes are answered the same way. A function that throws fails the request and the step it throws
+  in. With
   `TestRun::trace` every app observes its batches and prints them under their step (`print_batch`).
 - `expect` checks values as Jest does, in Rust over the VM's values (`values.rs`), never through JSON: the value it was
   given and each matcher's argument are kept as JS made them (`Kept`, a value `JsHost::retain` keeps, as
@@ -1229,6 +1234,8 @@ program that describes them, builds the hosts and runners with them, and does ev
   CI jobs share). When the app's own crates share one Cargo workspace and their dependencies are not retargeted,
   NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
   versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
+  An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
+  running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on
   is published to crates.io by the release (publisher `nsh.yml`), the hosts and runners included; the binaries are named after the app
   (`nsh-app-<package>-describe`; with several crates the first one's package and the first 8 hex digits of the SHA-256

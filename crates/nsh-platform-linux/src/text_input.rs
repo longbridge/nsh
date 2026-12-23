@@ -1714,6 +1714,13 @@ fn css(config: &InputConfig) -> String {
         }
         font.push(';');
     }
+    if s.font_variation_settings != Default::default() {
+        let _ = write!(
+            font,
+            " font-variation-settings: {};",
+            s.font_variation_settings.css()
+        );
+    }
     let caret = if config.caret_hidden {
         "transparent".to_owned()
     } else {
