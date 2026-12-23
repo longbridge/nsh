@@ -25,6 +25,9 @@ zlib = ["js-core", "nsh-js/zlib"]
 crypto = ["js-core", "nsh-js/crypto"]
 # A host supplied by the browser; it executes source outside WebAssembly.
 browser = []
+# Apps compiled from TypeScript by ts-lite (`nsh-tsl`, an experiment), in
+# place of QuickJS: `BundleCode::TsLite`.
+tsl = ["dep:nsh-tsl"]
 # `net`: the HTTP stack behind `fetch` on ureq, which the Windows, Linux and
 # GPUI backends hand their engines.
 net = ["dep:ureq"]
@@ -47,6 +50,7 @@ nsh-core.workspace = true
 nsh-package = { workspace = true, optional = true }
 serde_json.workspace = true
 nsh-js = { workspace = true, optional = true }
+nsh-tsl = { path = "../nsh-tsl", optional = true }
 crossbeam-channel.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 ureq = { workspace = true, optional = true }
@@ -103,6 +107,11 @@ tokio-tungstenite.workspace = true
 [[test]]
 name = "engine"
 required-features = ["js"]
+
+# The counter example on ts-lite (`nsh-tsl`).
+[[test]]
+name = "tsl"
+required-features = ["tsl"]
 
 # Apple: a layer the GPU views' bench shows frames on from the render thread.
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]

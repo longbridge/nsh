@@ -1,0 +1,20 @@
+[package]
+name = "nsh-tsl"
+description = "nsh's JS runtime on ts-lite: apps compiled from TypeScript, rendering through the core's ops (experiment)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+log.workspace = true
+nsh-core.workspace = true
+serde_json.workspace = true
+# ts-lite and its JSX transform for nsh, from a local checkout for now
+# (docs/nsh-integration.md in the ts-lite repository).
+ts-lite = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/ts-lite" }
+nsh-jsx = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/nsh-jsx" }

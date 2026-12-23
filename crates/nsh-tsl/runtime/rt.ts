@@ -1,0 +1,386 @@
+// `nsh:rt`: the renderer compiled JSX calls, on ts-lite. Host elements are
+// nodes the core is told of through `native:nsh` (ops); dynamic children
+// and props are render effects of the reactive graph (`nsh-reactive`).
+import {
+  create,
+  createText,
+  setText,
+  insertNode,
+  removeNode,
+  setProp,
+  listen,
+  setDispatcher,
+} from "native:nsh";
+import {
+  Cell,
+  batch,
+  dispose,
+  memo,
+  onCleanup,
+  renderEffect,
+  root,
+  track,
+  untracked,
+  write,
+  Owner,
+} from "nsh-reactive";
+
+/** A host element (or text) the core knows by its id. */
+export class ViewNode {
+  id: number;
+  tag: string;
+  constructor(id: number, tag: string) {
+    this.id = id;
+    this.tag = tag;
+  }
+}
+
+/** The core's root (id 1); JS gives even ids. */
+export const rootNode: ViewNode = new ViewNode(1, "root");
+let nextId = 2;
+
+function newId(): number {
+  const id = nextId;
+  nextId += 2;
+  return id;
+}
+
+export function element(tag: string): ViewNode {
+  const n = new ViewNode(newId(), tag);
+  create(n.id, tag);
+  return n;
+}
+
+function textOf(v: any): string {
+  if (v === undefined || v === null || v === true || v === false) return "";
+  return String(v);
+}
+
+export function text(value: any): ViewNode {
+  const n = new ViewNode(newId(), "#text");
+  createText(n.id, textOf(value));
+  return n;
+}
+
+// ----- children -----
+
+function isText(v: any): boolean {
+  const t = typeof v;
+  return t === "string" || t === "number";
+}
+
+/** The nodes `value` renders (functions called, arrays flattened). */
+function collect(value: any, out: ViewNode[]): void {
+  if (value === undefined || value === null || value === true || value === false) return;
+  if (value instanceof ViewNode) {
+    out.push(value);
+    return;
+  }
+  if (typeof value === "function") {
+    collect(value(), out);
+    return;
+  }
+  if (Array.isArray(value)) {
+    const items: any[] = value;
+    for (const item of items) collect(item, out);
+    return;
+  }
+  if (isText(value)) {
+    out.push(text(value));
+    return;
+  }
+}
+
+function sameNodes(a: ViewNode[], b: ViewNode[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** Puts `next` in `parent` where `current` was (before `marker`). */
+function replace(parent: ViewNode, current: ViewNode[], next: ViewNode[], marker: number): void {
+  if (sameNodes(current, next)) return;
+  // `current` a prefix of `next` (rows added at the end): only the new.
+  let prefix = current.length <= next.length;
+  for (let i = 0; prefix && i < current.length; i++) if (current[i] !== next[i]) prefix = false;
+  if (prefix) {
+    for (let i = current.length; i < next.length; i++) insertNode(parent.id, next[i].id, marker);
+    return;
+  }
+  for (const c of current) removeNode(parent.id, c.id);
+  for (const n of next) insertNode(parent.id, n.id, marker);
+}
+
+function reconcile(parent: ViewNode, value: any, current: ViewNode[], marker: number): ViewNode[] {
+  if (isText(value)) {
+    const s = textOf(value);
+    if (current.length === 1 && current[0].tag === "#text") {
+      setText(current[0].id, s);
+      return current;
+    }
+    const t = text(s);
+    replace(parent, current, [t], marker);
+    return [t];
+  }
+  const next: ViewNode[] = [];
+  collect(value, next);
+  replace(parent, current, next, marker);
+  return next;
+}
+
+/** Children that may change: followed by a render effect. */
+export function insert(parent: ViewNode, value: any, marker?: ViewNode): void {
+  const before = marker === undefined ? 0 : marker.id;
+  if (typeof value === "function") {
+    let current: ViewNode[] = [];
+    renderEffect((): void => {
+      current = reconcile(parent, value(), current, before);
+    });
+    return;
+  }
+  reconcile(parent, value, [], before);
+}
+
+/** A static child at the end. */
+export function append(parent: ViewNode, child: any): void {
+  if (child instanceof ViewNode) {
+    insertNode(parent.id, child.id, 0);
+    return;
+  }
+  insert(parent, child);
+}
+
+// ----- props -----
+
+const handlers: Map<number, Map<string, any>> = new Map<number, Map<string, any>>();
+
+function isHandler(name: string): boolean {
+  if (name.length < 3 || !name.startsWith("on")) return false;
+  const c = name.charCodeAt(2);
+  return c >= 65 && c <= 90;
+}
+
+function setHandler(node: ViewNode, name: string, value: any): void {
+  let map = handlers.get(node.id);
+  const had = map !== undefined && map.has(name);
+  const has = typeof value === "function";
+  if (has) {
+    if (map === undefined) {
+      map = new Map<string, any>();
+      handlers.set(node.id, map);
+    }
+    map.set(name, value);
+  } else if (map !== undefined) {
+    map.delete(name);
+  }
+  if (had !== has) listen(node.id, name, has);
+}
+
+function json(v: any): string {
+  if (v === undefined) return "";
+  const s: any = JSON.stringify(v);
+  return s === undefined ? "" : s;
+}
+
+export function prop(node: ViewNode, name: string, value: any): void {
+  if (isHandler(name)) {
+    setHandler(node, name, value);
+    return;
+  }
+  if (name === "ref") {
+    if (typeof value === "function") value(node);
+    return;
+  }
+  setProp(node.id, name, json(value));
+}
+
+export function bindProp(node: ViewNode, name: string, get: () => any): void {
+  renderEffect((): void => {
+    prop(node, name, get());
+  });
+}
+
+export function spread(node: ViewNode, source: any, skip?: any): void {
+  renderEffect((): void => {
+    const s: any = typeof source === "function" ? source() : source;
+    for (const k in s) {
+      if (k === "children") continue;
+      if (skip !== undefined && skip !== null && skip[k] !== undefined) continue;
+      prop(node, k, s[k]);
+    }
+  });
+}
+
+/** The core's events, delivered to the node's handler (`onPress`). */
+setDispatcher((id: number, name: string, payload: string): void => {
+  const map = handlers.get(id);
+  if (map === undefined) return;
+  const handler = map.get(name);
+  if (typeof handler !== "function") return;
+  const event: any = payload === "" ? {} : JSON.parse(payload);
+  batch((): void => {
+    handler(event);
+  });
+});
+
+// ----- components and control flow -----
+
+export function component<P, R>(c: (props: P) => R, props: P): R {
+  return untracked((): R => c(props));
+}
+
+export function cond(when: () => any, then: () => any, otherwise?: () => any): any {
+  const w = memo<boolean>((): boolean => !!when(), null, false);
+  return memo<any>(
+    (): any => {
+      if (w()) return untracked(then);
+      return otherwise === undefined ? undefined : untracked(otherwise);
+    },
+    null,
+    true,
+  );
+}
+
+class Row<T> {
+  key: unknown;
+  item: Cell<T>;
+  index: Cell<number>;
+  value: any = undefined;
+  dispose: () => void = (): void => {};
+  constructor(key: unknown, item: T, index: number) {
+    this.key = key;
+    this.item = new Cell<T>(item, null, false);
+    this.index = new Cell<number>(index, null, false);
+  }
+}
+
+export function each<T>(
+  list: () => readonly T[],
+  render: (item: () => T, index: () => number) => any,
+  key?: (item: T) => unknown,
+): any {
+  let rows: Row<T>[] = [];
+  onCleanup((): void => {
+    for (const r of rows) r.dispose();
+    rows = [];
+  });
+  return memo<any[]>(
+    (): any[] => {
+      const items = list();
+      return untracked((): any[] => {
+        const old = rows;
+        const used: boolean[] = [];
+        for (let j = 0; j < old.length; j++) used.push(false);
+        const next: Row<T>[] = [];
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const k: unknown = key === undefined ? item : key(item);
+          let found = -1;
+          for (let j = 0; j < old.length; j++) {
+            if (!used[j] && old[j].key === k) {
+              found = j;
+              break;
+            }
+          }
+          if (found >= 0) {
+            used[found] = true;
+            const r = old[found];
+            write(r.item, item);
+            write(r.index, i);
+            next.push(r);
+            continue;
+          }
+          const r = new Row<T>(k, item, i);
+          root((d: () => void): void => {
+            r.dispose = d;
+            const itemCell = r.item;
+            const indexCell = r.index;
+            r.value = render(
+              (): T => {
+                track(itemCell);
+                return itemCell.value;
+              },
+              (): number => {
+                track(indexCell);
+                return indexCell.value;
+              },
+            );
+          });
+          next.push(r);
+        }
+        for (let j = 0; j < old.length; j++) if (!used[j]) old[j].dispose();
+        rows = next;
+        const out: any[] = [];
+        for (const r of next) out.push(r.value);
+        return out;
+      });
+    },
+    null,
+    true,
+  );
+}
+
+/** Props of several sources, read through (getters kept). */
+export function merge(...parts: any[]): any {
+  const out: any = {};
+  for (const part of parts) {
+    const get = (): any => (typeof part === "function" ? part() : part);
+    const src: any = get();
+    for (const k in src) {
+      Object.defineProperty(out, k, {
+        get: (): any => get()[k],
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return out;
+}
+
+/** `ref={target}`: calls a function target with the node (`true`), else
+ * leaves the assignment to the caller (`false`). */
+export function ref(target: any, node: ViewNode, name?: string): boolean {
+  if (typeof target === "function") {
+    target(node);
+    return true;
+  }
+  return false;
+}
+
+export function template(desc: any): any {
+  return desc;
+}
+
+function build(d: any): ViewNode {
+  if (typeof d === "string") return text(d);
+  const tag: string = d[0];
+  const n = element(tag);
+  const props: any = d[1];
+  if (props !== null && props !== undefined) {
+    for (const k in props) prop(n, k, props[k]);
+  }
+  const len: number = d.length;
+  for (let i = 2; i < len; i++) {
+    const c = build(d[i]);
+    insertNode(n.id, c.id, 0);
+  }
+  return n;
+}
+
+export function clone(t: any): ViewNode {
+  return build(t);
+}
+
+export function list(props: any): any {
+  return undefined;
+}
+
+export function metaUrl(): string {
+  return "";
+}
+
+export function setup(...args: any[]): void {}
+
+export function target(...args: any[]): void {}
+
+export { Owner, dispose };

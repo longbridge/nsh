@@ -1,0 +1,161 @@
+//! The VM of a TypeScript app run by ts-lite (`nsh-tsl`, feature `tsl`), in
+//! place of QuickJS's ([`crate::script`]). An experiment: the app renders
+//! and gets its events; timers, the network, chunks, hot updates and the
+//! rest are not there yet (docs/nsh-integration.md in the ts-lite
+//! repository).
+
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+use nsh_core::{EventKind, EventPayload, NodeId, Op, TextEngine, time::Instant};
+
+use crate::{
+    AppError, AppErrorKind, Bundle, BundleCode, Chunk, Environment, HotUpdate, Limits, MountSink,
+    script::NetworkQueue,
+};
+
+/// A ts-lite app's VM.
+pub(crate) struct Script {
+    app: RefCell<nsh_tsl::App>,
+}
+
+impl Script {
+    #[allow(clippy::too_many_arguments, reason = "as QuickJS's")]
+    pub(crate) fn start<M: TextEngine + 'static>(
+        bundle: &Bundle,
+        _: Limits,
+        _: &[nsh_core::element::Registry],
+        _: nsh_core::element::Posts,
+        _: &Environment,
+        _: &[nsh_core::desktop::Display],
+        _: Arc<nsh_core::element::Tokens>,
+        _: nsh_core::element::ThemeTokens,
+        _: Rc<M>,
+        _: Arc<AtomicBool>,
+        sink: Rc<dyn MountSink>,
+        _: crate::script::SystemConfig,
+    ) -> Option<(Script, u128)> {
+        let BundleCode::TsLite { path, source } = &bundle.code else {
+            let message = "this build of nsh runs TypeScript apps on ts-lite only (feature `tsl`)";
+            log::error!("{message}");
+            sink.report(&AppError::new(AppErrorKind::Load, message));
+            return None;
+        };
+        let start = std::time::Instant::now();
+        match nsh_tsl::App::start(path, source) {
+            Ok(app) => Some((
+                Script {
+                    app: RefCell::new(app),
+                },
+                start.elapsed().as_micros(),
+            )),
+            Err(e) => {
+                log::error!(target: "js", "failed to start the app: {e}");
+                sink.report(&AppError::new(AppErrorKind::Load, &e.0));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn report(&self, sink: &dyn MountSink, kind: AppErrorKind, what: &str, message: &str) {
+        log::error!(target: "js", "{what}: {message}");
+        sink.report(&AppError::new(kind, message));
+    }
+
+    pub(crate) fn hot_update(&self, _: HotUpdate, _: &dyn MountSink) {}
+
+    pub(crate) fn chunk(&self, _: Result<Chunk, (String, String)>) {}
+
+    pub(crate) fn take_chunk_requests(&self, _: &mut Vec<String>) {}
+
+    pub(crate) fn dispatch_event(&self, id: NodeId, kind: EventKind, payload: &EventPayload) {
+        self.app.borrow_mut().dispatch_event(id, kind, payload);
+    }
+
+    pub(crate) fn deliver(&self, _: nsh_core::element::JsEvent) {}
+
+    pub(crate) fn bind_list(&self, _: NodeId, _: &[(u32, u32)]) {}
+
+    pub(crate) fn list_item_key(&self, _: NodeId, _: u32) -> nsh_core::selection::ListItemKey {
+        nsh_core::selection::ListItemKey::NotMine
+    }
+
+    pub(crate) fn set_lazy_rows(&self, _: bool) {}
+
+    pub(crate) fn host_event(&self, _: &str, _: nsh_core::JsonValue) {}
+
+    pub(crate) fn host_reply(&self, _: u64, _: Result<nsh_core::JsonValue, String>) {}
+
+    pub(crate) fn animations_finished(&self, _: &[nsh_core::animation::Finished]) {}
+
+    pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
+        self.app.borrow_mut().take_ops(out);
+    }
+
+    pub(crate) fn run_posted(&self) {}
+
+    pub(crate) fn has_posted(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn has_pending_ops(&self) -> bool {
+        self.app.borrow().has_pending_ops()
+    }
+
+    pub(crate) fn next_timer(&self) -> Option<Instant> {
+        None
+    }
+
+    pub(crate) fn run_timers(&self, _: Instant) {}
+
+    pub(crate) fn run_system(&self) {}
+
+    pub(crate) fn wants_frame(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn run_frame(&self, _: Instant) {}
+
+    pub(crate) fn set_environment(&self, _: &Environment) {}
+
+    pub(crate) fn set_displays(&self, _: &[nsh_core::desktop::Display]) {}
+
+    pub(crate) fn set_fps_enabled(&self, _: bool) {}
+
+    pub(crate) fn set_perf_stats(&self, _: Option<&nsh_core::platform::PerfStats>) {}
+
+    pub(crate) fn set_input_modality(&self, _: nsh_core::platform::InputModality) {}
+
+    pub(crate) fn set_tokens(&self, _: Arc<nsh_core::element::Tokens>) {}
+
+    pub(crate) fn set_theme_tokens(&self, _: nsh_core::element::ThemeTokens) {}
+
+    pub(crate) fn take_fonts(&self, _: &mut Vec<String>) {}
+
+    pub(crate) fn take_network(&self, _: &mut NetworkQueue) {}
+
+    pub(crate) fn fetch_event(&self, _: u32, _: crate::FetchEvent) {}
+
+    pub(crate) fn fetch_refused(&self, _: u32, _: &str, _: &str) {}
+
+    pub(crate) fn collect_garbage(&self) {
+        self.app.borrow_mut().collect_garbage();
+    }
+
+    pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
+        (0, std::time::Duration::ZERO)
+    }
+
+    pub(crate) fn heap_usage(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    pub(crate) fn fatal(&self) -> Option<String> {
+        None
+    }
+
+    pub(crate) fn stop(&self, _: String) {}
+}

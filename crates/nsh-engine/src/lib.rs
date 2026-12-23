@@ -30,6 +30,8 @@ pub mod logging;
 pub mod net;
 pub mod perf;
 mod script;
+#[cfg(all(feature = "tsl", not(feature = "js-core")))]
+mod script_tsl;
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
 mod shader_frame;
@@ -593,6 +595,15 @@ pub enum BundleCode {
     Bytecode(Vec<u8>),
     /// JS source; slower to start than bytecode.
     Source(String),
+    /// A TypeScript app for ts-lite (`nsh-tsl`): its entry module's path
+    /// and source (the modules it imports are read from disk).
+    #[cfg(feature = "tsl")]
+    TsLite {
+        /// The entry module's path.
+        path: String,
+        /// Its source.
+        source: String,
+    },
 }
 
 impl Default for Bundle {
@@ -635,6 +646,15 @@ impl Bundle {
             unloaded_extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             requirements: None,
+        }
+    }
+
+    /// A TypeScript app run by ts-lite (`nsh-tsl`): its entry module.
+    #[cfg(feature = "tsl")]
+    pub fn ts_lite(path: String, source: String) -> Self {
+        Self {
+            code: BundleCode::TsLite { path, source },
+            ..Self::source(String::new())
         }
     }
 

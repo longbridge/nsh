@@ -56,9 +56,12 @@ pub(crate) struct SystemConfig;
 pub(crate) use imp::Script;
 #[cfg(all(
     not(feature = "js-core"),
+    not(feature = "tsl"),
     not(all(feature = "browser", target_arch = "wasm32"))
 ))]
 pub(crate) use stub::Script;
+#[cfg(all(feature = "tsl", not(feature = "js-core")))]
+pub(crate) use crate::script_tsl::Script;
 
 #[cfg(all(feature = "browser", target_arch = "wasm32", not(feature = "js-core")))]
 pub(crate) use crate::browser::Script;
@@ -495,12 +498,24 @@ mod imp {
                     BundleCode::Bytecode(bytes) => unsafe {
                         script.host.add_chunk_bytecode(&id, bytes.clone())
                     },
+                    #[cfg(feature = "tsl")]
+                    BundleCode::TsLite { .. } => {}
                 }
             }
             let start = Instant::now();
             let loaded: Result<(), JsError> = match &bundle.code {
                 BundleCode::Bytecode(bytes) => script.host.eval_bytecode(bytes),
                 BundleCode::Source(code) => script.host.eval_source(code),
+                #[cfg(feature = "tsl")]
+                BundleCode::TsLite { .. } => {
+                    script.report(
+                        &*sink,
+                        AppErrorKind::Load,
+                        "bundle failed",
+                        "a ts-lite app runs with feature `tsl` and without `js-core`",
+                    );
+                    Ok(())
+                }
             };
             if let Err(err) = loaded {
                 script.report(&*sink, AppErrorKind::Load, "bundle failed", &err.message);
@@ -558,6 +573,8 @@ mod imp {
                         BundleCode::Bytecode(bytes) => unsafe {
                             self.host.add_chunk_bytecode(&chunk.id, bytes)
                         },
+                        #[cfg(feature = "tsl")]
+                        BundleCode::TsLite { .. } => {}
                     }
                 }
                 Err((id, message)) => self.host.chunk_failed(&id, &message),
@@ -901,6 +918,7 @@ mod imp {
 }
 
 #[cfg(not(feature = "js-core"))]
+#[cfg_attr(feature = "tsl", allow(dead_code))]
 mod stub {
     #[cfg(not(all(feature = "browser", target_arch = "wasm32")))]
     use std::{
