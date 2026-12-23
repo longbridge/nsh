@@ -64,7 +64,7 @@ use objc2_ui_kit::{
     UITraitEnvironment, UIView,
 };
 
-use crate::{native_view::NshView, text_view::TextView};
+use crate::{native_view::NshView, text_selection::OutsideTap, text_view::TextView};
 
 /// The opacity UIKit highlights a selection with, of the tint (an opaque
 /// `selectionColor`; a translucent one is drawn as written).
@@ -313,7 +313,7 @@ fn scrolled_to(scroll: &UIScrollView, d: CGPoint) -> CGPoint {
 /// (a view or ancestor with an enabled `PressRecognizer` handling taps, or a
 /// pressable link span). When none exists, pointer drags select immediately
 /// without waiting for `PRESS_SLOP`.
-fn has_press_target(area: &UIView, location: CGPoint) -> bool {
+pub(crate) fn has_press_target(area: &UIView, location: CGPoint) -> bool {
     let hit = area.hitTest_withEvent(location, None);
     if let Some(view) = hit.as_ref()
         && let Some(text) = view.downcast_ref::<TextView>()
@@ -386,6 +386,8 @@ pub(crate) struct AreaIvars {
     feedback: RefCell<Option<Retained<UISelectionFeedbackGenerator>>>,
     /// The haptic of a long press selecting, made on first use.
     press_feedback: RefCell<Option<Retained<UIImpactFeedbackGenerator>>>,
+    /// Ends the selection from around the area, while the responder is first.
+    outside_tap: RefCell<Option<Retained<OutsideTap>>>,
     /// The area's node id.
     id: Cell<NodeId>,
     /// JS listens to the area's `onSelectionChange`.
@@ -422,11 +424,24 @@ define_class!(
             true
         }
 
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let became: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if became {
+                self.watch_outside();
+            }
+            became
+        }
+
         #[unsafe(method(resignFirstResponder))]
         fn resign_first_responder(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
             if resigned {
+                if let Some(tap) = self.ivars().outside_tap.take() {
+                    tap.detach();
+                }
                 self.clear_selection();
             }
             resigned
@@ -972,6 +987,16 @@ impl AreaResponder {
         if let Some(area) = area {
             // Selectable texts select alone again.
             update_texts(&area);
+        }
+    }
+
+    /// Has a tap on the page around the area end the selection.
+    fn watch_outside(&self) {
+        let tap = self
+            .superview()
+            .and_then(|area| OutsideTap::attach(self, &area));
+        if let Some(old) = self.ivars().outside_tap.replace(tap) {
+            old.detach();
         }
     }
 

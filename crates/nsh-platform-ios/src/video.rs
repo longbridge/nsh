@@ -23,7 +23,8 @@ use objc2::{
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString, NSURL,
+    NSError, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
+    NSURL,
 };
 use objc2_ui_kit::{UIImage, UIView, UIViewAutoresizing};
 
@@ -242,6 +243,8 @@ pub(crate) struct VideoHost {
     poster_request: Option<Arc<str>>,
     time_observer: Option<Retained<AnyObject>>,
     end_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    /// Hears that the item stopped before its end.
+    failure_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     status: Rc<Status>,
     props: VideoProps,
     repeat: Rc<Cell<bool>>,
@@ -272,6 +275,7 @@ impl VideoHost {
             poster_request: None,
             time_observer: None,
             end_observer: None,
+            failure_observer: None,
             status: Rc::default(),
             props: VideoProps::default(),
             repeat: Rc::default(),
@@ -505,8 +509,34 @@ impl VideoHost {
                 &block,
             )
         });
-        self.player = Some(player);
         self.status = Rc::default();
+        // A video that stops halfway (its connection drops): the item's
+        // status stays ready to play, only this says that it failed.
+        let (control, status) = (self.control.clone(), self.status.clone());
+        let failed = RcBlock::new(move |notification: NonNull<NSNotification>| {
+            // SAFETY: the notification lives as long as the call.
+            let info = unsafe { notification.as_ref() }.userInfo();
+            let error = info.and_then(|info| {
+                info.objectForKey(&*NSString::from_str(
+                    "AVPlayerItemFailedToPlayToEndTimeErrorKey",
+                ))
+            });
+            report_failure(&control, id, &status, error.as_deref());
+            audio_playing(audio_key, None);
+        });
+        // SAFETY: a documented notification; the observer is removed in
+        // `close`.
+        self.failure_observer = Some(unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(&NSString::from_str(
+                    "AVPlayerItemFailedToPlayToEndTimeNotification",
+                )),
+                item.as_deref(),
+                Some(&NSOperationQueue::mainQueue()),
+                &failed,
+            )
+        });
+        self.player = Some(player);
         self.attach(self.props.controls);
         self.time_observer = None;
         self.observe(self.props.progress_interval_ms);
@@ -521,7 +551,10 @@ impl VideoHost {
             // SAFETY: removes the observer this host added.
             let _: () = unsafe { msg_send![player, removeTimeObserver: &*token] };
         }
-        if let Some(observer) = self.end_observer.take() {
+        for observer in [self.end_observer.take(), self.failure_observer.take()]
+            .into_iter()
+            .flatten()
+        {
             // SAFETY: an observer token of the default center.
             unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref()) };
         }
@@ -720,6 +753,35 @@ fn item_duration(player: &AnyObject) -> f64 {
     }
 }
 
+/// Reports that the video failed with `error` (an `NSError`), once.
+fn report_failure(control: &EngineControl, id: NodeId, status: &Status, error: Option<&AnyObject>) {
+    if status.failed.replace(true) {
+        return;
+    }
+    let message = error.and_then(|e| e.downcast_ref::<NSError>()).map_or_else(
+        || "the video failed to load".to_owned(),
+        |e| e.localizedDescription().to_string(),
+    );
+    control.dispatch_event(
+        id,
+        EventKind::Error,
+        EventPayload::Map(vec![("message", PayloadValue::Str(message))]),
+    );
+    // Nothing is on its way any more, and no time passes to say so later.
+    report_buffering(control, id, status, false);
+}
+
+/// Reports whether the video waits for data, when that changed.
+fn report_buffering(control: &EngineControl, id: NodeId, status: &Status, waiting: bool) {
+    if status.buffering.replace(waiting) != waiting {
+        control.dispatch_event(
+            id,
+            EventKind::Buffer,
+            EventPayload::Map(vec![("isBuffering", PayloadValue::Bool(waiting))]),
+        );
+    }
+}
+
 /// Reports a finished load (once), a failure (once) and buffering changes.
 fn report(player: &AnyObject, control: &EngineControl, id: NodeId, status: &Status) {
     // SAFETY: AVPlayer / AVPlayerItem getters.
@@ -742,29 +804,76 @@ fn report(player: &AnyObject, control: &EngineControl, id: NodeId, status: &Stat
                 ]),
             );
         }
-        if state == 2 && !status.failed.replace(true) {
+        if state == 2 {
             let error: Option<Retained<AnyObject>> = msg_send![&item, error];
-            let message = error
-                .map(|e| {
-                    let d: Retained<NSString> = msg_send![&e, localizedDescription];
-                    d.to_string()
-                })
-                .unwrap_or_else(|| "the video failed to load".to_owned());
-            control.dispatch_event(
-                id,
-                EventKind::Error,
-                EventPayload::Map(vec![("message", PayloadValue::Str(message))]),
-            );
+            report_failure(control, id, status, error.as_deref());
         }
-        // 1: waiting to play at the requested rate.
+        // 1: waiting to play at the requested rate, which a player whose
+        // item failed goes on doing: nothing is on its way then.
         let control_status: isize = msg_send![player, timeControlStatus];
-        let waiting = control_status == 1;
-        if status.buffering.replace(waiting) != waiting {
-            control.dispatch_event(
-                id,
-                EventKind::Buffer,
-                EventPayload::Map(vec![("isBuffering", PayloadValue::Bool(waiting))]),
-            );
+        let waiting = control_status == 1 && !status.failed.get();
+        report_buffering(control, id, status, waiting);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{MountBatch, prelude::*};
+
+    use super::*;
+
+    /// A video whose connection drops halfway stops with its item still
+    /// ready to play: only a notification says so, and it is the video's
+    /// failure.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn a_video_that_stops_halfway_failed() {
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
         }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let mut video = VideoHost::new(mtm, 1, engine.control(), None);
+        let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/video_file/clip.mp4");
+        let mut props = VideoProps::default();
+        props.source = Some(clip.into());
+        props.paused = true;
+        video.configure(props);
+        assert!(!video.status.failed.get());
+
+        let stopped = |video: &VideoHost| {
+            // SAFETY: AVPlayer's documented API; the notification as
+            // AVFoundation posts it, for the player's own item.
+            unsafe {
+                let player = video.player.as_ref().expect("a player");
+                let item: Option<Retained<AnyObject>> = msg_send![player, currentItem];
+                NSNotificationCenter::defaultCenter().postNotificationName_object(
+                    &NSString::from_str("AVPlayerItemFailedToPlayToEndTimeNotification"),
+                    item.as_deref(),
+                );
+            }
+        };
+        stopped(&video);
+        assert!(video.status.failed.get());
+
+        // Another source starts over.
+        let mut next = video.props.clone();
+        next.source = Some(format!("file://{clip}").into());
+        video.configure(next);
+        assert!(!video.status.failed.get());
     }
 }

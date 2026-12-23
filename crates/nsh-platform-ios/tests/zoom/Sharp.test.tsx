@@ -124,3 +124,19 @@ test("a zoomTo without animation decodes it again too", async () => {
   await app.waitFor("text:zoom:12.0");
   expect(await settledEdge(app)).toBeLessThan(4);
 }, 120_000);
+
+test("an image from a file is decoded again too", async () => {
+  const app = await open("./Sharp.tsx");
+  await app.waitFor("text:loaded:2000x400");
+  await app.press("text:From a file");
+  await app.waitFor("text:loaded:file:2000x400");
+  await app.press("text:Ease in");
+  await app.waitFor("text:zoom:12.0");
+  expect(await settledEdge(app)).toBeLessThan(4);
+}, 120_000);
+
+test("an image stretched to a view of another shape is sharp", async () => {
+  const app = await open("./Stretched.tsx");
+  await app.waitFor("text:loaded:80x1600");
+  expect(await settledEdge(app)).toBeLessThan(4);
+}, 120_000);
