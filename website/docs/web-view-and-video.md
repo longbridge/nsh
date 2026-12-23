@@ -24,6 +24,10 @@ On [macOS](./macos.md) the web view has no scroll view of its own: with `scrolla
 trackpad scroll the app's scroll views around it instead of the page, which still scrolls with its keyboard and its
 own scripts.
 
+On [iOS](./ios.md) WebKit moves the page up to show the field the keyboard covers. With `scrollable={false}` it stays
+within its own content, for pages that lay themselves out in the view: end the web view above the keyboard, and the
+page fits what is left.
+
 On [Linux](./linux.md) a web view is a WebKitGTK page drawn inside its view: NSH content over it (a dialog, a sheet)
 covers it, and its parents clip it. The `webview` capability also applies to the navigations of frames there (an
 `iframe` of a host that is not granted stays empty), and `scrollable: false` stops the page itself from scrolling

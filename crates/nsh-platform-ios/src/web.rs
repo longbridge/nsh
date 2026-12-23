@@ -4,7 +4,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    ffi::CStr,
+    ffi::{CStr, c_void},
     rc::Rc,
     sync::OnceLock,
 };
@@ -26,7 +26,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
 };
-use objc2_ui_kit::{UIColor, UIView, UIViewAutoresizing};
+use objc2_ui_kit::{UIColor, UIScrollView, UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
 
 use crate::native_view::NshView;
@@ -69,6 +69,8 @@ pub(crate) struct WebIvars {
     /// The page of a URL scheme the web view serves that the app itself
     /// opened last, if it did: its pages may link to each other.
     app_page: RefCell<AppPage>,
+    /// The web view's `scrollable`.
+    scrollable: Cell<bool>,
     navigation: Cell<Option<usize>>,
     /// Only these navigations may report an expected policy interruption.
     downloading: RefCell<FxHashSet<usize>>,
@@ -85,6 +87,27 @@ define_class!(
     unsafe impl NSObjectProtocol for WebHandler {}
 
     impl WebHandler {
+        /// Its scroll view's delegate method.
+        #[unsafe(method(scrollViewDidScroll:))]
+        fn did_scroll(&self, scroll: &UIScrollView) {
+            self.keep_in_page(scroll);
+        }
+
+        /// The scroll view's `contentSize` changed: a page shrinks after the
+        /// view around it, which may leave it scrolled past its end.
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observed(
+            &self,
+            _path: Option<&NSString>,
+            scroll: Option<&AnyObject>,
+            _change: Option<&AnyObject>,
+            _context: *mut c_void,
+        ) {
+            if let Some(scroll) = scroll.and_then(|scroll| scroll.downcast_ref::<UIScrollView>()) {
+                self.keep_in_page(scroll);
+            }
+        }
+
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive_message(&self, _controller: &AnyObject, message: &AnyObject) {
             if !web_frame::posted_by_page(message) {
@@ -288,12 +311,35 @@ impl WebHandler {
             defer_downloads: Cell::new(false),
             limits,
             app_page: RefCell::default(),
+            scrollable: Cell::new(true),
             navigation: Cell::default(),
             downloading: RefCell::default(),
             evaluations,
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// WebKit makes room below the page for the keyboard and scrolls all of
+    /// it to reveal the focused field, also where the user cannot scroll and
+    /// the app has already ended the view above the keyboard: a page that is
+    /// not `scrollable` stays within its own content.
+    fn keep_in_page(&self, scroll: &UIScrollView) {
+        if self.ivars().scrollable.get() {
+            return;
+        }
+        let (offset, inset) = (scroll.contentOffset(), scroll.adjustedContentInset());
+        let (content, view) = (scroll.contentSize(), scroll.bounds().size);
+        let within = |at: f64, start: f64, content: f64, view: f64| {
+            at.min((content - view).max(-start)).max(-start)
+        };
+        let kept = CGPoint::new(
+            within(offset.x, inset.left, content.width, view.width),
+            within(offset.y, inset.top, content.height, view.height),
+        );
+        if kept != offset {
+            scroll.setContentOffset(kept);
+        }
     }
 
     fn send(&self, event: EventKind, payload: EventPayload) {
@@ -678,6 +724,15 @@ impl WebHost {
             let Some(web) = web else { return };
             let _: () = msg_send![&web, setNavigationDelegate: &**handler];
             let _: () = msg_send![&web, setUIDelegate: &**handler];
+            let scroll: Retained<AnyObject> = msg_send![&web, scrollView];
+            let _: () = msg_send![&scroll, setDelegate: &**handler];
+            let _: () = msg_send![
+                &scroll,
+                addObserver: &**handler,
+                forKeyPath: &*NSString::from_str("contentSize"),
+                options: 0usize,
+                context: std::ptr::null_mut::<c_void>()
+            ];
             // Safari's Web Inspector reaches the page in development hosts
             // only, never in packaged apps (iOS 16.4 on; earlier systems
             // have no switch).
@@ -747,6 +802,7 @@ impl WebHost {
             let _: () = msg_send![web, setCustomUserAgent: ua.as_deref()];
             let scroll: Retained<AnyObject> = msg_send![web, scrollView];
             let _: () = msg_send![&scroll, setScrollEnabled: Bool::new(p.scrollable)];
+            self.handler.ivars().scrollable.set(p.scrollable);
             let _: () = msg_send![web, setAllowsBackForwardNavigationGestures: Bool::new(p.back_forward_gestures)];
             let config: Retained<AnyObject> = msg_send![web, configuration];
             let prefs: Retained<AnyObject> = msg_send![&config, defaultWebpagePreferences];
@@ -897,6 +953,13 @@ impl Drop for WebHost {
         unsafe {
             let _: () = msg_send![web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![web, setUIDelegate: std::ptr::null::<AnyObject>()];
+            let scroll: Retained<AnyObject> = msg_send![web, scrollView];
+            let _: () = msg_send![&scroll, setDelegate: std::ptr::null::<AnyObject>()];
+            let _: () = msg_send![
+                &scroll,
+                removeObserver: &*self.handler,
+                forKeyPath: &*NSString::from_str("contentSize")
+            ];
             let config: Retained<AnyObject> = msg_send![web, configuration];
             let content: Retained<AnyObject> = msg_send![&config, userContentController];
             let _: () =
