@@ -689,6 +689,23 @@ test('scroll commands win over a wheel or key glide', (t) => {
   }
 });
 
+test('a command the ends of the content hold in place reports where the view is', () => {
+  const { p, el } = scroller();
+  const reports = [];
+  p.wasm.nsh_scroll = (...report) => (reports.push(report), -1);
+  // Within the content: the browser's scroll event reports a move, and one
+  // that leaves the view where it was asked to be changes nothing.
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 40, false]);
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 40, false]);
+  assert.deepEqual(reports, []);
+  // Content that fits stays at its start, and no scroll event says so.
+  el.scrollTop = 0;
+  el.scrollHeight = 48;
+  el.clientHeight = 48;
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 300, false]);
+  assert.deepEqual(reports, [[1, 0, 0, 3]]);
+});
+
 test('scroll keys tell the engine, End as End', (t) => {
   t.mock.method(performance, 'now', () => clock);
   const { p, el } = scroller();

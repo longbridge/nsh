@@ -14348,7 +14348,15 @@ class Player {
     if (!animated) {
       this.endScrollAnimation(el, false);
       this.stopGlide(el, x, y);
+      const [left, top] = [el.scrollLeft, el.scrollTop];
       el.scrollTo({ left: x, top: y, behavior: "instant" });
+      // Held where it was by the ends of its content, it moved nothing, and
+      // no scroll event follows: the core takes the view to be at (`x`, `y`)
+      // until it is told, and shows the rows of a list there (none, past
+      // the end of a short one).
+      if (el.scrollLeft === left && el.scrollTop === top && (Math.abs(left - x) >= 1 || Math.abs(top - y) >= 1)) {
+        this.call((w) => w.nsh_scroll(el._id, el.scrollLeft, el.scrollTop - (el._pull ?? 0), el._applied));
+      }
       return;
     }
     // The animation below ends the scroll it takes over, so the glide
