@@ -17,12 +17,15 @@ use nsh_core::{
 };
 use ts_lite::{HostModule, Project, Root, Transforms, TsFunc, Vm};
 
+mod json_host;
 mod payload;
+mod ui_sets;
 
 const REACTIVE: &str = include_str!("../runtime/reactive.ts");
 const RT: &str = include_str!("../runtime/rt.ts");
 const NSH: &str = include_str!("../runtime/nsh.ts");
 const DESKTOP: &str = include_str!("../runtime/desktop.ts");
+const COMPONENTS: &str = include_str!("../runtime/components.ts");
 
 /// The function the runtime gives events to: `(id, handler name, payload
 /// as JSON)`.
@@ -36,6 +39,8 @@ struct Shared {
     tags: HashMap<NodeId, Tag>,
     dispatcher: Option<Root<Dispatcher>>,
     warned: std::collections::HashSet<String>,
+    /// The UI sets' components.
+    specs: ui_sets::Specs,
 }
 
 impl Shared {
@@ -69,7 +74,20 @@ impl App {
     /// `source`; the modules it imports are read from disk), which mounts
     /// its UI.
     pub fn start(path: &str, source: &str) -> Result<App, Error> {
-        let shared = Rc::new(RefCell::new(Shared::default()));
+        Self::start_with(path, source, &[])
+    }
+
+    /// [`App::start`] serving UI sets `ui_sets` (`nsh/base`): their
+    /// modules are made from the registries.
+    pub fn start_with(
+        path: &str,
+        source: &str,
+        ui_sets: &[nsh_core::element::Registry],
+    ) -> Result<App, Error> {
+        let shared = Rc::new(RefCell::new(Shared {
+            specs: ui_sets::Specs::new(ui_sets),
+            ..Shared::default()
+        }));
         let mut vm = Vm::new();
         vm.set_project(Project {
             transforms: Transforms(vec![Arc::new(nsh_jsx::NshJsx::default())]),
@@ -89,9 +107,14 @@ impl App {
             ("nsh:rt", RT),
             ("nsh", NSH),
             ("nsh/desktop", DESKTOP),
+            ("nsh:components", COMPONENTS),
         ] {
             vm.register_ts_module(name, source)
                 .map_err(|e| Error(e.to_string()))?;
+        }
+        for (name, source) in ui_sets::modules(ui_sets) {
+            vm.register_ts_module(&name, &source)
+                .map_err(|e| Error(format!("{name}: {e}")))?;
         }
         vm.load(path, source).map_err(|e| Error(e.to_string()))?;
         Ok(App { vm, shared })
@@ -113,6 +136,7 @@ impl App {
             return;
         };
         let payload = payload_json(kind, payload);
+        log::debug!("event {} on {id}: {payload}", kind.handler_name());
         let result = dispatcher.call(
             &mut self.vm,
             (f64::from(id), kind.handler_name().to_owned(), payload),
@@ -210,6 +234,29 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         let mut s = s.borrow_mut();
         let tag = s.tags.get(&id).copied();
         decode_prop(&mut s, id, tag, &name, Json(value));
+    });
+    let s = shared.clone();
+    let module = module.func("componentSpec", move |name: String| {
+        s.borrow().specs.describe(&name)
+    });
+    let s = shared.clone();
+    let module = module.func(
+        "setRustProp",
+        move |id: f64, name: String, key: String, json: String| {
+            let mut s = s.borrow_mut();
+            match s.specs.set_rust_prop(id as NodeId, &name, &key, &json) {
+                Ok(Some(op)) => s.ops.push(op),
+                Ok(None) => {}
+                Err(e) => s.warn(e),
+            }
+        },
+    );
+    let s = shared.clone();
+    let module = module.func("setListened", move |id: f64, on: bool| {
+        s.borrow_mut().ops.push(Op::SetListened {
+            host: id as NodeId,
+            listened: on,
+        });
     });
     let s = shared.clone();
     module.func(

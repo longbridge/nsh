@@ -26,7 +26,11 @@ fn start() -> (Engine, Receiver<MountBatch>) {
 
 /// The counter example's entry module.
 fn config() -> EngineConfig {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/counter/App.tsx").replace('\\', "/");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/counter/App.tsx"
+    )
+    .replace('\\', "/");
     let source = std::fs::read_to_string(&path).unwrap();
     EngineConfig {
         app: nsh_engine::App::Js(Bundle::ts_lite(path, source)),
@@ -101,4 +105,3 @@ fn tap_after_idle_gc_updates_the_ui() {
     assert!(texts.contains(&"1".to_owned()), "{texts:?}");
     assert!(texts.contains(&"• 1".to_owned()), "{texts:?}");
 }
-

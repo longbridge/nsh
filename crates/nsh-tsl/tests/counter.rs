@@ -5,7 +5,11 @@ use nsh_core::{EventKind, EventPayload, Op};
 
 #[test]
 fn counter_renders_and_counts() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/counter/App.tsx").replace('\\', "/");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/counter/App.tsx"
+    )
+    .replace('\\', "/");
     let source = std::fs::read_to_string(&path).unwrap();
     let mut app = match nsh_tsl::App::start(&path, &source) {
         Ok(app) => app,

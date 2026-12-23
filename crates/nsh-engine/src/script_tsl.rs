@@ -27,7 +27,7 @@ impl Script {
     pub(crate) fn start<M: TextEngine + 'static>(
         bundle: &Bundle,
         _: Limits,
-        _: &[nsh_core::element::Registry],
+        ui_sets: &[nsh_core::element::Registry],
         _: nsh_core::element::Posts,
         _: &Environment,
         _: &[nsh_core::desktop::Display],
@@ -45,7 +45,7 @@ impl Script {
             return None;
         };
         let start = std::time::Instant::now();
-        match nsh_tsl::App::start(path, source) {
+        match nsh_tsl::App::start_with(path, source, ui_sets) {
             Ok(app) => Some((
                 Script {
                     app: RefCell::new(app),
@@ -60,7 +60,13 @@ impl Script {
         }
     }
 
-    pub(crate) fn report(&self, sink: &dyn MountSink, kind: AppErrorKind, what: &str, message: &str) {
+    pub(crate) fn report(
+        &self,
+        sink: &dyn MountSink,
+        kind: AppErrorKind,
+        what: &str,
+        message: &str,
+    ) {
         log::error!(target: "js", "{what}: {message}");
         sink.report(&AppError::new(kind, message));
     }

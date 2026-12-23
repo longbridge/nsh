@@ -17,6 +17,36 @@ import { insert, rootNode } from "nsh:rt";
 
 export type Accessor<T> = () => T;
 
+// ----- event payloads (as `nsh`'s declarations have them) -----
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface Modifiers {
+  control: boolean;
+  alt: boolean;
+  shift: boolean;
+  platform: boolean;
+  altGraph: boolean;
+}
+
+export interface KeyEvent {
+  key: string;
+  code: string;
+  modifiers: Modifiers;
+  repeat: boolean;
+  defaultPrevented: boolean;
+}
+
+export interface PressEvent {
+  position: Point;
+  pagePosition: Point;
+  modifiers: Modifiers;
+  clickCount: number;
+}
+
 export interface Signal<T> {
   (): T;
   set(value: T): void;

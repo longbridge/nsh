@@ -4369,7 +4369,9 @@ dependencies = [
 name = "nsh-tsl"
 version = "0.11.0"
 dependencies = [
+ "env_logger",
  "log",
+ "nsh-base",
  "nsh-core",
  "nsh-jsx",
  "serde_json",

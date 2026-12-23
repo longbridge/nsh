@@ -60,11 +60,11 @@ pub(crate) use imp::Script;
     not(all(feature = "browser", target_arch = "wasm32"))
 ))]
 pub(crate) use stub::Script;
-#[cfg(all(feature = "tsl", not(feature = "js-core")))]
-pub(crate) use crate::script_tsl::Script;
 
 #[cfg(all(feature = "browser", target_arch = "wasm32", not(feature = "js-core")))]
 pub(crate) use crate::browser::Script;
+#[cfg(all(feature = "tsl", not(feature = "js-core")))]
+pub(crate) use crate::script_tsl::Script;
 
 #[cfg(feature = "js-core")]
 mod imp {
