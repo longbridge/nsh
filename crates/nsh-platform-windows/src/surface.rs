@@ -4055,7 +4055,7 @@ mod tests {
                 .borrow()
                 .as_ref()
                 .filter(|chain| chain.shows_a_frame())
-                .map(|chain| chain.raw_ptr() as usize)
+                .map(|chain| chain.raw_ptr())
         };
         request(WindowRequest::Show);
         pump();
