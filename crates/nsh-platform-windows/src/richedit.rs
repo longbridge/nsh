@@ -53,7 +53,10 @@ use windows::{
                 PARAFORMAT2, TXTBACK_TRANSPARENT, TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE,
                 TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT, TXTVIEW_ACTIVE,
             },
-            Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext},
+            Input::Ime::{
+                CFS_POINT, COMPOSITIONFORM, HIMC, ImmGetContext, ImmReleaseContext,
+                ImmSetCompositionWindow,
+            },
             WindowsAndMessaging::{
                 HCURSOR, KillTimer, SetTimer, WM_CHAR, WM_IME_CHAR, WM_IME_ENDCOMPOSITION,
                 WM_IME_STARTCOMPOSITION, WM_PASTE, WM_TIMER, WM_UNICHAR,
@@ -508,6 +511,9 @@ impl Notes {
 /// small.
 const NOTES_LATER: u32 = u32::MAX;
 
+/// The timer id [`place_ime`] is called back with ([`Editor::update`]).
+const MOVED_LATER: u32 = u32::MAX - 1;
+
 /// Our `ITextHost2`.
 #[repr(C)]
 struct Host {
@@ -835,6 +841,11 @@ impl Editor {
                     );
                 }
             });
+            // Later: this may run inside the window's paint, and the input
+            // method answers with messages to the window.
+            if (mask & TXTBIT_CLIENTRECTCHANGE) != 0 && self.host().ui_active.get() {
+                call_later(self.host, MOVED_LATER);
+            }
         }
     }
 
@@ -2376,11 +2387,21 @@ impl Drop for HostRef {
 
 #[cfg(test)]
 pub(crate) fn fire_notes_timer_for_host(host_ptr: usize) -> bool {
+    fire_timer_for_host(host_ptr, NOTES_LATER)
+}
+
+#[cfg(test)]
+pub(crate) fn fire_moved_timer_for_host(host_ptr: usize) -> bool {
+    fire_timer_for_host(host_ptr, MOVED_LATER)
+}
+
+#[cfg(test)]
+fn fire_timer_for_host(host_ptr: usize, id: u32) -> bool {
     let sys_id = TIMERS
         .try_with(|t| {
             t.borrow()
                 .iter()
-                .find(|&&(_, h, re)| h as usize == host_ptr && re == NOTES_LATER)
+                .find(|&&(_, h, re)| h as usize == host_ptr && re == id)
                 .map(|&(sys, _, _)| sys)
         })
         .ok()
@@ -2388,7 +2409,7 @@ pub(crate) fn fire_notes_timer_for_host(host_ptr: usize) -> bool {
     let Some(sys_id) = sys_id else {
         return false;
     };
-    // SAFETY: dispatches the real registered `NOTES_LATER` timer callback.
+    // SAFETY: dispatches the real registered timer callback.
     unsafe { timer_proc(HWND::default(), WM_TIMER, sys_id, 0) };
     true
 }
@@ -2418,6 +2439,14 @@ unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
                 // own meanwhile.
                 if !services.is_null() && !host.notes.get().is_empty() {
                     (host.after_timer)();
+                }
+                return;
+            }
+            if re_id == MOVED_LATER {
+                let _ = TIMERS.try_with(|t| t.borrow_mut().retain(|e| e.0 != id));
+                let _ = KillTimer(None, id);
+                if !services.is_null() {
+                    place_ime(host);
                 }
                 return;
             }
@@ -2467,11 +2496,52 @@ unsafe extern "system" fn tx_set_timer(this: This, id: u32, ms: u32) -> BOOL {
 /// field's: its composition, and the text it commits, waited for the next
 /// key the field sent (a commit showed only once another key was typed).
 fn notes_later(host: *const Host) {
+    call_later(host, NOTES_LATER);
+}
+
+/// Tells the input method where the caret is after the focused field moved.
+/// Microsoft Pinyin keeps the place of its last composition, and at times
+/// opened the candidates of the next one there: the services tell it of an
+/// edit or a scroll, not that their client rectangle moved. While one is
+/// composing, the services place it themselves.
+fn place_ime(host: &Host) {
+    if !host.ui_active.get() || host.en_composing.get() || host.ime_composing.get() {
+        return;
+    }
+    let caret = host.caret.get();
+    let at = POINT {
+        x: caret.x,
+        y: caret.y,
+    };
+    let Some(at) = host.client_transform.get().client_to_window(at) else {
+        return;
+    };
+    let hwnd = host.shown_in.get();
+    // SAFETY: plain calls on a window of this thread and its context, which
+    // is released after use; the form is fully initialized.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: at,
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &form);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+/// Calls `host` back with timer `id` (one of ours) once the thread is back
+/// in its message loop, unless such a call is already waiting.
+fn call_later(host: *const Host, id: u32) {
     // `try_with`: none during thread teardown (#1767).
     let pending = TIMERS.try_with(|t| {
         t.borrow()
             .iter()
-            .any(|&(_, h, re)| h == host && re == NOTES_LATER)
+            .any(|&(_, h, re)| h == host && re == id)
     });
     if !matches!(pending, Ok(false)) {
         return;
@@ -2480,7 +2550,7 @@ fn notes_later(host: *const Host) {
     // `Editor`'s drop kills it with the services' timers.
     let sys = unsafe { SetTimer(None, 0, 0, Some(timer_proc)) };
     if sys != 0 {
-        let _ = TIMERS.try_with(|t| t.borrow_mut().push((sys, host, NOTES_LATER)));
+        let _ = TIMERS.try_with(|t| t.borrow_mut().push((sys, host, id)));
     }
 }
 
