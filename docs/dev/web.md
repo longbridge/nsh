@@ -931,6 +931,9 @@ browsers' touches into what phones report:
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows
   (`pointerDown`, `pressOut`). A tap's press waits for that focus only while the browser's mouse events of the tap
   last (`awaitFieldFocus`).
+- **Consecutive presses** (`PressEvent.clickCount`): a mouse and a pen count by time and place as they go down
+  (`clickCount`, 500 ms and 5 px), a finger by its finished taps on one view (`tapCount`, 500 ms and 24 px), with the
+  rules of `nsh_core::input::TapCounter`: a scroll, a long press, a cancelled press or a second finger starts again.
 - **Clicks with no pointer** (`element.click()`, a `click` a script makes: `detail` 0) press the view they land on as
   Return does, with no position (`clickPress`). A pointer's click counts its clicks (`detail` 1 or more) and adds
   nothing: the pointer pressed as it went up. Return and Space on a focused control make no click: `keyDown` prevents

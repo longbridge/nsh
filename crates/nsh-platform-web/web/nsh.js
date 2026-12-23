@@ -185,6 +185,11 @@ const PAN_SLOP = 6;
 /** Euclidean distance (points) a pointer moves before a press or auxiliary
  * click is cancelled (`nsh-core`'s `input::PRESS_SLOP`). */
 const PRESS_SLOP = 10;
+/** How far apart (points) a finger may go down for two taps to be
+ * consecutive (`nsh-core`'s `input::TAP_SLOP`), and how quickly after the
+ * last one a press counts on (ms). */
+const TAP_SLOP = 24;
+const DOUBLE_CLICK_MS = 500;
 /** One Ctrl + wheel notch's scale and size in points (`ZOOM_STEP` and
  * `ZOOM_NOTCH` of `crates/nsh-core/src/input.rs`: three lines of 16). */
 const ZOOM_STEP = 1.1;
@@ -14679,7 +14684,11 @@ class Player {
       sel.removeAllRanges();
     }
     const target = this.viewOf(e.target);
-    if (!target) return;
+    if (!target) {
+      // Beside every view: no tap to count on from (`tapCount`).
+      this.lastTap = null;
+      return;
+    }
     // A press anywhere on an input (its field or the padding around it).
     const field = target._field ?? null;
     const chain = this.ancestors(target);
@@ -14702,21 +14711,23 @@ class Player {
     const innerScrolls = (host) => (e.pointerType === "touch" && host
       ? chain.slice(0, chain.indexOf(host)).filter((v) => v._kind === "scroll")
       : null);
+    // A text field takes its own presses (the caret, a selection, the
+    // focus), on it or on the padding around it: its input hears them as
+    // a press when it listens, as on Linux and Windows, but no view
+    // around it does.
+    const press = field ? this.pickPress([target]) : link ? { press: link } : this.pickPress(chain);
+    const now = performance.now();
     const p = {
-      x, y, layer, startX: x, startY: y, t: performance.now(), vx: 0, vy: 0,
+      x, y, layer, startX: x, startY: y, startT: now, t: now, vx: 0, vy: 0,
       pointerType: e.pointerType,
       pressure: e.pressure, tiltX: e.tiltX || 0, tiltY: e.tiltY || 0,
       ...penButtons(e),
       touchPath: chain.filter((v) => v._events.has("onTouch")).map((v) => v._id),
-      // A text field takes its own presses (the caret, a selection, the
-      // focus), on it or on the padding around it: its input hears them as
-      // a press when it listens, as on Linux and Windows, but no view
-      // around it does.
-      ...(field ? this.pickPress([target]) : link ? { press: link } : this.pickPress(chain)),
+      ...press,
       field,
       // What presses report: the modifier keys at the press and its clicks.
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
-      clicks: e.pointerType === "mouse" ? this.clickCount(x, y) : 1,
+      clicks: e.pointerType === "touch" ? this.tapCount(press.press, x, y, now) : this.clickCount(x, y, now),
       pan,
       panScrolls: innerScrolls(pan),
       scroll: !selects && scrollView && e.pointerType !== "mouse" && this.zooms(scrollView) ? scrollView : null,
@@ -14800,7 +14811,10 @@ class Player {
     p.pressed = false;
     clearTimeout(p.longTimer);
     if (el._events.has("onPressOut")) this.event(el._id, "onPressOut", this.pressPayload(p));
-    if (!inside || p.long || !el._events.has("onPress")) return;
+    if (!inside || p.long) return;
+    // A finished tap: the finger's next press counts on from it.
+    if (p.pointerType === "touch") this.lastTap = { id: el._id, x: p.startX, y: p.startY, t: p.startT, n: p.clicks };
+    if (!el._events.has("onPress")) return;
     const payload = this.pressPayload(p);
     // Linux and Windows report a field's press after the focus it gives. A
     // click focuses it as it goes down; a touch only with the mouse events
@@ -14850,12 +14864,24 @@ class Player {
     };
   }
 
-  /** A mouse press's click count at `(x, y)` (root coordinates): 2 or 3
-   * when it follows the last one quickly and close by. */
-  clickCount(x, y) {
-    const now = performance.now();
+  /** The consecutive taps a finger's press of `el` at `(x, y)` (root
+   * coordinates) and `now` is, counted as on Linux and Windows
+   * (`nsh-core`'s `input::TapCounter`): one more than the last finished tap
+   * (`pressOut`) when that went down on the same view, quickly before and
+   * close by. Every press uses that tap up, one on nothing pressable (no
+   * `el`) too, so two fingers down together are no double tap. */
+  tapCount(el, x, y, now) {
+    const last = this.lastTap;
+    this.lastTap = null;
+    const follows = el && last?.id === el._id && now - last.t <= DOUBLE_CLICK_MS && Math.hypot(x - last.x, y - last.y) <= TAP_SLOP;
+    return follows ? last.n + 1 : 1;
+  }
+
+  /** A mouse's or a pen's click count at `(x, y)` (root coordinates) and
+   * `now`: 2 or 3 when it follows the last one quickly and close by. */
+  clickCount(x, y, now) {
     const last = this.lastClick;
-    const n = last && now - last.t <= 500 && Math.abs(x - last.x) <= 5 && Math.abs(y - last.y) <= 5 ? (last.n % 3) + 1 : 1;
+    const n = last && now - last.t <= DOUBLE_CLICK_MS && Math.abs(x - last.x) <= 5 && Math.abs(y - last.y) <= 5 ? (last.n % 3) + 1 : 1;
     this.lastClick = { t: now, x, y, n };
     return n;
   }
