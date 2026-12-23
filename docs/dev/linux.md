@@ -219,7 +219,10 @@ bubble back up. What NSH adds:
   are not child visible, and the views under the newest dialog cannot take the focus. Closing or releasing a dialog
   restores the prior keyboard focus inside its window when no other control has taken it and no newer modal remains
   above it; editor and rich-editor caret sinks reject pointer targeting (`can_target == false`) but still regain
-  keyboard focus, while hidden, zero-sized, disabled, dying or detached targets remain unfocused. A removed view takes
+  keyboard focus, while hidden, zero-sized, disabled, dying or detached targets remain unfocused. A batch that hides
+  or disables a view around the focused one takes the focus from it as it ends (`key_focus::release_hidden_focus`), as
+  on macOS and Windows; a text selection keeps its focus in a disabled region and ends in a hidden one. Tab passes by
+  a stop, a field and a hosted widget at no size, which is how `display: none` lays them out. A removed view takes
   the focus inside it away at once (`input::removed`), as a removed DOM element does, instead of GTK handing it to the
   next field. Alerts (`system.rs`) move it between their own buttons. Return and Space press the focused stop on
   key-down, once per press: their auto-repeats in the same window are consumed until the release, even when the

@@ -279,6 +279,10 @@ impl LaunchScreen {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MacosConfig {
+    /// The files macOS packages ship besides `nsh.json` `assets`, relative to
+    /// `nsh.json` ([`crate::app_assets`]).
+    #[serde(default)]
+    pub(crate) assets: Vec<PathBuf>,
     /// Keys added to the app's `Info.plist`.
     #[serde(default)]
     pub(crate) info_plist: serde_json::Map<String, serde_json::Value>,
