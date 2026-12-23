@@ -786,7 +786,8 @@ on nothing of the browser and are tested on the host (`tests/text`); the layout,
 positions have host tests with stubbed measurements in `tests/text_engine`, and `web/text-browser.test.mjs` checks
 measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
-native backends cut it (`tests/text_engine`).
+native backends cut it (`tests/text_engine`). An empty text is one line of its own style (font and line height), so it
+is as tall as the line that fills in.
 
 Each run is a span placed at its position. The characters a line broke at (the space a soft break ate, a hard
 break's newline: a run's `after`) stand between the spans as text nodes (`Player.lineBreaks`), so a text's
