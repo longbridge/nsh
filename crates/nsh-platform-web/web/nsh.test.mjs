@@ -1136,6 +1136,22 @@ test("a pagination's page is the current one, no toggle button", () => {
   assert.deepEqual(aria({ role: "button" }), [null, null]);
 });
 
+test("a button that opens something is selected while that is open, no toggle button", () => {
+  // A popup's trigger, with and without `expanded`, and a disclosure.
+  for (const [shut, open] of [
+    [{ hasPopup: true, expanded: false }, { hasPopup: true, expanded: true }],
+    [{ hasPopup: true }, { hasPopup: true }],
+    [{ expanded: false }, { expanded: true }],
+  ]) {
+    const aria = pressedAndSelected();
+    assert.deepEqual(aria({ role: "button", ...shut }), [null, null]);
+    assert.deepEqual(aria({ role: "button", ...open, selected: true }), [null, null]);
+    assert.deepEqual(aria({ role: "button", ...shut }), [null, null]);
+    const pressed = { role: "button", ...open, selected: true, pressed: "true" };
+    assert.deepEqual(aria(pressed), ["true", null], "the app says so");
+  }
+});
+
 test("an invalid view is aria-invalid, and so is the field of an input", () => {
   const { player } = fakePlayer();
   const element = () => {

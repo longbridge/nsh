@@ -5178,11 +5178,14 @@ class Player {
     // ARIA has no `aria-selected` on a button, so nobody hears it there: a
     // selected button is a pressed one. Only `true` arrives, so one says it is
     // not pressed once it has been: before that it may be no toggle button. The
-    // current item of a set (a pagination's page) is read as current already.
+    // current item of a set (a pagination's page) is read as current already,
+    // and what opens something (a popup, a disclosure), selected while that is
+    // open, as expanded: `aria-pressed` would make it a toggle button instead.
     const button = role === "button";
     if (!button) el._toggled = false;
-    else if (p.selected && !p.current) el._toggled = true;
-    const toggled = el._toggled && !p.current ? String(!!p.selected) : null;
+    const said = p.current || p.hasPopup || p.expanded != null;
+    if (button && p.selected && !said) el._toggled = true;
+    const toggled = el._toggled && !said ? String(!!p.selected) : null;
     set("aria-selected", !button && p.selected && "true");
     set("aria-checked", p.checked);
     set("aria-busy", p.busy && "true");
