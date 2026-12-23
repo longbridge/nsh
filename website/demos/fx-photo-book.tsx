@@ -1,4 +1,24 @@
-import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, cleanup, computed, createAnimatedValue, Easing, effect, keymap, mount, reduceMotion, safeArea, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View } from "nsh";
+import {
+  type AnimatedNode,
+  Canvas,
+  type CanvasRenderingContext2D,
+  cleanup,
+  computed,
+  createAnimatedValue,
+  Easing,
+  effect,
+  keymap,
+  mount,
+  reduceMotion,
+  safeArea,
+  setColorScheme,
+  Shader,
+  ShaderEffect,
+  signal,
+  Text,
+  untracked,
+  View,
+} from "nsh";
 import { Button } from "nsh/base";
 
 // A printed photo book. A page can be taken anywhere: the point under the
@@ -137,7 +157,12 @@ fn shade(uv: vec2f) -> vec4f {
       let h = hits[j];
       let soft = 2.0 + h.up * 0.30;
       let y = p.y - h.up * 0.34;
-      on = max(on, step(0.0, h.up) * smoothstep(0.0, 4.0 + size.x * 0.05, h.edge) * smoothstep(-2.0, 2.0, h.s) * (1.0 - smoothstep(size.x - soft, size.x + soft, h.s)) * smoothstep(-soft, soft, y) * (1.0 - smoothstep(size.y - soft, size.y + soft, y)));
+      on = max(
+        on,
+        step(0.0, h.up) * smoothstep(0.0, 4.0 + size.x * 0.05, h.edge) * smoothstep(-2.0, 2.0, h.s)
+          * (1.0 - smoothstep(size.x - soft, size.x + soft, h.s)) * smoothstep(-soft, soft, y)
+          * (1.0 - smoothstep(size.y - soft, size.y + soft, y)),
+      );
     }
     dark += on * exp(-pow((lean + 0.78) / 0.80, 2.0)) * 0.143;
   }
@@ -256,7 +281,20 @@ function createBook(count: () => number, single: () => boolean, paper: () => Pap
     let it = kept.get(key);
     if (!it) {
       const v = createAnimatedValue;
-      it = { key, low, high, turn: v(0), hold: v(0), reach: v(0), grab: v(0), at: v(0.85), tip: v(0), way: v(1), over: signal(false), run: 0 };
+      it = {
+        key,
+        low,
+        high,
+        turn: v(0),
+        hold: v(0),
+        reach: v(0),
+        grab: v(0),
+        at: v(0.85),
+        tip: v(0),
+        way: v(1),
+        over: signal(false),
+        run: 0,
+      };
       kept.set(key, it);
     }
     return it;
@@ -264,7 +302,14 @@ function createBook(count: () => number, single: () => boolean, paper: () => Pap
   /** The leaves in the air and those that may be next. */
   const mounted = computed(() => {
     const here = at();
-    const next = [[here, here + 1], [here - 1, here], [here + 1, here + 2], [here - 2, here - 1]].filter(([low, high]) => low >= 0 && high < count()).map(([low, high]) => leaf(low, high));
+    const next = [
+      [here, here + 1],
+      [here - 1, here],
+      [here + 1, here + 2],
+      [here - 2, here - 1],
+    ]
+      .filter(([low, high]) => low >= 0 && high < count())
+      .map(([low, high]) => leaf(low, high));
     return [...air(), ...next.filter((it) => !air().includes(it))];
   });
 
@@ -281,7 +326,9 @@ function createBook(count: () => number, single: () => boolean, paper: () => Pap
     later(130, () => it.run === mine && it.over.set(true));
     // The last hair of the way takes a spring as long again; the page is flat to the eye by now.
     later(640, () => it.run === mine && land(it));
-    const { finished } = still ? await it.turn.timing(side, { duration: 180, easing: Easing.out(Easing.quad) }) : await it.turn.spring(side, { ...FALL, velocity: speed });
+    const { finished } = still
+      ? await it.turn.timing(side, { duration: 180, easing: Easing.out(Easing.quad) })
+      : await it.turn.spring(side, { ...FALL, velocity: speed });
     if (finished && it.run === mine) land(it);
   };
 
@@ -326,7 +373,8 @@ function createBook(count: () => number, single: () => boolean, paper: () => Pap
     /** The point of the leaf seen nearest to x, never too close to the spine. */
     const nearest = (t: number) => {
       let best = sheet.width;
-      for (let s = sheet.width * 0.35; s <= sheet.width; s += 2) if (Math.abs(seen(sheet, s, t) - x) < Math.abs(seen(sheet, best, t) - x)) best = s;
+      for (let s = sheet.width * 0.35; s <= sheet.width; s += 2)
+        if (Math.abs(seen(sheet, s, t) - x) < Math.abs(seen(sheet, best, t) - x)) best = s;
       return best;
     };
     // A leaf still falling can be caught, where it is.
@@ -423,13 +471,28 @@ function wash(cx: CanvasRenderingContext2D, w: number, h: number, stops: [number
 function glow(cx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string, share = 1) {
   const g = cx.createRadialGradient(x, y, 0, x, y, r);
   g.addColorStop(0, color);
-  g.addColorStop(0.4, `${color.slice(0, 7)}${Math.round(parseInt(color.slice(7) || "ff", 16) * 0.38 * share).toString(16).padStart(2, "0")}`);
+  g.addColorStop(
+    0.4,
+    `${color.slice(0, 7)}${Math.round(parseInt(color.slice(7) || "ff", 16) * 0.38 * share)
+      .toString(16)
+      .padStart(2, "0")}`,
+  );
   g.addColorStop(1, `${color.slice(0, 7)}00`);
   cx.fillStyle = g;
   cx.fillRect(x - r, y - r, r * 2, r * 2);
 }
 /** A line of hills: midpoints pushed up and down by less and less. */
-function ridge(cx: CanvasRenderingContext2D, w: number, h: number, seed: number, base: number, tall: number, rough: number, top: string, foot = top) {
+function ridge(
+  cx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  seed: number,
+  base: number,
+  tall: number,
+  rough: number,
+  top: string,
+  foot = top,
+) {
   const roll = dice(seed);
   let line = [roll() - 0.5, roll() - 0.3, roll() - 0.5];
   let push = 0.6;
@@ -527,7 +590,8 @@ const SCENES = {
     cx.save();
     cx.translate(w * 0.5, h * 0.36);
     cx.rotate(-0.95);
-    for (let i = 0; i < 34; i++) glow(cx, (roll() - 0.5) * h * 1.5, (roll() + roll() - 1) * w * 0.11, w * (0.08 + roll() * 0.17), i % 4 ? "#9fb0d81c" : "#e2b9a426");
+    for (let i = 0; i < 34; i++)
+      glow(cx, (roll() - 0.5) * h * 1.5, (roll() + roll() - 1) * w * 0.11, w * (0.08 + roll() * 0.17), i % 4 ? "#9fb0d81c" : "#e2b9a426");
     for (let i = 0; i < 420; i++) {
       cx.globalAlpha = 0.2 + roll() * 0.5;
       cx.fillStyle = "#e9edfa";
@@ -627,14 +691,25 @@ const SCENES = {
     ridge(cx, w, h, 1893, 0.72, 0.10, 0.5, "#8c9ab2", "#a9b4c6");
     ridge(cx, w, h, 640, 0.84, 0.07, 0.42, "#c3ccda", "#6f7f99");
     const roll = dice(8);
-    for (let i = 0; i < 9; i++) fir(cx, w * (0.04 + roll() * 0.30), h * (0.90 + roll() * 0.05), h * (0.08 + roll() * 0.10), "#2b3648", i + 50);
-    wash(cx, w, h, [[0, "#dfe5ee00"], [1, "#eef1f5a0"]], 0.86, 1);
+    for (let i = 0; i < 9; i++) fir(cx, w * (0.04 + roll() * 0.3), h * (0.9 + roll() * 0.05), h * (0.08 + roll() * 0.1), "#2b3648", i + 50);
+    wash(
+      cx,
+      w,
+      h,
+      [
+        [0, "#dfe5ee00"],
+        [1, "#eef1f5a0"],
+      ],
+      0.86,
+      1,
+    );
   },
   grass: (cx, w, h) => {
     wash(cx, w, h, [[0, "#7a7466"], [0.35, "#c69a63"], [0.55, "#f0c583"], [0.75, "#8a6a3e"], [1, "#2c2416"]]);
     glow(cx, w * 0.62, h * 0.40, w * 0.62, "#fff0c4e8");
     const roll = dice(401);
-    for (let i = 0; i < 26; i++) glow(cx, roll() * w, h * (0.42 + roll() * 0.45), w * (0.03 + roll() * 0.07), i % 3 ? "#ffdf9c50" : "#fff3d070");
+    for (let i = 0; i < 26; i++)
+      glow(cx, roll() * w, h * (0.42 + roll() * 0.45), w * (0.03 + roll() * 0.07), i % 3 ? "#ffdf9c50" : "#fff3d070");
     for (let i = 0; i < 150; i++) {
       const near = i / 150;
       const x = (roll() * 1.2 - 0.1) * w;
@@ -762,10 +837,13 @@ const PAGES: Sheet[] = [
   { kind: "framed", name: "The road home", scene: "ridges", text: "Home by dark. Next year, five days." },
   { kind: "end" },
 ];
-const nameOf = (page: Sheet) => (page.kind === "end" ? "Endpaper" : page.kind === "title" ? page.title : page.kind === "words" ? page.day : page.name);
+const nameOf = (page: Sheet) =>
+  page.kind === "end" ? "Endpaper" : page.kind === "title" ? page.title : page.kind === "words" ? page.day : page.name;
 
 function Picture(props: { scene: SceneName; width: number; height: number }) {
-  return <Canvas draw={(cx, { width, height }) => SCENES[props.scene](cx, width, height)} style={{ width: props.width, height: props.height }} />;
+  return (
+    <Canvas draw={(cx, { width, height }) => SCENES[props.scene](cx, width, height)} style={{ width: props.width, height: props.height }} />
+  );
 }
 
 /** One page as printed. The outer margin is on the right of odd pages. */
@@ -777,10 +855,29 @@ function Printed(props: { index: number; width: number; height: number }) {
   const k = () => clamp(props.width / 440, 0.82, 1.1);
   const margin = () => Math.round(props.width * 0.10);
   const inner = () => props.width - margin() * 2;
-  const words = (text: string, size = 16) => <Text style={{ fontSize: size * k(), lineHeight: size * 1.5 * k(), color: PRINT }}>{text}</Text>;
-  const day = (text: string) => <Text style={{ fontSize: 26 * k(), lineHeight: 32 * k(), fontWeight: "600", letterSpacing: -0.3, color: PRINT }}>{text}</Text>;
-  const number = () => <Text style={{ position: "absolute", bottom: margin() * 0.55, [props.index % 2 ? "right" : "left"]: margin(), fontSize: 13 * k(), lineHeight: 18 * k(), fontVariant: ["tabular-nums"], color: SOFT }}>{props.index}</Text>;
-  const box = () => ({ width: width(), height: height(), overflow: "hidden", backgroundColor: page.kind === "end" ? "#8f9c97" : PAPER }) as const;
+  const words = (text: string, size = 16) => (
+    <Text style={{ fontSize: size * k(), lineHeight: size * 1.5 * k(), color: PRINT }}>{text}</Text>
+  );
+  const day = (text: string) => (
+    <Text style={{ fontSize: 26 * k(), lineHeight: 32 * k(), fontWeight: "600", letterSpacing: -0.3, color: PRINT }}>{text}</Text>
+  );
+  const number = () => (
+    <Text
+      style={{
+        position: "absolute",
+        bottom: margin() * 0.55,
+        [props.index % 2 ? "right" : "left"]: margin(),
+        fontSize: 13 * k(),
+        lineHeight: 18 * k(),
+        fontVariant: ["tabular-nums"],
+        color: SOFT,
+      }}
+    >
+      {props.index}
+    </Text>
+  );
+  const box = () =>
+    ({ width: width(), height: height(), overflow: "hidden", backgroundColor: page.kind === "end" ? "#8f9c97" : PAPER }) as const;
   if (page.kind === "end") return <View style={box()} />;
   if (page.kind === "full") {
     return (
@@ -871,15 +968,35 @@ function Icon(props: { name: keyof typeof GLYPHS; size: number; tint: string }) 
   );
 }
 
-function LeafView(props: { book: Book; it: Leaf; paper: Paper; single: boolean; spine: { x: number; y: number }; box: Stage; front: number; back?: number }) {
+function LeafView(props: {
+  book: Book;
+  it: Leaf;
+  paper: Paper;
+  single: boolean;
+  spine: { x: number; y: number };
+  box: Stage;
+  front: number;
+  back?: number;
+}) {
   const { it, book } = props;
   const flying = () => book.air().includes(it);
-  const slant = (): AnimatedNode => book.pan.y.interpolate({ inputRange: [-props.paper.height / 2, props.paper.height / 2], outputRange: [-0.3, 0.3], extrapolate: "clamp" }).mul(it.hold).add(it.tip);
+  const slant = (): AnimatedNode =>
+    book.pan.y
+      .interpolate({ inputRange: [-props.paper.height / 2, props.paper.height / 2], outputRange: [-0.3, 0.3], extrapolate: "clamp" })
+      .mul(it.hold)
+      .add(it.tip);
   return (
     <View
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      style={{ position: "absolute", left: 0, top: 0, pointerEvents: "none", opacity: flying() ? 1 : 0, zIndex: flying() ? (it.over() ? 20 + book.air().indexOf(it) : 20 - book.air().indexOf(it)) : 1 }}
+      style={{
+        position: "absolute",
+        left: 0,
+        top: 0,
+        pointerEvents: "none",
+        opacity: flying() ? 1 : 0,
+        zIndex: flying() ? (it.over() ? 20 + book.air().indexOf(it) : 20 - book.air().indexOf(it)) : 1,
+      }}
     >
       <ShaderEffect
         source={LEAF}
@@ -986,7 +1103,17 @@ function Screen(props: { stage: Stage }) {
       activeStyle={{ scale: 0.97 }}
       hoverStyle={{ backgroundColor: "#2a2f3a" }}
       focusVisibleStyle={FOCUS}
-      style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#20242d", opacity: arrow.off ? 0.4 : 1, transitionProperty: "background-color, scale, opacity", transitionDuration: 120 }}
+      style={{
+        width: 44,
+        height: 44,
+        borderRadius: 22,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: "#20242d",
+        opacity: arrow.off ? 0.4 : 1,
+        transitionProperty: "background-color, scale, opacity",
+        transitionDuration: 120,
+      }}
     >
       <Icon name={arrow.icon} size={18} tint={INK} />
     </Button>
@@ -994,13 +1121,60 @@ function Screen(props: { stage: Stage }) {
 
   return (
     <View style={{ flex: 1, backgroundColor: "#0e1016" }}>
-      <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, pointerEvents: "none", backgroundImage: "radial-gradient(circle at 38% 34%, #23262e 0%, #171a21 48%, #0e1016 100%)" }} />
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          top: 0,
+          bottom: 0,
+          pointerEvents: "none",
+          backgroundImage: "radial-gradient(circle at 38% 34%, #23262e 0%, #171a21 48%, #0e1016 100%)",
+        }}
+      />
 
-      <View style={{ position: "absolute", left: (props.stage.width - box().width) / 2, top: top(), width: box().width, height: box().height }}>
+      <View
+        style={{ position: "absolute", left: (props.stage.width - box().width) / 2, top: top(), width: box().width, height: box().height }}
+      >
         {/* The cover's boards, and the pages under those that are open. */}
-        <View style={{ position: "absolute", left: single() ? -40 : EDGE - 16, width: single() ? spine().x + size().width + 40 + 13 : size().width * 2 + 32, top: EDGE - 7, height: size().height + 14, borderRadius: 5, backgroundColor: CLOTH, boxShadow: "0 18px 44px rgba(0,0,0,0.55), 0 3px 8px rgba(0,0,0,0.5)" }} />
-        <View style={{ position: "absolute", left: spine().x, width: size().width + thick().right, top: EDGE, height: size().height, borderRadius: 1, backgroundColor: "#a49d90", backgroundImage: "repeating-linear-gradient(to right, rgba(0,0,0,0.22) 0px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 2px)" }} />
-        <View style={{ position: "absolute", right: box().width - spine().x, width: size().width + thick().left, top: EDGE, height: size().height, borderRadius: 1, backgroundColor: single() ? PAPER : "#a49d90", backgroundImage: single() ? undefined : "repeating-linear-gradient(to right, rgba(0,0,0,0.22) 0px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 2px)" }} />
+        <View
+          style={{
+            position: "absolute",
+            left: single() ? -40 : EDGE - 16,
+            width: single() ? spine().x + size().width + 40 + 13 : size().width * 2 + 32,
+            top: EDGE - 7,
+            height: size().height + 14,
+            borderRadius: 5,
+            backgroundColor: CLOTH,
+            boxShadow: "0 18px 44px rgba(0,0,0,0.55), 0 3px 8px rgba(0,0,0,0.5)",
+          }}
+        />
+        <View
+          style={{
+            position: "absolute",
+            left: spine().x,
+            width: size().width + thick().right,
+            top: EDGE,
+            height: size().height,
+            borderRadius: 1,
+            backgroundColor: "#a49d90",
+            backgroundImage: "repeating-linear-gradient(to right, rgba(0,0,0,0.22) 0px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 2px)",
+          }}
+        />
+        <View
+          style={{
+            position: "absolute",
+            right: box().width - spine().x,
+            width: size().width + thick().left,
+            top: EDGE,
+            height: size().height,
+            borderRadius: 1,
+            backgroundColor: single() ? PAPER : "#a49d90",
+            backgroundImage: single()
+              ? undefined
+              : "repeating-linear-gradient(to right, rgba(0,0,0,0.22) 0px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 2px)",
+          }}
+        />
 
         {PAGES.map((page, i) => {
           const onRight = () => single() || i % 2 === 1;
@@ -1009,10 +1183,25 @@ function Screen(props: { stage: Stage }) {
             <View
               accessible={shown()}
               role="image"
-              accessibilityLabel={page.kind === "words" || page.kind === "framed" || page.kind === "pair" ? `Page ${i}. ${nameOf(page)}. ${page.text}` : page.kind === "end" ? "Endpaper" : `Page ${i}. ${nameOf(page)}`}
+              accessibilityLabel={
+                page.kind === "words" || page.kind === "framed" || page.kind === "pair"
+                  ? `Page ${i}. ${nameOf(page)}. ${page.text}`
+                  : page.kind === "end"
+                    ? "Endpaper"
+                    : `Page ${i}. ${nameOf(page)}`
+              }
               accessibilityElementsHidden={!shown()}
               importantForAccessibility={shown() ? "auto" : "no-hide-descendants"}
-              style={{ position: "absolute", left: spine().x - (onRight() ? 0 : size().width), top: EDGE, width: size().width, height: size().height, opacity: shown() ? 1 : 0, transitionProperty: "opacity", transitionDuration: reduceMotion() ? 140 : 0 }}
+              style={{
+                position: "absolute",
+                left: spine().x - (onRight() ? 0 : size().width),
+                top: EDGE,
+                width: size().width,
+                height: size().height,
+                opacity: shown() ? 1 : 0,
+                transitionProperty: "opacity",
+                transitionDuration: reduceMotion() ? 140 : 0,
+              }}
             >
               <Printed index={i} width={size().width} height={size().height} />
             </View>
@@ -1020,11 +1209,33 @@ function Screen(props: { stage: Stage }) {
         })}
 
         {[1, 0].map((left) => (
-          <Shader source={SHADE} uniforms={{ left }} style={{ position: "absolute", left: spine().x - left * size().width, top: EDGE, width: size().width, height: size().height, pointerEvents: "none" }} />
+          <Shader
+            source={SHADE}
+            uniforms={{ left }}
+            style={{
+              position: "absolute",
+              left: spine().x - left * size().width,
+              top: EDGE,
+              width: size().width,
+              height: size().height,
+              pointerEvents: "none",
+            }}
+          />
         ))}
 
         <Each of={book.mounted()} key={(it: Leaf) => it.key}>
-          {(item) => <LeafView book={book} it={item()} paper={paper()} single={single()} spine={spine()} box={box()} front={rightOf(item().low)} back={single() ? undefined : leftOf(item().high)} />}
+          {(item) => (
+            <LeafView
+              book={book}
+              it={item()}
+              paper={paper()}
+              single={single()}
+              spine={spine()}
+              box={box()}
+              front={rightOf(item().low)}
+              back={single() ? undefined : leftOf(item().high)}
+            />
+          )}
         </Each>
 
         <View
@@ -1062,7 +1273,15 @@ function Screen(props: { stage: Stage }) {
             const height = clamp(down.y / size().height, 0, 1);
             book.go(book.at() + (down.x > (single() ? size().width * 0.3 : 0) ? 1 : -1), height);
           }}
-          style={{ position: "absolute", left: 0, right: 0, top: EDGE - 10, bottom: EDGE - 10, zIndex: 40, cursor: held() ? "grabbing" : "grab" }}
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: EDGE - 10,
+            bottom: EDGE - 10,
+            zIndex: 40,
+            cursor: held() ? "grabbing" : "grab",
+          }}
         />
       </View>
 
@@ -1084,9 +1303,25 @@ function Screen(props: { stage: Stage }) {
                   activeStyle={{ scale: 0.97 }}
                   hoverStyle={{ opacity: 1 }}
                   focusVisibleStyle={{ ...FOCUS, outlineOffset: -2, borderRadius: 8, opacity: 1 }}
-                  style={{ height: 48, paddingHorizontal: single() ? 2 : 6, justifyContent: "center", opacity: here() ? 1 : 0.55, transitionProperty: "opacity, scale", transitionDuration: 160 }}
+                  style={{
+                    height: 48,
+                    paddingHorizontal: single() ? 2 : 6,
+                    justifyContent: "center",
+                    opacity: here() ? 1 : 0.55,
+                    transitionProperty: "opacity, scale",
+                    transitionDuration: 160,
+                  }}
                 >
-                  <View style={{ flexDirection: "row", gap: 1, padding: 2, borderRadius: 4, borderWidth: 1.5, borderColor: here() ? INK : "#ffffff00" }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      gap: 1,
+                      padding: 2,
+                      borderRadius: 4,
+                      borderWidth: 1.5,
+                      borderColor: here() ? INK : "#ffffff00",
+                    }}
+                  >
                     {pages.map((i) => (
                       <Thumb page={PAGES[i]} width={single() ? Math.min(17, Math.floor((props.stage.width - 12) / count()) - 11) : 20} />
                     ))}
@@ -1142,7 +1377,10 @@ function App() {
   // Changes once, so the book stays open at its page when the window changes size.
   const ready = computed(() => stage().width > 0 && stage().height > 0);
   return (
-    <View style={{ flex: 1, overflow: "hidden", backgroundColor: "#0e1016" }} onLayout={({ bounds }) => stage.set({ width: bounds.size.width, height: bounds.size.height })}>
+    <View
+      style={{ flex: 1, overflow: "hidden", backgroundColor: "#0e1016" }}
+      onLayout={({ bounds }) => stage.set({ width: bounds.size.width, height: bounds.size.height })}
+    >
       {ready() && <Screen stage={stage()} />}
     </View>
   );

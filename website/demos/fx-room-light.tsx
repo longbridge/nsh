@@ -166,7 +166,11 @@ fn things(under: vec3f, p: vec2f, soft: f32) -> vec3f {
   // The shelf: its top edge takes the light, the front hardly any.
   let board = box(p - vec2f(0.0, SHELF + 5.0), vec2f(152.0, 5.0), 1.5);
   let grain = 0.94 + 0.10 * noise(vec2f(p.x * 0.05, p.y * 1.3));
-  c = mix(c, vec3f(0.44, 0.30, 0.19) * grain * on_things(p, 0.10 + 0.75 * smoothstep(1.8, 0.4, p.y - SHELF)), 1.0 - smoothstep(-soft, soft, board));
+  c = mix(
+    c,
+    vec3f(0.44, 0.30, 0.19) * grain * on_things(p, 0.10 + 0.75 * smoothstep(1.8, 0.4, p.y - SHELF)),
+    1.0 - smoothstep(-soft, soft, board),
+  );
   return c;
 }
 
@@ -208,7 +212,8 @@ fn shade(uv: vec2f) -> vec4f {
     let into = smoothstep(9.0, -7.0, q.x + q.y * q.y * 0.05);
     let core = smoothstep(thick, thick - 5.0, abs(q.y)) * into * on;
     g = mix(g, light * 4.2, core);
-    g += light * on * (0.55 * exp(-pow(length(q - vec2f(-6.0, 0.0)) / 11.0, 2.0)) + 0.5 * uniforms.level * exp(-pow(length((q - vec2f(14.5, 0.0)) / vec2f(3.5, 8.0)), 2.0)));
+    g += light * on
+      * (0.55 * exp(-pow(length(q - vec2f(-6.0, 0.0)) / 11.0, 2.0)) + 0.5 * uniforms.level * exp(-pow(length((q - vec2f(14.5, 0.0)) / vec2f(3.5, 8.0)), 2.0)));
     // The rim gathers light, most of all next to the tube.
     let rim = smoothstep(0.74, 0.97, r) * smoothstep(1.0, 0.95, r);
     g += rim * (light * on * (0.35 + 1.1 * smoothstep(0.2, -0.9, n.x)) * (0.35 + 0.65 * uniforms.level) + vec3f(0.07, 0.075, 0.085));
@@ -274,7 +279,13 @@ function App() {
         step={1}
         onChange={({ value: next }) => change(next as number)}
         accessibilityLabel={`${ROOM} light`}
-        style={{ position: "absolute", left: view().lamp.x - TUBE * view().unit, top: view().lamp.y - 28 * view().unit, width: 2 * TUBE * view().unit, height: 56 * view().unit }}
+        style={{
+          position: "absolute",
+          left: view().lamp.x - TUBE * view().unit,
+          top: view().lamp.y - 28 * view().unit,
+          width: 2 * TUBE * view().unit,
+          height: 56 * view().unit,
+        }}
         trackClass="h-full justify-center cursor-pointer"
         trackStyle={{ height: 56 * view().unit }}
         indicatorStyle={{ height: 8 * view().unit }}
@@ -283,7 +294,18 @@ function App() {
       />
 
       <View style={{ position: "absolute", left: 0, right: 0, bottom: 16, alignItems: "center", pointerEvents: "box-none" }}>
-        <View style={{ width: Math.min(view().width - 32, 400), height: PANEL, borderRadius: 26, padding: 20, justifyContent: "space-between", backgroundColor: "#1f1c18", borderWidth: 1, borderColor: "#332e27" }}>
+        <View
+          style={{
+            width: Math.min(view().width - 32, 400),
+            height: PANEL,
+            borderRadius: 26,
+            padding: 20,
+            justifyContent: "space-between",
+            backgroundColor: "#1f1c18",
+            borderWidth: 1,
+            borderColor: "#332e27",
+          }}
+        >
           <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between" }}>
             <Text style={{ fontSize: 18, fontWeight: "600", color: "#f4efe7" }}>{ROOM}</Text>
             <Text style={{ fontSize: 18, fontWeight: "500", color: value() === 0 ? "#a69d90" : "#f4efe7", fontVariant: ["tabular-nums"] }}>
@@ -307,7 +329,9 @@ function App() {
                   transitionDuration: 160,
                 }}
               >
-                <Text style={{ fontSize: 15, fontWeight: "500", color: value() === scene.level ? "#211c15" : "#e6dfd4" }}>{scene.name}</Text>
+                <Text style={{ fontSize: 15, fontWeight: "500", color: value() === scene.level ? "#211c15" : "#e6dfd4" }}>
+                  {scene.name}
+                </Text>
               </Button>
             ))}
           </View>

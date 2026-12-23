@@ -170,7 +170,8 @@ fn shade(uv: vec2f) -> vec4f {
   // The glass in front of it all.
   c = mix(c, vec3f(1.0), 0.62 * fill(abs(glass + 1.7) - 1.3));
   c = mix(c, vec3f(0.40, 0.43, 0.41), 0.42 * fill(abs(glass) - 0.45));
-  let shine = abs(length((p - vec2f(6.0, 64.0)) / vec2f(1.0, 0.86)) - 73.0) - 2.3 * smoothstep(58.0, 92.0, p.y) * smoothstep(118.0, 92.0, p.y) * step(p.x, -20.0);
+  let shine = abs(length((p - vec2f(6.0, 64.0)) / vec2f(1.0, 0.86)) - 73.0) - 2.3 * smoothstep(58.0, 92.0, p.y)
+    * smoothstep(118.0, 92.0, p.y) * step(p.x, -20.0);
   c = mix(c, vec3f(1.0), 0.62 * fill(shine) * step(p.x, -20.0) * step(58.0, p.y) * step(p.y, 118.0));
   return vec4f(c + (hash(uv * nsh.size) - 0.5) / 255.0, 1.0);
 }`;
@@ -283,9 +284,11 @@ type Pot = ReturnType<typeof createPot>;
 
 function Words(props: { pot: Pot }) {
   const p = props.pot;
-  const top = () => (p.stage() === "ready" ? "Ready to steep" : p.stage() === "steeping" && p.there() ? "As you like it" : strength(p.tea(), p.seconds()));
+  const top = () =>
+    p.stage() === "ready" ? "Ready to steep" : p.stage() === "steeping" && p.there() ? "As you like it" : strength(p.tea(), p.seconds());
   const under = () => {
-    if (p.stage() === "ready") return p.target() === undefined ? "Stop it when the color looks right" : `Aiming for your cup of ${clock(p.target()!)}`;
+    if (p.stage() === "ready")
+      return p.target() === undefined ? "Stop it when the color looks right" : `Aiming for your cup of ${clock(p.target()!)}`;
     return p.stage() === "done" ? `${clock(p.seconds())}, ${p.kept() ? "kept for next time" : "not kept"}` : clock(p.seconds());
   };
   return (
@@ -300,10 +303,37 @@ function Scale(props: { pot: Pot; width: number }) {
   const p = props.pot;
   return (
     <View role="image" accessibilityLabel={`Color scale up to ${clock(p.tea().longest)}`} style={{ width: props.width, height: 46 }}>
-      <Shader source={SCALE} paused uniforms={{ colors: [...p.tea().colors] }} style={{ position: "absolute", left: 0, right: 0, top: 6, height: 14, borderRadius: 7 }} />
-      <View style={{ position: "absolute", left: -10, top: 3, width: 20, height: 20, borderRadius: 10, borderWidth: 3, borderColor: ui.text, boxShadow: `0 0 0 2px ${ui.page}`, backgroundColor: "rgba(255, 255, 255, 0.35)", transform: [{ translateX: p.brew.interpolate({ inputRange: [0, 1], outputRange: [0, props.width] }) }] }} />
+      <Shader
+        source={SCALE}
+        paused
+        uniforms={{ colors: [...p.tea().colors] }}
+        style={{ position: "absolute", left: 0, right: 0, top: 6, height: 14, borderRadius: 7 }}
+      />
+      <View
+        style={{
+          position: "absolute",
+          left: -10,
+          top: 3,
+          width: 20,
+          height: 20,
+          borderRadius: 10,
+          borderWidth: 3,
+          borderColor: ui.text,
+          boxShadow: `0 0 0 2px ${ui.page}`,
+          backgroundColor: "rgba(255, 255, 255, 0.35)",
+          transform: [{ translateX: p.brew.interpolate({ inputRange: [0, 1], outputRange: [0, props.width] }) }],
+        }}
+      />
       <If when={p.target() !== undefined && !(p.stage() === "done" && p.kept())}>
-        <View style={{ position: "absolute", left: ((p.target() ?? 0) / p.tea().longest) * props.width - 50, top: 23, width: 100, alignItems: "center" }}>
+        <View
+          style={{
+            position: "absolute",
+            left: ((p.target() ?? 0) / p.tea().longest) * props.width - 50,
+            top: 23,
+            width: 100,
+            alignItems: "center",
+          }}
+        >
           <View style={{ width: 2, height: 5, borderRadius: 1, backgroundColor: ui.text }} />
           <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: ui.text }}>{clock(p.target() ?? 0)}</Text>
         </View>
@@ -331,13 +361,52 @@ function Cups(props: { pot: Pot }) {
                 class={`h-21 w-16 items-center justify-end rounded-2xl pb-2 transition duration-150 hover:bg-black/4 active:scale-[0.97] selected:bg-black/6 ${FOCUS}`}
               >
                 <View style={{ width: 46, height: 36, marginBottom: 6 }}>
-                  <View style={{ position: "absolute", left: 32, top: 6, width: 13, height: 16, borderRadius: 7, borderWidth: 2.5, borderColor: "#fbfaf7" }} />
-                  <View style={{ position: "absolute", left: 3, top: 0, width: 34, height: 31, borderTopLeftRadius: 4, borderTopRightRadius: 4, borderBottomLeftRadius: 15, borderBottomRightRadius: 15, backgroundColor: "#fbfaf7", padding: 3, paddingTop: 6 }}>
-                    <View style={{ flex: 1, borderTopLeftRadius: 2, borderTopRightRadius: 2, borderBottomLeftRadius: 12, borderBottomRightRadius: 12, backgroundColor: colorAt(p.tea(), cup().seconds) }} />
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: 32,
+                      top: 6,
+                      width: 13,
+                      height: 16,
+                      borderRadius: 7,
+                      borderWidth: 2.5,
+                      borderColor: "#fbfaf7",
+                    }}
+                  />
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: 3,
+                      top: 0,
+                      width: 34,
+                      height: 31,
+                      borderTopLeftRadius: 4,
+                      borderTopRightRadius: 4,
+                      borderBottomLeftRadius: 15,
+                      borderBottomRightRadius: 15,
+                      backgroundColor: "#fbfaf7",
+                      padding: 3,
+                      paddingTop: 6,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flex: 1,
+                        borderTopLeftRadius: 2,
+                        borderTopRightRadius: 2,
+                        borderBottomLeftRadius: 12,
+                        borderBottomRightRadius: 12,
+                        backgroundColor: colorAt(p.tea(), cup().seconds),
+                      }}
+                    />
                   </View>
-                  <View style={{ position: "absolute", left: 0, top: 32, width: 40, height: 3, borderRadius: 2, backgroundColor: ui.line }} />
+                  <View
+                    style={{ position: "absolute", left: 0, top: 32, width: 40, height: 3, borderRadius: 2, backgroundColor: ui.line }}
+                  />
                 </View>
-                <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: on() ? "700" : "500", color: on() ? ui.text : ui.mid }}>{clock(cup().seconds)}</Text>
+                <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: on() ? "700" : "500", color: on() ? ui.text : ui.mid }}>
+                  {clock(cup().seconds)}
+                </Text>
               </Button>
             );
           }}
@@ -359,25 +428,51 @@ function App() {
   // Wide, but not high enough for one column: the pot stands to the left of the rest. It is the same pot in both, so a
   // window that changes size keeps it, and the focus.
   const beside = () => windowSize().width >= 720 && windowSize().height < AROUND + tall();
-  const high = () => (beside() ? Math.max(260, Math.min(460, windowSize().height - 48)) : Math.max(260, Math.min(tall(), windowSize().height - AROUND)));
+  const high = () =>
+    beside() ? Math.max(260, Math.min(460, windowSize().height - 48)) : Math.max(260, Math.min(tall(), windowSize().height - AROUND));
   const wide = () => (beside() ? Math.min(Math.round(high() * 1.17), windowSize().width - 384) : width());
   const inner = () => (beside() ? 312 : width() - 48);
   const main = () => (pot.stage() === "ready" ? "Put the leaves in" : pot.stage() === "steeping" ? "Take the leaves out" : "New pot");
   return (
-    <Scroll style={{ flex: 1, backgroundColor: ui.page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingVertical: 16 }}>
-      <View style={{ width: beside() ? wide() + 360 : width(), minHeight: beside() ? high() : 0, paddingLeft: beside() ? wide() + 24 : 0, alignItems: "center", justifyContent: "center", gap: beside() ? 14 : 10 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: ui.page }}
+      contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingVertical: 16 }}
+    >
+      <View
+        style={{
+          width: beside() ? wide() + 360 : width(),
+          minHeight: beside() ? high() : 0,
+          paddingLeft: beside() ? wide() + 24 : 0,
+          alignItems: "center",
+          justifyContent: "center",
+          gap: beside() ? 14 : 10,
+        }}
+      >
         <Tabs accessibilityLabel="Tea" class="h-11 flex-row rounded-full bg-black/5 p-1" indicatorClass="inset-y-1 rounded-full bg-white">
           <Each of={TEAS}>
             {(tea) => (
-              <Tab selected={pot.tea().id === tea().id} onPress={() => pot.choose(tea())} class={`h-9 justify-center rounded-full px-4 ${FOCUS}`}>
+              <Tab
+                selected={pot.tea().id === tea().id}
+                onPress={() => pot.choose(tea())}
+                class={`h-9 justify-center rounded-full px-4 ${FOCUS}`}
+              >
                 <Text style={{ fontSize: 15, fontWeight: "600", color: pot.tea().id === tea().id ? ui.text : ui.mid }}>{tea().name}</Text>
               </Tab>
             )}
           </Each>
         </Tabs>
         <Words pot={pot} />
-        <View role="image" accessibilityLabel={`A glass pot of ${pot.tea().name}, ${pot.stage() === "ready" ? "clear water" : strength(pot.tea(), pot.seconds())}`} style={{ position: beside() ? "absolute" : "relative", left: 0, top: 0, width: wide(), height: high() }}>
-          <Shader source={POT} paused={pot.stage() !== "steeping" || reduceMotion()} uniforms={{ colors: [...pot.tea().colors], leaf: pot.tea().leaf, brew: pot.brew, basket: pot.basket }} style={{ flex: 1 }} />
+        <View
+          role="image"
+          accessibilityLabel={`A glass pot of ${pot.tea().name}, ${pot.stage() === "ready" ? "clear water" : strength(pot.tea(), pot.seconds())}`}
+          style={{ position: beside() ? "absolute" : "relative", left: 0, top: 0, width: wide(), height: high() }}
+        >
+          <Shader
+            source={POT}
+            paused={pot.stage() !== "steeping" || reduceMotion()}
+            uniforms={{ colors: [...pot.tea().colors], leaf: pot.tea().leaf, brew: pot.brew, basket: pot.basket }}
+            style={{ flex: 1 }}
+          />
         </View>
         <Scale pot={pot} width={inner()} />
         <View style={{ height: 52, flexDirection: "row", gap: 8 }}>
@@ -388,7 +483,10 @@ function App() {
             <Text style={{ fontSize: 17, fontWeight: "600", color: "#fbfaf7" }}>{main()}</Text>
           </Button>
           <If when={pot.stage() === "done" && pot.seconds() < pot.tea().longest}>
-            <Button onPress={() => pot.steep()} class={`h-13 items-center justify-center rounded-full bg-black/6 px-5 transition duration-150 hover:bg-black/10 active:scale-[0.97] ${FOCUS}`}>
+            <Button
+              onPress={() => pot.steep()}
+              class={`h-13 items-center justify-center rounded-full bg-black/6 px-5 transition duration-150 hover:bg-black/10 active:scale-[0.97] ${FOCUS}`}
+            >
               <Text style={{ fontSize: 17, fontWeight: "600", color: ui.text }}>Steep on</Text>
             </Button>
           </If>

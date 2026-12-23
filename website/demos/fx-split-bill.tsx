@@ -8,7 +8,21 @@
 //
 // What to take: `settle` and `divide` for the money, `createBill` for who had what. `createSlip` is the drag of a line
 // to a person.
-import { announce, cleanup, createAnimatedValue, effect, keymap, mount, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
+import {
+  announce,
+  cleanup,
+  createAnimatedValue,
+  effect,
+  keymap,
+  mount,
+  reduceMotion,
+  Scroll,
+  Shader,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import type { ViewRef } from "nsh";
 import { Button } from "nsh/base";
 
@@ -127,14 +141,32 @@ type Bill = ReturnType<typeof createBill>;
 
 // ---------------------------------------------------------------- look
 
-const ui = { page: "#0e1016", surface: "#171a21", raised: "#232732", text: "#f1f2f4", paper: "#f3f3ef", ink: "#1d1c1a", faded: "#67645e", rule: "#c9c7c0" };
+const ui = {
+  page: "#0e1016",
+  surface: "#171a21",
+  raised: "#232732",
+  text: "#f1f2f4",
+  paper: "#f3f3ef",
+  ink: "#1d1c1a",
+  faded: "#67645e",
+  rule: "#c9c7c0",
+};
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f1f2f4]";
 const PRINT = { fontFamily: "monospace", fontSize: 14, lineHeight: 20, color: ui.ink } as const;
 const ROW = 40;
 
 function Mark(props: { person: number; size: number }) {
   return (
-    <View style={{ width: props.size, height: props.size, borderRadius: props.size / 2, alignItems: "center", justifyContent: "center", backgroundColor: PEOPLE[props.person].color }}>
+    <View
+      style={{
+        width: props.size,
+        height: props.size,
+        borderRadius: props.size / 2,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: PEOPLE[props.person].color,
+      }}
+    >
       <Text style={{ fontSize: Math.round(props.size * 0.46), fontWeight: "600", color: "#1a1814" }}>{PEOPLE[props.person].initial}</Text>
     </View>
   );
@@ -151,7 +183,18 @@ function Digit(props: { digit: number; size: number }) {
   });
   return (
     <View style={{ height, overflow: "hidden" }}>
-      <Text style={{ fontSize: props.size, lineHeight: height, fontWeight: "600", fontVariant: ["tabular-nums"], color: ui.text, translate: [0, y] }}>{"0\n1\n2\n3\n4\n5\n6\n7\n8\n9"}</Text>
+      <Text
+        style={{
+          fontSize: props.size,
+          lineHeight: height,
+          fontWeight: "600",
+          fontVariant: ["tabular-nums"],
+          color: ui.text,
+          translate: [0, y],
+        }}
+      >
+        {"0\n1\n2\n3\n4\n5\n6\n7\n8\n9"}
+      </Text>
     </View>
   );
 }
@@ -206,7 +249,9 @@ function createSlip(bill: Bill) {
     const origin = (await root?.measure())?.pagePosition ?? { x: 0, y: 0 };
     const rect = async (ref: ViewRef | undefined): Promise<Rect> => {
       const m = await ref?.measure();
-      return m ? { x: m.pagePosition.x - origin.x, y: m.pagePosition.y - origin.y, width: m.bounds.size.width, height: m.bounds.size.height } : { x: -999, y: -999, width: 0, height: 0 };
+      return m
+        ? { x: m.pagePosition.x - origin.x, y: m.pagePosition.y - origin.y, width: m.bounds.size.width, height: m.bounds.size.height }
+        : { x: -999, y: -999, width: 0, height: 0 };
     };
     rowRects = await Promise.all(rows.map(rect));
     plateRects = await Promise.all(plates.map(rect));
@@ -284,8 +329,32 @@ function Slipping(props: { slip: Slip }) {
   const s = props.slip;
   return (
     <If when={s.line() >= 0}>
-      <View style={{ position: "absolute", left: s.at().x, top: s.at().y, width: s.at().width, height: s.at().height, translate: [s.x, s.y], scale: s.scale, opacity: s.opacity, pointerEvents: "none" }}>
-        <View class="shadow-lg" style={{ flex: 1, translate: [0, s.lift], flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, borderRadius: 3, backgroundColor: "#ffffff" }}>
+      <View
+        style={{
+          position: "absolute",
+          left: s.at().x,
+          top: s.at().y,
+          width: s.at().width,
+          height: s.at().height,
+          translate: [s.x, s.y],
+          scale: s.scale,
+          opacity: s.opacity,
+          pointerEvents: "none",
+        }}
+      >
+        <View
+          class="shadow-lg"
+          style={{
+            flex: 1,
+            translate: [0, s.lift],
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingHorizontal: 12,
+            borderRadius: 3,
+            backgroundColor: "#ffffff",
+          }}
+        >
           <Text style={{ ...PRINT, flex: 1, numberOfLines: 1 }}>{LINES[Math.max(0, s.line())].name}</Text>
           <Text style={PRINT}>{(LINES[Math.max(0, s.line())].cents / 100).toFixed(2)}</Text>
         </View>
@@ -350,9 +419,18 @@ function Line(props: { bill: Bill; slip: Slip; index: number }) {
         accessibilityState={{ pressed: picked() || theirs() }}
         onPress={() => (b.person() >= 0 ? b.toggle(props.index, b.person()) : b.pick.set(picked() ? null : { line: props.index }))}
         class="focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#1d1c1a]"
-        style={{ height: ROW, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, borderRadius: 3, backgroundColor: picked() || theirs() ? "#dddcd4" : "transparent" }}
+        style={{
+          height: ROW,
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: 12,
+          borderRadius: 3,
+          backgroundColor: picked() || theirs() ? "#dddcd4" : "transparent",
+        }}
       >
-        <Text style={{ ...PRINT, flex: 1, numberOfLines: 1, color: takers().length && !picked() && !theirs() ? ui.faded : ui.ink }}>{line.name}</Text>
+        <Text style={{ ...PRINT, flex: 1, numberOfLines: 1, color: takers().length && !picked() && !theirs() ? ui.faded : ui.ink }}>
+          {line.name}
+        </Text>
         <View style={{ flexDirection: "row", marginRight: 10 }}>
           <Each of={takers()} key={(p) => p}>
             {(p, i) => (
@@ -362,7 +440,9 @@ function Line(props: { bill: Bill; slip: Slip; index: number }) {
             )}
           </Each>
         </View>
-        <Text style={{ ...PRINT, width: 44, textAlign: "right", color: takers().length && !picked() && !theirs() ? ui.faded : ui.ink }}>{(line.cents / 100).toFixed(2)}</Text>
+        <Text style={{ ...PRINT, width: 44, textAlign: "right", color: takers().length && !picked() && !theirs() ? ui.faded : ui.ink }}>
+          {(line.cents / 100).toFixed(2)}
+        </Text>
       </Button>
     </View>
   );
@@ -379,7 +459,12 @@ function Sum(props: { label: string; cents: number; strong?: boolean }) {
 
 function Receipt(props: { bill: Bill; slip: Slip }) {
   return (
-    <Shader source={PAPER} paused uniforms={{ paper: ui.paper, before: 0, after: 0, across: 0 }} style={{ width: "100%", paddingVertical: 16, paddingHorizontal: 8 }}>
+    <Shader
+      source={PAPER}
+      paused
+      uniforms={{ paper: ui.paper, before: 0, after: 0, across: 0 }}
+      style={{ width: "100%", paddingVertical: 16, paddingHorizontal: 8 }}
+    >
       <View style={{ alignItems: "center", paddingBottom: 10 }}>
         <Text style={{ ...PRINT, fontSize: 16, fontWeight: "700" }}>LITTLE HARBOUR</Text>
         <Text style={{ ...PRINT, color: ui.faded }}>Table 12, four guests</Text>
@@ -405,9 +490,15 @@ function Plate(props: { bill: Bill; slip: Slip; person: number; wide: boolean })
       <Button
         accessibilityLabel={`${PEOPLE[props.person].initial}, ${money(me().total)}, ${me().lines.length} ${me().lines.length === 1 ? "line" : "lines"}`}
         accessibilityState={{ pressed: lit() }}
-        onPress={() => (b.line() >= 0 ? b.toggle(b.line(), props.person) : b.pick.set(b.person() === props.person ? null : { person: props.person }))}
+        onPress={() =>
+          b.line() >= 0 ? b.toggle(b.line(), props.person) : b.pick.set(b.person() === props.person ? null : { person: props.person })
+        }
         class={`items-center rounded-2xl transition duration-150 active:scale-[0.97] ${FOCUS} ${props.wide ? "flex-row gap-4 px-4 h-19" : "gap-1.5 pt-3 pb-2.5"}`}
-        style={{ backgroundColor: lit() ? ui.raised : ui.surface, borderWidth: 1.5, borderColor: lit() ? PEOPLE[props.person].color : "transparent" }}
+        style={{
+          backgroundColor: lit() ? ui.raised : ui.surface,
+          borderWidth: 1.5,
+          borderColor: lit() ? PEOPLE[props.person].color : "transparent",
+        }}
       >
         <Mark person={props.person} size={44} />
         <Counter cents={me().total} size={props.wide ? 20 : 16} />
@@ -423,14 +514,27 @@ function Status(props: { bill: Bill }) {
   const step = (): { text: string; label: string; run: () => void; main?: boolean } => {
     if (b.line() >= 0) return { text: `${LINES[b.line()].name}: who had it?`, label: "Everyone", run: () => b.everyone(b.line()) };
     if (b.person() >= 0) return { text: `Press what ${PEOPLE[b.person()].initial} had.`, label: "Done", run: () => b.pick.set(null) };
-    if (left().lines === 0) return { text: "Nothing is left over.", label: strips() > 1 ? `Tear into ${strips()}` : "Tear it off", run: b.tear, main: true };
+    if (left().lines === 0)
+      return { text: "Nothing is left over.", label: strips() > 1 ? `Tear into ${strips()}` : "Tear it off", run: b.tear, main: true };
     if (left().lines === LINES.length) return { text: "Drag a line to who had it.", label: "Split evenly", run: b.shareRest };
-    return { text: `${left().lines} ${left().lines === 1 ? "line" : "lines"} left, ${money(left().cents)}`, label: "Split the rest", run: b.shareRest };
+    return {
+      text: `${left().lines} ${left().lines === 1 ? "line" : "lines"} left, ${money(left().cents)}`,
+      label: "Split the rest",
+      run: b.shareRest,
+    };
   };
   return (
     <View style={{ height: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-      <Text accessibilityLiveRegion="polite" style={{ flex: 1, numberOfLines: 1, fontSize: 15, lineHeight: 20, fontVariant: ["tabular-nums"], color: ui.text }}>{step().text}</Text>
-      <Button onPress={() => step().run()} class={`h-11 justify-center rounded-full px-4 transition duration-150 active:scale-[0.97] ${FOCUS} ${step().main ? "bg-[#f1f2f4] hover:bg-white" : "bg-[#232732] hover:bg-[#2e3340]"}`}>
+      <Text
+        accessibilityLiveRegion="polite"
+        style={{ flex: 1, numberOfLines: 1, fontSize: 15, lineHeight: 20, fontVariant: ["tabular-nums"], color: ui.text }}
+      >
+        {step().text}
+      </Text>
+      <Button
+        onPress={() => step().run()}
+        class={`h-11 justify-center rounded-full px-4 transition duration-150 active:scale-[0.97] ${FOCUS} ${step().main ? "bg-[#f1f2f4] hover:bg-white" : "bg-[#232732] hover:bg-[#2e3340]"}`}
+      >
         <Text style={{ fontSize: 15, fontWeight: "600", color: step().main ? "#14161c" : ui.text }}>{step().label}</Text>
       </Button>
     </View>
@@ -448,7 +552,15 @@ function Strips(props: { bill: Bill; wide: boolean }) {
   }
   const gap = 20;
   return (
-    <View style={{ flexDirection: props.wide ? "row" : "column", alignItems: "stretch", paddingVertical: props.wide ? 0 : ((strips.length - 1) * gap) / 2, width: "100%", maxWidth: props.wide ? undefined : 380 }}>
+    <View
+      style={{
+        flexDirection: props.wide ? "row" : "column",
+        alignItems: "stretch",
+        paddingVertical: props.wide ? 0 : ((strips.length - 1) * gap) / 2,
+        width: "100%",
+        maxWidth: props.wide ? undefined : 380,
+      }}
+    >
       <Each of={strips}>
         {(strip, i) => {
           const from = (i() - (strips.length - 1) / 2) * gap;
@@ -470,12 +582,16 @@ function Strips(props: { bill: Bill; wide: boolean }) {
             >
               <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingBottom: 6 }}>
                 <Mark person={strip().person} size={28} />
-                <Text style={{ ...PRINT, flex: 1, textAlign: "right", fontSize: 18, lineHeight: 28, fontWeight: "700" }}>{money(strip().total)}</Text>
+                <Text style={{ ...PRINT, flex: 1, textAlign: "right", fontSize: 18, lineHeight: 28, fontWeight: "700" }}>
+                  {money(strip().total)}
+                </Text>
               </View>
               <Each of={strip().lines}>
                 {(line) => (
                   <View style={{ flexDirection: "row", gap: 8 }}>
-                    <Text style={{ ...PRINT, flex: 1, numberOfLines: 1 }}>{line().among > 1 ? `1/${line().among} ${line().name}` : line().name}</Text>
+                    <Text style={{ ...PRINT, flex: 1, numberOfLines: 1 }}>
+                      {line().among > 1 ? `1/${line().among} ${line().name}` : line().name}
+                    </Text>
                     <Text style={PRINT}>{(line().cents / 100).toFixed(2)}</Text>
                   </View>
                 )}
@@ -505,11 +621,27 @@ function App() {
   const people = () => <Each of={PEOPLE}>{(_, i) => <Plate bill={bill} slip={slip} person={i()} wide={wide()} />}</Each>;
   return (
     <Scroll style={{ flex: 1, backgroundColor: ui.page }} contentStyle={{ flexGrow: 1 }}>
-      <View ref={slip.setRoot} onLayout={() => slip.prepare()} style={{ flexGrow: 1, alignItems: "center", justifyContent: wide() ? "center" : "flex-start", paddingHorizontal: 16, paddingVertical: 12 }}>
+      <View
+        ref={slip.setRoot}
+        onLayout={() => slip.prepare()}
+        style={{
+          flexGrow: 1,
+          alignItems: "center",
+          justifyContent: wide() ? "center" : "flex-start",
+          paddingHorizontal: 16,
+          paddingVertical: 12,
+        }}
+      >
         <View style={{ width: "100%", maxWidth: bill.torn() && wide() ? 1120 : wide() ? 760 : 400, gap: 8 }}>
           <View style={{ height: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <Text role="header" style={{ fontSize: 20, fontWeight: "600", color: ui.text }}>{bill.torn() ? "One strip each" : "Split the bill"}</Text>
-            <Button disabled={!bill.past().length} onPress={bill.undo} class={`h-11 justify-center rounded-full px-4 -mr-4 transition duration-150 hover:bg-white/6 active:scale-[0.97] disabled:opacity-40 ${FOCUS}`}>
+            <Text role="header" style={{ fontSize: 20, fontWeight: "600", color: ui.text }}>
+              {bill.torn() ? "One strip each" : "Split the bill"}
+            </Text>
+            <Button
+              disabled={!bill.past().length}
+              onPress={bill.undo}
+              class={`h-11 justify-center rounded-full px-4 -mr-4 transition duration-150 hover:bg-white/6 active:scale-[0.97] disabled:opacity-40 ${FOCUS}`}
+            >
               <Text style={{ fontSize: 15, fontWeight: "500", color: ui.text }}>Undo</Text>
             </Button>
           </View>

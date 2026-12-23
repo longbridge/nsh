@@ -37,9 +37,24 @@ interface Player {
   seen?: string;
 }
 const player = (name: string, seen?: string): Player => ({ id: name, name, seen });
-const COMING = ["Ana Reis", "Ben Okafor", "Carla Moss", "Dario Lind", "Emre Kaya", "Freya Holm", "Goran Ilic", "Hana Sato", "Ivo Marek"].map((n) => player(n));
+const COMING = [
+  "Ana Reis",
+  "Ben Okafor",
+  "Carla Moss",
+  "Dario Lind",
+  "Emre Kaya",
+  "Freya Holm",
+  "Goran Ilic",
+  "Hana Sato",
+  "Ivo Marek",
+].map((n) => player(n));
 const AWAY = ["Lena Voss", "Omar Haddad"].map((n) => player(n));
-const SILENT = [player("Jonas Berg", "Seen yesterday"), player("Kira Novak", "Not opened yet"), player("Mateo Silva", "Seen on Monday"), player("Nora Quinn", "Not opened yet")];
+const SILENT = [
+  player("Jonas Berg", "Seen yesterday"),
+  player("Kira Novak", "Not opened yet"),
+  player("Mateo Silva", "Seen on Monday"),
+  player("Nora Quinn", "Not opened yet"),
+];
 
 const initials = (name: string) =>
   name
@@ -125,7 +140,11 @@ const RESIZE: LayoutAnimationConfig = {
 };
 
 const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: OCHRE, outlineOffset: 2 };
-const QUICK: ViewStyle = { transitionProperty: "colors, opacity, transform", transitionDuration: 180, transitionTimingFunction: "ease-out" };
+const QUICK: ViewStyle = {
+  transitionProperty: "colors, opacity, transform",
+  transitionDuration: 180,
+  transitionTimingFunction: "ease-out",
+};
 const TITLE: TextStyle = { fontSize: 16, lineHeight: 22, fontWeight: "500", letterSpacing: -0.1, color: INK, numberOfLines: 1 };
 const NOTE: TextStyle = { fontSize: 13.5, lineHeight: 19, color: GRAY, numberOfLines: 1, fontVariant: ["tabular-nums"] };
 const STRONG: TextStyle = { fontSize: 16, lineHeight: 21, fontWeight: "600", letterSpacing: -0.2 };
@@ -138,8 +157,19 @@ function Check(props: { size: number; color: string }) {
 
 function Badge(props: { name: string; size: number; quiet?: boolean }) {
   return (
-    <View style={{ width: props.size, height: props.size, borderRadius: props.size / 2, alignItems: "center", justifyContent: "center", backgroundColor: props.quiet ? "#f0ece3" : "#f3e3c4" }}>
-      <Text style={{ fontSize: props.size * 0.34, lineHeight: props.size * 0.5, fontWeight: "600", color: props.quiet ? GRAY : "#6b4100" }}>{initials(props.name)}</Text>
+    <View
+      style={{
+        width: props.size,
+        height: props.size,
+        borderRadius: props.size / 2,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.quiet ? "#f0ece3" : "#f3e3c4",
+      }}
+    >
+      <Text style={{ fontSize: props.size * 0.34, lineHeight: props.size * 0.5, fontWeight: "600", color: props.quiet ? GRAY : "#6b4100" }}>
+        {initials(props.name)}
+      </Text>
     </View>
   );
 }
@@ -178,11 +208,26 @@ function ReminderBar(props: { reminder: Reminder; onNext: (view: ViewRef) => voi
   const dark = () => r.step() === "rest" && !again();
   return (
     <View
-      style={{ margin: 12, borderRadius: 26, overflow: "hidden", backgroundColor: dark() ? INK : r.step() === "failed" ? "#fbeae2" : SAND, ...QUICK, transitionDuration: 90 }}
+      style={{
+        margin: 12,
+        borderRadius: 26,
+        overflow: "hidden",
+        backgroundColor: dark() ? INK : r.step() === "failed" ? "#fbeae2" : SAND,
+        ...QUICK,
+        transitionDuration: 90,
+      }}
     >
       <If when={r.step() === "rest"}>
-        <Button ref={(v) => props.onNext(v)} onPress={follow(r.write)} style={{ height: 52, alignItems: "center", justifyContent: "center", borderRadius: 26 }} activeStyle={{ opacity: 0.7 }} focusVisibleStyle={{ ...FOCUS, outlineColor: dark() ? "#ffffff" : OCHRE, outlineOffset: -5 }}>
-          <Text style={{ ...STRONG, color: dark() ? "#ffffff" : INK }}>{again() ? "Ask again" : `Ask the ${r.people.length} who have not answered`}</Text>
+        <Button
+          ref={(v) => props.onNext(v)}
+          onPress={follow(r.write)}
+          style={{ height: 52, alignItems: "center", justifyContent: "center", borderRadius: 26 }}
+          activeStyle={{ opacity: 0.7 }}
+          focusVisibleStyle={{ ...FOCUS, outlineColor: dark() ? "#ffffff" : OCHRE, outlineOffset: -5 }}
+        >
+          <Text style={{ ...STRONG, color: dark() ? "#ffffff" : INK }}>
+            {again() ? "Ask again" : `Ask the ${r.people.length} who have not answered`}
+          </Text>
         </Button>
       </If>
       <If when={r.step() === "write"}>
@@ -193,23 +238,47 @@ function ReminderBar(props: { reminder: Reminder; onNext: (view: ViewRef) => voi
             value={r.message()}
             onChange={(e) => r.message.set(e.value)}
             onKeyPress={(e) => e.key === "Escape" && follow(r.cancel)()}
-            style={{ height: 84, paddingHorizontal: 14, paddingVertical: 11, borderRadius: 16, backgroundColor: "#ffffff", fontSize: 16, lineHeight: 22, color: INK }}
+            style={{
+              height: 84,
+              paddingHorizontal: 14,
+              paddingVertical: 11,
+              borderRadius: 16,
+              backgroundColor: "#ffffff",
+              fontSize: 16,
+              lineHeight: 22,
+              color: INK,
+            }}
             focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}
           />
           <View style={{ flexDirection: "row", gap: 8 }}>
-            <Button onPress={follow(r.cancel)} style={{ height: 46, paddingHorizontal: 20, borderRadius: 23, justifyContent: "center", ...QUICK }} activeStyle={{ backgroundColor: "#e4dac6" }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
+            <Button
+              onPress={follow(r.cancel)}
+              style={{ height: 46, paddingHorizontal: 20, borderRadius: 23, justifyContent: "center", ...QUICK }}
+              activeStyle={{ backgroundColor: "#e4dac6" }}
+              focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}
+            >
               <Text style={{ ...STRONG, fontWeight: "500", color: INK }}>Cancel</Text>
             </Button>
             <Button
               ref={(v) => props.onNext(v)}
               disabled={!r.chosen().length || !r.message().trim()}
               onPress={follow(r.submit)}
-              style={{ flex: 1, height: 46, borderRadius: 23, alignItems: "center", justifyContent: "center", backgroundColor: INK, ...QUICK }}
+              style={{
+                flex: 1,
+                height: 46,
+                borderRadius: 23,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: INK,
+                ...QUICK,
+              }}
               activeStyle={{ scale: 0.97 }}
               disabledStyle={{ backgroundColor: "#80786a" }}
               focusVisibleStyle={FOCUS}
             >
-              <Text style={{ ...STRONG, color: "#ffffff", fontVariant: ["tabular-nums"] }}>{r.chosen().length ? `Send to ${r.chosen().length}` : "Choose somebody"}</Text>
+              <Text style={{ ...STRONG, color: "#ffffff", fontVariant: ["tabular-nums"] }}>
+                {r.chosen().length ? `Send to ${r.chosen().length}` : "Choose somebody"}
+              </Text>
             </Button>
           </View>
         </View>
@@ -218,7 +287,22 @@ function ReminderBar(props: { reminder: Reminder; onNext: (view: ViewRef) => voi
         <View style={{ height: 52, flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 6, gap: 8 }}>
           <Check size={20} color={OCHRE} />
           <Text style={{ ...TITLE, flex: 1 }}>Reminder sent to {r.chosen().length}</Text>
-          <Button ref={(v) => props.onNext(v)} onPress={follow(r.undo)} style={{ height: 40, paddingLeft: 12, paddingRight: 14, borderRadius: 20, flexDirection: "row", alignItems: "center", gap: 8, ...QUICK }} activeStyle={{ backgroundColor: "#e4dac6" }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
+          <Button
+            ref={(v) => props.onNext(v)}
+            onPress={follow(r.undo)}
+            style={{
+              height: 40,
+              paddingLeft: 12,
+              paddingRight: 14,
+              borderRadius: 20,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              ...QUICK,
+            }}
+            activeStyle={{ backgroundColor: "#e4dac6" }}
+            focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}
+          >
             <HoldRing />
             <Text style={{ ...STRONG, color: OCHRE }}>Undo</Text>
           </Button>
@@ -232,8 +316,16 @@ function ReminderBar(props: { reminder: Reminder; onNext: (view: ViewRef) => voi
       </If>
       <If when={r.step() === "failed"}>
         <View style={{ height: 52, flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 6, gap: 8 }}>
-          <Text style={{ ...TITLE, flex: 1, color: RUST }}>{r.unreached().length === 1 ? `${r.unreached()[0].split(" ")[0]} did not get it` : `${r.unreached().length} did not get it`}</Text>
-          <Button ref={(v) => props.onNext(v)} onPress={r.retry} style={{ height: 40, paddingHorizontal: 14, borderRadius: 20, justifyContent: "center", ...QUICK }} activeStyle={{ backgroundColor: "#f3d6c8" }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
+          <Text style={{ ...TITLE, flex: 1, color: RUST }}>
+            {r.unreached().length === 1 ? `${r.unreached()[0].split(" ")[0]} did not get it` : `${r.unreached().length} did not get it`}
+          </Text>
+          <Button
+            ref={(v) => props.onNext(v)}
+            onPress={r.retry}
+            style={{ height: 40, paddingHorizontal: 14, borderRadius: 20, justifyContent: "center", ...QUICK }}
+            activeStyle={{ backgroundColor: "#f3d6c8" }}
+            focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}
+          >
             <Text style={{ ...STRONG, color: RUST }}>Try again</Text>
           </Button>
         </View>
@@ -255,13 +347,35 @@ function SilentRow(props: { player: Player; reminder: Reminder; first: boolean }
   return (
     <View style={{ paddingHorizontal: 16 }}>
       <View style={{ height: props.first ? 0 : 1, marginLeft: 52, backgroundColor: LINE }} />
-      <Checkbox checked={chosen()} disabled={!writing()} onChange={() => r.toggle(p.id)} accessibilityLabel={`${p.name}, ${note()}`} style={{ height: 60, flexDirection: "row", alignItems: "center", gap: 12, borderRadius: 12 }} activeStyle={{ opacity: 0.6 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}>
+      <Checkbox
+        checked={chosen()}
+        disabled={!writing()}
+        onChange={() => r.toggle(p.id)}
+        accessibilityLabel={`${p.name}, ${note()}`}
+        style={{ height: 60, flexDirection: "row", alignItems: "center", gap: 12, borderRadius: 12 }}
+        activeStyle={{ opacity: 0.6 }}
+        focusVisibleStyle={{ ...FOCUS, outlineOffset: -2 }}
+      >
         <Badge name={p.name} size={40} />
         <View style={{ flex: 1 }}>
           <Text style={TITLE}>{p.name}</Text>
           <Text style={{ ...NOTE, color: note() === "Not delivered" ? RUST : GRAY }}>{note()}</Text>
         </View>
-        <View style={{ width: 26, height: 26, borderRadius: 13, borderWidth: 1.5, alignItems: "center", justifyContent: "center", borderColor: chosen() ? INK : "#b5ab98", backgroundColor: chosen() ? INK : "#ffffff", opacity: writing() ? 1 : 0, scale: writing() ? 1 : 0.9, ...QUICK }}>
+        <View
+          style={{
+            width: 26,
+            height: 26,
+            borderRadius: 13,
+            borderWidth: 1.5,
+            alignItems: "center",
+            justifyContent: "center",
+            borderColor: chosen() ? INK : "#b5ab98",
+            backgroundColor: chosen() ? INK : "#ffffff",
+            opacity: writing() ? 1 : 0,
+            scale: writing() ? 1 : 0.9,
+            ...QUICK,
+          }}
+        >
           <Check size={17} color={chosen() ? "#ffffff" : "#ffffff00"} />
         </View>
       </Checkbox>
@@ -274,7 +388,11 @@ function SilentRow(props: { player: Player; reminder: Reminder; first: boolean }
 
 function Answered(props: { title: string; people: Player[]; quiet?: boolean }) {
   return (
-    <View accessible accessibilityLabel={`${props.title}: ${props.people.map((p) => p.name).join(", ")}`} style={{ flexDirection: "row", gap: 12, paddingVertical: 12 }}>
+    <View
+      accessible
+      accessibilityLabel={`${props.title}: ${props.people.map((p) => p.name).join(", ")}`}
+      style={{ flexDirection: "row", gap: 12, paddingVertical: 12 }}
+    >
       <Text style={{ ...NOTE, width: 74, lineHeight: 34 }}>
         {props.title} {props.people.length}
       </Text>
@@ -312,7 +430,17 @@ function Match(props: { silent: Player[] }) {
   const writing = () => reminder.step() === "write";
   return (
     <View style={{ flex: 1, backgroundColor: PAGE }}>
-      <Scroll style={{ flex: 1 }} scrollbar={false} keyboardShouldPersistTaps="handled" contentStyle={{ alignItems: "center", paddingHorizontal: 16, paddingTop: safeArea().top + 28, paddingBottom: safeArea().bottom + 28 }}>
+      <Scroll
+        style={{ flex: 1 }}
+        scrollbar={false}
+        keyboardShouldPersistTaps="handled"
+        contentStyle={{
+          alignItems: "center",
+          paddingHorizontal: 16,
+          paddingTop: safeArea().top + 28,
+          paddingBottom: safeArea().bottom + 28,
+        }}
+      >
         <View style={{ width: "100%", maxWidth: COLUMN }}>
           <View style={{ paddingHorizontal: 6 }}>
             <Text style={{ ...NOTE, fontSize: 14 }}>Saturday, 10:30 · North field</Text>

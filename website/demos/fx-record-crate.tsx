@@ -12,7 +12,21 @@
 //
 // What to take: ROOM draws everything and takes the words for the sleeves from
 // its children. `App` turns the drag and the keys into its two values.
-import { cleanup, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import {
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  mount,
+  reduceMotion,
+  setColorScheme,
+  ShaderEffect,
+  signal,
+  Text,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 const STEP = 31; // points of dragging per record
@@ -694,7 +708,10 @@ function App() {
     playing.set(false);
     const { value } = await pull.stop();
     const to = up ? PULL : 0;
-    const { finished } = await pull.timing(to, { duration: reduceMotion() ? 1 : Math.abs(to - value) * (up ? 1000 : 720), easing: up ? Easing.linear : Easing.bezier(0.1, 0.35, 0.75, 0.7) });
+    const { finished } = await pull.timing(to, {
+      duration: reduceMotion() ? 1 : Math.abs(to - value) * (up ? 1000 : 720),
+      easing: up ? Easing.linear : Easing.bezier(0.1, 0.35, 0.75, 0.7),
+    });
     if (!finished || out() !== up) return;
     if (up) playing.set(true);
     else away.set(false);
@@ -735,7 +752,16 @@ function App() {
   const text = () => ROOMS[room()].text;
   const pill = () => (room() === 0 || room() === 2 ? "rgba(255,240,225,0.14)" : "rgba(60,45,25,0.10)");
   const line = (label: string) => (
-    <View style={{ alignSelf: "flex-start", height: 26, justifyContent: "center", borderRadius: 7, paddingHorizontal: 9, backgroundColor: pill() }}>
+    <View
+      style={{
+        alignSelf: "flex-start",
+        height: 26,
+        justifyContent: "center",
+        borderRadius: 7,
+        paddingHorizontal: 9,
+        backgroundColor: pill(),
+      }}
+    >
       <Text style={{ fontFamily: MONO, fontSize: 11, color: text(), numberOfLines: 1 }}>{label}</Text>
     </View>
   );
@@ -773,13 +799,64 @@ function App() {
         >
           <Each of={RECORDS}>
             {(record, i) => (
-              <View style={{ position: "absolute", left: (i() % 2) * CELL.width, top: Math.floor(i() / 2) * CELL.height, width: CELL.width, height: CELL.height }}>
-                <Text style={{ position: "absolute", left: 0, top: 0, fontFamily: SERIF, fontSize: 28, lineHeight: 38, color: "#000000", numberOfLines: 1 }}>{record().title}</Text>
-                <Text style={{ position: "absolute", left: 0, top: 38, fontSize: 14, lineHeight: 18, fontWeight: "700", letterSpacing: 0.1, color: "#000000", numberOfLines: 1 }}>{record().artist.toUpperCase()}</Text>
+              <View
+                style={{
+                  position: "absolute",
+                  left: (i() % 2) * CELL.width,
+                  top: Math.floor(i() / 2) * CELL.height,
+                  width: CELL.width,
+                  height: CELL.height,
+                }}
+              >
+                <Text
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: 0,
+                    fontFamily: SERIF,
+                    fontSize: 28,
+                    lineHeight: 38,
+                    color: "#000000",
+                    numberOfLines: 1,
+                  }}
+                >
+                  {record().title}
+                </Text>
+                <Text
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: 38,
+                    fontSize: 14,
+                    lineHeight: 18,
+                    fontWeight: "700",
+                    letterSpacing: 0.1,
+                    color: "#000000",
+                    numberOfLines: 1,
+                  }}
+                >
+                  {record().artist.toUpperCase()}
+                </Text>
               </View>
             )}
           </Each>
-          <Text style={{ position: "absolute", left: 80, top: GLYPH.top, width: GLYPH.size, height: GLYPH.size, textAlign: "center", fontFamily: "Georgia, serif", fontWeight: "700", fontSize: 236, lineHeight: GLYPH.size, color: "#000000" }}>&amp;</Text>
+          <Text
+            style={{
+              position: "absolute",
+              left: 80,
+              top: GLYPH.top,
+              width: GLYPH.size,
+              height: GLYPH.size,
+              textAlign: "center",
+              fontFamily: "Georgia, serif",
+              fontWeight: "700",
+              fontSize: 236,
+              lineHeight: GLYPH.size,
+              color: "#000000",
+            }}
+          >
+            &amp;
+          </Text>
         </ShaderEffect>
         <View
           testID="crate"
@@ -789,31 +866,64 @@ function App() {
             stage?.focus();
             take(!out());
           }}
-          style={{ position: "absolute", left: width() / 2 - 195 * scale(), top: height() / 2 - 150 * scale(), width: 390 * scale(), height: 370 * scale() }}
+          style={{
+            position: "absolute",
+            left: width() / 2 - 195 * scale(),
+            top: height() / 2 - 150 * scale(),
+            width: 390 * scale(),
+            height: 370 * scale(),
+          }}
         />
         {/* Where the keyboard is: a frame round the crate, as the stage itself is the whole window. */}
         <View
           class={pressed() ? "opacity-0" : "opacity-0 group-focus-visible:opacity-100"}
-          style={{ position: "absolute", left: width() / 2 - 165 * scale(), top: height() / 2 - 150 * scale(), width: 330 * scale(), height: 370 * scale(), borderRadius: 18, borderWidth: 2, borderColor: text(), pointerEvents: "none" }}
+          style={{
+            position: "absolute",
+            left: width() / 2 - 165 * scale(),
+            top: height() / 2 - 150 * scale(),
+            width: 330 * scale(),
+            height: 370 * scale(),
+            borderRadius: 18,
+            borderWidth: 2,
+            borderColor: text(),
+            pointerEvents: "none",
+          }}
         />
       </View>
 
       <View style={{ position: "absolute", left: 21, top: 40, pointerEvents: "none" }}>
         <Text style={{ fontFamily: MONO, fontSize: 9, letterSpacing: 1.3, color: text(), opacity: 0.6 }}>SIDE ROOM</Text>
-        <Text role="header" style={{ fontFamily: SERIF, fontSize: 27, lineHeight: 34, color: text(), transformOrigin: "left", transform: [{ scaleX: 0.78 }] }}>Record Crate</Text>
+        <Text
+          role="header"
+          style={{ fontFamily: SERIF, fontSize: 27, lineHeight: 34, color: text(), transformOrigin: "left", transform: [{ scaleX: 0.78 }] }}
+        >
+          Record Crate
+        </Text>
       </View>
       <View style={{ position: "absolute", left: 21, top: 97, right: 21, height: 26, pointerEvents: "none" }}>
         <Each of={RECORDS}>
           {(record, i) => (
             <View
               accessibilityElementsHidden
-              style={{ position: "absolute", left: 0, top: 0, opacity: playing() ? 0 : pos.interpolate({ inputRange: [i() - 0.501, i() - 0.5, i() + 0.499, i() + 0.5], outputRange: [0, 1, 1, 0] }) }}
+              style={{
+                position: "absolute",
+                left: 0,
+                top: 0,
+                opacity: playing()
+                  ? 0
+                  : pos.interpolate({ inputRange: [i() - 0.501, i() - 0.5, i() + 0.499, i() + 0.5], outputRange: [0, 1, 1, 0] }),
+              }}
             >
               {line(`${i() + 1} / ${RECORDS.length} · ${record().artist} — ${record().title}`)}
             </View>
           )}
         </Each>
-        <View accessible accessibilityLiveRegion="polite" accessibilityLabel={`${RECORDS[at()].title} by ${RECORDS[at()].artist}${out() ? ", pulled out" : ""}`} style={{ position: "absolute", opacity: playing() ? 1 : 0 }}>
+        <View
+          accessible
+          accessibilityLiveRegion="polite"
+          accessibilityLabel={`${RECORDS[at()].title} by ${RECORDS[at()].artist}${out() ? ", pulled out" : ""}`}
+          style={{ position: "absolute", opacity: playing() ? 1 : 0 }}
+        >
           {line(`${RECORDS[at()].artist} — ${RECORDS[at()].title} · Side A · 33⅓ rpm`)}
         </View>
       </View>
@@ -830,7 +940,19 @@ function App() {
                 class="focus-visible:outline-2 focus-visible:outline-current"
                 style={{ width: 30, height: 30, borderRadius: 15, alignItems: "center", justifyContent: "center" }}
               >
-                <View style={{ position: "absolute", left: 1.5, top: 1.5, width: 27, height: 27, borderRadius: 14, borderWidth: 1.5, borderColor: text(), opacity: room() === i() ? 1 : 0 }} />
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 1.5,
+                    top: 1.5,
+                    width: 27,
+                    height: 27,
+                    borderRadius: 14,
+                    borderWidth: 1.5,
+                    borderColor: text(),
+                    opacity: room() === i() ? 1 : 0,
+                  }}
+                />
                 <View style={{ width: 19, height: 19, borderRadius: 10, overflow: "hidden", backgroundColor: item().low }}>
                   <View style={{ height: 9.5, backgroundColor: item().top }} />
                 </View>
@@ -838,7 +960,9 @@ function App() {
             )}
           </Each>
         </View>
-        <Text style={{ fontFamily: MONO, fontSize: 8.5, letterSpacing: 1.1, marginTop: 3, marginRight: 7, color: text(), opacity: 0.6 }}>{ROOMS[room()].name}</Text>
+        <Text style={{ fontFamily: MONO, fontSize: 8.5, letterSpacing: 1.1, marginTop: 3, marginRight: 7, color: text(), opacity: 0.6 }}>
+          {ROOMS[room()].name}
+        </Text>
       </View>
 
       <View
@@ -847,7 +971,9 @@ function App() {
         }}
         style={{ position: "absolute", left: 0, right: 0, bottom: 44, alignItems: "center", gap: 9, pointerEvents: "box-none" }}
       >
-        <Text style={{ fontSize: 12, color: room() === 0 ? text() : "#1c1712", opacity: 0.62, pointerEvents: "none" }}>{out() ? "Tap to put it back" : "Drag down or up to flick through · tap to pull out"}</Text>
+        <Text style={{ fontSize: 12, color: room() === 0 ? text() : "#1c1712", opacity: 0.62, pointerEvents: "none" }}>
+          {out() ? "Tap to put it back" : "Drag down or up to flick through · tap to pull out"}
+        </Text>
         <Button
           ref={button}
           onPress={() => {
@@ -855,7 +981,13 @@ function App() {
             take(!out());
           }}
           class="bg-[#231f1c] hover:bg-[#38322d] active:bg-[#131110] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#231f1c]"
-          style={{ height: 32, borderRadius: 16, paddingHorizontal: 14, justifyContent: "center", boxShadow: "0 4px 10px rgba(40,25,10,0.28)" }}
+          style={{
+            height: 32,
+            borderRadius: 16,
+            paddingHorizontal: 14,
+            justifyContent: "center",
+            boxShadow: "0 4px 10px rgba(40,25,10,0.28)",
+          }}
         >
           <Text style={{ fontSize: 13, fontWeight: "600", color: "#ffffff" }}>{out() ? "Put back" : "Pull out"}</Text>
         </Button>

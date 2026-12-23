@@ -7,7 +7,19 @@
 // from `Shop` the line between the paints (`edge`, `push`), the day (`sun`, `toHour`)
 // and `roll`, which puts on a coat. The panel with the paints is ordinary views.
 
-import { type AnimatedValue, colorScheme, createAnimatedValue, mount, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
+import {
+  type AnimatedValue,
+  colorScheme,
+  createAnimatedValue,
+  mount,
+  reduceMotion,
+  Scroll,
+  Shader,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 type Paint = { name: string; code: string; color: string };
@@ -122,11 +134,17 @@ fn sky(hour: f32) -> vec4f {
 fn chair(q: vec2f) -> f32 {
   let x = abs(q.x);
   let seat = min(box(q - vec2f(0.0, 0.70), vec2f(0.36, 0.33), 0.13), box(vec2f(x - 0.42, q.y - 0.42), vec2f(0.085, 0.20), 0.08));
-  return min(min(seat, box(q - vec2f(0.0, 0.32), vec2f(0.44, 0.11), 0.05)), bar(vec2f(x, q.y), vec2f(0.35, 0.24), vec2f(0.41, 0.01), 0.016));
+  return min(
+    min(seat, box(q - vec2f(0.0, 0.32), vec2f(0.44, 0.11), 0.05)),
+    bar(vec2f(x, q.y), vec2f(0.35, 0.24), vec2f(0.41, 0.01), 0.016),
+  );
 }
 fn shade_of_lamp(q: vec2f) -> f32 { return max(abs(q.y - 1.54) - 0.16, (abs(q.x) - 0.172 + (q.y - 1.54) * 0.26) * 0.96) - 0.004; }
 fn lamp(q: vec2f) -> f32 {
-  return min(min(shade_of_lamp(q), box(q - vec2f(0.0, 0.72), vec2f(0.009, 0.72), 0.006)), box(q - vec2f(0.0, 0.018), vec2f(0.15, 0.018), 0.016));
+  return min(
+    min(shade_of_lamp(q), box(q - vec2f(0.0, 0.72), vec2f(0.009, 0.72), 0.006)),
+    box(q - vec2f(0.0, 0.018), vec2f(0.15, 0.018), 0.016),
+  );
 }
 
 // The sun on a point: through the window's panes, past the lamp and the chair.
@@ -249,7 +267,8 @@ fn shade(uv: vec2f) -> vec4f {
     // The nap of the roller shows where light rakes over it.
     let nap = noise(p.xy * 210.0) + noise(p.xy * 95.0) - 1.0;
     e *= 1.0 + nap * 0.018 * smoothstep(0.03, 0.006, px);
-    e *= mix(0.74, 1.0, smoothstep(0.0, 0.34, p.x - SIDE)) * mix(0.86, 1.0, smoothstep(0.0, 0.30, p.y)) * mix(0.90, 1.0, smoothstep(0.0, 0.30, HIGH - p.y));
+    e *= mix(0.74, 1.0, smoothstep(0.0, 0.34, p.x - SIDE)) * mix(0.86, 1.0, smoothstep(0.0, 0.30, p.y))
+      * mix(0.90, 1.0, smoothstep(0.0, 0.30, HIGH - p.y));
     // What stands before it takes a little of the light away.
     e *= 1.0 - 0.16 * exp(-pow(length((p.xy - vec2f(CHAIR.x + 0.10, 0.42)) / vec2f(0.62, 0.62)), 4.0));
     c = a.rgb * e * (1.0 - 0.10 * a.w) + vec3f(0.035) * a.w * light.sky.a;
@@ -275,14 +294,19 @@ fn shade(uv: vec2f) -> vec4f {
     out = mix(out, mix(vec3f(1.05, 0.62, 0.34), vec3f(0.60, 0.56, 0.74), high), dusk * 0.85);
     out *= mix(0.10, 1.0, smoothstep(0.03, 0.55, day)) / seen;
     let hill = q.y + 0.36 - 0.05 * sin(q.x * 5.0 + 0.6) - 0.10 * q.x;
-    out = mix(out, mix(vec3f(0.20, 0.30, 0.20), vec3f(0.42, 0.50, 0.46), 0.45) * light.sky.rgb * mix(0.05, 0.85, day) / seen, inside(hill, wx));
+    out = mix(
+      out,
+      mix(vec3f(0.20, 0.30, 0.20), vec3f(0.42, 0.50, 0.46), 0.45) * light.sky.rgb * mix(0.05, 0.85, day) / seen,
+      inside(hill, wx),
+    );
     let pane = box(vec2f(abs(q.x) - half.x * 0.5, abs(q.y) - half.y * 0.5), half * 0.5 - 0.021, 0.004);
     c = mix(c, out, inside(pane, wx));
     c = mix(c, frame * 1.18, inside(box(q + vec2f(0.0, half.y + 0.085), vec2f(half.x + 0.11, 0.022), 0.008), wx));
     c = mix(c, vec3f(0.80, 0.79, 0.77) * e * mix(1.0, 0.72, smoothstep(-0.016, 0.0, p.y - 0.115)), inside(p.y - 0.115, px));
   } else if (s.y > 0.0) {
     let e = light.sky.rgb * light.sky.a * 0.70 + light.lamp * (glow(p, vec3f(0.0, -1.0, 0.0)) + 0.20);
-    c = vec3f(0.84, 0.835, 0.82) * e * (0.80 + 0.42 * thrown) * mix(0.84, 1.0, smoothstep(0.0, 0.5, -p.z)) * mix(0.88, 1.0, smoothstep(0.0, 0.5, p.x - SIDE));
+    c = vec3f(0.84, 0.835, 0.82) * e * (0.80 + 0.42 * thrown) * mix(0.84, 1.0, smoothstep(0.0, 0.5, -p.z))
+      * mix(0.88, 1.0, smoothstep(0.0, 0.5, p.x - SIDE));
   } else {
     // Boards of oak, and a rug.
     var e = lit(p, vec3f(0.0, 1.0, 0.0), light);
@@ -317,7 +341,8 @@ fn shade(uv: vec2f) -> vec4f {
     let brass = vec3f(0.42, 0.29, 0.14) * (0.7 + 0.6 * smoothstep(0.01, -0.01, q.x + 0.002));
     c = mix(c, brass * (e + light.lamp * 0.9), inside(stem, w));
     let cloth = vec3f(0.74, 0.69, 0.60) * e * (0.84 + 0.22 * smoothstep(0.2, -0.2, q.x));
-    let warm = vec3f(1.0, 0.72, 0.40) * mix(0.62, 1.30, exp(-pow((q.y - 1.52) / 0.13, 2.0))) * mix(0.72, 1.0, smoothstep(0.21, 0.04, abs(q.x)));
+    let warm = vec3f(1.0, 0.72, 0.40) * mix(0.62, 1.30, exp(-pow((q.y - 1.52) / 0.13, 2.0)))
+      * mix(0.72, 1.0, smoothstep(0.21, 0.04, abs(q.x)));
     c = mix(c, cloth + warm * uniforms.light.y / seen * 0.86, inside(shade_of_lamp(q), w));
   }
 
@@ -368,7 +393,12 @@ type Theme = (typeof THEMES)["light"];
 const FOCUS = (theme: Theme) => ({ outlineStyle: "solid", outlineWidth: 2, outlineColor: theme.ink, outlineOffset: 3 }) as const;
 
 type Four = [number, number, number, number];
-const four = (color: string): Four => [parseInt(color.slice(1, 3), 16) / 255, parseInt(color.slice(3, 5), 16) / 255, parseInt(color.slice(5, 7), 16) / 255, 1];
+const four = (color: string): Four => [
+  parseInt(color.slice(1, 3), 16) / 255,
+  parseInt(color.slice(3, 5), 16) / 255,
+  parseInt(color.slice(5, 7), 16) / 255,
+  1,
+];
 
 /** A coat of paint: where on the wall it was begun, and how far it is rolled on. */
 type Coat = { color: Four; begun: [number, number, number]; rolled: AnimatedValue | number };
@@ -399,7 +429,17 @@ function Measure(props: { label: string; value: number; least: number; most: num
       disabled={off}
       onPress={() => step(by)}
       hitSlop={6}
-      style={{ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: theme.soft, opacity: off ? 0.4 : 1, transitionProperty: "transform, colors", transitionDuration: 120 }}
+      style={{
+        width: 32,
+        height: 32,
+        borderRadius: 16,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: theme.soft,
+        opacity: off ? 0.4 : 1,
+        transitionProperty: "transform, colors",
+        transitionDuration: 120,
+      }}
       hoverStyle={{ backgroundColor: theme.press }}
       activeStyle={{ scale: 0.97 }}
       focusVisibleStyle={FOCUS(theme)}
@@ -410,7 +450,17 @@ function Measure(props: { label: string; value: number; least: number; most: num
   return (
     <View role="group" accessibilityLabel={props.label} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
       {knob("−", "less", -0.2, props.value <= props.least)}
-      <Text style={{ width: 48, textAlign: "center", fontSize: 15, lineHeight: 20, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"] }}>{`${props.value.toFixed(1)} m`}</Text>
+      <Text
+        style={{
+          width: 48,
+          textAlign: "center",
+          fontSize: 15,
+          lineHeight: 20,
+          fontWeight: "600",
+          color: theme.ink,
+          fontVariant: ["tabular-nums"],
+        }}
+      >{`${props.value.toFixed(1)} m`}</Text>
       {knob("+", "more", 0.2, props.value >= props.most)}
     </View>
   );
@@ -470,7 +520,10 @@ function Shop(props: { width: number; height: number; theme: Theme; state: Retur
   };
 
   // Paint goes on from the last place touched on its side of the wall.
-  const touched: [[number, number], [number, number]] = [wall.at(from + 60, (wall.top + wall.bottom) / 2), wall.at(to - 60, (wall.top + wall.bottom) / 2)];
+  const touched: [[number, number], [number, number]] = [
+    wall.at(from + 60, (wall.top + wall.bottom) / 2),
+    wall.at(to - 60, (wall.top + wall.bottom) / 2),
+  ];
   // How many strokes of the roller it is to the far end of its side.
   const strokes = (at: 0 | 1) => {
     const meets = from + share() * (to - from);
@@ -524,20 +577,49 @@ function Shop(props: { width: number; height: number; theme: Theme; state: Retur
       accessibilityLabel={`${card.at ? "Right" : "Left"} side: ${paintOf(card.at).name}`}
       accessibilityState={{ checked: side() === card.at }}
       onPress={() => side.set(card.at)}
-      style={{ flex: 1, height: 60, borderRadius: 14, flexDirection: "row", alignItems: "center", gap: tight ? 7 : 10, paddingLeft: tight ? 6 : 9, paddingRight: 4, backgroundColor: theme.card, borderWidth: 2, borderColor: side() === card.at ? theme.ink : theme.soft, transitionProperty: "transform, colors", transitionDuration: 120 }}
+      style={{
+        flex: 1,
+        height: 60,
+        borderRadius: 14,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: tight ? 7 : 10,
+        paddingLeft: tight ? 6 : 9,
+        paddingRight: 4,
+        backgroundColor: theme.card,
+        borderWidth: 2,
+        borderColor: side() === card.at ? theme.ink : theme.soft,
+        transitionProperty: "transform, colors",
+        transitionDuration: 120,
+      }}
       activeStyle={{ scale: 0.97 }}
       focusVisibleStyle={FOCUS(theme)}
     >
       <View style={{ width: tight ? 26 : 40, height: 40, borderRadius: 8, backgroundColor: paintOf(card.at).color }} />
       <View style={{ flex: 1 }}>
-        <Text style={{ numberOfLines: 1, fontSize: tight ? 13 : 15, lineHeight: 20, fontWeight: "600", color: theme.ink }}>{paintOf(card.at).name}</Text>
-        <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 17, color: theme.quiet }}>{`No. ${paintOf(card.at).code}, ${card.at ? "right" : "left"}`}</Text>
+        <Text style={{ numberOfLines: 1, fontSize: tight ? 13 : 15, lineHeight: 20, fontWeight: "600", color: theme.ink }}>
+          {paintOf(card.at).name}
+        </Text>
+        <Text
+          style={{ numberOfLines: 1, fontSize: 13, lineHeight: 17, color: theme.quiet }}
+        >{`No. ${paintOf(card.at).code}, ${card.at ? "right" : "left"}`}</Text>
       </View>
     </Button>
   );
 
   const Panel = () => (
-    <View style={{ width: panelWidth, minHeight: panelHeight, paddingLeft: pad, paddingRight: pad, paddingTop: wide ? 28 : 14, paddingBottom: wide ? 28 : 16, justifyContent: wide && H > 620 ? "center" : "space-between", gap: wide && H > 620 ? 26 : 10 }}>
+    <View
+      style={{
+        width: panelWidth,
+        minHeight: panelHeight,
+        paddingLeft: pad,
+        paddingRight: pad,
+        paddingTop: wide ? 28 : 14,
+        paddingBottom: wide ? 28 : 16,
+        justifyContent: wide && H > 620 ? "center" : "space-between",
+        gap: wide && H > 620 ? 26 : 10,
+      }}
+    >
       <View role="radiogroup" accessibilityLabel="Side of the wall" style={{ flexDirection: "row", gap: 10 }}>
         <Card at={0} />
         <Card at={1} />
@@ -552,7 +634,20 @@ function Shop(props: { width: number; height: number; theme: Theme; state: Retur
               accessibilityLabel={paint.name}
               accessibilityState={{ checked: on() }}
               onPress={() => roll(i)}
-              style={{ width: Math.floor((inner - 40) / 6), height: 44, borderRadius: 9, backgroundColor: paint.color, borderWidth: 1, borderColor: "rgba(128,128,128,0.28)", outlineStyle: "solid", outlineWidth: on() ? 2 : 0, outlineColor: theme.ink, outlineOffset: 2, transitionProperty: "transform", transitionDuration: 120 }}
+              style={{
+                width: Math.floor((inner - 40) / 6),
+                height: 44,
+                borderRadius: 9,
+                backgroundColor: paint.color,
+                borderWidth: 1,
+                borderColor: "rgba(128,128,128,0.28)",
+                outlineStyle: "solid",
+                outlineWidth: on() ? 2 : 0,
+                outlineColor: theme.ink,
+                outlineOffset: 2,
+                transitionProperty: "transform",
+                transitionDuration: 120,
+              }}
               activeStyle={{ scale: 0.95 }}
               focusVisibleStyle={{ ...FOCUS(theme), outlineWidth: 3 }}
             />
@@ -562,19 +657,43 @@ function Shop(props: { width: number; height: number; theme: Theme; state: Retur
 
       <View style={{ gap: 2 }}>
         <View style={{ height: 40, flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <Text style={{ width: 54, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"] }}>{clock(hour())}</Text>
+          <Text style={{ width: 54, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"] }}>
+            {clock(hour())}
+          </Text>
           <Text style={{ flex: 1, numberOfLines: 1, fontSize: 14, lineHeight: 20, color: theme.quiet }}>{lightAt(hour(), lamp())}</Text>
           <Button
             role="switch"
             accessibilityLabel="Lamp"
             accessibilityState={{ checked: lamp() }}
             onPress={turn}
-            style={{ height: 36, borderRadius: 18, flexDirection: "row", alignItems: "center", gap: 7, paddingLeft: 12, paddingRight: 14, backgroundColor: lamp() ? theme.ink : theme.soft, transitionProperty: "transform, colors", transitionDuration: 160 }}
+            style={{
+              height: 36,
+              borderRadius: 18,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 7,
+              paddingLeft: 12,
+              paddingRight: 14,
+              backgroundColor: lamp() ? theme.ink : theme.soft,
+              transitionProperty: "transform, colors",
+              transitionDuration: 160,
+            }}
             activeStyle={{ scale: 0.97 }}
             focusVisibleStyle={FOCUS(theme)}
           >
-            <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: lamp() ? "#f2b45c" : "transparent", borderWidth: lamp() ? 0 : 2, borderColor: theme.quiet }} />
-            <Text style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: lamp() ? theme.on : theme.ink }}>{lamp() ? "Lamp on" : "Lamp off"}</Text>
+            <View
+              style={{
+                width: 10,
+                height: 10,
+                borderRadius: 5,
+                backgroundColor: lamp() ? "#f2b45c" : "transparent",
+                borderWidth: lamp() ? 0 : 2,
+                borderColor: theme.quiet,
+              }}
+            />
+            <Text style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: lamp() ? theme.on : theme.ink }}>
+              {lamp() ? "Lamp on" : "Lamp off"}
+            </Text>
           </Button>
         </View>
         <View
@@ -585,7 +704,14 @@ function Shop(props: { width: number; height: number; theme: Theme; state: Retur
           onAccessibilityAction={({ actionName }) => toHour(hour() + (actionName === "increment" ? 0.5 : -0.5))}
           focusable
           onKeyDown={({ key }) => {
-            const next = { ArrowRight: hour() + 0.5, ArrowUp: hour() + 0.5, ArrowLeft: hour() - 0.5, ArrowDown: hour() - 0.5, Home: FIRST, End: LAST }[key];
+            const next = {
+              ArrowRight: hour() + 0.5,
+              ArrowUp: hour() + 0.5,
+              ArrowLeft: hour() - 0.5,
+              ArrowDown: hour() - 0.5,
+              Home: FIRST,
+              End: LAST,
+            }[key];
             if (next !== undefined) toHour(next);
           }}
           pan={{ x: sun }}
@@ -604,8 +730,33 @@ function Shop(props: { width: number; height: number; theme: Theme; state: Retur
           style={{ width: inner, height: 40, borderRadius: 12, cursor: "pointer" }}
           focusVisibleStyle={{ ...FOCUS(theme), outlineOffset: 0 }}
         >
-          <View style={{ position: "absolute", left: 14, top: 18, width: track, height: 4, borderRadius: 2, backgroundColor: theme.line, pointerEvents: "none" }} />
-          <View style={{ position: "absolute", left: 0, top: 6, width: 28, height: 28, borderRadius: 14, borderWidth: 3, borderColor: theme.panel, backgroundColor: theme.ink, translate: [thumb, 0], pointerEvents: "none" }} />
+          <View
+            style={{
+              position: "absolute",
+              left: 14,
+              top: 18,
+              width: track,
+              height: 4,
+              borderRadius: 2,
+              backgroundColor: theme.line,
+              pointerEvents: "none",
+            }}
+          />
+          <View
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 6,
+              width: 28,
+              height: 28,
+              borderRadius: 14,
+              borderWidth: 3,
+              borderColor: theme.panel,
+              backgroundColor: theme.ink,
+              translate: [thumb, 0],
+              pointerEvents: "none",
+            }}
+          />
         </View>
       </View>
 
@@ -613,17 +764,32 @@ function Shop(props: { width: number; height: number; theme: Theme; state: Retur
         <Measure label="Wall width" value={size().wide} least={1.2} most={9} theme={theme} onChange={(wide) => resize({ wide })} />
         <Text accessibilityElementsHidden style={{ fontSize: 14, lineHeight: 20, color: theme.quiet }}>by</Text>
         <Measure label="Wall height" value={size().high} least={2} most={4} theme={theme} onChange={(high) => resize({ high })} />
-        <Text accessibilityLiveRegion="polite" style={{ flexGrow: 1, textAlign: "right", fontSize: 14, lineHeight: 20, color: theme.quiet, fontVariant: ["tabular-nums"] }}>{`Needs ${litres().toFixed(1)} l`}</Text>
+        <Text
+          accessibilityLiveRegion="polite"
+          style={{ flexGrow: 1, textAlign: "right", fontSize: 14, lineHeight: 20, color: theme.quiet, fontVariant: ["tabular-nums"] }}
+        >{`Needs ${litres().toFixed(1)} l`}</Text>
       </View>
 
       <Button
         onPress={() => basket.set(basket() ? null : paintOf(side()).name)}
-        style={{ height: 48, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: basket() ? theme.soft : theme.ink, transitionProperty: "transform, colors", transitionDuration: 140 }}
+        style={{
+          height: 48,
+          borderRadius: 14,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: basket() ? theme.soft : theme.ink,
+          transitionProperty: "transform, colors",
+          transitionDuration: 140,
+        }}
         hoverStyle={{ opacity: 0.9 }}
         activeStyle={{ scale: 0.97 }}
         focusVisibleStyle={FOCUS(theme)}
       >
-        <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: basket() ? theme.ink : theme.on, fontVariant: ["tabular-nums"] }}>{basket() ? `${basket()} is in the basket. Undo` : `Add ${tinsFor(litres())} of ${paintOf(side()).name}`}</Text>
+        <Text
+          style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: basket() ? theme.ink : theme.on, fontVariant: ["tabular-nums"] }}
+        >
+          {basket() ? `${basket()} is in the basket. Undo` : `Add ${tinsFor(litres())} of ${paintOf(side()).name}`}
+        </Text>
       </Button>
     </View>
   );
@@ -637,13 +803,33 @@ function Shop(props: { width: number; height: number; theme: Theme; state: Retur
           touched[at] = wall.at(e.locationX, Math.min(wall.bottom, Math.max(wall.top, e.locationY)));
           if (side() !== at) side.set(at);
         }}
-        style={{ position: "absolute", left: 0, top: 0, width: sceneWidth, height: sceneHeight, overflow: "hidden", backgroundColor: "#a9a49c" }}
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: sceneWidth,
+          height: sceneHeight,
+          overflow: "hidden",
+          backgroundColor: "#a9a49c",
+        }}
       >
-        <Shader source={ROOM} paused uniforms={uniforms()} role="image" accessibilityLabel={`A room at ${clock(hour())}, painted ${paintOf(0).name} on the left and ${paintOf(1).name} on the right`} style={{ position: "absolute", left: 0, top: 0, width: sceneWidth, height: sceneHeight, pointerEvents: "none" }} />
+        <Shader
+          source={ROOM}
+          paused
+          uniforms={uniforms()}
+          role="image"
+          accessibilityLabel={`A room at ${clock(hour())}, painted ${paintOf(0).name} on the left and ${paintOf(1).name} on the right`}
+          style={{ position: "absolute", left: 0, top: 0, width: sceneWidth, height: sceneHeight, pointerEvents: "none" }}
+        />
         <View
           role="adjustable"
           accessibilityLabel="Where the two paints meet"
-          accessibilityValue={{ min: 0, max: 100, now: Math.round(share() * 100), text: `${paintOf(0).name} on ${Math.round(share() * 100)} percent of the wall` }}
+          accessibilityValue={{
+            min: 0,
+            max: 100,
+            now: Math.round(share() * 100),
+            text: `${paintOf(0).name} on ${Math.round(share() * 100)} percent of the wall`,
+          }}
           accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
           onAccessibilityAction={({ actionName }) => push(share() + (actionName === "increment" ? 0.1 : -0.1))}
           focusable
@@ -659,10 +845,36 @@ function Shop(props: { width: number; height: number; theme: Theme; state: Retur
           }}
           onTouchMove={(e) => cut(e.pageX - held)}
           onPanEnd={() => push(share())}
-          style={{ position: "absolute", left: -24, top: wall.top, width: 48, height: wall.bottom - wall.top, borderRadius: 24, alignItems: "center", cursor: "ew-resize", translate: [handle, 0] }}
+          style={{
+            position: "absolute",
+            left: -24,
+            top: wall.top,
+            width: 48,
+            height: wall.bottom - wall.top,
+            borderRadius: 24,
+            alignItems: "center",
+            cursor: "ew-resize",
+            translate: [handle, 0],
+          }}
           focusVisibleStyle={{ outlineStyle: "solid", outlineWidth: 2, outlineColor: "#ffffff", outlineOffset: 0 }}
         >
-          <View style={{ position: "absolute", left: 8, bottom: 14, width: 32, height: 32, borderRadius: 16, backgroundColor: "#ffffff", boxShadow: "0 1px 5px rgba(0,0,0,0.3)", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, pointerEvents: "none" }}>
+          <View
+            style={{
+              position: "absolute",
+              left: 8,
+              bottom: 14,
+              width: 32,
+              height: 32,
+              borderRadius: 16,
+              backgroundColor: "#ffffff",
+              boxShadow: "0 1px 5px rgba(0,0,0,0.3)",
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 4,
+              pointerEvents: "none",
+            }}
+          >
             <View style={{ width: 2, height: 12, borderRadius: 1, backgroundColor: "#555555" }} />
             <View style={{ width: 2, height: 12, borderRadius: 1, backgroundColor: "#555555" }} />
           </View>
@@ -685,7 +897,9 @@ function App() {
   const state = createWall();
   return (
     <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-      {(size) => <Shop state={state} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+      {(size) => (
+        <Shop state={state} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />
+      )}
     </Each>
   );
 }

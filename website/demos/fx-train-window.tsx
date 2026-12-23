@@ -128,7 +128,10 @@ fn tree(p: vec2f, k: f32, fir: f32, from_sun: f32) -> vec2f {
   if (hash(vec2f(k, 4.0)) < fir) {
     let tier = fract(p.y * 4.0);
     let wide = 0.24 * (1.0 - p.y) + 0.035 * (1.0 - tier);
-    return vec2f(max(abs(p.x) - wide * step(0.08, p.y) - 0.018, max(p.y - 1.0, -p.y)) * 0.8, 0.40 + 0.5 * smoothstep(-0.12, 0.12, p.x * from_sun) + 0.12 * tier);
+    return vec2f(
+      max(abs(p.x) - wide * step(0.08, p.y) - 0.018, max(p.y - 1.0, -p.y)) * 0.8,
+      0.40 + 0.5 * smoothstep(-0.12, 0.12, p.x * from_sun) + 0.12 * tier,
+    );
   }
   var d = max(abs(p.x) - 0.022, max(p.y - 0.5, -p.y));
   var light = 0.3;
@@ -153,7 +156,11 @@ fn house(p: vec2f, k: f32, tall: f32, a: Air, px: f32) -> Mark {
   let wall = max(abs(p.x) - half, max(p.y - high, -p.y));
   let top = max(max(p.y - high - roof * (1.0 - abs(p.x) / (half + 0.03)), high - p.y), abs(p.x) - half - 0.03);
   var m: Mark;
-  let plaster = mix(mix(vec3f(0.90, 0.84, 0.74), vec3f(0.76, 0.56, 0.44), step(0.55, hash(vec2f(k, 6.0)))), mix(vec3f(0.60, 0.60, 0.64), vec3f(0.70, 0.61, 0.56), hash(vec2f(k, 6.0))), big);
+  let plaster = mix(
+    mix(vec3f(0.90, 0.84, 0.74), vec3f(0.76, 0.56, 0.44), step(0.55, hash(vec2f(k, 6.0)))),
+    mix(vec3f(0.60, 0.60, 0.64), vec3f(0.70, 0.61, 0.56), hash(vec2f(k, 6.0))),
+    big,
+  );
   m.color = plaster * mix(a.shade, a.lit, 0.72 - 0.35 * step(half * 0.35, p.x));
   let grid = vec2f(p.x / 0.115, (p.y - 0.03) / 0.135);
   let pane = max(abs(fract(grid.x) - 0.5) - 0.24, abs(fract(grid.y) - 0.5) - 0.28);
@@ -210,7 +217,8 @@ fn land(s: vec2f, pixel: f32) -> vec3f {
     ground *= mix(a.shade, a.lit, 0.60 + 0.40 * smoothstep(0.30, 0.65, noise(p * vec2f(0.12, 0.20) + 4.0)));
     // The bank beside the rails.
     let bank = 1.42 + 0.16 * noise(vec2f(p.x * 1.6, 2.0));
-    let grass = mix(vec3f(0.36, 0.46, 0.24), vec3f(0.52, 0.55, 0.30), noise(p * vec2f(5.0, 9.0)) * 0.7 + 0.3 * noise(p * vec2f(6.0, 90.0))) * mix(a.shade, a.lit, 0.55);
+    let grass = mix(vec3f(0.36, 0.46, 0.24), vec3f(0.52, 0.55, 0.30), noise(p * vec2f(5.0, 9.0)) * 0.7 + 0.3 * noise(p * vec2f(6.0, 90.0)))
+      * mix(a.shade, a.lit, 0.55);
     ground = mix(ground, grass, smoothstep(bank + 0.10, bank - 0.10, depth));
     let wash = 0.14 * (noise(vec2f(p.x * 0.7, 1.0)) - 0.5) + 0.05 * (noise(vec2f(p.x * 2.6, 5.0)) - 0.5);
     let shore = shore_at * (1.0 + wash);
@@ -227,7 +235,8 @@ fn land(s: vec2f, pixel: f32) -> vec3f {
     water *= 1.0 + (ripple - 0.5) * 0.16 * fine;
     let road = exp(-pow((s.x - sun.x) / (0.035 + 0.20 * -up), 2.0));
     water = mix(water, a.sun, road * mix(0.62, smoothstep(0.46, 0.62, ripple), 0.75 * fine) * 0.85);
-    let foam = exp(-pow((depth / shore - 1.04 - 0.02 * noise(vec2f(p.x * 3.0, 8.0))) / 0.016, 2.0)) + 0.5 * exp(-pow((depth / shore - 1.13) / 0.012, 2.0)) * smoothstep(0.4, 0.6, noise(vec2f(p.x * 1.6, 6.0)));
+    let foam = exp(-pow((depth / shore - 1.04 - 0.02 * noise(vec2f(p.x * 3.0, 8.0))) / 0.016, 2.0))
+      + 0.5 * exp(-pow((depth / shore - 1.13) / 0.012, 2.0)) * smoothstep(0.4, 0.6, noise(vec2f(p.x * 1.6, 6.0)));
     water = mix(water, vec3f(0.99, 0.97, 0.93) * mix(a.shade, a.lit, 0.9), clamp(foam, 0.0, 1.0) * 0.85);
     c = mix(ground, water, wet * smoothstep(0.0, 0.03, sea(here)));
   }
@@ -282,12 +291,17 @@ fn land(s: vec2f, pixel: f32) -> vec3f {
         m = house((q - vec2f(mid, 0.0)) / max(grown, 0.02), k, city(among) * step(3.0, deep), a, px / max(grown, 0.02));
         m.on *= smoothstep(0.05, 0.35, grown);
       } else {
-        let more = max(0.44 * (1.0 - city(among)), woods(at) * 1.05) - (pick - built) / max(1.0 - built, 0.05) - 1.5 * step(deep, 5.5) * band(at, 2.65, 4.58, 0.03);
+        let more = max(0.44 * (1.0 - city(among)), woods(at) * 1.05) - (pick - built) / max(1.0 - built, 0.05) - 1.5 * step(deep, 5.5)
+          * band(at, 2.65, 4.58, 0.03);
         let grown = smoothstep(0.0, 0.16, more) * dry;
         if (grown > 0.02) {
           let size = (0.62 + 0.42 * hash(vec2f(k, 0.9))) * grown * mix(1.0, 1.22, woods(at));
           let r = tree((q - vec2f(mid, 0.0)) / size, k, woods(at) * 0.85, clamp((sun.x - (mid - gone) / deep) * 5.0, -1.0, 1.0));
-          let leaf = mix(mix(vec3f(0.30, 0.43, 0.22), vec3f(0.55, 0.50, 0.22), hash(vec2f(k, 0.7))), vec3f(0.20, 0.34, 0.27), woods(at) * 0.75);
+          let leaf = mix(
+            mix(vec3f(0.30, 0.43, 0.22), vec3f(0.55, 0.50, 0.22), hash(vec2f(k, 0.7))),
+            vec3f(0.20, 0.34, 0.27),
+            woods(at) * 0.75,
+          );
           m.color = leaf * mix(a.shade, a.lit * 1.12, r.y) * mix(0.75, 1.0, smoothstep(0.0, 0.5, q.y / size));
           m.on = inside(r.x * size, px);
         }
@@ -352,7 +366,12 @@ function Journey(props: { width: number; height: number; theme: Theme; look: Ret
   const listHeight = row * STOPS.length;
   const view = beside ? { width: W - panelWidth, height: H } : { width: W, height: H - head - foot - listHeight };
   const rim = beside ? Math.min(56, H * 0.08) : 16;
-  const pane = [view.width / 2, view.height / 2, view.width / 2 - rim, Math.min(view.height / 2 - rim, (view.width / 2 - rim) * 1.05)] as [number, number, number, number];
+  const pane = [view.width / 2, view.height / 2, view.width / 2 - rim, Math.min(view.height / 2 - rim, (view.width / 2 - rim) * 1.05)] as [
+    number,
+    number,
+    number,
+    number,
+  ];
   const lineX = 74;
 
   // The finger on the line writes `y`; the land outside and the marker read it.
@@ -422,16 +441,37 @@ function Journey(props: { width: number; height: number; theme: Theme; look: Ret
         style={{ position: "absolute", left: 0, top: 0, width: view.width, height: view.height, backgroundColor: "#cfc9c0" }}
       />
 
-      <View style={{ position: "absolute", right: 0, top: beside ? Math.max(12, (H - head - listHeight - foot) / 2) : view.height, width: panelWidth }}>
+      <View
+        style={{
+          position: "absolute",
+          right: 0,
+          top: beside ? Math.max(12, (H - head - listHeight - foot) / 2) : view.height,
+          width: panelWidth,
+        }}
+      >
         <View style={{ height: head, paddingLeft: pad, paddingRight: pad, flexDirection: "row", alignItems: "center", gap: 12 }}>
           <View accessibilityLiveRegion="polite" style={{ flex: 1, gap: 1 }}>
-            <Text role="header" style={{ numberOfLines: 1, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink }}>{title()}</Text>
-            <Text style={{ numberOfLines: 1, fontSize: 14, lineHeight: 20, color: theme.quiet, fontVariant: ["tabular-nums"] }}>{note()}</Text>
+            <Text role="header" style={{ numberOfLines: 1, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink }}>
+              {title()}
+            </Text>
+            <Text style={{ numberOfLines: 1, fontSize: 14, lineHeight: 20, color: theme.quiet, fontVariant: ["tabular-nums"] }}>
+              {note()}
+            </Text>
           </View>
           <If when={ahead()}>
             <Button
               onPress={back}
-              style={{ height: 36, borderRadius: 18, paddingLeft: 14, paddingRight: 14, alignItems: "center", justifyContent: "center", backgroundColor: theme.soft, transitionProperty: "transform, colors", transitionDuration: 140 }}
+              style={{
+                height: 36,
+                borderRadius: 18,
+                paddingLeft: 14,
+                paddingRight: 14,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: theme.soft,
+                transitionProperty: "transform, colors",
+                transitionDuration: 140,
+              }}
               hoverStyle={{ backgroundColor: theme.press }}
               activeStyle={{ scale: 0.97 }}
               focusVisibleStyle={FOCUS(theme)}
@@ -450,7 +490,14 @@ function Journey(props: { width: number; height: number; theme: Theme; look: Ret
           onAccessibilityAction={({ actionName }) => go(actionName === "increment" ? Math.floor(place() + 1) : Math.ceil(place() - 1))}
           focusable
           onKeyDown={({ key }) => {
-            const next = { ArrowDown: Math.floor(place() + 1), ArrowRight: Math.floor(place() + 1), ArrowUp: Math.ceil(place() - 1), ArrowLeft: Math.ceil(place() - 1), Home: 0, End: LAST }[key];
+            const next = {
+              ArrowDown: Math.floor(place() + 1),
+              ArrowRight: Math.floor(place() + 1),
+              ArrowUp: Math.ceil(place() - 1),
+              ArrowLeft: Math.ceil(place() - 1),
+              Home: 0,
+              End: LAST,
+            }[key];
             if (next !== undefined) go(next);
             else if (key === "Escape" && ahead()) back();
           }}
@@ -478,34 +525,197 @@ function Journey(props: { width: number; height: number; theme: Theme; look: Ret
           style={{ marginLeft: pad - 10, width: panelWidth - (pad - 10) * 2, height: listHeight, borderRadius: 14, cursor: "pointer" }}
           focusVisibleStyle={{ ...FOCUS(theme), outlineOffset: 0 }}
         >
-          <View style={{ position: "absolute", left: lineX - 2, top: middle(0), width: 4, height: HERE * row, borderRadius: 2, backgroundColor: theme.went, pointerEvents: "none" }} />
-          <View style={{ position: "absolute", left: lineX - 2, top: middle(HERE), width: 4, height: (LAST - HERE) * row, borderRadius: 2, backgroundColor: theme.line, pointerEvents: "none" }} />
+          <View
+            style={{
+              position: "absolute",
+              left: lineX - 2,
+              top: middle(0),
+              width: 4,
+              height: HERE * row,
+              borderRadius: 2,
+              backgroundColor: theme.went,
+              pointerEvents: "none",
+            }}
+          />
+          <View
+            style={{
+              position: "absolute",
+              left: lineX - 2,
+              top: middle(HERE),
+              width: 4,
+              height: (LAST - HERE) * row,
+              borderRadius: 2,
+              backgroundColor: theme.line,
+              pointerEvents: "none",
+            }}
+          />
           {/* The slow stretch, broken into short pieces. */}
-          <View style={{ position: "absolute", left: lineX - 3, top: middle(SLOW.from), width: 6, height: row, backgroundColor: theme.panel, justifyContent: "space-evenly", pointerEvents: "none" }}>
-            {[0, 1, 2, 3].map(() => <View style={{ width: 6, height: row * 0.13, borderRadius: 3, backgroundColor: theme.late }} />)}
+          <View
+            style={{
+              position: "absolute",
+              left: lineX - 3,
+              top: middle(SLOW.from),
+              width: 6,
+              height: row,
+              backgroundColor: theme.panel,
+              justifyContent: "space-evenly",
+              pointerEvents: "none",
+            }}
+          >
+            {[0, 1, 2, 3].map(() => (
+              <View style={{ width: 6, height: row * 0.13, borderRadius: 3, backgroundColor: theme.late }} />
+            ))}
           </View>
-          <Text accessibilityElementsHidden style={{ position: "absolute", left: lineX + 24, top: middle(SLOW.from + 0.5) - 9, fontSize: 13, lineHeight: 18, color: theme.late, pointerEvents: "none" }}>{row > 44 ? `Slow stretch, +${SLOW.minutes} min` : ""}</Text>
+          <Text
+            accessibilityElementsHidden
+            style={{
+              position: "absolute",
+              left: lineX + 24,
+              top: middle(SLOW.from + 0.5) - 9,
+              fontSize: 13,
+              lineHeight: 18,
+              color: theme.late,
+              pointerEvents: "none",
+            }}
+          >
+            {row > 44 ? `Slow stretch, +${SLOW.minutes} min` : ""}
+          </Text>
 
-          <Text accessibilityElementsHidden style={{ position: "absolute", left: lineX + 24, top: middle(3.5) - 9, fontSize: 13, lineHeight: 18, color: theme.quiet, pointerEvents: "none" }}>{row > 44 ? "Sea on the left" : ""}</Text>
+          <Text
+            accessibilityElementsHidden
+            style={{
+              position: "absolute",
+              left: lineX + 24,
+              top: middle(3.5) - 9,
+              fontSize: 13,
+              lineHeight: 18,
+              color: theme.quiet,
+              pointerEvents: "none",
+            }}
+          >
+            {row > 44 ? "Sea on the left" : ""}
+          </Text>
 
           {STOPS.map((stop, i) => {
             const minutes = lateAt(i);
             const gone = i < HERE;
             const s = stop.note ? 16 : 12;
             return (
-              <View accessibilityElementsHidden style={{ position: "absolute", left: 0, top: row * i, width: panelWidth - (pad - 10) * 2, height: row, flexDirection: "row", alignItems: "center", pointerEvents: "none" }}>
-                <Text style={{ position: "absolute", left: 10, top: row / 2 - 10, width: 44, fontSize: 14, lineHeight: 20, fontWeight: minutes ? "600" : "400", color: minutes ? theme.late : theme.quiet, fontVariant: ["tabular-nums"] }}>{clock(stop.due + minutes)}</Text>
-                <View style={{ position: "absolute", left: lineX - s / 2, top: row / 2 - s / 2, width: s, height: s, borderRadius: s / 2, borderWidth: 3, borderColor: gone ? theme.went : theme.ink, backgroundColor: theme.panel }} />
-                <Text style={{ position: "absolute", left: lineX + 24, top: row / 2 - 11, fontSize: 16, lineHeight: 22, fontWeight: "600", color: gone ? theme.quiet : theme.ink }}>{stop.name}</Text>
-                <Text style={{ position: "absolute", left: lineX + 24, top: row / 2 + 10, fontSize: 13, lineHeight: 17, color: theme.quiet, fontVariant: ["tabular-nums"] }}>{row > 44 ? (stop.note ?? "") : ""}</Text>
-                <Text style={{ position: "absolute", right: 10, top: row / 2 - 9, fontSize: 13, lineHeight: 18, color: theme.quiet, fontVariant: ["tabular-nums"] }}>{row > 44 ? "" : (stop.brief ?? "")}</Text>
+              <View
+                accessibilityElementsHidden
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  top: row * i,
+                  width: panelWidth - (pad - 10) * 2,
+                  height: row,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  pointerEvents: "none",
+                }}
+              >
+                <Text
+                  style={{
+                    position: "absolute",
+                    left: 10,
+                    top: row / 2 - 10,
+                    width: 44,
+                    fontSize: 14,
+                    lineHeight: 20,
+                    fontWeight: minutes ? "600" : "400",
+                    color: minutes ? theme.late : theme.quiet,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {clock(stop.due + minutes)}
+                </Text>
+                <View
+                  style={{
+                    position: "absolute",
+                    left: lineX - s / 2,
+                    top: row / 2 - s / 2,
+                    width: s,
+                    height: s,
+                    borderRadius: s / 2,
+                    borderWidth: 3,
+                    borderColor: gone ? theme.went : theme.ink,
+                    backgroundColor: theme.panel,
+                  }}
+                />
+                <Text
+                  style={{
+                    position: "absolute",
+                    left: lineX + 24,
+                    top: row / 2 - 11,
+                    fontSize: 16,
+                    lineHeight: 22,
+                    fontWeight: "600",
+                    color: gone ? theme.quiet : theme.ink,
+                  }}
+                >
+                  {stop.name}
+                </Text>
+                <Text
+                  style={{
+                    position: "absolute",
+                    left: lineX + 24,
+                    top: row / 2 + 10,
+                    fontSize: 13,
+                    lineHeight: 17,
+                    color: theme.quiet,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {row > 44 ? (stop.note ?? "") : ""}
+                </Text>
+                <Text
+                  style={{
+                    position: "absolute",
+                    right: 10,
+                    top: row / 2 - 9,
+                    fontSize: 13,
+                    lineHeight: 18,
+                    color: theme.quiet,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {row > 44 ? "" : (stop.brief ?? "")}
+                </Text>
               </View>
             );
           })}
 
           {/* Where the train is, and where one looks. */}
-          <View style={{ position: "absolute", left: lineX - 5, top: middle(HERE) - 5, width: 10, height: 10, borderRadius: 5, backgroundColor: theme.accent, pointerEvents: "none" }} />
-          <View style={{ position: "absolute", left: lineX - 14, top: row / 2 - 14, width: 28, height: 28, borderRadius: 14, borderWidth: 4, borderColor: theme.accent, backgroundColor: theme.panel, boxShadow: "0 1px 5px rgba(0,0,0,0.25)", alignItems: "center", justifyContent: "center", translate: [0, mark], pointerEvents: "none" }}>
+          <View
+            style={{
+              position: "absolute",
+              left: lineX - 5,
+              top: middle(HERE) - 5,
+              width: 10,
+              height: 10,
+              borderRadius: 5,
+              backgroundColor: theme.accent,
+              pointerEvents: "none",
+            }}
+          />
+          <View
+            style={{
+              position: "absolute",
+              left: lineX - 14,
+              top: row / 2 - 14,
+              width: 28,
+              height: 28,
+              borderRadius: 14,
+              borderWidth: 4,
+              borderColor: theme.accent,
+              backgroundColor: theme.panel,
+              boxShadow: "0 1px 5px rgba(0,0,0,0.25)",
+              alignItems: "center",
+              justifyContent: "center",
+              translate: [0, mark],
+              pointerEvents: "none",
+            }}
+          >
             <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: theme.accent }} />
           </View>
         </View>
@@ -519,7 +729,9 @@ function App() {
   const look = createLook();
   return (
     <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-      {(size) => <Journey look={look} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+      {(size) => (
+        <Journey look={look} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />
+      )}
     </Each>
   );
 }

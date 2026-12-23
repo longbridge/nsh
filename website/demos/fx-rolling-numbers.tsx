@@ -9,7 +9,22 @@
 //
 // What to take: `Rolling` with `layout` and `Ruler`: give it an amount, a size
 // and a width.
-import { type AnimatedValue, Canvas, type CanvasRenderingContext2D, createAnimatedValue, effect, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, windowSize } from "nsh";
+import {
+  type AnimatedValue,
+  Canvas,
+  type CanvasRenderingContext2D,
+  createAnimatedValue,
+  effect,
+  mount,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  signal,
+  Text,
+  type TextStyle,
+  View,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 const PAGE = "#0e1016";
@@ -51,7 +66,10 @@ const face: TextStyle = { fontWeight: "600", fontVariant: ["tabular-nums"] };
 function Ruler(props: Widths) {
   const { widths } = props;
   return (
-    <View accessibilityElementsHidden style={{ position: "absolute", left: 0, top: 0, opacity: 0, pointerEvents: "none", alignItems: "flex-start" }}>
+    <View
+      accessibilityElementsHidden
+      style={{ position: "absolute", left: 0, top: 0, opacity: 0, pointerEvents: "none", alignItems: "flex-start" }}
+    >
       <Each of={CHARS}>
         {(char) => (
           <Text
@@ -145,7 +163,18 @@ function Rolling(props: Widths & { amount: number; size: number; width: number }
       {/* What screen readers read: the value as one text, clear over the slots. */}
       <Text
         accessibilityLiveRegion="polite"
-        style={{ position: "absolute", left: 0, top: 0, width: props.width, height: line, fontSize: size * 0.5, lineHeight: line, textAlign: "right", numberOfLines: 1, color: "transparent" }}
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: props.width,
+          height: line,
+          fontSize: size * 0.5,
+          lineHeight: line,
+          textAlign: "right",
+          numberOfLines: 1,
+          color: "transparent",
+        }}
       >
         {layout(props.amount).text}
       </Text>
@@ -271,7 +300,14 @@ function Step(props: { label: string; icon: "plus" | "minus"; disabled: boolean;
       accessibilityLabel={props.label}
       disabled={props.disabled}
       onPress={props.onPress}
-      style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", opacity: props.disabled ? 0.35 : 1 }}
+      style={{
+        width: 44,
+        height: 44,
+        borderRadius: 22,
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: props.disabled ? 0.35 : 1,
+      }}
       hoverStyle={{ backgroundColor: "rgba(255,255,255,0.06)" }}
       activeStyle={{ scale: 0.94, backgroundColor: "rgba(255,255,255,0.12)" }}
       focusVisibleStyle={FOCUS}
@@ -317,7 +353,14 @@ function App() {
               <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
                 <Canvas
                   accessibilityElementsHidden
-                  style={{ width: 84, height: 84, borderRadius: 18, overflow: "hidden", backgroundColor: item().back, opacity: counts()[index()] ? 1 : 0.45 }}
+                  style={{
+                    width: 84,
+                    height: 84,
+                    borderRadius: 18,
+                    overflow: "hidden",
+                    backgroundColor: item().back,
+                    opacity: counts()[index()] ? 1 : 0.45,
+                  }}
                   draw={(cx, size) => item().draw(cx, size.width)}
                 />
                 <View style={{ flex: 1, gap: 2 }}>
@@ -325,11 +368,31 @@ function App() {
                   <Text style={{ fontSize: 13, color: MUTED, numberOfLines: 1 }}>{item().note}</Text>
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginLeft: -13 }}>
                     <View style={{ flexDirection: "row", alignItems: "center" }}>
-                      <Step label={`One ${item().name} less`} icon="minus" disabled={counts()[index()] === 0} onPress={() => change(index(), -1)} />
-                      <Text accessibilityLabel={`${item().name}: ${counts()[index()]}`} style={{ width: 22, textAlign: "center", fontSize: 16, fontWeight: "600", color: TEXT, fontVariant: ["tabular-nums"] }}>
+                      <Step
+                        label={`One ${item().name} less`}
+                        icon="minus"
+                        disabled={counts()[index()] === 0}
+                        onPress={() => change(index(), -1)}
+                      />
+                      <Text
+                        accessibilityLabel={`${item().name}: ${counts()[index()]}`}
+                        style={{
+                          width: 22,
+                          textAlign: "center",
+                          fontSize: 16,
+                          fontWeight: "600",
+                          color: TEXT,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
                         {String(counts()[index()])}
                       </Text>
-                      <Step label={`One ${item().name} more`} icon="plus" disabled={counts()[index()] === MOST} onPress={() => change(index(), 1)} />
+                      <Step
+                        label={`One ${item().name} more`}
+                        icon="plus"
+                        disabled={counts()[index()] === MOST}
+                        onPress={() => change(index(), 1)}
+                      />
                     </View>
                     <Text style={{ fontSize: 15, color: counts()[index()] ? TEXT : MUTED, fontVariant: ["tabular-nums"] }}>
                       {counts()[index()] ? money(item().price * counts()[index()]) : "Not included"}
@@ -343,7 +406,10 @@ function App() {
         <View style={{ flexGrow: 1 }} />
         <View style={{ gap: 12, borderTopWidth: 1, borderColor: LINE, paddingTop: 20 }}>
           <Line label="Items" value={money(goods())} />
-          <Line label={count() && delivery() ? `Delivery, free from $${FREE_FROM}` : "Delivery"} value={delivery() ? money(delivery()) : count() ? "Free" : "–"} />
+          <Line
+            label={count() && delivery() ? `Delivery, free from $${FREE_FROM}` : "Delivery"}
+            value={delivery() ? money(delivery()) : count() ? "Free" : "–"}
+          />
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
             <Text style={{ fontSize: 17, fontWeight: "600", color: TEXT }}>Total</Text>
             <Rolling {...measured} amount={goods() + delivery()} size={44} width={width() - 48 - 60} />
@@ -351,14 +417,26 @@ function App() {
           <Button
             disabled={count() === 0}
             onPress={() => placed.set(!placed())}
-            style={{ height: 54, marginTop: 8, borderRadius: 27, flexDirection: "row", gap: 8, alignItems: "center", justifyContent: "center", backgroundColor: placed() ? "#2a3a33" : TEXT, opacity: count() ? 1 : 0.4 }}
+            style={{
+              height: 54,
+              marginTop: 8,
+              borderRadius: 27,
+              flexDirection: "row",
+              gap: 8,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: placed() ? "#2a3a33" : TEXT,
+              opacity: count() ? 1 : 0.4,
+            }}
             activeStyle={{ scale: 0.97 }}
             focusVisibleStyle={FOCUS}
           >
             <If when={placed()}>
               <Icon name="check" size={20} tint="#a9dcc0" />
             </If>
-            <Text style={{ fontSize: 17, fontWeight: "600", color: placed() ? "#a9dcc0" : PAGE }}>{placed() ? "Order placed" : "Check out"}</Text>
+            <Text style={{ fontSize: 17, fontWeight: "600", color: placed() ? "#a9dcc0" : PAGE }}>
+              {placed() ? "Order placed" : "Check out"}
+            </Text>
           </Button>
         </View>
       </View>

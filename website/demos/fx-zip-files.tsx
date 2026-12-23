@@ -9,7 +9,26 @@
 // What to take: `createPacking` is the job (files, progress, a file that fails,
 // undo) and knows nothing of the drawing. `Pouch` draws it from one animated
 // value, the zip's place in points, which the job and the finger move.
-import { announce, createAnimatedValue, createMotion, cleanup, effect, mount, type ViewStyle, platform, Picker, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import {
+  announce,
+  createAnimatedValue,
+  createMotion,
+  cleanup,
+  effect,
+  mount,
+  type ViewStyle,
+  platform,
+  Picker,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  Shader,
+  signal,
+  Text,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button, Input } from "nsh/base";
 
 // ---- The pouch -------------------------------------------------------------
@@ -91,7 +110,12 @@ fn shade(uv: vec2f) -> vec4f {
   let q = s - vec2f(0.0, 5.0);
   let h = vec2f(q.x * cos(t) - q.y * sin(t), q.x * sin(t) + q.y * cos(t));
   let strap = box(h, vec2f(-6.5, 3.0), vec2f(6.5, 50.0), 5.0);
-  c = over(c, vec3f(0.03, 0.08, 0.07), 0.35 * smoothstep(7.0, -4.0, min(box(h - vec2f(1.0, 4.0), vec2f(-6.5, 3.0), vec2f(6.5, 50.0), 5.0), box(s - vec2f(0.0, 3.0), vec2f(-14.0, -9.0), vec2f(14.0, 9.0), 6.0))));
+  c = over(
+    c,
+    vec3f(0.03, 0.08, 0.07),
+    0.35
+      * smoothstep(7.0, -4.0, min(box(h - vec2f(1.0, 4.0), vec2f(-6.5, 3.0), vec2f(6.5, 50.0), 5.0), box(s - vec2f(0.0, 3.0), vec2f(-14.0, -9.0), vec2f(14.0, 9.0), 6.0))),
+  );
   c = over(c, mix(vec3f(0.93, 0.69, 0.27), vec3f(0.84, 0.58, 0.19), smoothstep(-6.0, 6.0, h.x)), ink(strap));
   c = over(c, vec3f(0.98, 0.84, 0.54), 0.8 * ink(max(abs(abs(h.x) - 3.8) - 0.4, abs(h.y - 28.0) - 17.0)));
   let slider = box(s, vec2f(-14.0, -9.0), vec2f(14.0, 9.0), 6.0);
@@ -125,7 +149,13 @@ const item = (name: string, size: number, locked = false): Item => ({ id: ids++,
  * reached, from 0 to 1, `before` where the zip waits for one it cannot read.
  * Replace the timer by the progress of a real archiver.
  */
-function createPacking(first: Item[], places: () => number[], before: (index: number) => number, onMove: (done: number, ms: number) => void, onEnd: (state: State) => void) {
+function createPacking(
+  first: Item[],
+  places: () => number[],
+  before: (index: number) => number,
+  onMove: (done: number, ms: number) => void,
+  onEnd: (state: State) => void,
+) {
   const files = signal(first);
   const state = signal<State>("open");
   const done = signal(0);
@@ -216,7 +246,15 @@ const GREEN = "#24473f";
 const RED = "#a63a1e";
 const FOCUS = { outlineWidth: 2, outlineColor: "#1f66d6", outlineOffset: 2 } as const;
 
-const KINDS: Record<string, string> = { pdf: "#a8482f", jpg: "#2f6f9c", png: "#2f6f9c", heic: "#2f6f9c", xlsx: "#2f7a4d", mov: "#6b4fa0", dwg: "#8a6414" };
+const KINDS: Record<string, string> = {
+  pdf: "#a8482f",
+  jpg: "#2f6f9c",
+  png: "#2f6f9c",
+  heic: "#2f6f9c",
+  xlsx: "#2f7a4d",
+  mov: "#6b4fa0",
+  dwg: "#8a6414",
+};
 const kind = (name: string) => (name.includes(".") ? name.split(".").pop()!.toLowerCase() : "file");
 const stem = (name: string) => name.replace(/\.[^.]+$/, "");
 const megabytes = (size: number) => (size < 0.1 ? "under 0.1 MB" : `${size.toFixed(1)} MB`);
@@ -233,11 +271,19 @@ function Action(props: { label: string; onPress: () => void; main?: boolean; dis
       activeStyle={{ scale: 0.97 }}
       focusVisibleStyle={FOCUS}
       style={{
-        height: platform.desktop ? 36 : 44, paddingHorizontal: 16, borderRadius: 9, alignItems: "center", justifyContent: "center",
-        backgroundColor: props.main ? (props.disabled ? "#dde1de" : GREEN) : "#e7ebe8", transitionProperty: "colors, transform", transitionDuration: 150,
+        height: platform.desktop ? 36 : 44,
+        paddingHorizontal: 16,
+        borderRadius: 9,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.main ? (props.disabled ? "#dde1de" : GREEN) : "#e7ebe8",
+        transitionProperty: "colors, transform",
+        transitionDuration: 150,
       }}
     >
-      <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "500", color: props.disabled ? MUTED : props.main ? "#ffffff" : INK }}>{props.label}</Text>
+      <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "500", color: props.disabled ? MUTED : props.main ? "#ffffff" : INK }}>
+        {props.label}
+      </Text>
     </Button>
   );
 }
@@ -250,10 +296,34 @@ const SINK = 56;
 function Sheet(props: { file: Item; x: number; tilt: number; sink: ViewStyle; bad: boolean; onTake?: () => void; more?: number }) {
   const motion = createMotion({ enter: "fadeIn", duration: 180 });
   return (
-    <View style={{ position: "absolute", left: 0, top: 22, translate: [props.x, 0], transitionProperty: "transform", transitionDuration: reduceMotion() ? 0 : 260, transitionTimingFunction: "cubic-bezier(0.2, 0.8, 0.2, 1)" }}>
+    <View
+      style={{
+        position: "absolute",
+        left: 0,
+        top: 22,
+        translate: [props.x, 0],
+        transitionProperty: "transform",
+        transitionDuration: reduceMotion() ? 0 : 260,
+        transitionTimingFunction: "cubic-bezier(0.2, 0.8, 0.2, 1)",
+      }}
+    >
       <View style={motion.style}>
         <View style={props.sink}>
-          <View style={{ opacity: props.file.out && !props.more ? 0 : 1, transitionProperty: "opacity", transitionDuration: 180, width: CARD, height: 140, borderRadius: 7, backgroundColor: "#ffffff", padding: 9, gap: 3, rotate: `${props.tilt}deg`, boxShadow: props.bad ? `0 0 0 2px ${RED}` : "0 0 0 1px #1b24211a, 0 3px 8px -2px #1b242133" }}>
+          <View
+            style={{
+              opacity: props.file.out && !props.more ? 0 : 1,
+              transitionProperty: "opacity",
+              transitionDuration: 180,
+              width: CARD,
+              height: 140,
+              borderRadius: 7,
+              backgroundColor: "#ffffff",
+              padding: 9,
+              gap: 3,
+              rotate: `${props.tilt}deg`,
+              boxShadow: props.bad ? `0 0 0 2px ${RED}` : "0 0 0 1px #1b24211a, 0 3px 8px -2px #1b242133",
+            }}
+          >
             <If
               when={!props.more}
               else={
@@ -264,9 +334,26 @@ function Sheet(props: { file: Item; x: number; tilt: number; sink: ViewStyle; ba
               }
             >
               <View style={{ height: 18, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={{ fontSize: 11, lineHeight: 14, fontWeight: "700", color: KINDS[kind(props.file.name)] ?? MUTED, numberOfLines: 1 }}>{kind(props.file.name).toUpperCase()}</Text>
+                <Text
+                  style={{
+                    fontSize: 11,
+                    lineHeight: 14,
+                    fontWeight: "700",
+                    color: KINDS[kind(props.file.name)] ?? MUTED,
+                    numberOfLines: 1,
+                  }}
+                >
+                  {kind(props.file.name).toUpperCase()}
+                </Text>
                 <If when={props.onTake}>
-                  <Button onPress={() => props.onTake?.()} accessibilityLabel={`Take out ${props.file.name}`} hitSlop={platform.desktop ? 4 : 10} hoverStyle={{ backgroundColor: "#e7ebe8" }} focusVisibleStyle={FOCUS} style={{ width: 18, height: 18, borderRadius: 9, alignItems: "center", justifyContent: "center" }}>
+                  <Button
+                    onPress={() => props.onTake?.()}
+                    accessibilityLabel={`Take out ${props.file.name}`}
+                    hitSlop={platform.desktop ? 4 : 10}
+                    hoverStyle={{ backgroundColor: "#e7ebe8" }}
+                    focusVisibleStyle={FOCUS}
+                    style={{ width: 18, height: 18, borderRadius: 9, alignItems: "center", justifyContent: "center" }}
+                  >
                     <Text style={{ fontSize: 14, lineHeight: 16, color: MUTED }}>×</Text>
                   </Button>
                 </If>
@@ -307,7 +394,9 @@ function Pouch(props: { files: Item[]; width: number; name: string; onName: (nam
     (state) => {
       lean(0);
       const stuck = packing.stuckOn();
-      announce(state === "zipped" ? `${props.name}.zip is ready` : state === "stuck" ? `${stuck?.name} cannot be read` : "The pouch is open");
+      announce(
+        state === "zipped" ? `${props.name}.zip is ready` : state === "stuck" ? `${stuck?.name} cannot be read` : "The pouch is open",
+      );
     },
   );
   const { files, state, done } = packing;
@@ -361,8 +450,18 @@ function Pouch(props: { files: Item[]; width: number; name: string; onName: (nam
         const left = all.length - packed.length;
         return `${counted(packed.length)}, ${megabytes(total(packed))} packed into ${megabytes(total(packed) * 0.64)}${left ? `. ${left} left out` : ""}`;
       }
-      case "held": return done() >= packing.limit() && packing.stuckOn() ? `${packing.stuckOn()!.name} can't be read` : done() > 0.5 ? "Let go to zip" : "Let go to open";
-      default: return packing.removed() ? `${packing.removed()!.item.name} taken out` : all.length ? `${counted(all.length)}, ${megabytes(total(all))}` : "Drop files on the pouch, or add them";
+      case "held":
+        return done() >= packing.limit() && packing.stuckOn()
+          ? `${packing.stuckOn()!.name} can't be read`
+          : done() > 0.5
+            ? "Let go to zip"
+            : "Let go to open";
+      default:
+        return packing.removed()
+          ? `${packing.removed()!.item.name} taken out`
+          : all.length
+            ? `${counted(all.length)}, ${megabytes(total(all))}`
+            : "Drop files on the pouch, or add them";
     }
   };
   /** One button, whatever it does now, so it keeps the keyboard focus. */
@@ -402,9 +501,19 @@ function Pouch(props: { files: Item[]; width: number; name: string; onName: (nam
           over.set(false);
           add(e.files ?? []);
         }}
-        style={{ height: HEIGHT, borderRadius: 24, backgroundColor: over() ? "#dce5e0" : "#dce5e000", transitionProperty: "colors", transitionDuration: 150 }}
+        style={{
+          height: HEIGHT,
+          borderRadius: 24,
+          backgroundColor: over() ? "#dce5e0" : "#dce5e000",
+          transitionProperty: "colors",
+          transitionDuration: 150,
+        }}
       >
-        <Shader source={POUCH} uniforms={{ pulled, swing, front: 0, full: 0 }} style={{ position: "absolute", left: 0, top: 0, width: props.width, height: HEIGHT }} />
+        <Shader
+          source={POUCH}
+          uniforms={{ pulled, swing, front: 0, full: 0 }}
+          style={{ position: "absolute", left: 0, top: 0, width: props.width, height: HEIGHT }}
+        />
         <Each of={files().slice(0, count())} key={(file) => file.id}>
           {(file, i) => (
             <Sheet
@@ -419,13 +528,34 @@ function Pouch(props: { files: Item[]; width: number; name: string; onName: (nam
           )}
         </Each>
         <View style={{ position: "absolute", left: 0, top: 0, pointerEvents: "none" }}>
-          <Shader source={POUCH} uniforms={{ pulled, swing, front: 1, full: pulled.interpolate({ inputRange: [0, travel()], outputRange: [0, 1] }) }} style={{ width: props.width, height: HEIGHT }} />
+          <Shader
+            source={POUCH}
+            uniforms={{ pulled, swing, front: 1, full: pulled.interpolate({ inputRange: [0, travel()], outputRange: [0, 1] }) }}
+            style={{ width: props.width, height: HEIGHT }}
+          />
         </View>
 
-        <View style={{ position: "absolute", left: 28, bottom: 42, width: Math.min(270, props.width - 56), paddingHorizontal: 14, paddingVertical: 9, borderRadius: 5, backgroundColor: "#f6f4ec" }}>
+        <View
+          style={{
+            position: "absolute",
+            left: 28,
+            bottom: 42,
+            width: Math.min(270, props.width - 56),
+            paddingHorizontal: 14,
+            paddingVertical: 9,
+            borderRadius: 5,
+            backgroundColor: "#f6f4ec",
+          }}
+        >
           <Text style={{ fontSize: 11, lineHeight: 14, color: MUTED }}>Archive name</Text>
           <View style={{ flexDirection: "row", alignItems: "center" }}>
-            <Input accessibilityLabel="Archive name" value={props.name} onChange={({ value }) => props.onName(value)} maxLength={60} style={{ flex: 1, height: 26, fontSize: 16, fontWeight: "600", color: INK }} />
+            <Input
+              accessibilityLabel="Archive name"
+              value={props.name}
+              onChange={({ value }) => props.onName(value)}
+              maxLength={60}
+              style={{ flex: 1, height: 26, fontSize: 16, fontWeight: "600", color: INK }}
+            />
             <Text style={{ fontSize: 16, lineHeight: 22, color: MUTED }}>.zip</Text>
           </View>
         </View>
@@ -448,7 +578,15 @@ function Pouch(props: { files: Item[]; width: number; name: string; onName: (nam
             drag(e.translation.x);
             release(e.velocity.x);
           }}
-          style={{ position: "absolute", left: MARGIN - 24, top: LIP - 18, width: 48, height: 78, cursor: state() === "held" ? "grabbing" : "grab", translate: [pulled.interpolate({ inputRange: [0, travel()], outputRange: [0, travel()] }), 0] }}
+          style={{
+            position: "absolute",
+            left: MARGIN - 24,
+            top: LIP - 18,
+            width: 48,
+            height: 78,
+            cursor: state() === "held" ? "grabbing" : "grab",
+            translate: [pulled.interpolate({ inputRange: [0, travel()], outputRange: [0, travel()] }), 0],
+          }}
         />
       </View>
 
@@ -486,7 +624,9 @@ function App() {
       <View style={{ minHeight: windowSize().height, alignItems: "center", justifyContent: "center", paddingVertical: 28 }}>
         <View style={{ width: width(), gap: 22 }}>
           <View style={{ gap: 3 }}>
-            <Text role="header" accessibilityLevel={1} style={{ fontSize: 24, lineHeight: 30, fontWeight: "600", color: INK }}>Drawings for Alder Studio</Text>
+            <Text role="header" accessibilityLevel={1} style={{ fontSize: 24, lineHeight: 30, fontWeight: "600", color: INK }}>
+              Drawings for Alder Studio
+            </Text>
             <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>Zip the files to send them as one.</Text>
           </View>
           <Pouch files={FILES} width={width()} name={name()} onName={(next) => name.set(next)} />

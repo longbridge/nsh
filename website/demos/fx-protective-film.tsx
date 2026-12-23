@@ -57,7 +57,10 @@ fn shade(uv: vec2f) -> vec4f {
   let soft = 0.5 * ${WIDTH}.0 / (nsh.size.x * nsh.scale) + 0.15;
   let k = p - vec2f(48.0, 96.0);
   var metal = mix(vec3f(0.93, 0.86, 0.74), vec3f(0.80, 0.70, 0.56), clamp(0.5 + (k.x + k.y) / 60.0, 0.0, 1.0));
-  let lines = min(min(abs(abs(k.x) - 7.5), abs(abs(k.y) - 5.0) + 100.0 * step(abs(k.x), 7.5)), abs(length(max(abs(k) - vec2f(1.5, 2.5), vec2f(0.0))) - 100.0));
+  let lines = min(
+    min(abs(abs(k.x) - 7.5), abs(abs(k.y) - 5.0) + 100.0 * step(abs(k.x), 7.5)),
+    abs(length(max(abs(k) - vec2f(1.5, 2.5), vec2f(0.0))) - 100.0),
+  );
   metal *= 1.0 - 0.28 * smoothstep(0.9, 0.3, lines);
   c = mix(c, metal, 1.0 - smoothstep(-soft, soft, chip));
 
@@ -352,17 +355,55 @@ function App() {
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: "#ecebe8", overflow: "hidden" }}>
       <View style={{ height: u(84), alignItems: "center", gap: u(6) }}>
         <Text style={{ fontSize: u(22), fontWeight: "600", color: "#211d1b" }}>{active() ? "Ready to use" : "Your new card is here"}</Text>
-        <Text style={{ fontSize: u(15), color: "#665f5a" }}>{active() ? "You can pay with it now" : "Peel off the film to activate it"}</Text>
+        <Text style={{ fontSize: u(15), color: "#665f5a" }}>
+          {active() ? "You can pay with it now" : "Peel off the film to activate it"}
+        </Text>
       </View>
 
-      <View onPress={() => !active() && nudge()} accessible={false} focusable={false} style={{ width: u(WIDTH), height: u(HEIGHT), borderRadius: u(20), boxShadow: "0 1px 2px rgba(60,24,14,0.18), 0 14px 30px rgba(60,24,14,0.16)" }}>
+      <View
+        onPress={() => !active() && nudge()}
+        accessible={false}
+        focusable={false}
+        style={{
+          width: u(WIDTH),
+          height: u(HEIGHT),
+          borderRadius: u(20),
+          boxShadow: "0 1px 2px rgba(60,24,14,0.18), 0 14px 30px rgba(60,24,14,0.16)",
+        }}
+      >
         <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, borderRadius: u(20), overflow: "hidden" }}>
           <Shader source={FACE} uniforms={{ gleam }} style={{ flex: 1 }} />
         </View>
         <Text style={{ position: "absolute", left: u(26), top: u(22), fontSize: u(21), fontWeight: "700", color: ink }}>{CARD.brand}</Text>
-        <Text style={{ position: "absolute", left: u(26), top: u(134), fontSize: u(18), fontWeight: "500", color: ink, fontVariant: ["tabular-nums"] }}>{CARD.number}</Text>
-        <Text style={{ position: "absolute", left: u(26), bottom: u(22), fontSize: u(14), fontWeight: "500", color: ink }}>{CARD.holder}</Text>
-        <Text style={{ position: "absolute", left: u(150), bottom: u(22), fontSize: u(14), fontWeight: "500", color: ink, fontVariant: ["tabular-nums"] }}>{CARD.valid}</Text>
+        <Text
+          style={{
+            position: "absolute",
+            left: u(26),
+            top: u(134),
+            fontSize: u(18),
+            fontWeight: "500",
+            color: ink,
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {CARD.number}
+        </Text>
+        <Text style={{ position: "absolute", left: u(26), bottom: u(22), fontSize: u(14), fontWeight: "500", color: ink }}>
+          {CARD.holder}
+        </Text>
+        <Text
+          style={{
+            position: "absolute",
+            left: u(150),
+            bottom: u(22),
+            fontSize: u(14),
+            fontWeight: "500",
+            color: ink,
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {CARD.valid}
+        </Text>
       </View>
 
       <View style={{ height: u(84), justifyContent: "flex-end" }}>

@@ -219,7 +219,8 @@ fn shade(uv: vec2f) -> vec4f {
   // In front of the roots: soil, dark as far down as it is wet, and the stones under it.
   let inside = glass + 3.6;
   let front = level + 4.0 - uniforms.water * (level + 4.0 - bed_top);
-  let creep = (noise(vec2f(p.x * 0.085, uniforms.kind * 7.0)) - 0.5) * 8.0 * smoothstep(0.0, 0.15, uniforms.water) * smoothstep(1.0, 0.85, uniforms.water);
+  let creep = (noise(vec2f(p.x * 0.085, uniforms.kind * 7.0)) - 0.5) * 8.0 * smoothstep(0.0, 0.15, uniforms.water)
+    * smoothstep(1.0, 0.85, uniforms.water);
   let wet = smoothstep(-2.2, 2.2, p.y - front + creep);
   let crumb = noise(p * 0.55) * 0.6 + noise(p * 1.3) * 0.4;
   var soil = mix(vec3f(0.690, 0.555, 0.425), vec3f(0.300, 0.215, 0.165), wet);
@@ -386,7 +387,16 @@ type Plant = ReturnType<typeof createPlant>;
 
 function Label(props: { plant: Plant }) {
   const p = props.plant;
-  const top = () => (p.stage() === "enough" ? "Enough, let go" : p.stage() === "over" ? "Too much" : p.left() < 0 ? `${-p.left()} days late` : p.left() === 0 ? "Water today" : date(p.left()));
+  const top = () =>
+    p.stage() === "enough"
+      ? "Enough, let go"
+      : p.stage() === "over"
+        ? "Too much"
+        : p.left() < 0
+          ? `${-p.left()} days late`
+          : p.left() === 0
+            ? "Water today"
+            : date(p.left());
   const under = () => {
     if (p.hint()) return p.left() >= p.days ? "It has enough" : "Hold to water";
     if (p.stage() === "enough") return "The stones stay dry";
@@ -429,7 +439,12 @@ function Potted(props: { plant: Plant; index: number; width: number; height: num
         style={{ width: props.width, paddingTop: 12, userSelect: "none" }}
       >
         <Label plant={p} />
-        <Shader source={PLANT} paused uniforms={{ kind: props.index, water: p.water, perk: p.perk }} style={{ width: props.width, height: props.height }} />
+        <Shader
+          source={PLANT}
+          paused
+          uniforms={{ kind: props.index, water: p.water, perk: p.perk }}
+          style={{ width: props.width, height: props.height }}
+        />
       </Button>
     </View>
   );
@@ -451,12 +466,27 @@ function App() {
   const across = () => (wide() ? 4 : 2);
   const tall = () => (wide() ? Math.min(400, (width() / 4) * 1.46) : (width() / 2) * 1.42);
   const thirsty = () => plants.filter((p) => p.kept() <= 0).length;
-  const title = () => (thirsty() ? `${thirsty()} to water today` : `Nothing to water until ${date(Math.min(...plants.map((p) => p.kept())))}`);
+  const title = () =>
+    thirsty() ? `${thirsty()} to water today` : `Nothing to water until ${date(Math.min(...plants.map((p) => p.kept())))}`;
   return (
-    <Scroll style={{ flex: 1, backgroundColor: ui.wall }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingVertical: 20 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: ui.wall }}
+      contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingVertical: 20 }}
+    >
       <View style={{ width: width() }}>
-        <View style={{ height: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 12, marginBottom: 8 }}>
-          <Text role="header" style={{ fontSize: 20, lineHeight: 28, fontWeight: "600", color: ui.text }}>{title()}</Text>
+        <View
+          style={{
+            height: 44,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 12,
+            marginBottom: 8,
+          }}
+        >
+          <Text role="header" style={{ fontSize: 20, lineHeight: 28, fontWeight: "600", color: ui.text }}>
+            {title()}
+          </Text>
           <If when={last()}>
             <Button
               accessibilityLabel={`Undo watering ${last()?.plant.name}`}

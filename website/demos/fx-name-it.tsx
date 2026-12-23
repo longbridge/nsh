@@ -10,7 +10,20 @@
 //
 // What to take: `Fitted` sets a name as large as its place allows. METAL and PRINTED turn any text into a material, and
 // `createNaming` keeps the names.
-import { announce, cleanup, createAnimatedValue, mount, reduceMotion, Scroll, Shader, ShaderEffect, signal, Text, View, windowSize } from "nsh";
+import {
+  announce,
+  cleanup,
+  createAnimatedValue,
+  mount,
+  reduceMotion,
+  Scroll,
+  Shader,
+  ShaderEffect,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import type { AnimatedValue, InputRef, JSX } from "nsh";
 import { Button, Input, Tab, Tabs } from "nsh/base";
 
@@ -103,7 +116,10 @@ function Fitted(props: { change: Change; upper?: boolean; face: Face; width: num
   return (
     <View style={{ width: props.width, height: props.height, alignItems: "center", justifyContent: "center" }}>
       {/* Set once at a known size, out of sight: its width tells how large the visible letters may be. */}
-      <View accessibilityElementsHidden style={{ position: "absolute", left: 0, top: 0, width: 4000, alignItems: "flex-start", opacity: 0, pointerEvents: "none" }}>
+      <View
+        accessibilityElementsHidden
+        style={{ position: "absolute", left: 0, top: 0, width: 4000, alignItems: "flex-start", opacity: 0, pointerEvents: "none" }}
+      >
         <View onLayout={(e) => probe.set(e.bounds.size.width)}>
           <Each of={lines()} key={(_, i) => i}>{(line) => <Text style={type(PROBE)}>{shown(line().text)}</Text>}</Each>
         </View>
@@ -111,7 +127,9 @@ function Fitted(props: { change: Change; upper?: boolean; face: Face; width: num
       <Each of={lines()} key={(_, i) => i}>
         {(line) => (
           <Text style={{ ...type(size() || 1), opacity: size() ? 1 : 0, numberOfLines: 1, marginHorizontal: -12 }}>
-            <Each of={runs(line().text, line().start, props.change)} key={(_, i) => i}>{(run) => <Text style={{ color: mark(run().fresh) }}>{shown(run().text)}</Text>}</Each>
+            <Each of={runs(line().text, line().start, props.change)} key={(_, i) => i}>
+              {(run) => <Text style={{ color: mark(run().fresh) }}>{shown(run().text)}</Text>}
+            </Each>
           </Text>
         )}
       </Each>
@@ -369,7 +387,11 @@ const settling = (s: Showing) => ({ settle: s.settle, several: s.change().to - s
 /** One place: its picture, and the name on it. Read as one image. */
 function Place(props: { what: string; showing: Showing; source: string; width: number; height: number; children: JSX.Element }) {
   return (
-    <View role="image" accessibilityLabel={`${props.what}: ${props.showing.change().text || "no name yet"}`} style={{ width: props.width, height: props.height, borderRadius: 14, overflow: "hidden" }}>
+    <View
+      role="image"
+      accessibilityLabel={`${props.what}: ${props.showing.change().text || "no name yet"}`}
+      style={{ width: props.width, height: props.height, borderRadius: 14, overflow: "hidden" }}
+    >
       <Shader source={props.source} paused style={{ width: "100%", height: "100%" }}>
         {props.children}
       </Shader>
@@ -381,8 +403,27 @@ function Shop(props: { showing: Showing; width: number; height: number }) {
   const u = () => props.height / 100;
   return (
     <Place what="Shop sign" showing={props.showing} source={SHOP} width={props.width} height={props.height}>
-      <ShaderEffect source={METAL} uniforms={settling(props.showing)} style={{ position: "absolute", left: 4 * u(), top: 6 * u(), width: props.width - 8 * u(), height: 32 * u(), alignItems: "center", justifyContent: "center" }}>
-        <Fitted change={props.showing.change()} face={props.showing.face()} width={props.width - 24 * u()} height={24 * u()} lines={2} largest={19 * u()} />
+      <ShaderEffect
+        source={METAL}
+        uniforms={settling(props.showing)}
+        style={{
+          position: "absolute",
+          left: 4 * u(),
+          top: 6 * u(),
+          width: props.width - 8 * u(),
+          height: 32 * u(),
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Fitted
+          change={props.showing.change()}
+          face={props.showing.face()}
+          width={props.width - 24 * u()}
+          height={24 * u()}
+          lines={2}
+          largest={19 * u()}
+        />
       </ShaderEffect>
     </Place>
   );
@@ -393,8 +434,27 @@ function Bag(props: { showing: Showing; width: number; height: number }) {
   const top = () => props.height * 0.91 - w() * 1.22;
   return (
     <Place what="Paper bag" showing={props.showing} source={BAG} width={props.width} height={props.height}>
-      <ShaderEffect source={PRINTED} uniforms={{ ink: "#231b17", dry: 0, ...settling(props.showing) }} style={{ position: "absolute", left: props.width / 2 - w() / 2, top: top() + w() * 0.36, width: w() * 0.87, height: w() * 0.7, alignItems: "center", justifyContent: "center" }}>
-        <Fitted change={props.showing.change()} face={props.showing.face()} width={w() * 0.7} height={w() * 0.6} lines={4} largest={w() * 0.2} />
+      <ShaderEffect
+        source={PRINTED}
+        uniforms={{ ink: "#231b17", dry: 0, ...settling(props.showing) }}
+        style={{
+          position: "absolute",
+          left: props.width / 2 - w() / 2,
+          top: top() + w() * 0.36,
+          width: w() * 0.87,
+          height: w() * 0.7,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Fitted
+          change={props.showing.change()}
+          face={props.showing.face()}
+          width={w() * 0.7}
+          height={w() * 0.6}
+          lines={4}
+          largest={w() * 0.2}
+        />
       </ShaderEffect>
     </Place>
   );
@@ -407,10 +467,36 @@ function Tag(props: { showing: Showing; width: number; height: number }) {
       <ShaderEffect
         source={PRINTED}
         uniforms={{ ink: "#9c2f24", dry: 1, ...settling(props.showing) }}
-        style={{ position: "absolute", left: props.width / 2 - w() * 0.46, top: props.height * 0.555 - w() * 0.33, width: w() * 0.92, height: w() * 0.92, alignItems: "center", justifyContent: "center" }}
+        style={{
+          position: "absolute",
+          left: props.width / 2 - w() * 0.46,
+          top: props.height * 0.555 - w() * 0.33,
+          width: w() * 0.92,
+          height: w() * 0.92,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
       >
-        <View style={{ width: w() * 0.82, height: w() * 0.66, alignItems: "center", justifyContent: "center", borderRadius: w() * 0.06, borderWidth: Math.max(1.5, w() * 0.014), borderColor: "#000000" }}>
-          <Fitted upper change={props.showing.change()} face={props.showing.face()} width={w() * 0.72} height={w() * 0.56} lines={4} largest={w() * 0.17} />
+        <View
+          style={{
+            width: w() * 0.82,
+            height: w() * 0.66,
+            alignItems: "center",
+            justifyContent: "center",
+            borderRadius: w() * 0.06,
+            borderWidth: Math.max(1.5, w() * 0.014),
+            borderColor: "#000000",
+          }}
+        >
+          <Fitted
+            upper
+            change={props.showing.change()}
+            face={props.showing.face()}
+            width={w() * 0.72}
+            height={w() * 0.56}
+            lines={4}
+            largest={w() * 0.17}
+          />
         </View>
       </ShaderEffect>
     </Place>
@@ -443,7 +529,9 @@ function createNaming() {
     const settled = () => change.set({ ...change(), from: 0, to: 0 });
     if (reduceMotion()) return settled();
     settle.set(0);
-    void settle.timing(1, { duration: change().to - change().from > 1 ? 480 : 300, easing: "linear" }).then(({ finished }) => finished && settled());
+    void settle
+      .timing(1, { duration: change().to - change().from > 1 ? 480 : 300, easing: "linear" })
+      .then(({ finished }) => finished && settled());
   };
   return {
     name, change, settle, face, kept, check, clean,
@@ -494,7 +582,21 @@ function Field(props: { naming: Naming }) {
           placeholder="Name it"
           accessibilityLabel="Name"
           class="focus:border-[#f1f2f4]"
-          style={{ flex: 1, height: 52, borderRadius: 14, paddingHorizontal: 16, fontSize: 20, fontWeight: "600", color: ui.text, backgroundColor: ui.surface, borderWidth: 1.5, borderColor: "transparent", placeholderColor: ui.mid, caretColor: ui.text, outlineStyle: "none" }}
+          style={{
+            flex: 1,
+            height: 52,
+            borderRadius: 14,
+            paddingHorizontal: 16,
+            fontSize: 20,
+            fontWeight: "600",
+            color: ui.text,
+            backgroundColor: ui.surface,
+            borderWidth: 1.5,
+            borderColor: "transparent",
+            placeholderColor: ui.mid,
+            caretColor: ui.text,
+            outlineStyle: "none",
+          }}
         />
         <Button
           disabled={!n.clean() || isKept()}
@@ -504,12 +606,20 @@ function Field(props: { naming: Naming }) {
           }}
           class={`h-13 w-22 items-center justify-center rounded-[14px] bg-[#f1f2f4] transition duration-150 hover:bg-white active:scale-[0.97] disabled:bg-[#262a35] ${FOCUS}`}
         >
-          <Text style={{ fontSize: 16, fontWeight: "600", color: !n.clean() || isKept() ? ui.mid : "#14161c" }}>{isKept() ? "Kept" : "Keep"}</Text>
+          <Text style={{ fontSize: 16, fontWeight: "600", color: !n.clean() || isKept() ? ui.mid : "#14161c" }}>
+            {isKept() ? "Kept" : "Keep"}
+          </Text>
         </Button>
       </View>
       <View accessibilityLiveRegion="polite" style={{ height: 24, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 17 }}>
         <Text style={{ fontSize: 14, lineHeight: 20, color: n.check() === "taken" ? ui.note : ui.mid }}>
-          {n.check() === "taken" ? "Someone has this name already." : n.check() === "free" ? "Not taken." : n.check() === "checking" ? "Looking it up" : "Type a name to see it in place."}
+          {n.check() === "taken"
+            ? "Someone has this name already."
+            : n.check() === "free"
+              ? "Not taken."
+              : n.check() === "checking"
+                ? "Looking it up"
+                : "Type a name to see it in place."}
         </Text>
         <If when={n.check() === "taken" && n.clean().length < LONGEST - 6}>
           <Button onPress={() => n.write(`${n.clean()} House`)} hitSlop={10} class={`rounded-md ${FOCUS}`}>
@@ -530,11 +640,32 @@ function Kept(props: { naming: Naming }) {
         {(name) => {
           const on = () => n.clean() === name();
           return (
-            <View style={{ maxWidth: "100%", height: 44, flexDirection: "row", alignItems: "center", borderRadius: 22, borderWidth: 1.5, borderColor: on() ? ui.text : "transparent", backgroundColor: ui.surface }}>
-              <Button accessibilityState={{ pressed: on() }} onPress={() => n.write(name())} class={`h-10 shrink justify-center rounded-full pl-4 pr-1 transition duration-150 active:scale-[0.97] ${FOCUS}`}>
-                <Text style={{ fontFamily: n.face().family, fontSize: 15, fontWeight: "600", numberOfLines: 1, color: ui.text }}>{name()}</Text>
+            <View
+              style={{
+                maxWidth: "100%",
+                height: 44,
+                flexDirection: "row",
+                alignItems: "center",
+                borderRadius: 22,
+                borderWidth: 1.5,
+                borderColor: on() ? ui.text : "transparent",
+                backgroundColor: ui.surface,
+              }}
+            >
+              <Button
+                accessibilityState={{ pressed: on() }}
+                onPress={() => n.write(name())}
+                class={`h-10 shrink justify-center rounded-full pl-4 pr-1 transition duration-150 active:scale-[0.97] ${FOCUS}`}
+              >
+                <Text style={{ fontFamily: n.face().family, fontSize: 15, fontWeight: "600", numberOfLines: 1, color: ui.text }}>
+                  {name()}
+                </Text>
               </Button>
-              <Button accessibilityLabel={`Remove ${name()}`} onPress={() => n.drop(name())} class={`size-10 items-center justify-center rounded-full transition duration-150 hover:bg-white/8 active:scale-[0.97] ${FOCUS}`}>
+              <Button
+                accessibilityLabel={`Remove ${name()}`}
+                onPress={() => n.drop(name())}
+                class={`size-10 items-center justify-center rounded-full transition duration-150 hover:bg-white/8 active:scale-[0.97] ${FOCUS}`}
+              >
                 <Text style={{ fontSize: 18, lineHeight: 20, color: ui.mid }}>×</Text>
               </Button>
             </View>
@@ -555,24 +686,48 @@ function App() {
   const tall = () => (wide() ? 400 : 232);
   const half = () => (wide() ? 250 : (width() - 12) / 2);
   return (
-    <Scroll style={{ flex: 1, backgroundColor: ui.page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: wide() ? "center" : "flex-start", paddingVertical: 16 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: ui.page }}
+      contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: wide() ? "center" : "flex-start", paddingVertical: 16 }}
+    >
       <View style={{ width: width(), gap: wide() ? 16 : 10 }}>
         <View style={{ flexDirection: wide() ? "row" : "column", gap: wide() ? 24 : 8 }}>
           <View style={wide() ? { flex: 1 } : {}}>
             <Field naming={naming} />
           </View>
-          <Tabs accessibilityLabel="Typeface" class="h-13 flex-row self-start rounded-[14px] bg-[#171a21] p-1" indicatorClass="inset-y-1 rounded-[10px] bg-[#262a35]">
+          <Tabs
+            accessibilityLabel="Typeface"
+            class="h-13 flex-row self-start rounded-[14px] bg-[#171a21] p-1"
+            indicatorClass="inset-y-1 rounded-[10px] bg-[#262a35]"
+          >
             <Each of={FACES}>
               {(face) => (
-                <Tab selected={naming.face().id === face().id} onPress={() => naming.dress(face())} class={`h-11 justify-center rounded-[10px] px-4 ${FOCUS}`}>
-                  <Text style={{ fontFamily: face().family, fontSize: 15, fontWeight: "600", color: naming.face().id === face().id ? ui.text : ui.mid }}>{face().label}</Text>
+                <Tab
+                  selected={naming.face().id === face().id}
+                  onPress={() => naming.dress(face())}
+                  class={`h-11 justify-center rounded-[10px] px-4 ${FOCUS}`}
+                >
+                  <Text
+                    style={{
+                      fontFamily: face().family,
+                      fontSize: 15,
+                      fontWeight: "600",
+                      color: naming.face().id === face().id ? ui.text : ui.mid,
+                    }}
+                  >
+                    {face().label}
+                  </Text>
                 </Tab>
               )}
             </Each>
           </Tabs>
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-          <Shop showing={showing} width={wide() ? width() - 2 * half() - 24 : width()} height={wide() ? tall() : Math.round(width() * 0.58)} />
+          <Shop
+            showing={showing}
+            width={wide() ? width() - 2 * half() - 24 : width()}
+            height={wide() ? tall() : Math.round(width() * 0.58)}
+          />
           <Bag showing={showing} width={half()} height={tall()} />
           <Tag showing={showing} width={half()} height={tall()} />
         </View>

@@ -160,7 +160,11 @@ const FOLD: LayoutAnimationConfig = {
 };
 
 const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: TOMATO, outlineOffset: -3 };
-const QUICK: ViewStyle = { transitionProperty: "colors, opacity, transform", transitionDuration: 130, transitionTimingFunction: "ease-out" };
+const QUICK: ViewStyle = {
+  transitionProperty: "colors, opacity, transform",
+  transitionDuration: 130,
+  transitionTimingFunction: "ease-out",
+};
 const FLOAT: ViewStyle = { backgroundColor: "#ffffff", boxShadow: "0 0 0 1px rgba(70,45,25,0.06), 0 6px 20px rgba(70,45,25,0.14)" };
 const TITLE: TextStyle = { fontSize: 16, lineHeight: 22, fontWeight: "500", letterSpacing: -0.1, color: INK, numberOfLines: 1 };
 const NOTE: TextStyle = { fontSize: 13.5, lineHeight: 19, color: GRAY, numberOfLines: 1 };
@@ -214,10 +218,25 @@ function RecipeRow(props: { recipe: Recipe; kitchen: Kitchen; words: string; day
       </View>
       <View accessible style={{ flex: 1, paddingVertical: 9 }}>
         <Found text={props.recipe.name} words={props.words} style={TITLE} />
-        <Found text={props.day ? `${props.day} · ${props.recipe.minutes} min` : `${props.recipe.minutes} min · ${props.recipe.with}`} words={props.words} style={NOTE} />
+        <Found
+          text={props.day ? `${props.day} · ${props.recipe.minutes} min` : `${props.recipe.minutes} min · ${props.recipe.with}`}
+          words={props.words}
+          style={NOTE}
+        />
       </View>
-      <Toggle accessibilityLabel={`Favourite ${props.recipe.name}`} pressed={props.kitchen.likes(props.recipe.name)} onChange={() => props.kitchen.like(props.recipe.name)} style={{ width: 44, height: 44, marginRight: -11, borderRadius: 22, alignItems: "center", justifyContent: "center", ...QUICK }} activeStyle={{ scale: 0.92 }} focusVisibleStyle={FOCUS}>
-        <Icon name={props.kitchen.likes(props.recipe.name) ? "liked" : "heart"} size={22} color={props.kitchen.likes(props.recipe.name) ? TOMATO : GRAY} />
+      <Toggle
+        accessibilityLabel={`Favourite ${props.recipe.name}`}
+        pressed={props.kitchen.likes(props.recipe.name)}
+        onChange={() => props.kitchen.like(props.recipe.name)}
+        style={{ width: 44, height: 44, marginRight: -11, borderRadius: 22, alignItems: "center", justifyContent: "center", ...QUICK }}
+        activeStyle={{ scale: 0.92 }}
+        focusVisibleStyle={FOCUS}
+      >
+        <Icon
+          name={props.kitchen.likes(props.recipe.name) ? "liked" : "heart"}
+          size={22}
+          color={props.kitchen.likes(props.recipe.name) ? TOMATO : GRAY}
+        />
       </Toggle>
     </View>
   );
@@ -226,11 +245,34 @@ function RecipeRow(props: { recipe: Recipe; kitchen: Kitchen; words: string; day
 function ShoppingRow(props: { name: string; kitchen: Kitchen; words: string }) {
   const got = () => props.kitchen.list().find((item) => item.name === props.name)?.got ?? false;
   return (
-    <Checkbox checked={got()} onChange={() => props.kitchen.tick(props.name)} style={{ ...ROW, borderRadius: 4 }} activeStyle={{ opacity: 0.6 }} focusVisibleStyle={FOCUS}>
-      <View style={{ width: 24, height: 24, marginHorizontal: 8, borderRadius: 12, borderWidth: 1.5, alignItems: "center", justifyContent: "center", borderColor: got() ? TOMATO : "#b9aea3", backgroundColor: got() ? TOMATO : "#ffffff00", ...QUICK }}>
+    <Checkbox
+      checked={got()}
+      onChange={() => props.kitchen.tick(props.name)}
+      style={{ ...ROW, borderRadius: 4 }}
+      activeStyle={{ opacity: 0.6 }}
+      focusVisibleStyle={FOCUS}
+    >
+      <View
+        style={{
+          width: 24,
+          height: 24,
+          marginHorizontal: 8,
+          borderRadius: 12,
+          borderWidth: 1.5,
+          alignItems: "center",
+          justifyContent: "center",
+          borderColor: got() ? TOMATO : "#b9aea3",
+          backgroundColor: got() ? TOMATO : "#ffffff00",
+          ...QUICK,
+        }}
+      >
         <Icon name="check" size={16} color={got() ? "#ffffff" : "#ffffff00"} />
       </View>
-      <Found text={props.name} words={props.words} style={{ ...TITLE, color: got() ? GRAY : INK, textDecorationLine: got() ? "line-through" : "none" }} />
+      <Found
+        text={props.name}
+        words={props.words}
+        style={{ ...TITLE, color: got() ? GRAY : INK, textDecorationLine: got() ? "line-through" : "none" }}
+      />
     </Checkbox>
   );
 }
@@ -243,7 +285,22 @@ function PantryRow(props: { name: string; left: string; kitchen: Kitchen; words:
         <Found text={props.name} words={props.words} style={TITLE} />
         <Text style={NOTE}>{props.left}</Text>
       </View>
-      <Button accessibilityLabel={listed() ? `${props.name} is on the list` : `Add ${props.name} to the list`} disabled={listed()} onPress={() => props.kitchen.add(props.name)} style={{ height: 34, paddingHorizontal: 13, borderRadius: 17, justifyContent: "center", backgroundColor: listed() ? "#faebe400" : PEACH, ...QUICK }} hitSlop={5} activeStyle={{ scale: 0.95 }} focusVisibleStyle={FOCUS}>
+      <Button
+        accessibilityLabel={listed() ? `${props.name} is on the list` : `Add ${props.name} to the list`}
+        disabled={listed()}
+        onPress={() => props.kitchen.add(props.name)}
+        style={{
+          height: 34,
+          paddingHorizontal: 13,
+          borderRadius: 17,
+          justifyContent: "center",
+          backgroundColor: listed() ? "#faebe400" : PEACH,
+          ...QUICK,
+        }}
+        hitSlop={5}
+        activeStyle={{ scale: 0.95 }}
+        focusVisibleStyle={FOCUS}
+      >
         <Text style={{ fontSize: 14, fontWeight: "500", color: listed() ? GRAY : TOMATO }}>{listed() ? "On the list" : "Buy more"}</Text>
       </Button>
     </View>
@@ -255,11 +312,26 @@ function PantryRow(props: { name: string; left: string; kitchen: Kitchen; words:
 
 function Page(props: { title: string; note: string; shown: boolean; children: JSX.Element }) {
   return (
-    <View accessibilityElementsHidden={!props.shown} style={{ display: props.shown ? "flex" : "none", position: "absolute", left: 0, right: 0, top: 0, bottom: 0 }}>
-      <Scroll style={{ flex: 1 }} scrollbar={false} contentStyle={{ alignItems: "center", paddingHorizontal: 20, paddingTop: safeArea().top + 28, paddingBottom: safeArea().bottom + BAR + 56 }}>
+    <View
+      accessibilityElementsHidden={!props.shown}
+      style={{ display: props.shown ? "flex" : "none", position: "absolute", left: 0, right: 0, top: 0, bottom: 0 }}
+    >
+      <Scroll
+        style={{ flex: 1 }}
+        scrollbar={false}
+        contentStyle={{
+          alignItems: "center",
+          paddingHorizontal: 20,
+          paddingTop: safeArea().top + 28,
+          paddingBottom: safeArea().bottom + BAR + 56,
+        }}
+      >
         <View style={{ width: "100%", maxWidth: COLUMN - 40 }}>
           <Text style={NOTE}>{props.note}</Text>
-          <Text role="header" style={{ marginTop: 2, marginBottom: 8, fontSize: 30, lineHeight: 38, fontWeight: "600", letterSpacing: -0.9, color: INK }}>
+          <Text
+            role="header"
+            style={{ marginTop: 2, marginBottom: 8, fontSize: 30, lineHeight: 38, fontWeight: "600", letterSpacing: -0.9, color: INK }}
+          >
             {props.title}
           </Text>
           {props.children}
@@ -282,16 +354,42 @@ function Results(props: { search: Search; kitchen: Kitchen }) {
     <View
       role="search"
       accessibilityElementsHidden={!search.open()}
-      style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, backgroundColor: PAGE, opacity: search.open() ? 1 : 0, pointerEvents: search.open() ? "auto" : "none", ...QUICK }}
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+        backgroundColor: PAGE,
+        opacity: search.open() ? 1 : 0,
+        pointerEvents: search.open() ? "auto" : "none",
+        ...QUICK,
+      }}
     >
-      <Scroll style={{ flex: 1, display: search.open() ? undefined : "none" }} scrollbar={false} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentStyle={{ alignItems: "center", paddingHorizontal: 20, paddingTop: safeArea().top + 28, paddingBottom: safeArea().bottom + BAR + 56 }}>
+      <Scroll
+        style={{ flex: 1, display: search.open() ? undefined : "none" }}
+        scrollbar={false}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        contentStyle={{
+          alignItems: "center",
+          paddingHorizontal: 20,
+          paddingTop: safeArea().top + 28,
+          paddingBottom: safeArea().bottom + BAR + 56,
+        }}
+      >
         <View style={{ width: "100%", maxWidth: COLUMN - 40 }}>
           <If when={!search.words()}>
             <Text role="header" style={{ ...NOTE, fontWeight: "500", marginBottom: 4 }}>
               Recent
             </Text>
             {search.recent().map((word) => (
-              <Button onPress={() => search.query.set(word)} style={{ ...ROW, minHeight: 50, borderRadius: 4 }} activeStyle={{ opacity: 0.6 }} focusVisibleStyle={FOCUS}>
+              <Button
+                onPress={() => search.query.set(word)}
+                style={{ ...ROW, minHeight: 50, borderRadius: 4 }}
+                activeStyle={{ opacity: 0.6 }}
+                focusVisibleStyle={FOCUS}
+              >
                 <Icon name="search" size={18} color={GRAY} />
                 <Text style={TITLE}>{word}</Text>
               </Button>
@@ -316,7 +414,13 @@ function Results(props: { search: Search; kitchen: Kitchen }) {
           <If when={search.words() !== "" && groups().length === 0}>
             <View style={{ alignItems: "center", gap: 14, paddingTop: 72 }}>
               <Text style={{ ...TITLE, numberOfLines: 2, textAlign: "center" }}>Nothing here called “{search.query().trim()}”</Text>
-              <Button disabled={listed()} onPress={add} style={{ height: 44, paddingHorizontal: 20, borderRadius: 22, justifyContent: "center", backgroundColor: TOMATO, ...QUICK }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: 2 }}>
+              <Button
+                disabled={listed()}
+                onPress={add}
+                style={{ height: 44, paddingHorizontal: 20, borderRadius: 22, justifyContent: "center", backgroundColor: TOMATO, ...QUICK }}
+                activeStyle={{ scale: 0.97 }}
+                focusVisibleStyle={{ ...FOCUS, outlineOffset: 2 }}
+              >
                 <Text style={{ fontSize: 15, fontWeight: "600", color: "#ffffff" }}>Add it to the shopping list</Text>
               </Button>
             </View>
@@ -362,7 +466,11 @@ function Dock(props: { here: Place; search: Search; width: number; onGo: (place:
   };
 
   return (
-    <View onKeyDown={(e) => e.key === "Escape" && open() && escape()} captureKeys={open() ? ["escape"] : "none"} style={{ width: props.width, height: BAR }}>
+    <View
+      onKeyDown={(e) => e.key === "Escape" && open() && escape()}
+      captureKeys={open() ? ["escape"] : "none"}
+      style={{ width: props.width, height: BAR }}
+    >
       <View style={{ position: "absolute", left: 0, top: 0, width: open() ? BAR : long(), height: BAR, borderRadius: BAR / 2, ...FLOAT }}>
         {/* Folded, the bar is a window on the tab you came from. */}
         <View style={{ flex: 1, borderRadius: BAR / 2, overflow: "hidden" }}>
@@ -370,7 +478,14 @@ function Dock(props: { here: Place; search: Search; width: number; onGo: (place:
             accessibilityLabel="Kitchen"
             accessibilityElementsHidden={open()}
             indicatorStyle={{ top: 0, bottom: 0, borderRadius: (BAR - 8) / 2, backgroundColor: PEACH, opacity: open() ? 0 : 1 }}
-            style={{ position: "absolute", left: open() ? BAR / 2 - (current() + 0.5) * tab() : 4, top: 4, width: long() - 8, height: BAR - 8, flexDirection: "row" }}
+            style={{
+              position: "absolute",
+              left: open() ? BAR / 2 - (current() + 0.5) * tab() : 4,
+              top: 4,
+              width: long() - 8,
+              height: BAR - 8,
+              flexDirection: "row",
+            }}
           >
             {PLACES.map((place) => (
               <Tab
@@ -381,16 +496,42 @@ function Dock(props: { here: Place; search: Search; width: number; onGo: (place:
                 style={{ width: tab(), height: BAR - 8, borderRadius: (BAR - 8) / 2, alignItems: "center", justifyContent: "center" }}
                 focusVisibleStyle={FOCUS}
               >
-                <View style={{ translate: [0, open() ? 8 : 0], opacity: open() && props.here !== place.id ? 0 : 1, transitionProperty: "opacity, transform", transitionDuration: 180, transitionTimingFunction: "cubic-bezier(0.2, 0.9, 0.25, 1)" }}>
+                <View
+                  style={{
+                    translate: [0, open() ? 8 : 0],
+                    opacity: open() && props.here !== place.id ? 0 : 1,
+                    transitionProperty: "opacity, transform",
+                    transitionDuration: 180,
+                    transitionTimingFunction: "cubic-bezier(0.2, 0.9, 0.25, 1)",
+                  }}
+                >
                   <Icon name={place.id} size={24} color={props.here === place.id ? TOMATO : GRAY} />
                 </View>
-                <Text style={{ fontSize: 11.5, lineHeight: 15, fontWeight: "500", color: props.here === place.id ? TOMATO : GRAY, opacity: open() ? 0 : 1, transitionProperty: "opacity", transitionDuration: 90 }}>{place.name}</Text>
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    lineHeight: 15,
+                    fontWeight: "500",
+                    color: props.here === place.id ? TOMATO : GRAY,
+                    opacity: open() ? 0 : 1,
+                    transitionProperty: "opacity",
+                    transitionDuration: 90,
+                  }}
+                >
+                  {place.name}
+                </Text>
               </Tab>
             ))}
           </Tabs>
         </View>
         <If when={open()}>
-          <Button accessibilityLabel={`Back to ${PLACES[current()].name}`} onPress={leave} style={{ position: "absolute", left: 0, top: 0, width: BAR, height: BAR, borderRadius: BAR / 2 }} activeStyle={{ backgroundColor: "rgba(179,58,32,0.08)" }} focusVisibleStyle={FOCUS} />
+          <Button
+            accessibilityLabel={`Back to ${PLACES[current()].name}`}
+            onPress={leave}
+            style={{ position: "absolute", left: 0, top: 0, width: BAR, height: BAR, borderRadius: BAR / 2 }}
+            activeStyle={{ backgroundColor: "rgba(179,58,32,0.08)" }}
+            focusVisibleStyle={FOCUS}
+          />
         </If>
       </View>
 
@@ -410,13 +551,46 @@ function Dock(props: { here: Place; search: Search; width: number; onGo: (place:
           placeholder={PLACES[current()].hint}
           returnKeyType="search"
           autoCorrect={false}
-          style={{ position: "absolute", left: 52, right: open() ? 52 : 0, top: 0, height: BAR, fontSize: 16.5, color: INK, placeholderColor: GRAY, opacity: open() ? 1 : 0, transitionProperty: "opacity", transitionDuration: open() ? 140 : 60 }}
+          style={{
+            position: "absolute",
+            left: 52,
+            right: open() ? 52 : 0,
+            top: 0,
+            height: BAR,
+            fontSize: 16.5,
+            color: INK,
+            placeholderColor: GRAY,
+            opacity: open() ? 1 : 0,
+            transitionProperty: "opacity",
+            transitionDuration: open() ? 140 : 60,
+          }}
         />
         <If when={!open()}>
-          <View focusable={false} accessibilityElementsHidden onPress={() => input?.focus()} style={{ position: "absolute", left: 0, top: 0, width: BAR, height: BAR, borderRadius: BAR / 2, cursor: "pointer" }} activeStyle={{ backgroundColor: "rgba(36,31,28,0.06)" }} />
+          <View
+            focusable={false}
+            accessibilityElementsHidden
+            onPress={() => input?.focus()}
+            style={{ position: "absolute", left: 0, top: 0, width: BAR, height: BAR, borderRadius: BAR / 2, cursor: "pointer" }}
+            activeStyle={{ backgroundColor: "rgba(36,31,28,0.06)" }}
+          />
         </If>
         <If when={open() && search.query() !== ""}>
-          <Button accessibilityLabel="Clear" onPress={() => (search.query.set(""), input?.focus())} style={{ position: "absolute", right: 8, top: 8, width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" }} activeStyle={{ scale: 0.92 }} focusVisibleStyle={FOCUS}>
+          <Button
+            accessibilityLabel="Clear"
+            onPress={() => (search.query.set(""), input?.focus())}
+            style={{
+              position: "absolute",
+              right: 8,
+              top: 8,
+              width: 44,
+              height: 44,
+              borderRadius: 22,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+            activeStyle={{ scale: 0.92 }}
+            focusVisibleStyle={FOCUS}
+          >
             <Icon name="clear" size={20} color={GRAY} />
           </Button>
         </If>
@@ -435,7 +609,10 @@ function App() {
   const byName = (name: string) => RECIPES.find((r) => r.name === name)!;
   const shown = (place: Place) => here() === place;
   return (
-    <View onLayout={(e) => width.set(e.bounds.size.width)} style={{ flex: 1, backgroundColor: PAGE, paddingBottom: "env(keyboard-inset-height)" }}>
+    <View
+      onLayout={(e) => width.set(e.bounds.size.width)}
+      style={{ flex: 1, backgroundColor: PAGE, paddingBottom: "env(keyboard-inset-height)" }}
+    >
       <View style={{ flex: 1 }}>
         <View accessibilityElementsHidden={search.open()} style={{ flex: 1, pointerEvents: search.open() ? "none" : "auto" }}>
           <Page title="Today" note="Monday, 9 November" shown={shown("today")}>
@@ -458,14 +635,33 @@ function App() {
               <PantryRow name={name} left={amount} kitchen={kitchen} words="" />
             ))}
           </Page>
-         </View>
-      <Results search={search} kitchen={kitchen} />
-      {/* What scrolls below the dock fades out instead of running through it. */}
-      <View style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: safeArea().bottom + BAR + 48, pointerEvents: "none", backgroundImage: "linear-gradient(0deg, #faf7f3 45%, #faf7f300)" }} />
-      <View style={{ position: "absolute", left: 0, right: 0, bottom: safeArea().bottom + 20, alignItems: "center", pointerEvents: "box-none" }}>
-        <Dock here={here()} search={search} width={column()} onGo={here.set} />
+        </View>
+        <Results search={search} kitchen={kitchen} />
+        {/* What scrolls below the dock fades out instead of running through it. */}
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: safeArea().bottom + BAR + 48,
+            pointerEvents: "none",
+            backgroundImage: "linear-gradient(0deg, #faf7f3 45%, #faf7f300)",
+          }}
+        />
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: safeArea().bottom + 20,
+            alignItems: "center",
+            pointerEvents: "box-none",
+          }}
+        >
+          <Dock here={here()} search={search} width={column()} onGo={here.set} />
+        </View>
       </View>
-     </View>
     </View>
   );
 }

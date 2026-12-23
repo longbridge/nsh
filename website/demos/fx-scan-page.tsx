@@ -6,7 +6,25 @@
 //
 // What to take: SCAN straightens any picture between four corners. `Corner` is
 // a handle for the finger and the keyboard, `createScanner` the steps.
-import { announce, type AnimatedValue, cleanup, createAnimatedValue, Easing, Image, mount, Picker, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import {
+  announce,
+  type AnimatedValue,
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  Image,
+  mount,
+  Picker,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  ShaderEffect,
+  signal,
+  Text,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 // ---- The photo and what is made of it --------------------------------------
@@ -235,7 +253,8 @@ fn photo(p: vec2f, soft: f32) -> Seen {
   c = mix(c, ink.rgb, ink.a);
   // It was folded once.
   let fold = uv.y - 0.535;
-  let bent = 1.0 - 0.055 * smoothstep(0.0, 0.03, fold) * smoothstep(0.5, 0.0, fold) + 0.02 * smoothstep(-0.05, 0.0, fold) * step(fold, 0.0) - 0.05 * smoothstep(0.003, 0.0, abs(fold));
+  let bent = 1.0 - 0.055 * smoothstep(0.0, 0.03, fold) * smoothstep(0.5, 0.0, fold)
+    + 0.02 * smoothstep(-0.05, 0.0, fold) * step(fold, 0.0) - 0.05 * smoothstep(0.003, 0.0, abs(fold));
   let cover = smoothstep(soft, -soft, d);
   return Seen(mix(t.color, c, cover), mix(t.light, t.light * bent + 0.02, cover));
 }
@@ -243,7 +262,12 @@ fn photo(p: vec2f, soft: f32) -> Seen {
 fn developed(s: Seen, even: f32) -> vec3f { return s.color * mix(s.light, 1.0, even); }
 
 fn shade(uv: vec2f) -> vec4f {
-  let chosen = Quad(vec2f(uniforms.ax, uniforms.ay), vec2f(uniforms.bx, uniforms.by), vec2f(uniforms.cx, uniforms.cy), vec2f(uniforms.dx, uniforms.dy));
+  let chosen = Quad(
+    vec2f(uniforms.ax, uniforms.ay),
+    vec2f(uniforms.bx, uniforms.by),
+    vec2f(uniforms.cx, uniforms.cy),
+    vec2f(uniforms.dx, uniforms.dy),
+  );
   if (uniforms.only > 0.5) {
     // A finished page alone.
     let step_ = 300.0 / (nsh.size.x * nsh.scale);
@@ -305,16 +329,26 @@ interface Paper {
 
 const PAPERS: Paper[] = [
   {
-    title: "Plum cake", about: "Serves 8, 50 minutes", needs: ["800 g plums", "250 g flour", "120 g butter", "2 eggs", "100 g sugar", "cinnamon"],
-    lies: [at(-92, -186), at(128, -170), at(140, 190), at(-134, 168)], found: [at(-92, -186), at(128, -170), at(106, 146), at(-134, 168)], guess: 2,
+    title: "Plum cake",
+    about: "Serves 8, 50 minutes",
+    needs: ["800 g plums", "250 g flour", "120 g butter", "2 eggs", "100 g sugar", "cinnamon"],
+    lies: [at(-92, -186), at(128, -170), at(140, 190), at(-134, 168)],
+    found: [at(-92, -186), at(128, -170), at(106, 146), at(-134, 168)],
+    guess: 2,
   },
   {
-    title: "Quince jelly", about: "Six jars, two evenings", needs: ["2 kg quinces", "1.5 l water", "1 kg sugar", "1 lemon", "muslin", "patience"],
-    lies: [at(-122, -150), at(98, -190), at(140, 158), at(-112, 200)], found: [at(-122, -150), at(98, -190), at(140, 158), at(-112, 200)],
+    title: "Quince jelly",
+    about: "Six jars, two evenings",
+    needs: ["2 kg quinces", "1.5 l water", "1 kg sugar", "1 lemon", "muslin", "patience"],
+    lies: [at(-122, -150), at(98, -190), at(140, 158), at(-112, 200)],
+    found: [at(-122, -150), at(98, -190), at(140, 158), at(-112, 200)],
   },
   {
-    title: "Bean soup", about: "Serves 6, better the next day", needs: ["400 g beans", "2 carrots", "1 onion", "tomatoes", "cream", "parsley"],
-    lies: [at(-104, -180), at(116, -188), at(128, 186), at(-126, 196)], found: [at(-104, -180), at(116, -188), at(128, 186), at(-126, 196)],
+    title: "Bean soup",
+    about: "Serves 6, better the next day",
+    needs: ["400 g beans", "2 carrots", "1 onion", "tomatoes", "cream", "parsley"],
+    lies: [at(-104, -180), at(116, -188), at(128, 186), at(-126, 196)],
+    found: [at(-104, -180), at(116, -188), at(128, 186), at(-126, 196)],
   },
 ];
 
@@ -359,7 +393,8 @@ function createScanner() {
   cleanup(() => clearTimeout(later?.timer));
 
   const go = (value: AnimatedValue, to: number) => (reduceMotion() ? value.set(to) : value.spring(to, MOVE));
-  const fade = (value: AnimatedValue, to: number, duration: number) => value.timing(to, { duration: reduceMotion() ? 0 : duration, easing: Easing.out(Easing.cubic) });
+  const fade = (value: AnimatedValue, to: number, duration: number) =>
+    value.timing(to, { duration: reduceMotion() ? 0 : duration, easing: Easing.out(Easing.cubic) });
   /** Runs what was still to come at once: a press never waits for a motion. */
   const settle = () => {
     if (!later) return;
@@ -534,14 +569,29 @@ function Writing(props: { paper: Paper; width: number }) {
   return (
     <View style={{ width: props.width, height: props.width * RATIO }}>
       <View style={{ position: "absolute", left: 30 * k(), right: 30 * k(), top: 232 * k(), gap: 2 * k() }}>
-        <Text style={{ fontFamily: HANDWRITING, fontSize: 31 * k(), lineHeight: 38 * k(), color: "#352a35", textAlign: "center" }}>{props.paper.title}</Text>
-        <Text style={{ fontFamily: HANDWRITING, fontStyle: "italic", fontSize: 13.5 * k(), lineHeight: 19 * k(), color: "#75606c", textAlign: "center" }}>{props.paper.about}</Text>
+        <Text style={{ fontFamily: HANDWRITING, fontSize: 31 * k(), lineHeight: 38 * k(), color: "#352a35", textAlign: "center" }}>
+          {props.paper.title}
+        </Text>
+        <Text
+          style={{
+            fontFamily: HANDWRITING,
+            fontStyle: "italic",
+            fontSize: 13.5 * k(),
+            lineHeight: 19 * k(),
+            color: "#75606c",
+            textAlign: "center",
+          }}
+        >
+          {props.paper.about}
+        </Text>
       </View>
       <Each of={[0, 1]}>
         {(half) => (
           <View style={{ position: "absolute", left: (half() ? 164 : 42) * k(), top: 312 * k(), width: 110 * k() }}>
             <Each of={props.paper.needs.slice(half() * 3, half() * 3 + 3)}>
-              {(need) => <Text style={{ fontFamily: HANDWRITING, fontSize: 14.5 * k(), lineHeight: 25 * k(), color: "#352a35" }}>{need()}</Text>}
+              {(need) => (
+                <Text style={{ fontFamily: HANDWRITING, fontSize: 14.5 * k(), lineHeight: 25 * k(), color: "#352a35" }}>{need()}</Text>
+              )}
             </Each>
           </View>
         )}
@@ -552,13 +602,23 @@ function Writing(props: { paper: Paper; width: number }) {
 
 const uniformsOf = (shot: Shot, stage: [number, number], content: [number, number]) => {
   const lies = shot.kind >= 0 ? PAPERS[shot.kind]!.lies : shot.corners;
-  const [a, b, c, d] = lies.map((p) => [p.x, p.y] as [number, number]) as [[number, number], [number, number], [number, number], [number, number]];
+  const [a, b, c, d] = lies.map((p) => [p.x, p.y] as [number, number]) as [
+    [number, number],
+    [number, number],
+    [number, number],
+    [number, number],
+  ];
   return { paper_a: a, paper_b: b, paper_c: c, paper_d: d, kind: shot.kind, stage, content };
 };
 
 function Content(props: { shot: Shot; width: number; height: number; onError?: () => void }) {
   return (
-    <If when={props.shot.kind >= 0} else={<Image src={props.shot.src!} onError={props.onError} style={{ width: props.width, height: props.height, objectFit: "cover" }} />}>
+    <If
+      when={props.shot.kind >= 0}
+      else={
+        <Image src={props.shot.src!} onError={props.onError} style={{ width: props.width, height: props.height, objectFit: "cover" }} />
+      }
+    >
       <Writing paper={PAPERS[Math.max(0, props.shot.kind)]!} width={props.width} />
     </If>
   );
@@ -626,7 +686,12 @@ function Corner(props: { scanner: Scanner; index: number; scale: number; stage: 
     scanner.move(index, at(Math.max(-x, Math.min(x, to.x)), Math.max(-y, Math.min(y, to.y))));
     lensAt(scanner.current()[index]!);
   };
-  const place = (value: AnimatedValue, middle: number) => value.interpolate({ inputRange: [0, 1000], outputRange: [middle * props.scale - 26, (middle + 1000) * props.scale - 26], extrapolate: "extend" });
+  const place = (value: AnimatedValue, middle: number) =>
+    value.interpolate({
+      inputRange: [0, 1000],
+      outputRange: [middle * props.scale - 26, (middle + 1000) * props.scale - 26],
+      extrapolate: "extend",
+    });
   const end = () => {
     if (!held()) return;
     held.set(false);
@@ -672,16 +737,38 @@ function Corner(props: { scanner: Scanner; index: number; scale: number; stage: 
         clearTimeout(say);
         say = setTimeout(() => {
           const { x, y } = scanner.current()[index]!;
-          announce(`${NAMES[index]} corner, ${Math.round((x / props.stage[0] + 0.5) * 100)}% across, ${Math.round((y / props.stage[1] + 0.5) * 100)}% down`);
+          announce(
+            `${NAMES[index]} corner, ${Math.round((x / props.stage[0] + 0.5) * 100)}% across, ${Math.round((y / props.stage[1] + 0.5) * 100)}% down`,
+          );
         }, 350);
       }}
       captureKeys={["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]}
-      style={{ position: "absolute", left: 0, top: 0, width: 52, height: 52, borderRadius: 26, alignItems: "center", justifyContent: "center", opacity: scanner.found, cursor: held() ? "grabbing" : "grab", transform: [{ translateX: place(own.x, props.stage[0] / 2) }, { translateY: place(own.y, props.stage[1] / 2) }] }}
+      style={{
+        position: "absolute",
+        left: 0,
+        top: 0,
+        width: 52,
+        height: 52,
+        borderRadius: 26,
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: scanner.found,
+        cursor: held() ? "grabbing" : "grab",
+        transform: [{ translateX: place(own.x, props.stage[0] / 2) }, { translateY: place(own.y, props.stage[1] / 2) }],
+      }}
     >
       <View
         style={{
-          width: 22, height: 22, borderRadius: 11, scale: held() ? 1.35 : 1, borderWidth: 3, borderColor: scanner.guess() === index ? "#ffc94d" : "#ffffff",
-          backgroundColor: held() ? "#ffffff00" : scanner.guess() === index ? "#7a4a08" : PLUM, boxShadow: "0 1px 5px #16202659", transitionProperty: "colors, transform", transitionDuration: 120,
+          width: 22,
+          height: 22,
+          borderRadius: 11,
+          scale: held() ? 1.35 : 1,
+          borderWidth: 3,
+          borderColor: scanner.guess() === index ? "#ffc94d" : "#ffffff",
+          backgroundColor: held() ? "#ffffff00" : scanner.guess() === index ? "#7a4a08" : PLUM,
+          boxShadow: "0 1px 5px #16202659",
+          transitionProperty: "colors, transform",
+          transitionDuration: 120,
         }}
       />
     </View>
@@ -696,7 +783,17 @@ function Action(props: { ref?: (ref: ViewRef) => void; label: string; onPress: (
       hoverStyle={{ backgroundColor: props.solid ? "#7d3b5f" : "#ddd5c5" }}
       activeStyle={{ scale: 0.98 }}
       focusVisibleStyle={FOCUS}
-      style={{ flex: props.wide ? 1 : undefined, height: 50, paddingHorizontal: 20, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: props.solid ? PLUM : SOFT, transitionProperty: "colors, transform", transitionDuration: 130 }}
+      style={{
+        flex: props.wide ? 1 : undefined,
+        height: 50,
+        paddingHorizontal: 20,
+        borderRadius: 14,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.solid ? PLUM : SOFT,
+        transitionProperty: "colors, transform",
+        transitionDuration: 130,
+      }}
     >
       <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: props.solid ? "#ffffff" : INK }}>{props.label}</Text>
     </Button>
@@ -726,7 +823,12 @@ function App() {
   const problem = signal("");
   // Buttons that go away hand the keyboard to the main one.
   let mainRef: ViewRef | undefined;
-  const [a, b, c, d] = scanner.corners as [typeof scanner.corners[0], typeof scanner.corners[0], typeof scanner.corners[0], typeof scanner.corners[0]];
+  const [a, b, c, d] = scanner.corners as [
+    (typeof scanner.corners)[0],
+    (typeof scanner.corners)[0],
+    (typeof scanner.corners)[0],
+    (typeof scanner.corners)[0],
+  ];
   const content = () => contentOf(shot().kind, m().width, m().height, m().stage);
   const look = (axis: "x" | "y") => scanner.corners[scanner.looking()]![axis];
 
@@ -758,9 +860,22 @@ function App() {
       <View style={{ width: m().width, height: m().header + m().height + 164 }}>
         <View style={{ height: m().header, flexDirection: "row", alignItems: "center", paddingHorizontal: 4 }}>
           <View style={{ flex: 1 }}>
-            <Text role="header" accessibilityLevel={1} style={{ fontSize: 21, lineHeight: 26, fontWeight: "700", color: INK, letterSpacing: -0.3 }}>Family recipes</Text>
+            <Text
+              role="header"
+              accessibilityLevel={1}
+              style={{ fontSize: 21, lineHeight: 26, fontWeight: "700", color: INK, letterSpacing: -0.3 }}
+            >
+              Family recipes
+            </Text>
           </View>
-          <Button onPress={browse} hitSlop={8} hoverStyle={{ backgroundColor: SOFT }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS} style={{ height: 38, paddingHorizontal: 12, marginRight: -4, borderRadius: 10, justifyContent: "center" }}>
+          <Button
+            onPress={browse}
+            hitSlop={8}
+            hoverStyle={{ backgroundColor: SOFT }}
+            activeStyle={{ scale: 0.97 }}
+            focusVisibleStyle={FOCUS}
+            style={{ height: 38, paddingHorizontal: 12, marginRight: -4, borderRadius: 10, justifyContent: "center" }}
+          >
             <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "500", color: PLUM }}>Use a photo</Text>
           </Button>
         </View>
@@ -792,7 +907,17 @@ function App() {
         </View>
 
         <View style={{ height: 78, marginTop: 14, flexDirection: "row", alignItems: "center", paddingHorizontal: 4 }}>
-          <View style={{ width: m().thumb, height: m().thumb * RATIO, borderRadius: 4, borderWidth: 1.5, borderStyle: "dashed", borderColor: pages().length ? "#00000000" : "#b9afa0", marginRight: 16 }} />
+          <View
+            style={{
+              width: m().thumb,
+              height: m().thumb * RATIO,
+              borderRadius: 4,
+              borderWidth: 1.5,
+              borderStyle: "dashed",
+              borderColor: pages().length ? "#00000000" : "#b9afa0",
+              marginRight: 16,
+            }}
+          />
           <View accessibilityLiveRegion="polite" style={{ flex: 1, gap: 1 }}>
             <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: problem() ? "#a5341f" : INK }}>{says()[0]}</Text>
             <Text style={{ fontSize: 14, lineHeight: 19, color: MUTED }}>{says()[1]}</Text>
@@ -803,7 +928,12 @@ function App() {
                 scanner.undo();
                 mainRef?.focus();
               }}
-              accessibilityLabel="Take the last page back" hitSlop={8} focusVisibleStyle={FOCUS} activeStyle={{ opacity: 0.6 }} style={{ height: 36, paddingHorizontal: 8, borderRadius: 8, justifyContent: "center" }}>
+              accessibilityLabel="Take the last page back"
+              hitSlop={8}
+              focusVisibleStyle={FOCUS}
+              activeStyle={{ opacity: 0.6 }}
+              style={{ height: 36, paddingHorizontal: 8, borderRadius: 8, justifyContent: "center" }}
+            >
               <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "500", color: PLUM }}>Undo</Text>
             </Button>
           </If>
@@ -823,7 +953,15 @@ function App() {
             ref={(r) => (mainRef = r)}
             wide
             solid
-            label={step() === "corners" ? "Straighten" : step() === "straight" ? "Add page" : step() === "empty" ? `Save ${pages().length} ${pages().length === 1 ? "page" : "pages"}` : "Scan again"}
+            label={
+              step() === "corners"
+                ? "Straighten"
+                : step() === "straight"
+                  ? "Add page"
+                  : step() === "empty"
+                    ? `Save ${pages().length} ${pages().length === 1 ? "page" : "pages"}`
+                    : "Scan again"
+            }
             onPress={() => {
               problem.set("");
               if (step() === "corners") scanner.straighten();

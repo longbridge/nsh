@@ -111,7 +111,8 @@ const split = (text: string) => (text ? text.split(" ") : []);
 // Which words of `a` are still there in `b`: the longest run of them in order.
 const kept = (a: string[], b: string[]) => {
   const long = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
-  for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) long[i][j] = a[i] === b[j] ? long[i + 1][j + 1] + 1 : Math.max(long[i + 1][j], long[i][j + 1]);
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--) long[i][j] = a[i] === b[j] ? long[i + 1][j + 1] + 1 : Math.max(long[i + 1][j], long[i][j + 1]);
   const pairs = new Map<number, number>();
   let [i, j] = [0, 0];
   while (i < a.length && j < b.length) {
@@ -177,7 +178,9 @@ const typeset = (versions: Version[], width: number, styles: Style[], measure: (
       return top;
     });
   });
-  const heights = versions.map((_, v) => lines[v].reduce((sum, n, p) => sum + (n ? n * styles[p ? 1 : 0].line + styles[p ? 1 : 0].gap : 0), 0));
+  const heights = versions.map((_, v) =>
+    lines[v].reduce((sum, n, p) => sum + (n ? n * styles[p ? 1 : 0].line + styles[p ? 1 : 0].gap : 0), 0),
+  );
 
   const pieces: Piece[] = [];
   const added: Added[] = [];
@@ -249,14 +252,33 @@ function Measure(props: { style: Style; history: History }) {
         found[" "] = lines[WORDS.length].bounds.size.width - 2 * lines[WORDS.length + 1].bounds.size.width;
         widths.set({ ...widths(), [size]: found });
       }}
-      style={{ position: "absolute", left: 0, top: 0, width: 2000, opacity: 0, pointerEvents: "none", fontFamily: SERIF, fontSize: size, lineHeight: line, fontWeight: weight }}
+      style={{
+        position: "absolute",
+        left: 0,
+        top: 0,
+        width: 2000,
+        opacity: 0,
+        pointerEvents: "none",
+        fontFamily: SERIF,
+        fontSize: size,
+        lineHeight: line,
+        fontWeight: weight,
+      }}
     >
       {[...WORDS, "n n", "n"].join("\n")}
     </Text>
   );
 }
 
-function Page(props: { width: number; height: number; theme: Theme; sizes: [Style, Style]; wide: boolean; list: Version[]; history: History }) {
+function Page(props: {
+  width: number;
+  height: number;
+  theme: Theme;
+  sizes: [Style, Style];
+  wide: boolean;
+  list: Version[];
+  history: History;
+}) {
   const { width: W, height: H, theme, sizes, wide, list, history } = props;
   const { versions, at, cameFrom, widths } = history;
   const last = list.length - 1;
@@ -368,18 +390,67 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
     <View style={{ width: W, height: H }}>
       <Scroll style={{ position: "absolute", left: 0, top: 0, width: pageWidth, height: pageHeight }}>
         <View style={{ width: pageWidth, minHeight: pageHeight, alignItems: "center", paddingTop: roomy ? 40 : 0 }}>
-          <View style={{ width: roomy ? column + 112 : pageWidth, minHeight: pageHeight - (roomy ? 40 : 0), paddingTop: roomy ? 52 : 28, paddingLeft: roomy ? 56 : 24, paddingBottom: 24, backgroundColor: theme.page, borderTopLeftRadius: roomy ? 6 : 0, borderTopRightRadius: roomy ? 6 : 0 }}>
-            <View accessible accessibilityLabel={now().text.filter(Boolean).join("\n")} style={{ width: column, height: tall, opacity: shown }}>
-              <View style={{ position: "absolute", left: 0, top: 0, width: column, height: tall, opacity: looking() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160 }}>
+          <View
+            style={{
+              width: roomy ? column + 112 : pageWidth,
+              minHeight: pageHeight - (roomy ? 40 : 0),
+              paddingTop: roomy ? 52 : 28,
+              paddingLeft: roomy ? 56 : 24,
+              paddingBottom: 24,
+              backgroundColor: theme.page,
+              borderTopLeftRadius: roomy ? 6 : 0,
+              borderTopRightRadius: roomy ? 6 : 0,
+            }}
+          >
+            <View
+              accessible
+              accessibilityLabel={now().text.filter(Boolean).join("\n")}
+              style={{ width: column, height: tall, opacity: shown }}
+            >
+              <View
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  top: 0,
+                  width: column,
+                  height: tall,
+                  opacity: looking() ? 1 : 0,
+                  transitionProperty: "opacity",
+                  transitionDuration: 160,
+                }}
+              >
                 {pages.added.map((mark) => (
-                  <View style={{ position: "absolute", left: mark.x - 3, top: mark.y + (mark.style.line - mark.style.size * 1.36) / 2, width: mark.width + 6, height: mark.style.size * 1.36, borderRadius: 4, backgroundColor: theme.mark, opacity: seen(mark.version, mark.version) }} />
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: mark.x - 3,
+                      top: mark.y + (mark.style.line - mark.style.size * 1.36) / 2,
+                      width: mark.width + 6,
+                      height: mark.style.size * 1.36,
+                      borderRadius: 4,
+                      backgroundColor: theme.mark,
+                      opacity: seen(mark.version, mark.version),
+                    }}
+                  />
                 ))}
               </View>
               {pages.pieces.map(({ text, style, from, x: left, y: top }) => (
                 <Text
                   accessibilityElementsHidden
                   allowFontScaling={false}
-                  style={{ position: "absolute", left: 0, top: 0, width: Math.ceil(wordWidth(text, style)) + 2, fontFamily: SERIF, fontSize: style.size, lineHeight: style.line, fontWeight: style.weight, color: theme.ink, translate: [moving(left, from), moving(top, from)], opacity: seen(from, from + left.length - 1) }}
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: 0,
+                    width: Math.ceil(wordWidth(text, style)) + 2,
+                    fontFamily: SERIF,
+                    fontSize: style.size,
+                    lineHeight: style.line,
+                    fontWeight: style.weight,
+                    color: theme.ink,
+                    translate: [moving(left, from), moving(top, from)],
+                    opacity: seen(from, from + left.length - 1),
+                  }}
                 >
                   {text}
                 </Text>
@@ -389,14 +460,36 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
         </View>
       </Scroll>
 
-      <View style={{ position: "absolute", left: beside ? pageWidth : (W - barWidth) / 2, bottom: 0, width: barWidth, height: beside ? H : bar, paddingTop: 16, paddingLeft: 20, paddingRight: 20, backgroundColor: theme.page, borderTopLeftRadius: roomy ? 20 : 0, borderTopRightRadius: roomy ? 20 : 0, boxShadow: "0 -1px 0 rgba(0,0,0,0.08), 0 -10px 30px rgba(0,0,0,0.06)" }}>
+      <View
+        style={{
+          position: "absolute",
+          left: beside ? pageWidth : (W - barWidth) / 2,
+          bottom: 0,
+          width: barWidth,
+          height: beside ? H : bar,
+          paddingTop: 16,
+          paddingLeft: 20,
+          paddingRight: 20,
+          backgroundColor: theme.page,
+          borderTopLeftRadius: roomy ? 20 : 0,
+          borderTopRightRadius: roomy ? 20 : 0,
+          boxShadow: "0 -1px 0 rgba(0,0,0,0.08), 0 -10px 30px rgba(0,0,0,0.06)",
+        }}
+      >
         <View style={{ height: 48, flexDirection: "row", alignItems: "center", gap: 12 }}>
-          <View accessibilityElementsHidden style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: theme.soft }}>
-            <Text allowFontScaling={false} style={{ fontSize: 13, lineHeight: 16, fontWeight: "600", color: theme.ink }}>{now().by}</Text>
+          <View
+            accessibilityElementsHidden
+            style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: theme.soft }}
+          >
+            <Text allowFontScaling={false} style={{ fontSize: 13, lineHeight: 16, fontWeight: "600", color: theme.ink }}>
+              {now().by}
+            </Text>
           </View>
           <View accessibilityLiveRegion="polite" style={{ flex: 1, gap: 1 }}>
             <Text style={{ numberOfLines: 1, fontSize: 15, lineHeight: 20, fontWeight: "600", color: theme.ink }}>{now().note}</Text>
-            <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 18, color: theme.quiet }}>{`${PEOPLE[now().by]}, ${now().when}`}</Text>
+            <Text
+              style={{ numberOfLines: 1, fontSize: 13, lineHeight: 18, color: theme.quiet }}
+            >{`${PEOPLE[now().by]}, ${now().when}`}</Text>
           </View>
           <If when={restored() || at() !== last} else={<Text style={{ fontSize: 13, lineHeight: 18, color: theme.quiet }}>Current</Text>}>
             <Button
@@ -405,12 +498,24 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
                 history.pressed = false;
               }}
               onPress={() => (restored() ? undo() : restore())}
-              style={{ height: 38, borderRadius: 19, paddingLeft: 15, paddingRight: 15, alignItems: "center", justifyContent: "center", backgroundColor: restored() ? theme.soft : theme.accent, transitionProperty: "transform, colors", transitionDuration: 120 }}
+              style={{
+                height: 38,
+                borderRadius: 19,
+                paddingLeft: 15,
+                paddingRight: 15,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: restored() ? theme.soft : theme.accent,
+                transitionProperty: "transform, colors",
+                transitionDuration: 120,
+              }}
               hoverStyle={{ opacity: 0.9 }}
               activeStyle={{ scale: 0.97 }}
               focusVisibleStyle={FOCUS(theme)}
             >
-              <Text style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: restored() ? theme.ink : theme.on }}>{restored() ? "Undo" : barWidth < 360 ? "Restore" : "Restore this one"}</Text>
+              <Text style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: restored() ? theme.ink : theme.on }}>
+                {restored() ? "Undo" : barWidth < 360 ? "Restore" : "Restore this one"}
+              </Text>
             </Button>
           </If>
         </View>
@@ -419,7 +524,12 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
         <View
           role="adjustable"
           accessibilityLabel="Versions of the page"
-          accessibilityValue={{ min: 0, max: last, now: at(), text: `${at() + 1} of ${last + 1}. ${now().name ? `${now().name}. ` : ""}${now().note}, ${PEOPLE[now().by]}, ${now().when}. ${change()}` }}
+          accessibilityValue={{
+            min: 0,
+            max: last,
+            now: at(),
+            text: `${at() + 1} of ${last + 1}. ${now().name ? `${now().name}. ` : ""}${now().note}, ${PEOPLE[now().by]}, ${now().when}. ${change()}`,
+          }}
           accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
           onAccessibilityAction={({ actionName }) => go(aim + (actionName === "increment" ? 1 : -1))}
           focusable
@@ -451,13 +561,49 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
           style={{ position: "absolute", left: 20, bottom: 14, width: track + 32, height: 80, borderRadius: 12, cursor: "pointer" }}
           focusVisibleStyle={{ ...FOCUS(theme), outlineOffset: 0 }}
         >
-          <View style={{ position: "absolute", left: 16, top: 38, width: track, height: 2, borderRadius: 1, backgroundColor: theme.line, pointerEvents: "none" }} />
+          <View
+            style={{
+              position: "absolute",
+              left: 16,
+              top: 38,
+              width: track,
+              height: 2,
+              borderRadius: 1,
+              backgroundColor: theme.line,
+              pointerEvents: "none",
+            }}
+          />
           {list.map((version, i) => {
             const s = version.name ? 14 : 8;
             return (
-              <View accessibilityElementsHidden style={{ position: "absolute", left: 16 + i * step - 20, top: 6, width: 40, height: 74, alignItems: "center", pointerEvents: "none" }}>
-                <Text allowFontScaling={false} style={{ fontSize: 12, lineHeight: 16, fontWeight: "500", color: theme.quiet }}>{version.by}</Text>
-                <View style={{ position: "absolute", left: 20 - s / 2, top: 33 - s / 2, width: s, height: s, borderRadius: s / 2, backgroundColor: version.name ? theme.page : theme.quiet, borderWidth: version.name ? 2 : 0, borderColor: theme.quiet }} />
+              <View
+                accessibilityElementsHidden
+                style={{
+                  position: "absolute",
+                  left: 16 + i * step - 20,
+                  top: 6,
+                  width: 40,
+                  height: 74,
+                  alignItems: "center",
+                  pointerEvents: "none",
+                }}
+              >
+                <Text allowFontScaling={false} style={{ fontSize: 12, lineHeight: 16, fontWeight: "500", color: theme.quiet }}>
+                  {version.by}
+                </Text>
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 20 - s / 2,
+                    top: 33 - s / 2,
+                    width: s,
+                    height: s,
+                    borderRadius: s / 2,
+                    backgroundColor: version.name ? theme.page : theme.quiet,
+                    borderWidth: version.name ? 2 : 0,
+                    borderColor: theme.quiet,
+                  }}
+                />
               </View>
             );
           })}
@@ -465,9 +611,42 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
             if (!version.name) return null;
             const side = i === 0 ? "left" : i > last - 2 ? "right" : "center";
             const left = side === "left" ? 6 : side === "right" ? 16 + i * step + 10 - 110 : 16 + i * step - 55;
-            return <Text accessibilityElementsHidden allowFontScaling={false} style={{ position: "absolute", left, top: 56, width: 110, textAlign: side, fontSize: 12, lineHeight: 16, color: theme.quiet, pointerEvents: "none" }}>{version.name}</Text>;
+            return (
+              <Text
+                accessibilityElementsHidden
+                allowFontScaling={false}
+                style={{
+                  position: "absolute",
+                  left,
+                  top: 56,
+                  width: 110,
+                  textAlign: side,
+                  fontSize: 12,
+                  lineHeight: 16,
+                  color: theme.quiet,
+                  pointerEvents: "none",
+                }}
+              >
+                {version.name}
+              </Text>
+            );
           })}
-          <View style={{ position: "absolute", left: 16 - 12, top: 27, width: 24, height: 24, borderRadius: 12, borderWidth: 3, borderColor: theme.page, backgroundColor: theme.accent, boxShadow: "0 1px 4px rgba(0,0,0,0.25)", translate: [thumb, 0], pointerEvents: "none" }} />
+          <View
+            style={{
+              position: "absolute",
+              left: 16 - 12,
+              top: 27,
+              width: 24,
+              height: 24,
+              borderRadius: 12,
+              borderWidth: 3,
+              borderColor: theme.page,
+              backgroundColor: theme.accent,
+              boxShadow: "0 1px 4px rgba(0,0,0,0.25)",
+              translate: [thumb, 0],
+              pointerEvents: "none",
+            }}
+          />
         </View>
       </View>
     </View>
@@ -497,7 +676,14 @@ function App() {
   const history = createHistory(HISTORY);
   return (
     <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-      {(size) => <Document history={history} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+      {(size) => (
+        <Document
+          history={history}
+          width={size().width}
+          height={size().height}
+          theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]}
+        />
+      )}
     </Each>
   );
 }
