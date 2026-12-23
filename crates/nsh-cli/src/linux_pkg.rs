@@ -22,10 +22,16 @@ use sha2::{Digest as _, Sha256};
 
 use crate::linux_store::LinuxApp;
 
-/// What the Linux runner loads, by Debian package name.
-const DEB_DEPENDS: &str = "libgtk-4-1, libwebkitgtk-6.0-4";
-/// What the Linux runner loads, by Fedora package name.
-const RPM_REQUIRES: &[&str] = &["gtk4", "webkitgtk6.0"];
+/// What the Linux runner links, by Debian and by Fedora package name.
+const GTK: (&str, &str) = ("libgtk-4-1", "gtk4");
+/// What the Linux runner opens for its first web view, by Debian and by
+/// Fedora package name: only an app that may make one depends on it.
+const WEBKIT: (&str, &str) = ("libwebkitgtk-6.0-4", "webkitgtk6.0");
+
+/// The packages an app depends on, by Debian and by Fedora name.
+fn depends(web_view: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    [GTK].into_iter().chain(web_view.then_some(WEBKIT))
+}
 
 /// One path a package installs, relative to `/`, without a leading `/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,10 +190,12 @@ struct Meta<'a> {
     license: Option<&'a str>,
     maintainer: &'a str,
     mtime: u64,
+    /// It may make a web view.
+    web_view: bool,
 }
 
 impl<'a> Meta<'a> {
-    fn of(app: &'a LinuxApp<'a>) -> Self {
+    fn of(app: &'a LinuxApp<'a>, web_view: bool) -> Self {
         Self {
             name: package_name(app.name),
             version: package_version(app.version),
@@ -197,6 +205,7 @@ impl<'a> Meta<'a> {
             license: app.store.license.as_deref(),
             maintainer: app.store.developer.as_deref().unwrap_or(app.name),
             mtime: timestamp(),
+            web_view,
         }
     }
 }
@@ -215,10 +224,16 @@ fn stage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<Vec<Entry
     files
 }
 
-/// `<out>/<name>_<version>_<arch>.deb` from the packaged directory `dir`.
-pub(crate) fn deb(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<PathBuf> {
+/// `<out>/<name>_<version>_<arch>.deb` from the packaged directory `dir`, of
+/// an app that may make a web view or not.
+pub(crate) fn deb(
+    dir: &Path,
+    out: &Path,
+    app: &LinuxApp<'_>,
+    web_view: bool,
+) -> anyhow::Result<PathBuf> {
     let (arch, _) = arch(&dir.join(app.executable))?;
-    let meta = Meta::of(app);
+    let meta = Meta::of(app, web_view);
     let files = stage(dir, out, app)?;
     let path = out.join(format!("{}_{}_{arch}.deb", meta.name, meta.version));
     fs::write(&path, deb_bytes(&meta, arch, &files)?)
@@ -226,10 +241,16 @@ pub(crate) fn deb(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<
     Ok(path)
 }
 
-/// `<out>/<name>-<version>-1.<arch>.rpm` from the packaged directory `dir`.
-pub(crate) fn rpm(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<PathBuf> {
+/// `<out>/<name>-<version>-1.<arch>.rpm` from the packaged directory `dir`,
+/// of an app that may make a web view or not.
+pub(crate) fn rpm(
+    dir: &Path,
+    out: &Path,
+    app: &LinuxApp<'_>,
+    web_view: bool,
+) -> anyhow::Result<PathBuf> {
     let (_, arch) = arch(&dir.join(app.executable))?;
-    let meta = Meta::of(app);
+    let meta = Meta::of(app, web_view);
     let files = stage(dir, out, app)?;
     let path = out.join(format!("{}-{}-1.{arch}.rpm", meta.name, meta.version));
     fs::write(&path, rpm_bytes(&meta, arch, app.id, &files)?)
@@ -242,10 +263,14 @@ pub(crate) fn rpm(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Result<
 fn deb_control(meta: &Meta<'_>, arch: &str, files: &[Entry]) -> String {
     let kib: u64 = files.iter().map(|f| f.size().div_ceil(1024).max(1)).sum();
     let mut out = format!(
-        "Package: {}\nVersion: {}\nArchitecture: {arch}\nMaintainer: {}\nInstalled-Size: {kib}\nDepends: {DEB_DEPENDS}\nSection: misc\nPriority: optional\n",
+        "Package: {}\nVersion: {}\nArchitecture: {arch}\nMaintainer: {}\nInstalled-Size: {kib}\nDepends: {}\nSection: misc\nPriority: optional\n",
         meta.name,
         meta.version,
         one_line(meta.maintainer),
+        depends(meta.web_view)
+            .map(|(deb, _)| deb)
+            .collect::<Vec<_>>()
+            .join(", "),
     );
     if let Some(homepage) = meta.homepage {
         out.push_str(&format!("Homepage: {}\n", one_line(homepage)));
@@ -540,7 +565,7 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
         ("rpmlib(PayloadFilesHavePrefix)", "4.0-1"),
     ];
     let rpmlib = requires.len();
-    requires.extend(RPM_REQUIRES.iter().map(|r| (*r, "")));
+    requires.extend(depends(meta.web_view).map(|(_, rpm)| (rpm, "")));
     let size: u64 = owned.iter().map(|f| f.size()).sum();
     let mut tags = vec![
         (100, Value::Strings(vec!["C".into()])),
@@ -703,6 +728,33 @@ mod tests {
             license: Some("MIT"),
             maintainer: "Example",
             mtime: 1_700_000_000,
+            web_view: true,
+        }
+    }
+
+    /// An app that makes no web view asks for no WebKitGTK, which its
+    /// runner never opens (#7525).
+    #[test]
+    fn only_an_app_with_web_views_depends_on_webkit() {
+        for web_view in [true, false] {
+            let meta = Meta { web_view, ..meta() };
+            let control = deb_control(&meta, "amd64", &files());
+            let depends = control
+                .lines()
+                .find_map(|l| l.strip_prefix("Depends: "))
+                .unwrap();
+            let rpm = rpm_bytes(&meta, "x86_64", "com.example.notes", &files()).unwrap();
+            let requires = |name: &[u8]| rpm.windows(name.len()).any(|w| w == name);
+            assert!(requires(b"\0gtk4\0"));
+            assert_eq!(requires(b"\0webkitgtk6.0\0"), web_view);
+            assert_eq!(
+                depends,
+                if web_view {
+                    "libgtk-4-1, libwebkitgtk-6.0-4"
+                } else {
+                    "libgtk-4-1"
+                }
+            );
         }
     }
 

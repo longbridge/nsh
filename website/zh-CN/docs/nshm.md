@@ -10,7 +10,7 @@ group: rust
 **nshm**（NSH 模块）为 Native Shell 应用提供组件、模块和类，就像 crate 为 Rust 程序提供代码。它有两种：
 
 - **Rust nshm** 是一个 Rust crate，发布在 crates.io 或 Git 上。应用可以在 TSX 和 Rust 中使用它：同一份实现，在每个平台上都是原生的。
-- **TSX nshm** 是用版本标签发布的 Git 仓库里的 TSX。它被打进应用的 bundle，所以只用 TSX nshm 的应用不需要 Rust，nshm 也随应用的包和 OTA 更新一起发布。
+- **TSX nshm** 是 TSX 代码，发布为带版本标签的 Git 仓库，或发布到 crates.io。它被打进应用的 bundle，所以只用 TSX nshm 的应用不需要 Rust，nshm 也随应用的包和 OTA 更新一起发布。
 
 例如 [nsh-omarchy](https://github.com/native-shell/nsh-omarchy) 为应用带来 [Omarchy](https://omarchy.org) 的风格：按钮、输入框、菜单、对话框、表格和图表，并随系统的 Omarchy 主题实时切换。
 
@@ -856,7 +856,7 @@ fn main() {
 
 ### TSX nshm
 
-TSX nshm 是一个 Git 仓库，由其中的 `nsh.json` 描述：包名和版本、适用的 NSH 版本，以及导出的内容，即每个标识对应的 TSX 入口文件：
+TSX nshm 是一个文件夹，通常就是整个 Git 仓库，由其中的 `nsh.json` 描述：包名和版本、适用的 NSH 版本，以及导出的内容，即每个标识对应的 TSX 入口文件：
 
 ```json
 {
@@ -883,6 +883,28 @@ export function Badge(props: { label: string }) {
 ```
 
 导出的标识是包名本身或以它开头（`acme-badge`、`acme-badge/icons`），文件都在仓库之内。应用像导入自己的模块一样导入它，`nsh check` 用它的源码检查应用的 TSX。给版本打标签即发布（`git tag v0.1.0 && git push --tags`），标签的版本必须与 `nsh.json` 里的一致。
+
+`nsh add` 读取 Git 仓库根目录的 `nsh.json`。如果 nshm 放在大仓库的某个文件夹里，或者一个仓库有多个 nshm，就从各自的文件夹分别发布到 crates.io。在 `nsh.json` 旁放一个 `Cargo.toml` 和一个空的 `src/lib.rs`：
+
+```toml
+[package]
+name = "acme-badge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A rounded label for Native Shell apps"
+keywords = ["nshm"]
+include = ["nsh.json", "src/**"]
+```
+
+```json
+{
+  "nsh": ">=0.9",
+  "exports": { "acme-badge": "src/index.tsx" }
+}
+```
+
+这个 `nsh.json` 不写 `name` 和 `version`，它们取自 crate。用 `cargo publish` 发布后，应用运行 `nsh add acme-badge` 就能安装。crate 只用来携带 TSX，所以这些应用仍然不需要 Rust，但需要 NSH 0.9 或更高版本。
 
 Rust nshm 也可以导出 TSX：在 `Cargo.toml` 旁放一个带同样 `"exports"` 的 `nsh.json`，写基于其原生模块的 TSX 辅助代码。这时它的名字和版本取自 crate。
 

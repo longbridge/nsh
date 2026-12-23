@@ -220,6 +220,70 @@ test('a drawn scroll bar\'s thumb leaves no overflow once its view shrinks', { s
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('a scroll view\'s border stays on its edges as its content scrolls', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-scroll-border-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }
+      .b { border:6px solid blue; border-radius:20px; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const box=(className,parent)=>{ const e=document.createElement('div'); e.className=className; parent.append(e); return e; };
+        for (const desktop of [true,false]) for (const dir of ['ltr','rtl']) for (const axis of ['nsh-ox','nsh-oy','nsh-oxy']) {
+          const label=[desktop?'desktop':'phone',dir,axis].join(' ');
+          const root=box('nsh-root'+(desktop?' nsh-desktop':''),document.body); root.dir=dir; root.style.height='300px';
+          const list=box('nsh-v nsh-scroll '+axis,root), spacer=box('nsh-spacer',list);
+          list.dir=dir; list._id=1; list._kind='scroll'; list._spacer=spacer; list._indicator=true;
+          list._horizontal=axis==='nsh-ox';
+          const cell=box('nsh-v',list); cell._id=2; cell._kind='cell';
+          const border=box('nsh-border b',list); list._border=border; list._borderOver=true;
+          const player=Object.create(Player.prototype);
+          player.views=new Map([[1,list],[2,cell]]); player.idiom=desktop?'desktop':'phone'; player.root=root;
+          // Right to left, the content runs left from the view's right edge.
+          const size=(w,h,cw,ch)=>{ player.op_f(['f',1,10,20,w,h]); player.op_f(['f',2,dir==='rtl'?w-cw:0,0,cw,ch]); player.op_scs(['scs',1,cw,ch]); };
+          const [cw,ch]=[axis==='nsh-oy'?200:900,axis==='nsh-ox'?100:900];
+          const placed=(what)=>{
+            // On the view's edges, but for a scroll bar of the browser's.
+            const a=list.getBoundingClientRect(), b=border.getBoundingClientRect();
+            const want=[a.left+list.clientLeft,a.top+list.clientTop,list.clientWidth,list.clientHeight], is=[b.left,b.top,b.width,b.height];
+            if (want.some((v,i)=>Math.abs(v-is[i])>0.01)) throw Error(label+' '+what+': '+is+' is not '+want);
+          };
+          size(200,100,cw,ch);
+          placed('at the start');
+          if (list.scrollWidth>Math.max(cw,list.clientWidth) || list.scrollHeight>Math.max(ch,list.clientHeight)) throw Error(label+': the border scrolls');
+          const sign=dir==='rtl'?-1:1;
+          for (const by of [130.5,1e6]) {
+            list.scrollLeft=sign*by; list.scrollTop=by;
+            if (!list.scrollLeft && !list.scrollTop) throw Error(label+': not scrolled');
+            placed('scrolled by '+by);
+            // Presses on the border reach the content under it.
+            if (document.elementFromPoint(100,22)!==cell) throw Error(label+': no press at the edge');
+          }
+          // Smaller, with nothing to scroll.
+          size(120.5,60.5,50,40);
+          if (list.scrollLeft || list.scrollTop || list.scrollWidth>121 || list.scrollHeight>61) throw Error(label+': still scrolls');
+          root.remove();
+        }
+        // Over the sticky cells and a pinned bar.
+        const list=box('nsh-v nsh-scroll nsh-oy nsh-sticky',document.body);
+        for (const z of [5,6]) box('nsh-track',list).style.cssText='left:0;top:0;width:100px;height:100px;z-index:'+z;
+        const border=box('nsh-border b',list);
+        list.style.cssText='left:0;top:0;width:100px;height:100px'; border.style.pointerEvents='auto';
+        if (document.elementFromPoint(50,2)!==border) throw Error('a sticky cell is over the border');
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('fading edges mask the content, not the scroll bar, without growing the scrolled area', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-fade-browser-'));
   try {

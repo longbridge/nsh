@@ -1581,7 +1581,7 @@ impl MenuItem {
     /// off the main thread and shows once it has (one that fails to load
     /// leaves the item without an icon, with a warning). GTK's menus show
     /// no icons beside labels, and a terminal shows no images. Android's own
-    /// selection menu (`selectionMenu`) shows none either; some
+    /// selection menu shows none either; some
     /// manufacturers' versions show them in its overflow. For an SF Symbol
     /// name for iOS header menus, use [`Self::symbol`] instead.
     pub fn icon(mut self, src: impl Into<ImageSrc>) -> Self {
@@ -1705,11 +1705,11 @@ fn decode(
         .collect()
 }
 
-/// Decodes the items of a selectable view's selection menu
-/// ([`super::Element::selection_menu`]), keeping their handlers under a
+/// Decodes the items of a selectable view's context menu
+/// ([`super::Element::context_menu`]), keeping their handlers under a
 /// generation that a cleanup drops when the binding is replaced or the
 /// owner goes. Shown on every OS, not the desktops alone.
-pub(crate) fn register_selection_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
+pub(crate) fn register_context_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
     let menus = super::view_menus();
     let owner = Owner::current();
     let mut handlers = Vec::new();

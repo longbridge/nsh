@@ -45,6 +45,18 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Taffy 0.15 custom measure callbacks must delegate to `taffy::compute_leaf_layout`** and only compute the content size. Returning the
   content size directly skips resolving the leaf's own style (width / height / padding / min / max), so leaves such as
   `<Image style={{width: 48}}>` end up with a zero size.
+- **Taffy sizes a flex item with an `aspectRatio` across by its content, or by the size its style asks for**, not by the size it
+  is flexed to: `flex: 1` in a row was as tall as its content (an empty box had no height), and a `width` that grew kept
+  the height of the width before. `View::ratio_cross_size` (`core/layout_tree.rs`) answers with the ratio of the flexed
+  size, and `FlexItemStyle` hides the ratio from Taffy where it would take the size from the style. An item stretched in a
+  column is as wide as its content, as in Chrome. An `aspectRatio` with a maximum across an item that is flexed, or with a
+  maximum along one whose size across is set, still follows Taffy.
+  - Taffy then takes that height for one the content gave, which percentages do not resolve against: a `100%` high photo in a
+    thumbnail kept its own height. `View::ratio_definite` marks it definite for the final layout.
+  - A minimum across written `auto` lets content enlarge the item, but not an image, a box with `overflow: "hidden"`, or an item
+    whose children take their size from it (`View::content_enlarges`).
+  - A column as wide as its content is measured with its items as they are before flexing, by the `height` in their style or by
+    their content, so it can be narrower than an item flexed in it, as in Chrome.
 - **Taffy 0.15's rounding pass is off; the core rounds layouts itself** (`rounded`, `Core::layout_origin`, the frame walk). Taffy rounds
   absolutely positioned nodes through their containing block's list of "hoisted" children, which it leaves stale: a childless node keeps
   the absolute child it last laid out, a hidden subtree's are never filled, a containing block served from the cache keeps its old ones.
@@ -861,6 +873,16 @@ Things that were found the hard way. Read the section of the area you change bef
   whether a rectangle is visible. `NshView` is a scroll container (`setScrollContainer(true)`) so that windows without a soft
   input mode resize instead of panning: the system picks the mode at the first layout, before the app's content is mounted,
   and a mode set from code afterwards is overridden. Windows that ask for `adjustPan` are left to the system.
+- **Android, the keyboard's height below Android 11**: the system has no inset of the keyboard's own there. The bottom
+  one of `getSystemWindowInset*()` is the navigation bar's height, and the keyboard's, the bar behind it included, while
+  that is up. `SafeInsets` takes the two apart by the window's stable bottom inset, the bar's height alone, as AndroidX's
+  `WindowInsetsCompat` does; `NshView`, `ModalHost` and the tab bar all go through it, so none may read that system inset
+  itself: a safe area with the keyboard in it cancels the lift of a sheet (`popup::keyboard_lift` subtracts one from the
+  other). The stable inset comes from `getRootWindowInsets()`: `DecorView` consumes it before it hands the insets on, and
+  with the 0 a view is given the navigation bar would pass for a keyboard. The `navigation_bar_height` resource is no
+  substitute, as it holds the bar's height where the bar is at the side (landscape) too. Two more differences from
+  Android 11: every window that resizes gets the keyboard's inset, the activity's under a dialog too, and a window in
+  `adjustPan` or `adjustNothing` gets none, so the keyboard's height stays 0 in it.
 - **Android, the keyboard a gesture drives has no duration**: the back swipe that dismisses the keyboard (predictive back,
   seen on Android 16) moves it by hand, and its `WindowInsetsAnimation` reports `getDurationMillis()` as -1. `KeyboardAnimation` takes the
   keyboard's curve and duration from timed moves only: -1 kept as the duration makes `ValueAnimator.setDuration` throw
@@ -891,8 +913,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, `Dialog` content placement**: `Box.place` lays a view out at its core frame directly, so the status bar offset of a
   non-translucent `Dialog` (no `statusBarTranslucent`) is a content view inside the Android dialog's container, not an offset applied to the root's layout; the dialog
   copies the activity's bar appearance (light / dark icons). `ModalHost` reads its window's own `SafeInsets` for dialogs
-  and sheets. The visible bars can omit a display cutout. Below API 30, limit the bottom system inset to the navigation
-  bar before merging the cutout, since only that system inset includes the keyboard.
+  and sheets. The visible bars can omit a display cutout. Below API 30 the keyboard is taken out of the bottom system
+  inset before merging the cutout, since only that inset includes it ("the keyboard's height below Android 11", above).
 - **Android, nested scrolling**: scroll views enable nested scrolling, or an outer vertical ScrollView intercepts every vertical
   drag meant for an inner one.
 - **Android, a zoomed scroll view in a pager**: `HorizontalScrollView` intercepts a move past the touch slop before the
@@ -1041,6 +1063,9 @@ Things that were found the hard way. Read the section of the area you change bef
   draws the glyphs hinted with the baseline on the pixel grid, a pixel or so beyond. A view with text (or a text field)
   adds a clear node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
   that (`ViewState::draw_overhang`).
+- **Glyphs reach past their text's frame**: with a `lineHeight` shorter than the font, in a taller fallback font, or in a
+  frame that rounding made a pixel shorter than the text. A browser draws them, so `text::vertical_overflow` widens the
+  view's clip and damage by as much; lines past the frame of a box too short for its text are still cut.
 - **WebKitGTK hands back keys a page did not use, except arrows**: `PageClientImpl::doneWithKeyEvent` puts unused key
   presses back into GTK (so the window's bubble-phase controllers see Escape), but always keeps arrow keys, so Alt+Left
   never reaches the window from a focused page. `native/web.rs` takes the history keys in a capture-phase controller on
