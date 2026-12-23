@@ -22,7 +22,7 @@ const { poster, loop } = effectMedia(effect.id);
   href={url(`${lang === 'zh-CN' ? 'zh-CN/' : ''}effects/${effect.id}`)}
   style={style}
   data-effect={effect.id}
-  data-filters={[effect.category, ...(effect.use === 'showpiece' ? [SHOWPIECES] : [])].map(slugOf).join(' ')}
+  data-filter={slugOf(effect.category ?? SHOWPIECES)}
   data-techniques={effect.techniques.map(slugOf).join(' ')}
   data-bare={poster ? undefined : ''}
 >

@@ -84,7 +84,7 @@ export function initWall(root: HTMLElement) {
   const wall = root.querySelector<HTMLElement>('[data-wall]')!;
   const tiles = [...wall.querySelectorAll<HTMLElement>('.effect-tile')];
   const ratios = tiles.map((tile) => Number(tile.style.getPropertyValue('--ratio')));
-  const buttons = [...root.querySelectorAll<HTMLButtonElement>('[data-filter]')];
+  const buttons = [...root.querySelectorAll<HTMLButtonElement>('button[data-filter]')];
   const chip = root.querySelector<HTMLButtonElement>('[data-technique]')!;
   const status = root.querySelector<HTMLElement>('[data-status]')!;
   const names = JSON.parse(chip.dataset.names!) as Record<string, string>;
@@ -94,7 +94,7 @@ export function initWall(root: HTMLElement) {
   const apply = () => {
     const shown = tiles.filter(
       (tile) =>
-        (!category || tile.dataset.filters!.split(' ').includes(category)) &&
+        (!category || tile.dataset.filter === category) &&
         (!technique || tile.dataset.techniques!.split(' ').includes(technique)),
     );
     const layout = wallStyles(shown.map((tile) => ratios[tiles.indexOf(tile)]));

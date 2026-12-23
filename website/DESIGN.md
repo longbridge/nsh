@@ -257,7 +257,8 @@ disabled on Dark.
   row of categories, then tiles 8px apart with 6px corners, in 4, 3, 2 or 1
   columns by the wall's width. Each tile goes to the shortest column, in order;
   the page is laid out when it is built, so nothing moves as it loads.
-- A tile is a still. A short silent loop plays while it is pointed at or
+- A tile is a still, taken in the middle of the action, not at rest. Neighbours
+  differ in tone. A short silent loop plays while it is pointed at or
   focused, and on touch in the tile nearest the middle; reduced motion and data
   saving keep the still. The player never runs in a tile.
 - The name is a glass chip at the lower start corner, shown on hover and focus,
@@ -269,7 +270,7 @@ disabled on Dark.
   scaled to fit; on a phone's screen it fills the stage without the frame.
 - Whose work an effect goes back to stands right under its name, linked:
   "Recreated from" when it is close to its source, "Inspired by" when only the
-  idea is.
+  idea is. One without a source says "Our own idea."
 - Until the demo has drawn its first frame, shaders included, a still covers
   it, then fades out in 180ms (at once with reduced motion). In the phone frame
   it is the demo's own first screen; elsewhere the tile's still, strongly
