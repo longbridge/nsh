@@ -155,7 +155,7 @@ final class SelectableView implements SelectionHandle.Owner {
         if (a == null || b == null || a.length != b.length) return false;
         for (int i = 0; i < a.length; i++) {
             if (a[i].id != b[i].id || a[i].enabled != b[i].enabled
-                    || !a[i].label.equals(b[i].label)) return false;
+                    || !java.util.Objects.equals(a[i].label, b[i].label)) return false;
         }
         return true;
     }

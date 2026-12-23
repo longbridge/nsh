@@ -777,7 +777,7 @@ define_class!(
             _configuration: &AnyObject,
             suggested: &NSArray<UIMenuElement>,
         ) -> Option<Retained<UIMenu>> {
-            Some(self.menu_with(suggested))
+            self.menu_with(suggested)
         }
 
         #[unsafe(method(editMenuInteraction:willPresentMenuForConfiguration:animator:))]
@@ -1624,8 +1624,9 @@ impl AreaResponder {
     /// The edit menu: the system's `suggested` actions when `contextMenu` is
     /// unset; when set, only the area's items, each group between separators
     /// an inline section. A chosen item reports its id as the root's `Menu`
-    /// event.
-    fn menu_with(&self, suggested: &NSArray<UIMenuElement>) -> Retained<UIMenu> {
+    /// event. `None` when `contextMenu` is set and holds no item left to
+    /// show (the system's are not merged in), so no menu opens.
+    fn menu_with(&self, suggested: &NSArray<UIMenuElement>) -> Option<Retained<UIMenu>> {
         use nsh_core::desktop::MenuItem;
         use objc2_ui_kit::{UIAction, UIMenuElementAttributes, UIMenuOptions};
 
@@ -1634,7 +1635,8 @@ impl AreaResponder {
             area.downcast_ref::<NshView>()
                 .and_then(NshView::context_menu)
         });
-        let mut children: Vec<Retained<UIMenuElement>> = if context.is_some() {
+        let context_is_set = context.is_some();
+        let mut children: Vec<Retained<UIMenuElement>> = if context_is_set {
             Vec::new()
         } else {
             suggested.to_vec()
@@ -1698,7 +1700,10 @@ impl AreaResponder {
             }
         }
         flush(&mut group, &mut children);
-        UIMenu::menuWithChildren(&NSArray::from_retained_slice(&children), mtm)
+        if context_is_set && children.is_empty() {
+            return None;
+        }
+        Some(UIMenu::menuWithChildren(&NSArray::from_retained_slice(&children), mtm))
     }
 
     /// `UIEditMenuInteraction` on the responder, if the system has it
