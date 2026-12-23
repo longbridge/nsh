@@ -248,9 +248,17 @@ in the room `--arch-room` keeps.
 
 ## Motion
 
-Entrances only: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,
+Entrances: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,
 inside `prefers-reduced-motion: no-preference`. The live dot pulses slowly
 (2.4s). Nothing conveys meaning through motion alone.
+
+Changing the theme with the switch draws the page in towards the switch for
+0.6s, then lets go: a ripple runs out and a band of light runs down the page,
+the new theme behind it (`src/lib/theme-sweep.ts`, one WebGL canvas over a
+picture of the page from `src/lib/page-picture.ts`). The light is the mark's
+citrus, out of a cool green and into its pale shine. Any press,
+key or scroll ends it at once. With reduced motion, without WebGL 2, and when
+the system's own theme changes, the theme just changes.
 
 ## Content
 

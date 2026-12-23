@@ -23,12 +23,13 @@ use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
         Foundation::{
-            E_OUTOFMEMORY, HWND, LPARAM, LRESULT, POINT, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
+            E_INVALIDARG, E_OUTOFMEMORY, HWND, LPARAM, LRESULT, POINT, VARIANT_FALSE, VARIANT_TRUE,
+            WPARAM,
         },
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
         System::{
             Com::SAFEARRAY,
-            Ole::{SafeArrayCreateVector, SafeArrayPutElement},
+            Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement},
             Variant::{
                 VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VT_UNKNOWN, VariantClear,
             },
@@ -43,7 +44,7 @@ use windows::{
     },
 };
 
-use super::{Control, Exposed, Part, is_selected, part, toggled_as};
+use super::{Control, Exposed, Part, is_selected, part, table, toggled_as};
 use crate::{
     geom::Mat4,
     surface::Surface,
@@ -161,6 +162,25 @@ impl Drop for Var {
     fn drop(&mut self) {
         // SAFETY: a VARIANT this module initialized.
         let _ = unsafe { VariantClear(&mut self.0) };
+    }
+}
+
+/// Builds an owned 1D `VT_UNKNOWN` `SAFEARRAY` of UIA providers (possibly empty).
+fn providers_safearray(providers: &[IRawElementProviderSimple]) -> Result<*mut SAFEARRAY> {
+    // SAFETY: allocates a 1D VT_UNKNOWN array; SafeArrayPutElement AddRefs
+    // each interface pointer, and partial arrays are destroyed on error.
+    unsafe {
+        let array = SafeArrayCreateVector(VT_UNKNOWN, 0, providers.len() as u32);
+        if array.is_null() {
+            return Err(Error::from_hresult(E_OUTOFMEMORY));
+        }
+        for (index, provider) in providers.iter().enumerate() {
+            if let Err(err) = SafeArrayPutElement(array, &(index as i32), provider.as_raw()) {
+                let _ = SafeArrayDestroy(array);
+                return Err(err);
+            }
+        }
+        Ok(array)
     }
 }
 
@@ -326,9 +346,10 @@ thread_local! {
     static SIBLING_CACHE: RefCell<SiblingCache> = RefCell::default();
 }
 
-/// Drops cached sibling lists (e.g. after a mount batch or structural change).
+/// Drops cached sibling and table lists (e.g. after a mount batch or structural change).
 pub(super) fn clear_sibling_cache() {
     SIBLING_CACHE.with(|c| c.borrow_mut().entries.clear());
+    table::clear_cache();
 }
 
 fn with_cached_siblings<R>(
@@ -1157,7 +1178,11 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
     IToggleProvider,
     IExpandCollapseProvider,
     ISelectionItemProvider,
-    IScrollProvider
+    IScrollProvider,
+    IGridProvider,
+    IGridItemProvider,
+    ITableProvider,
+    ITableItemProvider
 )]
 struct Element {
     key: u64,
@@ -1277,6 +1302,7 @@ fn supports_pattern(s: &ViewState, pattern: UIA_PATTERN_ID) -> bool {
         UIA_RangeValuePatternId => super::range_of(a, control).is_some(),
         UIA_ValuePatternId => s.kind == ViewKind::Input,
         UIA_ScrollPatternId => s.scroll.is_some(),
+        UIA_GridPatternId | UIA_TablePatternId => matches!(control, Control::Table | Control::Grid),
         _ => false,
     }
 }
@@ -1302,6 +1328,13 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                     id: self.id,
                 }
                 .into())
+            } else {
+                none()
+            };
+        }
+        if matches!(pattern, UIA_GridItemPatternId | UIA_TableItemPatternId) {
+            return if table::cell_info(&t.view).is_some() {
+                Ok(self.to_object().to_interface())
             } else {
                 none()
             };
@@ -1807,6 +1840,107 @@ impl IScrollProvider_Impl for Element_Impl {
 
     fn VerticallyScrollable(&self) -> Result<BOOL> {
         Ok((self.scroll_metrics()?.max.1 > 0.0).into())
+    }
+}
+
+impl IGridProvider_Impl for Element_Impl {
+    fn GetItem(&self, row: i32, column: i32) -> Result<IRawElementProviderSimple> {
+        let t = self.target()?;
+        match table::item(&t.view, row, column).ok_or_else(not_supported)? {
+            table::ItemLookup::Found(v) => Ok(simple(self.key, Some(&v))),
+            table::ItemLookup::Empty => none(),
+            table::ItemLookup::OutOfRange => Err(Error::from_hresult(E_INVALIDARG)),
+        }
+    }
+
+    fn RowCount(&self) -> Result<i32> {
+        let t = self.target()?;
+        let (rows, _) = table::dimensions(&t.view).ok_or_else(not_supported)?;
+        Ok(rows as i32)
+    }
+
+    fn ColumnCount(&self) -> Result<i32> {
+        let t = self.target()?;
+        let (_, cols) = table::dimensions(&t.view).ok_or_else(not_supported)?;
+        Ok(cols as i32)
+    }
+}
+
+impl ITableProvider_Impl for Element_Impl {
+    fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY> {
+        let t = self.target()?;
+        if !table::is_table(&t.view) {
+            return Err(not_supported());
+        }
+        providers_safearray(&[])
+    }
+
+    fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY> {
+        let t = self.target()?;
+        let headers = table::table_column_headers(&t.view).ok_or_else(not_supported)?;
+        let providers: Vec<_> = headers.iter().map(|v| simple(self.key, Some(v))).collect();
+        providers_safearray(&providers)
+    }
+
+    fn RowOrColumnMajor(&self) -> Result<RowOrColumnMajor> {
+        let t = self.target()?;
+        if !table::is_table(&t.view) {
+            return Err(not_supported());
+        }
+        Ok(RowOrColumnMajor_RowMajor)
+    }
+}
+
+impl IGridItemProvider_Impl for Element_Impl {
+    fn Row(&self) -> Result<i32> {
+        let t = self.target()?;
+        let info = table::cell_info(&t.view).ok_or_else(not_supported)?;
+        Ok(info.row as i32)
+    }
+
+    fn Column(&self) -> Result<i32> {
+        let t = self.target()?;
+        let info = table::cell_info(&t.view).ok_or_else(not_supported)?;
+        Ok(info.column as i32)
+    }
+
+    fn RowSpan(&self) -> Result<i32> {
+        let t = self.target()?;
+        if table::cell_info(&t.view).is_none() {
+            return Err(not_supported());
+        }
+        Ok(1)
+    }
+
+    fn ColumnSpan(&self) -> Result<i32> {
+        let t = self.target()?;
+        if table::cell_info(&t.view).is_none() {
+            return Err(not_supported());
+        }
+        Ok(1)
+    }
+
+    fn ContainingGrid(&self) -> Result<IRawElementProviderSimple> {
+        let t = self.target()?;
+        let info = table::cell_info(&t.view).ok_or_else(not_supported)?;
+        Ok(simple(self.key, Some(&info.table)))
+    }
+}
+
+impl ITableItemProvider_Impl for Element_Impl {
+    fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+        let t = self.target()?;
+        if table::cell_info(&t.view).is_none() {
+            return Err(not_supported());
+        }
+        providers_safearray(&[])
+    }
+
+    fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+        let t = self.target()?;
+        let headers = table::cell_column_headers(&t.view).ok_or_else(not_supported)?;
+        let providers: Vec<_> = headers.iter().map(|v| simple(self.key, Some(v))).collect();
+        providers_safearray(&providers)
     }
 }
 
@@ -2564,10 +2698,13 @@ fn control_type(c: Control) -> UIA_CONTROLTYPE_ID {
         Control::Status => UIA_StatusBarControlTypeId,
         Control::Alert
         | Control::RadioGroup
-        | Control::Grid
         | Control::Group
         | Control::Region
         | Control::Navigation => UIA_GroupControlTypeId,
+        Control::Table => UIA_TableControlTypeId,
+        Control::Grid => UIA_DataGridControlTypeId,
+        Control::Row | Control::Cell => UIA_DataItemControlTypeId,
+        Control::ColumnHeader => UIA_HeaderItemControlTypeId,
         Control::Tree => UIA_TreeControlTypeId,
         Control::TreeItem => UIA_TreeItemControlTypeId,
         Control::CheckBox => UIA_CheckBoxControlTypeId,
@@ -2689,6 +2826,633 @@ mod tests {
         assert_eq!(control_type(Control::Dialog), UIA_PaneControlTypeId);
         assert_eq!(control_type(Control::AlertDialog), UIA_PaneControlTypeId);
         assert_eq!(control_type(Control::TabPanel), UIA_PaneControlTypeId);
+        assert_eq!(control_type(Control::Table), UIA_TableControlTypeId);
+        assert_eq!(control_type(Control::Grid), UIA_DataGridControlTypeId);
+        assert_eq!(control_type(Control::Row), UIA_DataItemControlTypeId);
+        assert_eq!(control_type(Control::Cell), UIA_DataItemControlTypeId);
+        assert_eq!(
+            control_type(Control::ColumnHeader),
+            UIA_HeaderItemControlTypeId
+        );
+    }
+
+    fn read_providers(arr: *mut SAFEARRAY) -> Vec<(String, Option<String>)> {
+        use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetUBound};
+        assert!(!arr.is_null());
+        // SAFETY: arr is an owned 1D VT_UNKNOWN SAFEARRAY returned by a provider method.
+        unsafe {
+            let ub = SafeArrayGetUBound(arr, 1).unwrap();
+            let mut out = Vec::with_capacity((ub + 1).max(0) as usize);
+            for i in 0..=ub {
+                let mut item: Option<IUnknown> = None;
+                SafeArrayGetElement(arr, &i, (&raw mut item).cast()).unwrap();
+                let p: IRawElementProviderSimple = item.unwrap().cast().unwrap();
+                let id_var = Var(p.GetPropertyValue(UIA_AutomationIdPropertyId).unwrap());
+                let name_var = Var(p.GetPropertyValue(UIA_NamePropertyId).unwrap());
+                let id = match read_var(&id_var) {
+                    VarVal::Str(s) => s,
+                    other => panic!("expected AutomationId string, got {other:?}"),
+                };
+                let name = match read_var(&name_var) {
+                    VarVal::Str(s) => Some(s),
+                    VarVal::Empty => None,
+                    other => panic!("expected Name string or empty, got {other:?}"),
+                };
+                out.push((id, name));
+            }
+            let _ = SafeArrayDestroy(arr);
+            out
+        }
+    }
+
+    #[test]
+    fn table_and_grid_expose_uia_grid_and_table_patterns() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AccessibilityState, AttributedText,
+            EventKind, EventMask, MountItem, ViewProps,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+
+        let mount = |parent: NodeId,
+                     id: NodeId,
+                     kind: ViewKind,
+                     test_id: &str,
+                     role: Role,
+                     selected: bool,
+                     pressable: bool| {
+            let mut m = surface.mounter.borrow_mut();
+            let props = ViewProps {
+                test_id: Some(test_id.into()),
+                accessibility: Accessibility {
+                    role,
+                    state: AccessibilityState {
+                        selected,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut events = EventMask::default();
+            if pressable {
+                events.set(EventKind::Press, true);
+            }
+            for item in [
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                },
+                MountItem::Events { id, events },
+            ] {
+                m.apply(surface, &item);
+            }
+        };
+        let mount_text = |parent: NodeId, id: NodeId, content: &str| {
+            {
+                let mut m = surface.mounter.borrow_mut();
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+            }
+            let v = surface.view(id).unwrap();
+            crate::text::set(
+                &v,
+                &Arc::new(AttributedText {
+                    text: content.into(),
+                    ..Default::default()
+                }),
+                &nsh_core::TextLayout(Arc::new(())),
+                Default::default(),
+            );
+        };
+
+        // Main table with grouped headers (2 header rows), body rowgroup, a
+        // pressable selected row, and a ragged second data row (1 cell).
+        mount(
+            ROOT_ID,
+            10,
+            ViewKind::View,
+            "orders",
+            Role::Table,
+            false,
+            false,
+        );
+        mount(
+            10,
+            11,
+            ViewKind::View,
+            "thead",
+            Role::RowGroup,
+            false,
+            false,
+        );
+        mount(11, 12, ViewKind::View, "group-row", Role::Row, false, false);
+        mount(
+            12,
+            13,
+            ViewKind::View,
+            "hdr-item-grp",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+        mount_text(13, 14, "Item");
+        mount(
+            12,
+            15,
+            ViewKind::View,
+            "hdr-meta-grp",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+        mount_text(15, 16, "Meta");
+        mount(
+            11,
+            17,
+            ViewKind::View,
+            "header-row",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(
+            17,
+            18,
+            ViewKind::View,
+            "hdr-product",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+        mount_text(18, 19, "Product");
+        mount(
+            17,
+            20,
+            ViewKind::View,
+            "hdr-quantity",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+        mount_text(20, 21, "Quantity");
+
+        mount(
+            10,
+            22,
+            ViewKind::View,
+            "tbody",
+            Role::RowGroup,
+            false,
+            false,
+        );
+        mount(22, 23, ViewKind::View, "first-row", Role::Row, true, true);
+        mount(23, 24, ViewKind::View, "apple", Role::Cell, false, false);
+        mount_text(24, 25, "Apple");
+        mount(23, 26, ViewKind::View, "three", Role::Cell, false, false);
+        mount_text(26, 27, "3");
+
+        mount(
+            22,
+            28,
+            ViewKind::View,
+            "second-row",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(28, 29, ViewKind::View, "pear", Role::Cell, false, false);
+        mount_text(29, 30, "Pear");
+
+        // Grid with nested Table.
+        mount(
+            ROOT_ID,
+            40,
+            ViewKind::View,
+            "outer-grid",
+            Role::Grid,
+            false,
+            false,
+        );
+        mount(40, 41, ViewKind::View, "grid-row", Role::Row, false, false);
+        mount(
+            41,
+            42,
+            ViewKind::View,
+            "grid-cell",
+            Role::Cell,
+            false,
+            false,
+        );
+        mount(
+            41,
+            43,
+            ViewKind::View,
+            "nested-table",
+            Role::Table,
+            false,
+            false,
+        );
+        mount(
+            43,
+            44,
+            ViewKind::View,
+            "nested-row",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(
+            44,
+            45,
+            ViewKind::View,
+            "nested-cell",
+            Role::Cell,
+            false,
+            false,
+        );
+
+        // Standalone row/cell/header outside any table.
+        mount(
+            ROOT_ID,
+            50,
+            ViewKind::View,
+            "lone-row",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(
+            ROOT_ID,
+            51,
+            ViewKind::View,
+            "lone-cell",
+            Role::Cell,
+            false,
+            false,
+        );
+        mount(
+            ROOT_ID,
+            52,
+            ViewKind::View,
+            "lone-hdr",
+            Role::ColumnHeader,
+            false,
+            false,
+        );
+
+        // A beyond_root popup nested under a table must stay isolated.
+        mount(
+            10,
+            60,
+            ViewKind::View,
+            "popup-root",
+            Role::None,
+            false,
+            false,
+        );
+        surface.view(60).unwrap().state_mut().props.beyond_root = true;
+        mount(60, 61, ViewKind::View, "popup-row", Role::Row, false, false);
+        mount(
+            61,
+            62,
+            ViewKind::View,
+            "popup-cell",
+            Role::Cell,
+            false,
+            false,
+        );
+
+        // A table mounted inside a beyond_root popup works independently.
+        mount(
+            60,
+            63,
+            ViewKind::View,
+            "popup-table",
+            Role::Table,
+            false,
+            false,
+        );
+        mount(
+            63,
+            64,
+            ViewKind::View,
+            "popup-trow",
+            Role::Row,
+            false,
+            false,
+        );
+        mount(
+            64,
+            65,
+            ViewKind::View,
+            "popup-tcell",
+            Role::Cell,
+            false,
+            false,
+        );
+
+        let prov = |id: NodeId| simple(surface.key(), Some(&surface.view(id).unwrap()));
+        let prop = |id: NodeId, pid: UIA_PROPERTY_ID| -> VarVal {
+            // SAFETY: GetPropertyValue initializes an owned VARIANT.
+            let v = Var(unsafe { prov(id).GetPropertyValue(pid) }.unwrap());
+            read_var(&v)
+        };
+        let auto_id = |p: &IRawElementProviderSimple| -> String {
+            // SAFETY: GetPropertyValue initializes an owned VARIANT.
+            let v = Var(unsafe { p.GetPropertyValue(UIA_AutomationIdPropertyId) }.unwrap());
+            match read_var(&v) {
+                VarVal::Str(s) => s,
+                other => panic!("expected AutomationId string, got {other:?}"),
+            }
+        };
+
+        // Control types & localized names.
+        assert_eq!(
+            prop(10, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_TableControlTypeId.0)
+        );
+        assert_eq!(
+            prop(11, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_GroupControlTypeId.0)
+        );
+        assert_eq!(
+            prop(23, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(23, UIA_LocalizedControlTypePropertyId),
+            VarVal::Str("row".to_owned())
+        );
+        assert_eq!(
+            prop(24, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(18, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_HeaderItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(40, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataGridControlTypeId.0)
+        );
+
+        // Pressable selected row retains Invoke & SelectionItem and has no GridItem/TableItem.
+        let first_row = prov(23);
+        // SAFETY: COM pattern queries on live providers.
+        unsafe {
+            assert!(first_row.GetPatternProvider(UIA_InvokePatternId).is_ok());
+            assert!(
+                first_row
+                    .GetPatternProvider(UIA_SelectionItemPatternId)
+                    .is_ok()
+            );
+            assert!(first_row.GetPatternProvider(UIA_GridItemPatternId).is_err());
+            assert!(
+                first_row
+                    .GetPatternProvider(UIA_TableItemPatternId)
+                    .is_err()
+            );
+        }
+
+        // Grid & Table patterns on the main table (popup-row excluded).
+        let orders = prov(10);
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let grid: IGridProvider = orders
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(grid.RowCount().unwrap(), 4);
+            assert_eq!(grid.ColumnCount().unwrap(), 2);
+            assert_eq!(auto_id(&grid.GetItem(0, 0).unwrap()), "hdr-item-grp");
+            assert_eq!(auto_id(&grid.GetItem(1, 1).unwrap()), "hdr-quantity");
+            assert_eq!(auto_id(&grid.GetItem(2, 0).unwrap()), "apple");
+            assert_eq!(auto_id(&grid.GetItem(2, 1).unwrap()), "three");
+            assert_eq!(auto_id(&grid.GetItem(3, 0).unwrap()), "pear");
+
+            // Empty slot in a ragged row returns S_OK with empty error.
+            let empty_err = grid.GetItem(3, 1).unwrap_err();
+            assert_eq!(empty_err.code(), HRESULT(0));
+
+            // Out-of-range coordinates return E_INVALIDARG.
+            for (r, c) in [(-1, 0), (0, -1), (4, 0), (0, 2)] {
+                let err = grid.GetItem(r, c).unwrap_err();
+                assert_eq!(err.code(), E_INVALIDARG, "({r}, {c})");
+            }
+
+            let tbl: ITableProvider = orders
+                .GetPatternProvider(UIA_TablePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(tbl.RowOrColumnMajor().unwrap(), RowOrColumnMajor_RowMajor);
+            assert!(read_providers(tbl.GetRowHeaders().unwrap()).is_empty());
+            assert_eq!(
+                read_providers(tbl.GetColumnHeaders().unwrap()),
+                vec![
+                    ("hdr-item-grp".to_owned(), Some("Item".to_owned())),
+                    ("hdr-meta-grp".to_owned(), Some("Meta".to_owned())),
+                    ("hdr-product".to_owned(), Some("Product".to_owned())),
+                    ("hdr-quantity".to_owned(), Some("Quantity".to_owned())),
+                ]
+            );
+        }
+
+        // GridItem & TableItem on body cell "three" (2, 1) and header "hdr-quantity" (1, 1).
+        let three = prov(26);
+        let hdr_qty = prov(20);
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let gi: IGridItemProvider = three
+                .GetPatternProvider(UIA_GridItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(gi.Row().unwrap(), 2);
+            assert_eq!(gi.Column().unwrap(), 1);
+            assert_eq!(gi.RowSpan().unwrap(), 1);
+            assert_eq!(gi.ColumnSpan().unwrap(), 1);
+            assert_eq!(auto_id(&gi.ContainingGrid().unwrap()), "orders");
+
+            let ti: ITableItemProvider = three
+                .GetPatternProvider(UIA_TableItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert!(read_providers(ti.GetRowHeaderItems().unwrap()).is_empty());
+            assert_eq!(
+                read_providers(ti.GetColumnHeaderItems().unwrap()),
+                vec![
+                    ("hdr-meta-grp".to_owned(), Some("Meta".to_owned())),
+                    ("hdr-quantity".to_owned(), Some("Quantity".to_owned())),
+                ]
+            );
+
+            // Header cell never reports itself, but still reports ancestor column headers.
+            let hti: ITableItemProvider = hdr_qty
+                .GetPatternProvider(UIA_TableItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(
+                read_providers(hti.GetColumnHeaderItems().unwrap()),
+                vec![("hdr-meta-grp".to_owned(), Some("Meta".to_owned()))]
+            );
+        }
+
+        // Nested table isolation.
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let outer_grid: IGridProvider = prov(40)
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(outer_grid.RowCount().unwrap(), 1);
+            assert_eq!(outer_grid.ColumnCount().unwrap(), 1);
+
+            let nested_tbl: IGridProvider = prov(43)
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(nested_tbl.RowCount().unwrap(), 1);
+            assert_eq!(nested_tbl.ColumnCount().unwrap(), 1);
+
+            let nested_gi: IGridItemProvider = prov(45)
+                .GetPatternProvider(UIA_GridItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(
+                (nested_gi.Row().unwrap(), nested_gi.Column().unwrap()),
+                (0, 0)
+            );
+            assert_eq!(
+                auto_id(&nested_gi.ContainingGrid().unwrap()),
+                "nested-table"
+            );
+        }
+
+        // Popup table isolation: popup-cell has no table, popup-tcell belongs to popup-table.
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            assert!(prov(62).GetPatternProvider(UIA_GridItemPatternId).is_err());
+            assert!(prov(62).GetPatternProvider(UIA_TableItemPatternId).is_err());
+
+            let popup_gi: IGridItemProvider = prov(65)
+                .GetPatternProvider(UIA_GridItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(auto_id(&popup_gi.ContainingGrid().unwrap()), "popup-table");
+            assert_eq!(
+                (popup_gi.Row().unwrap(), popup_gi.Column().unwrap()),
+                (0, 0)
+            );
+        }
+
+        // Standalone rows/cells/headers outside a table expose no GridItem/TableItem.
+        for id in [50, 51, 52] {
+            let p = prov(id);
+            // SAFETY: COM pattern queries on live providers.
+            unsafe {
+                assert!(p.GetPatternProvider(UIA_GridItemPatternId).is_err());
+                assert!(p.GetPatternProvider(UIA_TableItemPatternId).is_err());
+            }
+        }
+        assert_eq!(
+            prop(50, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(51, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_DataItemControlTypeId.0)
+        );
+        assert_eq!(
+            prop(52, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_HeaderItemControlTypeId.0)
+        );
+
+        // Hiding a header row via style.hidden updates RowCount, cell coordinates, and headers.
+        surface.view(12).unwrap().state_mut().style.hidden = true;
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let grid: IGridProvider = orders
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(grid.RowCount().unwrap(), 3);
+            let gi: IGridItemProvider = three
+                .GetPatternProvider(UIA_GridItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!((gi.Row().unwrap(), gi.Column().unwrap()), (1, 1));
+            let tbl: ITableProvider = orders
+                .GetPatternProvider(UIA_TablePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(
+                read_providers(tbl.GetColumnHeaders().unwrap()),
+                vec![
+                    ("hdr-product".to_owned(), Some("Product".to_owned())),
+                    ("hdr-quantity".to_owned(), Some("Quantity".to_owned())),
+                ]
+            );
+            // Single remaining header row reports empty column header items for itself.
+            let hti: ITableItemProvider = hdr_qty
+                .GetPatternProvider(UIA_TableItemPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert!(read_providers(hti.GetColumnHeaderItems().unwrap()).is_empty());
+        }
+
+        // Hiding a data row via accessibility.hidden updates RowCount immediately.
+        surface
+            .view(28)
+            .unwrap()
+            .state_mut()
+            .props
+            .accessibility
+            .hidden = true;
+        // SAFETY: COM calls on live providers.
+        unsafe {
+            let grid: IGridProvider = orders
+                .GetPatternProvider(UIA_GridPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(grid.RowCount().unwrap(), 2);
+        }
+
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
     #[test]
@@ -4521,5 +5285,340 @@ mod tests {
         crate::access::clear_focus(surface, ROOT_ID);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[nsh_core::prelude::component]
+    fn ScrolledFixedDataTable() -> impl nsh_core::prelude::IntoElement {
+        use nsh_base::{
+            DataTable, DataTableApi, DataTableColumn, DataTableRows, data_table,
+            data_table::ColumnFixed,
+        };
+        use nsh_core::prelude::*;
+
+        let table = component_ref::<DataTable>();
+        let col = |key: &str, title: &str, width: f32, fixed: ColumnFixed| {
+            let mut c = DataTableColumn::default();
+            c.key = key.to_owned().into();
+            c.title = Some(title.to_owned().into());
+            c.width = Some(px(width));
+            c.fixed = fixed;
+            c
+        };
+        let columns = vec![
+            col("id", "ID", 60.0, ColumnFixed::Left),
+            col("symbol", "Symbol", 80.0, ColumnFixed::Left),
+            col("name", "Name", 100.0, ColumnFixed::None),
+            col("market", "Market", 90.0, ColumnFixed::None),
+            col("price", "Price", 90.0, ColumnFixed::None),
+            col("chg", "Chg%", 90.0, ColumnFixed::None),
+            col("volume", "Volume", 100.0, ColumnFixed::None),
+            col("high", "High", 90.0, ColumnFixed::None),
+            col("action", "Action", 70.0, ColumnFixed::Right),
+        ];
+        let count = 60usize;
+        let col_vals = |prefix: &str| -> Vec<String> {
+            (0..count).map(|i| format!("{prefix}{i:02}")).collect()
+        };
+        let rows = DataTableRows::new(count)
+            .texts("id", col_vals("R"))
+            .texts("symbol", col_vals("SYM"))
+            .texts("name", col_vals("Name"))
+            .texts("market", col_vals("Mkt"))
+            .texts("price", col_vals("P"))
+            .texts("chg", col_vals("Chg"))
+            .texts("volume", col_vals("Vol"))
+            .texts("high", col_vals("Hi"))
+            .texts("action", col_vals("Act"));
+
+        view()
+            .flex_col()
+            .w(px(460.0))
+            .h(px(260.0))
+            .child(
+                data_table()
+                    .component_ref(&table)
+                    .test_id("stock-grid")
+                    .w(px(460.0))
+                    .h(px(220.0))
+                    .row_height(px(30.0))
+                    .header_height(px(30.0))
+                    .row_header(true)
+                    .columns(columns)
+                    .data(rows),
+            )
+            .child(
+                view()
+                    .test_id("scroll-grid")
+                    .label("Scroll")
+                    .h(px(24.0))
+                    .on_press(move || {
+                        if let Some(api) = table.api::<DataTableApi>() {
+                            api.scroll_to_offset(point(px(210.0), px(720.0)), Some(false));
+                        }
+                    }),
+            )
+    }
+
+    #[test]
+    fn data_table_with_fixed_columns_and_scrolling_exposes_screen_ordered_grid_and_headers() {
+        use nsh_core::{Bounds, Point, Size};
+        use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetUBound};
+
+        fn find_by_test_id(view: &NshView, id: &str) -> Option<NshView> {
+            if view
+                .try_state()
+                .is_some_and(|s| s.props.test_id.as_deref() == Some(id))
+            {
+                return Some(view.clone());
+            }
+            for child in view.child_views() {
+                if let Some(found) = find_by_test_id(&child, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        fn read_name(p: &IRawElementProviderSimple) -> String {
+            // SAFETY: GetPropertyValue on a live provider.
+            let v = Var(unsafe { p.GetPropertyValue(UIA_NamePropertyId).unwrap() });
+            match read_var(&v) {
+                VarVal::Str(s) => s,
+                VarVal::Empty => String::new(),
+                other => panic!("expected Name string or empty, got {other:?}"),
+            }
+        }
+
+        fn read_names(arr: *mut SAFEARRAY) -> Vec<String> {
+            assert!(!arr.is_null());
+            // SAFETY: arr is an owned 1D VT_UNKNOWN SAFEARRAY returned by a provider method.
+            unsafe {
+                let ub = SafeArrayGetUBound(arr, 1).unwrap();
+                let mut out = Vec::with_capacity((ub + 1).max(0) as usize);
+                for i in 0..=ub {
+                    let mut item: Option<IUnknown> = None;
+                    SafeArrayGetElement(arr, &i, (&raw mut item).cast()).unwrap();
+                    let p: IRawElementProviderSimple = item.unwrap().cast().unwrap();
+                    out.push(read_name(&p));
+                }
+                let _ = SafeArrayDestroy(arr);
+                out
+            }
+        }
+
+        fn read_runtime_id(frag: &IRawElementProviderFragment) -> Vec<i32> {
+            // SAFETY: GetRuntimeId returns an owned 1D VT_I4 SAFEARRAY.
+            unsafe {
+                let arr = frag.GetRuntimeId().unwrap();
+                assert!(!arr.is_null());
+                let ub = SafeArrayGetUBound(arr, 1).unwrap();
+                let mut out = Vec::with_capacity((ub + 1).max(0) as usize);
+                for i in 0..=ub {
+                    let mut v = 0i32;
+                    SafeArrayGetElement(arr, &i, (&raw mut v).cast()).unwrap();
+                    out.push(v);
+                }
+                let _ = SafeArrayDestroy(arr);
+                out
+            }
+        }
+
+        fn cell_text(p: &IRawElementProviderSimple) -> String {
+            let own = read_name(p);
+            if !own.is_empty() {
+                return own;
+            }
+            let frag: IRawElementProviderFragment = p.cast().unwrap();
+            walk_children(&frag)
+                .into_iter()
+                .map(|c| match read_prop(&c, UIA_NamePropertyId) {
+                    VarVal::Str(s) => s,
+                    _ => String::new(),
+                })
+                .collect()
+        }
+
+        fn expected_value(header: &str, row_id: usize) -> String {
+            let prefix = match header {
+                "ID" => "R",
+                "Symbol" => "SYM",
+                "Name" => "Name",
+                "Market" => "Mkt",
+                "Price" => "P",
+                "Chg%" => "Chg",
+                "Volume" => "Vol",
+                "High" => "Hi",
+                "Action" => "Act",
+                other => panic!("unexpected column header {other:?}"),
+            };
+            format!("{prefix}{row_id:02}")
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        env.window = Size::new(Points(460.0), Points(260.0));
+        surface.environment.set(env);
+        surface.root.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(460.0), Points(260.0)),
+        );
+        surface.start(nsh_engine::EngineConfig {
+            viewport: Size::new(Points(460.0), Points(260.0)),
+            ..nsh_engine::EngineConfig::new(nsh_core::element::Root::new::<ScrolledFixedDataTable>(
+                || (),
+            ))
+        });
+
+        let drain = || {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            surface.control(|c| c.flush(move |_| tx.send(()).unwrap()));
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            surface.drain();
+        };
+        for _ in 0..3 {
+            drain();
+        }
+
+        let grid_view = find_by_test_id(&surface.root, "stock-grid").expect("DataTable view");
+        let scroll_btn = find_by_test_id(&surface.root, "scroll-grid").expect("scroll button");
+
+        let verify_grid = |grid_view: &NshView| -> (Vec<String>, Vec<usize>) {
+            let grid_simple: IRawElementProviderSimple = Element {
+                key: surface.key(),
+                id: grid_view.id(),
+            }
+            .into();
+            let grid_frag: IRawElementProviderFragment = grid_simple.cast().unwrap();
+            let grid_rid = read_runtime_id(&grid_frag);
+
+            // SAFETY: COM pattern calls on live providers.
+            unsafe {
+                let grid: IGridProvider = grid_simple
+                    .GetPatternProvider(UIA_GridPatternId)
+                    .unwrap()
+                    .cast()
+                    .unwrap();
+                let table: ITableProvider = grid_simple
+                    .GetPatternProvider(UIA_TablePatternId)
+                    .unwrap()
+                    .cast()
+                    .unwrap();
+
+                let row_count = grid.RowCount().unwrap();
+                let col_count = grid.ColumnCount().unwrap();
+                assert!(
+                    row_count > 2 && row_count < 61,
+                    "expected virtualized mounted row count (not doubled per region), got {row_count}"
+                );
+                assert!(col_count >= 4, "expected >= 4 columns, got {col_count}");
+
+                let headers = read_names(table.GetColumnHeaders().unwrap());
+                assert_eq!(headers.len(), col_count as usize);
+                assert_eq!(headers.first().map(String::as_str), Some("ID"));
+                assert_eq!(headers.get(1).map(String::as_str), Some("Symbol"));
+                assert_eq!(headers.last().map(String::as_str), Some("Action"));
+
+                let unique: std::collections::HashSet<&str> =
+                    headers.iter().map(String::as_str).collect();
+                assert_eq!(
+                    unique.len(),
+                    headers.len(),
+                    "duplicate headers: {headers:?}"
+                );
+
+                for c in 0..col_count {
+                    let item = grid.GetItem(0, c).unwrap();
+                    assert_eq!(read_name(&item), headers[c as usize]);
+                }
+
+                let mut row_ids = Vec::with_capacity((row_count - 1) as usize);
+                for r in 1..row_count {
+                    let first = grid.GetItem(r, 0).unwrap();
+                    let first_text = cell_text(&first);
+                    let row_id: usize = first_text
+                        .strip_prefix('R')
+                        .unwrap_or_else(|| panic!("unexpected ID cell {first_text:?} at row {r}"))
+                        .parse()
+                        .unwrap();
+                    if let Some(&prev) = row_ids.last() {
+                        assert_eq!(
+                            row_id,
+                            prev + 1,
+                            "body rows out of screen order at UIA row {r}: {prev} -> {row_id}"
+                        );
+                    }
+                    row_ids.push(row_id);
+
+                    for c in 0..col_count {
+                        let item = grid.GetItem(r, c).unwrap();
+                        let grid_item: IGridItemProvider = item.cast().unwrap();
+                        let table_item: ITableItemProvider = item.cast().unwrap();
+                        assert_eq!(grid_item.Row().unwrap(), r);
+                        assert_eq!(grid_item.Column().unwrap(), c);
+                        let containing: IRawElementProviderFragment =
+                            grid_item.ContainingGrid().unwrap().cast().unwrap();
+                        assert_eq!(read_runtime_id(&containing), grid_rid);
+
+                        let col_headers = read_names(table_item.GetColumnHeaderItems().unwrap());
+                        assert_eq!(
+                            col_headers,
+                            vec![headers[c as usize].clone()],
+                            "wrong header for cell ({r}, {c})"
+                        );
+                        assert_eq!(
+                            cell_text(&item),
+                            expected_value(&headers[c as usize], row_id),
+                            "cell value mismatch for header {:?} at UIA ({r}, {c})",
+                            headers[c as usize]
+                        );
+                    }
+                }
+                (headers, row_ids)
+            }
+        };
+
+        let (headers_before, rows_before) = verify_grid(&grid_view);
+        assert_eq!(rows_before[0], 0);
+        assert!(
+            headers_before.iter().any(|h| h == "Name"),
+            "expected Name column before scroll: {headers_before:?}"
+        );
+
+        let btn_simple: IRawElementProviderSimple = Element {
+            key: surface.key(),
+            id: scroll_btn.id(),
+        }
+        .into();
+        // SAFETY: Invoke on live test button provider.
+        unsafe {
+            let invoke: IInvokeProvider = btn_simple
+                .GetPatternProvider(UIA_InvokePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            invoke.Invoke().unwrap();
+        }
+        for _ in 0..3 {
+            drain();
+        }
+
+        let (headers_after, rows_after) = verify_grid(&grid_view);
+        assert!(
+            rows_after[0] >= 10,
+            "expected vertical scroll and slot recycling, got first row {}",
+            rows_after[0]
+        );
+        assert!(
+            headers_after.iter().any(|h| h == "Volume" || h == "High"),
+            "expected horizontal scroll to reveal Volume/High, got {headers_after:?}"
+        );
+
+        app.stop();
+        // SAFETY: the window belongs to this test thread.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
     }
 }

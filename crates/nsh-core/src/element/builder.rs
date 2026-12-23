@@ -1184,29 +1184,41 @@ pub trait Element: IntoElement + Sized {
         self
     }
 
-    /// The app's items of the selection menu of this selectable view
-    /// ([`Self::selectable`]; TSX `selectionMenu`): shown after the
-    /// system's own (Copy, Select All, Look Up, Share…), which stay, in
-    /// iOS's edit menu (iOS 16 and later), Android's floating text actions
-    /// and the desktops' secondary-click menu; the web shows the browser's
-    /// menu alone. Each item's
-    /// [`MenuItem::on_select`](super::desktop::MenuItem::on_select) runs
-    /// when it is chosen; the selected text is the one
+    /// The selection menu of this selectable view ([`Self::selectable`];
+    /// TSX `contextMenu`): unset (`None`, the default) keeps each platform's
+    /// own menu (Copy, Select All, Look Up, Share… on iOS 16 and later,
+    /// Android's floating text actions and the desktops' secondary-click
+    /// menu; the web keeps the browser's menu). Set to items, the app's menu
+    /// replaces the system's entirely, with no automatic item merged in; an
+    /// empty list shows no menu, for an app drawing its own bar of actions
+    /// over the selection (from
+    /// [`Interactive::on_text_selection_change`]'s `page_bounds`). The
+    /// highlight, the handles, copying and the selection events stay. Each
+    /// item's [`MenuItem::on_select`](super::desktop::MenuItem::on_select)
+    /// runs when it is chosen; the selected text is the one
     /// [`Interactive::on_text_selection_change`] last reported. Plain items
-    /// and separators only: submenus, roles, shortcuts and check marks are
-    /// left out. The outermost selectable view's items are the selection's.
+    /// and separators, plus Copy / Select All roles with the system's labels
+    /// and actions on the selection: other roles, submenus, shortcuts and
+    /// check marks are left out. The outermost selectable view's menu is the
+    /// selection's.
     ///
     /// ```ignore
     /// view()
     ///     .selectable(true)
-    ///     .selection_menu(vec![
+    ///     .context_menu(vec![
     ///         MenuItem::new("Highlight").on_select(highlight),
     ///         MenuItem::new("Define").on_select(define),
     ///     ])
+    ///
+    /// // No native menu: the app draws its own selection bar.
+    /// view().selectable(true).context_menu(Vec::new())
     /// ```
-    fn selection_menu(mut self, items: impl IntoReactive<Vec<super::desktop::MenuItem>>) -> Self {
-        super::host::bind_prop(self.node(), items, |items| {
-            Prop::SelectionMenu(super::desktop::register_selection_menu(items))
+    fn context_menu(
+        mut self,
+        menu: impl IntoReactive<Option<Vec<super::desktop::MenuItem>>>,
+    ) -> Self {
+        super::host::bind_prop(self.node(), menu, |menu| {
+            Prop::ContextMenu(menu.map(super::desktop::register_context_menu))
         });
         self
     }
