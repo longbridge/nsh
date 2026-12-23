@@ -3121,10 +3121,16 @@ pub trait Styled: Sized {
     /// ```
     /// use nsh_core::prelude::*;
     ///
-    /// // A card without its top right corner, and a panel without its top.
+    /// // A card whose top right corner is cut off, at any size.
     /// view().clip_path("polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)");
-    /// let hidden = signal(8.0);
-    /// view().clip_path(move || format!("inset({}px 0 0 round 12px)", hidden.get()));
+    ///
+    /// // By as much as `cut` says.
+    /// fn card(cut: Signal<f32>) -> impl IntoElement {
+    ///     view().clip_path(move || {
+    ///         let cut = cut.get();
+    ///         format!("polygon(0 0, calc(100% - {cut}px) 0, 100% {cut}px, 100% 100%, 0 100%)")
+    ///     })
+    /// }
     /// ```
     ///
     /// or is a [`ClipInset`], the same `inset()` built in Rust. Its changes
@@ -4882,12 +4888,14 @@ mod tests {
     #[test]
     fn a_clip_path_takes_css_or_an_inset() {
         // The clip path a style ends up with, set after another.
-        fn clip(value: impl IntoReactive<ClipPathValue>) -> Option<ClipPath> {
+        fn clip(value: impl IntoReactive<ClipPathValue>) -> Option<crate::ClipPath> {
             let mut refinement = StyleRefinement::default()
                 .clip_path(ClipInset::new().inset(px(1.0)))
                 .clip_path(value);
-            let mut resolved = StyleRefinement::default();
-            resolved.entries = std::mem::take(&mut refinement.entries);
+            let mut resolved = StyleRefinement {
+                entries: std::mem::take(&mut refinement.entries),
+                ..Default::default()
+            };
             for part in &refinement.bound {
                 part(&mut resolved);
             }
@@ -4909,6 +4917,11 @@ mod tests {
         );
         assert_eq!(clip(move || inset), Some(inset.into()));
         assert_eq!(clip("none"), None);
+        // Signals, as of any other style's value.
+        let runtime = crate::element::Runtime::default();
+        let _entered = runtime.enter();
+        assert_eq!(clip(crate::element::signal(inset)), Some(inset.into()));
+        assert_eq!(clip(crate::element::signal(bevel.to_owned())), css(bevel));
         // What is no shape sets nothing.
         assert_eq!(clip("polygon(0)"), css("inset(1px)"));
     }
