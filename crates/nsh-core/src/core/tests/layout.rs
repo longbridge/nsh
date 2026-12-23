@@ -1685,9 +1685,10 @@ fn hug_height(container: &[(&str, StyleValue)], item: &[(&str, StyleValue)]) -> 
 fn a_box_sized_by_its_content_holds_what_percentages_add() {
     let (number, text) = (StyleValue::Number, StyleValue::Str);
     let row = ("flexDirection", text("row"));
+    let wrap = ("flexWrap", text("wrap"));
     let absolute = ("position", text("absolute"));
     // 10%, 20% and 50% of the 120 the first item makes the container.
-    let cases: [(&[_], &[_], f32); 9] = [
+    let cases: [(&[_], &[_], f32); 11] = [
         (&[], &[("padding", text("10%"))], 10.0 + 34.0),
         (&[], &[("marginTop", text("10%"))], 10.0 + 22.0),
         (
@@ -1708,6 +1709,9 @@ fn a_box_sized_by_its_content_holds_what_percentages_add() {
         (&[absolute], &[("paddingTop", text("20%"))], 10.0 + 34.0),
         // 160 wide: both items side by side.
         (&[row], &[("marginTop", text("10%"))], 26.0),
+        // No longer side by side in 160, once 50% is 80 and 10% is 16.
+        (&[row, wrap], &[("flexBasis", text("50%"))], 20.0),
+        (&[row, wrap, ("columnGap", text("10%"))], &[], 20.0),
         // What does not read the width keeps its size, and what is out of
         // the flow does not count.
         (&[], &[("padding", number(5.0))], 10.0 + 20.0),

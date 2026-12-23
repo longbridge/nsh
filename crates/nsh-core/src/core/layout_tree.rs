@@ -1566,11 +1566,16 @@ where
     // the answer comes from the cache.
     if inputs.axis != RequestedAxis::Horizontal && inputs.known_dimensions.width.is_none() {
         let own = n.style.size.width.into_raw();
+        // In a row an item's `flexBasis` and the gap between two of them are
+        // widths too.
         let reads_width = !is_definite_dim(own, inputs.parent_size.width.is_some())
-            && view.child_ids(node).any(|child| {
-                let style = &view.node(child).style;
-                !style.position.is_out_of_flow() && reads_parent(style).width
-            });
+            && (!vertical && is_percent(n.style.gap.width.into_raw())
+                || view.child_ids(node).any(|child| {
+                    let n = view.node(child);
+                    !n.style.position.is_out_of_flow()
+                        && (n.reads_parent.width
+                            || !vertical && is_percent(n.style.flex_basis.into_raw()))
+                }));
         let space = inputs.available_space.width.into_option();
         if reads_width || (vertical && space.is_some()) {
             let width = view

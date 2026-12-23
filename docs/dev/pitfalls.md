@@ -109,9 +109,9 @@ Things that were found the hard way. Read the section of the area you change bef
   min-content size); text has no cheap min-content and reports its natural width, so `flex: 1` text in a row could not shrink and
   overflowed instead of wrapping. Yoga has no automatic minimum.
 - **A container sized by its content works out its width first, then lays its items out at it** (`layout_tree::compute_flex_layout`), when
-  an item reads that width: a percentage in its size, limits, padding or margins. In one pass Taffy measures the height while the width
-  is unknown, with the percentages as nothing or the content's own, and the items paint past the container
-  (`a_box_sized_by_its_content_holds_what_percentages_add`). Items that read nothing take the one pass as before.
+  an item reads that width: a percentage in its size, limits, padding or margins, and in a row its `flexBasis` or the gap. In one pass
+  Taffy measures the height while the width is unknown, with the percentages as nothing or the content's own, and the items paint past
+  the container (`a_box_sized_by_its_content_holds_what_percentages_add`). Items that read nothing take the one pass as before.
 - **`MountItem::Insert` positions by sibling (`before`), not by index**: platforms insert their own subviews into containers
   (`UIRefreshControl` at the bottom, scroll indicators), which would shift indices.
 - **Platforms clamp scroll offsets to the content**: UIKit clamps `contentOffset` when `contentSize` shrinks, Android's
