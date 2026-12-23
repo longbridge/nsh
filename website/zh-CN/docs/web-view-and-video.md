@@ -81,7 +81,7 @@ pub fn App() -> impl IntoElement {
 | `allowOrigin` | `string` | | 除 `webview.hosts` 之外，这个网页视图还可以显示和导航到的一个源，用于应用运行时才知道的源（例如用户填写的服务器）：`scheme://host[:port]`，`http` 或 `https`，精确匹配（相同的 scheme、主机和端口，不包括子域名）。需要在 [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview) 中声明 `"runtimeOrigin": true`；其他值会被拒绝并给出提示。与 `src` 在同一次渲染中设置时，对这个 `src` 生效；之后再改，从下一次导航开始生效。其他网页视图和页面打开的窗口都没有它。 |
 | `allowNavigation` | `string[]` | | 收窄这个网页视图可以显示和导航到的主机，写法与 `webview.hosts` 相同（`*`、`*.example.com` 或主机名）。不在其中的页面在发出请求前就被拒绝，并通过 `onError` 报告，`code` 为 `ERR_ACCESS_DENIED`，带上 `url`。它不会放宽应用的授权；空列表拒绝所有网页；无法解析的模式会被拒绝并给出提示。其他 scheme（`about:blank`、应用自己的文件和 URL scheme）仍按应用自己的规则。 |
 | `injectedJavaScript` | `string` | | 每个页面加载完成后运行。 |
-| `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自己的脚本之前运行。Android 上 `html` 页面也是如此，但从 URL 加载的页面在开始加载时运行，可能晚于页面最早的脚本。 |
+| `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自己的脚本之前运行。请通过 `window` 与页面共享名称（`window.bridge = {…}`）：在 Android 和 Windows 上，顶层的 `const`、`let`、`class` 只在这段脚本内有效。在 Android 9 之前的系统或旧版 Android System WebView 上，从 URL 加载的页面可能在自己最早的脚本之后才运行它。 |
 | `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。 |
 | `scrollable` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。在 `Scroll` 中时，页面没有用到的拖动（页面自己的滚动区域在滚动，或用 `preventDefault`、`touch-action: none` 占用的除外）会滚动这个 `Scroll`，与 iOS 一致。 |
 | `userAgent` | `string` | | 浏览器的 user agent 字符串。 |

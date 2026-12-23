@@ -355,7 +355,8 @@ fn Totals() -> impl IntoElement {
 - `effect` is for leaving the graph: saving, logging, calling a platform service, starting a task. **Do not use it to
   copy one signal into another**; that is a `computed`. An effect writing a signal it reads will loop.
 - `cleanup(|| ..)` inside an effect runs before the effect's next run and when its owner goes. In a body, it runs when
-  the component goes.
+  the component goes. It still reads and writes the signals made there: they go after it. A write to
+  one of them there updates no `computed` and wakes nothing.
 
 ### dynamic, when, each
 

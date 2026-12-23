@@ -33,16 +33,17 @@ pub(crate) fn begin_frame() -> cache::FrameGuard {
     cache::FrameGuard::begin()
 }
 
-/// Drops cached decoration bitmaps and pooled offscreen device contexts.
+/// Drops cached decoration bitmaps, gradient stops and pooled offscreen
+/// device contexts.
 pub(crate) fn clear_caches() {
     cache::clear();
+    gradient::clear_thread_cache();
     layer::clear();
 }
 
 /// Drops every thread-local Direct2D resource cached by decoration drawing.
 pub(crate) fn clear_thread_cache() {
     clear_caches();
-    gradient::clear_thread_cache();
     let _ = STROKES.try_with(|s| s.borrow_mut().take());
 }
 
