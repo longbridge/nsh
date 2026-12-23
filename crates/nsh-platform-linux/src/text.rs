@@ -2700,11 +2700,18 @@ fn layout_vertical_overflow(
     height: f32,
 ) -> (f32, f32) {
     let (mut above, mut below) = (0.0f32, 0.0f32);
-    for run in &layout.runs {
-        let baseline = top + run.baseline;
-        // Only of lines whose baseline is in the frame: a box too short for
-        // its text still cuts the lines past it.
-        if (0.0..=height).contains(&baseline) {
+    for line in &layout.lines {
+        // Only of lines whose box or baseline is in the frame: a box too
+        // short for its text still cuts the lines past it. The box counts too
+        // because a `lineHeight` well under the font's puts the baseline at
+        // its bottom, which rounding to pixels leaves outside the frame: up
+        // to a point, so a box may pass the frame by as much.
+        let (y, baseline) = (top + line.info.y.0, top + line.baseline);
+        let boxed = y >= -1.0 && y + line.info.height.0 <= height + 1.0;
+        if !boxed && !(0.0..=height).contains(&baseline) {
+            continue;
+        }
+        for run in &layout.runs[line.runs.clone()] {
             above = above.max(run.font.extents.0 - baseline);
             below = below.max(baseline + run.font.extents.1 - height);
         }
@@ -5737,6 +5744,25 @@ mod fallback_tests {
         };
         let rounded = overflow("gjpqy", 0.0, Some(natural - 0.5));
         assert_eq!(rounded, (0.0, 1.0), "a frame rounded down");
+        // A line height so tight that the baseline is at the box's bottom, in
+        // the frame it measures and in one rounded down.
+        for (font_size, line_height) in [(24.0, 16.0), (28.0, 20.0), (36.0, 24.0), (48.0, 32.0)] {
+            let mut t = one("gjpqy");
+            t.spans[0].style.font_size = Points(font_size);
+            t.spans[0].style.line_height = Points(line_height);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let l = layout.downcast::<LinuxLayout>().unwrap();
+            let bottom = l.lines[0].baseline + l.runs[0].font.extents.1;
+            for frame in [size.height.0, size.height.0.floor(), size.height.0 - 0.9] {
+                let (_, below) = layout_vertical_overflow(&t, l, 0.0, frame);
+                assert!(
+                    frame + below >= bottom,
+                    "{font_size}/{line_height} in {frame}: {below} below, glyphs to {bottom}"
+                );
+            }
+        }
         let cut = overflow("one\ntwo\nthree", 40.0, Some(40.0));
         assert_eq!(cut, (0.0, 0.0), "lines past the frame");
     }
