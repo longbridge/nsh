@@ -291,6 +291,49 @@ fn right_to_left_scroll_content_holds_its_trailing_padding_once() {
     assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(516.0, 100.0)));
 }
 
+/// A scroll view's content extent holds the borders on both sides, as the
+/// view it scrolls in does: content as long as the padding box does not
+/// scroll, and longer content scrolls until its end meets the border's
+/// inner edge.
+#[test]
+fn scroll_content_holds_its_trailing_border() {
+    for horizontal in [false, true] {
+        let (main, cross) = if horizontal {
+            ("width", "height")
+        } else {
+            ("height", "width")
+        };
+        let bordered = vec![style_op(
+            2,
+            &[
+                (main, StyleValue::Number(236.0)),
+                (cross, StyleValue::Number(100.0)),
+                ("borderTopWidth", StyleValue::Number(2.0)),
+                ("borderRightWidth", StyleValue::Number(12.0)),
+                ("borderBottomWidth", StyleValue::Number(12.0)),
+                ("borderLeftWidth", StyleValue::Number(2.0)),
+            ],
+        )];
+        let size = |main: f32| {
+            if horizontal {
+                size_pt(main, 100.0)
+            } else {
+                size_pt(100.0, main)
+            }
+        };
+        let mut c = padded_scroll(horizontal, 222.0, bordered);
+        let batch = c.commit().unwrap();
+        assert_eq!(scroll_content_size(&batch, 2), Some(size(236.0)));
+
+        apply(
+            &mut c,
+            vec![style_op(3, &[(main, StyleValue::Number(500.0))])],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(scroll_content_size(&batch, 2), Some(size(514.0)));
+    }
+}
+
 /// An absolutely positioned child reaches the extent with its own box,
 /// without the end padding that follows the content in flow, as in CSS: a
 /// child 50 points long 300 points into the padding box ends the content

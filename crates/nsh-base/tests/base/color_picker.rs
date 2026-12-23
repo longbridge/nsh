@@ -1708,3 +1708,213 @@ fn bordered_swatches_at_fractional_pixel_ratio_fill_flush_to_the_snapped_border(
         }
     }
 }
+
+#[component]
+fn PendingEyeDropper() -> impl IntoElement {
+    let color = signal(Hsla::from(rgb(0x3b82f6)));
+    let picker_disabled = signal(false);
+    let dropper_disabled = signal(false);
+    let changes = signal(0usize);
+    let ends = signal(0usize);
+    let picks = signal(0usize);
+    let marks = signal(0usize);
+    view()
+        .child(
+            color_picker()
+                .value(move || Some(color.get()))
+                .disabled(picker_disabled)
+                .on_change(move |e: &ColorPickerEvent| {
+                    if let ColorPickerEvent::Change(value, _) = e {
+                        color.set(*value);
+                        changes.update(|n| *n += 1);
+                    }
+                })
+                .on_change_end(move |_: &ColorPickerEvent| {
+                    ends.update(|n| *n += 1);
+                })
+                .child(
+                    color_eye_dropper()
+                        .test_id("dropper")
+                        .disabled(dropper_disabled)
+                        .on_pick(move |_: &Hsla| {
+                            picks.update(|n| *n += 1);
+                        })
+                        .size(px(20.0)),
+                ),
+        )
+        .child(
+            view()
+                .test_id("disable-dropper")
+                .size(px(20.0))
+                .on_press(move || dropper_disabled.set(true)),
+        )
+        .child(
+            view()
+                .test_id("disable-picker")
+                .size(px(20.0))
+                .on_press(move || picker_disabled.set(true)),
+        )
+        .child(
+            view()
+                .test_id("enable-all")
+                .size(px(20.0))
+                .on_press(move || {
+                    dropper_disabled.set(false);
+                    picker_disabled.set(false);
+                }),
+        )
+        .child(
+            view()
+                .test_id("mark")
+                .size(px(20.0))
+                .on_press(move || marks.update(|n| *n += 1)),
+        )
+        .child(text(move || {
+            format!(
+                "State {} {} {} {}",
+                changes.get(),
+                ends.get(),
+                picks.get(),
+                marks.get()
+            )
+        }))
+}
+
+#[test]
+fn an_eyedropper_disabled_while_picking_ignores_the_answer() {
+    use std::{collections::HashMap, sync::mpsc, time::Instant};
+
+    use nsh_core::{ApproxTextEngine, MountBatch, PayloadValue, ROOT_ID};
+    use nsh_engine::{Engine, MountSink};
+
+    struct ChannelSink(mpsc::Sender<MountBatch>);
+    impl MountSink for ChannelSink {
+        fn submit(&self, batch: MountBatch) {
+            let _ = self.0.send(batch);
+        }
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<PendingEyeDropper>())
+    };
+    config.environment.screen_color = true;
+    let (tx, rx) = mpsc::channel();
+    let engine =
+        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).expect("the engine starts");
+    let control = engine.control();
+
+    struct Probe {
+        rx: mpsc::Receiver<MountBatch>,
+        ids: HashMap<String, NodeId>,
+        state: String,
+        pending_picks: Vec<u32>,
+    }
+
+    impl Probe {
+        fn wait_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(self) {
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or_else(|| panic!("timed out waiting for {what}"));
+                let batch = self
+                    .rx
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+                for item in batch.items {
+                    match item {
+                        MountItem::ViewProps { id, props } => {
+                            if let Some(test_id) = props.test_id {
+                                self.ids.insert(test_id.to_string(), id);
+                            }
+                        }
+                        MountItem::Text { text, .. } => {
+                            if text.text.starts_with("State ") {
+                                self.state = text.text.to_string();
+                            }
+                        }
+                        MountItem::Command {
+                            command: Command::PickScreenColor { id },
+                            ..
+                        } => self.pending_picks.push(id),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        fn next_pick(&mut self, what: &str) -> u32 {
+            self.wait_until(what, |p| !p.pending_picks.is_empty());
+            self.pending_picks.remove(0)
+        }
+    }
+
+    let mut probe = Probe {
+        rx,
+        ids: HashMap::new(),
+        state: String::new(),
+        pending_picks: Vec::new(),
+    };
+    probe.wait_until("initial mount", |p| {
+        p.ids.contains_key("dropper") && p.state == "State 0 0 0 0"
+    });
+    let dropper = probe.ids["dropper"];
+    let disable_dropper = probe.ids["disable-dropper"];
+    let disable_picker = probe.ids["disable-picker"];
+    let enable_all = probe.ids["enable-all"];
+    let mark = probe.ids["mark"];
+
+    let press = |id| control.dispatch_event(id, EventKind::Press, EventPayload::None);
+    let answer = |id: u32, packed: u32| {
+        control.dispatch_event(
+            ROOT_ID,
+            EventKind::ScreenColor,
+            EventPayload::Map(vec![
+                ("id", PayloadValue::Number(f64::from(id))),
+                ("color", PayloadValue::Number(f64::from(packed))),
+            ]),
+        );
+    };
+
+    // 1. Disabling ColorEyeDropper itself while picking ignores the answer.
+    press(dropper);
+    let req1 = probe.next_pick("first PickScreenColor");
+    press(disable_dropper);
+    press(mark);
+    probe.wait_until("dropper disabled commit", |p| p.state.ends_with(" 1"));
+    answer(req1, 0x22c5_5eff);
+    press(mark);
+    probe.wait_until("post-answer commit 1", |p| p.state.ends_with(" 2"));
+    assert_eq!(
+        probe.state, "State 0 0 0 2",
+        "disabled ColorEyeDropper must not change color or emit Pick"
+    );
+
+    // 2. Re-enabling works (picking was reset), then disabling the parent
+    //    ColorPicker while picking also suppresses Pick and changes.
+    press(enable_all);
+    press(mark);
+    probe.wait_until("re-enable commit", |p| p.state.ends_with(" 3"));
+    press(dropper);
+    let req2 = probe.next_pick("second PickScreenColor");
+    press(disable_picker);
+    press(mark);
+    probe.wait_until("picker disabled commit", |p| p.state.ends_with(" 4"));
+    answer(req2, 0xef44_44ff);
+    press(mark);
+    probe.wait_until("post-answer commit 2", |p| p.state.ends_with(" 5"));
+    assert_eq!(
+        probe.state, "State 0 0 0 5",
+        "disabled parent ColorPicker must also suppress Pick"
+    );
+
+    // 3. Re-enabling again still allows a normal pick.
+    press(enable_all);
+    press(mark);
+    probe.wait_until("re-enable commit 2", |p| p.state.ends_with(" 6"));
+    press(dropper);
+    let req3 = probe.next_pick("third PickScreenColor");
+    answer(req3, 0x22c5_5eff);
+    probe.wait_until("enabled pick commit", |p| p.state == "State 1 1 1 6");
+}
