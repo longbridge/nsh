@@ -1,57 +1,116 @@
-import { mount, reduceMotion, Scroll, setColorScheme, Shader, ShaderTransition, signal, Text, View, windowSize } from "nsh";
+import { cleanup, createAnimatedValue, mount, reduceMotion, Scroll, setColorScheme, Shader, ShaderEffect, signal, Text, View, windowSize } from "nsh";
 import { Button, Slider } from "nsh/base";
 import { desktop, focusRing, sliderFill, sliderLook } from "./palette";
 
 // A tap sends a ripple from that point: it bends the picture it crosses and
-// leaves the next one behind. `ShaderTransition` takes a picture of what its
-// children drew before and of what they draw now, and runs the ripple between
-// the two natively, so it works for any view. Here the children are
-// landscapes, each drawn once by a shader of its own and kept, so the next
-// one is ready the moment it is asked for.
+// leaves the next one behind. A tap while one runs starts another over it, and
+// both go on. The four landscapes, each drawn by a shader of its own, are the
+// children of one `ShaderEffect`, two by two, so it holds a picture of each;
+// its shader draws the stage from them, with every ripple on a native progress
+// value of its own.
 // Inspired by Ripple transition between photos: https://kitesmotion.com/a/ripple-transition-between-photos-089819
 const PAGE = "#0e1016";
 const SURFACE = "#14171d";
 const TEXT = "#eceef1";
 const MUTED = "#9a9ea5";
 
+// How many ripples there is room for, and how many run on undisturbed.
+const RIPPLES = 6;
+const FREE = 3;
+
 const RIPPLE = /* wgsl */ `
-struct Uniforms { center: vec2f, strength: f32, density: f32 }
+struct Uniforms {
+  // The ripples, a ring whose oldest is first: where each starts (0 to 1)
+  // and the picture it brings. p0 to p5 are how far they are.
+  ripples: array<vec4f, ${RIPPLES}>,
+  first: i32, under: f32,
+  p0: f32, p1: f32, p2: f32, p3: f32, p4: f32, p5: f32,
+  strength: f32, density: f32, fade: f32,
+}
+
+// A point of a picture, in points; the pictures are laid out two by two.
+fn picture(index: f32, p: vec2f, stage: vec2f) -> vec3f {
+  let cell = vec2f(index % 2.0, floor(index / 2.0));
+  return sample_content((cell * stage + clamp(p, vec2f(1.0), stage - 1.0)) / nsh.size).rgb;
+}
+
+fn split_picture(index: f32, p: vec2f, split: vec2f, stage: vec2f) -> vec3f {
+  let c = picture(index, p, stage);
+  if (dot(split, split) < 0.01) { return c; }
+  return vec3f(picture(index, p - split, stage).r, c.g, picture(index, p + split, stage).b);
+}
 
 fn shade(uv: vec2f) -> vec4f {
-  let p = uv * nsh.size;
-  let c = uniforms.center * nsh.size;
-  let far = length(max(c, nsh.size - c));
-  let away = p - c;
-  let d = length(away);
-  let dir = away / max(d, 0.001);
+  // The stage is the middle of the box, over a corner of every picture.
+  let stage = nsh.size * 0.5;
+  var p = uv * nsh.size - stage * 0.5;
+  if (any(p < vec2f(0.0)) || any(p > stage)) { return vec4f(0.0); }
 
-  // The front runs past the farthest corner; its trail of waves fades out.
-  let t = nsh.progress;
-  let trail = 0.42 * far;
-  let front = (1.0 - pow(1.0 - t, 1.7)) * (far + trail);
-  let behind = front - d;
-  let calm = 1.0 - smoothstep(0.55, 1.0, t);
-  let envelope = smoothstep(-26.0, 14.0, behind) * exp(-max(behind, 0.0) / (trail * 0.42)) * calm;
-  let phase = behind * uniforms.density;
-  let wave = sin(phase) * envelope;
-  let slope = cos(phase) * envelope;
+  let progress = array<f32, ${RIPPLES}>(uniforms.p0, uniforms.p1, uniforms.p2, uniforms.p3, uniforms.p4, uniforms.p5);
+  var at: array<vec2f, ${RIPPLES}>;
+  var split: array<vec2f, ${RIPPLES}>;
+  var turned: array<f32, ${RIPPLES}>;
+  var glow: array<f32, ${RIPPLES}>;
+  var brings: array<f32, ${RIPPLES}>;
 
-  // The waves are lenses: they push the picture along their direction, blue
-  // a little farther than red.
-  let bend = dir * wave * uniforms.strength;
-  let split = dir * slope * uniforms.strength * 0.10;
-  let r = clamp((p - bend - split) / nsh.size, vec2f(0.001), vec2f(0.999));
-  let g = clamp((p - bend) / nsh.size, vec2f(0.001), vec2f(0.999));
-  let b = clamp((p - bend + split) / nsh.size, vec2f(0.001), vec2f(0.999));
-  let was = vec3f(sample_from(r).r, sample_from(g).g, sample_from(b).b);
-  let now = vec3f(sample_to(r).r, sample_to(g).g, sample_to(b).b);
-  let turned = smoothstep(-6.0, 44.0, behind + wave * 14.0);
-  var color = mix(was, now, turned);
+  // From the newest down: each ripple is a sheet of water over the ones
+  // before it, so it bends them too. The first that has passed hides the rest.
+  var bottom = ${RIPPLES};
+  var apart = vec2f(0.0);
+  for (var j = 0; j < ${RIPPLES}; j++) {
+    let i = (uniforms.first + ${RIPPLES - 1} - j) % ${RIPPLES};
+    let ripple = uniforms.ripples[i];
+    let t = progress[i];
+    brings[j] = ripple.z;
+    if (t >= 0.999) {
+      at[j] = p; split[j] = apart; turned[j] = 1.0; glow[j] = 0.0;
+      bottom = j;
+      break;
+    }
+    if (uniforms.fade > 0.5) {
+      at[j] = p; split[j] = vec2f(0.0); turned[j] = t; glow[j] = 0.0;
+      continue;
+    }
+    let c = ripple.xy * stage;
+    let far = length(max(c, stage - c));
+    let away = p - c;
+    let d = length(away);
+    let dir = away / max(d, 0.001);
 
-  // Light from the top left catches the crests.
-  let lit = dot(dir, normalize(vec2f(-0.6, -0.8)));
-  color += vec3f(0.012 * uniforms.strength) * slope * (0.35 + 0.65 * lit);
-  color += vec3f(0.22) * exp(-pow((behind - 8.0) / 9.0, 2.0)) * calm * smoothstep(0.0, 0.06, t);
+    // The front runs past the farthest corner; its trail of waves fades out.
+    let trail = 0.42 * far;
+    let front = (1.0 - pow(1.0 - t, 1.7)) * (far + trail);
+    let behind = front - d;
+    let calm = 1.0 - smoothstep(0.55, 1.0, t);
+    let born = smoothstep(0.0, 0.03, t);
+    let envelope = smoothstep(-26.0, 14.0, behind) * exp(-max(behind, 0.0) / (trail * 0.42)) * calm * born;
+    let phase = behind * uniforms.density;
+    let wave = sin(phase) * envelope;
+    let slope = cos(phase) * envelope;
+
+    // The waves are lenses: they push the picture along their direction, blue
+    // a little farther than red.
+    p -= dir * wave * uniforms.strength;
+    apart += dir * slope * uniforms.strength * 0.10;
+    at[j] = p;
+    split[j] = apart;
+    turned[j] = smoothstep(-6.0, 44.0, behind + wave * 14.0) * born;
+
+    // Light from the top left catches the crests.
+    let lit = dot(dir, normalize(vec2f(-0.6, -0.8)));
+    glow[j] = 0.012 * uniforms.strength * slope * (0.35 + 0.65 * lit)
+      + 0.22 * exp(-pow((behind - 8.0) / 9.0, 2.0)) * calm * smoothstep(0.0, 0.06, t);
+  }
+
+  var color = vec3f(0.0);
+  if (bottom == ${RIPPLES}) {
+    color = split_picture(uniforms.under, p, apart, stage);
+    bottom = ${RIPPLES - 1};
+  }
+  for (var j = bottom; j >= 0; j--) {
+    if (turned[j] > 0.0) { color = mix(color, split_picture(brings[j], at[j], split[j], stage), turned[j]); }
+    color += vec3f(glow[j]);
+  }
   return vec4f(color, 1.0);
 }`;
 
@@ -271,21 +330,57 @@ function Param(props: { label: string; value: number; min: number; max: number; 
 function App() {
   setColorScheme("dark");
   const scene = signal(0);
-  const center = signal<[number, number]>([0.5, 0.5]);
   const strength = signal(22);
   const density = signal(6);
   const duration = signal(1400);
   let box = { width: 1, height: 1 };
+
+  // The ripples: a ring, `first` the oldest. At rest all of them are done.
+  const progress = Array.from({ length: RIPPLES }, () => createAnimatedValue(1));
+  const running = progress.map(() => 0); // the tap each one is of, while it runs undisturbed
+  const ripples = signal<[number, number, number, number][]>(progress.map(() => [0.5, 0.5, 0, 0]));
+  const first = signal(0);
+  const under = signal(0);
+  let taps = 0;
   const show = (index: number, at: [number, number] = [0.5, 0.5]) => {
     if (index === scene()) return;
-    center.set(at);
+    const slot = first();
+    const tap = ++taps;
+    // The oldest is done and hides what is under it: its place is free.
+    under.set(ripples()[slot][2]);
+    ripples.set(ripples().map((ripple, i) => (i === slot ? [at[0], at[1], index, 0] : ripple)));
+    first.set((slot + 1) % RIPPLES);
     scene.set(index);
+    progress[slot].set(0);
+    running[slot] = tap;
+    progress[slot].timing(1, { duration: reduceMotion() ? 250 : duration(), easing: "linear" }).then(({ finished }) => {
+      if (finished && running[slot] === tap) running[slot] = 0;
+    });
+    // With more than a few alive the oldest hurries to its end, once.
+    const alive = running.map((_, i) => (slot - i + RIPPLES) % RIPPLES).filter((i) => running[i]);
+    alive.slice(FREE).forEach((i) => {
+      running[i] = 0;
+      progress[i].timing(1, { duration: 180, easing: "linear" });
+    });
   };
   const next = () => (scene() + 1) % SCENES.length;
+
+  // The effect pictures the landscapes when they change, which can be before
+  // their shaders have drawn: once they have, a change too small to see has it
+  // look again.
+  const drawn = signal(0);
+  let look: ReturnType<typeof setTimeout> | undefined;
+  const lookAgain = () => {
+    clearTimeout(look);
+    look = setTimeout(() => drawn.set(drawn() + 1), 60);
+  };
+  cleanup(() => clearTimeout(look));
+
+  const width = () => Math.min(920, windowSize().width - 32);
   const height = () => Math.max(300, Math.min(560, windowSize().height - (windowSize().width >= 640 ? 170 : 330)));
   return (
     <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ padding: 16, alignItems: "center", minHeight: windowSize().height, justifyContent: "center" }}>
-      <View style={{ width: "100%", maxWidth: 920, gap: 12 }}>
+      <View style={{ width: width(), gap: 12 }}>
         <View
           testID="picture"
           role="button"
@@ -295,27 +390,40 @@ function App() {
           style={{ height: height(), borderRadius: 24, overflow: "hidden", backgroundColor: SURFACE, cursor: "pointer" }}
           focusVisibleStyle={focusRing(2)}
         >
-          <ShaderTransition
-            source={reduceMotion() ? undefined : RIPPLE}
-            value={scene()}
-            duration={reduceMotion() ? 250 : duration()}
-            uniforms={reduceMotion() ? undefined : { center: center(), strength: strength(), density: density() / 100 }}
-            style={{ flex: 1 }}
+          <ShaderEffect
+            source={RIPPLE}
+            uniforms={{
+              ripples: ripples(),
+              first: first(),
+              under: under(),
+              p0: progress[0],
+              p1: progress[1],
+              p2: progress[2],
+              p3: progress[3],
+              p4: progress[4],
+              p5: progress[5],
+              strength: strength(),
+              density: density() / 100,
+              fade: reduceMotion() ? 1 : 0,
+            }}
+            accessibilityElementsHidden
+            style={{ position: "absolute", left: -width() / 2, top: -height() / 2, width: width() * 2, height: height() * 2, flexDirection: "row", flexWrap: "wrap", pointerEvents: "none" }}
           >
             <Each of={SCENES}>
               {(item, index) => (
                 <Shader
                   source={LANDSCAPE}
                   uniforms={{ scene: index() }}
-                  accessibilityElementsHidden
-                  style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, justifyContent: "flex-end", padding: 22, opacity: scene() === index() ? 1 : 0 }}
+                  onReady={lookAgain}
+                  onLayout={lookAgain}
+                  style={{ width: width(), height: height(), justifyContent: "flex-end", padding: 22, opacity: drawn() % 2 ? 0.9999 : 1 }}
                 >
                   <Text style={{ fontSize: 24, fontWeight: "700", color: "#ffffff" }}>{item().name}</Text>
                   <Text style={{ fontSize: 15, color: "rgba(255,255,255,0.82)" }}>{item().detail}</Text>
                 </Shader>
               )}
             </Each>
-          </ShaderTransition>
+          </ShaderEffect>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingLeft: 6 }}>
           <Text style={{ fontSize: 13, color: MUTED }}>{desktop ? "Click anywhere on the picture" : "Tap anywhere on the picture"}</Text>
