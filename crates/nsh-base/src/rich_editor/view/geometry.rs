@@ -381,10 +381,11 @@ impl Geometry {
         // One block with another neighbour than before does not count.
         shifts.retain(|by| !differs(by - median));
         let shift = shifts.iter().sum::<f32>() / shifts.len().max(1) as f32;
-        if count >= step / 2
-            && shifts.len() * 4 > count * 3
-            && (shift * pixel_ratio).abs() > rounding
-        {
+        let along = shifts
+            .iter()
+            .filter(|by| **by * shift.signum() * pixel_ratio > 0.25)
+            .count();
+        if count >= step / 2 && along * 4 > count * 3 && (shift * pixel_ratio).abs() > rounding {
             for room in known_rooms.values_mut() {
                 room.pitch += shift;
                 room.lead = room.lead.map(|lead| lead + shift);
