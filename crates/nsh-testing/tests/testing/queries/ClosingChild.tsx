@@ -58,6 +58,59 @@ function OwnCase() {
   );
 }
 
+// The app listens to `onClose` alone, which comes before the child goes.
+function GoneCase() {
+  const user = signal<User | null>({ name: "Eve" });
+  return (
+    <Popover
+      {...fade}
+      defaultOpen={true}
+      trigger={<View testID="gone" style={{ width: 40, height: 40 }} />}
+      onClose={() => user.set(null)}
+    >
+      {[user()!.name].map(name => <Text>{`Gone ${name}`}</Text>)}
+    </Popover>
+  );
+}
+
+// Its handler is there for the first `openChange` only.
+function DeafCase() {
+  const count = signal(1);
+  const listens = signal(true);
+  const heard = () => { count.set(count() + 1); listens.set(false); };
+  return (
+    <>
+      <Button id="deaf-bump" onPress={() => count.set(count() + 1)} />
+      <Popover
+        {...fade}
+        defaultOpen={true}
+        trigger={<View testID="deaf" style={{ width: 40, height: 40 }} />}
+        onOpenChange={listens() ? heard : undefined}
+      >
+        {[count()].map(n => <Text>{`Deaf ${n}`}</Text>)}
+      </Popover>
+    </>
+  );
+}
+
+// What its child made is released as it throws, which catches an error too.
+function ThrowCase() {
+  const count = signal(1);
+  const child = (n: number) => {
+    cleanup(() => { try { throw new Error("cleanup"); } catch {} });
+    if (n > 1) throw new Error("original");
+    return <Text>{`Throws ${n}`}</Text>;
+  };
+  return (
+    <ErrorBoundary fallback={(error: Error) => <Text>{`Failed ${error.message}`}</Text>}>
+      <Button id="throw" onPress={() => count.set(2)} />
+      <Popover {...fade} open={true} trigger={<View style={{ width: 40, height: 40 }} />}>
+        {child(count())}
+      </Popover>
+    </ErrorBoundary>
+  );
+}
+
 let made = 0;
 function Made() {
   made++;
@@ -78,12 +131,14 @@ function KeptCase() {
   );
 }
 
-const shown = signal("popover");
+const shown = signal("popovers");
 mount(() => (
   <ErrorBoundary fallback={(error: Error) => <Text>{`Caught ${error.message}`}</Text>}>
     <View style={{ flex: 1 }}>
       <Button id="show-sheet" onPress={() => shown.set("sheet")} />
-      {shown() === "sheet" ? <SheetCase /> : <View><PopoverCase /><OwnCase /><KeptCase /></View>}
+      {shown() === "sheet" ? <SheetCase /> : (
+        <View><PopoverCase /><OwnCase /><KeptCase /><GoneCase /><DeafCase /><ThrowCase /></View>
+      )}
     </View>
   </ErrorBoundary>
 ));

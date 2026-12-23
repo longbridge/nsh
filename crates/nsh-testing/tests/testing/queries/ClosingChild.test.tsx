@@ -48,3 +48,27 @@ test("a popover opened again on its way out keeps a child that read nothing new"
   await app.press("id:kept");
   expect(app.texts()).toContain("Made 1");
 });
+
+test("a popover whose app hears only that it is gone keeps its child until then", async () => {
+  const app = await open("./ClosingChild.tsx", { width: 800, height: 1200 });
+  await app.press("id:gone");
+  expect(app.texts()).toContain("Gone Eve");
+  await app.waitUntil(() => !app.texts().includes("Gone Eve"));
+  expect(caught(app.texts())).toEqual([]);
+});
+
+test("a popover opened again with no handler to hear it follows what its child reads", async () => {
+  const app = await open("./ClosingChild.tsx", { width: 800, height: 1200 });
+  await app.press("id:deaf");
+  expect(app.texts()).toContain("Deaf 1");
+  await app.press("id:deaf");
+  expect(app.texts()).toContain("Deaf 2");
+  await app.press("id:deaf-bump");
+  expect(app.texts()).toContain("Deaf 3");
+});
+
+test("a child that throws is the error its boundary shows, whatever its cleanups do", async () => {
+  const app = await open("./ClosingChild.tsx", { width: 800, height: 1200 });
+  await app.press("id:throw");
+  expect(app.texts()).toContain("Failed original");
+});

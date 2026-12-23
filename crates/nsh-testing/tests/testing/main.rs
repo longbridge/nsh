@@ -1354,7 +1354,7 @@ fn a_closing_component_keeps_its_lone_child() {
         .unwrap()
         .join("queries/ClosingChild.test.tsx");
     let results = run_file(&run, &file, &mut |_| {}).unwrap();
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), 7);
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }

@@ -28,8 +28,8 @@ use std::{
 use nsh_core::{
     Command, EventKind, Op, Prop,
     element::{
-        ComponentSpec, FunctionCall, JsEvent, JsIn, JsResult, ModuleSpec, PropDecode, PropKind,
-        RustCall,
+        ComponentSpec, EventToJs, FunctionCall, JsEvent, JsIn, JsResult, ModuleSpec, PropDecode,
+        PropKind, RustCall,
     },
 };
 use rquickjs::qjs;
@@ -396,79 +396,26 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
     match event {
         JsEvent::Event(..) | JsEvent::LayoutListener { .. } => Ok(()),
         JsEvent::Component { host, event } => {
-            let name = event.name();
-            let props = components(cx).handled.borrow().get(&host).and_then(|h| {
-                // SAFETY: retain the props before running a JS getter, which
-                // may dispose the component and remove the table entry.
-                h.names
-                    .contains(&name)
-                    .then(|| Owned(cx, unsafe { qjs::JS_DupValue(cx, h.props.1) }))
-            });
-            let Some(props) = props else { return Ok(()) };
-            let handler = Owned(cx, get_atom(cx, props.1, handler_atom(cx, name)));
-            // SAFETY: the getter's result belongs to this context. Only a
-            // live callback is entitled to the native event's payload.
-            unsafe {
-                if qjs::JS_IsException(handler.1) {
-                    // Pending: the host reports it.
-                    return Err(qjs::JS_EXCEPTION);
-                }
-                if !qjs::JS_IsFunction(cx, handler.1) {
-                    return Ok(());
-                }
-            }
-            let host_js = crate::classes::host_outside_calls(cx);
-            let data = catch_unwind(AssertUnwindSafe(move || {
-                event.data_js(&host_js).map(|d| d.into_raw())
-            }));
-            let data = match data {
-                Ok(Ok(data)) => data,
-                Ok(Err(e)) => {
-                    // What a conversion threw (the error says it).
-                    let _ = crate::web::js::take_exception(cx);
-                    log::error!(target: "js", "the data of event `{name}` did not convert: {e}");
-                    return Ok(());
-                }
-                Err(payload) => {
-                    let _ = crate::web::js::take_exception(cx);
-                    log::error!(
-                        target: "js",
-                        "the data of event `{name}` panicked as it converted: {}",
-                        crate::classes::panic_message(payload)
-                    );
-                    return Ok(());
-                }
-            };
-            let data = Owned(cx, crate::classes::from_raw(data));
             // A popup's lazy children hear that it closed before the app,
             // which may clear what they read, and that it opened after it,
-            // which may set that.
-            // SAFETY: checks of live values.
-            let open = unsafe {
-                if name == OPEN_CHANGE && qjs::JS_IsObject(data.1) {
-                    let open = Owned(cx, get(cx, data.1, "open"));
-                    qjs::JS_IsBool(open.1).then(|| qjs::JS_ToBool(cx, open.1) == 1)
-                } else {
-                    None
-                }
-            };
+            // which may set that; whether or not the app listens.
+            let open = opened(cx, &*event);
             if open == Some(false) {
                 component_event(cx, host, OPEN, qjs::JS_FALSE)?;
             }
-            // One handler batch, as for a view's listener (#6525): the
-            // effects its writes queue run once, after it.
-            let threw = crate::reactive::call_listener(cx, handler.1, data.1);
-            if open == Some(true) && !threw {
-                component_event(cx, host, OPEN, qjs::JS_TRUE)?;
+            let heard = component_heard(cx, host, event);
+            if open == Some(true) {
+                // The app's error is the event's.
+                let threw = heard.is_err().then(|| crate::web::js::take_exception(cx));
+                let noted = component_event(cx, host, OPEN, qjs::JS_TRUE);
+                let failed = crate::reactive::finish_listener(cx);
+                if let Some(e) = threw {
+                    let _ = crate::web::js::throw(cx, e);
+                } else if noted.is_err() || failed {
+                    return Err(qjs::JS_EXCEPTION);
+                }
             }
-            // Its effects ran at the batch's end: what error boundaries
-            // caught shows now, an uncaught error becomes this call's.
-            let failed = crate::reactive::finish_listener(cx);
-            if threw || failed {
-                // Left pending: the host reports it.
-                return Err(qjs::JS_EXCEPTION);
-            }
-            Ok(())
+            heard
         }
         JsEvent::Children { host, wanted } => {
             let data = if wanted { qjs::JS_TRUE } else { qjs::JS_FALSE };
@@ -744,6 +691,95 @@ fn call_of(cx: *mut JsContext) -> Result<JsValue, JsValue> {
         .map_err(|_| qjs::JS_EXCEPTION)?;
     state.call_of.set(Some(f));
     Ok(f)
+}
+
+/// Whether a popup is open, as its `openChange` says; `None` for any other
+/// event.
+fn opened(cx: *mut JsContext, event: &dyn EventToJs) -> Option<bool> {
+    if event.name() != OPEN_CHANGE {
+        return None;
+    }
+    let host_js = crate::classes::host_outside_calls(cx);
+    let data = catch_unwind(AssertUnwindSafe(|| {
+        event.data_js(&host_js).map(|d| d.into_raw())
+    }));
+    let Ok(Ok(data)) = data else {
+        // Converted again for the app's handler, which logs it.
+        let _ = crate::web::js::take_exception(cx);
+        return None;
+    };
+    let data = Owned(cx, crate::classes::from_raw(data));
+    // SAFETY: checks of live values.
+    unsafe {
+        if !qjs::JS_IsObject(data.1) {
+            return None;
+        }
+        let open = Owned(cx, get(cx, data.1, "open"));
+        qjs::JS_IsBool(open.1).then(|| qjs::JS_ToBool(cx, open.1) == 1)
+    }
+}
+
+/// Calls the app's handler of component `host`'s `event`, if it has one.
+fn component_heard(
+    cx: *mut JsContext,
+    host: nsh_core::NodeId,
+    event: Box<dyn EventToJs>,
+) -> Result<(), JsValue> {
+    let name = event.name();
+    let props = components(cx).handled.borrow().get(&host).and_then(|h| {
+        // SAFETY: retain the props before running a JS getter, which
+        // may dispose the component and remove the table entry.
+        h.names
+            .contains(&name)
+            .then(|| Owned(cx, unsafe { qjs::JS_DupValue(cx, h.props.1) }))
+    });
+    let Some(props) = props else { return Ok(()) };
+    let handler = Owned(cx, get_atom(cx, props.1, handler_atom(cx, name)));
+    // SAFETY: the getter's result belongs to this context. Only a
+    // live callback is entitled to the native event's payload.
+    unsafe {
+        if qjs::JS_IsException(handler.1) {
+            // Pending: the host reports it.
+            return Err(qjs::JS_EXCEPTION);
+        }
+        if !qjs::JS_IsFunction(cx, handler.1) {
+            return Ok(());
+        }
+    }
+    let host_js = crate::classes::host_outside_calls(cx);
+    let data = catch_unwind(AssertUnwindSafe(move || {
+        event.data_js(&host_js).map(|d| d.into_raw())
+    }));
+    let data = match data {
+        Ok(Ok(data)) => data,
+        Ok(Err(e)) => {
+            // What a conversion threw (the error says it).
+            let _ = crate::web::js::take_exception(cx);
+            log::error!(target: "js", "the data of event `{name}` did not convert: {e}");
+            return Ok(());
+        }
+        Err(payload) => {
+            let _ = crate::web::js::take_exception(cx);
+            log::error!(
+                target: "js",
+                "the data of event `{name}` panicked as it converted: {}",
+                crate::classes::panic_message(payload)
+            );
+            return Ok(());
+        }
+    };
+    let data = Owned(cx, crate::classes::from_raw(data));
+    // One handler batch, as for a view's listener (#6525): the
+    // effects its writes queue run once, after it.
+    let threw = crate::reactive::call_listener(cx, handler.1, data.1);
+    // Its effects ran at the batch's end: what error boundaries
+    // caught shows now, an uncaught error becomes this call's.
+    let failed = crate::reactive::finish_listener(cx);
+    if threw || failed {
+        // Left pending: the host reports it.
+        return Err(qjs::JS_EXCEPTION);
+    }
+    Ok(())
 }
 
 /// Calls the native-event handler of Rust component host `host` with
@@ -1456,10 +1492,13 @@ unsafe extern "C" fn lazy_run(
             qjs::JS_Call(cx, reader, UNDEFINED, 0, std::ptr::null_mut())
         });
         if qjs::JS_IsException(children) {
+            // Not while the error is pending: the app's cleanups run, and
+            // one that throws would lose it.
+            let e = qjs::JS_GetException(cx);
             reactive::dispose_owner(cx, root);
-        } else {
-            qjs::JS_SetPropertyUint32(cx, made, 0, qjs::JS_NewFloat64(root as f64));
+            return qjs::JS_Throw(cx, e);
         }
+        qjs::JS_SetPropertyUint32(cx, made, 0, qjs::JS_NewFloat64(root as f64));
         children
     }
 }
