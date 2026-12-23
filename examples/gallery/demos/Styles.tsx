@@ -384,8 +384,19 @@ function Shadows() {
   );
 }
 
+/**
+ * Red to violet along `angle`, between the positions `from` and `to`. The
+ * light set is deeper: a bright yellow or green is lost on white.
+ */
+function rainbow(angle: string, from = "0%", to = "100%") {
+  const [first, ...rest] = isDark()
+    ? ["#ff5f6d", "#ff9f43", "#ffd93d", "#4ade80", "#38bdf8", "#818cf8", "#d680ff"]
+    : ["#e5294b", "#f0700a", "#dfa000", "#1fa34a", "#0a8fd6", "#4f55e3", "#a932d8"];
+  return `linear-gradient(${angle}, ${first} ${from}, ${rest.join(", ")} ${to})`;
+}
+
 /** A message whose author's name is filled with a gradient, as chat apps color a role. */
-function Message(props: { initials: string; name: string; tint: string; color: string; gradient: string; time: string; children: string }) {
+function Message(props: { initials: string; name: string; tint: string; color: string; time: string; children: string }) {
   return (
     <View style={{ flexDirection: "row", gap: 12 }}>
       <View style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: props.tint }}>
@@ -393,7 +404,7 @@ function Message(props: { initials: string; name: string; tint: string; color: s
       </View>
       <View style={{ flex: 1, gap: 2 }}>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-          <Text style={{ fontSize: 15, fontWeight: "700", color: "transparent", backgroundImage: props.gradient, backgroundClip: "text" }}>{props.name}</Text>
+          <Text style={{ fontSize: 15, fontWeight: "700", color: "transparent", backgroundImage: rainbow("90deg"), backgroundClip: "text" }}>{props.name}</Text>
           <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.time}</Text>
         </View>
         <Text style={{ fontSize: 14, lineHeight: 20, color: colors.text }}>{props.children}</Text>
@@ -404,21 +415,18 @@ function Message(props: { initials: string; name: string; tint: string; color: s
 
 /**
  * `backgroundClip: "text"`: the text's own `backgroundImage` fills its
- * glyphs. The gradients run between the theme's colors through OkLCH, so
- * the hues between them stay as vivid as the ends in either appearance.
+ * glyphs, here with a rainbow that has a set of colors for each appearance.
  */
 function GradientText() {
-  const cool = () => `linear-gradient(90deg in oklch, ${colors.info}, ${colors.danger})`;
-  const warm = () => `linear-gradient(90deg in oklch, ${colors.danger}, ${colors.warn})`;
   const headline = { fontSize: 34, lineHeight: 40, fontWeight: "700", letterSpacing: -1, textAlign: "center" } as const;
   return (
     <Card icon="text" title="Gradient text" subtitle="backgroundImage · backgroundClip">
       <View style={{ ...stage(), height: 168 }}>
         <Text style={{ ...headline, color: colors.text }}>Write it once.</Text>
-        <Text style={{ ...headline, color: "transparent", backgroundImage: cool(), backgroundClip: "text" }}>Native everywhere.</Text>
+        <Text style={{ ...headline, color: "transparent", backgroundImage: rainbow("90deg"), backgroundClip: "text" }}>Native everywhere.</Text>
       </View>
       <Grid>
-        <Tile label="Top to bottom" code="180deg" note="The text color, fading out">
+        <Tile label="Top to bottom" code="180deg" note="Red above, violet below">
           <Text
             style={{
               fontSize: 56,
@@ -427,23 +435,23 @@ function GradientText() {
               letterSpacing: -2,
               fontVariant: ["tabular-nums"],
               color: "transparent",
-              backgroundImage: `linear-gradient(180deg, ${colors.text} 30%, ${alpha(colors.text, 0.25)} 85%)`,
+              backgroundImage: rainbow("180deg", "18%", "82%"),
               backgroundClip: "text",
             }}
           >
             120
           </Text>
         </Tile>
-        <Tile label="Any script" code="90deg in oklch" note="Red to orange">
-          <Text style={{ fontSize: 34, lineHeight: 44, fontWeight: "700", color: "transparent", backgroundImage: warm(), backgroundClip: "text" }}>渐变文字</Text>
+        <Tile label="Any script" code="90deg" note="One gradient across the line">
+          <Text style={{ fontSize: 34, lineHeight: 44, fontWeight: "700", color: "transparent", backgroundImage: rainbow("90deg"), backgroundClip: "text" }}>渐变文字</Text>
         </Tile>
       </Grid>
       <View style={{ height: 1, backgroundColor: colors.line }} />
-      <Message initials="MC" name="Mira Chen" tint={tints.info} color={colors.info} gradient={cool()} time="09:41">
+      <Message initials="MC" name="Mira Chen" tint={tints.info} color={colors.info} time="09:41">
         The role colors are in. Each name is one Text with its own gradient.
       </Message>
-      <Message initials="JO" name="Jonas Okafor" tint={tints.warn} color={colors.warn} gradient={warm()} time="09:42">
-        Dark mode looks right too. The colors follow the theme.
+      <Message initials="JO" name="Jonas Okafor" tint={tints.warn} color={colors.warn} time="09:42">
+        Dark mode looks right too. It has brighter colors of its own.
       </Message>
     </Card>
   );
