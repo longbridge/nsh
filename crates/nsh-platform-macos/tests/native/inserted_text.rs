@@ -13,8 +13,8 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, rc::Retained},
     objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSTextInputClient, NSTextView, NSWindow,
-        NSWindowStyleMask,
+        NSApplication, NSBackingStoreType, NSTextField, NSTextInputClient, NSTextView, NSView,
+        NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSNotFound, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -26,6 +26,9 @@ const INSERTED_BY_THE_APP: &str = "{\"key\": \"a -- b\"}";
 const NO_ACTION: u8 = 0;
 const FOCUS: u8 = 1;
 const INSERT: u8 = 2;
+const SELECT: u8 = 3;
+const BLUR: u8 = 4;
+const CLEAR: u8 = 5;
 
 static NEXT_ACTION: AtomicU8 = AtomicU8::new(NO_ACTION);
 static REPORTED_VALUE: Mutex<String> = Mutex::new(String::new());
@@ -59,6 +62,34 @@ fn Field() -> impl IntoElement {
     )
 }
 
+#[component]
+fn Line() -> impl IntoElement {
+    let value = signal(String::from("ab cd ef"));
+    let field = element_ref();
+    set_interval(Duration::from_millis(5), move || {
+        match NEXT_ACTION.swap(NO_ACTION, Ordering::SeqCst) {
+            FOCUS => field.focus(),
+            INSERT => field.insert_text("X\nY"),
+            SELECT => field.set_selection(3, 5),
+            BLUR => field.blur(),
+            CLEAR => value.set(String::new()),
+            _ => {}
+        }
+    });
+    view().p(px(20.0)).child(
+        input()
+            .element_ref(&field)
+            .max_length(12)
+            .value(move || value.get())
+            .on_change(move |text: &str| {
+                *lock(&REPORTED_VALUE) = text.to_owned();
+                value.set(text.to_owned());
+            })
+            .w(px(280.0))
+            .h(px(32.0)),
+    )
+}
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done() {
@@ -67,7 +98,104 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+fn text_field(view: &NSView) -> Option<Retained<NSTextField>> {
+    view.subviews().iter().find_map(|child| {
+        let field = child.clone().downcast::<NSTextField>().ok();
+        field
+            .filter(|field| !field.isHidden())
+            .or_else(|| text_field(&child))
+    })
+}
+
+fn act(action: u8) {
+    NEXT_ACTION.store(action, Ordering::SeqCst);
+}
+
+fn reported(expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && *lock(&REPORTED_VALUE) != expected {
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.005));
+    }
+    assert_eq!(*lock(&REPORTED_VALUE), expected, "the text reported");
+}
+
+/// A single-line input that is not edited has no editor: the text goes over
+/// the selection it had, without taking the focus.
+fn into_an_unfocused_line() {
+    let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
+    act(NO_ACTION);
+    lock(&REPORTED_VALUE).clear();
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(320.0, 120.0)),
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    let options = platform::AppOptions {
+        size: (320, 120),
+        ..Default::default()
+    };
+    let surface: Rc<platform::AppView> = platform::AppView::new(mtm, options);
+    let root = surface.view();
+    window.setContentView(Some(&root));
+    surface.load(platform::App::Rust(platform::Root::of::<Line>()));
+    window.makeKeyAndOrderFront(None);
+    let mut field = None;
+    until("the field showing its value", || {
+        field = text_field(&root);
+        field
+            .as_ref()
+            .is_some_and(|field| field.stringValue().to_string() == "ab cd ef")
+    });
+    let field = field.expect("the input's field");
+
+    act(FOCUS);
+    until("the input taking the focus", || {
+        field.currentEditor().is_some()
+    });
+    act(SELECT);
+    until("the selection", || {
+        field
+            .currentEditor()
+            .is_some_and(|editor| editor.selectedRange() == NSRange::new(3, 2))
+    });
+    act(BLUR);
+    until("the input losing the focus", || {
+        field.currentEditor().is_none()
+    });
+    act(INSERT);
+    reported("ab X Y ef");
+    assert!(field.currentEditor().is_none(), "inserting took the focus");
+    assert_eq!(field.stringValue().to_string(), "ab X Y ef");
+    // After the text just inserted, within `maxLength`.
+    act(INSERT);
+    reported("ab X YX Y ef");
+    act(FOCUS);
+    until("the input taking the focus again", || {
+        field.currentEditor().is_some()
+    });
+    let caret = field.currentEditor().map(|editor| editor.selectedRange());
+    assert_eq!(caret, Some(NSRange::new(9, 0)), "the caret after the text");
+    act(BLUR);
+    until("the input losing the focus again", || {
+        field.currentEditor().is_none()
+    });
+    act(CLEAR);
+    until("the value being cleared", || {
+        field.stringValue().length() == 0
+    });
+    act(INSERT);
+    reported("X Y");
+    surface.stop();
+    window.close();
+}
+
 pub(super) fn run() {
+    into_an_unfocused_line();
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.finishLaunching();

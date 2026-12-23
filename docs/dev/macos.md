@@ -114,6 +114,11 @@ places the caret. Focus that arrives any other way (Tab, `focus()`, `autoFocus`)
 selects as it arrives. Nothing waits for JS; an app that wants another range on
 focus sets it from `onFocus`, which applies once the engine answers.
 
+A single-line field has an editor, and with it a selection and an undo history, only while it is edited.
+`InputState::left_selection` keeps the selection its editing ended with, so `insertText` on an unfocused field goes
+over it (`insert_unedited`), and the caret after the text is where the next focus starts
+(`tests/native/inserted_text.rs`, `NSH_INSERTED_TEXT_CHECK_ONLY=1`).
+
 The ordinary-window checks in `tests/native/tap_feedback.rs`
 (`NSH_TAP_FEEDBACK_CHECK_ONLY=1`; `NSH_TAP_FEEDBACK_PLAIN_ONLY=1` without a
 screen) and `tests/native/focus_selection.rs`
