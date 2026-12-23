@@ -25,6 +25,7 @@ import {
   type AnimatedNode,
   type AnimatedValue,
   Canvas,
+  computed,
   type CanvasRenderingContext2D,
   cleanup,
   createAnimatedValue,
@@ -1405,11 +1406,10 @@ fn shade(uv: vec2f) -> vec4f {
 
 /** The front of the pack, over the cards. */
 const PACK = /* wgsl */ `
-struct Uniforms { stage: vec2f, lamp: vec2f, place: vec2f, spin: f32, wide: f32, tear: f32, flap: f32, press: f32, touch: vec2f, full: f32, a: vec3f, b: vec3f }
+struct Uniforms { stage: vec2f, lamp: vec2f, place: vec2f, spin: f32, wide: f32, tear: f32, flap: f32, press: f32, touch: vec2f, full: f32, sheet: vec2f, a: vec3f, b: vec3f }
 ${WORLD}
 ${FILM}
-const SHEET = vec2f(3.15, 2.05);
-fn sheet(at: vec2f) -> vec4f { return sample_content(at / SHEET); }
+fn sheet(at: vec2f) -> vec4f { return sample_content(at / uniforms.sheet); }
 
 // The film's relief at q, drawn once: slope, openness, height.
 fn relief(q: vec2f) -> vec4f {
@@ -2039,6 +2039,8 @@ const LAMP: [number, number] = [-0.40, -0.80];
 const COUNT = 5;
 /** The last card, at the bottom of the stack. */
 const HIT = COUNT - 1;
+/** A card that is still in the sealed pack. */
+const SPECK = { width: 9, height: 9 };
 /** A card's thickness, in card widths, as the shader has it. */
 const BOARD = 0.0135;
 const rad = (degrees: number) => (degrees * Math.PI) / 180;
@@ -2088,52 +2090,76 @@ function Card(props: {
   serial: string;
   back: boolean;
   box: Size;
+  /** Until then it is a speck in the middle of its box: its shaders are ready, and its pictures take no room. */
+  shown: boolean;
   wide: number;
   stage: Size;
   seed: number;
   look: CardLook;
 }) {
+  const look = computed(() => props.look);
+  const box = () => (props.shown ? props.box : SPECK);
+  const wide = () => (props.shown ? props.wide : SPECK.width / 2.1);
+  /** How far the print goes, and where what is stamped or signed begins under it. */
+  const printed = () => (kindOf(props.player) < 2 ? Math.min(box().width, Math.ceil(wide() * 1.02)) : box().width);
+  const below = () => Math.ceil(wide() * 1.41);
   return (
     <ShaderEffect
       source={CARD}
       uniforms={{
         stage: [props.stage.width, props.stage.height],
         lamp: LAMP,
-        place: [props.look.x, props.look.y],
-        tilt: [props.look.pitch, props.look.yaw],
-        spin: props.look.spin,
-        lift: props.look.lift,
-        rests: props.look.rests,
-        wide: props.look.size,
+        place: [look().x, look().y],
+        tilt: [look().pitch, look().yaw],
+        spin: look().spin,
+        lift: look().lift,
+        rests: look().rests,
+        wide: look().size,
         kind: kindOf(props.player),
         back: props.back ? 1 : 0,
-        held: props.look.cased,
-        bend: props.look.bend,
-        corner: props.look.corner,
-        sheet: [props.box.width / props.wide, props.box.height / props.wide],
+        held: look().cased,
+        bend: look().bend,
+        corner: look().corner,
+        sheet: [box().width / wide(), box().height / wide()],
         worded: props.player.subject === "shirt" ? 1 : 0,
         wear: 0.05,
         seed: props.seed,
         ink: props.player.ink,
         warm: props.player.warm,
       }}
-      style={{ pointerEvents: "none", width: props.box.width, height: props.box.height }}
+      style={{
+        pointerEvents: "none",
+        position: "absolute",
+        left: (props.box.width - box().width) / 2,
+        top: (props.box.height - box().height) / 2,
+        width: box().width,
+        height: box().height,
+      }}
     >
       <Canvas
         draw={(cx) => {
-          if (props.back) return drawBack(cx, props.player, props.wide);
-          drawFront(cx, props.player, props.wide);
-          drawExtras(cx, props.player, props.serial, props.wide);
+          if (props.back) return drawBack(cx, props.player, wide());
+          drawFront(cx, props.player, wide());
           if (kindOf(props.player) < 2) return;
           // Both sides of the last card show as it turns.
           cx.save();
-          cx.translate(props.wide * 1.05, 0);
-          drawBack(cx, props.player, props.wide);
+          cx.translate(wide() * 1.05, 0);
+          drawBack(cx, props.player, wide());
           cx.restore();
         }}
-        style={{ position: "absolute", left: 0, top: 0, width: props.box.width, height: props.box.height }}
+        style={{ position: "absolute", left: 0, top: 0, width: printed(), height: below() }}
       />
-      {kindOf(props.player) < 2 && <Photo player={props.player} wide={props.wide} />}
+      {/* Only two kinds have something stamped or signed: the others keep no picture for it. */}
+      {!props.back && (props.player.subject === "shirt" || kindOf(props.player) === 2) && (
+        <Canvas
+          draw={(cx) => {
+            cx.translate(0, -below());
+            drawExtras(cx, props.player, props.serial, wide());
+          }}
+          style={{ position: "absolute", left: 0, top: below(), width: box().width, height: box().height - below() }}
+        />
+      )}
+      {kindOf(props.player) < 2 && <Photo player={props.player} wide={wide()} />}
     </ShaderEffect>
   );
 }
@@ -2300,7 +2326,11 @@ function Pack(props: { foil: Foil; wide: number; stage: Size; home: Spot; camera
   const { foil } = props;
   const { x, y, turn } = placeOf(foil);
   const origin = createAnimatedValue(0);
-  const frontBox = (): Size => ({ width: Math.round(props.wide * 3.15), height: Math.round(props.wide * 2.05) });
+  // Its height is the pack's with a rim for its shadow, taken off both ends alike so that it stays on the same pixels.
+  const frontBox = (): Size => ({
+    width: Math.round(props.wide * 3.15),
+    height: Math.round(props.wide * 2.05) - 2 * Math.round(props.wide * 0.125),
+  });
   const wallBox = (): Size => ({ width: Math.round(props.wide * 1.30), height: Math.round(props.wide * 1.76) });
   return (
     <>
@@ -2339,12 +2369,16 @@ function Pack(props: { foil: Foil; wide: number; stage: Size; home: Spot; camera
             press: foil.press,
             touch: [foil.touch.x, foil.touch.y],
             full: foil.full,
+            sheet: [frontBox().width / props.wide, frontBox().height / props.wide],
             a: "#1743c9",
             b: "#b56a34",
           }}
           style={frontBox()}
         >
-          <Canvas draw={(cx) => drawPack(cx, props.wide)} style={{ position: "absolute", left: 0, top: 0, ...frontBox() }} />
+          <Canvas
+            draw={(cx) => drawPack(cx, props.wide)}
+            style={{ position: "absolute", left: 0, top: 0, width: Math.ceil(props.wide * 1.04), height: frontBox().height }}
+          />
           <Shader
             source={LEATHER}
             style={{ position: "absolute", left: props.wide * 1.05, top: 0, width: props.wide, height: props.wide * 1.4 }}
@@ -2379,7 +2413,7 @@ function Pack(props: { foil: Foil; wide: number; stage: Size; home: Spot; camera
 }
 
 /** Lies over the sealed pack: torn along its top, pushed about elsewhere. */
-function TearHandle(props: { foil: Foil; wide: number; stage: Size; onOpen: () => void }) {
+function TearHandle(props: { foil: Foil; wide: number; stage: Size; onTear: () => void; onOpen: () => void }) {
   const { foil } = props;
   const { x, y } = placeOf(foil);
   return (
@@ -2413,7 +2447,10 @@ function TearHandle(props: { foil: Foil; wide: number; stage: Size; onOpen: () =
         pan={{ x: foil.drag }}
         onTouchStart={(e) => foil.grab(e.locationX - 30)}
         onPress={(e) => e.clickCount > 0 && foil.showGuide()}
-        onPanStart={foil.pull}
+        onPanStart={() => {
+          foil.pull();
+          props.onTear();
+        }}
         onPanEnd={(e) => foil.release(e) && props.onOpen()}
         style={{ position: "absolute", left: -30, right: -30, top: -26, height: props.wide * 0.30 + 26, cursor: "grab" }}
       />
@@ -2644,6 +2681,8 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
   /** The steps done once already, and whether the top card is held. */
   const learned = signal({ sealed: false, cards: false, last: false });
   const held = signal(false);
+  /** How many cards are drawn full size, from the top one: none in a sealed pack. Each one's pictures are large. */
+  const made = signal(0);
   let skipping = false;
   const learn = (what: "sealed" | "cards" | "last") => {
     if (!skipping) learned.update((all) => ({ ...all, [what]: true }));
@@ -2762,12 +2801,26 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
 
   // ---- Opening ----
 
+  /** Lays the cards in the pack, one in each frame or two so that none is late under the finger. */
+  let making = false;
+  const fill = async () => {
+    if (making || made() === COUNT) return;
+    making = true;
+    const mine = run;
+    while (mine === run && made() < COUNT) {
+      made.set(made() + 1);
+      await wait(48);
+    }
+    making = false;
+  };
+
   /** Tears what is left, drops the strip and brings the cards out. */
   const open = async () => {
     if (step() !== "sealed") return;
     const mine = run;
     learn("sealed");
     step.set("busy");
+    fill();
     foil.hideGuide();
     foil.press.timing(0, { duration: 200 });
     foil.nudge.x.spring(0, HAND);
@@ -2776,6 +2829,7 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
     if (reduceMotion()) {
       await fade.timing(0, { duration: 140 });
       if (mine !== run) return;
+      made.set(COUNT);
       foil.drag.set(wide * 1.2);
       foil.flap.set(0);
       const land = stripRest();
@@ -3040,6 +3094,7 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
     if (mine !== run) return;
     pack.set((pack() + 1) % props.packs.length);
     taken.set(0);
+    made.set(0);
     cased.set(false);
     picked.set(-1);
     homes = [];
@@ -3275,6 +3330,7 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
                   serial={props.packs[pack()].serial}
                   back={backs()[i]}
                   box={boxOf(i)}
+                  shown={made() > i}
                   wide={drawn(i)}
                   stage={stage()}
                   seed={i * 7 + 3}
@@ -3330,7 +3386,7 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
           }}
         </Each>
 
-        {step() === "sealed" && <TearHandle foil={foil} wide={packWide()} stage={stage()} onOpen={open} />}
+        {step() === "sealed" && <TearHandle foil={foil} wide={packWide()} stage={stage()} onTear={fill} onOpen={open} />}
       </View>
 
       <Text
