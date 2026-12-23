@@ -83,6 +83,12 @@ struct View {
     made: Instant,
 }
 
+impl View {
+    fn animating(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|r| r.animating())
+    }
+}
+
 thread_local! {
     static RUNTIME: &'static Runtime = Box::leak(Box::new(Runtime {
         views: RefCell::default(),
@@ -275,11 +281,10 @@ impl Runtime {
                 }
             }
             for (&id, view) in views.iter_mut() {
-                let animating = view.renderer.as_ref().is_some_and(|r| r.animating());
                 if view.hidden || !view.configured || !view.prepared {
                     continue;
                 }
-                if !(view.dirty || animating) {
+                if !(view.dirty || view.animating()) {
                     continue;
                 }
                 let mut out = Vec::new();
@@ -290,7 +295,9 @@ impl Runtime {
                     view.configured = false;
                     again = true;
                 }
-                again |= animating;
+                // Asked after the frame: rendering it can start or end the
+                // animation.
+                again |= view.animating();
                 events.extend(out.into_iter().map(|e| (id, e)));
             }
         }
