@@ -205,6 +205,8 @@ final class Mounter {
     /** Pixels per dp; {@link NshView} updates it when the display density changes. */
     float density;
     final Context context;
+    /** The context boxes, texts and images are made with. */
+    private final Unthemed unthemed;
     final Images images;
     final SparseArray<View> views = new SparseArray<>();
     /** The `captureKeys` policy of each view, as `KeyCaptures.java` reads it (`encode.rs` `key_capture`). */
@@ -276,24 +278,27 @@ final class Mounter {
     int touchListeners;
     /** One per root view (the surface, modals). */
     final java.util.ArrayList<TouchTracker> touchTrackers = new java.util.ArrayList<>();
-    /** The text with a selection (one at a time, as in TextView). */
-    TextBox selectedText;
-    /** The selectable view with a selection (one per surface, a text's or an area's). */
+    /** The selectable view with a selection, a lone selectable text included (one per surface, as in TextView). */
     SelectableView selectedArea;
 
     /** Whether a text or a selectable view holds a selection (back ends it first). */
     boolean hasSelection() {
-        return selectedText != null || selectedArea != null;
+        return selectedArea != null;
+    }
+
+    /** Ctrl+C and Ctrl+A on the selection: its toolbar's items, whose shortcuts a floating toolbar never hears. */
+    boolean selectionShortcut(android.view.KeyEvent e) {
+        android.view.ActionMode mode = selectedArea != null ? selectedArea.mode : null;
+        if (mode == null || e.getAction() != android.view.KeyEvent.ACTION_DOWN) return false;
+        android.view.Menu menu = mode.getMenu();
+        menu.setQwertyMode(true);
+        return menu.performShortcut(e.getKeyCode(), e, 0);
     }
 
     /** Ends the selection there is; false when there is none. */
     private boolean endSelection() {
         if (selectedArea != null) {
             selectedArea.clear();
-            return true;
-        }
-        if (selectedText != null) {
-            selectedText.clearSelection();
             return true;
         }
         return false;
@@ -324,9 +329,17 @@ final class Mounter {
         glass.hold(x, y);
     }
 
-    /** Whether a touch holds glass that left it to other views: the root then hears the rest of it. */
+    /** Whether a touch holds glass that left it to other views. */
     boolean holdsGlass() {
         return !heldGlass.isEmpty();
+    }
+
+    /**
+     * Whether the release of the touch lets glass go or ends the selection: the root then hears the rest of a gesture
+     * no view takes, as one on an empty part of the page.
+     */
+    boolean followsGesture() {
+        return holdsGlass() || tapEndsSelection;
     }
 
     private void letGlassGo() {
@@ -338,8 +351,7 @@ final class Mounter {
     /** A finger went down at the screen point: a tap away from the selection will end it ({@link #touchUp}). */
     void touchDown(float rawX, float rawY) {
         letGlassGo();
-        tapEndsSelection = (selectedText != null && !selectedText.selectionContains(rawX, rawY))
-                || (selectedArea != null && !selectedArea.selectionContains(rawX, rawY));
+        tapEndsSelection = selectedArea != null && !selectedArea.selectionContains(rawX, rawY);
         tapX = rawX;
         tapY = rawY;
     }
@@ -358,7 +370,6 @@ final class Mounter {
         if (!tapEndsSelection) return;
         tapEndsSelection = false;
         if (!tap) return;
-        if (selectedText != null) selectedText.clearSelection();
         if (selectedArea != null) selectedArea.clear();
     }
 
@@ -449,6 +460,7 @@ final class Mounter {
     Mounter(NshView host, Images images) {
         this.host = host;
         this.context = host.getContext();
+        this.unthemed = new Unthemed(context);
         this.density = host.getResources().getDisplayMetrics().density;
         this.images = images;
         components.put(TabBarComponent.NAME, c -> new TabBarComponent(context, c, this::night, images));
@@ -693,6 +705,7 @@ final class Mounter {
                             ((TabBarComponent) ((ComponentBox) v).component).appearanceChanged();
                         }
                         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).appearanceChanged();
+                        if (v instanceof WebBox) ((WebBox) v).appearanceChanged();
                     }
                     applySystemBars();
                     break;
@@ -1015,13 +1028,47 @@ final class Mounter {
         return t;
     }
 
+    /**
+     * The context with an empty theme while a view is made ({@link #making}). The constructors of `View` and
+     * `ViewGroup` look every attribute they have up in the theme of their context, most of what making a box takes,
+     * for values NSH sets itself. Afterwards the view has the context's own theme, which what it opens reads (a
+     * selection handle's drawable).
+     */
+    private static final class Unthemed extends android.content.ContextWrapper {
+        private final android.content.res.Resources.Theme empty;
+        boolean making;
+
+        Unthemed(Context context) {
+            super(context);
+            empty = context.getResources().newTheme();
+        }
+
+        @Override
+        public android.content.res.Resources.Theme getTheme() {
+            return making ? empty : super.getTheme();
+        }
+    }
+
     private void create(int id, int kind) {
         View v;
+        unthemed.making = true;
+        try {
+            v = make(id, kind);
+        } finally {
+            unthemed.making = false;
+        }
+        views.put(id, v);
+        updateFocusable(id, v);
+        if (layoutAnimation != null) created.add(id);
+    }
+
+    private View make(int id, int kind) {
+        View v;
         switch (kind) {
-            case 1: v = new TextBox(context, this, id); break;
+            case 1: v = new TextBox(unthemed, this, id); break;
             case 2: {
                 ImageBox[] self = new ImageBox[1];
-                self[0] = new ImageBox(context, id, new Images.Callback() {
+                self[0] = new ImageBox(unthemed, id, new Images.Callback() {
                     @Override
                     public void done(Images.Image image, String error) {
                         imageDone(self[0], image, error);
@@ -1050,7 +1097,7 @@ final class Mounter {
             case 6: v = new StackBox.ScreenBox(context, this, id); break;
             case 8: {
                 headerItems.add(id);
-                v = new Box(context, this, id);
+                v = new Box(unthemed, this, id);
                 break;
             }
             case 7: {
@@ -1063,11 +1110,9 @@ final class Mounter {
             case 13: v = new VideoBox(context, this, host, id); break;
             case 14: v = new CanvasBox(context, this, id); break;
             case 15: v = new ComponentBox(context, this, id); break;
-            default: v = new Box(context, this, id);
+            default: v = new Box(unthemed, this, id);
         }
-        views.put(id, v);
-        updateFocusable(id, v);
-        if (layoutAnimation != null) created.add(id);
+        return v;
     }
 
     /**
@@ -2221,6 +2266,11 @@ final class Mounter {
         }
     }
 
+    /** Whether list `id` is laid out right to left, and so mirrored. */
+    boolean mirrored(int id) {
+        return mirrors.get(id) == 1;
+    }
+
     /** Sign of x-axis transforms of {@code v}: -1 for mirrored cells. */
     private int mirror(View v) {
         return v instanceof Node ? mirrors.get(((Node) v).nodeId()) : 0;
@@ -2353,7 +2403,8 @@ final class Mounter {
         // Undo the previous ripple.
         if (f.ripple != null) {
             if (f.rippleForeground) v.setForeground(null);
-            else v.setBackground(decor);
+            else decor.decorate(v);
+            v.removeOnAttachStateChangeListener(Decor.UNBOUNDED_RIPPLE);
             f.ripple = null;
         }
         if ((flags & 1) == 0) return;
@@ -2389,6 +2440,10 @@ final class Mounter {
             v.setForeground(ripple);
         } else {
             v.setBackground(new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[] {decor, ripple}));
+            if (mask == null) {
+                v.addOnAttachStateChangeListener(Decor.UNBOUNDED_RIPPLE);
+                if (v.isAttachedToWindow()) Decor.UNBOUNDED_RIPPLE.onViewAttachedToWindow(v);
+            }
         }
     }
 
@@ -3348,9 +3403,10 @@ final class Mounter {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
-        // A covering image decodes for its view's shape (`CoverDecode.side`), a centered one at its own size
+        // An image that fills its view decodes for the view's shape (`CoverDecode.side`), a centered one at its own size
         // (`Images.NATURAL`), the other modes for the view's longer side.
-        boolean sameDecode = (mode == 0) == (image.resizeMode == 0) && (mode == 3) == (image.resizeMode == 3);
+        boolean sameDecode = CoverDecode.fills(mode) == CoverDecode.fills(image.resizeMode)
+                && (mode == 3) == (image.resizeMode == 3);
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
         boolean same = sameDecode
@@ -3396,6 +3452,14 @@ final class Mounter {
         return Math.max(f.right - f.left, f.bottom - f.top);
     }
 
+    /** Whether {@code view} is in a scroll view whose content can be zoomed in. */
+    private static boolean zoomsIn(View view) {
+        for (android.view.ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
+            if (p instanceof ScrollBox && ((ScrollBox) p).zoomsIn()) return true;
+        }
+        return false;
+    }
+
     /** Whether {@link #loadImage(ImageBox, int)} would request the source or the placeholder. */
     private static boolean wantsLoad(ImageBox image) {
         return (image.uri != null && !image.imageSettled && image.requestedPx == 0)
@@ -3417,10 +3481,11 @@ final class Mounter {
     private void loadImage(ImageBox image, int maxPx) {
         // `center` shows the image at its own size: decoded for the view's, it would shrink with the view.
         if (image.resizeMode == 3) maxPx = Images.NATURAL;
-        // A covering image fills its box, so it decodes for the box's shape, not just its longer side.
+        // An image that fills its box decodes for the box's shape, not just its longer side.
         Box.Frame f = Box.frame(image);
-        boolean cover = image.resizeMode == 0 && maxPx > 0;
-        int coverWidth = cover ? f.right - f.left : 0, coverHeight = cover ? f.bottom - f.top : 0;
+        boolean cover = CoverDecode.fills(image.resizeMode) && maxPx > 0;
+        int coverWidth = cover ? f.right - f.left : maxPx > 0 && zoomsIn(image) ? CoverDecode.SAMPLED : 0;
+        int coverHeight = cover ? f.bottom - f.top : 0;
         if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
             image.coverWidth = coverWidth;
@@ -3466,10 +3531,23 @@ final class Mounter {
         if (shown == null || !image.imageShown || image.requestedPx != 0 || image.pixelSource) return;
         // `center` shows the decoded pixels as they are, so its size would change.
         if (image.resizeMode == 3) return;
-        int maxPx = Math.max(image.laidWidth, image.laidHeight);
-        boolean cover = image.resizeMode == 0;
-        int coverWidth = cover ? image.laidWidth : 0, coverHeight = cover ? image.laidHeight : 0;
-        int side = shown.vector ? maxPx : CoverDecode.side(maxPx, coverWidth, coverHeight, shown.width, shown.height);
+        int width = image.laidWidth, height = image.laidHeight;
+        boolean cover = CoverDecode.fills(image.resizeMode);
+        int side = sideFor(image, shown, width, height);
+        // A zoom shows it larger still. That reads its bytes again, not worth a download: only an image of the app or
+        // the device. Up to the pixels a bitmap may hold.
+        float shownAt = zoomShown(image);
+        if (shownAt > 1 && side > 0 && !image.uri.regionMatches(true, 0, "http", 0, 4)) {
+            int most = shown.vector ? 4096
+                    : Math.max(shown.width, shown.height) / Images.pixelSample(shown.width, shown.height);
+            float zoom = Math.min(shownAt, (float) most / side);
+            if (zoom > 1) {
+                width = Math.round(width * zoom);
+                height = Math.round(height * zoom);
+                side = sideFor(image, shown, width, height);
+            }
+        }
+        int maxPx = Math.max(width, height), coverWidth = cover ? width : 0, coverHeight = cover ? height : 0;
         if (side <= image.sharpenedSide || !shown.coarserThan(side)) return;
         image.sharpenedSide = side;
         image.sharpening = true;
@@ -3491,6 +3569,37 @@ final class Mounter {
     private static void sharpened(ImageBox image, Images.Image result) {
         if (result != image.shown()) image.setImage(result, 0);
         if (result.coarserThan(image.sharpenedSide)) image.sharpenedSide = Integer.MAX_VALUE;
+    }
+
+    /** The side {@code shown} is decoded at to fill {@code image} laid out {@code width} × {@code height}. */
+    private static int sideFor(ImageBox image, Images.Image shown, int width, int height) {
+        int maxPx = Math.max(width, height);
+        if (shown.vector || !CoverDecode.fills(image.resizeMode)) return maxPx;
+        return CoverDecode.side(maxPx, width, height, shown.width, shown.height);
+    }
+
+    /**
+     * How much larger the zoomed scroll views around {@code image} show it. 1 while none of it is in sight: a page of
+     * photos holds the pixels of those looked at, not of all of them ({@link #zoomRested}).
+     */
+    private float zoomShown(ImageBox image) {
+        float zoom = 1;
+        for (android.view.ViewParent p = image.getParent(); p instanceof View; p = p.getParent()) {
+            if (p instanceof ScrollBox) zoom *= ((ScrollBox) p).zoom();
+        }
+        return zoom > 1 && image.getGlobalVisibleRect(sight) ? zoom : 1;
+    }
+
+    /**
+     * The zoomed scroll view with {@code content} came to rest, after a zoom, a pan or a glide: the images now in
+     * sight are decoded for the size they show at.
+     */
+    void zoomRested(ViewGroup content) {
+        for (int i = 0; i < content.getChildCount(); i++) {
+            View child = content.getChildAt(i);
+            if (child instanceof ImageBox) sharpenImage((ImageBox) child);
+            else if (child instanceof ViewGroup) zoomRested((ViewGroup) child);
+        }
     }
 
     private void cancelImage(ImageBox image) {
@@ -3598,7 +3707,7 @@ final class Mounter {
         // line, and each key breaks every line again on the UI thread
         // (#4999): it keeps a line per paragraph and scrolls sideways.
         // After `configure`, whose `setSingleLine(false)` turns that off.
-        if (multiline && caretHidden && (color >>> 24) == 0) ((InputBox) v).edit.setHorizontallyScrolling(true);
+        if (multiline) ((InputBox) v).edit.setHorizontallyScrolling(caretHidden && (color >>> 24) == 0);
     }
 
     /**

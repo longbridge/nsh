@@ -69,15 +69,15 @@ use nsh_core::{
     geometry::point,
     input::{
         self, AuxClickTracker, Candidate, Gate, Grab, GrabOptions, HitArea, Link, PAN_SLOP,
-        PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TOUCHPAD_IDLE, VelocityTracker, WheelLatch,
-        WheelStep, ZOOM_IDLE, ZOOM_NOTCH, has_press, laid_out, latch_holds, touchpad_wait,
-        transforms,
+        PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TOUCHPAD_IDLE, TapCounter, VelocityTracker,
+        WheelLatch, WheelStep, ZOOM_IDLE, ZOOM_NOTCH, has_press, laid_out, latch_holds,
+        touchpad_wait, transforms,
     },
     platform::InputModality,
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::GetDoubleClickTime};
 
 use crate::{
     surface::Surface,
@@ -313,6 +313,8 @@ pub(crate) struct Input {
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
     /// buttons hold no pointer.
     mouse_buttons: Cell<u8>,
+    /// The taps of fingers, for their presses' click count.
+    taps: RefCell<TapCounter>,
     /// Non-primary mouse button presses tracked for `onAuxClick`.
     aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, Key>>,
     /// Two fingers pinching / rotating on the touchscreen.
@@ -609,6 +611,8 @@ struct Pointer {
     x: f32,
     y: f32,
     start: (f32, f32),
+    /// When it went down (ms).
+    start_time: f64,
     /// When it last moved (ms).
     time: f64,
     velocity: VelocityTracker,
@@ -692,6 +696,7 @@ pub(crate) fn reset(surface: &Surface) {
     crate::chrome::reset_hover(surface);
     input.pointers.borrow_mut().clear();
     input.mouse_buttons.set(0);
+    input.taps.take();
     input.aux_clicks.borrow_mut().cancel_all();
     input.two.borrow_mut().take();
     input.zoom.borrow_mut().take();
@@ -2529,6 +2534,7 @@ fn down(
             x,
             y,
             start: (x, y),
+            start_time: time,
             time,
             velocity: VelocityTracker::default(),
             target: view.clone(),
@@ -2668,8 +2674,25 @@ fn down(
         } else {
             &views[..]
         };
-        find_press(surface, &hit.view, pressable, x, y).map(|p| p.clicked(modifiers.core(), clicks))
+        find_press(surface, &hit.view, pressable, x, y).map(|p| {
+            // The window counts the mouse's and a pen's clicks, not a
+            // finger's: its taps count here, for the press's events only (a
+            // text field's editing and a hosted item get single clicks).
+            let clicks = if matches!(key, Key::Touch(_)) {
+                // SAFETY: a plain system query.
+                let interval = unsafe { GetDoubleClickTime() };
+                let start = point(Points(x), Points(y));
+                let mut taps = input.taps.borrow_mut();
+                taps.press(p.node, start, time, interval as f64)
+            } else {
+                clicks
+            };
+            p.clicked(modifiers.core(), clicks)
+        })
     };
+    if matches!(key, Key::Touch(_)) && press.is_none() {
+        input.taps.take();
+    }
     let id = input.next_id.get();
     input.next_id.set(id.wrapping_add(1));
     let mut p = Pointer {
@@ -2680,6 +2703,7 @@ fn down(
         x,
         y,
         start: (x, y),
+        start_time: time,
         time,
         velocity: VelocityTracker::default(),
         target: hit.view,
@@ -2913,6 +2937,14 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                         press_in(surface, &mut press, at);
                     }
                     let inside = can_release && released_inside(&press.view, p.x, p.y);
+                    if matches!(p.key, Key::Touch(_)) && inside && !press.long {
+                        surface.input.taps.borrow_mut().tapped(
+                            press.node,
+                            point(Points(p.start.0), Points(p.start.1)),
+                            p.start_time,
+                            press.clicks,
+                        );
+                    }
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -4721,6 +4753,96 @@ mod tests {
         assert_eq!(touches[2].phase, TouchPhase::Cancel);
     }
 
+    /// A finger's quick taps on a view count up in its presses' `clicks`, as
+    /// on iOS and Android.
+    #[test]
+    fn a_fingers_consecutive_taps_count_up() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        for (id, y) in [(2, 0.0), (4, 100.0)] {
+            let v = view(
+                &surface.root,
+                id,
+                ViewKind::View,
+                rect(0.0, y, 200.0, 100.0),
+            );
+            v.state_mut().events.set(EventKind::Press, true);
+            v.state_mut().events.set(EventKind::PressDown, true);
+        }
+        surface.record_events();
+        // SAFETY: a plain system query.
+        let interval = f64::from(unsafe { GetDoubleClickTime() }) / 1000.0;
+        let send = |kind, finger, x, y, time| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button: 0,
+                    buttons: u8::from(kind != PointerKind::Up),
+                    pointer: finger,
+                    touch: true,
+                    pen: false,
+                    time,
+                    // What the window sends for every finger.
+                    clicks: 1,
+                    modifiers: Modifiers::default(),
+                },
+            );
+            let clicks = |events: Vec<(NodeId, EventKind, EventPayload)>| {
+                events
+                    .into_iter()
+                    .filter_map(|(_, _, payload)| match payload {
+                        EventPayload::Press(press) => Some(press.clicks),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            clicks(surface.take_events())
+        };
+        let tap = |x, y, time| {
+            let mut clicks = send(PointerKind::Down, 3, x, y, time);
+            clicks.extend(send(PointerKind::Up, 3, x, y, time + 0.02));
+            clicks
+        };
+        // Quick taps at one place (as near as a finger lands), a pause: the
+        // press in and the press of each.
+        let quick = interval / 2.0;
+        assert_eq!(tap(50.0, 50.0, 0.0), [1, 1]);
+        assert_eq!(tap(62.0, 56.0, quick), [2, 2]);
+        assert_eq!(tap(50.0, 50.0, quick + interval + 0.1), [1, 1]);
+        // Elsewhere on the view, then on another one close by.
+        assert_eq!(tap(50.0, 50.0, 100.0), [1, 1]);
+        assert_eq!(tap(150.0, 95.0, 100.0 + quick), [1, 1]);
+        assert_eq!(tap(150.0, 105.0, 100.0 + interval), [1, 1]);
+        // A tap on nothing pressable between two breaks the run.
+        assert_eq!(tap(50.0, 50.0, 150.0), [1, 1]);
+        assert!(tap(300.0, 300.0, 150.05).is_empty());
+        assert_eq!(tap(50.0, 50.0, 150.1), [1, 1]);
+        // Two fingers down together are no double tap.
+        assert_eq!(send(PointerKind::Down, 3, 50.0, 50.0, 200.0), [1]);
+        assert_eq!(send(PointerKind::Down, 4, 55.0, 50.0, 200.01), [1]);
+        assert_eq!(send(PointerKind::Up, 3, 50.0, 50.0, 200.02), [1]);
+        assert_eq!(send(PointerKind::Up, 4, 55.0, 50.0, 200.03), [1]);
+        // A drag is no tap to count on from.
+        assert_eq!(send(PointerKind::Down, 3, 50.0, 50.0, 300.0), [1]);
+        send(PointerKind::Move, 3, 50.0, 80.0, 300.01);
+        send(PointerKind::Up, 3, 50.0, 80.0, 300.02);
+        assert_eq!(tap(50.0, 50.0, 300.0 + quick), [1, 1]);
+        // Nor is a long press.
+        assert_eq!(send(PointerKind::Down, 3, 50.0, 50.0, 400.0), [1]);
+        let long = |p: &mut Pointer| p.press.as_mut().unwrap().long = true;
+        surface
+            .input
+            .pointers
+            .borrow_mut()
+            .iter_mut()
+            .for_each(long);
+        assert!(send(PointerKind::Up, 3, 50.0, 50.0, 400.02).is_empty());
+        assert_eq!(tap(50.0, 50.0, 400.0 + quick), [1, 1]);
+    }
+
     /// Selectable text shows its edit menu, unless its selectable view, or
     /// a view between them, listens to `onContextMenu`, which hears the
     /// menu asked for instead; a listener around the selectable view does
@@ -5918,6 +6040,7 @@ mod tests {
                 x: 10.0,
                 y: 10.0,
                 start: (10.0, 10.0),
+                start_time: 0.0,
                 time: 0.0,
                 velocity: VelocityTracker::default(),
                 target: text_view.clone(),
@@ -6102,6 +6225,7 @@ mod tests {
                 x: 20.0,
                 y: 20.0,
                 start: (20.0, 20.0),
+                start_time: 0.0,
                 time: 0.0,
                 velocity: VelocityTracker::default(),
                 path: vec![target.id()],

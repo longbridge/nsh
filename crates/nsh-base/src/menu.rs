@@ -1816,6 +1816,7 @@ fn presented(
     asked: Asked,
     children: Prop<Children>,
 ) -> AnyElement {
+    let (At::Trigger(trigger) | At::Pointer(_, trigger)) = at;
     let make = move |at: Option<At>| {
         let (change, emit) = (change.clone(), emit.clone());
         move || {
@@ -1824,6 +1825,7 @@ fn presented(
                 change.clone(),
                 emit.clone(),
                 at.clone(),
+                trigger,
                 parts,
                 asked,
                 children,
@@ -1846,12 +1848,15 @@ fn sheet_swiped_away(cancelled: bool, distance: f32, velocity: f32, height: f32)
 }
 
 /// The menu while it is open: its popup at `at`, or its sheet without one,
-/// with the context its items read. `change` asks to open or close it.
+/// with the context its items read. `change` asks to open or close it;
+/// closing gives the keyboard focus back to `trigger`.
+#[allow(clippy::too_many_arguments)]
 fn surface(
     open: OpenState,
     change: Rc<dyn Fn(bool, OpenChangeReason)>,
     emit: Rc<dyn Fn(MenuEvent)>,
     at: Option<At>,
+    trigger: ElementRef,
     parts: Surface,
     asked: Asked,
     children: Prop<Children>,
@@ -1875,8 +1880,8 @@ fn surface(
     // menu's own (a filter) keeps its arrows and letters; one outside it
     // (the field the pointer left editing) does not.
     let inside = signal(false);
+    let surface_ref = if sheet { panel_ref } else { presence.popup() };
     {
-        let surface_ref = if sheet { panel_ref } else { presence.popup() };
         surface_ref.on_focus_in(move || inside.set(true));
         surface_ref.on_focus_out(move || inside.set(false));
     }
@@ -2004,24 +2009,22 @@ fn surface(
             None => dismiss(OpenChangeReason::Cancel),
         }
     };
-    // The keyboard focus in a trigger's popup as it closes (Escape, an
+    // The keyboard focus in the popup or sheet as it closes (Escape, an
     // item chosen) goes back to the trigger as the popup starts to go, as
     // a select's does: a key pressed during its exit is the trigger's, not
     // the item's it was on. Not after a press outside, which put the focus
     // where it pressed, nor over a focus the choice moved elsewhere in the
-    // same turn (an item that starts editing a field).
-    let trigger = match &at {
-        Some(At::Trigger(anchor) | At::Pointer(_, anchor)) => Some(*anchor),
-        None => None,
-    };
+    // same turn (an item that starts editing a field), nor from a sheet
+    // after a finger's press (`gives_focus_back`).
     // The way a Tab that closed the menu went: forward, or back on
     // Shift+Tab.
     let tabbed = Rc::new(Cell::new(None::<bool>));
-    if let Some(anchor) = trigger {
+    {
         // Opened by a pointer, the focus goes back where it was instead.
-        crate::popup::note_focus_origin(move || open.get(), anchor);
+        crate::popup::note_focus_origin(move || open.get(), trigger);
         let tabbed = tabbed.clone();
-        presence.focus_back_on_close(
+        crate::popup::focus_back_on_close(
+            surface_ref,
             move || open.get(),
             move |inside| {
                 // A Tab moves the focus on from the trigger wherever the
@@ -2031,12 +2034,15 @@ fn surface(
                 if tab.is_none() && !inside {
                     return;
                 }
+                if sheet && !crate::popup::gives_focus_back() {
+                    return;
+                }
                 if open.take_closed_by() == Some(OpenChangeReason::PressOutside) {
                     return;
                 }
                 match tab {
-                    Some(forward) => anchor.focus_past(presence.popup(), forward),
-                    None => anchor.focus_back(presence.popup()),
+                    Some(forward) => trigger.focus_past(surface_ref, forward),
+                    None => trigger.focus_back(surface_ref),
                 }
             },
         );
@@ -2049,7 +2055,7 @@ fn surface(
     // of its own, whose Tab the platform would take before the focus came
     // back, from the popup's own items; the core moves the focus from the
     // trigger instead (`ElementRef::focus_past`).
-    if trigger.is_some() {
+    if !sheet {
         let change = change.clone();
         let tabbed = tabbed.clone();
         effect(move || {
