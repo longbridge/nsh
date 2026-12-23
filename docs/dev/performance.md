@@ -4,6 +4,21 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Prepare a paragraph with several fonts in linear time (`nsh-platform-linux` `text.rs`, 2026-12-23, Linux x86_64, this crate
+optimized, against `26ac11e21`): `natural_line_heights` asked Pango for the extents of the whole line once per font run, and
+Pango walks every run for them, so the time grew with the square of the length. It now takes the line's baseline from the
+layout iterator, which has it stored. The layouts are the same.
+
+`cargo test -p nsh-platform-linux --lib bench_prepare_mixed_paragraph -- --ignored --nocapture` (medians of 15, Chinese with
+Latin words in one paragraph; Latin alone does not change):
+
+| Characters | Before | After |
+|---:|---:|---:|
+| 500 | 2.4 ms | 0.25 ms |
+| 1,000 | 9.0 ms | 0.48 ms |
+| 2,000 | 34.6 ms | 0.94 ms |
+| 4,000 | 136.4 ms | 1.85 ms |
+
 Skip unchanged `<Input>` relayout on typing and IME composition (`nsh-core`
 `core/{input,nodes,text_measure,layout_tree,commit,mount,mod,config}.rs`, 2026-12-22, Apple M1 Max, release with
 `lto = "thin"`, against `cdffde3ad`):
