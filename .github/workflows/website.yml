@@ -136,6 +136,9 @@ jobs:
       - name: Test the player's local time
         run: node --test crates/nsh-platform-web/web/local-time.test.mjs
 
+      - name: Test the size of @2x and @3x images in a browser
+        run: node --test crates/nsh-platform-web/web/image-browser.test.mjs
+
       - name: Test viewport dialogs across iframe boundaries
         run: node --test crates/nsh-platform-web/web/viewport-browser.test.mjs
 
