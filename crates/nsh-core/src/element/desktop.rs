@@ -122,6 +122,9 @@ enum Target {
     Main,
     /// A window of the app's own: the dialog root carrying the ref.
     Own(ElementRef),
+    /// A window JS opened ([`js_window`]): its dialog root. The components
+    /// it is given to are JS's, which may show them in another window later.
+    Js(ElementRef),
 }
 
 /// A window (TS: `WindowRef`): the app root's ref ([`main_window`], the
@@ -208,10 +211,10 @@ pub fn current_window() -> WindowRef {
 }
 
 /// The ref of a window JS opened (`<Window>` of `nsh/desktop`) at node
-/// `node`, under its own owner, for the Rust components rendered inside it:
-/// [`current_window`] finds it as it finds a [`window`]'s, with the state
-/// and title bar area `reported` gives and [`WindowRef::report`] keeps, and
-/// the close presses it passes on.
+/// `node`, for the Rust components rendered inside it, with the owner of
+/// its signals: the state and title bar area `reported` gives and
+/// [`WindowRef::report`] keeps, and the close presses it passes on.
+/// [`WindowRef::provided_under`] makes it their [`current_window`].
 /// Commands go to the node; JS keeps its own handle of the window.
 pub(crate) fn js_window(
     id: &str,
@@ -225,22 +228,28 @@ pub(crate) fn js_window(
             if let Some(target) = element.target() {
                 target.attach(node);
             }
-            let this = WindowRef {
+            WindowRef {
                 id: Rc::from(id),
-                target: Target::Own(element),
+                target: Target::Js(element),
                 state: Some(super::signal(reported.0)),
                 title_bar: Some(super::signal(reported.1)),
                 close: None,
                 close_press: Some(super::signal((0, CloseReason::default()))),
                 early: None,
-            };
-            super::provide_context(this.clone());
-            this
+            }
         })
     })
 }
 
 impl WindowRef {
+    /// A new owner whose context is `above`'s with this window as the
+    /// [`current_window`]; `above` does not dispose it.
+    pub(crate) fn provided_under(&self, above: Owner) -> Owner {
+        above
+            .run(|| super::create_root(|| super::provide_context(self.clone())))
+            .0
+    }
+
     /// Its id: the app's (`"main"` is a conventional first-window id, with
     /// no special behavior).
     pub fn id(&self) -> &str {
@@ -253,11 +262,15 @@ impl WindowRef {
         self.id.as_ref() == "main"
     }
 
-    /// The ref on a window of the app's own's dialog root (its node is the
-    /// window's root node); `None` for the app root's ref.
+    /// The ref on the dialog root of the window what is bound under it
+    /// stays in (its node is the window's root node): a [`window`]'s, whose
+    /// content goes with it. `None` for the app root's ref and for a window
+    /// JS opened: a component in it may move to another window, so its
+    /// bindings are where its host is
+    /// ([`ViewKey::window`](super::keys::ViewKey::window)).
     pub(crate) fn dialog_root(&self) -> Option<super::ElementRef> {
         match &self.target {
-            Target::Main => None,
+            Target::Main | Target::Js(_) => None,
             Target::Own(element) => Some(*element),
         }
     }
@@ -296,6 +309,7 @@ impl WindowRef {
                 }
                 _ => element.send(Command::Desktop(Box::new(command))),
             },
+            Target::Js(element) => element.send(Command::Desktop(Box::new(command))),
         }
     }
 
