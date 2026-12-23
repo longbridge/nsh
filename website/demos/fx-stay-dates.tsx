@@ -7,7 +7,7 @@
 // it. It is given the stay, the nights others have and the prices, and says what
 // is chosen; the page around it adds up the price. `LAKE` is only the picture.
 
-import { announce, type AnimatedValue, cleanup, computed, createAnimatedValue, mount, reduceMotion, Shader, ShaderEffect, setColorScheme, signal, Text, View, windowSize } from "nsh";
+import { announce, type AnimatedValue, cleanup, computed, createAnimatedValue, mount, reduceMotion, Shader, ShaderEffect, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
 import { Icon } from "./palette";
 
@@ -611,6 +611,7 @@ function App() {
   };
   const count = () => `${chosen().length} ${chosen().length === 1 ? "night" : "nights"}`;
   const reserve = () => {
+    if (step() === "sending") return;
     if (step() === "held") return step.set("choosing");
     step.set("sending");
     clearTimeout(timer);
@@ -637,7 +638,8 @@ function App() {
   };
 
   return (
-    <View style={{ flex: 1, flexDirection: wide() ? "row" : "column", backgroundColor: PAGE }}>
+    // It scrolls where the window is lower than the calendar with the button.
+    <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ flexGrow: 1, minHeight: wide() ? 640 : 0, flexDirection: wide() ? "row" : "column" }}>
       <View style={wide() ? { flex: 1 } : { flex: 1, minHeight: 104, maxHeight: 300 }}>
         <Shader accessible accessibilityLabel={`A house at a lake, with ${chosen().length} lanterns lit on the jetty`} source={LAKE} uniforms={{ lit }} style={{ flex: 1 }} />
       </View>
@@ -661,7 +663,8 @@ function App() {
             <Text style={{ fontSize: 26, lineHeight: 34, fontWeight: "700", letterSpacing: -0.4, fontVariant: ["tabular-nums"], color: INK }}>{`€${total().toLocaleString("en-US")}`}</Text>
           </View>
           <Button
-            disabled={step() === "sending"}
+            // Never disabled, which would take the focus from it: it only ignores a second press.
+            accessibilityState={{ busy: step() === "sending" }}
             onPress={reserve}
             class={`items-center justify-center rounded-[14px] ${step() === "held" ? "bg-[#e8dfd0] hover:bg-[#dfd4c2]" : "bg-[#b93f2a] hover:bg-[#a83724] active:bg-[#962f1d]"} active:scale-[0.985] transition duration-100 ${FOCUS}`}
             style={{ height: 50, marginTop: 12, cursor: "pointer" }}
@@ -672,7 +675,7 @@ function App() {
           </Button>
         </View>
       </View>
-    </View>
+    </Scroll>
   );
 }
 

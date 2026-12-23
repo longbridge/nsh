@@ -14,7 +14,7 @@
 // `App` the part from "The one in the hand" to `carry`: peeling, coming free,
 // sticking down. `layout` and `home` say where the page and the sheet are.
 
-import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, type GestureResponderEvent, mount, Path2D, platform, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, windowSize } from "nsh";
+import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, type GestureResponderEvent, mount, Path2D, platform, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
 type Ink = { d: string; fill?: string; line?: string; width?: number };
@@ -560,102 +560,105 @@ function App() {
 
   const four = (list: number[]) => Array.from({ length: list.length / 4 }, (_, i) => list.slice(i * 4, i * 4 + 4));
   return (
-    <View
-      onKeyDown={(e) => {
-        if (e.key === "z" && (e.modifiers.platform || e.modifiers.control)) undo();
-      }}
-      style={{ height: height(), overflow: "hidden", backgroundColor: PAGE }}
-    >
-      <View style={{ position: "absolute", ...layout().page, borderRadius: 6, backgroundColor: PAPER, boxShadow: "0 1px 2px rgba(24,36,44,0.10), 0 10px 28px rgba(24,36,44,0.08)", paddingHorizontal: 24 * scale(), paddingTop: 24 * scale() }}>
-        <Text style={{ fontSize: 13 * scale(), lineHeight: 18 * scale(), color: MUTED }}>6 and 7 June</Text>
-        <Text role="header" style={{ marginTop: 2 * scale(), fontSize: 27 * scale(), lineHeight: 34 * scale(), fontWeight: "700", letterSpacing: -0.5, color: TEXT }}>Low Harbour</Text>
-        <Each of={ENTRIES}>
-          {(entry) => (
-            <View style={{ marginTop: 16 * scale() }}>
-              <Text style={{ fontSize: 13 * scale(), lineHeight: 20 * scale(), fontWeight: "600", color: TEXT }}>{entry().day}</Text>
-              <Text style={{ fontSize: 15 * scale(), lineHeight: 23 * scale(), color: "#3a444a" }}>{entry().text}</Text>
-            </View>
-          )}
-        </Each>
-        <Canvas
-          style={{ flex: 1, marginTop: 14 * scale(), marginBottom: 14 * scale() }}
-          draw={(cx, { width, height }) => {
-            const step = 19 * scale();
-            cx.fillStyle = "#d5dcdf";
-            for (let y = step / 2; y < height; y += step) for (let x = 1; x < width; x += step) cx.fillRect(x, y, 1.5, 1.5);
-          }}
-        />
-      </View>
-      <View style={{ position: "absolute", ...layout().sheet, borderRadius: 14, backgroundColor: "#eef2f3", boxShadow: "0 1px 2px rgba(24,36,44,0.10), 0 6px 18px rgba(24,36,44,0.07)" }}>
-        <View style={{ height: 44 * scale(), marginTop: 2, paddingLeft: 18, paddingRight: 6, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>{wide() ? "Pull one off" : "Pull one off and stick it on the page"}</Text>
-          <If when={history().length}>
-            <Button testID="undo" onPress={undo} class="active:opacity-60" focusVisibleStyle={{ outlineWidth: 2, outlineColor: TEXT, outlineOffset: -2 }} style={{ height: 40, paddingHorizontal: 12, borderRadius: 10, justifyContent: "center" }}>
-              <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "600", color: TEXT }}>Undo</Text>
-            </Button>
-          </If>
-        </View>
-      </View>
-
-      <ShaderEffect
-        source={SCENE}
-        uniforms={{
-          scale: scale(), who: who(), pull: [pull.x, pull.y], way: way(), free, land, rise: rise(),
-          base: [base().x, base().y, who() < 0 ? 0 : angle(who()), 0],
-          reach: four(STICKERS[Math.max(who(), 0)].reach.map((n) => n * small(STICKERS[Math.max(who(), 0)]))),
-          seat: STICKERS.map((_, i) => [at(i).x, at(i).y, angle(i), 0]),
-          home: STICKERS.map((_, i) => [home(i).x, home(i).y, angle(i), 0]),
-          order: four(order()),
-          cell: CELLS.map((c) => [c.x, c.y, c.w / 2, c.h / 2]),
+    // It scrolls where the window is lower than the page with its sheet.
+    <Scroll style={{ flex: 1, backgroundColor: PAGE }}>
+      <View
+        onKeyDown={(e) => {
+          if (e.key === "z" && (e.modifiers.platform || e.modifiers.control)) undo();
         }}
-        accessibilityElementsHidden
-        importantForAccessibility="no-hide-descendants"
-        style={{ position: "absolute", left: 0, top: 0, width: width(), height: height(), pointerEvents: "none" }}
+        style={{ height: height(), overflow: "hidden", backgroundColor: PAGE }}
       >
-        <Canvas
-          style={{ position: "absolute", left: 0, top: 0, ...PRINTS }}
-          draw={(cx) =>
-            STICKERS.forEach((s, i) => {
-              cx.save();
-              cx.translate(CELLS[i].x, CELLS[i].y);
-              print(cx, s, small(s) * FINE);
-              cx.restore();
-            })
-          }
-        />
-      </ShaderEffect>
+        <View style={{ position: "absolute", ...layout().page, borderRadius: 6, backgroundColor: PAPER, boxShadow: "0 1px 2px rgba(24,36,44,0.10), 0 10px 28px rgba(24,36,44,0.08)", paddingHorizontal: 24 * scale(), paddingTop: 24 * scale() }}>
+          <Text style={{ fontSize: 13 * scale(), lineHeight: 18 * scale(), color: MUTED }}>6 and 7 June</Text>
+          <Text role="header" style={{ marginTop: 2 * scale(), fontSize: 27 * scale(), lineHeight: 34 * scale(), fontWeight: "700", letterSpacing: -0.5, color: TEXT }}>Low Harbour</Text>
+          <Each of={ENTRIES}>
+            {(entry) => (
+              <View style={{ marginTop: 16 * scale() }}>
+                <Text style={{ fontSize: 13 * scale(), lineHeight: 20 * scale(), fontWeight: "600", color: TEXT }}>{entry().day}</Text>
+                <Text style={{ fontSize: 15 * scale(), lineHeight: 23 * scale(), color: "#3a444a" }}>{entry().text}</Text>
+              </View>
+            )}
+          </Each>
+          <Canvas
+            style={{ flex: 1, marginTop: 14 * scale(), marginBottom: 14 * scale() }}
+            draw={(cx, { width, height }) => {
+              const step = 19 * scale();
+              cx.fillStyle = "#d5dcdf";
+              for (let y = step / 2; y < height; y += step) for (let x = 1; x < width; x += step) cx.fillRect(x, y, 1.5, 1.5);
+            }}
+          />
+        </View>
+        <View style={{ position: "absolute", ...layout().sheet, borderRadius: 14, backgroundColor: "#eef2f3", boxShadow: "0 1px 2px rgba(24,36,44,0.10), 0 6px 18px rgba(24,36,44,0.07)" }}>
+          <View style={{ height: 44 * scale(), marginTop: 2, paddingLeft: 18, paddingRight: 6, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>{wide() ? "Pull one off" : "Pull one off and stick it on the page"}</Text>
+            <If when={history().length}>
+              <Button testID="undo" onPress={undo} class="active:opacity-60" focusVisibleStyle={{ outlineWidth: 2, outlineColor: TEXT, outlineOffset: -2 }} style={{ height: 40, paddingHorizontal: 12, borderRadius: 10, justifyContent: "center" }}>
+                <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "600", color: TEXT }}>Undo</Text>
+              </Button>
+            </If>
+          </View>
+        </View>
 
-      <Each of={STICKERS}>
-        {(sticker, i) => {
-          const size = () => boxOf(sticker()).map((n) => Math.max(n, 44) * scale());
-          return (
-            <View
-              testID={`sticker-${i()}`}
-              role="button"
-              focusable
-              accessibilityLabel={places()[i()] ? `${sticker().name}, on the page. Arrow keys move it, Delete takes it off` : `${sticker().name}, on the sheet. Stick it on the page`}
-              onPress={() => press(i())}
-              onStartShouldSetResponder={() => true}
-              onResponderTerminationRequest={() => false}
-              onResponderGrant={(e) => {
-                grab(i(), e);
-                return true;
-              }}
-              onResponderMove={(e) => drag(i(), e)}
-              onResponderRelease={() => release(i())}
-              captureKeys={["left", "right", "up", "down"]}
-              onKeyDown={(e) => {
-                const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-                if (step) nudge(i(), step[0], step[1]);
-                else if (e.key === "Delete" || e.key === "Backspace") takeOff(i());
-              }}
-              focusVisibleStyle={{ outlineWidth: 2, outlineColor: TEXT, outlineOffset: 2 }}
-              style={{ position: "absolute", left: at(i()).x - size()[0] / 2, top: at(i()).y - size()[1] / 2, width: size()[0], height: size()[1], borderRadius: 12, cursor: "grab", zIndex: order().indexOf(i()) }}
-            />
-          );
-        }}
-      </Each>
-    </View>
+        <ShaderEffect
+          source={SCENE}
+          uniforms={{
+            scale: scale(), who: who(), pull: [pull.x, pull.y], way: way(), free, land, rise: rise(),
+            base: [base().x, base().y, who() < 0 ? 0 : angle(who()), 0],
+            reach: four(STICKERS[Math.max(who(), 0)].reach.map((n) => n * small(STICKERS[Math.max(who(), 0)]))),
+            seat: STICKERS.map((_, i) => [at(i).x, at(i).y, angle(i), 0]),
+            home: STICKERS.map((_, i) => [home(i).x, home(i).y, angle(i), 0]),
+            order: four(order()),
+            cell: CELLS.map((c) => [c.x, c.y, c.w / 2, c.h / 2]),
+          }}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          style={{ position: "absolute", left: 0, top: 0, width: width(), height: height(), pointerEvents: "none" }}
+        >
+          <Canvas
+            style={{ position: "absolute", left: 0, top: 0, ...PRINTS }}
+            draw={(cx) =>
+              STICKERS.forEach((s, i) => {
+                cx.save();
+                cx.translate(CELLS[i].x, CELLS[i].y);
+                print(cx, s, small(s) * FINE);
+                cx.restore();
+              })
+            }
+          />
+        </ShaderEffect>
+
+        <Each of={STICKERS}>
+          {(sticker, i) => {
+            const size = () => boxOf(sticker()).map((n) => Math.max(n, 44) * scale());
+            return (
+              <View
+                testID={`sticker-${i()}`}
+                role="button"
+                focusable
+                accessibilityLabel={places()[i()] ? `${sticker().name}, on the page. Arrow keys move it, Delete takes it off` : `${sticker().name}, on the sheet. Stick it on the page`}
+                onPress={() => press(i())}
+                onStartShouldSetResponder={() => true}
+                onResponderTerminationRequest={() => false}
+                onResponderGrant={(e) => {
+                  grab(i(), e);
+                  return true;
+                }}
+                onResponderMove={(e) => drag(i(), e)}
+                onResponderRelease={() => release(i())}
+                captureKeys={["left", "right", "up", "down"]}
+                onKeyDown={(e) => {
+                  const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+                  if (step) nudge(i(), step[0], step[1]);
+                  else if (e.key === "Delete" || e.key === "Backspace") takeOff(i());
+                }}
+                focusVisibleStyle={{ outlineWidth: 2, outlineColor: TEXT, outlineOffset: 2 }}
+                style={{ position: "absolute", left: at(i()).x - size()[0] / 2, top: at(i()).y - size()[1] / 2, width: size()[0], height: size()[1], borderRadius: 12, cursor: "grab", zIndex: order().indexOf(i()) }}
+              />
+            );
+          }}
+        </Each>
+      </View>
+    </Scroll>
   );
 }
 

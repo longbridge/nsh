@@ -14,6 +14,7 @@
 // next amount. The trip and its prices are only around them.
 
 import {
+  announce,
   type AnimatedValue,
   Canvas,
   type CanvasRenderingContext2D,
@@ -517,6 +518,14 @@ function Booking() {
   const vouchers = createVouchers(VOUCHERS, fare, width, () => paid.set(false));
   const { used, latest, saving, line } = vouchers;
   const total = () => fare() - saving(used());
+  /** The total in one sentence, for screen readers: with the amount, and again when it changes. */
+  const spoken = () => `Total ${money(total())}${used() < 0 ? "" : `, you save ${money(saving(used()))}`}`;
+  let told = spoken();
+  effect(() => {
+    if (spoken() === told) return;
+    told = spoken();
+    announce(told);
+  });
   const reprice = () => {
     paid.set(false);
     vouchers.check();
@@ -576,8 +585,8 @@ function Booking() {
         </View>
 
         <View style={{ marginTop: 20, paddingTop: 14, paddingLeft: 16, paddingRight: 16, borderTopLeftRadius: 18, borderTopRightRadius: 18, backgroundColor: CARD }}>
-          <View accessible accessibilityLiveRegion="polite" accessibilityLabel={`Total ${money(total())}${used() < 0 ? "" : `, you save ${money(saving(used()))}`}`}>
-            <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+          <View accessible role="image" accessibilityLabel={spoken()}>
+            <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ flexDirection: "row", justifyContent: "space-between" }}>
               <Text style={{ fontSize: 15, lineHeight: 20, color: SOFT }}>Total</Text>
               <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "500", color: PAPER, opacity: line }}>{`You save ${money(saving(latest()))}`}</Text>
             </View>

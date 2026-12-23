@@ -85,7 +85,7 @@ function Row(props: { thread: Thread; chosen: boolean; names: boolean; times: bo
     <Button
       onPress={props.onPress}
       accessibilityLabel={`${props.thread.name}, ${props.thread.about}${props.thread.unread ? ", unread" : ""}`}
-      accessibilityState={{ selected: props.chosen }}
+      accessibilityState={{ pressed: props.chosen }}
       tooltip={
         <Tooltip placement="right" offset={10} disabled={props.names} class="rounded-lg bg-[#231c2e] px-2.5 py-1.5">
           <Text style={{ fontSize: 13, lineHeight: 18, color: "#ffffff" }}>{props.thread.name}</Text>
@@ -207,7 +207,7 @@ function App() {
     <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
       <ResizablePanelGroup
         axis="horizontal"
-        handleAccessibilityLabel="Width of the list"
+        handleAccessibilityLabel="Width of the list in points"
         handleClass="bg-[#e2dce9] group-focus-visible:bg-[#6a3fb5] group-active:bg-[#6a3fb5] transition-colors duration-100"
         handleThumbClass="h-9 w-[5px] rounded-full bg-[#b9aec6] transition duration-100 group-hover:bg-[#6a3fb5] group-active:bg-[#6a3fb5] group-active:scale-y-125"
       >
