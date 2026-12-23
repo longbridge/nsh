@@ -186,18 +186,17 @@ the same glass, light and proportions. They never stand in for the logo:
 - **Not an alert.** A stretch of red light in clear glass looks like blood in
   a tube. Alerts use the status colours in their own components.
 - **Colours** (`design/mark-colours.png`): red, yellow, blue, sky and violet,
-  beside the brand's green. The whole arch and its bead are one colour, clear
-  and bright, never dark or muddy; the bead looks raised, brightest toward the
-  light. The values are `COLOURS` in `design/mark.js`.
+  beside the brand's green. The whole arch is one colour, clear and bright,
+  never dark or muddy. The values are `COLOURS` in `design/mark.js`.
 - **Rainbow**: for many-coloured moments. The colours follow the rainbow's
   order along the arch and blend into each other; there are no blocks, seams
-  or dividers. The bead is plain white glass on light and dark alike,
-  with no colour reflected in it: the arch has colour enough.
+  or dividers.
+- In the colours and the rainbow the bead is plain white glass, on light and
+  dark alike, with no colour reflected in it: the arch has colour enough.
 - **Mascot**: the bead becomes two eyes, large black glass pupils with a
   bright highlight and a small second one. Enough white shows, as a crescent
   on one side, to read as eyes, and no more, or they stare. Both look the
   same way.
-- Except in the rainbow, the bead reflects what the arch shows.
 
 ## Controls
 
