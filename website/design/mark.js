@@ -12,7 +12,7 @@ const float PI=3.14159265,L=190.814;
 const vec2 K=vec2(-.70711,-.70711);
 float arch(vec2 p,out float s,out vec2 n){vec2 q=p-vec2(64.,58.);if(q.y<0.){float l=length(q);s=42.+(atan(q.y,q.x)+PI)*34.;n=q/max(l,1e-3)*sign(l-34.);return abs(l-34.);}float y=min(q.y,42.),sx=q.x<0.?-1.:1.;s=q.x<0.?42.-y:42.+PI*34.+y;vec2 v=vec2(abs(q.x)-34.,q.y-y);float l=length(v);n=l>1e-3?v/l:vec2(1.,0.);n.x*=sx;return l;}
 // the lit stretch of the arch: lit.x is its centre along the arch (0 to 1), lit.y its half length
-float run(float s){float q=max(abs(s-lit.x*L)-lit.y*L,0.);return exp(-q*q/70.);}
+float run(float s){float q=max(abs(s-lit.x*L)-lit.y*L,0.);return exp(-q*q/640.);}
 // the rainbow, in its own order along the arch, blended in linear light so no seam or grey shows
 vec3 band(int i){return i==0?vec3(.97,.24,.32):i==1?vec3(1.,.54,.20):i==2?vec3(1.,.82,.22):i==3?vec3(.42,.84,.30):i==4?vec3(.16,.76,.86):i==5?vec3(.26,.52,.98):vec3(.60,.38,.96);}
 vec3 bow(float s){float x=clamp(s/L,0.,1.)*6.,w=0.;vec3 c=vec3(0.);for(int i=0;i<7;i++){float d=x-float(i),k=exp(-d*d*1.7);vec3 a=band(i);c+=a*a*k;w+=k;}return sqrt(c/w);}
@@ -58,7 +58,7 @@ vec3 clearball(vec2 v,vec3 T,float e){float q=length(v),x=q*10.,ax=dot(v,K),sd_=
  if(kind<.5||kind>3.5)OVER(mix(vec3(.97,1.,.97),vec3(.80,.92,.82),smoothstep(.5,-.9,ax)),mix(.70,.84,smoothstep(.45,-1.,ax)))
  else OVER(vec3(.66,.80,.70),.10+.46*smoothstep(.45,-1.,ax))  // a breath of haze, no more
  OVER(kind<.5||kind>3.5?vec3(.80,.91,.83):vec3(.62,.74,.68),.50*pow(smoothstep(6.,10.,x),2.)*mix(.12,1.,sd_*sd_))  // glass thickens toward its edge
- OVER(mix(I,vec3(.80,1.,.52),.55),.80*pow(smoothstep(.74,.985,ql),2.))  // light leaving lower right
+ OVER(mix(I,kind>3.5&&kind<4.5?mix(color,vec3(1.),.45):vec3(.80,1.,.52),.55),.80*pow(smoothstep(.74,.985,ql),2.))  // light leaving lower right
  OVER(W,.90*smoothstep(.050,0.,abs(ql-.940))*smoothstep(.20,.95,-ax))
  {float sp_=mix(.12,.075,smoothstep(-.6,.7,ax)),ws=0.,j0=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5)*6.2832;vec4 m=vec4(0.);for(int k=0;k<44;k++){float fk=float(k)+.5,g=fk*2.39996+j0,rr=fk/44.,w=exp(-rr*2.2);m+=w*mirror(v+vec2(cos(g),sin(g))*sqrt(rr)*sp_,T);ws+=w;}m/=ws;a=a*(1.-m.a*.80)+m*.80;}
  float tt=smoothstep(.40,1.,sd_),hw=.50*tt*tt+.001,lum=smoothstep(.42,.95,sd_);OVER(W,smoothstep(e*9.+.05,-e*9.-.03,abs(x-8.95)-hw)*smoothstep(.40,.60,sd_)*mix(.45,1.,lum))
@@ -91,11 +91,15 @@ vec3 solid(vec2 p,vec3 g){float lit=smoothstep(-.95,.95,dot((p-vec2(64.))/vec2(4
 // any colour as the same solid glass
 vec3 hued(vec2 p,vec3 g){float up=smoothstep(-.95,.95,dot((p-vec2(64.))/vec2(44.,46.),K));float hi=smoothstep(.62,.94,min(g.r,min(g.g,g.b)));
  vec3 c=pow(g,vec3(1.38))*mix(.78,1.,up);return clamp(mix(c,vec3(1.),hi*.92),0.,1.);}
-// neutral smoke with one stretch lit from inside; the light thins out into the smoke at both ends
-vec4 lantern(vec2 p,float d,vec2 n,float s){float x=clamp(d+10.,0.,10.),k=run(s),q=max(abs(s-lit.x*L)-lit.y*L,0.),far=exp(-q*q/520.);
- vec3 g=glass10(p,d,n,color,0.);float hi=smoothstep(1.02,1.10,min(g.r,min(g.g,g.b))+.12);vec3 dim=g*(.10+.30*smoothstep(4.5,9.5,x)+.45*hi);
- dim=mix(dim,dim*(.35+color*1.9),far*.8)+color*far*(1.-k)*.10;
- vec3 on=hued(p,clamp(glass(p,d,n,color,1.),0.,1.));return vec4(clamp(mix(dim,on,k),0.,1.),mix(mix(.82,1.,smoothstep(6.,7.4,x)),1.,k));}
+// clear glass with light inside one stretch of it. The glass itself never changes: the light is strongest in
+// the middle of the tube, thins out toward the wall and along the arch, and only touches the wall and its lines
+vec4 lantern(vec2 p,float d,vec2 n,float s){float x=clamp(d+10.,0.,10.),k=run(s),core=exp(-x*x/34.),wall=smoothstep(7.,8.4,x);
+ if(day<.5){vec3 g=glass10(p,d,n,color,0.);float hi=smoothstep(1.02,1.10,min(g.r,min(g.g,g.b))+.12);vec3 dim=g*(.10+.30*smoothstep(4.5,9.5,x)+.45*hi);
+  vec3 glow=color*k*(.24+.70*core+.16*wall)+vec3(1.)*k*k*core*core*.34;return vec4(1.-(1.-clamp(dim,0.,1.))*(1.-clamp(glow,0.,1.)),mix(.82,1.,max(smoothstep(6.,7.4,x),k)));}
+ // on light the lit part replaces the ice's blue instead of darkening it, or the two would turn grey
+ vec3 g=clamp(glass(p,d,n,color,0.),0.,1.);float line=smoothstep(.93,.99,min(g.r,min(g.g,g.b)));
+ vec3 glow=mix(mix(color,vec3(1.),.50),mix(color,vec3(1.),.22),core);glow=mix(glow,color*.97,wall*.75);
+ return vec4(mix(g,glow,k*(1.-line*.9)*mix(.80,.94,max(core,wall))),1.);}
 // the black glass bead, reflections traced: every ray that leaves its surface is followed out to the real arch
 vec3 onyx(vec2 v,vec3 T,float e){float q2=min(dot(v,v),.9995),q=sqrt(q2),ax=dot(v,K);vec3 N=vec3(v,sqrt(1.-q2)),V=vec3(0.,0.,-1.),R=reflect(V,N),W=vec3(1.,1.,.97);
  // body: smoky glass; light from the upper left crosses it and leaves lower right
@@ -119,12 +123,12 @@ void main(){vec3 sumc=vec3(0.);float suma=0.;vec2 pxl=box.zw/res;
  if(cov>0.){vec3 g=glass(p,min(d,-.02),n,T,1.);float lamp=max(abs(s-.36*L)-9.,0.);g+=(vec3(1.)-clamp(g,0.,1.))*exp(-lamp*lamp/190.)*vec3(.52,.50,.26);g*=mix(.95,1.,day);
   vec4 c=vec4(clamp(g,0.,1.),1.);
   if(kind>4.5){g=clamp(glass(p,min(d,-.02),n,bow(s),1.),0.,1.);c.rgb=day<.5?hued(p,g):g;}
-  else if(kind>3.5){if(day<.5)c=lantern(p,min(d,-.02),n,s);else c.rgb=clamp(glass(p,min(d,-.02),n,color,run(s)),0.,1.);}
+  else if(kind>3.5)c=lantern(p,min(d,-.02),n,s);
   else if(kind>.5)c=night(p,min(d,-.02),n,T,s);else if(day<.5)c=vec4(solid(p,c.rgb),1.);
   o=o*(1.-c.a*cov)+c.rgb*c.a*cov;al=al*(1.-c.a*cov)+c.a*cov;}
  // the bead; its coverage counts twice, which keeps the dark ground from greying the white one
  if(eyes<.5){vec2 v=(p-vec2(64.,76.))/11.;float cv=smoothstep(px/11.,-px/11.,length(v)-1.);
-  if(cv>0.){vec3 c=onyx(v,T,pxl.x/11.);float ca=(day<.5?OA:1.)*cv;ca=1.-(1.-ca)*(1.-ca);o=o*(1.-ca)+c*ca;al=al*(1.-ca)+ca;}}
+  if(cv>0.){vec3 c=onyx(v,kind>3.5&&kind<4.5?mix(color,vec3(.75),.35):T,pxl.x/11.);float ca=(day<.5?OA:1.)*cv;ca=1.-(1.-ca)*(1.-ca);o=o*(1.-ca)+c*ca;al=al*(1.-ca)+ca;}}
  // the mascot: two white beads, each holding a small black one that looks where \`look\` points
  else for(int i=0;i<2;i++){ball=i==0?vec3(52.4,80.,8.):vec3(73.6,74.,10.);vec2 v=(p-ball.xy)/ball.z;float e=pxl.x/ball.z,q=length(v);
   float sh=smoothstep(1.16,.55,length(v-vec2(.10,.47)));sh*=sh*.22*day;o=o*(1.-sh)+vec3(.20,.23,.20)*sh;al+=sh*(1.-al);

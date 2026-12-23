@@ -179,9 +179,13 @@ and are kept for surfaces and illustrations, not for the logo:
 Variants (`design/mark-variants.png`) say something the logo does not, with
 the same glass, light and proportions. They never stand in for the logo:
 
-- **Progress**: a stretch of the brand's green light in clear glass (ice on
-  light, smoke on dark), its ends fading into the glass.
-- **Alert**: the same stretch in a status colour, red for danger.
+- **Progress**: the brand's green light inside a stretch of clear glass (ice
+  on light, smoke on dark).
+- **Alert**: the same light in a status colour; danger is a bright coral,
+  never a deep red, which looks like blood in a tube.
+- Both are light, not paint: the glass keeps its wall, lines and highlights
+  unbroken, and the light is strongest in the middle of the tube and thins
+  out slowly toward the wall and along the arch.
 - **Rainbow**: for many-coloured moments. The colours follow the rainbow's
   order along the arch and blend into each other; there are no blocks, seams
   or dividers.
