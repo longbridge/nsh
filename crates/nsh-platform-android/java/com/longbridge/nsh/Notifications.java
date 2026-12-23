@@ -40,6 +40,8 @@ import java.util.WeakHashMap;
 final class Notifications {
     private static final String TAG = "nsh";
     private static final String CHANNEL = "com.longbridge.nsh.notifications";
+    /** What the channels of the app's own sounds start with, the sound's name after it. */
+    private static final String SOUND_CHANNEL = CHANNEL + ".sound.";
     private static final String EXTRA = "com.longbridge.nsh.NOTIFICATION";
     private static final String PREFERENCES = "com.longbridge.nsh.notifications";
     private static final String ASKED = "asked";
@@ -108,8 +110,9 @@ final class Notifications {
                 // NSH's own, those an earlier run left included; an embedding app's notifications stay.
                 NotificationManager manager = manager(context);
                 for (StatusBarNotification n : manager.getActiveNotifications()) {
-                    if (n.getId() == NOTIFICATION_ID && n.getTag() != null
-                            && CHANNEL.equals(n.getNotification().getChannelId())) {
+                    String channel = n.getNotification().getChannelId();
+                    if (n.getId() == NOTIFICATION_ID && n.getTag() != null && channel != null
+                            && (channel.equals(CHANNEL) || channel.startsWith(SOUND_CHANNEL))) {
                         manager.cancel(n.getTag(), NOTIFICATION_ID);
                     }
                 }
@@ -251,7 +254,7 @@ final class Notifications {
         Notification.Builder builder;
         if (Build.VERSION.SDK_INT >= 26) {
             // A channel's sound is fixed once made, so each sound has its own channel.
-            String channelId = soundUri == null ? CHANNEL : CHANNEL + ".sound." + sound;
+            String channelId = soundUri == null ? CHANNEL : SOUND_CHANNEL + sound;
             if (manager.getNotificationChannel(channelId) == null) {
                 String name = soundUri == null ? "Notifications" : "Notifications (" + sound + ")";
                 NotificationChannel channel = new NotificationChannel(channelId, name, NotificationManager.IMPORTANCE_HIGH);
