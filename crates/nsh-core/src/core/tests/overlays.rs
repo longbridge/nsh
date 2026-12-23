@@ -323,7 +323,8 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
     };
     assert_eq!(checked.icon, None);
     assert_eq!(icons(&checked.menu), ["https://cdn.example.com/a.png"]);
-    let Prop::SelectionMenu(checked) = c.check_prop(0, Prop::SelectionMenu(items().to_vec()))
+    let Prop::ContextMenu(Some(checked)) =
+        c.check_prop(0, Prop::ContextMenu(Some(items().to_vec())))
     else {
         unreachable!()
     };
