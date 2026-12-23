@@ -425,7 +425,8 @@ views that report it:
   is that point in the view the selector names, in points from its top left corner, checked against what draws over
   it there as the center is (`Screen::covering`, `Native::covered`); headless, the press and what covers it go by
   where the views are drawn, their transforms applied (animated entries at their value now), as the platforms hit
-  test; presses of one view within 500 ms count up
+  test, and each view takes a pointer in its `hitSlop` too, cut where a view around it clips
+  (`nsh_core::input::hit_area`, the desktops' own rule); presses of one view within 500 ms count up
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
   `Headless::press_with` places it headless;
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
