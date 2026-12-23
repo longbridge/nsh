@@ -8,6 +8,7 @@ import {
   LayoutAnimation,
   type LayoutAnimationConfig,
   mount,
+  reduceMotion,
   safeArea,
   Scroll,
   setColorScheme,
@@ -63,7 +64,7 @@ function createReminder(people: Player[], send: (ids: string[], message: string)
   cleanup(() => clearTimeout(timer));
 
   const go = (next: Step) => {
-    LayoutAnimation.configureNext(RESIZE);
+    if (!reduceMotion()) LayoutAnimation.configureNext(RESIZE);
     step.set(next);
   };
   const deliver = async (ids: string[]) => {

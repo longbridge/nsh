@@ -6,6 +6,7 @@ import {
   Image,
   LayoutAnimation,
   mount,
+  reduceMotion,
   safeArea,
   Scroll,
   setColorScheme,
@@ -83,7 +84,7 @@ function createParcel(legs: Leg[], start: number, fetchScan: () => Promise<void>
     now: () => legOf(at()),
     latest: () => legs[legOf(at())]?.scans[at() - firsts[legOf(at())]],
     toggle: (leg: number) => {
-      LayoutAnimation.configureNext(UNFOLD);
+      if (!reduceMotion()) LayoutAnimation.configureNext(UNFOLD);
       open.set(open().includes(leg) ? open().filter((i) => i !== leg) : [...open(), leg]);
     },
     async refresh() {
@@ -100,7 +101,7 @@ function createParcel(legs: Leg[], start: number, fetchScan: () => Promise<void>
       if (at() === total) return;
       const from = legOf(at());
       const to = legOf(at() + 1);
-      LayoutAnimation.configureNext(UNFOLD);
+      if (!reduceMotion()) LayoutAnimation.configureNext(UNFOLD);
       at.set(at() + 1);
       // The parcel takes the open stretch along with it, unless the reader has folded it.
       if (to !== from && open().includes(from)) open.set([...open().filter((i) => i !== from), ...(to < 0 ? [] : [to])]);
@@ -289,7 +290,7 @@ function Tracking(props: { legs: Leg[]; start: number }) {
   const turn = createAnimatedValue(0);
   let turns = 0;
   const refresh = () => {
-    if (parcel.refreshing() !== "busy") turn.timing(++turns * 360, { duration: 600, easing: Easing.out(Easing.cubic) });
+    if (parcel.refreshing() !== "busy" && !reduceMotion()) turn.timing(++turns * 360, { duration: 600, easing: Easing.out(Easing.cubic) });
     parcel.refresh();
   };
   const status = () => {

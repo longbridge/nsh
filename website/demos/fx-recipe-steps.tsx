@@ -1,5 +1,6 @@
 // Cooking one step at a time, an original design for Native Shell.
 import {
+  type AnimatedValue,
   announce,
   Canvas,
   type CanvasRenderingContext2D,
@@ -11,6 +12,7 @@ import {
   type LayoutAnimationConfig,
   mount,
   Path2D,
+  reduceMotion,
   safeArea,
   Scroll,
   type ScrollRef,
@@ -30,6 +32,12 @@ import { Button } from "nsh/base";
 // it runs on whatever step is open, and a press on it leads back to its step.
 // `createCooking` holds the guests and the timers; `Steps` is the pager; each
 // drawing is a function of its own.
+
+/** Springs there, or is there at once for people who ask for less motion. */
+function springTo(value: AnimatedValue, to: number, config: Parameters<AnimatedValue["spring"]>[1]) {
+  if (reduceMotion()) value.set(to);
+  else value.spring(to, config);
+}
 
 // ---------------------------------------------------------------------------------
 // Data
@@ -118,7 +126,7 @@ function createCooking(steps: Step[]) {
     of: (step: number) => timers().find((t) => t.step === step),
     start(step: number) {
       const timer = steps[step].timer!;
-      LayoutAnimation.configureNext(MOVE);
+      if (!reduceMotion()) LayoutAnimation.configureNext(MOVE);
       now.set(Date.now());
       timers.set([...timers(), { step, name: timer.name, left: timer.seconds, since: Date.now() }]);
     },
@@ -128,7 +136,7 @@ function createCooking(steps: Step[]) {
     },
     /** Ends it, or takes away one that has rung. */
     stop(step: number) {
-      LayoutAnimation.configureNext(MOVE);
+      if (!reduceMotion()) LayoutAnimation.configureNext(MOVE);
       rung = rung.filter((r) => r !== step);
       timers.set(timers().filter((t) => t.step !== step));
     },
@@ -438,10 +446,10 @@ function Picture(props: { cooking: Cooking; draw: Drawing; current: boolean }) {
   const guests = createAnimatedValue(props.cooking.guests());
   const opened = createAnimatedValue(0);
   effect(() => {
-    guests.spring(props.cooking.guests(), SPRING);
+    springTo(guests, props.cooking.guests(), SPRING);
   });
   effect(() => {
-    opened.spring(props.current ? 1 : 0, { stiffness: 120, damping: 22, mass: 1 });
+    springTo(opened, props.current ? 1 : 0, { stiffness: 120, damping: 22, mass: 1 });
   });
   const all = Array.from({ length: MOST }, (_, i) => i + 1);
   const on: Counter = {
@@ -614,7 +622,7 @@ function Cook(props: { steps: Step[] }) {
   const width = signal(390);
   let page = 500;
   let scroll: ScrollRef | undefined;
-  const go = (step: number) => scroll?.scrollTo({ y: Math.min(props.steps.length - 1, Math.max(0, step)) * page, animated: true });
+  const go = (step: number) => scroll?.scrollTo({ y: Math.min(props.steps.length - 1, Math.max(0, step)) * page, animated: !reduceMotion() });
   const last = () => at() === props.steps.length - 1;
   const onKey = (key: string) => {
     if (key === "ArrowDown" || key === "PageDown") go(at() + 1);

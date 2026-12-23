@@ -1,12 +1,14 @@
 // Inspired by Job card that expands into the vacancy by prosku.a: https://kitesmotion.com/a/job-card-that-expands-into-the-vacancy-800892
 import {
-  announce,
   type AnimatedNode,
+  type AnimatedValue,
+  announce,
   createAnimatedValue,
   Image,
   LayoutAnimation,
   mount,
   type PanEvent,
+  reduceMotion,
   safeArea,
   Scroll,
   setColorScheme,
@@ -24,6 +26,12 @@ import { Button, Toggle } from "nsh/base";
 // appears below. Dragging down takes the page along with the finger and lets it fall back
 // into its place in the list. `createWalks` keeps what is saved and planned,
 // `createOpening` which card is open and where it came from.
+
+/** Springs there, or is there at once for people who ask for less motion. */
+function springTo(value: AnimatedValue, to: number, config: Parameters<AnimatedValue["spring"]>[1]) {
+  if (reduceMotion()) value.set(to);
+  else value.spring(to, config);
+}
 
 // ---------------------------------------------------------------------------------
 // Data
@@ -180,7 +188,7 @@ function createOpening() {
       // It first stands where the card is, then grows from there.
       setTimeout(() => {
         if (mine !== round) return;
-        LayoutAnimation.configureNext(GROW);
+        if (!reduceMotion()) LayoutAnimation.configureNext(GROW);
         grown.set(true);
       }, 0);
     },
@@ -188,7 +196,7 @@ function createOpening() {
     reopen() {
       if (!walk() || grown()) return;
       ++round;
-      LayoutAnimation.configureNext(GROW);
+      if (!reduceMotion()) LayoutAnimation.configureNext(GROW);
       grown.set(true);
     },
     close(velocity = 0) {
@@ -196,13 +204,15 @@ function createOpening() {
       const mine = ++round;
       // The frame goes back to the card while what the finger pulled goes back to nothing:
       // together one movement, which starts with the speed of the hand.
-      pulled.spring(0, { ...SPRING, velocity });
-      LayoutAnimation.configureNext(GROW, () => {
+      springTo(pulled, 0, { ...SPRING, velocity });
+      const closed = () => {
         if (mine !== round) return;
         walk.set(undefined);
         card?.focus();
-      });
+      };
+      if (!reduceMotion()) LayoutAnimation.configureNext(GROW, closed);
       grown.set(false);
+      if (reduceMotion()) setTimeout(closed, 0);
     },
   };
 }
@@ -327,7 +337,7 @@ function WalkPage(props: { walk: Walk; walks: Walks; opening: Opening; screen: {
     const y = Math.max(0, e.value?.y ?? e.translation.y);
     // Where it would come to rest decides, so pulling back up keeps the page open.
     if (!e.cancelled && y + e.velocity.y * 0.15 > 130) opening.close(e.velocity.y);
-    else opening.pulled.spring(0, { ...SPRING, velocity: e.velocity.y });
+    else springTo(opening.pulled, 0, { ...SPRING, velocity: e.velocity.y });
   };
 
   let first: ViewRef | undefined;

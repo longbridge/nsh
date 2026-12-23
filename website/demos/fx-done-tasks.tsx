@@ -6,6 +6,7 @@ import {
   LayoutAnimation,
   type LayoutAnimationConfig,
   mount,
+  reduceMotion,
   safeArea,
   Scroll,
   setColorScheme,
@@ -57,7 +58,7 @@ function createChecklist(tasks: Task[]) {
   const settle = () => {
     const next = done().map((d) => d.id);
     if (next.join() === sunk().join()) return;
-    LayoutAnimation.configureNext(SINK);
+    if (!reduceMotion()) LayoutAnimation.configureNext(SINK);
     sunk.set(next);
   };
   const settleSoon = () => {

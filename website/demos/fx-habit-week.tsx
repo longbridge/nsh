@@ -1,9 +1,11 @@
 // A week of small habits, an original design for Native Shell.
 import {
+  type AnimatedValue,
   announce,
   createAnimatedValue,
   effect,
   mount,
+  reduceMotion,
   safeArea,
   Scroll,
   setColorScheme,
@@ -19,6 +21,12 @@ import { Button } from "nsh/base";
 // Seven filled days run together into one band. An empty day stays what it is, a day that
 // can still be filled: nothing is counted as broken. `createWeek` holds the days and the
 // last change, `Day` turns a hold into ink, `Band` joins a whole week.
+
+/** Springs there, or is there at once for people who ask for less motion. */
+function springTo(value: AnimatedValue, to: number, config: Parameters<AnimatedValue["spring"]>[1]) {
+  if (reduceMotion()) value.set(to);
+  else value.spring(to, config);
+}
 
 // ---------------------------------------------------------------------------------
 // Data
@@ -114,7 +122,7 @@ function Day(props: { week: Week; habit: Habit; day: number }) {
     if (held()) return;
     // Stopped first, it turns round in this frame instead of rising to its end before it falls.
     level.stop();
-    level.spring(to, SETTLE);
+    springTo(level, to, SETTLE);
   });
 
   const down = async () => {

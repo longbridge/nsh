@@ -7,6 +7,7 @@ import {
   LayoutAnimation,
   type LayoutAnimationConfig,
   mount,
+  reduceMotion,
   safeArea,
   Scroll,
   setColorScheme,
@@ -337,13 +338,13 @@ function Dock(props: { here: Place; search: Search; width: number; onGo: (place:
 
   const start = () => {
     if (open()) return;
-    LayoutAnimation.configureNext(FOLD);
+    if (!reduceMotion()) LayoutAnimation.configureNext(FOLD);
     search.open.set(true);
   };
   const leave = () => {
     if (!open()) return;
     search.remember();
-    LayoutAnimation.configureNext(FOLD);
+    if (!reduceMotion()) LayoutAnimation.configureNext(FOLD);
     search.open.set(false);
     search.query.set("");
     Keyboard.dismiss();

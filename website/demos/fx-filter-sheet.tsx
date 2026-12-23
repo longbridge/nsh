@@ -1,6 +1,7 @@
 // Inspired by Filter sheet with a price ruler by prosku.a: https://kitesmotion.com/a/filter-sheet-with-a-price-ruler-287966 and Time range picker with a clock hand by prosku.a: https://kitesmotion.com/a/time-range-picker-with-a-clock-hand-729053
 import {
   type AnimatedNode,
+  type AnimatedValue,
   announce,
   Canvas,
   computed,
@@ -12,6 +13,7 @@ import {
   type KeyEvent,
   LayoutAnimation,
   mount,
+  reduceMotion,
   safeArea,
   Scroll,
   setColorScheme,
@@ -28,6 +30,12 @@ import { Accordion, AccordionHeader, AccordionItem, AccordionPanel, AccordionTri
 // nothing by surprise. One value can become two: "Up to" turns into "Between" and
 // the number, or the dial's handle, splits. `createFilters` holds what is asked for,
 // `createSearch` what matches it; the controls only show and change them.
+
+/** Springs there, or is there at once for people who ask for less motion. */
+function springTo(value: AnimatedValue, to: number, config: Parameters<AnimatedValue["spring"]>[1]) {
+  if (reduceMotion()) value.set(to);
+  else value.spring(to, config);
+}
 
 // ---------------------------------------------------------------------------------
 // Data
@@ -289,9 +297,9 @@ function PriceRuler(props: { filters: Filters; search: Search }) {
   effect(() => {
     const at = { needle: along(value()), from: mode() === "two" ? along(low()) : 0, to: mode() === "any" ? LENGTH : along(high()) };
     if (held) return;
-    needle.spring(at.needle, SETTLE);
-    from.spring(at.from, SETTLE);
-    to.spring(at.to, SETTLE);
+    springTo(needle, at.needle, SETTLE);
+    springTo(from, at.from, SETTLE);
+    springTo(to, at.to, SETTLE);
   });
 
   const limits = (): [number, number] => (mode() !== "two" ? [PRICE.min, PRICE.max] : end() === "low" ? [PRICE.min, high() - PRICE.step] : [low() + PRICE.step, PRICE.max]);
@@ -338,8 +346,8 @@ function PriceRuler(props: { filters: Filters; search: Search }) {
     go(value(), resting ? 0 : speed * 1000);
   };
   const go = (price: number, velocity = 0) => {
-    needle.spring(along(price), { ...SETTLE, velocity });
-    (end() === "low" ? from : to).spring(mode() === "any" ? LENGTH : along(price), { ...SETTLE, velocity });
+    springTo(needle, along(price), { ...SETTLE, velocity });
+    springTo(end() === "low" ? from : to, mode() === "any" ? LENGTH : along(price), { ...SETTLE, velocity });
   };
 
   const most = () => Math.max(1, ...props.search.byPrice());
@@ -473,11 +481,11 @@ function TimeDial(props: { filters: Filters; search: Search }) {
 
   const settle = () => {
     const [a, b] = props.filters.timeSpan();
-    arcFrom.spring(a, SETTLE);
-    arcTo.spring(b, SETTLE);
+    springTo(arcFrom, a, SETTLE);
+    springTo(arcTo, b, SETTLE);
     if (mode() === "any") return;
-    first.spring(ends()[0], SETTLE);
-    second.spring(ends()[1], SETTLE);
+    springTo(first, ends()[0], SETTLE);
+    springTo(second, ends()[1], SETTLE);
   };
   effect(() => {
     mode(), at(), from(), to();
