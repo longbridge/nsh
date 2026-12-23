@@ -45,10 +45,10 @@ so an embedding GTK app decides whether it links WebKitGTK, and on by default in
 (their own feature `webview`). TSX apps use these defaults. Generated Rust app runners turn off default features;
 the app enables `nsh-platform-linux`'s `webview` feature in its own Cargo dependency when it uses web views. Cargo
 unifies that feature with the runner's platform dependency, so only apps that enable it link WebKitGTK.
-With `webview`, the release runner links `libwebkitgtk-6.0.so.4`, so that packaged app needs WebKitGTK 6.0
-installed to start (`libwebkitgtk-6.0-4` on Debian / Ubuntu; GNOME desktops have it), whether or not it shows a
-web view: WebKitGTK cannot be loaded on demand the way iOS and macOS load WebKit, as the `webkit6` bindings link
-it. `cargo xtask dist` builds both with web views when `pkg-config` finds `webkitgtk-6.0`, else without them
+With `webview`, the release runner opens `libwebkitgtk-6.0.so.4` with `dlopen` for its first web view
+(`native/webkit.rs`), so only a packaged app that shows one needs WebKitGTK 6.0 installed (`libwebkitgtk-6.0-4` on
+Debian / Ubuntu; GNOME desktops have it). Its `.deb` and `.rpm` depend on it when the app may make one or `nsh.json`
+grants web views (`linux_web_view` in `nsh-cli`'s `package.rs`). `cargo xtask dist` builds both with web views when `pkg-config` finds `webkitgtk-6.0`, else without them
 (`--no-default-features`, with a warning), so a distribution made without WebKitGTK's development files still
 works and its runner only needs GTK.
 
