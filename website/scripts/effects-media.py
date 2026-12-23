@@ -236,13 +236,24 @@ def brush(hand):
 
 
 def trace(hand):
-    for row in (1, 3, 4, 6):
-        hand.glide(*hand.on(f"row-{row}", 0.25), 0.25)
-        hand.wait(0.6)
-        if row == 3:
-            hand.tell()
+    # Until the first letter is read.
+    hand.wait(2.6)
+    hand.begin()
+    hand.glide(*hand.on("row-3", 0.25), 0.3)
+    hand.wait(0.5)
+    hand.tell()
+    hand.wait(0.5)
+    hand.glide(*hand.on("row-5", 0.25), 0.25)
+    hand.wait(0.9)
+    # The next one: its values are carried over on slips.
+    hand.glide(*hand.on("button=Konstantin"), 0.4)
+    hand.press("button=Konstantin")
+    hand.wait(3.7)
+    hand.glide(*hand.on("row-6", 0.25), 0.4)
+    hand.wait(1)
+    hand.press("button=Mira Olander")
     hand.away()
-    hand.wait(0.6)
+    hand.wait(0.3)
 
 
 def receipts(hand):
