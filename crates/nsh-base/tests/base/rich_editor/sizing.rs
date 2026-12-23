@@ -458,7 +458,8 @@ impl nsh_core::TextEngine for ProportionalWrapEngine {
                 let x = l
                     .advances
                     .iter()
-                    .find(|&&(u, _, _)| u == position.offset)
+                    // At its end, not where the next line's first character is.
+                    .find(|&&(u, _, _)| u == position.offset && u < line.end)
                     .map_or(line.width.0, |&(_, x, _)| x);
                 return Some(Bounds::new(
                     Point::new(px(x), line.y),
