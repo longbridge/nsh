@@ -19,7 +19,11 @@
 //! - `extensions/<id>/`: an extension's own `next`, `trying` and `current`
 //!   (`docs/dev/extensions.md`), chosen as the app's package is, and its
 //!   extracted assets (`assets/<package identity>/ext/<id>/…`). Extensions
-//!   share `trust/`, keyed by their own ids, which never are the app's.
+//!   share `trust/`, keyed by their own ids, which never are the app's;
+//! - `lock` (desktops): locked by one of the app's running processes, from
+//!   its [`launch`] until it exits. The app launched again meanwhile leaves
+//!   the trials that may be running alone; one that only hands its launch
+//!   over and exits (a single-instance app's) changes nothing.
 //!
 //! [`launch`] picks what a packaged app's launcher runs; any failure there
 //! runs the shipped bundle. A package that needs more than the app offers
@@ -67,6 +71,8 @@ pub(crate) const MAX_EXTENSION_EXTRACTED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of asset files allowed in a single extension package.
 pub(crate) const MAX_EXTENSION_ASSET_FILES: usize = 1024;
 const TRUST: &str = "trust";
+/// Locked by the first of the app's running processes ([`Access`]).
+const LOCK: &str = "lock";
 const PACKAGES: &str = "packages";
 /// Installed extensions, a directory each; and the extensions an app ships
 /// among its assets (`assets/extensions/*.nshpkg`, beside
@@ -80,6 +86,9 @@ static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
 /// Held while the trust store's state is read, changed and written: the
 /// app's trial and its extensions' may accept at once.
 static TRUST_LOCK: Mutex<()> = Mutex::new(());
+
+/// The [`LOCK`] files this process has locked, open until it exits.
+static HELD: Mutex<Vec<(PathBuf, std::fs::File)>> = Mutex::new(Vec::new());
 
 /// The update state of app `app_id` under `support_dir` (the directory
 /// each app has a directory of its own in, as
@@ -135,7 +144,9 @@ impl Launch {
 /// `host` is what the app offers packages: [`crate::host_profile()`] of the
 /// UI sets its engines serve; a package (or extension) needing more does
 /// not run. Never fails: any problem with a package is
-/// logged and the shipped bundle runs.
+/// logged and the shipped bundle runs. On desktops, launched while the app
+/// runs already, it leaves a trial of that process alone; an app that runs
+/// once starts none either, as this process will hand over and exit.
 pub fn launch(
     shipped: Bundle,
     resources: &Path,
@@ -149,7 +160,8 @@ pub fn launch(
     if shipped.policy.granted.is_none() {
         shipped.system_paths.installed_assets = Some(assets.clone());
     }
-    let mut launch = match package_to_run(&mut shipped, config, support_dir, host) {
+    let access = access(config.as_deref(), support_dir, resources);
+    let mut launch = match run_package(&mut shipped, config, support_dir, host, access) {
         Some(run) => Launch {
             bundle: run.bundle,
             assets: run.assets,
@@ -163,13 +175,249 @@ pub fn launch(
             shipped_assets: None,
         },
     };
-    extensions_to_run(
+    run_extensions(
         &mut launch.bundle,
         Some(&resources.join(ASSETS).join(EXTENSIONS)),
         support_dir,
         host,
+        access,
     );
+    if access == Access::Own
+        && let Some(trial) = launch.bundle.trial.take()
+    {
+        let arguments = std::env::args_os().len() > 1;
+        launch.bundle.trial = Some(if hands_over(resources, arguments) {
+            let updates = support_dir.zip(launch.bundle.app_id.as_deref());
+            Arc::new(Unstarted {
+                trial,
+                updates: updates.map(|(dir, id)| updates_dir(dir, id)),
+                extensions: launch
+                    .extensions()
+                    .iter()
+                    .filter(|extension| extension.trial.is_some())
+                    .map(|extension| extension.id.clone())
+                    .collect(),
+                app: launch.package.is_some(),
+            })
+        } else {
+            trial
+        });
+    }
     launch
+}
+
+/// What a launch may change in the app's updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// Everything: no other process of the app holds the [`LOCK`].
+    Own,
+    /// All but what is on trial: another instance of the app runs, and the
+    /// trial may be its own.
+    Beside,
+    /// Nothing: the app runs once and does already, so this process hands
+    /// its launch over and exits. What it runs until then is installed.
+    Leave,
+}
+
+impl Access {
+    /// Whether the package or extension with its files in `dir` may change.
+    fn may_change(self, dir: &Path) -> bool {
+        match self {
+            Access::Own => true,
+            Access::Beside => !on_trial(dir),
+            Access::Leave => false,
+        }
+    }
+}
+
+/// Whether a package in `dir` is on trial, or was when its process ended.
+fn on_trial(dir: &Path) -> bool {
+    dir.join(TRYING).exists()
+        || std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_str().is_some_and(is_runtime_trial))
+        })
+}
+
+/// Whether file `name` is a trial of an extension installed while the app ran.
+fn is_runtime_trial(name: &str) -> bool {
+    name.starts_with(TRYING_PREFIX) && name.ends_with(".nshpkg")
+}
+
+/// What this launch may change ([`Access`]): a phone runs an app once, and
+/// only one that takes packages or extensions has updates.
+fn access(config: Option<&[u8]>, support_dir: Option<&Path>, resources: &Path) -> Access {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
+        return Access::Own;
+    }
+    let (Some(config), Some(support_dir)) = (config, support_dir) else {
+        return Access::Own;
+    };
+    let Ok(config) = nsh_updater::Config::parse(config) else {
+        return Access::Own;
+    };
+    if config.package_roots().is_empty() && config.extensions.is_none() {
+        return Access::Own;
+    }
+    if lock_updates(&updates_dir(support_dir, &config.id)) {
+        Access::Own
+    } else if hands_over(resources, std::env::args_os().len() > 1) {
+        log::info!("updates: the app runs already: they are left to that process");
+        Access::Leave
+    } else {
+        Access::Beside
+    }
+}
+
+/// Whether the packaged app in `resources`, launched while it runs, hands
+/// the launch to the running process and exits, as the platforms decide it
+/// later (`app.json`): a single-instance app does, and one that opens links
+/// or files does on Linux, and on Windows when launched `with_arguments`.
+fn hands_over(resources: &Path, with_arguments: bool) -> bool {
+    let info = std::fs::read(resources.join("app.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_default();
+    let lists = |key: &str| info[key].as_array().is_some_and(|list| !list.is_empty());
+    info["singleInstance"].as_bool() == Some(true)
+        || ((lists("schemes") || lists("fileTypes"))
+            && (cfg!(target_os = "linux") || (cfg!(windows) && with_arguments)))
+}
+
+/// An engine of this process has started the app.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// The engine starts the app: its trials are now for the app's code to pass.
+pub(crate) fn started() {
+    STARTED.store(true, Ordering::SeqCst);
+}
+
+/// The trials of an app that hands its launch over when it runs already,
+/// which it only finds out after [`launch`]. Another process may have come
+/// between and run the app first: this one then exits without having started
+/// it, and what it put on trial goes back to be started by the next launch,
+/// rather than be undone there as if it had crashed.
+#[derive(Debug)]
+struct Unstarted {
+    trial: Arc<dyn Trial>,
+    updates: Option<PathBuf>,
+    /// The app's package is on trial or installed.
+    app: bool,
+    /// The extensions on trial.
+    extensions: Vec<String>,
+}
+
+impl Trial for Unstarted {
+    fn healthy(&self) {
+        self.trial.healthy();
+    }
+
+    fn failed(&self, error: &AppError) {
+        self.trial.failed(error);
+    }
+}
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        let Some(updates) = self.updates.as_deref() else {
+            return;
+        };
+        if STARTED.load(Ordering::SeqCst) {
+            return;
+        }
+        let extensions = updates.join(EXTENSIONS);
+        let app = self.app.then(|| updates.to_owned());
+        for dir in app
+            .into_iter()
+            .chain(self.extensions.iter().map(|id| extensions.join(id)))
+        {
+            // A newer download is what the next launch starts.
+            if dir.join(TRYING).exists()
+                && !dir.join(NEXT).exists()
+                && let Err(err) = std::fs::rename(dir.join(TRYING), dir.join(NEXT))
+            {
+                log::warn!("updates: cannot put {} back: {err}", dir.display());
+            }
+        }
+    }
+}
+
+/// Locks the updates in `dir` for this process, until it exits; false when
+/// another process has them locked. Where files cannot be locked every
+/// process has them.
+fn lock_updates(dir: &Path) -> bool {
+    use std::fs::TryLockError;
+
+    let path = dir.join(LOCK);
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.iter().any(|(held, _)| *held == path) {
+        return true;
+    }
+    let file = std::fs::create_dir_all(dir).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+    });
+    let locked = file.map_err(TryLockError::Error).and_then(|file| {
+        match file.try_lock() {
+            // The app restarted: the process it replaces is exiting.
+            #[cfg(windows)]
+            Err(TryLockError::WouldBlock) if wait_for_replaced_process() => {
+                // Windows may unlock a file a little after its process ended.
+                for _ in 0..20 {
+                    if file.try_lock().is_ok() {
+                        return Ok(file);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock)
+            }
+            locked => locked.map(|()| file),
+        }
+    });
+    match locked {
+        Ok(file) => {
+            held.push((path, file));
+            true
+        }
+        Err(TryLockError::WouldBlock) => false,
+        Err(TryLockError::Error(err)) => {
+            log::warn!("updates: cannot lock {}: {err}", path.display());
+            true
+        }
+    }
+}
+
+/// Waits, at most [`nsh_core::restart::WAIT_LIMIT`], for the process this
+/// one replaces when the app restarted; false when it replaces none. Its
+/// runner then has nothing left to wait for. Elsewhere a restart starts the
+/// new process once the old one is gone.
+#[cfg(windows)]
+fn wait_for_replaced_process() -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    let Some(pid) = nsh_core::restart::wait_for_pid() else {
+        return false;
+    };
+    // SAFETY: as the runner does it: at the start of the app, before its
+    // window, engine or anything else that reads the environment.
+    unsafe { std::env::remove_var(nsh_core::restart::WAIT_FOR_ENV) };
+    // SAFETY: plain calls; the handle is closed once waited on. A process
+    // that has exited already cannot be opened, and nothing waits.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !process.is_null() {
+            let limit = nsh_core::restart::WAIT_LIMIT.as_millis() as u32;
+            WaitForSingleObject(process, limit);
+            CloseHandle(process);
+        }
+    }
+    true
 }
 
 /// A package to run instead of the shipped bundle ([`package_to_run`]).
@@ -194,6 +442,18 @@ pub fn package_to_run(
     support_dir: Option<&Path>,
     host: &HostProfile,
 ) -> Option<PackageRun> {
+    run_package(shipped, config, support_dir, host, Access::Own)
+}
+
+/// [`package_to_run`] with the `access` this launch has: without it, the
+/// installed package runs.
+fn run_package(
+    shipped: &mut Bundle,
+    config: Option<Vec<u8>>,
+    support_dir: Option<&Path>,
+    host: &HostProfile,
+    access: Access,
+) -> Option<PackageRun> {
     // `nsh/updater` reads the shipped configuration, whatever runs.
     shipped.updater_config = config.map(Arc::from);
     let update = Shipped::read(
@@ -201,7 +461,11 @@ pub fn package_to_run(
         shipped.app_id.as_deref(),
     )?;
     let dir = updates_dir(support_dir?, &update.app_id);
-    let chosen = choose(&dir, &update, host)?;
+    let chosen = if access.may_change(&dir) {
+        choose(&dir, &update, host)?
+    } else {
+        choose_installed(&dir, &update, host)?
+    };
     let app = chosen.loaded.app.clone();
     log::info!(
         "running package {} {} (build {}), shipped build {}",
@@ -385,6 +649,30 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
         }
     }
     chosen
+}
+
+/// [`choose`] for a launch that may not change the updates: the installed
+/// package, if it runs here. Changes nothing but extracts its assets when
+/// they are not there.
+fn choose_installed(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
+    let current = dir.join(CURRENT);
+    if !current.exists() {
+        return None;
+    }
+    let opened = shipped
+        .trust(dir)
+        .map_err(Refused::Invalid)
+        .and_then(|trust| open(&trust, &current, &dir.join(PACKAGES), shipped, host));
+    match opened {
+        Ok((loaded, _)) => Some(Chosen {
+            loaded,
+            trial: None,
+        }),
+        Err(err) => {
+            log::warn!("updates: the installed package does not run: {err}");
+            None
+        }
+    }
 }
 
 /// Verifies the package at `path` for the shipped app and extracts its
@@ -708,6 +996,18 @@ pub fn extensions_to_run(
     support_dir: Option<&Path>,
     host: &HostProfile,
 ) {
+    run_extensions(bundle, shipped, support_dir, host, Access::Own);
+}
+
+/// [`extensions_to_run`] with the `access` this launch has: without it, the
+/// installed extensions run.
+fn run_extensions(
+    bundle: &mut Bundle,
+    shipped: Option<&Path>,
+    support_dir: Option<&Path>,
+    host: &HostProfile,
+    access: Access,
+) {
     let Some(host) = bundle
         .updater_config
         .as_deref()
@@ -727,7 +1027,9 @@ pub fn extensions_to_run(
             return;
         }
     };
-    if let Some(shipped) = shipped {
+    if access != Access::Leave
+        && let Some(shipped) = shipped
+    {
         install_shipped(&root, shipped, &trust, &host);
     }
     let mut ids: Vec<String> = std::fs::read_dir(&root)
@@ -740,7 +1042,13 @@ pub fn extensions_to_run(
     ids.sort();
     let (mut launched, mut unloaded) = (Vec::new(), Vec::new());
     for id in ids {
-        match choose_extension(&root.join(&id), &id, &updates, &trust, &host) {
+        let dir = root.join(&id);
+        let chosen = if access.may_change(&dir) {
+            choose_extension(&dir, &id, &updates, &trust, &host)
+        } else {
+            choose_installed_extension(&dir, &id, &trust, &host)
+        };
+        match chosen {
             Some(Ok(extension)) => {
                 log::info!(
                     "running extension {} {} (build {}){}",
@@ -1042,20 +1350,13 @@ fn choose_extension(
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str()
-                && name.starts_with(TRYING_PREFIX)
-                && name.ends_with(".nshpkg")
+                && is_runtime_trial(name)
             {
                 remove(&entry.path());
             }
         }
     }
-    let open = |path: &Path| {
-        let bytes = std::fs::read(path)
-            .map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))?;
-        let mut package = verify_extension(trust, &bytes, Some(id), host)?;
-        let raw = package.take_raw_encoding().unwrap_or(bytes);
-        Ok((package, raw))
-    };
+    let open = |path: &Path| open_extension(path, id, trust, host);
     let installed = if current.exists() {
         match open(&current) {
             Ok((package, _)) => Some(Ok(package)),
@@ -1128,14 +1429,67 @@ fn choose_extension(
             lock: Mutex::new(()),
         }) as Arc<dyn Trial>
     });
+    Some(Ok(launched_extension(&package, assets, trial)))
+}
+
+/// [`choose_extension`] for a launch that may not change the extension
+/// ([`choose_installed`]).
+fn choose_installed_extension(
+    dir: &Path,
+    id: &str,
+    trust: &TrustStore,
+    host: &Host,
+) -> Option<Result<LaunchedExtension, UnloadedExtension>> {
+    let current = dir.join(CURRENT);
+    if !current.exists() {
+        return None;
+    }
+    let package = match open_extension(&current, id, trust, host) {
+        Ok((package, _)) => package,
+        Err(Refused::Incompatible(unloaded)) => return Some(Err(unloaded)),
+        Err(Refused::Invalid(err)) => {
+            log::warn!("extensions: the installed {id} does not run: {err}");
+            return None;
+        }
+    };
+    match unpack_extension(&package, dir) {
+        Ok(assets) => Some(Ok(launched_extension(&package, assets, None))),
+        Err(err) => {
+            log::error!("extensions: cannot write {id}'s assets: {err}");
+            None
+        }
+    }
+}
+
+/// Verifies the package at `path` as extension `id` ([`verify_extension`]),
+/// with its bytes in their raw encoding.
+fn open_extension(
+    path: &Path,
+    id: &str,
+    trust: &TrustStore,
+    host: &Host,
+) -> Result<(VerifiedPackage, Vec<u8>), Refused> {
+    let bytes =
+        std::fs::read(path).map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))?;
+    let mut package = verify_extension(trust, &bytes, Some(id), host)?;
+    let raw = package.take_raw_encoding().unwrap_or(bytes);
+    Ok((package, raw))
+}
+
+/// Verified extension `package`, its assets in `assets`, to run.
+fn launched_extension(
+    package: &VerifiedPackage,
+    assets: Option<PathBuf>,
+    trial: Option<Arc<dyn Trial>>,
+) -> LaunchedExtension {
     for ignored in &package.ignored {
-        log::warn!("extension {id}: ignored {ignored}");
+        log::warn!("extension {}: ignored {ignored}", package.app.id);
     }
     let code = match package.bytecode() {
         Some(bytecode) => BundleCode::Bytecode(bytecode.to_vec()),
         None => BundleCode::Source(package.source.clone()),
     };
-    Some(Ok(LaunchedExtension {
+    LaunchedExtension {
         id: package.app.id.clone(),
         version: package.app.version.clone(),
         build: package.app.build,
@@ -1148,7 +1502,7 @@ fn choose_extension(
         source_map: package.source_map.as_deref().map(Arc::from),
         assets,
         trial,
-    }))
+    }
 }
 
 /// Rejects `path` if it exists and is a symlink.
@@ -1562,7 +1916,11 @@ impl ExtensionTrial {
         reject_symlink(&trying)?;
         reject_symlink(&current)?;
         std::fs::rename(&trying, &current).map_err(|e| e.to_string())?;
-        clean_assets(&self.dir, Some(&self.receipt.sha256));
+        // A trial since the launch began with this clean-up: other assets
+        // there now are of another instance, which runs the build before.
+        if self.trying_file != TRYING {
+            clean_assets(&self.dir, Some(&self.receipt.sha256));
+        }
         Ok(())
     }
 }
@@ -3149,6 +3507,257 @@ mod tests {
                 .extensions()
                 .is_empty()
         );
+    }
+
+    /// Set for the processes [`Run`] starts: the test's directory.
+    const RUN_IN: &str = "NSH_TEST_UPDATES_RUN";
+
+    /// The app launched in a process of its own, running until dropped.
+    struct Run {
+        dir: PathBuf,
+        process: std::process::Child,
+        /// Open for as long as the process writes to it.
+        _output: std::io::BufReader<std::process::ChildStdout>,
+        /// What it runs: `<app build>/<its extension's build>`, each with a
+        /// `?` on trial.
+        runs: String,
+    }
+
+    impl Run {
+        /// Its trials end well.
+        fn healthy(&mut self) {
+            let dir = self.dir.join("healthy");
+            std::io::Write::write_all(self.process.stdin.as_mut().unwrap(), b"h").unwrap();
+            while !dir.exists() {
+                assert!(self.process.try_wait().unwrap().is_none(), "it ended");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::fs::remove_file(dir).unwrap();
+        }
+
+        /// Hands its launch over: exits before its engine starts.
+        fn hand_over(mut self) {
+            std::io::Write::write_all(self.process.stdin.as_mut().unwrap(), b"o").unwrap();
+            self.process.wait().unwrap();
+        }
+
+        /// Starts the app whose resources and data are in `dir`; `replaces`:
+        /// as the restart of that process.
+        fn start(dir: &Path, replaces: Option<u32>) -> Run {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "updates::tests::one_process_runs_the_app"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(RUN_IN, dir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            if let Some(pid) = replaces {
+                command.env(nsh_core::restart::WAIT_FOR_ENV, pid.to_string());
+            }
+            let mut process = command.spawn().unwrap();
+            let mut output = std::io::BufReader::new(process.stdout.take().unwrap());
+            let runs = std::io::BufRead::lines(&mut output)
+                .map_while(Result::ok)
+                .find_map(|line| line.split_once("runs ").map(|(_, runs)| runs.to_owned()))
+                .expect("the launched app says what it runs");
+            Run {
+                dir: dir.to_owned(),
+                process,
+                _output: output,
+                runs,
+            }
+        }
+    }
+
+    impl Drop for Run {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+            // Windows may unlock a file a little after its process ended.
+            if cfg!(windows) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Not a test of its own: the process of a [`Run`].
+    #[test]
+    fn one_process_runs_the_app() {
+        let Some(dir) = std::env::var_os(RUN_IN).map(PathBuf::from) else {
+            return;
+        };
+        let launched = launch(
+            Bundle::source("1".into()).with_app_id(Some(ID)),
+            &dir.join("nsh"),
+            Some(&dir.join("data")),
+            &any_host(),
+        );
+        let extension = &launched.extensions()[0];
+        let mark = |trial| if trial { "?" } else { "" };
+        println!(
+            "runs {}{}/{}{}",
+            launched.package.as_ref().map_or(1, |app| app.build),
+            mark(launched.bundle.trial.is_some()),
+            extension.build,
+            mark(extension.trial.is_some()),
+        );
+        // Runs until its [`Run`] is dropped, healthy or handing over once
+        // told.
+        let mut told = [0];
+        while std::io::stdin().read(&mut told).is_ok_and(|n| n == 1) {
+            if told == *b"o" {
+                return;
+            }
+            launched.bundle.trial.as_ref().unwrap().healthy();
+            put(&dir, "healthy", b"");
+        }
+    }
+
+    /// Every file and directory under `dir`, with the files' contents.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(tree(&path));
+                found.push((path, Vec::new()));
+            } else if entry.file_name() != "lock" {
+                let bytes = std::fs::read(&path).unwrap();
+                found.push((path, bytes));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// The resources of an app whose `app.json` is `info` in `dir`, and what
+    /// installs a build of its package and of its extension as a file name.
+    fn updating_app(dir: &Path, info: serde_json::Value) -> impl Fn(&str, u64) {
+        let keys = Keys::new();
+        let ext_keys = extension_keys(&["com.example.app.*"]);
+        let resources = dir.join("nsh");
+        let assets = resources.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let config = serde_json::json!({
+            "id": ID, "version": "1.0.0", "github": "o/r", "build": 1,
+            "packages": { "roots": [keys.root.public().to_base64()] },
+            "extensions": { "api": "1.4", "roots": [ext_keys.root.public().to_base64()] },
+        });
+        put(&assets, "nsh-updater.json", config.to_string().as_bytes());
+        put(&resources, "app.json", info.to_string().as_bytes());
+        let updates = updates_dir(&dir.join("data"), ID);
+        let ext_dir = updates.join(EXTENSIONS).join(EXT);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        move |name, build| {
+            put(&updates, name, &keys.package(ID, build));
+            let extension = ext_keys.extension(Ext {
+                build,
+                ..Ext::default()
+            });
+            put(&ext_dir, name, &extension);
+        }
+    }
+
+    /// A single-instance app's second launch, which has yet to find the
+    /// first one and hand over, changes nothing of its updates.
+    #[test]
+    fn a_launch_that_hands_over_leaves_the_updates_alone() {
+        let dir = temp("hands-over");
+        let install = updating_app(&dir, serde_json::json!({ "singleInstance": true }));
+        let updates = updates_dir(&dir.join("data"), ID);
+        install(CURRENT, 2);
+        install(NEXT, 3);
+
+        // One that finds the app running after it started a trial puts it
+        // back.
+        let late = Run::start(&dir, None);
+        assert_eq!(late.runs, "3?/3?");
+        late.hand_over();
+        assert!(!updates.join(TRYING).exists());
+        assert_eq!(build_of(&updates.join(NEXT)), Some(3));
+
+        let mut first = Run::start(&dir, None);
+        assert_eq!(first.runs, "3?/3?");
+        // The installed build's assets are extracted again, once: the first
+        // process keeps only those it runs.
+        assert_eq!(Run::start(&dir, None).runs, "2/2");
+        install(NEXT, 4);
+        let before = tree(&updates);
+        assert!(updates.join(TRYING).exists());
+        assert_eq!(Run::start(&dir, None).runs, "2/2");
+        assert_eq!(tree(&updates), before);
+
+        // Nor does it start what waits for the first one to end.
+        first.healthy();
+        let before = tree(&updates);
+        assert!(!updates.join(TRYING).exists());
+        assert_eq!(Run::start(&dir, None).runs, "3/3");
+        assert_eq!(tree(&updates), before);
+
+        // The first one restarts: the new process, started before the old
+        // one is gone, waits for it.
+        #[cfg(windows)]
+        let first = {
+            let pid = first.process.id();
+            let old = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                drop(first);
+            });
+            let new = Run::start(&dir, Some(pid));
+            old.join().unwrap();
+            assert_eq!(new.runs, "4?/4?");
+            install(NEXT, 5);
+            new
+        };
+        drop(first);
+        let next = if cfg!(windows) { "5?/5?" } else { "4?/4?" };
+        assert_eq!(Run::start(&dir, None).runs, next);
+    }
+
+    /// Another instance of an app that runs several leaves the first one's
+    /// trial alone, and starts an update when there is none.
+    #[test]
+    fn another_instance_leaves_a_running_trial_alone() {
+        let dir = temp("instances");
+        let install = updating_app(&dir, serde_json::json!({}));
+        let updates = updates_dir(&dir.join("data"), ID);
+        let ext_dir = updates.join(EXTENSIONS).join(EXT);
+        install(CURRENT, 2);
+        install(NEXT, 3);
+
+        let mut first = Run::start(&dir, None);
+        assert_eq!(first.runs, "3?/3?");
+        let second = Run::start(&dir, None);
+        assert_eq!(second.runs, "2/2");
+        assert!(updates.join(TRYING).exists() && ext_dir.join(TRYING).exists());
+        first.healthy();
+        assert_eq!(build_of(&updates.join(CURRENT)), Some(3));
+        assert_eq!(build_of(&ext_dir.join(CURRENT)), Some(3));
+        // The second one still has the assets of the build it runs.
+        assert_eq!(std::fs::read_dir(ext_dir.join(ASSETS)).unwrap().count(), 2);
+
+        install(NEXT, 4);
+        assert_eq!(Run::start(&dir, None).runs, "4?/4?");
+    }
+
+    #[test]
+    fn a_launch_hands_over_as_the_platforms_decide() {
+        let dir = temp("app-json");
+        let hands_over = |info: serde_json::Value, with_arguments| {
+            put(&dir, "app.json", info.to_string().as_bytes());
+            hands_over(&dir, with_arguments)
+        };
+        let single = serde_json::json!({ "singleInstance": true, "schemes": [] });
+        assert!(hands_over(single, false));
+        assert!(!hands_over(serde_json::json!({ "schemes": [] }), true));
+        for info in [
+            serde_json::json!({ "schemes": ["example"] }),
+            serde_json::json!({ "fileTypes": [{ "extensions": ["txt"] }] }),
+        ] {
+            assert_eq!(hands_over(info.clone(), false), cfg!(target_os = "linux"));
+            assert_eq!(hands_over(info, true), !cfg!(target_os = "macos"));
+        }
+        assert!(!super::hands_over(&dir.join("none"), true));
     }
 
     fn runtime_host_for(config: &str, policy: Policy) -> ExtensionHost {
