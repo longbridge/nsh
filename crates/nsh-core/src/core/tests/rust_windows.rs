@@ -763,7 +763,10 @@ fn a_close_press_that_closes_a_js_window_is_heard_first() {
         cause: WindowCloseCause::ClosePress,
     };
     assert_eq!(report(&mut c, 2, closed), (false, Vec::new()));
-    let left = KEPT.with(|k| k.borrow()[0].clone());
+    let left = KEPT.with(|k| {
+        let kept = k.borrow();
+        kept.iter().find(|w| w.id() == "left").unwrap().clone()
+    });
     let (owner, ()) = {
         let _entered = c.components.runtime.enter();
         crate::element::create_root(move || {

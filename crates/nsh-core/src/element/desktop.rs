@@ -211,7 +211,7 @@ pub fn current_window() -> WindowRef {
 /// `node`, under its own owner, for the Rust components rendered inside it:
 /// [`current_window`] finds it as it finds a [`window`]'s, with the state
 /// and title bar area `reported` gives and [`WindowRef::report`] keeps, and
-/// the close presses that reports.
+/// the close presses it passes on.
 /// Commands go to the node; JS keeps its own handle of the window.
 pub(crate) fn js_window(
     id: &str,
