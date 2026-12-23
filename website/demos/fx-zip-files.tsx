@@ -9,9 +9,8 @@
 // What to take: `createPacking` is the job (files, progress, a file that fails,
 // undo) and knows nothing of the drawing. `Pouch` draws it from one animated
 // value, the zip's place in points, which the job and the finger move.
-import { announce, createAnimatedValue, createMotion, cleanup, effect, mount, type ViewStyle, Picker, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { announce, createAnimatedValue, createMotion, cleanup, effect, mount, type ViewStyle, platform, Picker, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button, Input } from "nsh/base";
-import { desktop } from "./palette";
 
 // ---- The pouch -------------------------------------------------------------
 
@@ -234,7 +233,7 @@ function Action(props: { label: string; onPress: () => void; main?: boolean; dis
       activeStyle={{ scale: 0.97 }}
       focusVisibleStyle={FOCUS}
       style={{
-        height: desktop ? 36 : 44, paddingHorizontal: 16, borderRadius: 9, alignItems: "center", justifyContent: "center",
+        height: platform.desktop ? 36 : 44, paddingHorizontal: 16, borderRadius: 9, alignItems: "center", justifyContent: "center",
         backgroundColor: props.main ? (props.disabled ? "#dde1de" : GREEN) : "#e7ebe8", transitionProperty: "colors, transform", transitionDuration: 150,
       }}
     >
@@ -267,7 +266,7 @@ function Sheet(props: { file: Item; x: number; tilt: number; sink: ViewStyle; ba
               <View style={{ height: 18, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                 <Text style={{ fontSize: 11, lineHeight: 14, fontWeight: "700", color: KINDS[kind(props.file.name)] ?? MUTED, numberOfLines: 1 }}>{kind(props.file.name).toUpperCase()}</Text>
                 <If when={props.onTake}>
-                  <Button onPress={() => props.onTake?.()} accessibilityLabel={`Take out ${props.file.name}`} hitSlop={desktop ? 4 : 10} hoverStyle={{ backgroundColor: "#e7ebe8" }} focusVisibleStyle={FOCUS} style={{ width: 18, height: 18, borderRadius: 9, alignItems: "center", justifyContent: "center" }}>
+                  <Button onPress={() => props.onTake?.()} accessibilityLabel={`Take out ${props.file.name}`} hitSlop={platform.desktop ? 4 : 10} hoverStyle={{ backgroundColor: "#e7ebe8" }} focusVisibleStyle={FOCUS} style={{ width: 18, height: 18, borderRadius: 9, alignItems: "center", justifyContent: "center" }}>
                     <Text style={{ fontSize: 14, lineHeight: 16, color: MUTED }}>×</Text>
                   </Button>
                 </If>
@@ -348,7 +347,7 @@ function Pouch(props: { files: Item[]; width: number; name: string; onName: (nam
     else open();
   };
 
-  const add = (more: { name: string; size: number; file: File | null }[]) => packing.add(more.map((file) => item(file.name, (file.file?.size ?? file.size) / 1e6)));
+  const add = (more: { name: string; size: number }[]) => packing.add(more.map((file) => item(file.name, file.size / 1e6)));
   const browse = async () => add(await Picker.pickFiles({ multiple: true }));
   const over = signal(false);
 
@@ -378,10 +377,12 @@ function Pouch(props: { files: Item[]; width: number; name: string; onName: (nam
   // The keyboard focus goes on to the next thing to do when its button goes away.
   let undoButton: ViewRef | undefined;
   let mainButton: ViewRef | undefined;
+  let focusing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(focusing));
   const take = (index: number) => {
     if (!packing.removed()) undoButton = undefined;
     packing.take(index);
-    setTimeout(() => packing.removed() && undoButton?.focus(), 0);
+    focusing = setTimeout(() => packing.removed() && undoButton?.focus(), 0);
   };
   const undo = () => {
     mainButton?.focus();

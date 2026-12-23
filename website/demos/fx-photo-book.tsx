@@ -1,6 +1,5 @@
-import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, keymap, mount, reduceMotion, safeArea, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View } from "nsh";
+import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, cleanup, computed, createAnimatedValue, Easing, effect, keymap, mount, reduceMotion, safeArea, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View } from "nsh";
 import { Button } from "nsh/base";
-import { Icon } from "./palette";
 
 // A printed photo book. A page can be taken anywhere: the point under the
 // finger stays under it, and the paper bends over to follow. The picture on its
@@ -240,6 +239,15 @@ function createBook(count: () => number, single: () => boolean, paper: () => Pap
   const pan = { x: createAnimatedValue(0), y: createAnimatedValue(0) };
   const still = reduceMotion();
   const kept = new Map<string, Leaf>();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  cleanup(() => timers.forEach(clearTimeout));
+  const later = (ms: number, run: () => void) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      run();
+    }, ms);
+    timers.add(timer);
+  };
 
   const leaf = (one: number, other: number) => {
     const low = Math.min(one, other);
@@ -270,9 +278,9 @@ function createBook(count: () => number, single: () => boolean, paper: () => Pap
   /** Lets a leaf fall to one side; `speed` in turns a second. */
   const fall = async (it: Leaf, side: 0 | 1, speed = 0) => {
     const mine = ++it.run;
-    setTimeout(() => it.run === mine && it.over.set(true), 130);
+    later(130, () => it.run === mine && it.over.set(true));
     // The last hair of the way takes a spring as long again; the page is flat to the eye by now.
-    setTimeout(() => it.run === mine && land(it), 640);
+    later(640, () => it.run === mine && land(it));
     const { finished } = still ? await it.turn.timing(side, { duration: 180, easing: Easing.out(Easing.quad) }) : await it.turn.spring(side, { ...FALL, velocity: speed });
     if (finished && it.run === mine) land(it);
   };
@@ -306,7 +314,7 @@ function createBook(count: () => number, single: () => boolean, paper: () => Pap
     at.set(to);
     // A leaf made for a jump needs a moment before its two sides are drawn.
     if (ready) void fall(it, to > from ? 1 : 0);
-    else setTimeout(() => air().includes(it) && fall(it, to > from ? 1 : 0), 50);
+    else later(50, () => air().includes(it) && fall(it, to > from ? 1 : 0));
   };
 
   // The finger.
@@ -835,6 +843,34 @@ interface Stage {
   height: number;
 }
 
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  back: (cx: CanvasRenderingContext2D) => line(cx, [12.5, 5, 7.5, 10, 12.5, 15]),
+  chevron: (cx: CanvasRenderingContext2D) => line(cx, [7.5, 5, 12.5, 10, 7.5, 15]),
+};
+function Icon(props: { name: keyof typeof GLYPHS; size: number; tint: string }) {
+  return (
+    <Canvas
+      class="rtl:-scale-x-100"
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.8;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
+
 function LeafView(props: { book: Book; it: Leaf; paper: Paper; single: boolean; spine: { x: number; y: number }; box: Stage; front: number; back?: number }) {
   const { it, book } = props;
   const flying = () => book.air().includes(it);
@@ -952,7 +988,7 @@ function Screen(props: { stage: Stage }) {
       focusVisibleStyle={FOCUS}
       style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#20242d", opacity: arrow.off ? 0.4 : 1, transitionProperty: "background-color, scale, opacity", transitionDuration: 120 }}
     >
-      <Icon name={arrow.icon} size={18} weight={1.8} tint={INK} />
+      <Icon name={arrow.icon} size={18} tint={INK} />
     </Button>
   );
 

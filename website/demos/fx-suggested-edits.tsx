@@ -11,7 +11,7 @@
 //
 // What to take: `Review` takes a letter and its notes. `parse` reads the
 // changes from `[old|new]` in the text.
-import { type CanvasRenderingContext2D, Canvas, colorScheme, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
+import { Canvas, colorScheme, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
 /** `[old|new]` is a change; the notes say why, in the same order. */
@@ -104,7 +104,8 @@ function Review(props: { letter: string[]; notes: string[] }) {
   const current = signal(0);
   const typing = signal(false);
   const finished = signal(false);
-  const ruler = signal<CanvasRenderingContext2D | undefined>(undefined);
+  /** How wide every word and a space are, by the size of the type. */
+  const measured = signal<Record<number, { words: number[]; space: number }>>({});
 
   const open = () => all.filter((i) => !verdicts()[i]);
   /** How a change shows: settled, about to be, or still open. */
@@ -115,16 +116,11 @@ function Review(props: { letter: string[]; notes: string[] }) {
   };
   const shown = (word: Word) => word.change < 0 || !verdicts()[word.change] || (verdicts()[word.change] === "taken" ? word.side === "new" : word.side === "old");
 
-  const widths = () => {
-    const cx = ruler();
-    if (!cx) return undefined;
-    cx.font = `${size()}px ${FONT}`;
-    return { words: words.map((w) => cx.measureText(w.text).width), space: cx.measureText(" ").width };
-  };
+  const widths = () => measured()[size()];
   /** Breaks the words that count into lines. */
   const wrap = (counts: (word: Word) => boolean) => {
-    const measured = widths();
-    if (!measured) return [];
+    const measure = widths();
+    if (!measure) return [];
     const lines: number[] = [];
     let line = -1;
     let x = 0;
@@ -136,15 +132,15 @@ function Review(props: { letter: string[]; notes: string[] }) {
         x = 0;
       }
       if (counts(word)) {
-        const gap = x > 0 && (word.space || follows(word)) ? measured.space : 0;
+        const gap = x > 0 && (word.space || follows(word)) ? measure.space : 0;
         // A comma goes along with the word before it.
         const next = words[i + 1];
-        const tail = next && !next.space && !follows(next) && next.paragraph === paragraph ? measured.words[i + 1] : 0;
-        if (gap > 0 && x + gap + measured.words[i] + tail > width()) {
+        const tail = next && !next.space && !follows(next) && next.paragraph === paragraph ? measure.words[i + 1] : 0;
+        if (gap > 0 && x + gap + measure.words[i] + tail > width()) {
           line++;
           x = 0;
         }
-        x += (x > 0 ? gap : 0) + measured.words[i];
+        x += (x > 0 ? gap : 0) + measure.words[i];
       }
       lines[i] = line;
     });
@@ -152,8 +148,8 @@ function Review(props: { letter: string[]; notes: string[] }) {
   };
   const broken = signal<{ lines: number[]; words: number[]; space: number } | undefined>(undefined);
   const lay = () => {
-    const measured = widths();
-    if (measured) broken.set({ lines: wrap(finished() ? shown : () => true), ...measured });
+    const measure = widths();
+    if (measure) broken.set({ lines: wrap(finished() ? shown : () => true), ...measure });
   };
   /** Where every word stands now. */
   const places = (): Place[] => {
@@ -399,12 +395,16 @@ function Review(props: { letter: string[]; notes: string[] }) {
       <Canvas
         style={{ position: "absolute", width: 1, height: 1 }}
         draw={(cx) => {
-          if (untracked(ruler) === undefined)
-            setTimeout(() => {
-              ruler.set(cx);
-              lay();
-              replace();
-            }, 0);
+          const all: Record<number, { words: number[]; space: number }> = {};
+          for (const px of [16, 17]) {
+            cx.font = `${px}px ${FONT}`;
+            all[px] = { words: words.map((w) => cx.measureText(w.text).width), space: cx.measureText(" ").width };
+          }
+          untracked(() => {
+            measured.set(all);
+            lay();
+            replace();
+          });
         }}
       />
       <Scroll style={{ flex: 1 }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: wide() ? 32 : 12, paddingBottom: 16 }}>

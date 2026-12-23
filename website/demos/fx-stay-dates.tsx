@@ -7,9 +7,8 @@
 // it. It is given the stay, the nights others have and the prices, and says what
 // is chosen; the page around it adds up the price. `LAKE` is only the picture.
 
-import { announce, type AnimatedValue, cleanup, computed, createAnimatedValue, mount, reduceMotion, Shader, ShaderEffect, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
+import { announce, type AnimatedValue, Canvas, type CanvasRenderingContext2D, cleanup, computed, createAnimatedValue, mount, reduceMotion, Shader, ShaderEffect, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
-import { Icon } from "./palette";
 
 const INK = "#2b2620";
 const MUTED = "#6c6357";
@@ -583,6 +582,34 @@ const CLEANING = 40;
 const priceOf = (night: number) => (night % 7 === 4 || night % 7 === 5 ? 128 : 96) + (night >= 31 ? 22 : 0);
 const RULES: Rules = { today: 3, last: 93, most: 14, taken: [[5, 9], [18, 22], [26, 30], [35, 42], [49, 52], [58, 65], [73, 80]] };
 
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  back: (cx: CanvasRenderingContext2D) => line(cx, [12.5, 5, 7.5, 10, 12.5, 15]),
+  chevron: (cx: CanvasRenderingContext2D) => line(cx, [7.5, 5, 12.5, 10, 7.5, 15]),
+};
+function Icon(props: { name: keyof typeof GLYPHS; size: number; tint: string }) {
+  return (
+    <Canvas
+      class="rtl:-scale-x-100"
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.9;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
+
 function App() {
   setColorScheme("light");
   const wide = () => windowSize().width >= 820;
@@ -632,7 +659,7 @@ function App() {
         class={`size-10 items-center justify-center rounded-full ${off() ? "" : "hover:bg-[#e8dfd0] active:bg-[#ddd2c0]"} ${FOCUS}`}
         style={{ cursor: off() ? "default" : "pointer" }}
       >
-        <Icon name={icon} size={18} weight={1.9} tint={off() ? "#b9ae9d" : INK} />
+        <Icon name={icon} size={18} tint={off() ? "#b9ae9d" : INK} />
       </Button>
     );
   };

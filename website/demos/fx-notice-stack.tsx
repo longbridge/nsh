@@ -199,7 +199,19 @@ function createFollower(start: number, to: () => number | undefined) {
 // Piles
 
 type Layout = ReturnType<typeof place>;
-type Shared = { notices: Notices; layout: () => Layout; width: () => number; views: Map<number, ViewRef>; drags: Map<string, ReturnType<typeof createAnimatedValue>> };
+type Shared = {
+  notices: Notices;
+  layout: () => Layout;
+  width: () => number;
+  views: Map<number, ViewRef>;
+  drags: Map<string, ReturnType<typeof createAnimatedValue>>;
+  /** The notices that have shown once: only a new one comes down onto its pile. */
+  seen: Set<number>;
+  /** The side a notice left by, to come back from. */
+  sides: Map<number, number>;
+  /** Lets go of a card that went with its pile. */
+  throws: Map<number, (from: number, velocity: number) => void>;
+};
 
 /** What letting go would do, in the room the card leaves. */
 function Behind(props: { x: ReturnType<typeof createAnimatedValue>; many: boolean; on: boolean }) {
@@ -224,7 +236,7 @@ function Behind(props: { x: ReturnType<typeof createAnimatedValue>; many: boolea
 }
 
 function Card(props: Shared & { notice: () => Notice; gone: (id: number) => void }) {
-  const { notices, views } = props, { id, from, title, text, time } = props.notice();
+  const { notices, views, seen, sides, throws } = props, { id, from, title, text, time } = props.notice();
   const where = () => props.notice().where;
   const at = computed(() => props.layout().cards.get(id));
   const isOpen = () => at()?.open ?? false;
@@ -354,10 +366,6 @@ function Card(props: Shared & { notice: () => Notice; gone: (id: number) => void
     </View>
   );
 }
-const seen = new Set<number>(TODAY.map((_, i) => i));
-/** The side a notice left by, to come back from. */
-const sides = new Map<number, number>();
-const throws = new Map<number, (from: number, velocity: number) => void>();
 
 function PileHead(props: Shared & { sender: Sender; show: (top: number) => void; hand: () => void }) {
   const { notices, sender } = props;
@@ -455,7 +463,10 @@ function App() {
   const layout = computed(() => place(notices));
   const views = new Map<number, ViewRef>();
   const drags = new Map(SENDERS.map((s) => [s.id, createAnimatedValue(0)]));
-  const shared: Shared = { notices, layout, width, views, drags };
+  const seen = new Set(TODAY.map((_, i) => i));
+  const sides: Shared["sides"] = new Map();
+  const throws: Shared["throws"] = new Map();
+  const shared: Shared = { notices, layout, width, views, drags, seen, sides, throws };
   // A card that goes keeps its view until it is out of sight.
   const kept = signal<number[]>(notices.all().map((n) => n.id));
   effect(() => {
@@ -467,7 +478,9 @@ function App() {
 
   // A button that goes with its notices hands the keyboard to Undo.
   let undo: ViewRef | undefined;
-  const hand = () => setTimeout(() => undo?.focus(), 0);
+  let focusing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(focusing));
+  const hand = () => (focusing = setTimeout(() => undo?.focus(), 0));
 
   let scroll: ScrollRef | undefined, offset = 0;
   const here = () => notices.all().filter((n) => n.where === "here").length;

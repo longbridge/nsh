@@ -7,9 +7,8 @@
 // screen, through gestures and springs. `MAP` says where everything lies, for
 // the shader and for the labels alike. The photos are drawn; put real ones in
 // by drawing thumbnails at `placeOf(photo)`.
-import { announce, Animated, type AnimatedNode, cleanup, createAnimatedValue, effect, mount, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { announce, Animated, type AnimatedNode, Canvas, type CanvasRenderingContext2D, cleanup, createAnimatedValue, effect, mount, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button, Toggle } from "nsh/base";
-import { Icon, type IconName } from "./palette";
 
 // ---- The library -----------------------------------------------------------
 
@@ -579,7 +578,35 @@ function Labels(props: { camera: ReturnType<typeof createCamera>; across: number
   );
 }
 
-function Round(props: { icon: IconName; label: string; onPress: () => void }) {
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  back: (cx: CanvasRenderingContext2D) => line(cx, [12.5, 5, 7.5, 10, 12.5, 15]),
+  chevron: (cx: CanvasRenderingContext2D) => line(cx, [7.5, 5, 12.5, 10, 7.5, 15]),
+};
+function Icon(props: { name: keyof typeof GLYPHS; size: number; tint: string }) {
+  return (
+    <Canvas
+      class="rtl:-scale-x-100"
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.6;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
+
+function Round(props: { icon: keyof typeof GLYPHS; label: string; onPress: () => void }) {
   return (
     <Button onPress={props.onPress} accessibilityLabel={props.label} hoverStyle={{ backgroundColor: "#e3dfd6" }} activeStyle={{ scale: 0.95 }} focusVisibleStyle={FOCUS} style={{ width: 46, height: 46, borderRadius: 23, alignItems: "center", justifyContent: "center", backgroundColor: FIELD, transitionProperty: "colors, transform", transitionDuration: 130 }}>
       <Icon name={props.icon} size={20} tint={INK} />

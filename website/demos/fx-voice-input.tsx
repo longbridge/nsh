@@ -211,7 +211,10 @@ type Ticket = ReturnType<typeof createTicket>;
 function Word(props: { word: InkWord }) {
   const here = signal(!props.word.wet || reduceMotion());
   const dry = signal(!props.word.wet);
-  if (!here()) requestAnimationFrame(() => here.set(true));
+  if (!here()) {
+    const frame = requestAnimationFrame(() => here.set(true));
+    cleanup(() => cancelAnimationFrame(frame));
+  }
   if (!dry()) {
     const drying = setTimeout(() => dry.set(true), 700);
     cleanup(() => clearTimeout(drying));

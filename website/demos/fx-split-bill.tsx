@@ -442,7 +442,10 @@ function Status(props: { bill: Bill }) {
 function Strips(props: { bill: Bill; wide: boolean }) {
   const strips = props.bill.sum().people.filter((p) => p.lines.length);
   const open = createAnimatedValue(reduceMotion() ? 1 : 0);
-  if (!reduceMotion()) setTimeout(() => open.spring(1, { stiffness: 130, damping: 22 }), 140);
+  if (!reduceMotion()) {
+    const opening = setTimeout(() => open.spring(1, { stiffness: 130, damping: 22 }), 140);
+    cleanup(() => clearTimeout(opening));
+  }
   const gap = 20;
   return (
     <View style={{ flexDirection: props.wide ? "row" : "column", alignItems: "stretch", paddingVertical: props.wide ? 0 : ((strips.length - 1) * gap) / 2, width: "100%", maxWidth: props.wide ? undefined : 380 }}>

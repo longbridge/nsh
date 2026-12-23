@@ -402,7 +402,10 @@ const TYPE = { fontSize: 20, lineHeight: 28 } as const;
 
 function Word(props: { text: string; dim: boolean }) {
   const here = signal(reduceMotion());
-  if (!here()) requestAnimationFrame(() => here.set(true));
+  if (!here()) {
+    const frame = requestAnimationFrame(() => here.set(true));
+    cleanup(() => cancelAnimationFrame(frame));
+  }
   return <Text style={{ ...TYPE, color: props.dim ? ink.mid : ink.high, opacity: here() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160, transitionTimingFunction: "ease-out" }}>{props.text}</Text>;
 }
 

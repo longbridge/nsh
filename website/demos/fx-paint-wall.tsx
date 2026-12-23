@@ -376,15 +376,19 @@ const coat = (paint: number): Coat => ({ color: four(PAINTS[paint].color), begun
 // The shader shows a side's last four coats; a new one goes over those still wet.
 const COATS = 4;
 
-// Kept here: the page is laid out again with the window.
-const chosen = signal<[number, number]>([7, 3]);
-const coats = signal<[Coat[], Coat[]]>([[coat(7)], [coat(3)]]);
-const side = signal<0 | 1>(0);
-const hour = signal(18);
-const lamp = signal(false);
-const share = signal(0.36);
-const size = signal({ wide: 4.2, high: 2.6 });
-const basket = signal<string | null>(null);
+/** What is chosen: the two paints with their coats, the light and the wall. */
+function createWall() {
+  return {
+    chosen: signal<[number, number]>([7, 3]),
+    coats: signal<[Coat[], Coat[]]>([[coat(7)], [coat(3)]]),
+    side: signal<0 | 1>(0),
+    hour: signal(18),
+    lamp: signal(false),
+    share: signal(0.36),
+    size: signal({ wide: 4.2, high: 2.6 }),
+    basket: signal<string | null>(null),
+  };
+}
 
 function Measure(props: { label: string; value: number; least: number; most: number; theme: Theme; onChange: (value: number) => void }) {
   const { theme } = props;
@@ -412,8 +416,9 @@ function Measure(props: { label: string; value: number; least: number; most: num
   );
 }
 
-function Shop(props: { width: number; height: number; theme: Theme }) {
+function Shop(props: { width: number; height: number; theme: Theme; state: ReturnType<typeof createWall> }) {
   const { width: W, height: H, theme } = props;
+  const { chosen, coats, side, hour, lamp, share, size, basket } = props.state;
   const wide = W >= 720;
   const need = 404;
   const panelWidth = wide ? Math.min(440, W * 0.48) : W;
@@ -676,9 +681,11 @@ function Shop(props: { width: number; height: number; theme: Theme }) {
 }
 
 function App() {
+  // Made here, not in `Shop`, which is laid out anew with the window.
+  const state = createWall();
   return (
     <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-      {(size) => <Shop width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+      {(size) => <Shop state={state} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
     </Each>
   );
 }

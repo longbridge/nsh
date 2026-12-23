@@ -10,6 +10,8 @@
 
 import {
   announce,
+  Canvas,
+  type CanvasRenderingContext2D,
   cleanup,
   computed,
   type JSX,
@@ -26,7 +28,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Input } from "nsh/base";
-import { Icon, type IconName } from "./palette";
 
 const INK = "#1d2422";
 const MUTED = "#5d6865";
@@ -96,6 +97,64 @@ type Mode = "tools" | "find" | "contents";
 const HEIGHT = 48;
 const TOOLS = 4 * 44 + 12;
 
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  "arrow-up": (cx: CanvasRenderingContext2D) => {
+    line(cx, [10, 16, 10, 4]);
+    line(cx, [5, 9, 10, 4, 15, 9]);
+  },
+  "arrow-down": (cx: CanvasRenderingContext2D) => {
+    line(cx, [10, 4, 10, 16]);
+    line(cx, [5, 11, 10, 16, 15, 11]);
+  },
+  close: (cx: CanvasRenderingContext2D) => {
+    line(cx, [5.5, 5.5, 14.5, 14.5]);
+    line(cx, [14.5, 5.5, 5.5, 14.5]);
+  },
+  lists: (cx: CanvasRenderingContext2D) => {
+    for (const y of [5, 10, 15]) {
+      cx.beginPath();
+      cx.arc(4.5, y, 1.1, 0, Math.PI * 2);
+      cx.fill();
+      line(cx, [8, y, 17, y]);
+    }
+  },
+  minus: (cx: CanvasRenderingContext2D) => line(cx, [4, 10, 16, 10]),
+  plus: (cx: CanvasRenderingContext2D) => {
+    line(cx, [10, 4, 10, 16]);
+    line(cx, [4, 10, 16, 10]);
+  },
+  search: (cx: CanvasRenderingContext2D) => {
+    cx.beginPath();
+    cx.arc(8.5, 8.5, 5, 0, Math.PI * 2);
+    cx.stroke();
+    line(cx, [12.3, 12.3, 16.5, 16.5]);
+  },
+};
+type IconName = keyof typeof GLYPHS;
+function Icon(props: { name: IconName; size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.fillStyle = props.tint;
+        cx.lineWidth = 1.8;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
+
 function BarButton(props: { icon: IconName; label: string; disabled?: boolean; onPress: () => void; ref?: (it: { focus(): void }) => void; children?: JSX.Element }) {
   return (
     <Button
@@ -106,7 +165,7 @@ function BarButton(props: { icon: IconName; label: string; disabled?: boolean; o
       class={`items-center justify-center rounded-full hover:bg-white/12 active:bg-white/20 ${FOCUS}`}
       style={{ width: 44, height: 40, cursor: props.disabled ? "default" : "pointer" }}
     >
-      {props.children ?? <Icon name={props.icon} size={19} tint={props.disabled ? "#71847e" : ON_BAR} weight={1.8} />}
+      {props.children ?? <Icon name={props.icon} size={19} tint={props.disabled ? "#71847e" : ON_BAR} />}
     </Button>
   );
 }

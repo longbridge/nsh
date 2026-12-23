@@ -10,9 +10,8 @@
 // about places: give it items, `renderItem` for a card and `renderPage` for
 // what lies under the picture once it is open. Fingers move animated values
 // that the views are bound to, so nothing runs in JS while a card moves.
-import { type AnimatedNode, announce, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type JSX, keymap, mount, reduceMotion, safeArea, Scroll, setColorScheme, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { type AnimatedNode, announce, Canvas, type CanvasRenderingContext2D, cleanup, computed, createAnimatedValue, Easing, effect, type JSX, keymap, mount, reduceMotion, safeArea, Scroll, setColorScheme, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { Button } from "nsh/base";
-import { Icon } from "./palette";
 
 // ---- The deck ----------------------------------------------------------------
 
@@ -877,6 +876,38 @@ function PlaceCard(props: { place: Place; saved: boolean; face: Face }) {
 const press = { activeStyle: { scale: 0.97 } };
 const quick = { transitionProperty: "background-color, scale", transitionDuration: 120 } as const;
 
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  back: (cx: CanvasRenderingContext2D) => line(cx, [12.5, 5, 7.5, 10, 12.5, 15]),
+  chevron: (cx: CanvasRenderingContext2D) => line(cx, [7.5, 5, 12.5, 10, 7.5, 15]),
+  close: (cx: CanvasRenderingContext2D) => {
+    line(cx, [5.5, 5.5, 14.5, 14.5]);
+    line(cx, [14.5, 5.5, 5.5, 14.5]);
+  },
+};
+function Icon(props: { name: keyof typeof GLYPHS; size: number; tint: string; weight: number }) {
+  return (
+    <Canvas
+      class={props.name === "close" ? undefined : "rtl:-scale-x-100"}
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = props.weight;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
+
 function Round(props: { off: boolean; label: string; icon: "back" | "chevron" | "close"; onPress: () => void }) {
   return (
     <Button
@@ -948,7 +979,8 @@ function Screen(props: { stage: Box }) {
   const saved = signal<number[]>([]);
   /** The last change to what is saved, until it is too late to undo. */
   const notice = signal<{ text: string; before: number[] } | undefined>(undefined);
-  let told = 0;
+  let hiding: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(hiding));
   let undoing = false;
   let save: ViewRef | undefined;
 
@@ -959,14 +991,13 @@ function Screen(props: { stage: Box }) {
     const before = saved();
     saved.set(isSaved(i) ? before.filter((n) => n !== i) : [...before, i]);
     notice.set({ text: isSaved(i) ? `${PLACES[i].name} saved` : `${PLACES[i].name} removed`, before });
-    const mine = ++told;
     const over = () => {
-      if (mine !== told) return;
       // Not while the keyboard is on Undo.
-      if (undoing) setTimeout(over, 2000);
+      if (undoing) hiding = setTimeout(over, 2000);
       else notice.set(undefined);
     };
-    setTimeout(over, 5000);
+    clearTimeout(hiding);
+    hiding = setTimeout(over, 5000);
   };
   const undo = () => {
     const last = notice();

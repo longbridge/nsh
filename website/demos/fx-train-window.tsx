@@ -333,12 +333,14 @@ const THEMES = {
 type Theme = (typeof THEMES)["light"];
 const FOCUS = (theme: Theme) => ({ outlineStyle: "solid", outlineWidth: 2, outlineColor: theme.accent, outlineOffset: 3 }) as const;
 
-// Kept here: the page is laid out again with the window.
-const place = signal(HERE);
-const ahead = signal(false);
+/** The place on the line one looks at, and whether that is ahead of the train. */
+function createLook() {
+  return { place: signal(HERE), ahead: signal(false) };
+}
 
-function Journey(props: { width: number; height: number; theme: Theme }) {
+function Journey(props: { width: number; height: number; theme: Theme; look: ReturnType<typeof createLook> }) {
   const { width: W, height: H, theme } = props;
+  const { place, ahead } = props.look;
   const beside = W >= 720;
   const panelWidth = beside ? Math.min(420, W * 0.5) : W;
   const pad = beside ? 28 : 18;
@@ -513,9 +515,11 @@ function Journey(props: { width: number; height: number; theme: Theme }) {
 }
 
 function App() {
+  // Made here, not in `Journey`, which is laid out anew with the window.
+  const look = createLook();
   return (
     <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-      {(size) => <Journey width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+      {(size) => <Journey look={look} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
     </Each>
   );
 }

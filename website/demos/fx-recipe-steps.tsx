@@ -514,6 +514,8 @@ function StepPage(props: { cooking: Cooking; index: number; height: number; type
   // Starting and clearing swap the buttons: the focus goes on to the one that comes.
   let start: ViewRef | undefined;
   let pause: ViewRef | undefined;
+  let focusing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(focusing));
   // The step that is open is dark, its neighbours are not yet; the finger moves between the two.
   const color = () => props.scrolled.interpolate({ inputRange: [(index - 1) * props.height, index * props.height, (index + 1) * props.height], outputRange: [GRAY, INK, GRAY], extrapolate: "clamp" });
   return (
@@ -533,7 +535,7 @@ function StepPage(props: { cooking: Cooking; index: number; height: number; type
                 disabled={!props.current}
                 onPress={() => {
                   cooking.start(index);
-                  setTimeout(() => pause?.focus(), 0);
+                  focusing = setTimeout(() => pause?.focus(), 0);
                 }}
                 style={{ height: 60, paddingLeft: 20, paddingRight: 26, borderRadius: 30, flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: PINE }}
                 activeStyle={{ opacity: 0.8 }}
@@ -545,7 +547,7 @@ function StepPage(props: { cooking: Cooking; index: number; height: number; type
             </View>
           </If>
           <If when={running() !== undefined}>
-            <Running cooking={cooking} index={index} onRef={(r) => (pause = r)} onClear={() => setTimeout(() => start?.focus(), 0)} />
+            <Running cooking={cooking} index={index} onRef={(r) => (pause = r)} onClear={() => (focusing = setTimeout(() => start?.focus(), 0))} />
           </If>
         </View>
       </If>

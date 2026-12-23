@@ -8,6 +8,7 @@
 // everything that changed place.
 import {
   announce,
+  cleanup,
   createAnimatedValue,
   Easing,
   Image,
@@ -286,7 +287,13 @@ function Way(props: { parcel: Parcel }) {
 function Tracking(props: { legs: Leg[]; start: number }) {
   // Stands in for the carrier: half a second a scan, and one lost connection.
   let asked = 0;
-  const parcel = createParcel(props.legs, props.start, () => new Promise((done, fail) => setTimeout(() => (++asked === 3 ? fail(new Error("offline")) : done()), 500)));
+  let scan: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(scan));
+  const next = () =>
+    new Promise<void>((done, fail) => {
+      scan = setTimeout(() => (++asked === 3 ? fail(new Error("offline")) : done()), 500);
+    });
+  const parcel = createParcel(props.legs, props.start, next);
   const delivered = () => parcel.at() === parcel.total;
   const turn = createAnimatedValue(0);
   let turns = 0;

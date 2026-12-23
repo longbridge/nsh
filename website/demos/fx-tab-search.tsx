@@ -9,6 +9,7 @@
 // results. `createKitchen` holds the sample data.
 
 import {
+  cleanup,
   Image,
   type InputRef,
   type JSX,
@@ -352,10 +353,12 @@ function Dock(props: { here: Place; search: Search; width: number; onGo: (place:
     search.query.set("");
     Keyboard.dismiss();
   };
+  let focusing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(focusing));
   /** From the keyboard: the focus goes back to the tab as well, once it takes presses again. */
   const escape = () => {
     leave();
-    setTimeout(() => tabs[props.here]?.focus(), 60);
+    focusing = setTimeout(() => tabs[props.here]?.focus(), 60);
   };
 
   return (

@@ -344,10 +344,6 @@ fn shade(uv: vec2f) -> vec4f {
 
 const FOCUS = { outlineStyle: "solid", outlineWidth: 2, outlineColor: "#2f74c8", outlineOffset: 2 } as const;
 
-// Kept here: the page is laid out again with the window.
-const at = signal(START);
-const imperial = signal(false);
-
 function Chip(props: { label: string; text: string; theme: Theme; onPress: () => void }) {
   return (
     <Button
@@ -364,8 +360,14 @@ function Chip(props: { label: string; text: string; theme: Theme; onPress: () =>
   );
 }
 
-function Forecast(props: { width: number; height: number; theme: Theme }) {
+/** The hour one looks at, and the units. */
+function createView() {
+  return { at: signal(START), imperial: signal(false) };
+}
+
+function Forecast(props: { width: number; height: number; theme: Theme; view: ReturnType<typeof createView> }) {
   const { width: W, height: H, theme } = props;
+  const { at, imperial } = props.view;
   // Side by side where there is room, else the window over the panel.
   const wide = W >= 720;
   const card = wide ? { width: Math.min(1120, W >= 900 ? W - 80 : W), height: Math.min(660, W >= 900 ? H - 80 : H) } : { width: W, height: H };
@@ -499,12 +501,14 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
 }
 
 function App() {
+  // Made here, not in `Forecast`, which is laid out anew with the window.
+  const view = createView();
   /** Below this the panel's figures would no longer fit: the page scrolls instead. */
   const tall = (size: { width: number; height: number }) => Math.max(size.height, size.width >= 720 ? 460 : 480);
   return (
     <Scroll style={{ flex: 1 }}>
       <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-        {(size) => <Forecast width={size().width} height={tall(size())} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+        {(size) => <Forecast view={view} width={size().width} height={tall(size())} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
       </Each>
     </Scroll>
   );

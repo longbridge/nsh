@@ -358,11 +358,10 @@ fn shade(uv: vec2f) -> vec4f {
 
 const FOCUS = (theme: Theme) => ({ outlineStyle: "solid", outlineWidth: 2, outlineColor: theme.accent, outlineOffset: 2 }) as const;
 
-// Kept here: the page is laid out again with the window.
-const party = signal(2);
-const chosen = signal<Place>(best(2)!);
-const suggested = signal(true);
-const held = signal(false);
+/** How many go, the seats they take, whether those are still the suggestion, and whether they are held. */
+function createChoice() {
+  return { party: signal(2), chosen: signal<Place>(best(2)!), suggested: signal(true), held: signal(false) };
+}
 
 function Step(props: { label: string; text: string; off: boolean; theme: Theme; onPress: () => void }) {
   return (
@@ -381,8 +380,9 @@ function Step(props: { label: string; text: string; off: boolean; theme: Theme; 
   );
 }
 
-function Picker(props: { width: number; height: number; theme: Theme }) {
+function Picker(props: { width: number; height: number; theme: Theme; choice: ReturnType<typeof createChoice> }) {
   const { width: W, height: H, theme } = props;
+  const { party, chosen, suggested, held } = props.choice;
   // The view over the plan, or beside it where there is room.
   const wide = W >= 720;
   const low = wide && H < 560;
@@ -609,9 +609,11 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
 }
 
 function App() {
+  // Made here, not in `Picker`, which is laid out anew with the window.
+  const choice = createChoice();
   return (
     <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-      {(size) => <Picker width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+      {(size) => <Picker choice={choice} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
     </Each>
   );
 }

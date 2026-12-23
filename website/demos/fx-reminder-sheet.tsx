@@ -290,12 +290,24 @@ function Answered(props: { title: string; people: Player[]; quiet?: boolean }) {
 function Match(props: { silent: Player[] }) {
   // Stands in for the network; the first time, one phone cannot be reached.
   let sent = 0;
-  const reminder = createReminder(props.silent, (ids) => new Promise((done) => setTimeout(() => done(sent++ === 0 && ids.length > 1 ? [ids[1]] : []), 500)));
+  let sending: ReturnType<typeof setTimeout> | undefined;
+  let focusing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    clearTimeout(sending);
+    clearTimeout(focusing);
+  });
+  const reminder = createReminder(
+    props.silent,
+    (ids) =>
+      new Promise((done) => {
+        sending = setTimeout(() => done(sent++ === 0 && ids.length > 1 ? [ids[1]] : []), 500);
+      }),
+  );
   let next: ViewRef | undefined;
   /** The keyboard's focus goes on to what follows, in the size the bar has now. */
   const follow = (action: () => void) => () => {
     action();
-    setTimeout(() => next?.focus(), 0);
+    focusing = setTimeout(() => next?.focus(), 0);
   };
   const writing = () => reminder.step() === "write";
   return (

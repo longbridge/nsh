@@ -11,12 +11,12 @@
 // and a width.
 import { type AnimatedValue, Canvas, type CanvasRenderingContext2D, createAnimatedValue, effect, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
-import { focusRing, Icon } from "./palette";
 
 const PAGE = "#0e1016";
 const LINE = "#262a32";
 const TEXT = "#eceef1";
 const MUTED = "#a3a8b0";
+const FOCUS = { outlineStyle: "solid", outlineWidth: 3, outlineColor: "rgba(160,170,190,0.14)", outlineOffset: 0 } as const;
 
 /** A slot: a digit of a place (10 to the `place`), or a fixed character. */
 interface Slot {
@@ -41,11 +41,15 @@ const SLOTS: Slot[] = [
 // The width of each character, measured once at 100 points.
 const RULER = 100;
 const CHARS = ["0", ...SLOTS.flatMap((slot) => (slot.char ? [slot.char] : []))];
-const widths = signal<Record<string, number>>({});
-const ready = () => CHARS.every((char) => widths()[char]);
+function createWidths() {
+  const widths = signal<Record<string, number>>({});
+  return { widths, ready: () => CHARS.every((char) => widths()[char]) };
+}
+type Widths = ReturnType<typeof createWidths>;
 const face: TextStyle = { fontWeight: "600", fontVariant: ["tabular-nums"] };
 
-function Ruler() {
+function Ruler(props: Widths) {
+  const { widths } = props;
   return (
     <View accessibilityElementsHidden style={{ position: "absolute", left: 0, top: 0, opacity: 0, pointerEvents: "none", alignItems: "flex-start" }}>
       <Each of={CHARS}>
@@ -76,8 +80,8 @@ function layout(amount: number) {
 }
 
 /** An amount against the right edge of `width`, so its cents stay where they are; scaled down when it is wider. */
-function Rolling(props: { amount: number; size: number; width: number }) {
-  const size = props.size;
+function Rolling(props: Widths & { amount: number; size: number; width: number }) {
+  const { size, widths, ready } = props;
   const line = Math.round(size * 1.42);
   const slots = SLOTS.map((slot) => ({
     ...slot,
@@ -230,6 +234,37 @@ const MOST = 9;
 const FREE_FROM = 150;
 const DELIVERY = 12;
 
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  check: (cx: CanvasRenderingContext2D) => line(cx, [4.5, 10.5, 8.5, 14, 15.5, 6]),
+  minus: (cx: CanvasRenderingContext2D) => line(cx, [4, 10, 16, 10]),
+  plus: (cx: CanvasRenderingContext2D) => {
+    line(cx, [10, 4, 10, 16]);
+    line(cx, [4, 10, 16, 10]);
+  },
+};
+function Icon(props: { name: keyof typeof GLYPHS; size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.6;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
+
 function Step(props: { label: string; icon: "plus" | "minus"; disabled: boolean; onPress: () => void }) {
   return (
     <Button
@@ -239,7 +274,7 @@ function Step(props: { label: string; icon: "plus" | "minus"; disabled: boolean;
       style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", opacity: props.disabled ? 0.35 : 1 }}
       hoverStyle={{ backgroundColor: "rgba(255,255,255,0.06)" }}
       activeStyle={{ scale: 0.94, backgroundColor: "rgba(255,255,255,0.12)" }}
-      focusVisibleStyle={focusRing()}
+      focusVisibleStyle={FOCUS}
     >
       <Icon name={props.icon} size={18} tint={TEXT} />
     </Button>
@@ -257,6 +292,7 @@ function Line(props: { label: string; value: string }) {
 
 function App() {
   setColorScheme("dark");
+  const measured = createWidths();
   const counts = signal([2, 1, 1]);
   const placed = signal(false);
   const count = () => counts().reduce((sum, n) => sum + n, 0);
@@ -269,7 +305,7 @@ function App() {
   const width = () => Math.min(430, windowSize().width);
   return (
     <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ alignItems: "center", minHeight: windowSize().height }}>
-      <Ruler />
+      <Ruler {...measured} />
       <View style={{ width: width(), flexGrow: 1, maxHeight: 900, paddingHorizontal: 24, paddingTop: 44, paddingBottom: 28, gap: 28 }}>
         <View style={{ gap: 4 }}>
           <Text role="header" style={{ fontSize: 32, fontWeight: "700", color: TEXT }}>Your bag</Text>
@@ -310,14 +346,14 @@ function App() {
           <Line label={count() && delivery() ? `Delivery, free from $${FREE_FROM}` : "Delivery"} value={delivery() ? money(delivery()) : count() ? "Free" : "–"} />
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
             <Text style={{ fontSize: 17, fontWeight: "600", color: TEXT }}>Total</Text>
-            <Rolling amount={goods() + delivery()} size={44} width={width() - 48 - 60} />
+            <Rolling {...measured} amount={goods() + delivery()} size={44} width={width() - 48 - 60} />
           </View>
           <Button
             disabled={count() === 0}
             onPress={() => placed.set(!placed())}
             style={{ height: 54, marginTop: 8, borderRadius: 27, flexDirection: "row", gap: 8, alignItems: "center", justifyContent: "center", backgroundColor: placed() ? "#2a3a33" : TEXT, opacity: count() ? 1 : 0.4 }}
             activeStyle={{ scale: 0.97 }}
-            focusVisibleStyle={focusRing()}
+            focusVisibleStyle={FOCUS}
           >
             <If when={placed()}>
               <Icon name="check" size={20} tint="#a9dcc0" />

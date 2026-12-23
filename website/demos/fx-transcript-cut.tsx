@@ -8,7 +8,7 @@
 //
 // What to take: `Editor` takes the turns of a talk. `timeline` gives every word
 // its time; with a real recording, use the times that came with it.
-import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
+import { cleanup, colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
 type Turn = { who: string; text: string };
@@ -122,6 +122,7 @@ function Editor(props: { turns: Turn[] }) {
   // The length runs to its new value along with the fold.
   const shownLength = signal(total);
   let counting: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(counting));
   const count = () => {
     clearTimeout(counting);
     const from = untracked(shownLength);
@@ -138,6 +139,7 @@ function Editor(props: { turns: Turn[] }) {
 
   // Playing: the line moves by itself, and a timer names the word it is on.
   let ticking: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(ticking));
   let since = 0;
   let base = 0;
   /** The time of the whole recording that a time of the edit stands for. */
@@ -230,8 +232,10 @@ function Editor(props: { turns: Turn[] }) {
   /** The words take the keyboard's focus from a button that goes or has nothing left to do. */
   let transcript: ViewRef | undefined;
   let keyed = false;
+  let handing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(handing));
   const hand = (over = true) => {
-    if (over && keyed) setTimeout(() => transcript?.focus(), 0);
+    if (over && keyed) handing = setTimeout(() => transcript?.focus(), 0);
   };
   /** Strikes the words of the stroke out, or brings them back. */
   const finish = () => {

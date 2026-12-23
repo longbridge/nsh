@@ -218,21 +218,26 @@ type Theme = (typeof THEMES)["light"];
 const SERIF = "ui-serif, Georgia, serif";
 const FOCUS = (theme: Theme) => ({ outlineStyle: "solid", outlineWidth: 2, outlineColor: theme.accent, outlineOffset: 3 }) as const;
 
-/** Set while a restore or its undo sets the page anew: the button there takes the focus back. */
-let pressed = false;
-
-// Kept here: the page is laid out again with the window, and with a new version.
-const versions = signal(HISTORY);
-const at = signal(HISTORY.length - 1);
-/** The version a restored one came from, to go back to. */
-const cameFrom = signal<number | null>(null);
-/** How wide every word is, by its size of type. */
-const widths = signal<Record<number, Record<string, number>>>({});
+/** The versions and the one that shows. */
+function createHistory(first: Version[]) {
+  return {
+    versions: signal(first),
+    at: signal(first.length - 1),
+    /** The version a restored one came from, to go back to. */
+    cameFrom: signal<number | null>(null),
+    /** How wide every word is, by its size of type. */
+    widths: signal<Record<number, Record<string, number>>>({}),
+    /** Set while a restore or its undo sets the page anew: the button there takes the focus back. */
+    pressed: false,
+  };
+}
+type History = ReturnType<typeof createHistory>;
 
 const WORDS = [...new Set(HISTORY.flatMap(({ text }) => text.flatMap(split)))];
 
 // Lays every word out once on a line of its own, unseen, to learn its width.
-function Measure(props: { style: Style }) {
+function Measure(props: { style: Style; history: History }) {
+  const { widths } = props.history;
   const { size, line, weight } = props.style;
   return (
     <Text
@@ -251,8 +256,9 @@ function Measure(props: { style: Style }) {
   );
 }
 
-function Page(props: { width: number; height: number; theme: Theme; sizes: [Style, Style]; wide: boolean; list: Version[] }) {
-  const { width: W, height: H, theme, sizes, wide, list } = props;
+function Page(props: { width: number; height: number; theme: Theme; sizes: [Style, Style]; wide: boolean; list: Version[]; history: History }) {
+  const { width: W, height: H, theme, sizes, wide, list, history } = props;
+  const { versions, at, cameFrom, widths } = history;
   const last = list.length - 1;
   // The timeline under the page, or beside it where the window is low.
   const beside = wide && H < 560;
@@ -335,14 +341,14 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
   const restore = () => {
     const from = at();
     const { text, name, when } = list[from];
-    pressed = true;
+    history.pressed = true;
     cameFrom.set(from);
     at.set(list.length);
     versions.set([...list, { by: "MO", when: "Now", note: "Restored", of: name ?? when, text }]);
   };
   const undo = () => {
     const back = cameFrom()!;
-    pressed = true;
+    history.pressed = true;
     cameFrom.set(null);
     at.set(back);
     versions.set(list.slice(0, -1));
@@ -395,8 +401,8 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
           <If when={restored() || at() !== last} else={<Text style={{ fontSize: 13, lineHeight: 18, color: theme.quiet }}>Current</Text>}>
             <Button
               ref={(button) => {
-                if (pressed) button?.focus();
-                pressed = false;
+                if (history.pressed) button?.focus();
+                history.pressed = false;
               }}
               onPress={() => (restored() ? undo() : restore())}
               style={{ height: 38, borderRadius: 19, paddingLeft: 15, paddingRight: 15, alignItems: "center", justifyContent: "center", backgroundColor: restored() ? theme.soft : theme.accent, transitionProperty: "transform, colors", transitionDuration: 120 }}
@@ -468,7 +474,8 @@ function Page(props: { width: number; height: number; theme: Theme; sizes: [Styl
   );
 }
 
-function Document(props: { width: number; height: number; theme: Theme }) {
+function Document(props: { width: number; height: number; theme: Theme; history: History }) {
+  const { versions, widths } = props.history;
   const wide = props.width >= 720;
   const sizes: [Style, Style] = wide && props.height >= 560
     ? [{ size: 34, line: 42, weight: "600", gap: 22 }, { size: 19, line: 31, weight: "400", gap: 18 }]
@@ -476,7 +483,7 @@ function Document(props: { width: number; height: number; theme: Theme }) {
   const ready = () => sizes.every(({ size }) => widths()[size]);
   return (
     <View style={{ width: props.width, height: props.height, overflow: "hidden", backgroundColor: props.theme.desk }}>
-      <If when={ready()} else={sizes.map((style) => <Measure style={style} />)}>
+      <If when={ready()} else={sizes.map((style) => <Measure style={style} history={props.history} />)}>
         <Each of={[versions()]} key={(list) => list.length}>
           {(list) => <Page {...props} sizes={sizes} wide={wide} list={list()} />}
         </Each>
@@ -486,9 +493,11 @@ function Document(props: { width: number; height: number; theme: Theme }) {
 }
 
 function App() {
+  // Made here, not in `Document`, which is laid out anew with the window and with a new version.
+  const history = createHistory(HISTORY);
   return (
     <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-      {(size) => <Document width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+      {(size) => <Document history={history} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
     </Each>
   );
 }

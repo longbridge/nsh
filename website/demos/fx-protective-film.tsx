@@ -10,6 +10,7 @@
 // In `App` the pull moves the tab, and past `LETS_GO` the film comes off.
 import {
   announce,
+  cleanup,
   computed,
   createAnimatedValue,
   Easing,
@@ -312,7 +313,7 @@ function App() {
     // From the keyboard or a screen reader the film comes off on its own, and the tab goes with it.
     if (reduceMotion()) {
       activate();
-      setTimeout(() => again?.focus(), 0);
+      focusing = setTimeout(() => again?.focus(), 0);
       await fresh.timing(0, { duration: 160 });
       done();
       return;
@@ -322,7 +323,7 @@ function App() {
     const { finished } = await x.timing(u(-330), { duration: 620, easing: Easing.inOut(Easing.cubic) });
     if (!finished) return;
     fall(-200);
-    setTimeout(() => again?.focus(), 0);
+    focusing = setTimeout(() => again?.focus(), 0);
   };
   // A tap only stirs the corner, and shows the way.
   const nudge = async () => {
@@ -342,6 +343,8 @@ function App() {
 
   // The buttons that take the keyboard's focus from each other.
   let again: ViewRef | undefined;
+  let focusing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(focusing));
   let tab: ViewRef | undefined;
 
   const ink = "#ffffff";
@@ -370,7 +373,7 @@ function App() {
               testID="again"
               onPress={() => {
                 startOver();
-                setTimeout(() => tab?.focus(), 0);
+                focusing = setTimeout(() => tab?.focus(), 0);
               }}
               class="focus-visible:outline-2 focus-visible:outline-blue-600 hover:bg-black/5 active:bg-black/10"
               style={{ height: 44, paddingHorizontal: u(18), borderRadius: 22, alignItems: "center", justifyContent: "center" }}

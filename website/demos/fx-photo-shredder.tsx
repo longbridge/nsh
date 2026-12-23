@@ -10,7 +10,7 @@
 //
 // What to take: `Papers` takes the papers as a prop. STRIPS cuts whatever is
 // its child, so `Page` can be any view.
-import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, mount, type PanEvent, reduceMotion, Scroll, ShaderEffect, signal, Text, untracked, View, windowSize } from "nsh";
+import { cleanup, colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, mount, type PanEvent, reduceMotion, Scroll, ShaderEffect, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button, Checkbox } from "nsh/base";
 
 type Paper = {
@@ -187,6 +187,7 @@ function Papers(props: { papers: Paper[] }) {
   /** Counts what happens to the page, so that what was waiting knows it is out of date. */
   let turn = 0;
   let clock: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(clock));
   let asked = 0;
   /** Of the shredded papers, the ones to tick again when they come back. */
   let wereTicked: string[] = [];
