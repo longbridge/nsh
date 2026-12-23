@@ -5,7 +5,7 @@ const rows = Array.from({ length: 20 }, (_, i) => i);
 
 function App() {
   const height = signal(400);
-  const last = signal(2000);
+  const last = signal(2050);
   const follows = signal(true);
   const place = signal("");
   const resize = (to: number) => {
@@ -22,7 +22,7 @@ function App() {
       <Text>{place()}</Text>
       <Button id="shrink" onPress={() => {
         resize(200);
-        last.set(1000);
+        last.set(1050);
       }} />
       <Button id="grow-and-shrink" onPress={() => {
         resize(600);

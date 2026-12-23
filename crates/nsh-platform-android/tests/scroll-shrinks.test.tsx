@@ -6,18 +6,18 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 800));
 
 test("a list at its end stays there as its content and its height shrink together", async () => {
   const app = await open("./ScrollShrinks.tsx");
-  await app.waitFor("0 from the end of 2900");
+  await app.waitFor("0 from the end of 3000");
   await app.press("id:shrink");
   await settle();
-  expect(app.texts()).toContain("0 from the end of 1900");
+  expect(app.texts()).toContain("0 from the end of 2000");
 });
 
 test("a scroll cut short by the list's height is not made up as content comes later", async () => {
   const app = await open("./ScrollShrinks.tsx");
-  await app.waitFor("0 from the end of 2900");
+  await app.waitFor("0 from the end of 3000");
   await app.press("id:grow-and-shrink");
   await settle();
-  expect(app.texts()).toContain("0 from the end of 2900");
+  expect(app.texts()).toContain("0 from the end of 3000");
   const row = app.layout("row 19").y;
   await app.press("id:append");
   await settle();
