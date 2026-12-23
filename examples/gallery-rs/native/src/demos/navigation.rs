@@ -386,6 +386,15 @@ fn unsaved() -> NavPage {
         ))
 }
 
+fn slid() -> NavPage {
+    titled("Slide")
+        .animation(ScreenAnimation::Slide)
+        .child(page(
+            "This screen slid in, on desktop too, and slides out.",
+            [],
+        ))
+}
+
 fn faded() -> NavPage {
     titled("Fade")
         .animation(ScreenAnimation::Fade)
@@ -671,6 +680,13 @@ pub(crate) fn Navigation() -> impl IntoElement {
             "No header",
             "headerVisible={false}",
             headerless,
+        ),
+        (
+            "slid",
+            IconName::Nav,
+            "Slide in",
+            "animation=\"slide\"",
+            slid,
         ),
         (
             "faded",

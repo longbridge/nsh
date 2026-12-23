@@ -447,7 +447,8 @@ everywhere:
 - **It replaces `animation`.** A page or dialog with a shader comes and goes through it whatever its `animation`
   says, `"none"` included. `animation` is what runs where the shader does not: without a GPU device, with a source
   that did not compile (the core sends `shader: None`), or where the platform cannot take the pictures or put the
-  frames over the change. Such a change takes the page's or the dialog's own motion, at once for `"none"`, never
+  frames over the change. Such a change takes the page's or the dialog's own motion, at once for `"none"` (and for a
+  page's `"default"` on desktop), never
   another motion for the shader's duration. So does a change none of whose frames came back by the time it was to
   end (a slow GPU, a program compiled at its first frame): it takes its own motion from there instead of cutting to
   its end.

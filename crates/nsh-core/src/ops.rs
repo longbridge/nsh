@@ -2502,11 +2502,14 @@ pub enum TransitionFallback {
 /// How a screen enters and leaves (`animation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
 pub enum ScreenAnimation {
-    /// The platform's push / pop transition (`"slide"` too: a
-    /// dialog's default, which shares the prop).
+    /// The system's push / pop transition on mobile, no animation on
+    /// desktop ([`crate::element::is_desktop`]).
     #[default]
-    #[prop(alias = "slide")]
     Default,
+    /// The page slides in from the side, on desktop too; iOS and Android
+    /// run the system's push / pop transition. A dialog, which shares the
+    /// prop, slides up (its default).
+    Slide,
     /// Cross-fade.
     Fade,
     /// A shared-element (hero) transition: each view of the page with a

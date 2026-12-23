@@ -1114,6 +1114,12 @@ and `Input`'s React Native names follow the rules as well.
 
 ## Page transitions
 
+`"default"` and `"slide"` are two values of `animation`. `"default"` leaves the motion to the platform: the system's
+push and pop on mobile, none on desktop, by NSH's one rule for desktop (`Idiom::desktop_on`), not by the window's size.
+`"slide"` (`ScreenAnimation::Slide`) asks for the slide everywhere; on iOS and Android that is the system's. WinUI's
+`Frame` is the reference: its default page transition does not slide sideways, and `SlideNavigationTransitionInfo` asks
+for it.
+
 `"shared"` is one more value of a page's `animation`, rather than a prop of its own: how a page comes and goes has one
 name. It takes no key, as the views say which they are with `sharedElement`. `onTransitionStart` is UIKit's
 `navigationController(_:willShow:animated:)`, the first hook a push or a pop reaches. `onTransitionEnd` and
