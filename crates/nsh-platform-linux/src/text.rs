@@ -2780,43 +2780,72 @@ pub(crate) fn selectable(state: &ViewState) -> bool {
     state.text.as_ref().is_some_and(|t| t.text.is_selectable())
 }
 
-/// Draws a text view's text.
-/// How far below the bottom of its frame a text's underlines may reach
-/// (points; 0 without underlines), at most: a font's underline, an
-/// `underlineOffset` or a thick `decorationThickness` can pass the line's
-/// descent, and its view widens the clip and damage of its content by
-/// this much, as a browser draws decorations outside the box
-/// (`overflow: hidden` still cuts them). Counted from the baseline, more
-/// than it can pass the frame by.
-pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
-    let Some(drawn) = &state.text else { return 0.0 };
-    let underlined = || {
-        drawn
-            .text
-            .spans
-            .iter()
-            .filter(|s| s.style.decoration.underline)
+/// How far above and below its frame a text's glyphs and underlines may
+/// reach (points): glyphs under a `lineHeight` shorter than their font, in a
+/// taller fallback font, or in a frame that rounding made a pixel shorter
+/// than the text. Its view widens the clip and damage of its content by
+/// this much, as a browser draws text outside the box (`overflow: hidden`
+/// still cuts it).
+pub(crate) fn vertical_overflow(state: &ViewState) -> (f32, f32) {
+    let Some(drawn) = &state.text else {
+        return (0.0, 0.0);
     };
-    if underlined().next().is_none() {
-        return 0.0;
-    }
     let Some(layout) = drawn.layout.downcast::<LinuxLayout>() else {
-        return 0.0;
+        return (0.0, 0.0);
     };
-    // The font's line: its bottom below the baseline, a point more for the
-    // thickness rounded to pixels (more than it can pass the frame by).
-    let font = layout
-        .runs
-        .iter()
-        .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
-        .fold(0.0, f32::max);
-    // An explicit `underlineOffset` or `decorationThickness` may reach
-    // further.
-    underlined().fold(font, |most, s| {
-        let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
-        let offset = s.style.underline_offset.map_or(font, |o| o.0);
-        most.max(offset.max(0.0) + thickness)
-    })
+    layout_vertical_overflow(
+        &drawn.text,
+        layout,
+        drawn.content.origin.y.0,
+        state.frame.size.height.0,
+    )
+}
+
+/// [`vertical_overflow`] of `layout`, `top` below the top of a frame
+/// `height` tall.
+fn layout_vertical_overflow(
+    text: &AttributedText,
+    layout: &LinuxLayout,
+    top: f32,
+    height: f32,
+) -> (f32, f32) {
+    let (mut above, mut below) = (0.0f32, 0.0f32);
+    for line in &layout.lines {
+        // Only of lines whose box or baseline is in the frame: a box too
+        // short for its text still cuts the lines past it. The box counts too
+        // because a `lineHeight` well under the font's puts the baseline at
+        // its bottom, which rounding to pixels leaves outside the frame: up
+        // to a point, so a box may pass the frame by as much.
+        let (y, baseline) = (top + line.info.y.0, top + line.baseline);
+        let boxed = y >= -1.0 && y + line.info.height.0 <= height + 1.0;
+        if !boxed && !(0.0..=height).contains(&baseline) {
+            continue;
+        }
+        for run in &layout.runs[line.runs.clone()] {
+            above = above.max(run.font.extents.0 - baseline);
+            below = below.max(baseline + run.font.extents.1 - height);
+        }
+    }
+    let underlined = || text.spans.iter().filter(|s| s.style.decoration.underline);
+    if underlined().next().is_some() {
+        // The font's line: its bottom below the baseline, a point more for
+        // the thickness rounded to pixels. Counted from the baseline, more
+        // than it can pass the frame by.
+        let font = layout
+            .runs
+            .iter()
+            .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
+            .fold(0.0, f32::max);
+        // An explicit `underlineOffset` or `decorationThickness` may reach
+        // further.
+        let underline = underlined().fold(font, |most, s| {
+            let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
+            let offset = s.style.underline_offset.map_or(font, |o| o.0);
+            most.max(offset.max(0.0) + thickness)
+        });
+        below = below.max(underline);
+    }
+    (above.ceil(), below.ceil())
 }
 
 /// Paints the view's background (`paint`) inside its text's glyphs only,
@@ -5940,6 +5969,52 @@ mod fallback_tests {
             },
         );
         t
+    }
+
+    /// Glyphs taller than their line, or than a frame rounded down, are not
+    /// cut at the frame; lines past a short frame are.
+    #[test]
+    fn glyphs_past_their_frame_widen_the_clip() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let overflow = |s: &str, line_height: f32, frame: Option<f32>| {
+            let mut t = one(s);
+            t.spans[0].style.line_height = Points(line_height);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<LinuxLayout>().unwrap();
+            layout_vertical_overflow(&t, layout, 0.0, frame.unwrap_or(size.height.0))
+        };
+        let (above, below) = overflow("ÅÉ gjpqy", 10.0, None);
+        assert!(above > 0.0 && below > 0.0, "tight: {above} {below}");
+        assert_eq!(overflow("ÅÉ gjpqy", 40.0, None), (0.0, 0.0), "loose");
+        let natural = {
+            let t = one("gjpqy");
+            engine.measure(&engine.prepare(&t), None).height.0
+        };
+        let rounded = overflow("gjpqy", 0.0, Some(natural - 0.5));
+        assert_eq!(rounded, (0.0, 1.0), "a frame rounded down");
+        // A line height so tight that the baseline is at the box's bottom, in
+        // the frame it measures and in one rounded down.
+        for (font_size, line_height) in [(24.0, 16.0), (28.0, 20.0), (36.0, 24.0), (48.0, 32.0)] {
+            let mut t = one("gjpqy");
+            t.spans[0].style.font_size = Points(font_size);
+            t.spans[0].style.line_height = Points(line_height);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let l = layout.downcast::<LinuxLayout>().unwrap();
+            let bottom = l.lines[0].baseline + l.runs[0].font.extents.1;
+            for frame in [size.height.0, size.height.0.floor(), size.height.0 - 0.9] {
+                let (_, below) = layout_vertical_overflow(&t, l, 0.0, frame);
+                assert!(
+                    frame + below >= bottom,
+                    "{font_size}/{line_height} in {frame}: {below} below, glyphs to {bottom}"
+                );
+            }
+        }
+        let cut = overflow("one\ntwo\nthree", 40.0, Some(40.0));
+        assert_eq!(cut, (0.0, 0.0), "lines past the frame");
     }
 
     #[test]

@@ -285,14 +285,15 @@ impl ViewState {
         }
         // Any change of its bounds damages the old and the new ones.
         let m = TEXT_OVERHANG + if phase { 1.0 / 64.0 } else { 0.0 };
+        // Glyphs in a tight line and underlines reach past the frame.
+        let (above, below) = crate::text::vertical_overflow(self);
         snapshot.append_color(
             &gtk::gdk::RGBA::TRANSPARENT,
             &graphene::Rect::new(
                 -m,
-                -m,
+                -m - above,
                 self.frame.size.width.0 + 2.0 * m,
-                // Underlines below the line's descent reach under it.
-                self.frame.size.height.0 + 2.0 * m + crate::text::underline_overflow(self),
+                self.frame.size.height.0 + 2.0 * m + above + below,
             ),
         );
     }
@@ -369,10 +370,11 @@ impl ViewState {
         })
     }
 
-    /// Extra points this view's own outset shadows, outline or filters may
-    /// paint outside its frame.
+    /// Extra points this view's own text, outset shadows, outline or filters
+    /// may paint outside its frame.
     fn outer_paint_margin(&self) -> f32 {
-        let mut m = TEXT_OVERHANG;
+        let (above, below) = crate::text::vertical_overflow(self);
+        let mut m = TEXT_OVERHANG.max(above).max(below);
         if self.style.outline.is_visible() {
             m = m.max(
                 (self.style.outline.offset + self.style.outline.width)
@@ -867,13 +869,13 @@ mod imp {
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
             if !clip {
-                // Underlines below the line's descent may reach under it.
-                let below = crate::text::underline_overflow(&state);
+                // Glyphs in a tight line and underlines may reach past it.
+                let (above, below) = crate::text::vertical_overflow(&state);
                 snapshot.push_clip(&graphene::Rect::new(
                     0.0,
-                    0.0,
+                    -above,
                     state.frame.size.width.0,
-                    state.frame.size.height.0 + below,
+                    state.frame.size.height.0 + above + below,
                 ));
             }
             crate::shader::draw(snapshot, &state);
