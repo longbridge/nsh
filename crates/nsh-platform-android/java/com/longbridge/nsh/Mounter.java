@@ -324,9 +324,17 @@ final class Mounter {
         glass.hold(x, y);
     }
 
-    /** Whether a touch holds glass that left it to other views: the root then hears the rest of it. */
+    /** Whether a touch holds glass that left it to other views. */
     boolean holdsGlass() {
         return !heldGlass.isEmpty();
+    }
+
+    /**
+     * Whether the release of the touch lets glass go or ends the selection: the root then hears the rest of a gesture
+     * no view takes, as one on an empty part of the page.
+     */
+    boolean followsGesture() {
+        return holdsGlass() || tapEndsSelection;
     }
 
     private void letGlassGo() {
