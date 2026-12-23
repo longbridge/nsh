@@ -539,6 +539,7 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
                   readonly={booked()}
                   placeholder={i < mine().shown ? "Not in the letter" : ""}
                   submitBehavior="submit"
+                  autoCorrect={false}
                   onChange={({ value: text }) => update(current().id, { typed: { ...mine().typed, [i]: text } })}
                   onSubmit={() => {
                     if (open(i)) accept(i);
@@ -556,12 +557,32 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
                     height: 30,
                     fontFamily: FONT,
                     fontSize: 15,
-                    color: INK,
+                    color: focused() === i ? INK : "transparent",
                     placeholderColor: PRINT,
                     caretColor: PENCIL,
                     backgroundColor: "transparent",
                   }}
                 />
+                {/* An input cuts a long value off; until it is edited, this shows it with an ellipsis. */}
+                <If when={focused() !== i}>
+                  <Text
+                    accessibilityElementsHidden
+                    style={{
+                      position: "absolute",
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      pointerEvents: "none",
+                      fontFamily: FONT,
+                      fontSize: 15,
+                      lineHeight: 30,
+                      color: INK,
+                      numberOfLines: 1,
+                    }}
+                  >
+                    {value(i)}
+                  </Text>
+                </If>
               </View>
               <If when={open(i) || (edited(i) && !booked() && field(i).value !== "")}>
                 <Button
