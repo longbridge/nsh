@@ -323,7 +323,7 @@ def chapters(hand):
     hand.wait(0.6)
 
 
-def lift(hand):
+def release(hand):
     x, y = hand.on("release")
     hand.hold(x, y)
     hand.glide(x, y - 0.13, 0.8)
@@ -976,7 +976,7 @@ SCENES = {
     "image-press": press_down,
     "incident-timeline": repair,
     "label-maker": label,
-    "lift-to-release": lift,
+    "drag-to-release": release,
     "luggage": fill_case,
     "meeting-zones": zones,
     "mini-player": player,

@@ -1060,14 +1060,14 @@ export const EFFECTS: Effect[] = [
     platforms: ['Web'],
   },
   {
-    id: 'lift-to-release',
-    name: 'Lift to release',
-    demo: 'fx-lift-to-release',
+    id: 'drag-to-release',
+    name: 'Drag to release',
+    demo: 'fx-drag-to-release',
     category: 'Input',
     use: 'product',
     stage: 'phone',
     height: 540,
-    description: 'A release goes live by lifting it from staging into production; letting go early changes nothing.',
+    description: 'A release goes live by dragging it from staging up into production; letting go early changes nothing.',
     goodFor: 'Good for payments, releases and other steps that deserve a moment.',
     techniques: ['Drag', 'Spring', 'Shader'],
     credit: {
