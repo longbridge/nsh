@@ -208,7 +208,7 @@ let Some(doc) = open_window(
 | 关闭 | `closeOnPress` | 按下关闭按钮或关闭快捷键时立即关闭（`true`，默认）；`false`：应用收到 `closePress`，由应用决定何时关闭（[关闭](#关闭)）。 |
 | | `closeOnEscape`、`closeOnBlur` | 按 Escape 或失去焦点时关闭。 |
 | 层级 | `level` | `"normal"`、`"floating"`（在普通窗口之上）、`"aboveDock"`（在 Dock 和任务栏之上）、`"desktopIcon"`（macOS 上位于所有空间的桌面图标层级，Windows 上移到 z 序底部）或 `"screenSaver"`（在 macOS 弹出菜单之上）。 |
-| | `taskbar` | 它在任务栏上有按钮（Windows）。 |
+| | `taskbar` | 它在任务栏上有按钮（Windows，以及 Linux X11）。 |
 | | `workspaces` | `"current"` 或 `"all"`：它出现在哪些工作区（macOS 的空间）。在 macOS 上，只有不激活应用的窗口（所有 `"popup"`，以及 `activate: false` 的 `"panel"` 或 `"overlay"`，二者默认如此）才会显示在其他应用的全屏空间里；`"normal"` 窗口和 `"dialog"` 只留在桌面的空间。 |
 | | `pointerEvents` | `"auto"`；`"none"`：点击穿透它到达下面的内容；或 `"box-none"`：它的根视图如同视图的 `box-none`，点在它的视图上的点击由它接收，其余的穿透下去，适合放在较大透明窗口里的小面板（[见下文](#点击穿过空白区域)）。`"none"` 和 `"box-none"` 需要 `windows` 权限的 `overlay`。 |
 | 外观 | `transparent` | 背景透明：只显示应用的视图。 |
@@ -221,7 +221,7 @@ let Some(doc) = open_window(
 macOS 使用 `NSScreenSaverWindowLevel`（1000）。Windows 上的置顶效果与 `"aboveDock"` 相同。
 `"overlay"` 默认使用 `"aboveDock"`，点击会穿透。要让浮层接收点击，请设置 `pointerEvents: "auto"`。
 
-平台的窗口没有的属性会被保留，在那里不起作用：Linux 上由窗口管理器放置窗口和安排层叠，因此位置、层级和 `taskbar` 由它决定。
+平台的窗口没有的属性会被保留，在那里不起作用：Linux Wayland 上由合成器放置窗口和安排层叠，而在 X11 上位置、层级和 `taskbar` 通过 EWMH 提示请求。
 
 ### 宽高比
 
@@ -1300,7 +1300,7 @@ set_tray(tray().icon(icon).title([
 
 ### 在图标旁打开窗口
 
-`onClick` 的 `bounds` 是点击时图标在屏幕上的框，单位是点，坐标系与 `displays()`、`setBounds` 相同：从主显示器左上角算起，`y` 向下。在 macOS 上它是状态项在菜单栏里的位置，在 Windows 上是图标在通知区域或其溢出区里的位置。在 Linux 上它是 `null`，因为那里由窗口管理器摆放应用的窗口；系统报告的点击不带框时，它也是 `null`。据此打开的弹出窗口出现在图标旁边：屏幕顶部是菜单栏时在图标下方，底部是任务栏时在图标上方。
+`onClick` 的 `bounds` 是点击时图标在屏幕上的框，单位是点，坐标系与 `displays()`、`setBounds` 相同：从主显示器左上角算起，`y` 向下。在 macOS 上它是状态项在菜单栏里的位置，在 Windows 上是图标在通知区域或其溢出区里的位置。在 Linux X11 上它根据 StatusNotifierItem 点击坐标（或指针位置）与显示器面板边距估算；在 Wayland 上它是 `null`，因为那里由合成器摆放应用的窗口；系统报告的点击不带框时，它也是 `null`。据此打开的弹出窗口出现在图标旁边：屏幕顶部是菜单栏时在图标下方，底部是任务栏时在图标上方。
 
 ```tsx
 import type { Bounds, Point, Size } from "nsh";

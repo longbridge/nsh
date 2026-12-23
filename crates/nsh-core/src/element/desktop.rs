@@ -1867,7 +1867,7 @@ pub struct TrayClickEvent {
     /// The icon's frame on the screen, in points, in the coordinates of
     /// [`displays`] and [`WindowRef::set_bounds`]: where to place a window
     /// beside it. `None` when the system does not say where the icon is
-    /// (always on Linux).
+    /// (Linux on Wayland).
     pub bounds: Option<Bounds<Points>>,
 }
 

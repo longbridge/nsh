@@ -862,12 +862,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             view.surface.environment.set(env);
         }
         window.set_child(Some(&view.widget()));
-        crate::window::launch_main(
-            &view.surface,
-            window.upcast_ref(),
-            &launch,
-            kept.map(|p| p.mode),
-        );
+        crate::window::launch_main(&view.surface, window.upcast_ref(), &launch, kept);
         // The user closes it as the app's `closeOnPress` says.
         let weak = Rc::downgrade(&view.surface);
         window.connect_close_request(move |_| match weak.upgrade() {
