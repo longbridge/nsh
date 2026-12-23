@@ -462,7 +462,7 @@ impl WebTextEngine {
                             run.numeric.as_deref().unwrap_or(""),
                             &FontSettings::of(&run.style).css(),
                         ),
-                        run.style.letter_spacing.0,
+                        (run.style.letter_spacing.0, drawn.word_spacing),
                         &drawn.text,
                         drawn.rtl,
                         &ranges,
@@ -602,6 +602,9 @@ pub(crate) struct Run {
     /// box that tall around its baseline, so a selection highlights the
     /// whole line, as a browser's own text does.
     pub(crate) line_height: Option<f32>,
+    /// What each of its spaces is wider by on a justified line (CSS
+    /// `word-spacing`), 0 where it holds none or its line is not spread.
+    pub(crate) word_spacing: f32,
 }
 
 /// A box of a span background, behind the runs.
@@ -905,6 +908,16 @@ struct Part {
     ellipsis: bool,
 }
 
+impl Part {
+    /// Its characters that CSS `word-spacing` widens.
+    fn spaces(&self) -> usize {
+        self.text
+            .chars()
+            .filter(|c| matches!(c, ' ' | '\u{a0}'))
+            .count()
+    }
+}
+
 impl From<&Atom> for Part {
     fn from(atom: &Atom) -> Self {
         Self {
@@ -927,6 +940,17 @@ struct PositionedPart {
     level: unicode_bidi::Level,
     /// Logical piece and byte inside it, for restoring DOM and hit order.
     order: (usize, usize),
+}
+
+/// How much wider each space of a line gets to take up its `free` width. 0
+/// for a line without spaces, and for one with a tab: `word-spacing` moves
+/// the browser's tab stops too, and what tabs line up should stay so.
+fn spread_per_space(line: &[PositionedPart], free: f32) -> f32 {
+    let spaces: usize = line.iter().map(|p| p.part.spaces()).sum();
+    if spaces == 0 || line.iter().any(|p| p.part.text.contains('\t')) {
+        return 0.0;
+    }
+    free / spaces as f32
 }
 
 /// Number of extended grapheme clusters in `text`, segmented with
@@ -2017,8 +2041,26 @@ impl TextEngine for WebTextEngine {
                     order: (slice.piece, slice.bytes.start),
                 });
             }
-            let width: f32 = visual.iter().map(|p| p.part.width).sum();
-            let free = (available - width).max(0.0);
+            let ends_paragraph = matches!(
+                atoms.get(line.end).map(|a| a.kind),
+                None | Some(AtomKind::Newline)
+            );
+            let mut width: f32 = visual.iter().map(|p| p.part.width).sum();
+            let mut free = (available - width).max(0.0);
+            // A justified line that wrapped spreads the width it leaves over
+            // its spaces. The rest start as unjustified text does.
+            let spread = if prepared.align == TextAlign::Justify && !ends_paragraph && !clamped {
+                spread_per_space(&visual, free)
+            } else {
+                0.0
+            };
+            if spread > 0.0 {
+                for p in &mut visual {
+                    p.part.width += spread * p.part.spaces() as f32;
+                }
+                width += free;
+                free = 0.0;
+            }
             let align = match prepared.align {
                 TextAlign::Auto | TextAlign::Justify if prepared.rtl => TextAlign::Right,
                 TextAlign::Auto | TextAlign::Justify => TextAlign::Left,
@@ -2099,6 +2141,11 @@ impl TextEngine for WebTextEngine {
                 }
                 let s = &styles[style as usize];
                 let len = text.len();
+                let word_spacing = if spread > 0.0 && part.spaces() > 0 {
+                    spread
+                } else {
+                    0.0
+                };
                 let index = runs.len();
                 let (run, byte) = match runs.last_mut() {
                     Some(r)
@@ -2108,6 +2155,7 @@ impl TextEngine for WebTextEngine {
                         r.x = r.x.min(x);
                         r.text.push_str(text);
                         r.ellipsis |= ellipsis;
+                        r.word_spacing = r.word_spacing.max(word_spacing);
                         (index.saturating_sub(1), byte)
                     }
                     _ => {
@@ -2124,6 +2172,7 @@ impl TextEngine for WebTextEngine {
                             links: Vec::new(),
                             ellipsis,
                             after: String::new(),
+                            word_spacing,
                         });
                         (index, 0)
                     }
@@ -2205,10 +2254,6 @@ impl TextEngine for WebTextEngine {
                 cap_height: first.style.font_size * 0.7,
                 x_height: first.style.font_size * 0.5,
             });
-            let ends_paragraph = matches!(
-                atoms.get(line.end).map(|a| a.kind),
-                None | Some(AtomKind::Newline)
-            );
             let keep_spaces = ends_paragraph
                 && !clamped
                 && !prepared.rtl

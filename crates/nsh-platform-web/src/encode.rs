@@ -1644,14 +1644,19 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 }
                 // An odd resolved level shapes the whole run right to left,
                 // including strong LTR characters under an override.
-                if run.rtl {
+                let spread = run.word_spacing > 0.0;
+                if run.rtl || spread {
                     if run.after.is_empty() && run.line_height.is_none() {
                         out.s.push_str(",null");
                     }
                     if run.line_height.is_none() {
                         out.s.push_str(",null");
                     }
-                    out.s.push_str(",true");
+                    let _ = write!(out.s, ",{}", run.rtl);
+                }
+                // What a justified line adds to each of its spaces.
+                if spread {
+                    let _ = write!(out.s, ",{}", run.word_spacing);
                 }
                 out.s.push(']');
             }
