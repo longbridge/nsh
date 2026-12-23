@@ -110,7 +110,10 @@
   zoom scale (AppKit shows it as the container layer's scale, and hit tests and converts the zoomed children), committed
   on every move; the offset is UIKit's zoomed `contentOffset`, along both axes; trackpad pinches and Control + wheel zoom
   the innermost zoomable view around the pointer (`scroll.rs`'s `pinch`), wheels and trackpads scroll it both ways, and
-  texts and canvases are drawn again at the zoomed resolution when a zoom ends. GPUI: the zoom is `nsh_core::scroll`'s
+  texts and canvases are drawn again at the zoomed resolution when a zoom ends, and the still images in
+  sight that need no download are decoded again at their zoomed size, then and when a pan ends (`image::sharpen_in`); a
+  zoom raises none past about 64 MiB of pixels.
+  GPUI: the zoom is `nsh_core::scroll`'s
   (`ScrollState::zoom`, offsets along both axes, `pinch`, `zoomTo`), on for the backends that set
   `ScrollState::can_zoom` (GPUI, Windows and Linux); the children are drawn scaled by the zoom (`ViewState::child_matrix`,
   which hit tests follow), glyphs at the zoomed size every frame. Windows draws, hit tests and exposes to UI Automation
