@@ -69,6 +69,7 @@ crate::static_reactive!(Vec<crate::HeaderItem>: Vec<crate::HeaderItem>);
 crate::static_reactive!(super::header::HeaderItem: super::header::HeaderItem);
 crate::static_reactive!(Vec<super::header::HeaderItem>: Vec<super::header::HeaderItem>);
 crate::static_reactive!(Vec<super::desktop::MenuItem>: Vec<super::desktop::MenuItem>);
+crate::static_reactive!(Option<Vec<super::desktop::MenuItem>>: Vec<super::desktop::MenuItem>);
 crate::static_reactive!(SheetDetent: SheetDetent);
 crate::static_reactive!(Vec<SheetDetent>: Vec<SheetDetent>);
 crate::static_reactive!(KeyboardAppearance: KeyboardAppearance);

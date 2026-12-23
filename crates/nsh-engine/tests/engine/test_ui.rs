@@ -31,6 +31,12 @@ pub(crate) fn registry() -> Registry {
         .register::<WindowArea>()
         .register::<HidesTitleBar>()
         .register::<ClosePresses>()
+        .register::<Provides>()
+        .register::<ProvidesWindow>()
+        .register::<ReadsProvided>()
+        .register::<Counts>()
+        .register::<Renews>()
+        .register::<ReadsRenewed>()
         .register::<ThemeToggle>();
     registry
 }
@@ -672,6 +678,112 @@ pub(crate) fn ClosePresses(props: ClosePressesProps) -> impl IntoElement {
             None => format!("rust {} {count}", window.id()),
         }
     })
+}
+
+// --- Provides: a context around JS children ----------------------------------
+
+/// What [`Provides`] provides.
+#[derive(Clone)]
+struct Provided(SharedString);
+
+/// A value for the [`ReadsProvided`] in its children.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct ProvidesProps {
+    /// The value.
+    pub(crate) value: Prop<SharedString>,
+    /// What reads it.
+    pub(crate) children: Prop<Children>,
+}
+
+/// Provides a value to its children ([`ProvidesProps`]).
+#[component]
+pub(crate) fn Provides(props: ProvidesProps) -> impl IntoElement {
+    provide_context(Provided(props.value.get_untracked()));
+    view().child(props.children)
+}
+
+/// What a [`ProvidesWindow`] shows.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct ProvidesWindowProps {
+    /// Its window's content.
+    pub(crate) children: Prop<Children>,
+}
+
+/// Shows its children in a window Rust opens, `rust`.
+#[component]
+pub(crate) fn ProvidesWindow(props: ProvidesWindowProps) -> impl IntoElement {
+    let children = props.children;
+    view().child(
+        nsh_core::element::desktop::window()
+            .id("rust")
+            .content(move || view().child(children)),
+    )
+}
+
+/// `in <window id>: <the provided value>` where it renders.
+#[component]
+pub(crate) fn ReadsProvided() -> impl IntoElement {
+    let window = nsh_core::element::desktop::current_window();
+    let provided = use_context::<Provided>().map_or("nothing".into(), |p| p.0);
+    text(format!("in {}: {provided}", window.id()))
+}
+
+/// `counted <presses>`: a press target that counts while it lives.
+#[component]
+pub(crate) fn Counts() -> impl IntoElement {
+    let presses = signal(0);
+    view()
+        .on_press(move |_: &()| presses.update(|n| *n += 1))
+        .child(text(move || format!("counted {}", presses.get())))
+}
+
+/// What a [`Renews`] provides: how often it was pressed before.
+#[derive(Clone)]
+struct Renewed(Signal<i32>);
+
+/// What a [`Renews`] shows below its press target.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct RenewsProps {
+    /// Placed again on each press.
+    pub(crate) children: Prop<Children>,
+}
+
+/// Places its children again on each press of `renew`, under a new signal
+/// of the content that places them.
+#[component]
+pub(crate) fn Renews(props: RenewsProps) -> impl IntoElement {
+    let presses = signal(0);
+    let children = props.children;
+    view()
+        .child(
+            view()
+                .on_press(move |_: &()| presses.update(|n| *n += 1))
+                .child(text("renew")),
+        )
+        .child(dynamic(move || {
+            provide_context(Renewed(signal(presses.get())));
+            view().child(children)
+        }))
+}
+
+/// Which [`ReadsRenewed`] it is.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct ReadsRenewedProps {
+    /// Shown before what it read.
+    pub(crate) tag: Prop<SharedString>,
+}
+
+/// `<tag> in <window id>: <the signal's value, None once it is gone>`, as
+/// it is when this mounts.
+#[component]
+pub(crate) fn ReadsRenewed(props: ReadsRenewedProps) -> impl IntoElement {
+    let window = nsh_core::element::desktop::current_window();
+    let renewed = use_context::<Renewed>().and_then(|r| r.0.try_get());
+    text(format!(
+        "{} in {}: {renewed:?}",
+        props.tag.get_untracked(),
+        window.id()
+    ))
 }
 
 /// Switches the app's appearance from Rust (`set_color_scheme`) when pressed.

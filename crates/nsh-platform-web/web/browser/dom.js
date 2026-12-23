@@ -118,8 +118,8 @@ export function createDom(invoke, values, reactive, live, wake) {
       call(305, [node, name, typeof value === "function"]);
       return;
     }
-    // The browser's selection menu cannot take the app's items.
-    if (name === "selectionMenu") return;
+    // The browser keeps its own selection menu.
+    if (name === "contextMenu") return;
     if (PLATFORM_PROPS.has(name)) { platformProps(node, name, value); return; }
     // Rust sets an input's bound text again after a write that changes
     // nothing, for which no effect runs (`Dom::edited` in `dom.rs`).
