@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // One hour for four cities. Every city's day is a band, moved by its time difference, so one moment is one vertical
 // line through all of them. The hour is dragged over the whole at once, natively; the texts change only when it passes
 // a quarter. Where everyone is at work the hour goes in a little ahead of the finger, and comes out a little behind it.

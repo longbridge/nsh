@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // A florist's orders for the day, moved from column to column as the work goes on. The
 // card leans with the hand, and the others make room at once: `board` always holds the
 // order as it would be if the card were let go now. A column over its limit says so.

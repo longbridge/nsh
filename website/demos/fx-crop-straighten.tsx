@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Cropping and straightening in one place. Three hands' worth of gestures (a corner, the
 // picture, the dial) feed one shader as they are, and the shader itself keeps the rule
 // that the picture always fills the frame: it finds the least size and the nearest place

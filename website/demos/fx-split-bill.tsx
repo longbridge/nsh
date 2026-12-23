@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // The receipt after dinner, split where it lies. Drag a line to the person who had it, or press the line and then the
 // people (or a person and then their lines); a dish given to several is divided between them. Tax and tip follow the
 // shares. What nobody took stays in black with its price, and once nothing is left the paper tears into one strip each.

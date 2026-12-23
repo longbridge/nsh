@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Deleting without a dialog. While the button is held it fills, and on the project itself each thing that goes is
 // struck out in its turn, with what that means beside it; the one that stays says so. Everything is one native value,
 // so letting go plays it back from wherever it is. Only letting go of a full button deletes, and Undo takes its place.

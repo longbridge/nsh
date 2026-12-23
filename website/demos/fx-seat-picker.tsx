@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Seats in a small theatre, chosen by what one sees from them. A finger on the
 // plan writes two animated values; the view of the stage and the lines of sight
 // read them, so both move with it. The words and the marked seats change when

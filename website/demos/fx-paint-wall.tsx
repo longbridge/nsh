@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Choosing paint for a wall by the light it will hang in. The room is one shader:
 // daylight through the window, the sun's patch, a lamp, each falling on the paint
 // as light does. The hour, the lamp, the line between two paints and the roller

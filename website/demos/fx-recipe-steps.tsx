@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // A recipe to read from across the kitchen. One step at a time in large type, the next one showing below it; a swipe, a
 // press or an arrow key goes on. Amounts stand in the text and follow the number of guests, and so does the drawing
 // under it: one more onion, a longer piece of butter, a fuller pot. A step's timer moves from the step down into the

@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // A photo library as one map: photos lie in their month, months in their year,
 // and nothing ever changes places. Zooming only brings the eye closer, so the
 // picture under the fingers stays under them, from four years on one screen

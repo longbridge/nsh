@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // The transcript is the timeline. Draw across some words and let go: they are
 // struck out, their stretch of the sound folds away and the two sides close up.
 // A press on the fold, or on the struck words, brings them back. The sound

@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Choosing the nights of a stay. The stay is a ribbon laid over the days, from
 // the middle of the day you arrive to the middle of the day you leave, so that
 // one stay can end and the next begin on the same day. The stays of others lie

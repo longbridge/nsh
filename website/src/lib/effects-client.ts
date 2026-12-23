@@ -161,6 +161,9 @@ function drawn(canvas: HTMLCanvasElement, probe: CanvasRenderingContext2D) {
   return probe.getImageData(0, 0, width, height).data.some((value, i) => i % 4 === 3 && value > 0);
 }
 
+/** A phone shows no scrollbar at rest, as a browser with a mouse does. */
+const NO_SCROLLBARS = '.nsh-scroll { scrollbar-width: none !important; } .nsh-scroll::-webkit-scrollbar { display: none; }';
+
 /** Uncovers the demo once it has drawn its first frame, its shaders included, or has an error to show. */
 export function initStage(stage: HTMLElement) {
   const frame = stage.querySelector('iframe');
@@ -168,6 +171,7 @@ export function initStage(stage: HTMLElement) {
   if (!frame || !still) return;
   const probe = Object.assign(document.createElement('canvas'), { width: 16, height: 16 }).getContext('2d', { willReadFrequently: true })!;
   let since = 0;
+  let bars = stage.dataset.stage !== 'phone';
 
   // The player is on the site's origin: its page says how far it is.
   const ready = (now: number) => {
@@ -175,6 +179,10 @@ export function initStage(stage: HTMLElement) {
     if (!doc) return true; // The browser's own error page.
     const app = doc.getElementById('app');
     if (!app) return doc.URL !== 'about:blank' && doc.readyState === 'complete';
+    if (!bars) {
+      bars = true;
+      doc.head.append(Object.assign(doc.createElement('style'), { textContent: NO_SCROLLBARS }));
+    }
     const status = doc.getElementById('status');
     if (status && status.style.display !== 'none') return status.textContent !== 'Loading…';
     // The app's first view (`nsh-v`) comes a while after the player's own root,

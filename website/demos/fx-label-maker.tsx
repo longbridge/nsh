@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Making a label for a jar, a box or a charger. Each letter typed is pressed
 // into a strip of tape that comes out of the machine; pulled down, the strip
 // tears off and goes onto the thing below, round it if the thing is round.

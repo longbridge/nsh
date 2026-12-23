@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // A day's notices on a phone, in piles by sender. A press opens a pile like a hand
 // of cards. What the finger moves is what goes: a closed pile as a whole, one card
 // of an open pile; to the left it is cleared, to the right it is put off until the

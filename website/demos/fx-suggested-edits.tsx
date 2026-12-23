@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Someone has proposed changes to a letter. Each stands in its line, the old
 // words struck and the new ones after them. A stroke forward over a change
 // takes it, a stroke backward leaves the text as it was; one stroke can run

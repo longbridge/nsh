@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Scanning the family's recipes with a phone. The paper lies crooked on the
 // table, its corners are found, and one that is off is dragged into place under
 // a magnifier. Then the photo itself is pulled straight, evened out, and goes

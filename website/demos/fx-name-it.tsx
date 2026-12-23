@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Naming something new, seen where the name will really be: over the shop, on the bag, on the tag. Typing changes all
 // three at once and only the letters that are new settle in: metal ones drop onto their pins, ink soaks into the paper,
 // the stamp comes down. A name breaks into the lines that let it stand largest and is then measured, so short and long

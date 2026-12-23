@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // When to sleep and when to get up, set on a landscape that runs from evening to morning: its width is time. The night
 // lies exactly over the hours asleep, with stars and a moon in its middle; left of it is the last light, right of it
 // the first, and the windows of the village are dark while the night is over them. Drag either end, or the night

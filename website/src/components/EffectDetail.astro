@@ -68,7 +68,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   <header class="effect__about">
     <div data-pagefind-body>
       <h1 data-pagefind-meta="title">{effect.name}</h1>
-      <p class="effect__credit">{CREDITED[effect.credit.kind]}{sourcesOf(effect.credit).map((source, i) => <Fragment>{i > 0 && ' and'} <a href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a> by {source.creator}</Fragment>)}</p>
+      <p class="effect__credit">{CREDITED[effect.credit.kind]}{sourcesOf(effect.credit).map((source, i) => <Fragment>{i > 0 ? ' and ' : ' '}<a href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a> by {source.creator}</Fragment>)}</p>
       <p>{effect.description}</p>
       <p class="effect__good">{effect.goodFor}</p>
     </div>

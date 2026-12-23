@@ -325,6 +325,13 @@ export const EFFECTS: Effect[] = [
       title: 'Holo card pack you can tear open',
       creator: 'YASH',
       url: 'https://kitesmotion.com/a/holo-card-pack-you-can-tear-open-557870',
+      also: [
+        {
+          title: 'Card Pack',
+          creator: 'ReactHive',
+          url: 'https://21st.dev/@reacthive/components/card-pack',
+        },
+      ],
     },
     platforms: ['Web'],
   },
