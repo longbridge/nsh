@@ -44,7 +44,8 @@ use windows::{
                 D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
                 D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-                D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1, ID2D1Factory, ID2D1StrokeStyle,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1, ID2D1Factory, ID2D1PathGeometry,
+                ID2D1StrokeStyle,
             },
             Direct3D11::{
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
@@ -1016,19 +1017,17 @@ fn bar_layout_with_time_width(width: f32, time_w: f32) -> BarLayout {
     let play = (0.0, BUTTON);
     let mute = (width >= BUTTON * 2.0).then_some((width - BUTTON, width));
     let right = mute.map_or(width, |(l, _)| l);
-    let time_right = if mute.is_some() {
-        right - TIME_GAP
-    } else {
-        right - 10.0
-    };
-    let time = (time_right - time_w >= BUTTON + 4.0).then_some((time_right - time_w, time_right));
     let scrubber_start = BUTTON + SCRUBBER_LEFT_GAP;
+    let time_right = right - TIME_GAP;
+    let time_left = time_right - time_w;
+    let time = (mute.is_some() && time_left - SCRUBBER_RIGHT_GAP - scrubber_start >= MIN_SCRUBBER)
+        .then_some((time_left, time_right));
     let scrubber_end = match time {
         Some((tl, _)) => tl - SCRUBBER_RIGHT_GAP,
         None => right - SCRUBBER_LEFT_GAP,
     };
-    let scrubber =
-        (scrubber_end - scrubber_start >= MIN_SCRUBBER).then_some((scrubber_start, scrubber_end));
+    let scrubber = (mute.is_some() && scrubber_end - scrubber_start >= MIN_SCRUBBER)
+        .then_some((scrubber_start, scrubber_end));
     BarLayout {
         play,
         scrubber,
@@ -1041,84 +1040,60 @@ fn bar_layout(width: f32, time: f64, duration: f64) -> BarLayout {
     bar_layout_with_time_width(width, time_slot_width(time, duration))
 }
 
+/// Origin-centered Direct2D resources for the control bar's mute button,
+/// cached per UI thread and cleared with the last surface.
+struct MuteGlyphs {
+    generation: u64,
+    speaker: ID2D1PathGeometry,
+    waves: ID2D1PathGeometry,
+    stroke: ID2D1StrokeStyle,
+}
+
 /// Draws the white speaker glyph (with an `x` when muted or two sound-wave
 /// arcs otherwise) centered at `(mx, cy)`.
 fn draw_mute_icon(cx: &mut DrawCx<'_>, mx: f32, cy: f32, muted: bool, color: Color) {
+    let Some(glyphs) = mute_glyphs(cx.gfx) else {
+        return;
+    };
     let p = |x: f32, y: f32| windows_numerics::Vector2 { X: x, Y: y };
     let brush = cx.solid(color);
-    let stroke = round_stroke(cx.gfx);
-    // SAFETY: Direct2D calls between BeginDraw and EndDraw; every sink is
-    // closed before its geometry is drawn.
+    let mut prev = windows_numerics::Matrix3x2::identity();
+    // SAFETY: Direct2D calls between BeginDraw and EndDraw; the saved transform
+    // is restored before returning.
     unsafe {
-        if let Ok(path) = cx.gfx.factory.CreatePathGeometry()
-            && let Ok(sink) = path.Open()
-        {
-            sink.BeginFigure(p(mx - 7.5, cy - 2.5), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(p(mx - 4.0, cy - 2.5));
-            sink.AddLine(p(mx, cy - 6.0));
-            sink.AddLine(p(mx, cy + 6.0));
-            sink.AddLine(p(mx - 4.0, cy + 2.5));
-            sink.AddLine(p(mx - 7.5, cy + 2.5));
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            if sink.Close().is_ok() {
-                cx.dc.FillGeometry(&path, brush, None);
-            }
-        }
-        let style = stroke.as_ref();
+        cx.dc.GetTransform(&mut prev);
+        let shifted = windows_numerics::Matrix3x2::translation(mx, cy) * prev;
+        cx.dc.SetTransform(&shifted);
+        cx.dc.FillGeometry(&glyphs.speaker, brush, None);
         if muted {
-            cx.dc.DrawLine(
-                p(mx + 2.5, cy - 3.0),
-                p(mx + 7.5, cy + 3.0),
-                brush,
-                1.6,
-                style,
-            );
-            cx.dc.DrawLine(
-                p(mx + 7.5, cy - 3.0),
-                p(mx + 2.5, cy + 3.0),
-                brush,
-                1.6,
-                style,
-            );
-        } else if let Ok(path) = cx.gfx.factory.CreatePathGeometry()
-            && let Ok(sink) = path.Open()
-        {
-            let arc = |x: f32, half_h: f32, radius: f32| D2D1_ARC_SEGMENT {
-                point: p(x, cy + half_h),
-                size: D2D_SIZE_F {
-                    width: radius,
-                    height: radius,
-                },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: D2D1_ARC_SIZE_SMALL,
-            };
-            sink.BeginFigure(p(mx + 2.5, cy - 2.8), D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddArc(&arc(mx + 2.5, 2.8, 3.5));
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            sink.BeginFigure(p(mx + 5.0, cy - 5.2), D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddArc(&arc(mx + 5.0, 5.2, 6.5));
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            if sink.Close().is_ok() {
-                cx.dc.DrawGeometry(&path, brush, 1.5, style);
-            }
+            cx.dc
+                .DrawLine(p(2.5, -3.0), p(7.5, 3.0), brush, 1.6, Some(&glyphs.stroke));
+            cx.dc
+                .DrawLine(p(7.5, -3.0), p(2.5, 3.0), brush, 1.6, Some(&glyphs.stroke));
+        } else {
+            cx.dc
+                .DrawGeometry(&glyphs.waves, brush, 1.5, Some(&glyphs.stroke));
         }
+        cx.dc.SetTransform(&prev);
     }
 }
 
-/// Round-cap solid stroke style shared by the control bar's mute glyphs.
-fn round_stroke(gfx: &gfx::Gfx) -> Option<ID2D1StrokeStyle> {
-    thread_local! {
-        static STROKE: RefCell<Option<(u64, ID2D1StrokeStyle)>> = const { RefCell::new(None) };
-    }
+/// Builds or reuses the thread's cached mute-icon geometries and stroke style.
+fn mute_glyphs(gfx: &gfx::Gfx) -> Option<MuteGlyphs> {
     let generation = gfx::generation();
-    STROKE.with(|slot| {
+    MUTE_GLYPHS.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if let Some((held, style)) = &*slot
-            && *held == generation
+        if let Some(glyphs) = &*slot
+            && glyphs.generation == generation
         {
-            return Some(style.clone());
+            return Some(MuteGlyphs {
+                generation: glyphs.generation,
+                speaker: glyphs.speaker.clone(),
+                waves: glyphs.waves.clone(),
+                stroke: glyphs.stroke.clone(),
+            });
         }
+        let p = |x: f32, y: f32| windows_numerics::Vector2 { X: x, Y: y };
         let props = D2D1_STROKE_STYLE_PROPERTIES {
             startCap: D2D1_CAP_STYLE_ROUND,
             endCap: D2D1_CAP_STYLE_ROUND,
@@ -1128,10 +1103,56 @@ fn round_stroke(gfx: &gfx::Gfx) -> Option<ID2D1StrokeStyle> {
             dashStyle: D2D1_DASH_STYLE_SOLID,
             dashOffset: 0.0,
         };
-        // SAFETY: COM call on the live factory with valid properties.
-        let style = unsafe { ID2D1Factory::CreateStrokeStyle(&gfx.factory, &props, None) }.ok()?;
-        *slot = Some((generation, style.clone()));
-        Some(style)
+        // SAFETY: COM calls on the live factory; every sink is closed before
+        // returning its geometry.
+        let built = unsafe {
+            let speaker = gfx.factory.CreatePathGeometry().ok()?;
+            let sink = speaker.Open().ok()?;
+            sink.BeginFigure(p(-7.5, -2.5), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(p(-4.0, -2.5));
+            sink.AddLine(p(0.0, -6.0));
+            sink.AddLine(p(0.0, 6.0));
+            sink.AddLine(p(-4.0, 2.5));
+            sink.AddLine(p(-7.5, 2.5));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+
+            let waves = gfx.factory.CreatePathGeometry().ok()?;
+            let sink = waves.Open().ok()?;
+            let arc = |x: f32, half_h: f32, radius: f32| D2D1_ARC_SEGMENT {
+                point: p(x, half_h),
+                size: D2D_SIZE_F {
+                    width: radius,
+                    height: radius,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            };
+            sink.BeginFigure(p(2.5, -2.8), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&arc(2.5, 2.8, 3.5));
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.BeginFigure(p(5.0, -5.2), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&arc(5.0, 5.2, 6.5));
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close().ok()?;
+
+            let stroke = ID2D1Factory::CreateStrokeStyle(&gfx.factory, &props, None).ok()?;
+            MuteGlyphs {
+                generation,
+                speaker: speaker.into(),
+                waves: waves.into(),
+                stroke,
+            }
+        };
+        let cloned = MuteGlyphs {
+            generation: built.generation,
+            speaker: built.speaker.clone(),
+            waves: built.waves.clone(),
+            stroke: built.stroke.clone(),
+        };
+        *slot = Some(built);
+        Some(cloned)
     })
 }
 
@@ -1270,10 +1291,14 @@ thread_local! {
     /// The device manager media engines decode with: the thread's Direct3D
     /// device, its reset token, and the device generation it holds.
     static MANAGER: RefCell<Option<(IMFDXGIDeviceManager, u32, u64)>> = const { RefCell::new(None) };
+    /// Cached origin-centered geometries and stroke style for the control bar's
+    /// mute icon.
+    static MUTE_GLYPHS: RefCell<Option<MuteGlyphs>> = const { RefCell::new(None) };
 }
 
 pub(super) fn clear_thread_cache() {
     let _ = MANAGER.try_with(|slot| slot.borrow_mut().take());
+    let _ = MUTE_GLYPHS.try_with(|slot| slot.borrow_mut().take());
 }
 
 /// The thread's DXGI device manager, holding the current device.
@@ -1586,13 +1611,12 @@ mod tests {
             assert_eq!(mr, 400.0);
         }
 
-        // Narrow bar collapses the scrubber without overlapping play, time, or mute.
+        // Narrow bar keeps play, scrubber, and mute by collapsing the time first.
         let narrow = bar_layout_with_time_width(200.0, 104.0);
         assert_eq!(narrow.play, (0.0, BUTTON));
-        assert!(narrow.scrubber.is_none());
-        let (tl, tr) = narrow.time.expect("time fits at 200pt");
-        let (ml, mr) = narrow.mute.expect("mute fits at 200pt");
-        assert!(tl >= narrow.play.1 && tr < ml && mr == 200.0);
+        assert_eq!(narrow.scrubber, Some((48.0, 152.0)));
+        assert!(narrow.time.is_none());
+        assert_eq!(narrow.mute, Some((160.0, 200.0)));
 
         // Very narrow bar keeps play and mute only.
         let tiny = bar_layout_with_time_width(100.0, 104.0);
@@ -1607,6 +1631,59 @@ mod tests {
         assert!(minimal.scrubber.is_none());
         assert!(minimal.time.is_none());
         assert!(minimal.mute.is_none());
+
+        // Every optional slot stays shown once a narrower width shows it, and
+        // shown slots never overlap.
+        for (time, duration) in [(12.0, 120.0), (3725.0, 5025.0), (36005.0, 45930.0)] {
+            let mut saw_mute = false;
+            let mut saw_scrubber = false;
+            let mut saw_time = false;
+            for width in 64..=400 {
+                let w = width as f32;
+                let layout = bar_layout(w, time, duration);
+                assert_eq!(layout.play, (0.0, BUTTON));
+                assert!(
+                    !saw_mute || layout.mute.is_some(),
+                    "mute disappeared at {w}pt for duration {duration}"
+                );
+                assert!(
+                    !saw_scrubber || layout.scrubber.is_some(),
+                    "scrubber disappeared at {w}pt for duration {duration}"
+                );
+                assert!(
+                    !saw_time || layout.time.is_some(),
+                    "time disappeared at {w}pt for duration {duration}"
+                );
+                saw_mute |= layout.mute.is_some();
+                saw_scrubber |= layout.scrubber.is_some();
+                saw_time |= layout.time.is_some();
+
+                let mut edge = layout.play.1;
+                if let Some((sl, sr)) = layout.scrubber {
+                    assert!(sl > edge && sr - sl >= MIN_SCRUBBER);
+                    edge = sr;
+                }
+                if let Some((tl, tr)) = layout.time {
+                    assert!(tl > edge && tr > tl);
+                    edge = tr;
+                }
+                if let Some((ml, mr)) = layout.mute {
+                    assert!(ml >= edge && mr == w);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clear_thread_cache_releases_mute_glyphs() {
+        with_test_video(|_surface, _item| {
+            let gfx = gfx::get().expect("test Direct3D/Direct2D device");
+            assert!(mute_glyphs(&gfx).is_some());
+            assert!(MUTE_GLYPHS.with(|slot| slot.borrow().is_some()));
+
+            clear_thread_cache();
+            assert!(MUTE_GLYPHS.with(|slot| slot.borrow().is_none()));
+        });
     }
 
     fn mount_test_video(
@@ -1671,13 +1748,21 @@ mod tests {
         let (app, _id, item) = mount_test_video(400.0, 200.0);
         let surface = app.surface();
         let mut props = VideoProps {
+            source: Some("https://example.invalid/clip.mp4".into()),
             controls: true,
             muted: false,
             volume: 1.0,
             ..Default::default()
         };
         item.set(surface, &props, None);
+        assert!(item.engine.borrow().is_some(), "expected live media engine");
+        let engine_muted = |item: &VideoItem| {
+            let engine = item.engine.borrow().clone().expect("live media engine");
+            // SAFETY: query on the live engine from the thread that made it.
+            unsafe { engine.GetMuted().as_bool() }
+        };
         assert!(!item.muted());
+        assert!(!engine_muted(&item));
 
         let layout = bar_layout(400.0, 0.0, 0.0);
         let (tl, tr) = layout.time.expect("time");
@@ -1697,29 +1782,45 @@ mod tests {
         // Clicking the time label neither toggles mute nor starts scrubbing.
         assert!(item.pointer(&down_at((tl + tr) / 2.0)));
         assert!(!item.muted());
+        assert!(!engine_muted(&item));
         assert!(!item.scrubbing.get());
 
-        // Clicking mute flips muted state and stays toggled across unrelated prop updates.
+        // Clicking mute flips the live engine and survives unrelated prop updates.
         assert!(item.pointer(&down_at((ml + mr) / 2.0)));
         assert!(item.muted());
+        assert!(engine_muted(&item));
         props.volume = 0.5;
         props.rate = 1.5;
         props.paused = true;
         item.set(surface, &props, None);
         assert!(item.muted());
+        assert!(engine_muted(&item));
 
-        // Explicit `muted` prop changes still take effect.
+        // Explicit `muted` prop changes still apply to the live engine.
         props.muted = true;
         item.set(surface, &props, None);
         assert!(item.muted());
+        assert!(engine_muted(&item));
         props.muted = false;
         item.set(surface, &props, None);
         assert!(!item.muted());
+        assert!(!engine_muted(&item));
+
+        // Opening a new source resets control-bar mute back to `props.muted`.
+        assert!(item.pointer(&down_at((ml + mr) / 2.0)));
+        assert!(item.muted());
+        assert!(engine_muted(&item));
+        props.source = Some("https://example.invalid/next.mp4".into());
+        item.set(surface, &props, None);
+        assert!(item.engine.borrow().is_some(), "expected reopened engine");
+        assert!(!item.muted());
+        assert!(!engine_muted(&item));
 
         // Failed video ignores mute toggle clicks.
         item.status.failed.set(true);
         assert!(item.pointer(&down_at((ml + mr) / 2.0)));
         assert!(!item.muted());
+        assert!(!engine_muted(&item));
 
         item.close();
         // SAFETY: test app host window.
