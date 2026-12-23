@@ -5864,12 +5864,10 @@ mod tests {
                 }
                 drawn
             };
-            let space = engine
-                .measure(&engine.prepare(&text(&[("a a", style)])), None)
-                .width
-                - engine
-                    .measure(&engine.prepare(&text(&[("aa", style)])), None)
-                    .width;
+            // Over many spaces: a measured width is a whole number of pixels.
+            let wide = format!("a{}a", " ".repeat(80));
+            let width = |source| engine.measure(&engine.prepare(&text(&[(source, style)])), None);
+            let space = (width(&wide).width - width("aa").width) / 80.0;
             let xs = draw("a\tb\tcc\td", TextAlign::Left, 400.0);
             for (n, x) in [xs[1], xs[2], xs[4]].into_iter().enumerate() {
                 let stop = (n + 1) as f32 * 8.0 * space.0;
