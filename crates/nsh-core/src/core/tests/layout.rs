@@ -1788,6 +1788,74 @@ fn an_image_with_a_percentage_keeps_the_boxes_around_it() {
     }
 }
 
+/// A box around an image with a percentage is laid out one way while its
+/// parent's width is worked out and another once it is known, so its cached
+/// layouts tell the two apart: a box next to it resized and back leaves it
+/// as a layout from scratch does.
+#[test]
+fn an_image_with_a_percentage_is_not_answered_from_the_other_pass() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let row = ("flexDirection", text("row"));
+    let start = ("alignItems", text("flex-start"));
+    // The image's box of a page whose other box is of each size in turn.
+    let image_box = |sizes: &[(f32, f32)]| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for (parent, id, tag, style) in [
+            (
+                ROOT_ID,
+                2,
+                Tag::View,
+                &[("width", number(300.0)), row, start][..],
+            ),
+            (2, 3, Tag::View, &[start]),
+            (3, 4, Tag::View, &[start]),
+            (4, 5, Tag::View, &[row]),
+            (
+                5,
+                6,
+                Tag::Image,
+                &[("width", text("50%")), ("flexShrink", number(1.0))],
+            ),
+            (3, 7, Tag::View, &[]),
+        ] {
+            ops.extend([
+                Op::Create { id, tag },
+                style_op(id, style),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        ops.push(Op::SetProp {
+            id: 6,
+            prop: Prop::Source(Some(ImageSource {
+                uri: "asset:/photo.png".into(),
+                size: Some(size_pt(200.0, 100.0)),
+                scales: ImageScales::NONE,
+                data: None,
+            })),
+        });
+        let mut frame = None;
+        for &(width, height) in sizes {
+            ops.push(style_op(
+                7,
+                &[("width", number(width)), ("height", number(height))],
+            ));
+            apply(&mut c, std::mem::take(&mut ops));
+            if let Some(batch) = c.commit() {
+                frame = frame_of(&batch, 5).or(frame);
+            }
+        }
+        frame.unwrap()
+    };
+    let (small, wide) = ((40.0, 10.0), (250.0, 20.0));
+    assert_eq!(image_box(&[small, wide]), image_box(&[wide]));
+    assert_eq!(image_box(&[wide, small]), image_box(&[small]));
+}
+
 #[test]
 fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.

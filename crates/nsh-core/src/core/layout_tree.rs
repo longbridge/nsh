@@ -96,6 +96,10 @@ struct LayoutNode<C> {
     /// ([`reads_parent`]): its cached layouts are keyed by those it reads
     /// only.
     reads_parent: Size<bool>,
+    /// Whether a layout of it since its cache was last cleared depended on
+    /// its parent's width being known, whatever it was: its cached layouts
+    /// are keyed by that too (`compute_flex_layout`).
+    asks_parent: bool,
     /// What only a terminal's layout keeps of it ([`Terminal`]): boxed,
     /// as off a terminal no node has one.
     terminal: Option<Box<Terminal>>,
@@ -170,6 +174,7 @@ impl<C> LayoutNode<C> {
     fn new(style: Rc<Style>, context: Option<C>) -> Self {
         LayoutNode {
             reads_parent: reads_parent(&style),
+            asks_parent: false,
             style,
             shared_set: NOT_SHARED,
             misses: 0,
@@ -212,6 +217,7 @@ impl<C> LayoutNode<C> {
     /// Clears its cached layouts, and so what they were computed from.
     fn clear_cache(&mut self) {
         self.cache.clear();
+        self.asks_parent = false;
         // `None` (tracking given up) tracks again; a kept buffer keeps its
         // capacity.
         self.measured.get_or_insert_with(Vec::new).clear();
@@ -1579,6 +1585,7 @@ where
         // In a row an item's `flexBasis` and the gap between two of them are
         // widths too.
         let mut reads_width = false;
+        let mut asks_parent = false;
         if !is_definite_dim(own, inputs.parent_size.width.is_some()) {
             reads_width = !vertical && is_percent(n.style.gap.width.into_raw());
             for child in view.child_ids(node) {
@@ -1595,13 +1602,15 @@ where
                 // width for, and an image has the width its height gives: a
                 // percentage applied to its height would narrow the parent.
                 // The parent's own layout resolves it, at a known width.
-                if inputs.parent_size.width.is_none()
-                    && n.context.as_deref().is_some_and(view.tree.replaced)
-                {
-                    reads_width = false;
+                if n.context.as_deref().is_some_and(view.tree.replaced) {
+                    asks_parent = true;
+                    reads_width = inputs.parent_size.width.is_some();
                     break;
                 }
             }
+        }
+        if asks_parent {
+            view.tree.nodes[key(node)].asks_parent = true;
         }
         let space = inputs.available_space.width.into_option();
         if reads_width || (vertical && space.is_some()) {
@@ -2026,9 +2035,11 @@ where
     /// out with all of it.
     fn keyed(&self, node: NodeId, mut input: LayoutInput) -> LayoutInput {
         if self.tree.grid().is_none() {
-            let reads = self.node(node).reads_parent;
+            let n = self.node(node);
+            let reads = n.reads_parent;
             if !reads.width {
-                input.parent_size.width = None;
+                let known = n.asks_parent && input.parent_size.width.is_some();
+                input.parent_size.width = known.then_some(0.0);
             }
             if !reads.height {
                 input.parent_size.height = None;
@@ -2050,9 +2061,8 @@ where
             self.tree.nodes[key(node)].last = None;
             return compute_hidden_layout(self, node);
         }
-        let keyed = self.keyed(node, inputs);
         self.tree.lookups += 1;
-        let output = compute_cached_layout(self, node, keyed, |view, node, _| {
+        let output = compute_cached_layout(self, node, inputs, |view, node, _| {
             view.tree.computed += 1;
             if let Some(grid) = view.tree.grid() {
                 return if view.tree.displays_none(node) {
@@ -2309,12 +2319,16 @@ where
             .last
             .as_ref()
             .map(|(given, output)| (self.keyed(node, *given), output));
-        n.cache
-            .get(input, last.as_ref().map(|(given, output)| (given, *output)))
+        n.cache.get(
+            &self.keyed(node, *input),
+            last.as_ref().map(|(given, output)| (given, *output)),
+        )
     }
 
     fn cache_store(&mut self, node: NodeId, input: &LayoutInput, output: LayoutOutput) {
-        self.tree.nodes[key(node)].cache.store(input, output);
+        // Keyed once it is laid out, which tells what it reads.
+        let input = self.keyed(node, *input);
+        self.tree.nodes[key(node)].cache.store(&input, output);
     }
 
     fn cache_clear(&mut self, node: NodeId) {
