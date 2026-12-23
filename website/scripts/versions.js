@@ -245,6 +245,8 @@ function build(version, copy, out) {
       PUBLIC_SITE_VERSIONS: JSON.stringify(versions),
       SITE_OUT_DIR: out,
       SHOWCASES_DIR: showcases,
+      // Each version builds in a copy of the site: they share one cache.
+      NSH_SHOWCASES_WEBP_CACHE: join(cache, 'webp'),
     },
   });
   // App Stories and the release notes are the latest's alone: both change
