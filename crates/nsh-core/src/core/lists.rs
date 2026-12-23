@@ -343,6 +343,19 @@ impl<M: TextEngine> Core<M> {
         self.mount.push(MountItem::ViewProps { id, props });
     }
 
+    /// The borders of list `key`, laid out as `l`, when it scrolls itself:
+    /// the start and both sides together along its main axis, then across
+    /// it. Its cells lie inside them, as a scroll view's children do, while
+    /// the platforms scroll it in its whole frame. A mirrored list counts
+    /// from its right.
+    pub(super) fn list_border(&self, key: Key, l: &taffy::Layout) -> ((f32, f32), (f32, f32)) {
+        let b = &l.border;
+        let list = self.nodes[key as usize].list.as_ref().expect("list");
+        let x = if list.mirrored { b.right } else { b.left };
+        let (x, y) = ((x, b.left + b.right), (b.top, b.top + b.bottom));
+        if list.horizontal { (x, y) } else { (y, x) }
+    }
+
     /// [`Core::update_lists`] for list `key`; `outer`: where a list in its
     /// parent's viewport is in the view it is virtualized against.
     pub(super) fn update_list(
@@ -376,11 +389,24 @@ impl<M: TextEngine> Core<M> {
         let (id, events) = (node.id, node.events);
         let horizontal = list.horizontal;
         let l = self.rounded_layout(node.layout.expect("list layout"));
-        let (main, cross) = match &outer {
+        // `cells_inset`: where the cells start in the list's frame.
+        let (main, cross, cells_inset, borders) = match &outer {
             // The view's viewport, and the list's content box across.
-            Some(o) => (o.viewport, o.cross),
-            None if horizontal => (l.size.width, l.size.height),
-            None => (l.size.height, l.size.width),
+            Some(o) => (o.viewport, o.cross, o.inset, (0.0, 0.0)),
+            None => {
+                let (main, cross) = if horizontal {
+                    (l.size.width, l.size.height)
+                } else {
+                    (l.size.height, l.size.width)
+                };
+                let (along, across) = self.list_border(key, &l);
+                (
+                    (main - along.1).max(0.0),
+                    (cross - across.1).max(0.0),
+                    (along.0, across.0),
+                    (along.1, across.1),
+                )
+            }
         };
         let main_of = |s: taffy::Size<f32>| if horizontal { s.width } else { s.height };
 
@@ -471,6 +497,7 @@ impl<M: TextEngine> Core<M> {
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
         list.resized |= list.viewport > 0.0 && main != list.viewport;
         list.viewport = main;
+        list.border_start = if outer.is_none() { cells_inset.0 } else { 0.0 };
         list.inset = inset;
         list.offset += anchor;
         // A splice above the viewport already moved the offset, to keep
@@ -491,7 +518,7 @@ impl<M: TextEngine> Core<M> {
             && list.follow_end.is_some()
             && !list.inverted
             && !list.pinned()
-            && list.content_len() < old_len
+            && list.content_len() + borders.0 < old_len
             && !list.user_owns_scroll()
         {
             let clamped = list.offset.min(list.end_offset());
@@ -772,9 +799,6 @@ impl<M: TextEngine> Core<M> {
             self.note_cell_starts(cells);
         }
         let list = self.nodes[key as usize].list.as_ref().expect("list");
-        // In its parent's viewport, the cells start inside the list's
-        // border and padding.
-        let inset = outer.map_or((0.0, 0.0), |o| o.inset);
         let unbound: Vec<Key> = list
             .slots
             .iter()
@@ -796,9 +820,9 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let (start, size) = if horizontal {
-                (frame.origin.x.0 - inset.0, frame.size.width.0)
+                (frame.origin.x.0 - cells_inset.0, frame.size.width.0)
             } else {
-                (frame.origin.y.0 - inset.0, frame.size.height.0)
+                (frame.origin.y.0 - cells_inset.0, frame.size.height.0)
             };
             if start + size <= window_start || start >= window_end {
                 if changed
@@ -840,13 +864,9 @@ impl<M: TextEngine> Core<M> {
                      mut main_at: f32,
                      (x, width): (f32, f32)| {
             let list = this.nodes[key as usize].list.as_ref().expect("list");
-            let mut x = x;
-            if outer.is_some() {
-                main_at += inset.0;
-                x += inset.1;
-            }
+            main_at += cells_inset.0;
             let cell_cross = if horizontal { size.height } else { size.width };
-            x = list.align_cross(x, width, cell_cross);
+            let x = cells_inset.1 + list.align_cross(x, width, cell_cross);
             let frame = if horizontal {
                 rect(main_at, x, size.width, cell_cross)
             } else {
@@ -975,6 +995,13 @@ impl<M: TextEngine> Core<M> {
             self.sync_spacer(key, false);
             return;
         }
+        // What the platforms scroll in the list's whole frame.
+        let content_len = content_len + borders.0;
+        let content = if horizontal {
+            size_pt(content_len, cross + borders.1)
+        } else {
+            size_pt(cross + borders.1, content_len)
+        };
         // Platforms clamp the offset to the content: grow the content
         // before scrolling, scroll before shrinking it.
         let list = self.nodes[key as usize].list.as_mut().expect("list");
