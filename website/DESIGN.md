@@ -197,7 +197,42 @@ the same glass, light and proportions. They never stand in for the logo:
   on one side, to read as eyes, and no more, or they stare. Both look the
   same way.
 
+## The crystal tube
+
+Where the mark's design comes from, and the source for new illustrations,
+progress and decoration. The arch is a crystal tube. The glass arc that closes
+the home page is the same tube as a spirit level, and the green is the liquid
+inside it. Open `design/crystal-tube.html` in a browser to see the liquids
+move; it is a study of the direction, not finished artwork.
+
+- **What moves is liquid; what is at rest is glass.** New ideas start from how
+  a liquid flows, settles, fills or finds its level. A change of shape is
+  glass hardening: the colour calms down until one smooth, clear piece is
+  left, never cut facets or a pattern.
+- **One tube, many liquids.** Colour carries a character, not decoration:
+
+  | Liquid | Behaves like | Suits |
+  |---|---|---|
+  | Green | a spirit level, coming back to balance | the brand, stability, alignment |
+  | Honey | thick and slow, filling up | loading, downloads, what builds up |
+  | Red | a thermometer, rising and falling | load, limits, reminders |
+  | Blue | a laboratory line, running through the tube | transfer, sync, messages |
+  | Several, in segments | parts of one arc, as in the memory arcs | shares, make-up, comparison |
+
+- Liquids are clear and bright, lit from the upper left like the mark. Red is
+  a fresh, light red in a narrow bore, never deep or spreading.
+- One idea to a picture. The tube stays simple and round, without lines,
+  scales or marks drawn across it. No vessels that look like laboratory ware,
+  no animals, and no extra light cast under the logo.
+- It is for the brand and for key moments. Everyday controls stay flat (see
+  [Controls](#controls)), and alerts keep the status colours.
+
 ## Controls
+
+Controls are simple. Buttons have one edge and one light; switches, checkboxes,
+radios and toggles are flat; a selected row or a toggle that is on is plain
+grey. Fields keep their border on hover, and pressing never shrinks a control.
+Layered glass is for the large calls to action only.
 
 Every control is a component of `src/components/ui/`, after shadcn/ui:
 `Button` (variants `default` — the citrus primary —, `secondary` — raised —,
