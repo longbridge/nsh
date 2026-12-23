@@ -2919,8 +2919,11 @@ fn build(
                 i = j;
                 continue;
             }
+            // GSK drops empty glyphs (tabs), their advance too: it goes to the
+            // glyph before them.
+            let drawn = glyphs.iter().filter(|g| g.id != GLYPH_EMPTY).count();
             let mut string = pango::GlyphString::new();
-            string.set_size(glyphs.len() as i32);
+            string.set_size(drawn as i32);
             let mut width = 0;
             // Glyphs start on whole device pixels (rounding the pen, so the
             // run keeps its laid out width): GSK rasterizes a glyph once
@@ -2928,28 +2931,44 @@ fn build(
             // the first frame's glyph work several times what it needs.
             let origin = (x / px).round() * px;
             let mut pen = x - origin;
-            let mut snapped = 0.0f32;
-            for (info, g) in string.glyph_info_mut().iter_mut().zip(glyphs) {
+            // Where the glyph being placed starts, and the first one drawn.
+            let (mut start, mut first) = (0.0f32, 0.0f32);
+            let mut infos = string.glyph_info_mut().iter_mut();
+            let mut glyphs_left = glyphs.iter().peekable();
+            while let Some(g) = glyphs_left.next() {
+                width += g.width;
+                pen += from_pango(g.width);
+                if g.id == GLYPH_EMPTY {
+                    // Before the first glyph: that one starts after it.
+                    start = (pen / px).round() * px;
+                    first = start;
+                    continue;
+                }
+                while let Some(empty) = glyphs_left.next_if(|g| g.id == GLYPH_EMPTY) {
+                    width += empty.width;
+                    pen += from_pango(empty.width);
+                }
+                let Some(info) = infos.next() else { break };
                 info.set_glyph(g.id);
                 let geometry = info.geometry_mut();
-                pen += from_pango(g.width);
                 let next = (pen / px).round() * px;
-                geometry.set_width(pango::units_from_double(f64::from(next - snapped)));
-                snapped = next;
+                geometry.set_width(pango::units_from_double(f64::from(next - start)));
+                start = next;
                 geometry.set_x_offset(g.x_offset);
                 geometry.set_y_offset(g.y_offset);
                 // SAFETY: `as_ptr` points at the `PangoGlyphInfo` this
                 // exclusively borrowed `GlyphInfo` wraps.
                 unsafe { (*info.as_ptr()).attr.is_cluster_start = g.attr };
-                width += g.width;
             }
             let width = from_pango(width);
-            if let Some(node) = gsk::TextNode::new(
-                &font,
-                &string,
-                &crate::decor::rgba(style.color),
-                &graphene::Point::new(origin, baseline),
-            ) {
+            if drawn > 0
+                && let Some(node) = gsk::TextNode::new(
+                    &font,
+                    &string,
+                    &crate::decor::rgba(style.color),
+                    &graphene::Point::new(origin + first, baseline),
+                )
+            {
                 snapshot.append_node(node);
             }
             if !style.decoration.is_none() {
@@ -5615,6 +5634,101 @@ mod tests {
         let (_, rects) = boxes(Some(w * 0.7));
         assert!(rects.len() >= 2, "{rects:?}");
         assert!(rects[1].1 > rects[0].1);
+    }
+
+    /// The text after a tab is drawn at the tab's stop, every 8 spaces, on
+    /// each line and whichever way the text is aligned.
+    #[test]
+    fn text_is_drawn_at_its_tab_stops() {
+        /// Where the glyphs of the text nodes under `node` start.
+        fn starts(node: &gsk::RenderNode, out: &mut Vec<f32>) {
+            if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+                (0..c.n_children()).for_each(|i| starts(&c.child(i), out));
+            } else if let Some(t) = node.downcast_ref::<gsk::TextNode>() {
+                let mut x = t.offset().x();
+                for g in t.glyphs() {
+                    out.push(x);
+                    x += from_pango(g.geometry().width());
+                }
+            }
+        }
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            let style = ResolvedTextStyle::default();
+            let draw = |source: &str, align: TextAlign, width: f32| {
+                let mut t = text(&[(source, style)]);
+                t.align = align;
+                let prepared = engine.prepare(&t);
+                engine.measure(&prepared, Some(Points(width)));
+                let size = Size::new(Points(width), Points(100.0));
+                let layout = engine.layout(&prepared, size);
+                let l = layout.downcast::<LinuxLayout>().unwrap();
+                let content =
+                    Bounds::new(nsh_core::geometry::point(Points(0.0), Points(0.0)), size);
+                let mut drawn = Vec::new();
+                starts(&build(&t, l, content).unwrap(), &mut drawn);
+                // Where the caret stands before each letter: the glyphs are
+                // drawn there.
+                let mut laid_out = Vec::new();
+                for run in &l.runs {
+                    let mut x = run.x;
+                    for g in &run.glyphs {
+                        if g.id != GLYPH_EMPTY {
+                            laid_out.push(x);
+                        }
+                        x += from_pango(g.width);
+                    }
+                }
+                assert_eq!(drawn.len(), laid_out.len(), "{source:?}");
+                for (a, b) in drawn.iter().zip(&laid_out) {
+                    assert!(
+                        (a - b).abs() <= 0.51,
+                        "{source:?} {align:?}: drawn at {drawn:?}, laid out at {laid_out:?}"
+                    );
+                }
+                // The caret, a click and the highlight of each tab agree.
+                let mut clusters = Vec::new();
+                for line in &l.lines {
+                    l.line_clusters(line, &mut clusters);
+                    LinuxLayout::set_ends(line, &mut clusters);
+                    let tab = u16::from(b'\t');
+                    let units: Vec<u16> = source.encode_utf16().collect();
+                    // (One a line breaks after has no width, as a space.)
+                    for c in clusters
+                        .iter()
+                        .filter(|c| units[c.start as usize] == tab && c.end < line.info.end)
+                    {
+                        assert!(c.x1 > c.x0, "{source:?}: a tab without a width");
+                        let y = line.info.y.0 + 2.0;
+                        let near_left = l.hit_test(c.x0 + (c.x1 - c.x0) * 0.2, y);
+                        assert_eq!(near_left.offset, c.left_offset(), "{source:?}");
+                        let mut rects = Vec::new();
+                        l.range_rects(c.start..c.end, &mut rects);
+                        assert_eq!(rects.len(), 1, "{source:?}");
+                        let (x, w) = (rects[0].origin.x.0, rects[0].size.width.0);
+                        assert!((x - c.x0).abs() < 0.01 && (x + w - c.x1).abs() < 0.01);
+                    }
+                }
+                drawn
+            };
+            let space = engine
+                .measure(&engine.prepare(&text(&[("a a", style)])), None)
+                .width
+                - engine
+                    .measure(&engine.prepare(&text(&[("aa", style)])), None)
+                    .width;
+            let xs = draw("a\tb\tcc\td", TextAlign::Left, 400.0);
+            for (n, x) in [xs[1], xs[2], xs[4]].into_iter().enumerate() {
+                let stop = (n + 1) as f32 * 8.0 * space.0;
+                assert!((x - stop).abs() < 8.0, "{x} is not at {stop}");
+            }
+            draw("\ta\t\tb", TextAlign::Left, 400.0);
+            draw("aa\tbb cc\tdd ee\tff", TextAlign::Left, 70.0);
+            draw("א\tב\tגג", TextAlign::Auto, 200.0);
+            for align in [TextAlign::Center, TextAlign::Right] {
+                draw("a\tb\tcc\td", align, 200.0);
+            }
+        });
     }
 
     #[test]
