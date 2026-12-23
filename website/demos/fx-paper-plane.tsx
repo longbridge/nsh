@@ -18,14 +18,17 @@ const DESK = "#dfe2dc";
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2b2d2c]";
 const SERIF = "Georgia, 'Times New Roman', serif";
 
-const PEOPLE = [
+type Person = { name: string; initials: string; place: string; day: string };
+type Stationery = { name: string; paper: string; lining: string };
+
+const PEOPLE: Person[] = [
   { name: "June", initials: "J", place: "Lisbon", day: "Thursday" },
   { name: "Anselm", initials: "A", place: "Tromsø", day: "Monday" },
   { name: "Grandma Ode", initials: "GO", place: "Ghent", day: "Wednesday" },
   { name: "Ravi", initials: "R", place: "Pune", day: "Friday" },
 ];
 /** The paper, and the color inside the fold. */
-const PAPERS = [
+const PAPERS: Stationery[] = [
   { name: "Cream with blue", paper: "#fbf7ec", lining: "#4c6a8f" },
   { name: "White with clay", paper: "#fbfaf7", lining: "#bd6b4e" },
   { name: "Shell with green", paper: "#f8efe8", lining: "#4f7765" },
@@ -332,14 +335,16 @@ function Greeting(props: { name: string }) {
   return <Text style={{ ...TEXT, height: 58, paddingTop: 32, paddingLeft: 32, paddingRight: 32, numberOfLines: 1 }}>{`Dear ${props.name},`}</Text>;
 }
 
-function Desk() {
+/** The desk: a letter to one of `people`, on one of `papers`. */
+function Desk(props: { people: Person[]; papers: Stationery[]; draft: string }) {
+  const { people, papers } = props;
   const sheet = () => {
     const width = Math.max(240, Math.min(430, windowSize().width - 32, (windowSize().height - 232) / 1.414));
     return { width, height: width * 1.414 };
   };
   const person = signal(0);
   const stationery = signal(0);
-  const text = signal(FIRST);
+  const text = signal(props.draft);
   /** The letter lies on the desk, is in the air, or has left. */
   const stage = signal<"desk" | "air" | "away">("desk");
   const flight = signal<{ to: number; origin: [number, number]; goal: [number, number] } | undefined>(undefined);
@@ -403,7 +408,7 @@ function Desk() {
     stage.set("desk");
   };
 
-  const chosen = () => PAPERS[stationery()];
+  const chosen = () => papers[stationery()];
   /** The direction to the person, from straight up. */
   const aim = () => {
     const at = flight();
@@ -414,7 +419,7 @@ function Desk() {
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: DESK }}>
       <View role="radiogroup" accessibilityLabel="Who the letter is for" style={{ flexDirection: "row", gap: 6, height: 92 }}>
-        <Each of={PEOPLE}>
+        <Each of={people}>
           {(who, index) => (
             <Button
               role="radio"
@@ -461,12 +466,12 @@ function Desk() {
             boxShadow: "0 1px 2px rgba(50,56,50,0.10), 3px 10px 22px rgba(50,56,50,0.13)",
           }}
         >
-          <Greeting name={PEOPLE[person()].name} />
+          <Greeting name={people[person()].name} />
           <Input
             multiline
             testID="letter"
             readonly={stage() !== "desk"}
-            accessibilityLabel={`Your letter to ${PEOPLE[person()].name}`}
+            accessibilityLabel={`Your letter to ${people[person()].name}`}
             placeholder="What happened since the last one?"
             maxLength={460}
             value={text()}
@@ -482,7 +487,7 @@ function Desk() {
       <View style={{ width: sheet().width, height: 44, marginTop: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
         <If when={stage() === "desk"}>
           <View role="radiogroup" accessibilityLabel="Paper" style={{ flexDirection: "row", gap: 2, marginLeft: -6 }}>
-            <Each of={PAPERS}>
+            <Each of={papers}>
               {(sort, index) => (
                 <Button role="radio" aria-checked={stationery() === index()} accessibilityLabel={sort().name} onPress={() => stationery.set(index())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ width: 44, height: 44, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
                   <View style={{ width: 32, height: 32, borderRadius: 9, borderWidth: 2, borderColor: stationery() === index() ? INK : "transparent", alignItems: "center", justifyContent: "center" }}>
@@ -528,7 +533,7 @@ function Desk() {
         style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, pointerEvents: "none" }}
       >
         <View style={{ position: "absolute", left: 0, top: 0, width: sheet().width, height: sheet().height, overflow: "hidden" }}>
-          <Greeting name={PEOPLE[person()].name} />
+          <Greeting name={people[person()].name} />
           <Text style={{ ...TEXT, paddingTop: 12, paddingLeft: 32, paddingRight: 32 }}>{text()}</Text>
         </View>
       </ShaderEffect>
@@ -538,7 +543,7 @@ function Desk() {
 
 function App() {
   setColorScheme("light");
-  return <Desk />;
+  return <Desk people={PEOPLE} papers={PAPERS} draft={FIRST} />;
 }
 
 mount(App);

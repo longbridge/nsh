@@ -28,10 +28,10 @@ type Side = "both" | "old" | "new";
 type Word = { text: string; paragraph: number; change: number; side: Side; space: boolean; first: boolean };
 
 /** The letter word by word, each knowing whether a space goes before it. */
-const WORDS: Word[] = (() => {
+function parse(letter: string[]): Word[] {
   const words: Word[] = [];
   let change = -1;
-  LETTER.forEach((text, paragraph) => {
+  letter.forEach((text, paragraph) => {
     const add = (part: string, side: Side, gap: boolean) => {
       const at = side === "both" ? -1 : change;
       let first = true;
@@ -62,13 +62,7 @@ const WORDS: Word[] = (() => {
     }
   });
   return words;
-})();
-const COUNT = NOTES.length;
-const ALL = Array.from({ length: COUNT }, (_, i) => i);
-const sideOf = (change: number, side: Side) => WORDS.filter((w) => w.change === change && w.side === side).map((w) => w.text).join(" ");
-
-/** New words set after the old ones they replace. */
-const follows = (word: Word) => word.side === "new" && word.first && sideOf(word.change, "old") !== "";
+}
 
 type Verdict = "taken" | "left";
 type Verdicts = Readonly<Record<number, Verdict>>;
@@ -83,7 +77,16 @@ const ANSWERS = 160;
 
 type Place = { x: number; line: number; width: number };
 
-function Review() {
+/** A letter with proposed changes, settled by strokes; `notes` says why, one for each change. */
+function Review(props: { letter: string[]; notes: string[] }) {
+  const { notes } = props;
+  const words = parse(props.letter);
+  const total = notes.length;
+  const all = Array.from({ length: total }, (_, i) => i);
+  const sideOf = (change: number, side: Side) => words.filter((w) => w.change === change && w.side === side).map((w) => w.text).join(" ");
+  /** New words set after the old ones they replace. */
+  const follows = (word: Word) => word.side === "new" && word.first && sideOf(word.change, "old") !== "";
+
   const c = () => (colorScheme() === "dark" ? DARK : LIGHT);
   const wide = () => windowSize().width >= 720;
   const size = () => (wide() ? 17 : 16);
@@ -103,7 +106,7 @@ function Review() {
   const finished = signal(false);
   const ruler = signal<CanvasRenderingContext2D | undefined>(undefined);
 
-  const open = () => ALL.filter((i) => !verdicts()[i]);
+  const open = () => all.filter((i) => !verdicts()[i]);
   /** How a change shows: settled, about to be, or still open. */
   const leaning = (change: number): Verdict | undefined => {
     const s = stroke();
@@ -116,7 +119,7 @@ function Review() {
     const cx = ruler();
     if (!cx) return undefined;
     cx.font = `${size()}px ${FONT}`;
-    return { words: WORDS.map((w) => cx.measureText(w.text).width), space: cx.measureText(" ").width };
+    return { words: words.map((w) => cx.measureText(w.text).width), space: cx.measureText(" ").width };
   };
   /** Breaks the words that count into lines. */
   const wrap = (counts: (word: Word) => boolean) => {
@@ -126,7 +129,7 @@ function Review() {
     let line = -1;
     let x = 0;
     let paragraph = -1;
-    WORDS.forEach((word, i) => {
+    words.forEach((word, i) => {
       if (word.paragraph !== paragraph) {
         paragraph = word.paragraph;
         line++;
@@ -135,7 +138,7 @@ function Review() {
       if (counts(word)) {
         const gap = x > 0 && (word.space || follows(word)) ? measured.space : 0;
         // A comma goes along with the word before it.
-        const next = WORDS[i + 1];
+        const next = words[i + 1];
         const tail = next && !next.space && !follows(next) && next.paragraph === paragraph ? measured.words[i + 1] : 0;
         if (gap > 0 && x + gap + measured.words[i] + tail > width()) {
           line++;
@@ -158,11 +161,11 @@ function Review() {
     if (!at) return [];
     let line = -1;
     let x = 0;
-    return WORDS.map((word, i) => {
+    return words.map((word, i) => {
       const fresh = at.lines[i] > line;
       // Words that are gone take no line, and a full stop left alone goes up
       // to the word it belongs to.
-      const stays = !shown(word) || (x > 0 && !word.space && !follows(word) && word.paragraph === WORDS[i - 1]?.paragraph);
+      const stays = !shown(word) || (x > 0 && !word.space && !follows(word) && word.paragraph === words[i - 1]?.paragraph);
       if (fresh && !stays) {
         line = at.lines[i];
         x = 0;
@@ -176,8 +179,8 @@ function Review() {
   const placed = signal<Place[]>([]);
   const replace = () => placed.set(places());
   const paragraphGap = () => (wide() ? 14 : 10);
-  const top = (i: number) => (placed()[i]?.line ?? 0) * leading() + WORDS[i].paragraph * paragraphGap();
-  const height = () => top(WORDS.length - 1) + leading();
+  const top = (i: number) => (placed()[i]?.line ?? 0) * leading() + words[i].paragraph * paragraphGap();
+  const height = () => top(words.length - 1) + leading();
 
   const put = (next: Verdicts) => {
     verdicts.set(next);
@@ -189,7 +192,7 @@ function Review() {
     if (fresh.length === 0) return;
     past.set([...past(), verdicts()]);
     put({ ...verdicts(), ...Object.fromEntries(fresh.map((i) => [i, verdict])) });
-    const next = ALL.find((i) => i > Math.max(...fresh) && !verdicts()[i]) ?? open()[0];
+    const next = all.find((i) => i > Math.max(...fresh) && !verdicts()[i]) ?? open()[0];
     if (next !== undefined) current.set(next);
   };
   const undo = () => {
@@ -202,7 +205,7 @@ function Review() {
     }
     const last = past()[past().length - 1];
     if (!last) return;
-    const back = ALL.find((i) => verdicts()[i] && !last[i]);
+    const back = all.find((i) => verdicts()[i] && !last[i]);
     past.set(past().slice(0, -1));
     put(last);
     if (back !== undefined) current.set(back);
@@ -212,7 +215,7 @@ function Review() {
   const lineAt = (y: number) => {
     let best = 0;
     let least = Infinity;
-    WORDS.forEach((_, i) => {
+    words.forEach((_, i) => {
       const far = Math.abs(top(i) + leading() / 2 - y);
       if (far < least) {
         least = far;
@@ -225,12 +228,12 @@ function Review() {
   const reading = (x: number, y: number) => lineAt(y) * LONG + x;
   /** Where a change begins and ends in reading order, as it stands. */
   const span = (change: number): [number, number] | undefined => {
-    const mine = WORDS.flatMap((w, i) => (w.change === change && shown(w) ? [placed()[i]] : []));
+    const mine = words.flatMap((w, i) => (w.change === change && shown(w) ? [placed()[i]] : []));
     if (mine.length === 0) return undefined;
     const last = mine[mine.length - 1];
     return [mine[0].line * LONG + mine[0].x, last.line * LONG + last.x + last.width];
   };
-  const changeAt = (at: number) => ALL.find((i) => {
+  const changeAt = (at: number) => all.find((i) => {
     const s = span(i);
     return s !== undefined && at >= s[0] - 8 && at <= s[1] + 8;
   });
@@ -313,7 +316,7 @@ function Review() {
   const answers = () => {
     const a = asking();
     if (!a) return undefined;
-    const lines = WORDS.flatMap((w, i) => (w.change === a.change && shown(w) ? [top(i)] : []));
+    const lines = words.flatMap((w, i) => (w.change === a.change && shown(w) ? [top(i)] : []));
     return { x: Math.max(0, Math.min(width() - ANSWERS, a.x - ANSWERS / 2)), y: Math.max(...lines) + leading() + 2 };
   };
   const answer = (verdict: Verdict) => {
@@ -333,7 +336,7 @@ function Review() {
   };
 
   const count = (n: number) => (n === 1 ? "1 change" : `${n} changes`);
-  const length = (taken: ReadonlySet<number>) => WORDS.filter((w) => /\w/.test(w.text) && (w.change < 0 || (taken.has(w.change) ? w.side === "new" : verdicts()[w.change] ? shown(w) : w.side === "old"))).length;
+  const length = (taken: ReadonlySet<number>) => words.filter((w) => /\w/.test(w.text) && (w.change < 0 || (taken.has(w.change) ? w.side === "new" : verdicts()[w.change] ? shown(w) : w.side === "old"))).length;
   const status = () => {
     const s = stroke();
     if (s?.changes.length) return `${s.verdict === "taken" ? "Take" : "Leave out"} ${count(s.changes.length)}`;
@@ -341,9 +344,9 @@ function Review() {
     if (looking) return `Takes ${count(looking.size)}: ${length(new Set())} words become ${length(looking)}. Press one to leave it open.`;
     if (finished()) return "Finished";
     const left = open();
-    const taken = ALL.filter((i) => verdicts()[i] === "taken").length;
-    if (left.length === 0) return `${taken} taken, ${COUNT - taken} left out`;
-    if (typing() && !verdicts()[current()]) return `${NOTES[current()]}. ${count(left.length)} open`;
+    const taken = all.filter((i) => verdicts()[i] === "taken").length;
+    if (left.length === 0) return `${taken} taken, ${total - taken} left out`;
+    if (typing() && !verdicts()[current()]) return `${notes[current()]}. ${count(left.length)} open`;
     return `${left.length} open. Stroke right to take, left to leave out`;
   };
   /** For screen readers: the change the keys are on. */
@@ -352,7 +355,7 @@ function Review() {
     if (open().length === 0) return status();
     const before = sideOf(i, "old");
     const after = sideOf(i, "new");
-    return `Change ${i + 1} of ${COUNT}: ${before ? (after ? `${before} becomes ${after}` : `${before} goes`) : `${after} is added`}. ${NOTES[i]}.`;
+    return `Change ${i + 1} of ${total}: ${before ? (after ? `${before} becomes ${after}` : `${before} goes`) : `${after} is added`}. ${notes[i]}.`;
   };
 
   const main = () => {
@@ -368,7 +371,7 @@ function Review() {
       replace();
     }
   };
-  const mainLabel = () => (preview() ? `Take ${preview()!.size}` : open().length === COUNT ? "Take all" : open().length ? "Take the rest" : "Finish");
+  const mainLabel = () => (preview() ? `Take ${preview()!.size}` : open().length === total ? "Take all" : open().length ? "Take the rest" : "Finish");
 
   let letter: ViewRef | undefined;
   let drawn = 0;
@@ -427,10 +430,10 @@ function Review() {
             class="outline-none"
             style={{ width: width(), height: height(), cursor: finished() ? "default" : "text", userSelect: "none" }}
           >
-            {WORDS.map((word, i) => {
+            {words.map((word, i) => {
               const at = () => placed()[i];
               const joined = () => {
-                const next = WORDS[i + 1];
+                const next = words[i + 1];
                 return next !== undefined && next.change === word.change && next.side === word.side && placed()[i + 1]?.line === at()?.line;
               };
               /** How far a line under or through it runs. */
@@ -504,4 +507,4 @@ function Review() {
   );
 }
 
-mount(() => <Review />);
+mount(() => <Review letter={LETTER} notes={NOTES} />);

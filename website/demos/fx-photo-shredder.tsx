@@ -31,7 +31,6 @@ const PAPERS: Paper[] = [
   { id: "router", name: "Router guarantee", note: "Ran out in 2017", size: "96 KB", from: "Plainwire", body: "This guarantee covers faults in material and make for two years from the day of purchase. Keep it together with the receipt. It does not cover damage by water or lightning.", rows: [["Model", "PW 20"], ["Serial", "0417 3385"], ["Bought", "6 June 2015"], ["Ends", "6 June 2017"]] },
   { id: "card", name: "Library card form", note: "Moved away in 2018", size: "52 KB", from: "Quayside Public Library", body: "Please fill in this form and hand it in at the desk with something that shows your address. Your card will be ready in a week. Books can be kept for four weeks.", rows: [["Name", "I. Varga"], ["Address", "Quay 14"], ["Card", "20 771"], ["Issued", "2 June 2014"]] },
 ];
-const paper = (id: string) => PAPERS.find((p) => p.id === id)!;
 
 const LIGHT = { page: "#eceff2", card: "#ffffff", ink: "#20262d", soft: "#5f6872", line: "#e6e9ed", hover: "#f4f6f8", chosen: "#eaf0f6", quiet: "#eef1f4", strong: "#20262d", onStrong: "#ffffff", mark: "#2f5f8a", danger: "#a8362a", bar: "#30373f", lip: "#59636e" };
 const DARK: typeof LIGHT = { page: "#14171a", card: "#1e2226", ink: "#e9ecef", soft: "#9aa3ad", line: "#2d3238", hover: "#24292e", chosen: "#27313b", quiet: "#2b3137", strong: "#e9ecef", onStrong: "#1a1e22", mark: "#8fbce4", danger: "#c4493b", bar: "#050607", lip: "#48515a" };
@@ -161,7 +160,10 @@ function Page(props: { paper: Paper; k: number }) {
 const files = (n: number) => (n === 1 ? "1 file" : `${n} files`);
 const rgb = (hex: string): [number, number, number] => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
 
-function Papers() {
+/** The list, the page and the slot it goes through. */
+function Papers(props: { papers: Paper[] }) {
+  const { papers } = props;
+  const paper = (id: string) => papers.find((p) => p.id === id)!;
   const c = () => (colorScheme() === "dark" ? DARK : LIGHT);
   const wide = () => windowSize().width >= 860;
   const k = () => (wide() ? 1 : 0.66);
@@ -169,10 +171,10 @@ function Papers() {
   const listWidth = () => (wide() ? 420 : Math.min(420, windowSize().width - 24));
 
   /** The papers still there, the ones ticked, and the ones that can be put back. */
-  const kept = signal(PAPERS.map((p) => p.id));
+  const kept = signal(papers.map((p) => p.id));
   const ticked = signal<string[]>([]);
   const shredded = signal<string[] | undefined>(undefined);
-  const shown = signal<string | undefined>(PAPERS[0].id);
+  const shown = signal<string | undefined>(papers[0].id);
   const stage = signal<"rest" | "ask" | "feeding" | "through">("rest");
   const refused = signal<string | undefined>(undefined);
 
@@ -254,7 +256,7 @@ function Papers() {
     stage.set("rest");
     limit.set(END);
     veil.set(1);
-    kept.set(PAPERS.map((p) => p.id).filter((id) => kept().includes(id) || ids.includes(id)));
+    kept.set(papers.map((p) => p.id).filter((id) => kept().includes(id) || ids.includes(id)));
     ticked.set([...ticked(), ...wereTicked]);
     shredded.set(undefined);
     if (reduceMotion()) {
@@ -336,12 +338,12 @@ function Papers() {
           <View style={{ height: wide() ? 58 : 48, justifyContent: "center", paddingLeft: 20, paddingRight: 20 }}>
             <Text role="header" style={{ fontSize: 16, lineHeight: 22, fontWeight: 600, color: c().ink }}>Papers past their time</Text>
           </View>
-          <View style={{ height: row() * PAPERS.length, overflow: "hidden" }}>
-            {PAPERS.map((p) => {
+          <View style={{ height: row() * papers.length, overflow: "hidden" }}>
+            {papers.map((p) => {
               const here = () => kept().includes(p.id);
               const on = () => ticked().includes(p.id);
               /** How many papers are above it. */
-              const place = () => PAPERS.slice(0, PAPERS.indexOf(p)).filter((other) => kept().includes(other.id)).length;
+              const place = () => papers.slice(0, papers.indexOf(p)).filter((other) => kept().includes(other.id)).length;
               return (
                 <View style={{ position: "absolute", left: 0, right: 0, top: 0, height: row(), translate: [0, row() * place()], opacity: here() ? 1 : 0, pointerEvents: here() ? "auto" : "none", transitionProperty: "opacity, translate", transitionDuration: reduceMotion() ? 0 : 220, transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)" }}>
                   <If when={here()}>
@@ -408,7 +410,7 @@ function Papers() {
             importantForAccessibility="no-hide-descendants"
             style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, pointerEvents: "none" }}
           >
-            <Page paper={paper(shown() ?? PAPERS[0].id)} k={k()} />
+            <Page paper={paper(shown() ?? papers[0].id)} k={k()} />
           </ShaderEffect>
           {/* What the hand holds: the part of the page above the slot. */}
           <If when={shown() !== undefined && stage() !== "through"}>
@@ -431,4 +433,4 @@ function Papers() {
   );
 }
 
-mount(() => <Papers />);
+mount(() => <Papers papers={PAPERS} />);

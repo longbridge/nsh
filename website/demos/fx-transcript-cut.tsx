@@ -3,15 +3,9 @@
 import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
-// The transcript is the timeline. Draw across some words and let go: they are
-// struck out, their stretch of the sound folds away and the two sides close
-// up. A press on the fold, or on the struck words, brings them back. The
-// sound itself is simulated here: every word has a time, nothing is played.
-//
-// The bars are views with a transition on their place, so a new cut midway
-// starts from where they are. The words keep their places in the text.
+type Turn = { who: string; text: string };
 
-const TURNS: { who: string; text: string }[] = [
+const TURNS: Turn[] = [
   { who: "Ines", text: "So, um, how long have you been baking for the whole street?" },
   { who: "Jonah", text: "Well, um, it started with one loaf too many. I gave it to the neighbour, and, uh, she told everyone. Sorry, can you hear the fridge? I can move. By Friday there were nine people at the door." },
   { who: "Ines", text: "And you, um, said yes to all of them?" },
@@ -21,11 +15,11 @@ const TURNS: { who: string; text: string }[] = [
 type Word = { text: string; turn: number; sentence: number; filler: boolean; start: number; end: number };
 
 /** Every word with its time: longer words take longer, and a stop takes a breath. */
-const WORDS: Word[] = (() => {
+function timeline(turns: Turn[]) {
   const words: Word[] = [];
   let at = 0;
   let sentence = 0;
-  TURNS.forEach((turn, t) => {
+  turns.forEach((turn, t) => {
     for (const text of turn.text.split(" ")) {
       const filler = /^(um|uh),?$/i.test(text);
       const spoken = filler ? 0.42 : 0.13 + text.replace(/\W/g, "").length * 0.052;
@@ -35,30 +29,30 @@ const WORDS: Word[] = (() => {
       if (/[.?]$/.test(text)) sentence++;
     }
   });
-  return words;
-})();
-/** A word's stretch runs up to the next word. */
-const starts = WORDS.map((w) => w.start);
-const TOTAL = WORDS[WORDS.length - 1].end + 0.4;
-const until = (i: number) => starts[i + 1] ?? TOTAL;
-const wordAt = (time: number) => {
-  let i = starts.length - 1;
-  while (i > 0 && starts[i] > time) i--;
-  return i;
-};
-const FILLERS = WORDS.flatMap((w, i) => (w.filler ? [i] : []));
+  /** A word's stretch runs up to the next word. */
+  const starts = words.map((w) => w.start);
+  const total = words[words.length - 1].end + 0.4;
+  const until = (i: number) => starts[i + 1] ?? total;
+  const wordAt = (time: number) => {
+    let i = starts.length - 1;
+    while (i > 0 && starts[i] > time) i--;
+    return i;
+  };
+  const fillers = words.flatMap((w, i) => (w.filler ? [i] : []));
+  /** How loud it is at a time, from 0 to 1. */
+  const loudness = (time: number, n: number) => {
+    const w = words[wordAt(time)];
+    if (time > w.end) return 0.05;
+    const through = (time - w.start) / (w.end - w.start);
+    const body = Math.sin(Math.PI * Math.min(1, through * 0.9 + 0.1));
+    return Math.max(0.07, (w.filler ? 0.36 : 0.62 + 0.3 * noise(w.start)) * (0.45 + 0.55 * body) * (0.55 + 0.45 * noise(n)));
+  };
+  return { all: words, starts, total, until, wordAt, fillers, loudness };
+}
 
 const noise = (n: number) => {
   const s = Math.sin(n * 127.1 + 11.7) * 43758.5453;
   return s - Math.floor(s);
-};
-/** How loud it is at a time, from 0 to 1. */
-const loudness = (time: number, n: number) => {
-  const w = WORDS[wordAt(time)];
-  if (time > w.end) return 0.05;
-  const through = (time - w.start) / (w.end - w.start);
-  const body = Math.sin(Math.PI * Math.min(1, through * 0.9 + 0.1));
-  return Math.max(0.07, (w.filler ? 0.36 : 0.62 + 0.3 * noise(w.start)) * (0.45 + 0.55 * body) * (0.55 + 0.45 * noise(n)));
 };
 
 const LIGHT = { page: "#f6f6f3", card: "#ffffff", ink: "#22262a", soft: "#646a70", faint: "#6c7176", line: "#e8e8e4", quiet: "#f0f0ec", bar: "#596269", accent: "#c03d2c", tint: "#fbe4df", now: "#ffe9a6", strong: "#22262a", onStrong: "#ffffff" };
@@ -72,12 +66,15 @@ const clock = (time: number) => `${Math.floor(time / 60)}:${(Math.floor(time * 1
 
 type Box = { x: number; y: number; width: number; height: number };
 
-function Editor() {
+/** The transcript with its sound: a stroke over words cuts them. */
+function Editor(props: { turns: Turn[] }) {
+  const { turns } = props;
+  const { all, starts, total, until, wordAt, fillers, loudness } = timeline(turns);
   const c = () => (colorScheme() === "dark" ? DARK : LIGHT);
   const wide = () => windowSize().width >= 720;
   const width = () => Math.min(820, windowSize().width - (wide() ? 112 : 56));
   /** Points for a second of sound. */
-  const pace = () => width() / TOTAL;
+  const pace = () => width() / total;
 
   /** The words that are out. */
   const cut = signal<ReadonlySet<number>>(new Set());
@@ -100,7 +97,7 @@ function Editor() {
   const before = () => {
     const out = cut();
     let sum = 0;
-    return WORDS.map((_, i) => {
+    return all.map((_, i) => {
       const at = sum;
       if (!out.has(i)) sum += until(i) - starts[i];
       return at;
@@ -111,11 +108,11 @@ function Editor() {
     const i = wordAt(time);
     return kept()[i] + (cut().has(i) ? 0 : time - starts[i]);
   };
-  const length = () => kept()[WORDS.length - 1] + (cut().has(WORDS.length - 1) ? 0 : until(WORDS.length - 1) - starts[WORDS.length - 1]);
+  const length = () => kept()[all.length - 1] + (cut().has(all.length - 1) ? 0 : until(all.length - 1) - starts[all.length - 1]);
   const seconds = (words: Iterable<number>) => [...words].reduce((sum, i) => sum + until(i) - starts[i], 0);
 
   // The length runs to its new value along with the fold.
-  const shownLength = signal(TOTAL);
+  const shownLength = signal(total);
   let counting: ReturnType<typeof setTimeout> | undefined;
   const count = () => {
     clearTimeout(counting);
@@ -139,11 +136,11 @@ function Editor() {
   const wholeAt = (edited: number) => {
     const list = untracked(kept);
     const out = untracked(cut);
-    for (let i = 0; i < WORDS.length; i++) {
+    for (let i = 0; i < all.length; i++) {
       const long = out.has(i) ? 0 : until(i) - starts[i];
       if (long > 0 && edited < list[i] + long) return starts[i] + Math.max(0, edited - list[i]);
     }
-    return TOTAL;
+    return total;
   };
   const now = () => (untracked(playing) ? Math.min(untracked(length), base + (Date.now() - since) / 1000) : untracked(() => keptAt(position())));
   const pause = () => {
@@ -159,7 +156,7 @@ function Editor() {
     if (at >= untracked(length) - 0.01) {
       clearTimeout(ticking);
       playing.set(false);
-      position.set(TOTAL);
+      position.set(total);
       return;
     }
     const whole = wholeAt(at);
@@ -169,7 +166,7 @@ function Editor() {
   };
   const play = () => {
     if (untracked(length) < 0.1) return;
-    if (untracked(position) >= TOTAL - 0.01 || untracked(() => keptAt(position())) >= untracked(length) - 0.02) position.set(0);
+    if (untracked(position) >= total - 0.01 || untracked(() => keptAt(position())) >= untracked(length) - 0.02) position.set(0);
     base = untracked(() => keptAt(position()));
     since = Date.now();
     playing.set(true);
@@ -224,7 +221,7 @@ function Editor() {
   };
   /** Strikes the words of the stroke out, or brings them back. */
   const finish = () => {
-    const words = WORDS.map((_, i) => i).filter(inStroke);
+    const words = all.map((_, i) => i).filter(inStroke);
     stroke.set(undefined);
     if (words.length === 0) return;
     const back = restoring() || words.every((i) => cut().has(i));
@@ -238,14 +235,14 @@ function Editor() {
     let last = i;
     while (cut().has(first - 1)) first--;
     while (cut().has(last + 1)) last++;
-    return WORDS.map((_, n) => n).slice(first, last + 1);
+    return all.map((_, n) => n).slice(first, last + 1);
   };
   const restore = (i: number) => {
     const group = run(i);
     change(new Set([...cut()].filter((n) => !group.includes(n))));
   };
   const quote = (words: number[]) => {
-    const text = words.map((i) => WORDS[i].text).join(" ").replace(/[,.]$/, "");
+    const text = words.map((i) => all[i].text).join(" ").replace(/[,.]$/, "");
     return text.length > 40 ? `${text.slice(0, 38).trimEnd()}…` : text;
   };
 
@@ -257,7 +254,7 @@ function Editor() {
   const hit = (x: number, y: number) => {
     let best = 0;
     let least = Infinity;
-    WORDS.forEach((word, i) => {
+    all.forEach((word, i) => {
       const box = wordBoxes[i];
       const turn = turnAt[word.turn];
       const text = textAt[word.turn];
@@ -305,14 +302,14 @@ function Editor() {
     pressed = Date.now();
     pressedWord = again ? -1 : from;
     const looking = review();
-    if (looking && WORDS[from].filler) {
+    if (looking && all[from].filler) {
       const next = new Set(looking);
       if (!next.delete(from)) next.add(from);
       review.set(next);
     } else if (cut().has(from)) restore(from);
     else if (again) {
       // A second press takes the whole sentence.
-      const whole = WORDS.flatMap((w, i) => (w.sentence === WORDS[from].sentence ? [i] : []));
+      const whole = all.flatMap((w, i) => (w.sentence === all[from].sentence ? [i] : []));
       change(new Set([...cut(), ...whole]));
     } else {
       cursor.set(from);
@@ -322,16 +319,16 @@ function Editor() {
 
   const keys = (e: KeyEvent) => {
     const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key as "ArrowRight"];
-    const last = WORDS.length - 1;
+    const last = all.length - 1;
     if (e.modifiers.platform || e.modifiers.control) return;
     typing.set(true);
     if (step || e.key === "ArrowDown" || e.key === "ArrowUp") {
       const at = stroke()?.[1] ?? cursor();
-      const mine = WORDS[at].sentence;
+      const mine = all[at].sentence;
       let to = at + (step ?? 0);
       // Up and down go by the sentence.
-      if (e.key === "ArrowDown") to = e.modifiers.shift ? WORDS.findLastIndex((w) => w.sentence === (WORDS[at + 1]?.sentence ?? mine)) : WORDS.findIndex((w) => w.sentence === mine + 1);
-      if (e.key === "ArrowUp") to = WORDS.findIndex((w) => w.sentence === (WORDS[at].start === WORDS.find((w) => w.sentence === mine)!.start ? Math.max(0, mine - 1) : mine));
+      if (e.key === "ArrowDown") to = e.modifiers.shift ? all.findLastIndex((w) => w.sentence === (all[at + 1]?.sentence ?? mine)) : all.findIndex((w) => w.sentence === mine + 1);
+      if (e.key === "ArrowUp") to = all.findIndex((w) => w.sentence === (all[at].start === all.find((w) => w.sentence === mine)!.start ? Math.max(0, mine - 1) : mine));
       if (to < 0 && e.key === "ArrowDown") to = last;
       to = Math.max(0, Math.min(last, to));
       restoring.set(false);
@@ -354,23 +351,23 @@ function Editor() {
     } else if (e.key === " ") toggle();
   };
 
-  const looseFillers = () => FILLERS.filter((i) => !cut().has(i));
+  const looseFillers = () => fillers.filter((i) => !cut().has(i));
   const marked = (i: number) => inStroke(i) || (review()?.has(i) ?? false);
   const speaking = () => (playing() ? wordAt(position()) : -1);
   const status = () => {
     const looking = review();
     if (looking) return looking.size ? `${looking.size} ${looking.size === 1 ? "filler" : "fillers"}, ${seconds(looking).toFixed(1)} s. Press one to keep it.` : "None picked. Press one to pick it.";
-    const words = WORDS.map((_, i) => i).filter(inStroke);
+    const words = all.map((_, i) => i).filter(inStroke);
     if (words.length) return `${restoring() ? "Bring back" : "Cut"} ${words.length} ${words.length === 1 ? "word" : "words"}, ${seconds(words).toFixed(1)} s`;
-    if (cut().size === WORDS.length) return "Everything is cut";
-    if (cut().size) return `${(TOTAL - length()).toFixed(1)} s cut. Press a fold to bring it back.`;
+    if (cut().size === all.length) return "Everything is cut";
+    if (cut().size) return `${(total - length()).toFixed(1)} s cut. Press a fold to bring it back.`;
     return "Draw across words to cut them";
   };
 
   const bars = () => {
     const n = Math.floor(width() / 3.5);
     return Array.from({ length: n }, (_, i) => {
-      const time = ((i + 0.5) / n) * TOTAL;
+      const time = ((i + 0.5) / n) * total;
       return { time, word: wordAt(time), high: Math.round(loudness(time, i) * (WAVE - 12)) + 2 };
     });
   };
@@ -449,7 +446,7 @@ function Editor() {
             </Each>
           </View>
           {/* A fold wherever something is out. */}
-          {WORDS.map((_, i) => {
+          {all.map((_, i) => {
             const here = () => cut().has(i) && !cut().has(i - 1);
             return (
               <View style={{ position: "absolute", left: -11, top: 0, width: 22, height: WAVE + 26, translate: [kept()[i] * pace(), 0], pointerEvents: here() ? "auto" : "none", transitionProperty: "translate", transitionDuration: reduceMotion() ? 0 : FOLD, transitionTimingFunction: EASE }}>
@@ -520,7 +517,7 @@ function Editor() {
           class="outline-none"
           style={{ marginTop: wide() ? 18 : 10, paddingTop: wide() ? 18 : 10, borderTopWidth: 1, borderTopColor: c().line, gap: wide() ? 14 : 8, cursor: "text", userSelect: "none" }}
         >
-          {TURNS.map((turn, t) => (
+          {turns.map((turn, t) => (
             <View
               onLayout={(e) => {
                 turnAt[t] = [e.bounds.origin.x, e.bounds.origin.y];
@@ -534,12 +531,12 @@ function Editor() {
                 }}
                 style={{ flex: wide() ? 1 : undefined, flexDirection: "row", flexWrap: "wrap" }}
               >
-                {WORDS.map((word, i) => {
+                {all.map((word, i) => {
                   if (word.turn !== t) return null;
                   const out = () => cut().has(i);
                   /** The line runs on through the gap when the next word goes too. */
-                  const struck = (n: number) => WORDS[n]?.turn === t && (restoring() && inStroke(n) ? false : cut().has(n) || inStroke(n) || (review()?.has(n) ?? false));
-                  const tinted = (n: number) => marked(i) && marked(n) && WORDS[n]?.turn === t;
+                  const struck = (n: number) => all[n]?.turn === t && (restoring() && inStroke(n) ? false : cut().has(n) || inStroke(n) || (review()?.has(n) ?? false));
+                  const tinted = (n: number) => marked(i) && marked(n) && all[n]?.turn === t;
                   return (
                     <View
                       onLayout={(e) => {
@@ -562,4 +559,4 @@ function Editor() {
   );
 }
 
-mount(() => <Editor />);
+mount(() => <Editor turns={TURNS} />);

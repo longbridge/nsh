@@ -110,15 +110,17 @@ function find(words: string, whole: string, lines: Line[], measure: (text: strin
   return boxes;
 }
 
-function Requests() {
+/** Letters and the sheet read from them. `labels` name the fields, in the order each request has them. */
+function Requests(props: { requests: Request[]; labels: string[] }) {
+  const { requests, labels } = props;
   const c = () => (colorScheme() === "dark" ? DARK : LIGHT);
   const wide = () => windowSize().width >= 900;
   const letterWidth = () => (wide() ? 440 : windowSize().width - 24);
   const sheetWidth = () => (wide() ? 404 : windowSize().width - 24);
   const pad = () => (wide() ? 28 : 24);
 
-  const current = signal(REQUESTS[0]);
-  const progress = signal<Record<string, Progress>>(Object.fromEntries(REQUESTS.map((r) => [r.id, { state: "new", shown: 0, typed: {}, accepted: [] }])));
+  const current = signal(requests[0]);
+  const progress = signal<Record<string, Progress>>(Object.fromEntries(requests.map((r) => [r.id, { state: "new", shown: 0, typed: {}, accepted: [] }])));
   const mine = () => progress()[current().id];
   const update = (id: string, change: Partial<Progress>) => progress.set({ ...untracked(progress), [id]: { ...untracked(progress)[id], ...change } });
 
@@ -153,7 +155,7 @@ function Requests() {
   const value = (i: number) => mine().typed[i] ?? (i < mine().shown ? field(i).value : "");
   const edited = (i: number) => mine().typed[i] !== undefined && mine().typed[i] !== field(i).value;
   const open = (i: number) => mine().state === "read" && field(i).check !== undefined && !edited(i) && !mine().accepted.includes(i);
-  const left = () => LABELS.map((_, i) => i).filter(open);
+  const left = () => labels.map((_, i) => i).filter(open);
   const booked = () => mine().state === "booked";
 
   /** The boxes of a field's words, in the board's points. */
@@ -166,7 +168,7 @@ function Requests() {
     return field(i).from.map((words) => find(words, text, lines(), measure).map((box) => ({ ...box, x: box.x + pad(), y: box.y + HEAD })));
   };
   const marks = () =>
-    LABELS.flatMap((_, i) => (i < mine().shown ? boxes(i).map((parts, n) => ({ i, parts, words: field(i).from[n], twin: current().fields.slice(0, i).some((other) => other.from.includes(field(i).from[n])) })) : []));
+    labels.flatMap((_, i) => (i < mine().shown ? boxes(i).map((parts, n) => ({ i, parts, words: field(i).from[n], twin: current().fields.slice(0, i).some((other) => other.from.includes(field(i).from[n])) })) : []));
 
   const boardHeight = () => (wide() ? Math.max(letterHeight(), HEAD + ROW * 8 + FOOT) : letterHeight() + 12 + HEAD + ROW * 8 + FOOT);
   const sheetLeft = () => (wide() ? letterWidth() + 88 : 0);
@@ -192,8 +194,8 @@ function Requests() {
       shown++;
       // Leaving, or pointing at something, fills in the rest at once.
       const rest = mineNow !== turn || untracked(hovered) !== undefined || untracked(focused) !== undefined || reduceMotion();
-      const done = rest || shown > LABELS.length;
-      update(id, done ? { state: "read", shown: LABELS.length } : { shown });
+      const done = rest || shown > labels.length;
+      update(id, done ? { state: "read", shown: labels.length } : { shown });
       if (mineNow === turn) {
         tracing.set(done || current().fields[shown - 1].from.length === 0 ? undefined : shown - 1);
       }
@@ -216,7 +218,7 @@ function Requests() {
     if (next !== undefined) inputs[next]?.focus();
   };
 
-  read(REQUESTS[0].id);
+  read(requests[0].id);
 
   const summary = () => {
     const { state } = mine();
@@ -228,7 +230,7 @@ function Requests() {
     if (at !== undefined && edited(at)) return field(at).value ? `The letter gave ${field(at).value}` : "Typed in by you";
     if (at !== undefined && field(at).from.length === 0) return "The letter does not say";
     const count = left().length;
-    const empty = LABELS.filter((_, i) => !value(i)).length;
+    const empty = labels.filter((_, i) => !value(i)).length;
     return [count ? `${count} to check` : "", empty ? `${empty} not in the letter` : ""].filter(Boolean).join(", ") || "Everything is filled in";
   };
 
@@ -260,7 +262,7 @@ function Requests() {
     <Scroll style={{ flex: 1, backgroundColor: c().page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 20, paddingBottom: 20 }}>
       <View style={{ width: wide() ? sheetLeft() + sheetWidth() : letterWidth() }}>
         <View role="group" accessibilityLabel="Requests" style={{ flexDirection: "row", gap: 4, marginBottom: 12 }}>
-          {REQUESTS.map((request) => {
+          {requests.map((request) => {
             const on = () => current().id === request.id;
             return (
               <Button aria-pressed={on()} accessibilityLabel={request.sender} testID={`tab-${request.id}`} onPress={() => show(request)} class={FOCUS} hoverStyle={{ backgroundColor: on() ? c().paper : c().line }} activeStyle={{ scale: 0.97 }} style={{ height: 36, flexDirection: "row", alignItems: "center", gap: 7, paddingLeft: 13, paddingRight: 13, borderRadius: 10, backgroundColor: on() ? c().paper : "transparent" }}>
@@ -297,8 +299,7 @@ function Requests() {
               {(mark) => (
                 <If when={!mark().twin && mark().parts.length > 0}>
                   <Button
-                    testID={`words-${mark().i}`}
-                    accessibilityLabel={`${mark().words}, used for ${LABELS[mark().i]}`}
+                    accessibilityLabel={`${mark().words}, used for ${labels[mark().i]}`}
                     onMouseEnter={() => point(mark().i, true)}
                     onMouseLeave={() => point(undefined)}
                     onFocusIn={() => point(mark().i, true)}
@@ -321,7 +322,7 @@ function Requests() {
               <Text role="header" style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: c().ink }}>Booking sheet</Text>
               <Text accessibilityLiveRegion="polite" testID="summary" style={{ fontSize: 12.5, lineHeight: 17, color: c().soft, numberOfLines: 1 }}>{summary()}</Text>
             </View>
-            {LABELS.map((label, i) => (
+            {labels.map((label, i) => (
               <View
                 testID={`row-${i}`}
                 onMouseEnter={() => point(i)}
@@ -401,7 +402,7 @@ function Requests() {
               if (!wide()) return;
               cx.lineWidth = 1;
               cx.strokeStyle = c().link;
-              LABELS.forEach((_, i) => {
+              labels.forEach((_, i) => {
                 if (i >= mine().shown || edited(i) || active() === i) return;
                 boxes(i).forEach((parts) => parts.length && route(cx, parts[parts.length - 1], i, false));
               });
@@ -444,4 +445,4 @@ function Requests() {
   );
 }
 
-mount(() => <Requests />);
+mount(() => <Requests requests={REQUESTS} labels={LABELS} />);
