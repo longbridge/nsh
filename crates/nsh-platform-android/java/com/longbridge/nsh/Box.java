@@ -86,10 +86,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     @Override
     protected void onFocusChanged(boolean gainFocus, int direction, Rect previouslyFocusedRect) {
+        // Before the system hears of the loss: it finishes the composition, which would commit it.
+        if (!gainFocus) cancelCustomComposition();
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
-        if (!gainFocus) {
-            cancelCustomComposition();
-        } else if (wantsTextInput()) {
+        if (gainFocus && wantsTextInput()) {
             InputMethodManager imm = (InputMethodManager)
                     getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
@@ -101,10 +101,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
+        if (!hasWindowFocus) cancelCustomComposition();
         super.onWindowFocusChanged(hasWindowFocus);
-        if (!hasWindowFocus) {
-            cancelCustomComposition();
-        }
     }
 
     void textInputEventsChanged(boolean nowWants) {
@@ -176,7 +174,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
         @Override
         public boolean finishComposingText() {
-            cancelCustomComposition();
+            // The composed text stays, as an EditText keeps it. What cancels a composition
+            // forgets its text first, so this commits nothing then.
+            commitCustomText(customComposed);
             return true;
         }
 

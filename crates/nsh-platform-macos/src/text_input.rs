@@ -6073,11 +6073,6 @@ fn commit_marked(view: &NSTextView) {
     unsafe { view.insertText_replacementRange(&composed, range) };
 }
 
-/// `commitComposition`: the marked text stays in place as text (it is in
-/// the text JS was told of already) and the input method's session ends,
-/// so the end applies a value JS wrote during the composition. Unlike
-/// [`commit_marked`] it inserts nothing: an edit would leave that value
-/// stale.
 /// Active composition state for a focused custom view listening with
 /// `onTextInput`, stored per-surface in [`crate::keyboard::KeyboardState`].
 pub(crate) struct CustomIme {
@@ -6196,6 +6191,14 @@ pub(crate) fn custom_insert(surface: &Surface, view: &NshView, text: &str) {
     }
 }
 
+/// The input method finished `view`'s composition with its text as it is
+/// (`unmarkText`): the marked text is committed as if it were inserted.
+pub(crate) fn custom_finish(surface: &Surface, view: &NshView) {
+    if let Some(text) = custom_marked(surface, view) {
+        custom_insert(surface, view, &text);
+    }
+}
+
 /// Ends `view`'s custom composition if one is active (when AppKit already
 /// cleared its marked text), reporting its end exactly once.
 pub(crate) fn custom_end(surface: &Surface, view: &NshView) {
@@ -6225,6 +6228,22 @@ pub(crate) fn custom_cancel(surface: &Surface) {
     }
 }
 
+/// The window of `root` stopped being the key window: a composition in it
+/// is cancelled, as when its view loses the focus.
+pub(crate) fn custom_window_resigned(surface: &Surface, root: &NshView) {
+    let composing = surface
+        .keyboard
+        .custom_ime
+        .borrow()
+        .as_ref()
+        .map(|ime| ime.view.clone());
+    if let Some(view) = composing
+        && view.ns().window() == root.ns().window()
+    {
+        custom_cancel_view(surface, &view);
+    }
+}
+
 /// `view`'s mounted events changed: a listening view that loses the
 /// listener cancels its composition.
 pub(crate) fn custom_events_changed(surface: &Surface, view: &NshView) {
@@ -6233,6 +6252,11 @@ pub(crate) fn custom_events_changed(surface: &Surface, view: &NshView) {
     }
 }
 
+/// `commitComposition`: the marked text stays in place as text (it is in
+/// the text JS was told of already) and the input method's session ends,
+/// so the end applies a value JS wrote during the composition. Unlike
+/// [`commit_marked`] it inserts nothing: an edit would leave that value
+/// stale.
 pub(crate) fn commit_composition(view: &NshView) {
     let Some(input) = view.state().input.clone() else {
         return;

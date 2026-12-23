@@ -4586,10 +4586,6 @@ impl Mounter {
         if let Native::Input(input) = &mut slot.native {
             input.set_paste_listens(events.contains(EventKind::Paste));
             input.set_floating_listens(events.contains(EventKind::FloatingCursor));
-        } else if had_text_input != events.contains(EventKind::TextInput)
-            && let Some(view) = slot.native.view().downcast_ref::<NshView>()
-        {
-            view.sync_ime();
         }
         let v = slot.values;
         let handoff = slot.pan_scroll_handoff;
@@ -4720,6 +4716,9 @@ impl Mounter {
             nsh.set_events(events);
             nsh.set_pressable(events.contains(EventKind::Press), &control);
             nsh.update_focus_tap(&target);
+            if had_text_input != events.contains(EventKind::TextInput) {
+                nsh.sync_ime();
+            }
         }
         self.sync_refresh(id);
     }

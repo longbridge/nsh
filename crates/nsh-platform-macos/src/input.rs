@@ -1013,6 +1013,7 @@ pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
         return;
     }
     clear_root_pointer(surface, &view);
+    crate::text_input::custom_window_resigned(surface, &view);
 }
 
 /// AppKit resigns the owner before its overlay panel becomes key. By the

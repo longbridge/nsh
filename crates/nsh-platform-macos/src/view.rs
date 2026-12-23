@@ -946,7 +946,7 @@ define_class!(
         fn unmark(&self) {
             if let Some(surface) = self.keyboard_surface() {
                 let view = NshView(self.retain());
-                crate::text_input::custom_end(&surface, &view);
+                crate::text_input::custom_finish(&surface, &view);
             }
         }
 
