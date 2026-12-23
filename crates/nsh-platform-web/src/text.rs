@@ -1800,7 +1800,9 @@ impl WebTextEngine {
             });
         }
         if styles.is_empty() {
-            let style = ResolvedTextStyle::default();
+            // An empty text has no spans: its line is its own style's, as
+            // tall as the line that fills in.
+            let style = text.paragraph_strut_or_first();
             let font: Arc<str> = css_font(&style).into();
             let (ascent, descent) = self.metrics(&font, style.font_size.0);
             styles.push(RunStyle {
