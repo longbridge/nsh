@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // The receipt after dinner, split where it lies. Drag a line to the person who had it, or press the line and then the
 // people (or a person and then their lines); a dish given to several is divided between them. Tax and tip follow the
 // shares. What nobody took stays in black with its price, and once nothing is left the paper tears into one strip each.
@@ -163,7 +161,7 @@ function Counter(props: { cents: number; size: number }) {
   const digits = () => String(props.cents).padStart(3, "0").split("").reverse().map(Number);
   const sign = () => ({ fontSize: props.size, lineHeight: Math.round(props.size * 1.3), fontWeight: "600", color: ui.text }) as const;
   return (
-    <View style={{ flexDirection: "row-reverse" }}>
+    <View accessibilityElementsHidden style={{ flexDirection: "row-reverse" }}>
       <Each of={digits()} key={(_, i) => i}>
         {(digit, i) => (
           <View style={{ flexDirection: "row-reverse" }}>
@@ -349,7 +347,7 @@ function Line(props: { bill: Bill; slip: Slip; index: number }) {
     >
       <Button
         accessibilityLabel={`${line.name}, ${money(line.cents)}, ${who()}`}
-        accessibilityState={{ selected: picked() || theirs() }}
+        accessibilityState={{ pressed: picked() || theirs() }}
         onPress={() => (b.person() >= 0 ? b.toggle(props.index, b.person()) : b.pick.set(picked() ? null : { line: props.index }))}
         class="focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#1d1c1a]"
         style={{ height: ROW, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, borderRadius: 3, backgroundColor: picked() || theirs() ? "#dddcd4" : "transparent" }}
@@ -406,7 +404,7 @@ function Plate(props: { bill: Bill; slip: Slip; person: number; wide: boolean })
     <View ref={(ref: ViewRef) => (props.slip.plates[props.person] = ref)} style={props.wide ? {} : { flex: 1 }}>
       <Button
         accessibilityLabel={`${PEOPLE[props.person].initial}, ${money(me().total)}, ${me().lines.length} ${me().lines.length === 1 ? "line" : "lines"}`}
-        accessibilityState={{ selected: lit() }}
+        accessibilityState={{ pressed: lit() }}
         onPress={() => (b.line() >= 0 ? b.toggle(b.line(), props.person) : b.pick.set(b.person() === props.person ? null : { person: props.person }))}
         class={`items-center rounded-2xl transition duration-150 active:scale-[0.97] ${FOCUS} ${props.wide ? "flex-row gap-4 px-4 h-19" : "gap-1.5 pt-3 pb-2.5"}`}
         style={{ backgroundColor: lit() ? ui.raised : ui.surface, borderWidth: 1.5, borderColor: lit() ? PEOPLE[props.person].color : "transparent" }}

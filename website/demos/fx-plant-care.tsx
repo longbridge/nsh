@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // House plants in glass, on one shelf. The soil is the calendar: it is dark as far down as it is still wet, so a look
 // tells how long a plant can wait. Holding a plant waters it: the dark edge sinks, the leaves rise and the next date
 // moves on. Under the soil lie stones. Water that reaches them is too much, and the pour waits there for a moment, so

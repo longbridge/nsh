@@ -1,8 +1,6 @@
 // Inspired by Holo card pack you can tear open by YASH: https://kitesmotion.com/a/holo-card-pack-you-can-tear-open-557870
-import { Animated, Canvas, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type AnimatedNode, type CanvasRenderingContext2D } from "nsh";
-import { Button } from "nsh/base";
-import { button, buttonText, focusRing } from "./palette";
-
+// Inspired by Card Pack by ReactHive: https://21st.dev/@reacthive/components/card-pack
+//
 // Opening a pack of printed football cards on a desk mat. Everything on the
 // mat shares one camera and one lamp: each object is a shader that traces its
 // own sheets, edges and shadow, over a picture of what is printed on it. The
@@ -14,7 +12,17 @@ import { button, buttonText, focusRing } from "./palette";
 // really lie inside the pack: its back is drawn under them, its front over
 // them, and the strip on top.
 //
-// Inspired by Card Pack: https://21st.dev/@reacthive/components/card-pack
+// What to take:
+// - a card to turn in the hand: `Card` with `createCard`, and `InHand`, which
+//   turns it. Its look is the shader `CARD`; what is printed comes from
+//   `drawFront` and `drawBack`, so draw your own there.
+// - a pack to tear open: `createPack`, `Pack` and `TearHandle`, with the shaders
+//   `WALL`, `PACK` and `STRIP`. `drawPack` is its print.
+// - the whole of it: `PackOpening`, which is given the players and the packs.
+
+import { Animated, Canvas, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type AnimatedNode, type AnimatedValue, type CanvasRenderingContext2D, type PanEvent, type ViewStyle } from "nsh";
+import { Button } from "nsh/base";
+import { button, buttonText, focusRing } from "./palette";
 
 // ---- Shaders ---------------------------------------------------------------
 
@@ -1873,7 +1881,7 @@ function drawPack(cx: Pen, w: number) {
   cx.save();
   cx.scale(w, w);
   type(cx, "2026-27 First Series", 0.5, 0.205, { size: 0.042, weight: 600, align: "center", color: "#f4f1e8" });
-  type(cx, "Halden", 0.066, 0.205, { size: 0.038, weight: 700, color: "#f4f1e8" });
+  type(cx, "Haldrek", 0.066, 0.205, { size: 0.038, weight: 700, color: "#f4f1e8" });
   type(cx, "Hobby", 0.934, 0.205, { size: 0.038, weight: 700, align: "right", color: "#f4f1e8" });
   // A dark foot under the wordmark, so the stamp has something to stand on.
   shape(cx, "#13151c", [[0, 1.030], [1, 0.966], [1, 1.45], [0, 1.45]]);
@@ -1895,6 +1903,9 @@ const HIT = COUNT - 1;
 /** A card's thickness, in card widths, as the shader has it. */
 const BOARD = 0.0135;
 const rad = (degrees: number) => (degrees * Math.PI) / 180;
+
+/** How the sealed pack lies, in degrees. */
+const PACK_SPIN = -2.6;
 
 type Num = number | AnimatedNode;
 
@@ -1999,6 +2010,8 @@ function createCard() {
   };
 }
 
+type CardMotion = ReturnType<typeof createCard>;
+
 // How far a pulled corner has come for each bend, in card widths; the shader's
 // ROLL_FROM and ROLL_LONG. Read backwards, it keeps the corner under the finger.
 const BENDS = [0, 0.12, 0.28, 0.5, 0.75, 1, 1.25];
@@ -2016,14 +2029,334 @@ const STOP = Easing.out(Easing.cubic);
 /** What to do next. "busy" while the pack opens or a new one comes. */
 type Step = "sealed" | "busy" | "cards" | "last";
 
-const PACKS = [
+/** What moves the pack and its tear. `wide` is its width in points. */
+function createPack(wide: () => number) {
+  const at = { x: createAnimatedValue(0), y: createAnimatedValue(0), spin: createAnimatedValue(PACK_SPIN) };
+  const nudge = { x: createAnimatedValue(0), y: createAnimatedValue(0) };
+  const touch = { x: createAnimatedValue(0), y: createAnimatedValue(0) };
+  const press = createAnimatedValue(0);
+  const full = createAnimatedValue(1);
+  // The tear: the finger's drag, and what brings it to where the finger is.
+  const drag = createAnimatedValue(0);
+  const start = createAnimatedValue(0);
+  let startNow = 0;
+  let grabbed = 0;
+  let torn = 0;
+  const finger = drag.add(start);
+  // Torn film stays torn: the furthest the finger has been. What is left of the
+  // way there is held between this and 0.
+  const memory = createAnimatedValue(-1_000_000);
+  const furthest = finger.sub(finger.diffClamp(memory, 0));
+  const guide = createAnimatedValue(0);
+  const cue = createAnimatedValue(0);
+  const lifted = guide.interpolate({ inputRange: [0, 0.10, 0.24, 0.60, 0.80, 1], outputRange: [0, 0.03, 0.085, 0.115, 0, 0] }).mul(cue);
+  const tear = () => furthest.interpolate({ inputRange: [0, wide() * 1.1], outputRange: [0, 1] }).add(lifted);
+  const flap = createAnimatedValue(1);
+  const strip = { x: createAnimatedValue(0), y: createAnimatedValue(0), turn: createAnimatedValue(0), up: createAnimatedValue(0), flat: createAnimatedValue(0) };
+
+  /** A finger lifts the corner and starts across, once; then the pack waits. */
+  const showGuide = async (delay = 0) => {
+    if (reduceMotion()) return;
+    guide.set(0);
+    cue.timing(1, { duration: 200, delay });
+    const { finished } = await guide.timing(1, { duration: 2300, delay, easing: SLOW });
+    if (finished) cue.timing(0, { duration: 200 });
+  };
+  const hideGuide = () => cue.timing(0, { duration: 90 });
+
+  return {
+    at, nudge, touch, press, full, tear, flap, strip, guide, cue, drag, showGuide, hideGuide,
+    /** Sealed again, before the next opening. */
+    reset() {
+      for (const value of [nudge.x, nudge.y, press, drag, start, strip.x, strip.y, strip.turn, strip.up, strip.flat, cue]) value.set(0);
+      full.set(1);
+      flap.set(1);
+      startNow = 0;
+      torn = 0;
+      // Forget how far the last one was torn.
+      memory.set(0);
+      setTimeout(() => memory.set(-1_000_000), 80);
+    },
+    /** The finger comes down `x` points from the pack's left edge. */
+    grab: (x: number) => (grabbed = x),
+    /** The tear runs on to the finger, then stays under it. */
+    pull() {
+      hideGuide();
+      const gap = grabbed - torn;
+      if (gap > wide() * 0.4) return;
+      startNow += gap;
+      start.timing(startNow, { duration: gap > 0 ? 110 : 1, easing: Easing.out(Easing.quad) });
+    },
+    /** Whether it is torn far enough to open. It has to be a pull: holding the far end alone tears nothing. */
+    release(e: PanEvent) {
+      torn = Math.max(torn, (e.value?.x ?? 0) + startNow);
+      const done = torn / wide();
+      return !e.cancelled && (done > 0.86 || (done > 0.30 && e.velocity.x > 900));
+    },
+    /** Tears what is left. */
+    finish() {
+      const left = clamp(1 - torn / wide(), 0, 1);
+      return drag.timing(wide() * 1.16 - startNow, { duration: 90 + 620 * left, easing: left > 0.5 ? Easing.inOut(Easing.quad) : Easing.out(Easing.quad) });
+    },
+  };
+}
+type Foil = ReturnType<typeof createPack>;
+
+type Camera = (x: AnimatedNode, y: AnimatedNode) => ViewStyle["transform"];
+
+/** A box in the middle of the stage. */
+const inMiddle = (stage: Size, box: Size) => ({ position: "absolute", left: stage.width / 2 - box.width / 2, top: stage.height / 2 - box.height / 2, width: box.width, height: box.height }) as const;
+
+/** Where the pack lies: a little after the finger that pushes it. */
+const placeOf = (foil: Foil) => ({
+  x: foil.at.x.add(foil.nudge.x.interpolate({ inputRange: [-260, 0, 260], outputRange: [-34, 0, 34] })),
+  y: foil.at.y.add(foil.nudge.y.interpolate({ inputRange: [-260, 0, 260], outputRange: [-34, 0, 34] })),
+  turn: foil.at.spin.add(foil.nudge.x.interpolate({ inputRange: [-260, 0, 260], outputRange: [-1.6, 0, 1.6] })).mul(Math.PI / 180),
+});
+
+/** The pack in its three layers: the back under the cards, the front over them until they are out, the strip on top. */
+function Pack(props: { foil: Foil; wide: number; stage: Size; home: Spot; camera: Camera; frontOver: boolean; stripOver: boolean }) {
+  const { foil } = props;
+  const { x, y, turn } = placeOf(foil);
+  const origin = createAnimatedValue(0);
+  const frontBox = (): Size => ({ width: Math.round(props.wide * 3.15), height: Math.round(props.wide * 2.05) });
+  const wallBox = (): Size => ({ width: Math.round(props.wide * 1.30), height: Math.round(props.wide * 1.76) });
+  return (
+    <>
+      <View style={{ pointerEvents: "none", zIndex: 1, ...inMiddle(props.stage, wallBox()), transform: props.camera(x, y) }}>
+        <Shader source={WALL} uniforms={{ stage: [props.stage.width, props.stage.height], lamp: LAMP, place: [x, y], spin: turn, wide: props.wide, tear: foil.tear() }} style={{ flex: 1 }} />
+      </View>
+      <View style={{ pointerEvents: "none", zIndex: props.frontOver ? 20 : 2, ...inMiddle(props.stage, frontBox()), transform: props.camera(x, y) }}>
+        <ShaderEffect
+          source={PACK}
+          uniforms={{
+            stage: [props.stage.width, props.stage.height],
+            lamp: LAMP,
+            place: [x, y],
+            spin: turn,
+            wide: props.wide,
+            tear: foil.tear(),
+            flap: foil.flap,
+            press: foil.press,
+            touch: [foil.touch.x, foil.touch.y],
+            full: foil.full,
+            a: "#1743c9",
+            b: "#b56a34",
+          }}
+          style={frontBox()}
+        >
+          <Canvas draw={(cx) => drawPack(cx, props.wide)} style={{ position: "absolute", left: 0, top: 0, ...frontBox() }} />
+          <Shader source={LEATHER} style={{ position: "absolute", left: props.wide * 1.05, top: 0, width: props.wide, height: props.wide * 1.4 }} />
+          <Shader source={RELIEF} style={{ position: "absolute", left: props.wide * 2.1, top: 0, width: props.wide, height: props.wide * 1.45 }} />
+        </ShaderEffect>
+      </View>
+      <View style={{ pointerEvents: "none", zIndex: props.stripOver ? 30 : 3, ...LAYER, transform: props.camera(origin, origin) }}>
+        <Shader
+          source={STRIP}
+          uniforms={{
+            stage: [props.stage.width, props.stage.height],
+            lamp: LAMP,
+            place: [props.home.x, props.home.y],
+            home: [0, 0],
+            spin: rad(PACK_SPIN),
+            wide: props.wide,
+            tear: foil.tear(),
+            away: [foil.strip.x, foil.strip.y],
+            turn: foil.strip.turn,
+            up: foil.strip.up,
+            flat_: foil.strip.flat,
+          }}
+          style={{ flex: 1 }}
+        />
+      </View>
+    </>
+  );
+}
+
+/** Lies over the sealed pack: torn along its top, pushed about elsewhere. */
+function TearHandle(props: { foil: Foil; wide: number; stage: Size; onOpen: () => void }) {
+  const { foil } = props;
+  const { x, y } = placeOf(foil);
+  return (
+    <View style={{ pointerEvents: "box-none", zIndex: 40, ...inMiddle(props.stage, { width: props.wide, height: props.wide * 1.45 }), transform: [{ translateX: x }, { translateY: y }, { rotate: foil.at.spin }] }}>
+      <View
+        pan={foil.nudge}
+        onTouchStart={(e) => {
+          foil.touch.x.set(e.locationX / props.wide - 0.5);
+          foil.touch.y.set(e.locationY / props.wide - 0.725);
+          foil.press.spring(1, { stiffness: 320, damping: 30 });
+        }}
+        onTouchEnd={() => foil.press.spring(0.16, { stiffness: 120, damping: 24 })}
+        onPress={(e) => e.clickCount > 0 && foil.showGuide()}
+        onPanEnd={(e) => {
+          foil.nudge.x.spring((e.value?.x ?? 0) * 0.3, HAND);
+          foil.nudge.y.spring((e.value?.y ?? 0) * 0.3, HAND);
+        }}
+        style={{ ...LAYER, cursor: "grab" }}
+      />
+      <View
+        testID="tear"
+        pan={{ x: foil.drag }}
+        onTouchStart={(e) => foil.grab(e.locationX - 30)}
+        onPress={(e) => e.clickCount > 0 && foil.showGuide()}
+        onPanStart={foil.pull}
+        onPanEnd={(e) => foil.release(e) && props.onOpen()}
+        style={{ position: "absolute", left: -30, right: -30, top: -26, height: props.wide * 0.30 + 26, cursor: "grab" }}
+      />
+      {/* The guide: a fingertip that lifts the corner. */}
+      <View
+        style={{
+          pointerEvents: "none",
+          position: "absolute",
+          left: -22,
+          top: props.wide * 0.155 - 22,
+          width: 44,
+          height: 44,
+          borderRadius: 22,
+          borderWidth: 1.5,
+          borderColor: "#ffffffb0",
+          backgroundColor: "#ffffff3a",
+          opacity: foil.guide.interpolate({ inputRange: [0, 0.08, 0.78, 0.92], outputRange: [0, 1, 1, 0] }).mul(foil.cue),
+          transform: [
+            { translateX: foil.guide.interpolate({ inputRange: [0, 0.10, 0.24, 0.60, 0.80, 1], outputRange: [0, 0.03, 0.09, 0.125, 0.46, 0.5] }).mul(props.wide * 1.1) },
+            { scale: foil.guide.interpolate({ inputRange: [0, 0.10], outputRange: [1.35, 1] }) },
+          ],
+        }}
+      />
+    </View>
+  );
+}
+
+/** Over the top card of the stack: thrown off with a drag or a press, or peeled by a corner. */
+function StackTop(props: {
+  card: CardMotion;
+  wide: number;
+  /** Its width before the camera came closer: what is far enough goes by this. */
+  atRest: number;
+  /** A finger came down on it or left it. */
+  onHold: (on: boolean) => void;
+  /** The same for a corner. */
+  onLift: (on: boolean) => void;
+  onPress: () => void;
+  /** Let go far or fast enough: with the hand's speed, `to` that side. */
+  onThrow: (velocity: Spot, to: Spot) => void;
+  /** Rolled up by its corner until it came off. */
+  onRolledOff: (velocity: Spot, way: Spot) => void;
+}) {
+  const { card } = props;
+  const side = () => props.atRest * 0.32;
+  const corner = (at: 1 | -1) => (
+    <View
+      pan={card.pull}
+      onTouchStart={() => {
+        card.corner.set(at);
+        card.nip.spring(0.10, HAND);
+        props.onLift(true);
+      }}
+      onTouchEnd={() => {
+        card.nip.spring(0, HAND);
+        props.onLift(false);
+      }}
+      onPanEnd={(e) => {
+        const far = -(e.translation.x * at * 0.55 + e.translation.y * 0.835) / props.wide;
+        if (!e.cancelled && far > PULLS[PULLS.length - 1] + 0.42) return props.onRolledOff(e.velocity, { x: e.translation.x, y: 0 });
+        card.nip.spring(0, HAND);
+        card.pull.x.spring(0, { ...HAND, velocity: e.velocity.x });
+        card.pull.y.spring(0, { ...HAND, velocity: e.velocity.y });
+      }}
+      style={{ position: "absolute", bottom: -12, ...(at > 0 ? { right: -12 } : { left: -12 }), width: side(), height: side(), cursor: "grab" }}
+    />
+  );
+  return (
+    <View style={{ pointerEvents: "box-none", ...LAYER }}>
+      <View
+        testID="top"
+        pan={card.drag}
+        onTouchStart={(e) => {
+          // Held below its middle it swings one way, above it the other.
+          card.grip.set((0.5 - e.locationY / (props.wide * 1.4)) * 0.07);
+          props.onHold(true);
+        }}
+        onTouchEnd={() => props.onHold(false)}
+        onPress={(e) => e.clickCount > 0 && props.onPress()}
+        onPanEnd={(e) => {
+          const far = Math.hypot(e.translation.x, e.translation.y);
+          const speed = Math.hypot(e.velocity.x, e.velocity.y);
+          if (!e.cancelled && (far > props.atRest * 0.45 || (speed > 480 && far > 24))) {
+            const way = { x: e.translation.x + e.velocity.x * 0.2, y: e.translation.y + e.velocity.y * 0.2 };
+            const long = Math.max(1, Math.hypot(way.x, way.y));
+            return props.onThrow(e.velocity, { x: way.x / long, y: way.y / long });
+          }
+          props.onHold(false);
+          card.drag.x.spring(0, { ...HAND, velocity: e.velocity.x });
+          card.drag.y.spring(0, { ...HAND, velocity: e.velocity.y });
+        }}
+        style={{ ...LAYER, cursor: "grab" }}
+      />
+      {corner(1)}
+      {corner(-1)}
+    </View>
+  );
+}
+
+/** Over a card in the hand: a drag turns it, the pointer tips it a little. */
+function InHand(props: {
+  card: CardMotion;
+  wide: number;
+  label: string;
+  onTurn: () => void;
+  /** Let go: where it turns on to. Without it, it turns back. */
+  onTurned?: (e: PanEvent) => void;
+  onPress: () => void;
+}) {
+  const { card } = props;
+  const tip = (value: AnimatedValue, at: number, most: number) => value.timing(clamp(at - 0.5, -0.5, 0.5) * most, { duration: 90, easing: Easing.linear });
+  return (
+    <View
+      role="button"
+      accessibilityLabel={props.label}
+      pan={card.turn}
+      onPanStart={() => {
+        props.onTurn();
+        card.hover.x.timing(0, { duration: 160 });
+        card.hover.y.timing(0, { duration: 160 });
+      }}
+      onPanEnd={(e) => {
+        card.turn.y.spring(0, { stiffness: 90, damping: 19, velocity: e.velocity.y });
+        if (props.onTurned) props.onTurned(e);
+        else card.turn.x.spring(0, { stiffness: 90, damping: 19, velocity: e.velocity.x });
+      }}
+      onMouseMove={(e) => {
+        tip(card.hover.x, e.position.x / props.wide, 0.44);
+        tip(card.hover.y, e.position.y / (props.wide * 1.4), 0.36);
+      }}
+      onMouseLeave={() => {
+        card.hover.x.spring(0, { stiffness: 60, damping: 16 });
+        card.hover.y.spring(0, { stiffness: 60, damping: 16 });
+      }}
+      onPress={props.onPress}
+      focusVisibleStyle={focusRing(14)}
+      style={{ ...LAYER, cursor: "grab" }}
+    />
+  );
+}
+
+/** Which player each of its cards shows, the last one the signed card, and that card's number. */
+interface PackOf {
+  order: number[];
+  serial: string;
+}
+
+const PACKS: PackOf[] = [
   { order: [1, 0, 2, 3, 4], serial: "07/25" },
   { order: [2, 1, 0, 3, 4], serial: "18/25" },
   { order: [0, 2, 1, 3, 4], serial: "11/25" },
 ];
 
-function App() {
-  setColorScheme("dark");
+// ---- The opening ------------------------------------------------------------
+
+/** A pack to tear open, its cards to take off one by one, and the last to turn and to put in its case. */
+function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
   const stage = signal<Size>({ width: 1240, height: 820 });
   const step = signal<Step>("sealed");
   const pack = signal(0);
@@ -2057,7 +2390,6 @@ function App() {
   const packWide = () => Math.round(cardWide() / 0.816);
   const packTall = () => packWide() * 1.45;
   const sealedAt = (): Spot => ({ x: 0, y: narrow() ? -h() * 0.01 : h() * 0.012 });
-  const PACK_SPIN = -2.6;
   const stackAt = (): Spot => (narrow() ? { x: 0, y: -h() * 0.195 } : { x: 0, y: -4 });
   const asideAt = (): Spot => (narrow() ? { x: -w() * 0.50, y: h() * 0.52 } : { x: -w() * 0.425, y: h() * 0.58 });
   /** Where each card lies in the stack: squared by hand, not by a machine, and turned as it was in the pack. */
@@ -2089,31 +2421,8 @@ function App() {
   const dim = createAnimatedValue(0);
   const fade = createAnimatedValue(1);
 
-  // ---- The pack ----
-
   const cards = Array.from({ length: COUNT }, createCard);
-  const packAt = { x: createAnimatedValue(0), y: createAnimatedValue(0), spin: createAnimatedValue(PACK_SPIN) };
-  const nudge = { x: createAnimatedValue(0), y: createAnimatedValue(0) };
-  const touch = { x: createAnimatedValue(0), y: createAnimatedValue(0) };
-  const press = createAnimatedValue(0);
-  const full = createAnimatedValue(1);
-  // The tear: the finger's drag, and what brings it to where the finger is.
-  const drag = createAnimatedValue(0);
-  const start = createAnimatedValue(0);
-  let startNow = 0;
-  let grabbed = 0;
-  let torn = 0;
-  const finger = drag.add(start);
-  // Torn film stays torn: the furthest the finger has been. What is left of the
-  // way there is held between this and 0.
-  const memory = createAnimatedValue(-1_000_000);
-  const furthest = finger.sub(finger.diffClamp(memory, 0));
-  const guide = createAnimatedValue(0);
-  const cue = createAnimatedValue(0);
-  const lifted = guide.interpolate({ inputRange: [0, 0.10, 0.24, 0.60, 0.80, 1], outputRange: [0, 0.03, 0.085, 0.115, 0, 0] }).mul(cue);
-  const tear = () => furthest.interpolate({ inputRange: [0, packWide() * 1.1], outputRange: [0, 1] }).add(lifted);
-  const flap = createAnimatedValue(1);
-  const strip = { x: createAnimatedValue(0), y: createAnimatedValue(0), turn: createAnimatedValue(0), up: createAnimatedValue(0), flat: createAnimatedValue(0) };
+  const foil = createPack(packWide);
   /** Carries the whole stack out of the pack; the cards keep their picture on the way. */
   const haul = { x: createAnimatedValue(0), y: createAnimatedValue(0) };
   const inPack = (): Spot => {
@@ -2133,19 +2442,12 @@ function App() {
       card.rests.set(i === HIT ? 0 : level[i] - 0.5);
       for (const value of [card.drag.x, card.drag.y, card.grip, card.pull.x, card.pull.y, card.nip, card.turn.x, card.turn.y, card.hover.x, card.hover.y, card.tip.x, card.tip.y, card.flip, card.cased]) value.set(0);
     }
-    packAt.x.set(sealedAt().x);
-    packAt.y.set(sealedAt().y);
-    packAt.spin.set(PACK_SPIN);
+    foil.at.x.set(sealedAt().x);
+    foil.at.y.set(sealedAt().y);
+    foil.at.spin.set(PACK_SPIN);
     haul.x.set(inPack().x);
     haul.y.set(inPack().y);
-    for (const value of [nudge.x, nudge.y, press, drag, start, strip.x, strip.y, strip.turn, strip.up, strip.flat, cue]) value.set(0);
-    full.set(1);
-    flap.set(1);
-    startNow = 0;
-    torn = 0;
-    // Forget how far the last one was torn.
-    memory.set(0);
-    setTimeout(() => memory.set(-1_000_000), 80);
+    foil.reset();
   };
 
   /** After a change of size: the same step, laid out again. */
@@ -2158,20 +2460,10 @@ function App() {
       card.x.set(at.x);
       card.y.set(at.y);
     }
-    packAt.x.set(asideAt().x);
-    packAt.y.set(asideAt().y);
+    foil.at.x.set(asideAt().x);
+    foil.at.y.set(asideAt().y);
     if (gone > 2) zoom.set(untracked(cased) ? caseClose() : closest());
   };
-
-  /** A finger lifts the corner and starts across, once; then the pack waits. */
-  const showGuide = async (delay = 0) => {
-    if (reduceMotion()) return;
-    guide.set(0);
-    cue.timing(1, { duration: 200, delay });
-    const { finished } = await guide.timing(1, { duration: 2300, delay, easing: SLOW });
-    if (finished) cue.timing(0, { duration: 200 });
-  };
-  const hideGuide = () => cue.timing(0, { duration: 90 });
 
   // ---- Opening ----
 
@@ -2181,25 +2473,25 @@ function App() {
     const mine = run;
     learn("sealed");
     step.set("busy");
-    hideGuide();
-    press.timing(0, { duration: 200 });
-    nudge.x.spring(0, HAND);
-    nudge.y.spring(0, HAND);
+    foil.hideGuide();
+    foil.press.timing(0, { duration: 200 });
+    foil.nudge.x.spring(0, HAND);
+    foil.nudge.y.spring(0, HAND);
     const wide = packWide();
     if (reduceMotion()) {
       await fade.timing(0, { duration: 140 });
       if (mine !== run) return;
-      drag.set(wide * 1.2);
-      flap.set(0);
+      foil.drag.set(wide * 1.2);
+      foil.flap.set(0);
       const land = stripRest();
-      strip.x.set(land.x);
-      strip.y.set(land.y);
-      strip.turn.set(land.turn);
-      strip.flat.set(1);
-      packAt.x.set(asideAt().x);
-      packAt.y.set(asideAt().y);
-      packAt.spin.set(-16);
-      full.set(0.6);
+      foil.strip.x.set(land.x);
+      foil.strip.y.set(land.y);
+      foil.strip.turn.set(land.turn);
+      foil.strip.flat.set(1);
+      foil.at.x.set(asideAt().x);
+      foil.at.y.set(asideAt().y);
+      foil.at.spin.set(-16);
+      foil.full.set(0.6);
       haul.x.set(0);
       haul.y.set(0);
       stripOver.set(false);
@@ -2208,19 +2500,18 @@ function App() {
       await fade.timing(1, { duration: 200 });
       return;
     }
-    const left = clamp(1 - torn / wide, 0, 1);
-    await drag.timing(wide * 1.16 - startNow, { duration: 90 + 620 * left, easing: left > 0.5 ? Easing.inOut(Easing.quad) : Easing.out(Easing.quad) });
+    await foil.finish();
     if (mine !== run) return;
 
     // The strip comes away in the hand, and is let fall.
     const land = stripRest();
     const fall = 620;
-    strip.up.keyframes([{ offset: 0, value: 0, easing: "easeOut" }, { offset: 0.34, value: 0.15, easing: "easeIn" }, { offset: 0.78, value: 0 }, 0], { duration: fall });
-    strip.x.timing(land.x, { duration: fall, easing: Easing.out(Easing.quad) });
-    strip.y.timing(land.y, { duration: fall, easing: Easing.inOut(Easing.quad) });
-    strip.turn.timing(land.turn, { duration: fall + 60, easing: Easing.out(Easing.quad) });
-    strip.flat.timing(1, { duration: 200, delay: 420 });
-    flap.timing(0, { duration: 180 });
+    foil.strip.up.keyframes([{ offset: 0, value: 0, easing: "easeOut" }, { offset: 0.34, value: 0.15, easing: "easeIn" }, { offset: 0.78, value: 0 }, 0], { duration: fall });
+    foil.strip.x.timing(land.x, { duration: fall, easing: Easing.out(Easing.quad) });
+    foil.strip.y.timing(land.y, { duration: fall, easing: Easing.inOut(Easing.quad) });
+    foil.strip.turn.timing(land.turn, { duration: fall + 60, easing: Easing.out(Easing.quad) });
+    foil.strip.flat.timing(1, { duration: 200, delay: 420 });
+    foil.flap.timing(0, { duration: 180 });
     await wait(420);
     if (mine !== run) return;
 
@@ -2231,8 +2522,8 @@ function App() {
       haul.y.timing(from.y + up.y * cardTall() * share, { duration, easing: SLOW });
       return haul.x.timing(from.x + up.x * cardTall() * share, { duration, easing: SLOW });
     };
-    packAt.y.timing(sealedAt().y + 9, { duration: 260, easing: SLOW });
-    full.timing(0.82, { duration: 500 });
+    foil.at.y.timing(sealedAt().y + 9, { duration: 260, easing: SLOW });
+    foil.full.timing(0.82, { duration: 500 });
     await push(0.17, 300);
     await wait(70);
     if (mine !== run) return;
@@ -2241,13 +2532,13 @@ function App() {
     await wait(110);
     if (mine !== run) return;
     // The empty pack is pulled off below and laid aside.
-    packAt.y.timing(asideAt().y, { duration: 560, easing: Easing.inOut(Easing.quad) });
-    full.timing(0.6, { duration: 500 });
+    foil.at.y.timing(asideAt().y, { duration: 560, easing: Easing.inOut(Easing.quad) });
+    foil.full.timing(0.6, { duration: 500 });
     await wait(370);
     if (mine !== run) return;
     frontOver.set(false);
-    packAt.x.timing(asideAt().x, { duration: 620, easing: SLOW });
-    packAt.spin.timing(-16, { duration: 700, easing: SLOW });
+    foil.at.x.timing(asideAt().x, { duration: 620, easing: SLOW });
+    foil.at.spin.timing(-16, { duration: 700, easing: SLOW });
     haul.x.timing(0, { duration: 520, easing: SLOW });
     await haul.y.timing(0, { duration: 560, easing: Easing.inOut(Easing.cubic) });
     if (mine !== run) return;
@@ -2440,7 +2731,7 @@ function App() {
     // The old one fades where it lies; nothing large crosses the screen.
     await fade.timing(0, { duration: 240 });
     if (mine !== run) return;
-    pack.set((pack() + 1) % PACKS.length);
+    pack.set((pack() + 1) % props.packs.length);
     taken.set(0);
     cased.set(false);
     picked.set(-1);
@@ -2516,7 +2807,7 @@ function App() {
     return narrow() ? middle - half - 44 : Math.min(middle + half + 16, h() - 34);
   };
 
-  const playerOf = (i: number) => PLAYERS[PACKS[pack()].order[i]];
+  const playerOf = (i: number) => props.players[props.packs[pack()].order[i]];
 
   // ---- What each card shows ----
 
@@ -2547,12 +2838,7 @@ function App() {
   };
 
   const camera = (x: AnimatedNode, y: AnimatedNode) => [{ translateX: seen(x, "x") }, { translateY: seen(y, "y") }, { scale: zoom }];
-  const packX = packAt.x.add(nudge.x.interpolate({ inputRange: [-260, 0, 260], outputRange: [-34, 0, 34] }));
-  const packY = packAt.y.add(nudge.y.interpolate({ inputRange: [-260, 0, 260], outputRange: [-34, 0, 34] }));
-  const packTurn = packAt.spin.add(nudge.x.interpolate({ inputRange: [-260, 0, 260], outputRange: [-1.6, 0, 1.6] })).mul(Math.PI / 180);
-  const centered = (box: Size) => ({ position: "absolute", left: w() / 2 - box.width / 2, top: h() / 2 - box.height / 2, width: box.width, height: box.height }) as const;
-  const frontBox = (): Size => ({ width: Math.round(packWide() * 3.15), height: Math.round(packWide() * 2.05) });
-  const wallBox = (): Size => ({ width: Math.round(packWide() * 1.30), height: Math.round(packWide() * 1.76) });
+  const centered = (box: Size) => inMiddle(stage(), box);
   /** Room round the mat, for the camera to move in. */
   const spare = () => (narrow() ? Math.round(h() * 0.13) : 12);
   const origin = createAnimatedValue(0);
@@ -2562,7 +2848,7 @@ function App() {
     if (ready && size.width === stage().width && size.height === stage().height) return;
     stage.set(size);
     settle();
-    if (!ready) showGuide(600);
+    if (!ready) foil.showGuide(600);
     ready = true;
   };
 
@@ -2575,94 +2861,22 @@ function App() {
       />
       {/* The next step for the keyboard; the pointer has the things themselves. */}
       <View
-        testID="next"
         role="button"
         accessibilityLabel={label()}
         onPress={(e) => e.clickCount === 0 && next()}
         focusVisibleStyle={{ ...focusRing(10), outlineOffset: -6 }}
         style={LAYER}
       />
-      <View testID="desk" style={{ pointerEvents: "box-none", ...LAYER, opacity: fade, transform: [{ translateY: slide }] }}>
-        <View style={{ pointerEvents: "none", zIndex: 1, ...centered(wallBox()), transform: camera(packX, packY) }}>
-          <Shader source={WALL} uniforms={{ stage: [w(), h()], lamp: LAMP, place: [packX, packY], spin: packTurn, wide: packWide(), tear: tear() }} style={{ flex: 1 }} />
-        </View>
-        <View style={{ pointerEvents: "none", zIndex: frontOver() ? 20 : 2, ...centered(frontBox()), transform: camera(packX, packY) }}>
-          <ShaderEffect
-            source={PACK}
-            uniforms={{
-              stage: [w(), h()],
-              lamp: LAMP,
-              place: [packX, packY],
-              spin: packTurn,
-              wide: packWide(),
-              tear: tear(),
-              flap,
-              press,
-              touch: [touch.x, touch.y],
-              full,
-              a: "#1743c9",
-              b: "#b56a34",
-            }}
-            style={frontBox()}
-          >
-            <Canvas draw={(cx) => drawPack(cx, packWide())} style={{ position: "absolute", left: 0, top: 0, ...frontBox() }} />
-            <Shader source={LEATHER} style={{ position: "absolute", left: packWide() * 1.05, top: 0, width: packWide(), height: packWide() * 1.4 }} />
-            <Shader source={RELIEF} style={{ position: "absolute", left: packWide() * 2.1, top: 0, width: packWide(), height: packWide() * 1.45 }} />
-          </ShaderEffect>
-        </View>
-        <View style={{ pointerEvents: "none", zIndex: stripOver() ? 30 : 3, ...LAYER, transform: camera(origin, origin) }}>
-          <Shader
-            source={STRIP}
-            uniforms={{
-              stage: [w(), h()],
-              lamp: LAMP,
-              place: [sealedAt().x, sealedAt().y],
-              home: [0, 0],
-              spin: rad(PACK_SPIN),
-              wide: packWide(),
-              tear: tear(),
-              away: [strip.x, strip.y],
-              turn: strip.turn,
-              up: strip.up,
-              flat_: strip.flat,
-            }}
-            style={{ flex: 1 }}
-          />
-        </View>
+      <View style={{ pointerEvents: "box-none", ...LAYER, opacity: fade, transform: [{ translateY: slide }] }}>
+        <Pack foil={foil} wide={packWide()} stage={stage()} home={sealedAt()} camera={camera} frontOver={frontOver()} stripOver={stripOver()} />
 
         <View style={{ pointerEvents: "none", position: "absolute", left: -40, right: -40, top: -40, bottom: -40, zIndex: 9, backgroundColor: "#0b0c10", opacity: dim }} />
         <Each of={cards}>
           {(card, index) => {
             const i = untracked(index);
             const c = untracked(card);
-            const zone = (corner: 1 | -1) => (
-              <View
-                pan={c.pull}
-                onTouchStart={() => {
-                  c.corner.set(corner);
-                  c.nip.spring(0.10, HAND);
-                  held.set(true);
-                }}
-                onTouchEnd={() => {
-                  c.nip.spring(0, HAND);
-                  held.set(false);
-                }}
-                onPanEnd={(e) => {
-                  const far = -(e.translation.x * corner * 0.55 + e.translation.y * 0.835) / (near(i) ? drawn(i) : cardWide());
-                  if (!e.cancelled && far > PULLS[PULLS.length - 1] + 0.42) {
-                    take(e.velocity, { x: e.translation.x, y: 0 });
-                    return;
-                  }
-                  c.nip.spring(0, HAND);
-                  c.pull.x.spring(0, { ...HAND, velocity: e.velocity.x });
-                  c.pull.y.spring(0, { ...HAND, velocity: e.velocity.y });
-                }}
-                style={{ position: "absolute", bottom: -12, ...(corner > 0 ? { right: -12 } : { left: -12 }), width: cardWide() * 0.32, height: cardWide() * 0.32, cursor: "grab" }}
-              />
-            );
             return (
               <View
-                testID={`card-${i}`}
                 style={{
                   pointerEvents: "box-none",
                   zIndex: orders()[i],
@@ -2674,7 +2888,7 @@ function App() {
                   ],
                 }}
               >
-                <Card player={playerOf(i)} serial={PACKS[pack()].serial} back={backs()[i]} box={boxOf(i)} wide={drawn(i)} stage={stage()} seed={i * 7 + 3} look={lookOf(i)} />
+                <Card player={playerOf(i)} serial={props.packs[pack()].serial} back={backs()[i]} box={boxOf(i)} wide={drawn(i)} stage={stage()} seed={i * 7 + 3} look={lookOf(i)} />
                 <View
                   style={{
                     pointerEvents: "box-none",
@@ -2688,71 +2902,33 @@ function App() {
                 >
                   {/* On top of the stack: dragged off, or a corner lifted. */}
                   {step() === "cards" && taken() === i && (
-                    <View style={{ pointerEvents: "box-none", ...LAYER }}>
-                      <View
-                        testID="top"
-                        pan={c.drag}
-                        onTouchStart={(e) => {
-                          // Held below its middle it swings one way, above it the other.
-                          c.grip.set((0.5 - e.locationY / (drawn(i) * 1.4)) * 0.07);
-                          raise(i, true);
-                        }}
-                        onTouchEnd={() => taken() === i && raise(i, false)}
-                        onPress={(e) => e.clickCount > 0 && take()}
-                        onPanEnd={(e) => {
-                          const far = Math.hypot(e.translation.x, e.translation.y);
-                          const speed = Math.hypot(e.velocity.x, e.velocity.y);
-                          if (!e.cancelled && (far > cardWide() * 0.45 || (speed > 480 && far > 24))) {
-                            const way = { x: e.translation.x + e.velocity.x * 0.2, y: e.translation.y + e.velocity.y * 0.2 };
-                            const long = Math.max(1, Math.hypot(way.x, way.y));
-                            const to = { x: way.x / long, y: way.y / long };
-                            homes[i] = landing(i, to);
-                            take(e.velocity, to);
-                            return;
-                          }
-                          raise(i, false);
-                          c.drag.x.spring(0, { ...HAND, velocity: e.velocity.x });
-                          c.drag.y.spring(0, { ...HAND, velocity: e.velocity.y });
-                        }}
-                        style={{ ...LAYER, cursor: "grab" }}
-                      />
-                      {zone(1)}
-                      {zone(-1)}
-                    </View>
+                    <StackTop
+                      card={c}
+                      wide={drawn(i)}
+                      atRest={cardWide()}
+                      onHold={(on) => (on || taken() === i) && raise(i, on)}
+                      onLift={(on) => held.set(on)}
+                      onPress={() => take()}
+                      onThrow={(velocity, to) => {
+                        homes[i] = landing(i, to);
+                        take(velocity, to);
+                      }}
+                      onRolledOff={(velocity, way) => take(velocity, way)}
+                    />
                   )}
                   {/* In the hand: the last card, or one picked up again. */}
                   {step() === "last" && (i === HIT || picked() === i) && (
-                    <View
-                      testID={i === HIT ? "last" : "picked"}
-                      role="button"
-                      accessibilityLabel={i === HIT ? label() : `Put the card of ${playerOf(i).last} back`}
-                      pan={c.turn}
-                      onPanStart={() => {
-                        still(i);
-                        c.hover.x.timing(0, { duration: 160 });
-                        c.hover.y.timing(0, { duration: 160 });
-                      }}
-                      onPanEnd={(e) => {
-                        c.turn.y.spring(0, { stiffness: 90, damping: 19, velocity: e.velocity.y });
-                        if (i !== HIT) return c.turn.x.spring(0, { stiffness: 90, damping: 19, velocity: e.velocity.x });
-                        turnHit(Math.round(((e.value?.x ?? 0) + e.velocity.x * 0.16) / halfTurn()), e.velocity.x);
-                      }}
-                      onMouseMove={(e) => {
-                        const wide = drawn(i);
-                        c.hover.x.timing(clamp(e.position.x / wide - 0.5, -0.5, 0.5) * 0.44, { duration: 90, easing: Easing.linear });
-                        c.hover.y.timing(clamp(e.position.y / (wide * 1.4) - 0.5, -0.5, 0.5) * 0.36, { duration: 90, easing: Easing.linear });
-                      }}
-                      onMouseLeave={() => {
-                        c.hover.x.spring(0, { stiffness: 60, damping: 16 });
-                        c.hover.y.spring(0, { stiffness: 60, damping: 16 });
-                      }}
+                    <InHand
+                      card={c}
+                      wide={drawn(i)}
+                      label={i === HIT ? label() : `Put the card of ${playerOf(i).last} back`}
+                      onTurn={() => still(i)}
+                      onTurned={i === HIT ? (e) => turnHit(Math.round(((e.value?.x ?? 0) + e.velocity.x * 0.16) / halfTurn()), e.velocity.x) : undefined}
                       onPress={() => (i === HIT ? toggleCase() : pick(i))}
-                      focusVisibleStyle={focusRing(14)}
-                      style={{ ...LAYER, cursor: "grab" }}
                     />
                   )}
                   {step() === "last" && i !== HIT && picked() !== i && (
-                    <View testID={`mat-${i}`} role="button" accessibilityLabel={`Pick up the card of ${playerOf(i).first} ${playerOf(i).last}`} onPress={() => pick(i)} focusVisibleStyle={focusRing(14)} style={{ ...LAYER, cursor: "pointer" }} />
+                    <View role="button" accessibilityLabel={`Pick up the card of ${playerOf(i).first} ${playerOf(i).last}`} onPress={() => pick(i)} focusVisibleStyle={focusRing(14)} style={{ ...LAYER, cursor: "pointer" }} />
                   )}
                 </View>
               </View>
@@ -2760,91 +2936,33 @@ function App() {
           }}
         </Each>
 
-        {step() === "sealed" && (
-          <View style={{ pointerEvents: "box-none", zIndex: 40, ...centered({ width: packWide(), height: packTall() }), transform: [{ translateX: packX }, { translateY: packY }, { rotate: packAt.spin }] }}>
-            <View
-              testID="pack"
-              pan={nudge}
-              onTouchStart={(e) => {
-                touch.x.set(e.locationX / packWide() - 0.5);
-                touch.y.set(e.locationY / packWide() - 0.725);
-                press.spring(1, { stiffness: 320, damping: 30 });
-              }}
-              onTouchEnd={() => press.spring(0.16, { stiffness: 120, damping: 24 })}
-              onPress={(e) => e.clickCount > 0 && showGuide()}
-              onPanEnd={(e) => {
-                nudge.x.spring((e.value?.x ?? 0) * 0.3, HAND);
-                nudge.y.spring((e.value?.y ?? 0) * 0.3, HAND);
-              }}
-              style={{ ...LAYER, cursor: "grab" }}
-            />
-            <View
-              testID="tear"
-              pan={{ x: drag }}
-              onTouchStart={(e) => {
-                grabbed = e.locationX - 30;
-              }}
-              onPress={(e) => e.clickCount > 0 && showGuide()}
-              onPanStart={() => {
-                hideGuide();
-                // The tear runs on to the finger, then stays under it.
-                const gap = grabbed - torn;
-                if (gap > packWide() * 0.4) return;
-                startNow += gap;
-                start.timing(startNow, { duration: gap > 0 ? 110 : 1, easing: Easing.out(Easing.quad) });
-              }}
-              onPanEnd={(e) => {
-                const at = (e.value?.x ?? 0) + startNow;
-                torn = Math.max(torn, at);
-                const done = torn / packWide();
-                // It has to be a pull: holding the far end alone tears nothing.
-                if (!e.cancelled && (done > 0.86 || (done > 0.30 && e.velocity.x > 900))) open();
-              }}
-              style={{ position: "absolute", left: -30, right: -30, top: -26, height: packWide() * 0.30 + 26, cursor: "grab" }}
-            />
-            {/* The guide: a fingertip that lifts the corner. */}
-            <View
-              style={{
-                pointerEvents: "none",
-                position: "absolute",
-                left: -22,
-                top: packWide() * 0.155 - 22,
-                width: 44,
-                height: 44,
-                borderRadius: 22,
-                borderWidth: 1.5,
-                borderColor: "#ffffffb0",
-                backgroundColor: "#ffffff3a",
-                opacity: guide.interpolate({ inputRange: [0, 0.08, 0.78, 0.92], outputRange: [0, 1, 1, 0] }).mul(cue),
-                transform: [
-                  { translateX: guide.interpolate({ inputRange: [0, 0.10, 0.24, 0.60, 0.80, 1], outputRange: [0, 0.03, 0.09, 0.125, 0.46, 0.5] }).mul(packWide() * 1.1) },
-                  { scale: guide.interpolate({ inputRange: [0, 0.10], outputRange: [1.35, 1] }) },
-                ],
-              }}
-            />
-          </View>
-        )}
+        {step() === "sealed" && <TearHandle foil={foil} wide={packWide()} stage={stage()} onOpen={open} />}
       </View>
 
       <Text style={{ pointerEvents: "none", position: "absolute", left: 20, right: 20, top: hintTop(), fontSize: 15, lineHeight: 20, color: "#d6d9e0", textAlign: "center", opacity: hintShown }}>{hint() && HINTS[hint() as keyof typeof HINTS]}</Text>
       <View style={{ pointerEvents: "box-none", position: "absolute", right: 16, bottom: 14, flexDirection: "row", gap: 8 }}>
         {step() === "last" && (
-          <Button testID="turn" onPress={turnOver} {...button("secondary", { style: BUTTON })}>
+          <Button onPress={turnOver} {...button("secondary", { style: BUTTON })}>
             <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Turn over</Text>
           </Button>
         )}
         {step() === "last" ? (
-          <Button testID="another" onPress={another} {...button("secondary", { style: BUTTON })}>
+          <Button onPress={another} {...button("secondary", { style: BUTTON })}>
             <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Open another</Text>
           </Button>
         ) : (
-          <Button testID="skip" disabled={step() === "busy"} onPress={skip} {...button("secondary", { style: BUTTON, disabled: () => step() === "busy" })}>
+          <Button disabled={step() === "busy"} onPress={skip} {...button("secondary", { style: BUTTON, disabled: () => step() === "busy" })}>
             <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Skip</Text>
           </Button>
         )}
       </View>
     </View>
   );
+}
+
+function App() {
+  setColorScheme("dark");
+  return <PackOpening players={PLAYERS} packs={PACKS} />;
 }
 
 mount(() => <App />);

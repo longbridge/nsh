@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // When to sleep and when to get up, set on a landscape that runs from evening to morning: its width is time. The night
 // lies exactly over the hours asleep, with stars and a moon in its middle; left of it is the last light, right of it
 // the first, and the windows of the village are dark while the night is over them. Drag either end, or the night
@@ -311,6 +309,7 @@ function Days(props: { week: Week }) {
           return (
             <Button
               selected={on()}
+              accessibilityState={{ pressed: on() }}
               accessibilityLabel={`${name()}, ${say(night()[0])} to ${say(night()[1])}`}
               onPress={() => w.pick(i())}
               class={`h-21 flex-1 items-center justify-end rounded-xl pb-2 transition duration-150 hover:bg-white/5 active:scale-[0.97] selected:bg-white/10 ${FOCUS}`}
@@ -334,11 +333,7 @@ function App() {
   const phone = () => windowSize().width < 600;
   const width = () => (phone() ? windowSize().width : 420);
   const height = () => Math.max(700, phone() ? windowSize().height : Math.min(780, windowSize().height - 32));
-  const quiet = (label: string, onPress: () => void) => (
-    <Button onPress={onPress} class={`h-11 justify-center rounded-full bg-white/10 px-5 transition duration-150 hover:bg-white/15 active:scale-[0.97] ${FOCUS}`}>
-      <Text style={{ fontSize: 15, fontWeight: "600", color: ui.text }}>{label}</Text>
-    </Button>
-  );
+  const offer = () => (week.before() ? "Undo" : week.others());
   return (
     <Scroll style={{ flex: 1, backgroundColor: ui.page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center" }}>
       <View style={{ width: width(), height: height(), borderRadius: phone() ? 0 : 36, overflow: "hidden" }}>
@@ -353,7 +348,12 @@ function App() {
           <Ends week={week} width={width()} />
           <Days week={week} />
           <View style={{ height: 68, alignItems: "center", justifyContent: "center" }}>
-            {week.before() ? quiet("Undo", () => week.undo()) : week.others() ? quiet(week.others()!, () => week.share()) : null}
+            {/* One button for both, so that the keyboard stays on it. */}
+            <If when={!!offer()}>
+              <Button onPress={() => (week.before() ? week.undo() : week.share())} class={`h-11 justify-center rounded-full bg-white/10 px-5 transition duration-150 hover:bg-white/15 active:scale-[0.97] ${FOCUS}`}>
+                <Text style={{ fontSize: 15, fontWeight: "600", color: ui.text }}>{offer()}</Text>
+              </Button>
+            </If>
           </View>
         </View>
       </View>

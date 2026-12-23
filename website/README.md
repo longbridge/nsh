@@ -222,16 +222,21 @@ and the catalog's workflow dispatches
 `/effects` (`src/components/EffectsWall.astro`, `EffectDetail.astro`) shows motion
 and visual effects, each a demo in `demos/fx-<id>.tsx`. To add one, write the demo
 and give it an entry in `src/lib/effects.ts`, with the `credit` its page shows under the
-name (the demo's opening comment ends with the same line); an entry whose demo is missing is left
+name (the demo's opening comment has the same line; an `own` one has none); an entry whose demo is missing is left
 out, and so is the nav's link when a version has none. `stage` is `wide` for a demo
 that fills the page's stage and `phone` for one shown in a phone's frame; both run
-live. `platforms` lists only the
+live. A `product` pattern has a `category`; a `showpiece` has none and is listed under
+Showpieces. The wall shows the entries in their order in the file: the strongest first,
+and light and dark, phone and wide in turn. `platforms` lists only the
 platforms the effect has been run on. The pages' text is English in both languages.
 
 The wall's stills and loops are recorded from the running demos into
 `public/effects/<id>.webp` and `<id>.mp4`; without them a tile shows its name.
 Record an effect again after changing its demo, and give a new one a scene in the
-script (what to press and drag, ending as it began):
+script: what to press and drag, ending as it began. `hand.tell()` marks its most telling
+moment, which is the still and where the loop is entered; `hand.begin()` leaves out what
+only prepares the scene. A loop whose end differs from its beginning gets a short
+dissolve. `WIDER` lists the wide demos that need more than 640 points:
 
 ```sh
 bun run play                                # the player and the demos

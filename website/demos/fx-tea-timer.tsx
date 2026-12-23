@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // A pot of tea that is its own timer. The leaves go in, the water takes their color, and when it looks right a press
 // lifts them out. The cup that is left keeps that color. Next time the cup chosen marks the place on the scale, and the
 // pot says when it is there. Taken out too early, the leaves go back in and the tea steeps on from where it was.
@@ -326,6 +324,7 @@ function Cups(props: { pot: Pot }) {
             return (
               <Button
                 selected={on()}
+                accessibilityState={{ pressed: on() }}
                 disabled={p.stage() === "done"}
                 accessibilityLabel={`Steep like the cup of ${clock(cup().seconds)}`}
                 onPress={() => p.aim.set(cup().id)}

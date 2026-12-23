@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // The stops of a day in a city, put in order by hand. While a stop is held over a
 // place in the list, the plan is already the one it would make there: the others
 // have made room, the walks between them, the hours beside them and the route on the

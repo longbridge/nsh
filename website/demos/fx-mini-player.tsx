@@ -1,7 +1,5 @@
-import { type AnimatedNode, cleanup, createAnimatedValue, Easing, effect, type JSX, mount, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, windowSize } from "nsh";
-import { Button, Slider } from "nsh/base";
-import { focusRing, Icon, sliderFill, sliderLook } from "./palette";
-
+// Inspired by Mini-player that expands like Apple Music by Nathan Schroeder: https://kitesmotion.com/a/mini-player-that-expands-like-apple-music-281378
+//
 // A mini player that opens into Now Playing. One animated value, how far down
 // the player is, drives everything: the panel a shader draws, the cover, title
 // and artist that both states share, the two sets of controls and the list
@@ -9,7 +7,15 @@ import { focusRing, Icon, sliderFill, sliderLook } from "./palette";
 // spring without bounce takes it the rest of the way at the finger's speed, so
 // the player can be caught and turned back wherever it is.
 // Playback is simulated: there is no sound.
-// Inspired by Mini-player that expands like Apple Music by Nathan Schroeder: https://kitesmotion.com/a/mini-player-that-expands-like-apple-music-281378
+//
+// What to take: in `Player`, the value `y`, what follows from it (`top`, `o` and
+// `between`) and `settle`, which lets go of it; then the view that pans `y`, with
+// its two layers and the cover. The list behind it can be any page.
+
+import { type AnimatedNode, cleanup, createAnimatedValue, Easing, effect, type JSX, mount, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, windowSize } from "nsh";
+import { Button, Slider } from "nsh/base";
+import { focusRing, Icon, sliderFill, sliderLook } from "./palette";
+
 const PAGE = "#0e1016";
 const SURFACE = "#14171d";
 const TEXT = "#eceef1";
@@ -252,7 +258,6 @@ function Player(props: { width: number; height: number }) {
           <Each of={TRACKS}>
             {(item, index) => (
               <Button
-                testID={`track-${index()}`}
                 accessibilityLabel={`${item().title}, ${item().artist}`}
                 onPress={() => play(index(), index() < track() ? -1 : 1)}
                 style={{ flexDirection: "row", alignItems: "center", gap: 14, height: 72, paddingHorizontal: 8, borderRadius: 14 }}
@@ -293,7 +298,6 @@ function Player(props: { width: number; height: number }) {
       <View style={{ position: "absolute", left: 0, top: 0, width: W, height: H, pointerEvents: "none", backgroundColor: "#090a0e", opacity: between(0, 1, 0, 0.6) }} />
 
       <View
-        testID="player"
         pan={{ y }}
         onPanEnd={(e) => settle((e.value?.y ?? 0) + e.velocity.y * 0.18 < DOWN / 2, e.velocity.y)}
         style={{ position: "absolute", left: 0, top: 0, width: W, height: H, translate: [0, top] }}
@@ -386,7 +390,6 @@ function Player(props: { width: number; height: number }) {
           }}
         >
           <Button
-            testID="mini"
             accessibilityLabel={`Open Now Playing: ${song().title}, ${song().artist}`}
             onPress={() => settle(true)}
             style={{ flex: 1, height: BAR, borderRadius: 20 }}
@@ -403,7 +406,6 @@ function Player(props: { width: number; height: number }) {
         {/* The title and artist both share, laid out large as the cover is. */}
         <View accessibilityElementsHidden={!open()} style={{ position: "absolute", left: 0, top: 0, width: W, height: H, pointerEvents: "none" }}>
           <Text
-            testID="title"
             style={{
               position: "absolute",
               left: 0,
@@ -421,7 +423,6 @@ function Player(props: { width: number; height: number }) {
             {song().title}
           </Text>
           <Text
-            testID="artist"
             style={{
               position: "absolute",
               left: 0,
@@ -441,7 +442,6 @@ function Player(props: { width: number; height: number }) {
 
         {/* The cover both share, laid out large and scaled down into the bar. */}
         <Shader
-          testID="cover"
           source={COVER}
           uniforms={{ was: before(), now: track(), turn, way: way(), radius: between(0, 1, (9 * BIG) / THUMB, 16) }}
           style={{

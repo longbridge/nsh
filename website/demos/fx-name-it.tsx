@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Naming something new, seen where the name will really be: over the shop, on the bag, on the tag. Typing changes all
 // three at once and only the letters that are new settle in: metal ones drop onto their pins, ink soaks into the paper,
 // the stamp comes down. A name breaks into the lines that let it stand largest and is then measured, so short and long
@@ -533,7 +531,7 @@ function Kept(props: { naming: Naming }) {
           const on = () => n.clean() === name();
           return (
             <View style={{ maxWidth: "100%", height: 44, flexDirection: "row", alignItems: "center", borderRadius: 22, borderWidth: 1.5, borderColor: on() ? ui.text : "transparent", backgroundColor: ui.surface }}>
-              <Button accessibilityState={{ selected: on() }} onPress={() => n.write(name())} class={`h-10 shrink justify-center rounded-full pl-4 pr-1 transition duration-150 active:scale-[0.97] ${FOCUS}`}>
+              <Button accessibilityState={{ pressed: on() }} onPress={() => n.write(name())} class={`h-10 shrink justify-center rounded-full pl-4 pr-1 transition duration-150 active:scale-[0.97] ${FOCUS}`}>
                 <Text style={{ fontFamily: n.face().family, fontSize: 15, fontWeight: "600", numberOfLines: 1, color: ui.text }}>{name()}</Text>
               </Button>
               <Button accessibilityLabel={`Remove ${name()}`} onPress={() => n.drop(name())} class={`size-10 items-center justify-center rounded-full transition duration-150 hover:bg-white/8 active:scale-[0.97] ${FOCUS}`}>

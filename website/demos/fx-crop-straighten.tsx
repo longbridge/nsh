@@ -1,4 +1,13 @@
-// Our own idea.
+// Cropping and straightening in one place. Three hands' worth of gestures (a corner, the
+// picture, the dial) feed one shader as they are, and the shader itself keeps the rule
+// that the picture always fills the frame: it finds the least size and the nearest place
+// that do, in the same frame as the finger. `compose` is the same rule for the moment a
+// hand lets go; from there frame and picture move on one curve, as one thing.
+//
+// What to take: `createCropper` holds the crop, its gestures and undo; `CropStage` shows
+// the picture with the frame, `StraightenDial` the dial under it. Put your own picture in
+// the shader `PICTURE`, or sample one there.
+
 import {
   createAnimatedValue,
   effect,
@@ -16,12 +25,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button } from "nsh/base";
-
-// Cropping and straightening in one place. Three hands' worth of gestures (a corner, the
-// picture, the dial) feed one shader as they are, and the shader itself keeps the rule
-// that the picture always fills the frame: it finds the least size and the nearest place
-// that do, in the same frame as the finger. `compose` is the same rule for the moment a
-// hand lets go; from there frame and picture move on one curve, as one thing.
 
 /** The picture: its shape, and the pixels it stands for. */
 const PHOTO = { ratio: 4 / 3, width: 4032 };
@@ -323,11 +326,8 @@ function whole(room: Room): Crop {
   return fitted({ x: 0, y: 0, w: 0.5, h: 0.5 / PHOTO.ratio, px: 0, py: 0, size: 1, angle: 0 }, room);
 }
 
-function App() {
-  setColorScheme("dark");
-  const room = computed(() => ({ w: Math.min(windowSize().width / 2 - 24, 400), h: Math.max((windowSize().height - HEADER - TOOLS) / 2 - 14, 80) }));
-  const middle = computed(() => [windowSize().width / 2, HEADER + (windowSize().height - HEADER - TOOLS) / 2]);
-
+/** The crop, everything a hand can do to it, and what the drawing follows. */
+function createCropper(room: () => Room) {
   const ratio = signal(0);
   /** The crop at rest, or where it is on its way to. */
   const crop = signal(whole(untracked(room)));
@@ -502,15 +502,65 @@ function App() {
     const side = (half: number) => Math.round(((2 * half) / seen.size) * PHOTO.width);
     return `${side(seen.w)} × ${side(seen.h)}`;
   });
-  const local = (x: number, y: number): [number, number] => [x - middle()[0], y - middle()[1]];
-  const quiet = "focus-visible:outline-2 focus-visible:outline-white active:scale-97 hover:bg-white/8";
 
+  return {
+    room, ratio, crop, degrees, pixels, changed, undo, reset, choose,
+    // For the stage and the dial.
+    now, angle, dialled, cornerX, cornerY, pullX, pullY, shiftX, shiftY, pinch, focusX, focusY, hand, fine,
+    down, lift, cornerEnd, zoom, step,
+    /** A key moved a corner, or without one the picture. */
+    nudge(x: number, y: number, corner?: [number, number]) {
+      remember(corner ? "corner" : "move");
+      const moved = filled(compose(filled(crop()), { corner, x, y }, room(), ratio()));
+      settle(corner ? filled(fitted(moved, room())) : moved, corner ? 200 : 120);
+    },
+    /** What was touched is now dragged. */
+    drag: () => (dragged = true),
+    /** One and two fingers on the picture. */
+    fingers: {
+      busy: () => panning || pinching,
+      two(x: number, y: number) {
+        if (pinching) return;
+        focus = [x, y];
+        focusX.set(x);
+        focusY.set(y);
+      },
+      panStart: () => (panning = dragged = true),
+      panEnd(e: PanEvent) {
+        panning = false;
+        moved = { ...moved, x: e.value?.x ?? 0, y: e.value?.y ?? 0, vx: e.velocity.x, vy: e.velocity.y };
+        pictureEnd();
+      },
+      pinchStart: () => (pinching = dragged = true),
+      pinchEnd(scale: number) {
+        pinching = false;
+        moved = { ...moved, pinch: scale };
+        pictureEnd();
+      },
+    },
+    turning: {
+      start(page: number) {
+        down("dial");
+        dialFrom = { page, raw: rawOf(crop().angle) };
+      },
+      move: (page: number) => degrees.set(Math.round(angleOf(rawAt(page - dialFrom.page)) * 10) / 10),
+      end: dialEnd,
+    },
+  };
+}
+type Cropper = ReturnType<typeof createCropper>;
+
+/** The picture with its frame, over the whole width between the header and the tools. `middle` is the stage's, on the page. */
+function CropStage(props: { cropper: Cropper; middle: number[]; label: string }) {
+  const { room, ratio, crop, pixels, now, angle, cornerX, cornerY, pullX, pullY, shiftX, shiftY, pinch, focusX, focusY, hand, fine } = props.cropper;
+  const { down, lift, drag, cornerEnd, zoom, nudge, fingers } = props.cropper;
+  const local = (x: number, y: number): [number, number] => [x - props.middle[0], y - props.middle[1]];
   return (
-    <View style={{ flex: 1, backgroundColor: "#121315", overflow: "hidden", userSelect: "none" }}>
+    <>
       <Shader
         source={STAGE}
         uniforms={{
-          middle: [middle()[0], middle()[1] - HEADER],
+          middle: [props.middle[0], props.middle[1] - HEADER],
           room: [room().w, room().h],
           ratio: ratio(),
           frame: [now.x, now.y, now.w, now.h],
@@ -529,50 +579,30 @@ function App() {
       />
 
       <View
-        testID="picture"
         role="image"
         focusable
-        accessibilityLabel="Picture: a lighthouse at dusk. Arrow keys move it, plus and minus change its size"
+        accessibilityLabel={`${props.label}. Arrow keys move it, plus and minus change its size`}
         pan={{ x: shiftX, y: shiftY }}
         pinch={{ scale: pinch }}
         onTouchStart={(e) => {
-          if (!panning && !pinching) down("picture");
+          if (!fingers.busy()) down("picture");
           const touches = e.nativeEvent.touches;
-          if (touches.length !== 2 || pinching) return;
           // Two fingers hold the point between them.
-          focus = local((touches[0].pageX + touches[1].pageX) / 2, (touches[0].pageY + touches[1].pageY) / 2);
-          focusX.set(focus[0]);
-          focusY.set(focus[1]);
+          if (touches.length === 2) fingers.two(...local((touches[0].pageX + touches[1].pageX) / 2, (touches[0].pageY + touches[1].pageY) / 2));
         }}
         onTouchEnd={lift}
-        onPanStart={() => {
-          panning = true;
-          dragged = true;
-        }}
-        onPanEnd={(e) => {
-          panning = false;
-          moved = { ...moved, x: e.value?.x ?? 0, y: e.value?.y ?? 0, vx: e.velocity.x, vy: e.velocity.y };
-          pictureEnd();
-        }}
-        onPinchStart={() => {
-          pinching = true;
-          dragged = true;
-        }}
-        onPinchEnd={(e) => {
-          pinching = false;
-          moved = { ...moved, pinch: e.scale };
-          pictureEnd();
-        }}
+        onPanStart={fingers.panStart}
+        onPanEnd={fingers.panEnd}
+        onPinchStart={fingers.pinchStart}
+        onPinchEnd={(e) => fingers.pinchEnd(e.scale)}
         onWheel={(e) => {
           const [x, y] = local(e.pagePosition.x, e.pagePosition.y);
           zoom(-e.delta.y * (e.deltaMode === "lines" ? 0.05 : 0.004), x, y);
         }}
         onKeyDown={(e) => {
           const by: Record<string, [number, number]> = { ArrowLeft: [-12, 0], ArrowRight: [12, 0], ArrowUp: [0, -12], ArrowDown: [0, 12] };
-          if (by[e.key]) {
-            remember("move");
-            settle(filled(compose(filled(crop()), { x: by[e.key][0], y: by[e.key][1] }, room(), ratio())), 120);
-          } else if (e.key === "+" || e.key === "=") zoom(0.12);
+          if (by[e.key]) nudge(...by[e.key]);
+          else if (e.key === "+" || e.key === "=") zoom(0.12);
           else if (e.key === "-") zoom(-0.12);
         }}
         class="focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-white"
@@ -581,7 +611,6 @@ function App() {
 
       {([[-1, -1], [1, -1], [1, 1], [-1, 1]] as [number, number][]).map((corner) => (
         <View
-          testID={`corner${corner[0]}${corner[1]}`}
           role="adjustable"
           focusable
           accessibilityLabel={`${corner[1] < 0 ? "Top" : "Bottom"} ${corner[0] < 0 ? "left" : "right"} corner. Arrow keys move it`}
@@ -592,20 +621,18 @@ function App() {
             cornerX.set(corner[0]);
             cornerY.set(corner[1]);
           }}
-          onPanStart={() => (dragged = true)}
+          onPanStart={drag}
           onPanEnd={(e) => cornerEnd(corner, e)}
           onTouchEnd={lift}
           onKeyDown={(e) => {
             const by: Record<string, [number, number]> = { ArrowLeft: [-16, 0], ArrowRight: [16, 0], ArrowUp: [0, -16], ArrowDown: [0, 16] };
-            if (!by[e.key]) return;
-            remember("corner");
-            settle(filled(fitted(filled(compose(filled(crop()), { corner, x: by[e.key][0], y: by[e.key][1] }, room(), ratio())), room())), 200);
+            if (by[e.key]) nudge(...by[e.key], corner);
           }}
           class="focus-visible:outline-2 focus-visible:outline-white"
           style={{
             position: "absolute",
-            left: middle()[0] + crop().x + corner[0] * crop().w - 26,
-            top: middle()[1] + crop().y + corner[1] * crop().h - 26,
+            left: props.middle[0] + crop().x + corner[0] * crop().w - 26,
+            top: props.middle[1] + crop().y + corner[1] * crop().h - 26,
             width: 52,
             height: 52,
             borderRadius: 10,
@@ -613,13 +640,66 @@ function App() {
           }}
         />
       ))}
+    </>
+  );
+}
+
+/** The dial that straightens the picture, by a tenth of a degree. */
+function StraightenDial(props: { cropper: Cropper; width: number }) {
+  const { crop, degrees, dialled, angle, lift, drag, step, turning } = props.cropper;
+  return (
+    <View
+      testID="dial"
+      role="adjustable"
+      focusable
+      accessibilityLabel="Straighten"
+      accessibilityValue={{ min: -MOST, max: MOST, now: degrees(), text: `${degrees().toFixed(1)} degrees` }}
+      accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+      onAccessibilityAction={(e) => step(e.actionName === "increment" ? 0.5 : -0.5)}
+      onKeyDown={(e) => {
+        const by: Record<string, number> = { ArrowRight: 0.1, ArrowUp: 0.1, ArrowLeft: -0.1, ArrowDown: -0.1, PageUp: 1, PageDown: -1 };
+        if (by[e.key]) step(by[e.key]);
+        else if (e.key === "Home") step(-crop().angle);
+      }}
+      pan={{ x: dialled }}
+      onTouchStart={(e) => turning.start(e.nativeEvent.pageX)}
+      onTouchMove={(e) => turning.move(e.nativeEvent.pageX)}
+      onPanStart={drag}
+      onPanEnd={turning.end}
+      onTouchEnd={lift}
+      class="focus-visible:outline-2 focus-visible:outline-white"
+      style={{ width: props.width, height: 84, borderRadius: 12, alignItems: "center", cursor: "ew-resize" }}
+    >
+      <Text style={{ marginTop: 10, fontSize: 17, lineHeight: 24, fontWeight: "600", color: "#f2f2f3", fontVariant: ["tabular-nums"] }}>
+        {`${degrees() > 0 ? "+" : degrees() < 0 ? "−" : ""}${Math.abs(degrees()).toFixed(1)}°`}
+      </Text>
+      <View style={{ position: "absolute", left: 0, right: 0, bottom: 12, height: 24 }}>
+        <Shader source={DIAL} uniforms={{ angle }} style={{ flex: 1 }} />
+      </View>
+      <View style={{ position: "absolute", left: "50%", marginLeft: -1, bottom: 8, width: 2, height: 32, borderRadius: 1, backgroundColor: "#ffcc6b" }} />
+    </View>
+  );
+}
+
+function App() {
+  setColorScheme("dark");
+  const room = computed(() => ({ w: Math.min(windowSize().width / 2 - 24, 400), h: Math.max((windowSize().height - HEADER - TOOLS) / 2 - 14, 80) }));
+  const middle = computed(() => [windowSize().width / 2, HEADER + (windowSize().height - HEADER - TOOLS) / 2]);
+
+  const cropper = createCropper(room);
+  const { ratio, pixels, changed, undo, reset, choose } = cropper;
+  const quiet = "focus-visible:outline-2 focus-visible:outline-white active:scale-97 hover:bg-white/8";
+
+  return (
+    <View style={{ flex: 1, backgroundColor: "#121315", overflow: "hidden", userSelect: "none" }}>
+      <CropStage cropper={cropper} middle={middle()} label="Picture: a lighthouse at dusk" />
 
       <View style={{ height: HEADER, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, justifyContent: "space-between" }}>
-        <Button testID="undo" disabled={!changed()} onPress={undo} class={quiet} style={{ height: 44, minWidth: 72, paddingHorizontal: 14, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
+        <Button disabled={!changed()} onPress={undo} class={quiet} style={{ height: 44, minWidth: 72, paddingHorizontal: 14, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
           <Text style={{ fontSize: 16, fontWeight: "500", color: changed() ? "#f2f2f3" : "#6d7076" }}>Undo</Text>
         </Button>
-        <Text testID="pixels" style={{ fontSize: 14, color: "#a9acb3", fontVariant: ["tabular-nums"] }}>{pixels()}</Text>
-        <Button testID="reset" disabled={!changed()} onPress={reset} class={quiet} style={{ height: 44, minWidth: 72, paddingHorizontal: 14, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
+        <Text style={{ fontSize: 14, color: "#a9acb3", fontVariant: ["tabular-nums"] }}>{pixels()}</Text>
+        <Button disabled={!changed()} onPress={reset} class={quiet} style={{ height: 44, minWidth: 72, paddingHorizontal: 14, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
           <Text style={{ fontSize: 16, fontWeight: "500", color: changed() ? "#f2f2f3" : "#6d7076" }}>Reset</Text>
         </Button>
       </View>
@@ -627,44 +707,11 @@ function App() {
       <View style={{ flex: 1, pointerEvents: "none" }} />
 
       <View style={{ height: TOOLS, alignItems: "center" }}>
-        <View
-          testID="dial"
-          role="adjustable"
-          focusable
-          accessibilityLabel="Straighten"
-          accessibilityValue={{ min: -MOST, max: MOST, now: degrees(), text: `${degrees().toFixed(1)} degrees` }}
-          accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
-          onAccessibilityAction={(e) => step(e.actionName === "increment" ? 0.5 : -0.5)}
-          onKeyDown={(e) => {
-            const by: Record<string, number> = { ArrowRight: 0.1, ArrowUp: 0.1, ArrowLeft: -0.1, ArrowDown: -0.1, PageUp: 1, PageDown: -1 };
-            if (by[e.key]) step(by[e.key]);
-            else if (e.key === "Home") step(-crop().angle);
-          }}
-          pan={{ x: dialled }}
-          onTouchStart={(e) => {
-            down("dial");
-            dialFrom = { page: e.nativeEvent.pageX, raw: rawOf(crop().angle) };
-          }}
-          onTouchMove={(e) => degrees.set(Math.round(angleOf(rawAt(e.nativeEvent.pageX - dialFrom.page)) * 10) / 10)}
-          onPanStart={() => (dragged = true)}
-          onPanEnd={dialEnd}
-          onTouchEnd={lift}
-          class="focus-visible:outline-2 focus-visible:outline-white"
-          style={{ width: Math.min(windowSize().width - 32, 440), height: 84, borderRadius: 12, alignItems: "center", cursor: "ew-resize" }}
-        >
-          <Text testID="degrees" style={{ marginTop: 10, fontSize: 17, lineHeight: 24, fontWeight: "600", color: "#f2f2f3", fontVariant: ["tabular-nums"] }}>
-            {`${degrees() > 0 ? "+" : degrees() < 0 ? "−" : ""}${Math.abs(degrees()).toFixed(1)}°`}
-          </Text>
-          <View style={{ position: "absolute", left: 0, right: 0, bottom: 12, height: 24 }}>
-            <Shader source={DIAL} uniforms={{ angle }} style={{ flex: 1 }} />
-          </View>
-          <View style={{ position: "absolute", left: "50%", marginLeft: -1, bottom: 8, width: 2, height: 32, borderRadius: 1, backgroundColor: "#ffcc6b" }} />
-        </View>
+        <StraightenDial cropper={cropper} width={Math.min(windowSize().width - 32, 440)} />
 
         <View style={{ flexDirection: "row", gap: 6, marginTop: 14 }}>
           {RATIOS.map((r) => (
             <Button
-              testID={r.name}
               onPress={() => choose(r.ratio)}
               accessibilityState={{ selected: ratio() === r.ratio }}
               class="focus-visible:outline-2 focus-visible:outline-white active:scale-97"

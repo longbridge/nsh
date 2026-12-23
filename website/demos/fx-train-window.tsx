@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // A journey by train. The land outside is one shader that knows the whole line:
 // the finger on the line below writes one animated value, and the window shows the
 // place it points at. Left alone it is where the train is, rolling on slowly.

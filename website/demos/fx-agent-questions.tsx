@@ -1,4 +1,11 @@
 // Inspired by Agent question cards above the chat box by Mikk Martin: https://kitesmotion.com/a/agent-question-cards-above-the-chat-box-641568
+//
+// What an assistant still has to know, asked as one sentence with blanks. It asks for
+// one blank at a time, the chosen words move into the sentence, and the sentence is what
+// gets sent. A blank can also be filled by typing, and pressed again to change it.
+//
+// What to take: `Brief` with its types. It is given the blanks and the answers, and says
+// what was chosen. `read` shows how a typed line can fill several blanks at once.
 
 import {
   announce,
@@ -25,7 +32,6 @@ const MUTED = "#6a6459";
 const PAGE = "#faf8f4";
 const EDGE = "#e3ded3";
 const ACCENT = "#9c3d1a";
-const WASH = "#f8ebe3";
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9c3d1a]";
 const GLIDE: LayoutAnimationAnimation = { type: "bezier", bezier: [0.2, 0.7, 0.2, 1], duration: 220 };
 
@@ -35,9 +41,6 @@ function Appear(props: { children: JSX.Element }) {
   if (!reduceMotion()) shown.timing(1, { duration: 160, delay: 50, easing: "easeOut" });
   return <View style={{ opacity: shown }}>{props.children}</View>;
 }
-
-// A brief: one sentence with blanks. The agent asks for one blank at a time,
-// the chosen words move into the sentence, and the sentence is what gets sent.
 
 export interface Answer {
   /** The words as they stand in the sentence. */
@@ -174,11 +177,11 @@ interface Place {
 }
 
 const PLACES: Place[] = [
-  { name: "Lantern Noodles", area: "Harbour Street", price: 22, most: 10, closed: "Monday", time: "6:30 pm" },
-  { name: "Corner Table", area: "Mill Lane", price: 38, most: 12, closed: "Tuesday", time: "7:00 pm" },
-  { name: "The Long Room", area: "Old Brewery Yard", price: 45, most: 30, closed: "Monday", time: "7:30 pm" },
-  { name: "Saffron House", area: "Orchard Hill", price: 34, most: 24, closed: "Wednesday", time: "6:00 pm" },
-  { name: "Fenwick Grill", area: "Fenwick", price: 58, most: 18, closed: "Thursday", time: "8:00 pm" },
+  { name: "Pellwick Noodles", area: "Harbour Street", price: 22, most: 10, closed: "Monday", time: "6:30 pm" },
+  { name: "Brindlemoor Table", area: "Mill Lane", price: 38, most: 12, closed: "Tuesday", time: "7:00 pm" },
+  { name: "The Ostrell Room", area: "Old Brewery Yard", price: 45, most: 30, closed: "Monday", time: "7:30 pm" },
+  { name: "Zafferin House", area: "Orchard Hill", price: 34, most: 24, closed: "Wednesday", time: "6:00 pm" },
+  { name: "Corvane Grill", area: "Ferry Quarter", price: 58, most: 18, closed: "Thursday", time: "8:00 pm" },
 ];
 
 const fits = (answers: Answers) => {

@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // Hold a day and it fills like ink rising in a glass; let go early and the ink sinks back. Seven filled days run
 // together into one band. An empty day stays what it is, a day that can still be filled: nothing is counted as broken.
 //

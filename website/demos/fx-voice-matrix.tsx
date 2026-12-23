@@ -9,7 +9,7 @@
 //
 // What to take: `createField` and DOTS are the display, `createTimers` and `answer` the timers and what they say.
 // `createSession` joins them.
-import { announce, cleanup, createAnimatedValue, effect, Image, keymap, mount, reduceMotion, Shader, signal, Text, untracked, View, windowSize } from "nsh";
+import { announce, cleanup, createAnimatedValue, effect, Image, keymap, mount, reduceMotion, Scroll, Shader, signal, Text, untracked, View, windowSize } from "nsh";
 import type { AnimatedValue, ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
 
@@ -406,7 +406,7 @@ function Word(props: { text: string; dim: boolean }) {
   return <Text style={{ ...TYPE, color: props.dim ? ink.mid : ink.high, opacity: here() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160, transitionTimingFunction: "ease-out" }}>{props.text}</Text>;
 }
 
-function Caption(props: { session: Session; centered: boolean }) {
+function Caption(props: { session: Session; centered: boolean; focusMain: () => void }) {
   const s = props.session;
   return (
     <If
@@ -426,7 +426,10 @@ function Caption(props: { session: Session; centered: boolean }) {
         autoFocus
         value={s.draft()}
         onChange={({ value }) => s.draft.set(value)}
-        onSubmit={s.ask}
+        onSubmit={() => {
+          s.ask();
+          if (s.phase() !== "typing") props.focusMain();
+        }}
         submitBehavior="submit"
         returnKeyType="send"
         placeholder="5 minutes for the rice"
@@ -499,23 +502,21 @@ function App() {
   const wide = () => windowSize().width >= 820;
   const pitch = () => (wide() ? 20 : Math.min(16, Math.floor((windowSize().width - 40) / COLUMNS)));
   return (
-    <View
-      style={{ flex: 1, minHeight: 600, alignItems: "center", justifyContent: "center", gap: 16, backgroundColor: ink.page, paddingVertical: 20 }}
-    >
+    <Scroll style={{ flex: 1, backgroundColor: ink.page }} contentStyle={{ flexGrow: 1, minHeight: 600, alignItems: "center", justifyContent: "center", gap: 16, paddingVertical: 20 }}>
       <View style={{ padding: wide() ? 36 : 20, borderRadius: wide() ? 36 : 0, backgroundColor: wide() ? ink.panel : "transparent", gap: wide() ? 24 : 28 }}>
         <Display session={session} timers={timers} pitch={pitch()} />
         <View style={{ width: COLUMNS * pitch(), gap: wide() ? 20 : 28 }}>
           <TimerRow timers={timers} centered={!wide()} />
           <View style={wide() ? { flexDirection: "row", alignItems: "center", gap: 24, minHeight: 56 } : { gap: 28, alignItems: "center" }}>
             <View style={wide() ? { flex: 1 } : { width: "100%", height: 56, justifyContent: "center" }}>
-              <Caption session={session} centered={!wide()} />
+              <Caption session={session} centered={!wide()} focusMain={() => main?.focus()} />
             </View>
             <Controls session={session} main={(button) => (main = button)} />
           </View>
         </View>
       </View>
       <Text style={{ fontSize: 13, lineHeight: 18, color: "#958c7b" }}>Speak plays a recorded voice. Typing sets real timers too.</Text>
-    </View>
+    </Scroll>
   );
 }
 

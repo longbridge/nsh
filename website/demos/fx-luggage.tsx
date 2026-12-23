@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // An open case, seen from above. A tap sends a thing to its own place in it, or back; a drag
 // carries it there by hand. The case says how full it is, the forecast says what is missing,
 // and closing the case folds the lid over everything.

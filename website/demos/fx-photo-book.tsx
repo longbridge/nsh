@@ -1,4 +1,3 @@
-// Our own idea.
 import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, keymap, mount, reduceMotion, safeArea, setColorScheme, ShaderEffect, signal, Text, untracked, View } from "nsh";
 import { Button } from "nsh/base";
 import { Icon } from "./palette";

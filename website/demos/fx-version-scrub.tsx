@@ -1,5 +1,3 @@
-// Our own idea.
-//
 // The history of a page, read by dragging along it. All its versions are set
 // before anything moves; the finger writes one animated value, and every word
 // reads its place and its visibility from it. Words that changed go and come,

@@ -10,7 +10,7 @@
 //
 // What to take: `createTicket` fills the fields from what is heard, and undoes it. RULE is the line that ripples, for
 // any level from 0 to 1.
-import { announce, cleanup, createAnimatedValue, effect, Image, keymap, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
+import { announce, cleanup, createAnimatedValue, effect, Image, keymap, mount, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
 import type { ViewRef } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
 
@@ -337,7 +337,7 @@ function App() {
   });
   return (
     // Placed from the top: a line that wraps pushes down what is under it and moves nothing above.
-    <View style={{ flex: 1, minHeight: 640, alignItems: "center", gap: 20, backgroundColor: ink.page, paddingHorizontal: wide() ? 24 : 12, paddingBottom: 20, paddingTop: Math.max(20, (windowSize().height - (wide() ? 450 : 560)) / 2) }}>
+    <Scroll style={{ flex: 1, backgroundColor: ink.page }} contentStyle={{ flexGrow: 1, minHeight: 640, alignItems: "center", gap: 20, paddingHorizontal: wide() ? 24 : 12, paddingBottom: 20, paddingTop: Math.max(20, (windowSize().height - (wide() ? 450 : 560)) / 2) }}>
       <View style={{ width: "100%", maxWidth: 660, padding: wide() ? 32 : 20, gap: 24, borderRadius: 14, backgroundColor: ink.paper }}>
         <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 16 }}>
           <View style={{ flex: 1, gap: 2 }}>
@@ -366,7 +366,7 @@ function App() {
           <Text style={{ fontSize: 13, color: ink.mid }}>Try it with the microphone blocked</Text>
         </Switch>
       </View>
-    </View>
+    </Scroll>
   );
 }
 
