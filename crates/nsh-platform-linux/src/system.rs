@@ -111,7 +111,7 @@ const FADE_IN: f64 = 150.0;
 const FADE_OUT: f64 = 120.0;
 
 const CSS: &str = "
-window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark { background: none; }
+window.nsh-transparent { background: none; }
 window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
 /* An alert sits over the window undimmed, as a macOS sheet does: its card's
    shadow sets it apart. An action sheet dims what is behind it. */
@@ -357,7 +357,7 @@ pub(crate) fn watch_environment(surface: &Rc<Surface>) {
 
 /// Installs what every surface shares (once per thread): the style sheet
 /// and the synchronous GTK settings signals.
-fn install() {
+pub(crate) fn install() {
     ensure_initial_dark();
     if SYSTEM.with(|s| std::mem::replace(&mut s.borrow_mut().installed, true)) {
         return;

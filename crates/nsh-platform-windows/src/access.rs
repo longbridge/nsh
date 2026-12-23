@@ -36,7 +36,8 @@
 //! `activate` action), Toggle (`accessibilityState.checked`),
 //! ExpandCollapse (`expanded`), SelectionItem (tabs, radios, options,
 //! `selected`), RangeValue (the `accessibilityValue` of sliders, progress
-//! bars, ...), Value (inputs) and Scroll (scroll views).
+//! bars, ...), Value (inputs), Scroll (scroll views), and Grid / GridItem /
+//! Table / TableItem (tables, grids, rows, cells, and column headers).
 //!
 //! Events are raised only while a client listens (`UiaClientsAreListening`,
 //! checked once per batch): the mount hooks queue the views a batch
@@ -47,6 +48,7 @@
 //! notification for changed labels and texts in live regions
 //! (`accessibilityLiveRegion`; UIA's equivalent of announcements).
 
+mod table;
 mod text_spans;
 mod uia;
 
@@ -183,8 +185,16 @@ pub(crate) enum Control {
     List,
     /// `UIA_ListItemControlTypeId`.
     ListItem,
-    /// A group read as "grid" (UIA's data grids need the Grid pattern).
+    /// `UIA_DataGridControlTypeId`.
     Grid,
+    /// `UIA_TableControlTypeId`.
+    Table,
+    /// A data item read as "row".
+    Row,
+    /// `UIA_DataItemControlTypeId` (a table or grid cell).
+    Cell,
+    /// `UIA_HeaderItemControlTypeId`.
+    ColumnHeader,
     /// `UIA_GroupControlTypeId`.
     Group,
     /// `UIA_PaneControlTypeId` (scroll views).
@@ -278,7 +288,7 @@ impl Control {
             Control::RadioGroup => "radio group",
             Control::Switch => "toggle switch",
             Control::Timer => "timer",
-            Control::Grid => "grid",
+            Control::Row => "row",
             Control::Dialog => "dialog",
             Control::AlertDialog => "alert dialog",
             Control::TabPanel => "tab panel",
@@ -372,10 +382,12 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         // A listbox is UIA's list, as browsers map ARIA's `listbox`.
         Role::List | Role::Listbox => Control::List,
         Role::Option => Control::ListItem,
-        Role::Grid | Role::Table => Control::Grid,
-        Role::Row | Role::Cell | Role::ColumnHeader | Role::RowGroup | Role::Group => {
-            Control::Group
-        }
+        Role::Grid => Control::Grid,
+        Role::Table => Control::Table,
+        Role::Row => Control::Row,
+        Role::Cell => Control::Cell,
+        Role::ColumnHeader => Control::ColumnHeader,
+        Role::RowGroup | Role::Group => Control::Group,
         Role::Region => Control::Region,
         Role::Navigation => Control::Navigation,
         Role::Tree => Control::Tree,
@@ -538,12 +550,14 @@ pub(crate) fn name_of(view: &NshView) -> Option<String> {
         // Hidden runs are not read.
         return Some(t.text.visible_text().into_owned());
     }
-    let grouping = match part(&s) {
-        Part::Element(c) => groups(&s, c),
+    let gather = match part(&s) {
+        // Column headers gather fallback text for UIA header-item queries
+        // without folding their children out of the accessibility tree.
+        Part::Element(c) => groups(&s, c) || c == Control::ColumnHeader,
         _ => false,
     };
     drop(s);
-    if !grouping {
+    if !gather {
         return None;
     }
     let mut name = String::new();
@@ -1142,6 +1156,13 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
                     for (span_id, old_name, new_name) in span_name_changes {
                         uia::span_name_changed(surface, view, span_id, &old_name, &new_name);
                     }
+                }
+                if (old.name != spec.name || text_changed)
+                    && let Some(parent) = parent_element(view)
+                    && part_of(&parent) == Part::Element(Control::ColumnHeader)
+                    && parent.try_state().is_some_and(|ps| !has_own_name(&ps))
+                {
+                    uia::name_changed(surface, &parent);
                 }
             }
             // Folded into an element: its name follows this one's text.
@@ -1961,6 +1982,55 @@ mod tests {
     }
 
     #[test]
+    fn table_and_grid_roles_and_header_names() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        for (role, control) in [
+            (Role::Table, Control::Table),
+            (Role::Grid, Control::Grid),
+            (Role::Row, Control::Row),
+            (Role::Cell, Control::Cell),
+            (Role::ColumnHeader, Control::ColumnHeader),
+            (Role::RowGroup, Control::Group),
+        ] {
+            assert_eq!(
+                control_for(&with_role(role), ViewKind::View, false),
+                Some(control),
+                "{role:?}"
+            );
+            // Declared table roles win over press handlers.
+            assert_eq!(
+                control_for(&with_role(role), ViewKind::View, true),
+                Some(control),
+                "{role:?} pressable"
+            );
+        }
+        assert_eq!(Control::Row.localized(), Some("row"));
+        assert_eq!(Control::Grid.localized(), None);
+        assert_eq!(Control::Table.localized(), None);
+        assert_eq!(Control::ColumnHeader.localized(), None);
+
+        // An unlabelled column header gathers its text name while keeping
+        // the child text reachable; an unlabelled cell leaves its name empty.
+        let header = view(2, ViewKind::View, with_role(Role::ColumnHeader));
+        let header_text = text(4, "Price");
+        header.insert_before(&root, None);
+        header_text.insert_before(&header, None);
+        assert_eq!(name_of(&header).as_deref(), Some("Price"));
+        assert_eq!(ids(&element_children(&header, false)), [4]);
+        assert_eq!(exposed(&header_text), Ok(Some(header_text.clone())));
+
+        let cell = view(6, ViewKind::View, with_role(Role::Cell));
+        let cell_text = text(8, "42");
+        cell.insert_before(&root, None);
+        cell_text.insert_before(&cell, None);
+        assert_eq!(name_of(&cell), None);
+        assert_eq!(ids(&element_children(&cell, false)), [8]);
+        assert_eq!(exposed(&cell_text), Ok(Some(cell_text)));
+    }
+
+    #[test]
     fn elements() {
         let (root, all) = tree();
         // Plain containers are flattened, hidden subtrees skipped.
@@ -2759,6 +2829,17 @@ mod tests {
         btn_text.insert_before(&button, None);
         assert_eq!(name_of(&button).as_deref(), Some("See docs"));
         assert!(element_children(&button, false).is_empty());
+
+        // An unlabelled column header is named by its linked Text, which stays
+        // an element with its links.
+        let header = view(20, ViewKind::View, with_role(Role::ColumnHeader));
+        let header_text = view(22, ViewKind::Text, Accessibility::default());
+        set_linked_text(&header_text, "Price help", vec![press_link(6, 10, 17)]);
+        header.insert_before(&root, None);
+        header_text.insert_before(&header, None);
+        assert_eq!(name_of(&header).as_deref(), Some("Price help"));
+        assert_eq!(ids(&element_children(&header, false)), [22]);
+        assert_eq!(part(&header_text.state()), Part::Element(Control::Group));
 
         // Inside an unlabelled Alert, a linked Text still announces whole text.
         let alert = view(16, ViewKind::View, with_role(Role::Alert));

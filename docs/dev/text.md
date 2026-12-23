@@ -119,6 +119,11 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
+  AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
+  out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
+  coming to it measures it with and without its limit, and only then are the hint's nodes made. They are released when
+  the pointer leaves. A hint of the app's on the text or around it (a `tooltip`, a link's URL) goes first.
 - Words stay whole where a text's box takes its width from its content (an absolutely positioned label, an item
   not stretched across a column): the core measures it as CSS's fit-content, no narrower than its longest word
   (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between
@@ -341,8 +346,11 @@
   moves its background and decorations. DirectWrite (Windows) shifts each run's baseline in `WinLayout`, splits runs
   across differing shifts (keeping default shaping without `SetTypography`, so kerning stays identical across
   paragraphs), grows the line by the shifted font's extent (without shifting half-leading on fixed `lineHeight`), and
-  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux), GPUI and the terminal draw
-  shifted runs on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote
+  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux) places each shifted run's box
+  with a rise and a line height (`shifted_box`, `natural_line_heights`), so the line grows to hold the run's line box, or
+  with a fixed `lineHeight` only where its font reaches past that; `LinuxLayout` raises the run's baseline, which glyphs,
+  backgrounds and decorations follow. GPUI and the terminal draw shifted runs on the baseline so far (their attachments
+  shift). `TextView` sets `super` on `<sup>` and footnote
   references and `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub`
   from the app's part classes.
 - **Hidden spans**: `visibility: "hidden"` on a nested `<Text>` (`.invisible()`) marks its runs, and those of the

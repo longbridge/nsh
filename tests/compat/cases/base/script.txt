@@ -6359,6 +6359,24 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-menu-header
+tap id:case-base-menu-header
+absent MhSortBy
+# The menu's sheet, from its top: the grabber (16), the header, the items.
+tap id:mh-menu
+expect MhSortBy
+expect MhName
+frame id:mh-header 0 0 390 24
+frame parent:id:mh-header 0 16 390 24
+# A choice closes it; the header comes with the next opening.
+tap text:MhName
+absent MhSortBy
+tap id:mh-menu
+expect MhSortBy
+tap text:MhName
+absent MhSortBy
+covers [props] Menu.header
+covers [props] ContextMenu.header
 # base-dropdown-presentation
 tap id:case-base-dropdown-presentation
 expect Presentation: popover

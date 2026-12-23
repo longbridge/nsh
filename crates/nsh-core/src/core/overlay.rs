@@ -50,7 +50,9 @@
 //! Escape does with one shown what it does without it. The overlay hears
 //! what it asks for (`Show`, `Dismiss`, with the [`HintReason`]), so a component owning it
 //! (`nsh-base`'s `Tooltip`) can decide instead ([`OverlayConfig::open`]). An element's `tooltip` is a
-//! hint overlay the core makes inside the element ([`Core::set_tooltip`]).
+//! hint overlay the core makes inside the element ([`Core::set_tooltip`]);
+//! so is the one a text cut by its line limit shows all of itself in
+//! (`cut_text.rs`).
 
 use rustc_hash::FxHashMap;
 use taffy::NodeId as LayoutId;
@@ -84,6 +86,9 @@ pub(super) mod watch {
     /// view is told `onPressOutside`, so a secondary click outside the
     /// overlay only closes it ([`crate::input::ContextMenuTarget::Dismiss`]).
     pub(in crate::core) const HOST: u8 = 4;
+    /// The pointer coming and going, for all of a text that can be cut
+    /// (`cut_text.rs`).
+    pub(in crate::core) const CUT: u8 = 8;
 }
 
 /// How far from its anchor an overlay whose platform places it may go, for
@@ -308,6 +313,9 @@ pub(super) struct Overlays {
     /// leaves the child, or the child stops listening to it:
     /// [`Core::sync_hovered_anchors`]).
     pub(super) hovered_anchors: Vec<Key>,
+    /// The cut text the pointer is on, with the hint made for it
+    /// (`cut_text.rs`).
+    pub(super) cut_text: Option<super::cut_text::CutText>,
     /// Elements whose tooltip content has not yet been checked for hint
     /// overlay adoption ([`Core::adopt_hint_tooltips`]).
     pub(super) unadopted_tooltips: Vec<NodeId>,
@@ -994,6 +1002,7 @@ impl<M: TextEngine> Core<M> {
     /// made or given up (a scroll's rows) look at the overlays in them
     /// alone (`queued`), and the listeners at those in the view (`near`).
     pub(super) fn sync_overlays(&mut self) {
+        self.sync_cut_text();
         if self.overlays.is_empty() {
             self.overlay_state.hosts_dirty = false;
             self.overlay_state.queued.clear();
@@ -1739,7 +1748,11 @@ impl<M: TextEngine> Core<M> {
         let Ok(anchor) = self.key(id) else {
             return;
         };
-        if self.nodes[anchor as usize].overlay_watched & watch::HINT == 0 {
+        if kind == EventKind::MouseEnter {
+            self.show_cut_text(anchor);
+        }
+        if self.nodes[anchor as usize].overlay_watched & watch::HINT == 0 && !self.has_cut_text(id)
+        {
             return;
         }
         if kind == EventKind::MouseMove {
@@ -1844,6 +1857,7 @@ impl<M: TextEngine> Core<M> {
                         self.hint_wait(key);
                     }
                 }
+                self.hide_cut_text(id);
             }
         }
     }
@@ -1911,7 +1925,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The hint overlays shown against anchor `anchor`.
-    fn hints_of(&self, anchor: Key) -> Vec<Key> {
+    pub(super) fn hints_of(&self, anchor: Key) -> Vec<Key> {
         let mut out = Vec::new();
         if self
             .nodes

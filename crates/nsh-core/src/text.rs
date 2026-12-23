@@ -1809,6 +1809,27 @@ pub trait TextEngine {
         let _ = data;
         Err("this text engine does not support custom fonts".to_owned())
     }
+
+    /// Registers a font directly from its file on disk, avoiding an in-memory
+    /// read when the text engine supports file-backed loading.
+    ///
+    /// Engines that support file-backed loading invoke `resolve` to locate the
+    /// font file on disk; byte-only engines inherit the default implementation
+    /// and never call `resolve`.
+    ///
+    /// Returns `Ok(true)` if the font was registered from the resolved path (or
+    /// was already registered), `Ok(false)` if the caller should fall back to
+    /// reading the bytes and calling [`TextEngine::register_font`] (including
+    /// when `resolve` returns `None`), or `Err` if file-backed registration
+    /// failed.
+    #[doc(hidden)]
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        let _ = resolve;
+        Ok(false)
+    }
 }
 
 /// A shared engine, e.g. one the core lays text out with and canvas
@@ -1899,6 +1920,13 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
         (**self).register_font(data)
+    }
+
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        (**self).register_font_file(resolve)
     }
 }
 
