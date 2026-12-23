@@ -2809,7 +2809,8 @@ pub struct ContextMenuProps {
     /// place of the children; a chosen item comes back as
     /// `onSelect({ id })`. `MenuButton`'s items: ids, labels, SF Symbols
     /// (SVG icons on Android), checks, single choices, disabled and
-    /// destructive items, submenus and sections. On every other platform
+    /// destructive items, submenus and sections, and items that keep the
+    /// menu open (`closeOnSelect`); new items change an open menu at once. On every other platform
     /// `items`, `title` and `onSelect` are not used: the children are the
     /// menu, drawn as without `items`.
     #[prop(default)]
@@ -3316,6 +3317,13 @@ fn system_menu(
                     };
                     change(true, reason);
                     cx.emit(ContextMenuEvents::Open);
+                }
+                // An item that keeps the menu open: the choice alone, as a
+                // drawn menu's item with `closeOnSelect` false.
+                "selectOpen" => {
+                    if let Some(id) = event.data.as_str() {
+                        cx.emit(ContextMenuEvents::Select(SharedString::from(id.to_owned())));
+                    }
                 }
                 "select" => {
                     if let Some(id) = event.data.as_str() {

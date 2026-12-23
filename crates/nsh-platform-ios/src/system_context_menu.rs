@@ -1,9 +1,10 @@
 //! `nsh/base`'s `ContextMenu` given `items`, on iOS: the system's context
-//! menu (`UIContextMenuInteraction`), made from the mounted items and
-//! answered natively; the trigger is what the system lifts, or the app's
+//! menu (`UIContextMenuInteraction`), made from the mounted items, which
+//! change an open one too, and answered natively; the trigger is what the system lifts, or the app's
 //! preview when it has one. JS hears about it afterwards: `open`, then a
 //! chosen action's `select` with the app's id (or `previewPress`), then
-//! `close`.
+//! `close`; an action that keeps the menu open is a `selectOpen`, told at
+//! once.
 
 use std::{
     cell::{Cell, RefCell},
@@ -20,7 +21,7 @@ use objc2::{
     runtime::ProtocolObject,
 };
 use objc2_core_foundation::CGPoint;
-use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol};
 use objc2_ui_kit::{
     UIContextMenuConfiguration, UIContextMenuInteraction, UIContextMenuInteractionAnimating,
     UIContextMenuInteractionAppearance, UIContextMenuInteractionCommitAnimating,
@@ -32,7 +33,9 @@ use objc2_ui_kit::{
 use crate::{
     component::{ComponentContext, ComponentFactory, NativeComponent},
     decor::PreviewBorder,
-    system_menu_button::{Choose, Entry, elements, keep_item_order, parse_items},
+    system_menu_button::{
+        Choose, Chosen, Entry, keep_item_order, parse_items, update_open, whole_menu,
+    },
 };
 
 /// One opening of the menu. UIKit runs a chosen action's handler around
@@ -48,8 +51,8 @@ struct Opening {
 
 /// What the user chose in the menu.
 enum Choice {
-    /// An action, by the app's id.
-    Action(String),
+    /// An action.
+    Action(Chosen),
     /// The app's preview.
     Preview,
 }
@@ -57,7 +60,7 @@ enum Choice {
 impl Choice {
     fn tell(self, context: &ComponentContext) {
         match self {
-            Choice::Action(id) => context.emit("select", JsonValue::from(id)),
+            Choice::Action(chosen) => chosen.tell(context),
             Choice::Preview => context.emit("previewPress", JsonValue::Null),
         }
     }
@@ -71,6 +74,9 @@ pub(crate) struct Ivars {
     previews: Cell<bool>,
     /// The menu is up: from `willDisplay` to `willEnd`.
     shown: Cell<bool>,
+    /// The items changed since the opening's menu was made, before it was
+    /// up.
+    stale: Cell<bool>,
     /// Menus going away: from `willEnd` until their `close` is told, after
     /// the dismissal animation. No menu opens meanwhile (#3158).
     ending: Rc<Ending>,
@@ -192,6 +198,9 @@ define_class!(
         ) {
             let ivars = self.ivars();
             ivars.shown.set(true);
+            if ivars.stale.take() {
+                self.update_soon();
+            }
             // Rich: a held finger, the lifted preview; compact: the
             // secondary button's menu at the pointer.
             let by = if interaction.menuAppearance() == UIContextMenuInteractionAppearance::Compact
@@ -293,6 +302,7 @@ impl NshContextMenu {
             disabled: Cell::new(false),
             previews: Cell::new(false),
             shown: Cell::new(false),
+            stale: Cell::new(false),
             ending: Rc::default(),
             context,
             interaction: RefCell::default(),
@@ -394,15 +404,8 @@ impl NshContextMenu {
         let mtm = self.mtm();
         let opening = Rc::new(Opening::default());
         ivars.opening.replace(Some(opening.clone()));
-        let context = ivars.context.clone();
-        // A menu made on each open shows the app's checks without help.
-        let choose: Choose = Rc::new(move |id, _| opening.choose(Choice::Action(id), &context));
-        let children = elements(&ivars.entries.borrow(), false, &choose, mtm);
-        let menu = UIMenu::menuWithTitle_children(
-            &NSString::from_str(&ivars.title.borrow()),
-            &children,
-            mtm,
-        );
+        ivars.stale.set(false);
+        let menu = self.menu(&opening);
         // The menu is made now, from the items mounted beforehand; the
         // system's suggested elements are left out, as the app's menu is
         // all it shows.
@@ -440,6 +443,61 @@ impl NshContextMenu {
         };
         keep_item_order(&configuration);
         Some(configuration)
+    }
+
+    /// The menu of the items for `opening`.
+    fn menu(&self, opening: &Rc<Opening>) -> Retained<UIMenu> {
+        let ivars = self.ivars();
+        let mtm = self.mtm();
+        let choose: Choose = {
+            let (opening, context) = (opening.clone(), ivars.context.clone());
+            let this = Weak::from_retained(&self.retain());
+            Rc::new(move |chosen: Chosen| {
+                if !chosen.stays_open {
+                    return opening.choose(Choice::Action(chosen), &context);
+                }
+                let single = chosen.single;
+                chosen.tell(&context);
+                // UIKit moves a single-selection menu's check itself: made
+                // again, on the main queue's next turn, the menu shows the
+                // app's.
+                if single && let Some(this) = this.load() {
+                    this.update_soon();
+                }
+            })
+        };
+        whole_menu(&ivars.title.borrow(), &ivars.entries.borrow(), &choose, mtm)
+    }
+
+    /// New items or a new title: an open menu shows them; without items it
+    /// closes.
+    fn update_shown(&self) {
+        let ivars = self.ivars();
+        if !ivars.shown.get() {
+            ivars.stale.set(true);
+            return;
+        }
+        let opening = ivars.opening.borrow().clone();
+        let interaction = ivars.interaction.borrow().as_ref().map(|(i, _)| i.clone());
+        let (Some(opening), Some(interaction)) = (opening, interaction) else {
+            return;
+        };
+        if ivars.entries.borrow().is_empty() {
+            interaction.dismissMenu();
+        } else {
+            update_open(&interaction, &self.menu(&opening));
+        }
+    }
+
+    /// [`Self::update_shown`] on the main queue's next turn.
+    fn update_soon(&self) {
+        let this = MainThreadBound::new(Weak::from_retained(&self.retain()), self.mtm());
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("the main queue");
+            if let Some(menu) = this.into_inner(mtm).load() {
+                menu.update_shown();
+            }
+        });
     }
 
     /// The trigger as the system lifts it: itself, clipped to its outline
@@ -569,12 +627,12 @@ impl NativeComponent for SystemContextMenu {
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         let ivars = self.view.ivars();
         match name {
-            // A menu shown keeps the items it opened with; new ones are the
-            // next opening's.
             "items" => {
-                ivars.entries.replace(parse_items(
-                    value.and_then(JsonValue::as_array).map_or(&[], |v| v),
-                ));
+                let entries = parse_items(value.and_then(JsonValue::as_array).map_or(&[], |v| v));
+                if entries != *ivars.entries.borrow() {
+                    ivars.entries.replace(entries);
+                    self.view.update_shown();
+                }
             }
             "title" => {
                 ivars.title.replace(
@@ -583,6 +641,7 @@ impl NativeComponent for SystemContextMenu {
                         .unwrap_or_default()
                         .to_owned(),
                 );
+                self.view.update_shown();
             }
             "preview" => {
                 ivars

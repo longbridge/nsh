@@ -10,7 +10,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::CStr,
     rc::Weak,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -564,13 +564,17 @@ impl IosNative {
         self.finger(to.0, to.1, Phase::Up);
     }
 
-    /// Waits for the system menus to go after a tap that `done` them.
-    fn menu_closed(&self, done: &str) -> Result<(), String> {
+    /// Waits for the system menus to go after a tap that `done` them, or for
+    /// a choice that `left_open` tells of (`closeOnSelect` false).
+    fn menu_closed(&self, done: &str, left_open: impl Fn() -> bool) -> Result<(), String> {
         let since = Instant::now();
         while self
             .on_main(|_, window| !system_menus(window).is_empty())
             .unwrap_or(false)
         {
+            if left_open() {
+                return Ok(());
+            }
             if since.elapsed() > SYSTEM_MOVES {
                 return Err(format!(
                     "the menu stays open after it was {done} (a disabled item?)"
@@ -1249,6 +1253,8 @@ impl Native for IosNative {
     }
 
     fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
+        let stayed_open = || crate::system_menu_button::STAYED_OPEN.load(Ordering::Relaxed);
+        let before = stayed_open();
         for (i, title) in path.iter().enumerate() {
             let title = title.clone();
             // A submenu's items show once it opens.
@@ -1277,7 +1283,7 @@ impl Native for IosNative {
             }
             self.tap(x, y, TAP);
         }
-        self.menu_closed("chosen")
+        self.menu_closed("chosen", || stayed_open() != before)
     }
 
     fn close_menu(&self) -> Result<(), String> {
@@ -1285,7 +1291,7 @@ impl Native for IosNative {
             .on_main(|_, window| outside_menus(window))
             .ok_or("the window is gone")?;
         self.tap(x, y, TAP);
-        self.menu_closed("closed")
+        self.menu_closed("closed", || false)
     }
 
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String> {

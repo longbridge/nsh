@@ -2,8 +2,9 @@
 //! app's content whose `UIMenu` is its primary action
 //! (`showsMenuAsPrimaryAction`, iOS 14), so a tap, VoiceOver's activation
 //! or a hardware keyboard's opens the system's menu at once, without asking
-//! JS. The menu is made from the `items` prop as it changes; a chosen
-//! action emits `select` with the app's id. The menu grows out of the
+//! JS. The menu is made from the `items` prop as it changes, an open one
+//! included; a chosen action emits `select` with the app's id, or
+//! `selectOpen` when it keeps the menu open (`closeOnSelect` false). The menu grows out of the
 //! app's content around the button (its preview), which UIKit hides while
 //! the menu is up, as it does a system button.
 //!
@@ -11,21 +12,29 @@
 //! `accessibilityLabel`, with `accessibilityHint` describing its action):
 //! the app's content under it is drawn, not read twice.
 
-use std::{cell::Cell, ptr::NonNull, rc::Rc};
+use std::{
+    cell::Cell,
+    ptr::NonNull,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_core::JsonValue;
 use objc2::{
-    ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
+    runtime::ProtocolObject,
 };
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
+use objc2_core_foundation::CGRect;
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSProcessInfo, NSString};
 use objc2_ui_kit::{
-    UIAction, UIButton, UIButtonType, UIColor, UIContextMenuConfiguration,
-    UIContextMenuConfigurationElementOrder, UIContextMenuInteraction, UIControl, UIImage, UIMenu,
-    UIMenuElement, UIMenuElementAttributes, UIMenuElementState, UIMenuOptions, UIPreviewParameters,
-    UIResponder, UITargetedPreview, UIView, UIWindow,
+    UIAction, UIButton, UIColor, UIContextMenuConfiguration,
+    UIContextMenuConfigurationElementOrder, UIContextMenuInteraction,
+    UIContextMenuInteractionAnimating, UIControl, UIImage, UIMenu, UIMenuElement,
+    UIMenuElementAttributes, UIMenuElementState, UIMenuOptions, UIPreviewParameters, UIResponder,
+    UITargetedPreview, UIView, UIWindow,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -42,6 +51,8 @@ pub(crate) struct Entry {
     checked: Option<bool>,
     disabled: bool,
     destructive: bool,
+    /// Choosing it leaves the menu open (`closeOnSelect` false).
+    keeps_open: bool,
     items: Vec<Entry>,
     inline: bool,
     /// Its actions are one choice (`UIMenuOptions.singleSelection`).
@@ -78,6 +89,7 @@ fn parse_level(items: &[JsonValue], depth: usize) -> Vec<Entry> {
                 checked: item.get("checked").and_then(JsonValue::as_bool),
                 disabled: flag("disabled"),
                 destructive: flag("destructive"),
+                keeps_open: item.get("closeOnSelect").and_then(JsonValue::as_bool) == Some(false),
                 items: if depth + 1 < MAX_DEPTH {
                     parse_level(
                         item.get("items")
@@ -93,6 +105,15 @@ fn parse_level(items: &[JsonValue], depth: usize) -> Vec<Entry> {
             }
         })
         .collect()
+}
+
+/// Whether the system can leave a menu open after a choice: iOS 16's
+/// `keepsMenuPresented`. A Mac shows its own menus, for Catalyst and for an
+/// iPad app alike, and those close on every choice.
+fn can_stay_open() -> bool {
+    !cfg!(target_abi = "macabi")
+        && !NSProcessInfo::processInfo().isiOSAppOnMac()
+        && objc2::available!(ios = 16.0)
 }
 
 /// An action's attributes: a disabled submenu disables what it holds.
@@ -154,49 +175,153 @@ pub(crate) fn keep_item_order(shower: &NSObject) {
     }
 }
 
-/// What a chosen action does with its id, told whether the action is one
-/// of a single-selection menu's own.
-pub(crate) type Choose = Rc<dyn Fn(String, bool)>;
-
-/// The menu's elements for `entries`; each action passes its id to
-/// `choose`.
-pub(crate) fn elements(
-    entries: &[Entry],
-    disabled: bool,
-    choose: &Choose,
-    mtm: MainThreadMarker,
-) -> Retained<NSArray<UIMenuElement>> {
-    level(entries, disabled, false, choose, mtm)
+/// A chosen action.
+pub(crate) struct Chosen {
+    /// The app's id.
+    pub(crate) id: String,
+    /// It is one of a single-selection menu's own.
+    pub(crate) single: bool,
+    /// The menu stays open after it.
+    pub(crate) stays_open: bool,
 }
 
-/// One menu's elements; `single` when that menu is a single selection.
+impl Chosen {
+    /// Tells the app, by the event that says whether the menu stays open.
+    pub(crate) fn tell(self, context: &ComponentContext) {
+        if self.stays_open {
+            STAYED_OPEN.fetch_add(1, Ordering::Relaxed);
+        }
+        let event = if self.stays_open {
+            "selectOpen"
+        } else {
+            "select"
+        };
+        context.emit(event, JsonValue::from(self.id));
+    }
+}
+
+/// How many choices left their menu open: the test agent sees by it that a
+/// choice was made though the menu did not go (`agent.rs`).
+pub(crate) static STAYED_OPEN: AtomicU64 = AtomicU64::new(0);
+
+/// What a chosen action does.
+pub(crate) type Choose = Rc<dyn Fn(Chosen)>;
+
+/// The identifiers of the elements of `entries` under the menu `under`: the
+/// app's id, else the label, so the same item in new items has the same one
+/// wherever it moved. UIKit then changes an open menu's rows rather than
+/// replacing them, and an open submenu is found again ([`find`]).
+fn identifiers(under: &str, entries: &[Entry]) -> Vec<String> {
+    let mut made: Vec<String> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = if entry.id.is_empty() {
+            &entry.label
+        } else {
+            &entry.id
+        };
+        let mut identifier = format!("{under}\u{1f}{name}");
+        if made.contains(&identifier) {
+            identifier = format!("{identifier}\u{1f}{}", made.len());
+        }
+        made.push(identifier);
+    }
+    made
+}
+
+/// The identifier of a whole menu.
+const ROOT: &str = "nsh.menu";
+
+/// A whole menu of `entries` titled `title`.
+pub(crate) fn whole_menu(
+    title: &str,
+    entries: &[Entry],
+    choose: &Choose,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
+    let children = level(ROOT, entries, false, false, choose, mtm);
+    UIMenu::menuWithTitle_image_identifier_options_children(
+        &NSString::from_str(title),
+        None,
+        Some(&NSString::from_str(ROOT)),
+        UIMenuOptions::empty(),
+        &children,
+        mtm,
+    )
+}
+
+/// Shows `menu` ([`whole_menu`]) in place of the menu `interaction` has
+/// open, each submenu open in it by its new self; nothing when none is.
+pub(crate) fn update_open(interaction: &UIContextMenuInteraction, menu: &UIMenu) {
+    let menu = menu.retain();
+    let block = RcBlock::new(move |shown: NonNull<UIMenu>| -> NonNull<UIMenu> {
+        // SAFETY: UIKit passes a menu that lives through the call.
+        let id = unsafe { shown.as_ref() }.identifier();
+        // A submenu gone from the items stays as it was until it closes.
+        find(&menu, &id).map_or(shown, |new| {
+            // A block returns its object autoreleased.
+            NonNull::new(Retained::autorelease_return(new)).unwrap_or(shown)
+        })
+    });
+    // SAFETY: the block returns a valid menu: the one passed, or one the
+    // autorelease pool keeps for the caller.
+    unsafe { interaction.updateVisibleMenuWithBlock(&block) };
+}
+
+/// The menu identified by `id` in `menu`, itself included.
+fn find(menu: &UIMenu, id: &NSString) -> Option<Retained<UIMenu>> {
+    if menu.identifier().isEqualToString(id) {
+        return Some(menu.retain());
+    }
+    menu.children()
+        .iter()
+        .filter_map(|child| child.downcast::<UIMenu>().ok())
+        .find_map(|child| find(&child, id))
+}
+
+/// The elements of the menu identified by `under`; `single` when that menu is a single
+/// selection.
 fn level(
+    under: &str,
     entries: &[Entry],
     disabled: bool,
     single: bool,
     choose: &Choose,
     mtm: MainThreadMarker,
 ) -> Retained<NSArray<UIMenuElement>> {
+    let can_stay_open = can_stay_open();
     let made: Vec<Retained<UIMenuElement>> = entries
         .iter()
-        .map(|entry| {
+        .zip(identifiers(under, entries))
+        .map(|(entry, identifier)| {
             let image = symbol(&entry.icon);
             if entry.items.is_empty() {
                 let id = entry.id.clone();
                 let choose = choose.clone();
-                let handler = RcBlock::new(move |_: NonNull<UIAction>| choose(id.clone(), single));
+                let stays_open = entry.keeps_open && can_stay_open;
+                let handler = RcBlock::new(move |_: NonNull<UIAction>| {
+                    choose(Chosen {
+                        id: id.clone(),
+                        single,
+                        stays_open,
+                    })
+                });
                 // SAFETY: the handler is a block UIKit copies and runs on
-                // the main thread once the menu closes with this action.
+                // the main thread once the menu closes with this action, or
+                // at once when the action keeps the menu open.
                 let action = unsafe {
                     UIAction::actionWithTitle_image_identifier_handler(
                         &NSString::from_str(&entry.label),
                         image.as_deref(),
-                        None,
+                        Some(&NSString::from_str(&identifier)),
                         RcBlock::as_ptr(&handler),
                         mtm,
                     )
                 };
-                action.setAttributes(attributes(entry, disabled));
+                let mut attributes = attributes(entry, disabled);
+                if stays_open {
+                    attributes |= UIMenuElementAttributes::KeepsMenuPresented;
+                }
+                action.setAttributes(attributes);
                 // iOS 15, the deployment target.
                 if !entry.subtitle.is_empty() {
                     action.setSubtitle(Some(&NSString::from_str(&entry.subtitle)));
@@ -211,6 +336,7 @@ fn level(
                 Retained::into_super(action)
             } else {
                 let children = level(
+                    &identifier,
                     &entry.items,
                     disabled || entry.disabled,
                     entry.single_selection,
@@ -220,7 +346,7 @@ fn level(
                 let menu = UIMenu::menuWithTitle_image_identifier_options_children(
                     &NSString::from_str(&entry.label),
                     image.as_deref(),
-                    None,
+                    Some(&NSString::from_str(&identifier)),
                     options(entry),
                     &children,
                     mtm,
@@ -232,11 +358,17 @@ fn level(
     NSArray::from_retained_slice(&made)
 }
 
+/// Whether a button's menu is up: from `willDisplay` to `willEnd`, not
+/// while it goes, when new items are the next opening's.
+#[derive(Default)]
+struct Shown(Cell<bool>);
+
 define_class!(
     /// The transparent button over a `MenuButton`'s content: inside its
     /// element it is all VoiceOver reaches.
     #[unsafe(super(UIButton, UIControl, UIView, UIResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Shown]
     struct NshMenuButton;
 
     impl NshMenuButton {
@@ -312,6 +444,45 @@ define_class!(
             self.trigger_preview().or(button)
         }
 
+        #[unsafe(method(contextMenuInteraction:willDisplayMenuForConfiguration:animator:))]
+        fn will_display(
+            &self,
+            interaction: &UIContextMenuInteraction,
+            configuration: &UIContextMenuConfiguration,
+            animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
+        ) {
+            self.ivars().0.set(true);
+            // SAFETY: calling the superclass implementation (UIControl's
+            // delegate method, declared for subclasses to override).
+            let () = unsafe {
+                msg_send![
+                    super(self),
+                    contextMenuInteraction: interaction,
+                    willDisplayMenuForConfiguration: configuration,
+                    animator: animator
+                ]
+            };
+        }
+
+        #[unsafe(method(contextMenuInteraction:willEndForConfiguration:animator:))]
+        fn will_end(
+            &self,
+            interaction: &UIContextMenuInteraction,
+            configuration: &UIContextMenuConfiguration,
+            animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
+        ) {
+            self.ivars().0.set(false);
+            // SAFETY: as above.
+            let () = unsafe {
+                msg_send![
+                    super(self),
+                    contextMenuInteraction: interaction,
+                    willEndForConfiguration: configuration,
+                    animator: animator
+                ]
+            };
+        }
+
         // The menu goes back into the same view it came from.
         #[unsafe(method_id(contextMenuInteraction:previewForDismissingMenuWithConfiguration:))]
         fn dismissing_preview(
@@ -333,6 +504,13 @@ define_class!(
 );
 
 impl NshMenuButton {
+    /// A custom button (`UIButtonType::Custom`), as `initWithFrame:` makes.
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Shown::default());
+        // SAFETY: UIButton's designated initializer.
+        unsafe { msg_send![super(this), initWithFrame: CGRect::ZERO] }
+    }
+
     /// The trigger the app drew (the element around the button's
     /// container) as the menu's preview: clipped to its outline, on no
     /// platter, as UIButton's own preview of itself is.
@@ -392,7 +570,7 @@ struct Source {
     context: ComponentContext,
 }
 
-/// Gives `button` the menu of `source`. UIKit moves a single-selection
+/// Gives `button` the menu of `source`, the one it has open included. UIKit moves a single-selection
 /// menu's check itself and the button keeps its menu, so a choice there
 /// makes the menu again, which shows the app's checks; on the main queue's
 /// next turn (the chosen action belongs to the menu it replaces), and only
@@ -401,8 +579,9 @@ fn set_menu(button: &NshMenuButton, source: Source, mtm: MainThreadMarker) {
     let made = source.made.get();
     let again = (Weak::new(button), source.clone());
     let context = source.context.clone();
-    let choose: Choose = Rc::new(move |id, single| {
-        context.emit("select", JsonValue::from(id));
+    let choose: Choose = Rc::new(move |chosen: Chosen| {
+        let single = chosen.single;
+        chosen.tell(&context);
         if single {
             let again = MainThreadBound::new(again.clone(), mtm);
             DispatchQueue::main().exec_async(move || {
@@ -416,9 +595,17 @@ fn set_menu(button: &NshMenuButton, source: Source, mtm: MainThreadMarker) {
             });
         }
     });
-    let children = elements(&source.entries, false, &choose, mtm);
-    let menu = UIMenu::menuWithTitle_children(&NSString::from_str(&source.title), &children, mtm);
+    let menu = whole_menu(&source.title, &source.entries, &choose, mtm);
     button.setMenu(Some(&menu));
+    if button.ivars().0.get()
+        && let Some(interaction) = button.contextMenuInteraction()
+    {
+        if source.entries.is_empty() {
+            interaction.dismissMenu();
+        } else {
+            update_open(&interaction, &menu);
+        }
+    }
 }
 
 impl NativeComponent for SystemMenuButton {
@@ -473,10 +660,7 @@ impl NativeComponent for SystemMenuButton {
 pub(crate) fn factory() -> ComponentFactory {
     Rc::new(|context: ComponentContext| {
         let mtm = MainThreadMarker::new().expect("the menu button is made on the main thread");
-        // SAFETY: a `UIButton` subclass with no state of its own, made as
-        // `buttonWithType:` makes a custom one.
-        let button: Retained<NshMenuButton> =
-            unsafe { msg_send![NshMenuButton::class(), buttonWithType: UIButtonType::Custom] };
+        let button = NshMenuButton::new(mtm);
         button.setShowsMenuAsPrimaryAction(true);
         keep_item_order(&button);
         let component = SystemMenuButton {
@@ -497,7 +681,7 @@ mod tests {
     use objc2_ui_kit::UIMenuOptions;
     use serde_json::json;
 
-    use super::{Entry, MAX_DEPTH, lists_only, options, parse_items};
+    use super::{Entry, MAX_DEPTH, identifiers, lists_only, options, parse_items};
 
     #[test]
     fn only_the_buttons_own_list_is_cleared_on_removal() {
@@ -551,6 +735,32 @@ mod tests {
                 ..Entry::default()
             }
         );
+    }
+
+    /// An open submenu is found again when a row appears above it; items
+    /// that say the same stay apart.
+    #[test]
+    fn an_element_keeps_its_identifier_wherever_it_moves() {
+        let people =
+            json!({ "id": "", "label": "People", "items": [{ "id": "ann", "label": "Ann" }] });
+        let clear = json!({ "id": "clear", "label": "Clear" });
+        let before = identifiers("m", &parse_items(std::slice::from_ref(&people)));
+        let after = identifiers("m", &parse_items(&[clear, people.clone()]));
+        assert_eq!(before[0], after[1]);
+        let twice = identifiers("m", &parse_items(&[people.clone(), people]));
+        assert_ne!(twice[0], twice[1]);
+    }
+
+    /// Only `closeOnSelect: false` keeps the menu open.
+    #[test]
+    fn an_entry_keeps_the_menu_open_when_it_says_so() {
+        let entries = parse_items(&[
+            json!({ "id": "unread", "label": "Unread", "closeOnSelect": false }),
+            json!({ "id": "starred", "label": "Starred", "closeOnSelect": true }),
+            json!({ "id": "clear", "label": "Clear" }),
+        ]);
+        let keeps: Vec<bool> = entries.iter().map(|e| e.keeps_open).collect();
+        assert_eq!(keeps, [true, false, false]);
     }
 
     /// A section or submenu marked as one choice is a single-selection

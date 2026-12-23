@@ -1318,7 +1318,10 @@ draws the menu. On iOS the app's content is covered by the native component `nsh
 (`nsh-platform-ios`'s `system_menu_button.rs`): a transparent `UIButton` whose `UIMenu`, made from the mounted items,
 is its primary action, so the tap is answered natively; the menu grows out of the app's trigger (the element, as the
 menu's preview), which UIKit hides while the menu is up; the button sets itself as the element's only accessibility
-element, and an action emits `select` with the app's id. On Android the same component is
+element, and an action emits `select` with the app's id, or `selectOpen` when it leaves the menu open (the item's
+`closeOnSelect` false: `UIMenuElementAttributes.keepsMenuPresented`, iOS 16; iOS 15, Catalyst and the desktops close).
+New items change an open menu: on iOS through `updateVisibleMenu`, every menu and action identified by its id (its label
+without one), so an open submenu gets its own new self; on Android by changing the level's rows in place. On Android the same component is
 `MenuButtonComponent.java`: a transparent button whose tap shows a system popup window (`SystemMenus.java`) with rows
 laid out as Material 3's menus, alike under every vendor's theme. On a
 desktop OS a press shows the same items with `popup_menu`; on the web the content opens nothing. A `ContextMenu` given
