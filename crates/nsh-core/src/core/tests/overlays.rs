@@ -4115,3 +4115,378 @@ fn overlay_walk_skips_a_released_child_still_listed() {
     c.queue_overlays_in(c.key(2).unwrap(), true);
     c.sync_overlays();
 }
+
+/// [`FakeEngine`] that keeps a text to its line limit.
+#[derive(Default)]
+struct ClampingEngine;
+
+impl TextEngine for ClampingEngine {
+    /// The characters of each paragraph and the line limit.
+    type Prepared = (Vec<usize>, u32);
+
+    fn prepare(&self, text: &AttributedText) -> (Vec<usize>, u32) {
+        let paragraphs = text.text.split('\n').map(|p| p.chars().count());
+        (paragraphs.collect(), text.max_lines)
+    }
+
+    fn measure(&self, prepared: &(Vec<usize>, u32), max: Option<Points>) -> Size<Points> {
+        let limit = prepared.1;
+        let max = max.map(|m| m.0).filter(|m| *m > 0.0);
+        let (mut width, mut lines) = (0.0f32, 0.0);
+        for &chars in &prepared.0 {
+            let w = chars as f32 * 8.0;
+            let max = max.unwrap_or(f32::INFINITY);
+            width = width.max(w.min(max));
+            lines += (w / max).ceil().max(1.0);
+        }
+        let lines = if limit > 0 {
+            lines.min(limit as f32)
+        } else {
+            lines
+        };
+        size_pt(width, lines * 16.0)
+    }
+
+    fn layout(&self, _: &(Vec<usize>, u32), _: Size<Points>) -> TextLayout {
+        TextLayout(std::sync::Arc::new(()))
+    }
+}
+
+/// The texts `batch` shows.
+fn shown_texts(batch: Option<MountBatch>) -> Vec<String> {
+    batch
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A text of node 2, `width` wide and `class`ed, in view 6, on a desktop.
+fn clamped(class: &str, width: f32, idiom: crate::platform::Idiom) -> Core<ClampingEngine> {
+    clamped_in(class, width, idiom).0
+}
+
+/// [`clamped`], with its first batch.
+fn clamped_in(
+    class: &str,
+    width: f32,
+    idiom: crate::platform::Idiom,
+) -> (Core<ClampingEngine>, MountBatch) {
+    let mut c = Core::new(ClampingEngine, Default::default());
+    c.set_viewport(size_pt(400.0, 300.0));
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        idiom,
+        ..crate::element::Environment::default()
+    });
+    for op in [
+        Op::Create {
+            id: 6,
+            tag: Tag::View,
+        },
+        Op::Create {
+            id: 2,
+            tag: Tag::Text,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Class(format!("{class} w-[{width}px]").into()),
+        },
+        Op::CreateText {
+            id: 4,
+            text: "Quarterly report".into(),
+        },
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+        Op::Insert {
+            parent: 6,
+            child: 2,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 6,
+            before: None,
+        },
+    ] {
+        c.apply(op).unwrap();
+    }
+    let batch = c.commit().unwrap();
+    (c, batch)
+}
+
+/// The pointer comes to text 2 (or leaves it) and rests past the delay.
+fn rest_on(c: &mut Core<ClampingEngine>, clock: &crate::time::Clock, kind: EventKind) {
+    c.component_event(2, kind, &EventPayload::None);
+    c.run_component_tasks();
+    clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+    c.run_component_tasks();
+}
+
+#[test]
+fn a_cut_text_shows_all_of_itself_under_the_pointer() {
+    use crate::platform::Idiom::Desktop;
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    // 16 characters of 8 points: 128 points.
+    for class in ["truncate", "line-clamp-1", "truncate text-ellipsis"] {
+        let mut c = clamped(class, 60.0, Desktop);
+        let nodes = c.overlays.len();
+        assert_eq!(
+            nodes, 0,
+            "{class}: nothing is made before the pointer comes"
+        );
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert_eq!(
+            shown_texts(c.commit()),
+            ["Quarterly report"],
+            "{class}: the bubble shows the whole text"
+        );
+        rest_on(&mut c, &clock, EventKind::MouseLeave);
+        c.commit();
+        assert!(c.overlays.is_empty(), "{class}: released");
+        // And again.
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert_eq!(shown_texts(c.commit()), ["Quarterly report"], "{class}");
+        // A press puts it away until the pointer comes again.
+        c.component_event(2, EventKind::PressDown, &EventPayload::None);
+        c.commit();
+        assert_eq!(c.overlay_state.shown, 0, "{class}");
+    }
+    // Two lines are not enough for it either; three are.
+    for (class, shows) in [("line-clamp-2", true), ("line-clamp-3", false)] {
+        let mut c = clamped(class, 60.0, Desktop);
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert_eq!(!c.overlays.is_empty(), shows, "{class}");
+    }
+}
+
+#[test]
+fn only_a_text_that_can_be_cut_hears_the_pointer_for_it() {
+    use crate::platform::Idiom::{Desktop, Terminal};
+    for (class, idiom, hears) in [
+        ("truncate", Desktop, true),
+        ("line-clamp-3", Desktop, true),
+        ("", Desktop, false),
+        ("truncate text-clip", Desktop, false),
+        ("truncate", Terminal, false),
+    ] {
+        let (mut c, batch) = clamped_in(class, 60.0, idiom);
+        let events: Vec<_> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Events { id: 2, events } => Some(*events),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), usize::from(hears), "{class}: told once");
+        for events in events {
+            assert!(events.contains(EventKind::MouseEnter), "{class}");
+            assert!(events.contains(EventKind::MouseLeave), "{class}");
+            assert!(!events.contains(EventKind::Touch), "{class}");
+        }
+        assert!(c.commit().is_none(), "{class}: nothing more to tell");
+    }
+}
+
+#[test]
+fn a_text_that_is_not_cut_shows_nothing_under_the_pointer() {
+    use crate::platform::Idiom::{Desktop, Terminal};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    for (class, width, idiom) in [
+        // It fits, with room and exactly.
+        ("truncate", 200.0, Desktop),
+        ("truncate", 128.0, Desktop),
+        // No limit; cut without an ellipsis.
+        ("", 60.0, Desktop),
+        ("line-clamp-1 text-clip", 60.0, Desktop),
+        ("truncate", 60.0, Terminal),
+    ] {
+        let mut c = clamped(class, width, idiom);
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert!(shown_texts(c.commit()).is_empty(), "{class} {width}");
+        assert!(c.overlays.is_empty(), "{class} {width}");
+    }
+}
+
+#[test]
+fn a_cut_text_with_many_children_changes_under_the_pointer() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+    let append = |c: &mut Core<ClampingEngine>, id: NodeId| {
+        for op in [
+            Op::CreateText {
+                id,
+                text: "x".into(),
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ] {
+            c.apply(op).unwrap();
+        }
+    };
+    // Enough children for a released one to be let go of later.
+    for i in 0..40 {
+        append(&mut c, 100 + i * 2);
+    }
+    c.commit();
+    rest_on(&mut c, &clock, EventKind::MouseEnter);
+    c.commit();
+    assert_eq!(c.overlay_state.shown, 1);
+    assert_eq!(
+        c.text_content(2),
+        format!("Quarterly report{}", "x".repeat(40)),
+        "the hint is no text of it"
+    );
+    // After the hint, which is not the last child when it goes.
+    append(&mut c, 200);
+    c.commit();
+    assert!(c.overlays.is_empty());
+    c.commit();
+}
+
+#[test]
+fn the_next_cut_text_shows_at_once() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+    for op in [
+        Op::Create {
+            id: 10,
+            tag: Tag::Text,
+        },
+        Op::SetProp {
+            id: 10,
+            prop: Prop::Class("truncate w-[60px]".into()),
+        },
+        Op::CreateText {
+            id: 12,
+            text: "Another long report".into(),
+        },
+        Op::Insert {
+            parent: 10,
+            child: 12,
+            before: None,
+        },
+        Op::Insert {
+            parent: 6,
+            child: 10,
+            before: None,
+        },
+    ] {
+        c.apply(op).unwrap();
+    }
+    c.commit();
+    rest_on(&mut c, &clock, EventKind::MouseEnter);
+    assert_eq!(shown_texts(c.commit()), ["Quarterly report"]);
+    // The pointer moves on to the next row, in one turn.
+    c.component_event(2, EventKind::MouseLeave, &EventPayload::None);
+    c.component_event(10, EventKind::MouseEnter, &EventPayload::None);
+    c.run_component_tasks();
+    assert_eq!(shown_texts(c.commit()), ["Another long report"]);
+    assert_eq!(c.overlay_state.shown, 1);
+    // And stays.
+    c.commit();
+    clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+    c.run_component_tasks();
+    c.commit();
+    assert_eq!(c.overlay_state.shown, 1);
+}
+
+#[test]
+fn newlines_at_the_end_are_nothing_cut() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    for (text, cut) in [("Report\n", false), ("Quarterly report\n", true)] {
+        let mut c = clamped("line-clamp-1", 60.0, crate::platform::Idiom::Desktop);
+        c.apply(Op::SetText {
+            id: 4,
+            text: text.into(),
+        })
+        .unwrap();
+        c.commit();
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        assert_eq!(!c.overlays.is_empty(), cut, "{text:?}");
+    }
+}
+
+#[test]
+fn a_hint_around_a_cut_text_shows_instead_of_its_text() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    // On the text itself, and on the view it is in.
+    for owner in [2, 6] {
+        let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+        for op in [
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: owner,
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::Node(8)),
+            },
+        ] {
+            c.apply(op).unwrap();
+        }
+        c.commit();
+        assert_eq!(c.overlays.len(), 1);
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        c.commit();
+        assert_eq!(c.overlays.len(), 1, "{owner}: the app's own only");
+    }
+}
+
+#[test]
+fn a_cut_texts_hint_goes_with_what_it_showed() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let shown = || {
+        let mut c = clamped("truncate", 60.0, crate::platform::Idiom::Desktop);
+        rest_on(&mut c, &clock, EventKind::MouseEnter);
+        c.commit();
+        assert_eq!(c.overlay_state.shown, 1);
+        c
+    };
+    // The row took another item.
+    let mut c = shown();
+    c.apply(Op::SetText {
+        id: 4,
+        text: "Another long report".into(),
+    })
+    .unwrap();
+    c.commit();
+    assert!(c.overlays.is_empty());
+    // The text went, with the pointer on it.
+    let mut c = shown();
+    c.apply(Op::Remove {
+        parent: 6,
+        child: 2,
+    })
+    .unwrap();
+    c.apply(Op::Release { id: 2 }).unwrap();
+    c.commit();
+    assert!(c.overlays.is_empty());
+    // It names nothing for screen readers: the text says it all.
+    let c = shown();
+    let key = c.key(2).unwrap();
+    assert_eq!(
+        c.nodes[key as usize]
+            .props
+            .as_ref()
+            .and_then(|p| p.accessibility.label.clone()),
+        None
+    );
+}

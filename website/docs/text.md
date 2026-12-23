@@ -316,6 +316,8 @@ text(move || total.get())
 
 The Tailwind classes `line-clamp-*`, `text-ellipsis` and `text-clip` set the same keys, and `truncate` (`.truncate()`) is one line cut with an ellipsis; as style keys they also take state styles and variants.
 
+On the desktops and in desktop browsers, a text that is cut shows all of itself in a hint while the pointer rests on it, and a text that fits shows none. There is nothing to add or to work out: AppKit's expansion tooltips do the same. The hint has the theme's popover look. A [`tooltip`](../elements/tooltip.md) on the text or on an element around it shows instead, as does a link's destination, and a text with `textOverflow: "clip"` shows none.
+
 A text whose width comes from its content (absolutely positioned, or aligned to a side of a column rather than stretched across it) is never narrower than its longest word, as on the web: given less room, its words stay whole and the text takes the width of the longest. A text given its width (a width, a maximum width, or the width of a column it stretches across) keeps that width, and a word longer than it breaks between characters.
 
 `whitespace-nowrap` (`.whitespace_nowrap()`) keeps a text on one line; with `overflow-hidden text-ellipsis` that line ends in an ellipsis, as with `truncate`. `text-pretty` (`.text_pretty()`) wraps without leaving a word or two alone on the last line: a last line shorter than a quarter of the box takes words from the lines above, without adding a line. With `line-clamp-*` it does the same while the text fits within the clamp, and leaves a text cut at the clamp as it is. `whitespace-normal` (`.whitespace_normal()`) wraps as usual. Set on a view, they reach the texts inside it, as CSS's `white-space` does:
@@ -393,7 +395,7 @@ text(move || body.get()).on(EventKind::TextLayout, move |e: &EventPayload| {
 })
 ```
 
-Each line has `text`, `x`, `y`, `width`, `height`, `ascender`, `descender`, `capHeight` and `xHeight` (`cap_height` and `x_height` in Rust). Use it to show a "Read more" button only when text was cut, or to align other content with a baseline.
+Each line has `text`, `x`, `y`, `width`, `height`, `ascender`, `descender`, `capHeight` and `xHeight` (`cap_height` and `x_height` in Rust). Use it to align other content with a baseline or to follow how many lines a text takes. `text` holds the source characters of the line, also those an ellipsis stands for; a cut text [shows them itself](#truncation).
 
 ## Accessibility
 

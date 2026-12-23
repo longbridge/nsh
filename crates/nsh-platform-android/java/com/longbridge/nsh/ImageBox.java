@@ -89,6 +89,8 @@ final class ImageBox extends View implements Node {
         invalidate();
     }
     String uri;
+    /** Declared `ImageSource` size in points (0, 0 when undeclared) and file-name density, and the placeholder's own. */
+    float srcDeclW, srcDeclH, srcDensity = 1f, phDeclW, phDeclH, phDensity = 1f;
     /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size, {@link
      * Images#NATURAL} for {@code center}). */
     int requestedPx;
@@ -180,11 +182,10 @@ final class ImageBox extends View implements Node {
     private Images.Image current;
     /** What it fades in over (a placeholder). */
     private Images.Image previous;
-    /**
-     * The size {@code center} shows an SVG's bitmap at, in pixels: its intrinsic size at the display's density, bounded by the decoded raster (0:
-     * a bitmap, shown a pixel per pixel).
-     */
-    private float contentWidth, contentHeight, previousWidth, previousHeight;
+    /** Natural size of the shown image and of the fading placeholder, in points (not screen pixels). */
+    private float contentNatW, contentNatH, previousNatW, previousNatH;
+    private final float[] natScratch = new float[2];
+    private final float[] fitScratch = new float[4];
     private Paint previousPaint;
 
     private Paint previousPaint() {
@@ -249,8 +250,13 @@ final class ImageBox extends View implements Node {
         invalidate();
     }
 
-    /** Shows {@code decoded} (a Bitmap or an animated Drawable, or nothing), fading in over {@code fadeMs}. */
+    /** Shows {@code decoded} as the source image (not its placeholder), fading in over {@code fadeMs}. */
     void setImage(Images.Image decoded, int fadeMs) {
+        setImage(decoded, fadeMs, false);
+    }
+
+    /** Shows {@code decoded} (a Bitmap or an animated Drawable, or nothing), fading in over {@code fadeMs}; its natural points come from {@code placeholder}'s or the source's parameters. */
+    void setImage(Images.Image decoded, int fadeMs, boolean placeholder) {
         Object image = decoded == null ? null : decoded.content;
         Object content = current == null ? null : current.content;
         if (content instanceof Drawable && content != image) {
@@ -263,13 +269,18 @@ final class ImageBox extends View implements Node {
         previous = fadeMs > 0 && content instanceof Bitmap ? current : null;
         if (previous == null && current != null) current.release();
         current = next;
-        previousWidth = contentWidth;
-        previousHeight = contentHeight;
+        previousNatW = contentNatW;
+        previousNatH = contentNatH;
         if (previous != null) previousPaint().setShader(shader((Bitmap) previous.content));
-        boolean vector = decoded != null && decoded.vector;
-        float density = getResources().getDisplayMetrics().density;
-        contentWidth = vector ? decoded.intrinsicWidth * density : 0;
-        contentHeight = vector ? decoded.intrinsicHeight * density : 0;
+        if (decoded != null) {
+            ImageFit.naturalPoints(decoded.width, decoded.height, decoded.vector, decoded.intrinsicWidth, decoded.intrinsicHeight,
+                    placeholder ? phDeclW : srcDeclW, placeholder ? phDeclH : srcDeclH,
+                    placeholder ? phDensity : srcDensity, natScratch);
+            contentNatW = natScratch[0];
+            contentNatH = natScratch[1];
+        } else {
+            contentNatW = contentNatH = 0;
+        }
         paint.setShader(image instanceof Bitmap ? shader((Bitmap) image) : null);
         if (image instanceof Drawable) {
             Drawable d = (Drawable) image;
@@ -351,27 +362,14 @@ final class ImageBox extends View implements Node {
             if (alpha < 1) postInvalidateOnAnimation();
             else finishFade();
         }
-        if (previous != null) draw(canvas, previous.content, previousWidth, previousHeight, previousPaint(), 255);
-        if (current != null) draw(canvas, current.content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
+        if (previous != null) draw(canvas, previous.content, previousNatW, previousNatH, previousPaint(), 255);
+        if (current != null) draw(canvas, current.content, contentNatW, contentNatH, paint, Math.round(alpha * 255));
         decor.drawBorders(canvas);
     }
 
-    /**
-     * Where content starts along one axis, {@code free} pixels being the view's size less the content's (negative
-     * when it overflows): {@code value} from the start or end edge ({@code flags} bit 1), in pixels or ({@code
-     * flags} bit 2) as a fraction of the free space, as CSS's {@code object-position} places it.
-     */
-    private static float place(float free, float value, int flags) {
-        float d = (flags & 2) != 0 ? value * free : value;
-        return (flags & 1) != 0 ? free - d : d;
-    }
-
-    /**
-     * Draws {@code image} placed by the resize mode, inside the view's shape; {@code center} uses its intrinsic
-     * pixel size within the decoded raster (0: a pixel per pixel).
-     */
-    private void draw(Canvas canvas, Object image, float naturalWidth, float naturalHeight, Paint paint, int alpha) {
-        float w = getWidth(), h = getHeight();
+    /** Draws {@code image} into its fitted destination rectangle, inside the view's shape. */
+    private void draw(Canvas canvas, Object image, float natWPt, float natHPt, Paint paint, int alpha) {
+        float vw = getWidth(), vh = getHeight();
         float bw, bh;
         if (image instanceof Bitmap) {
             bw = ((Bitmap) image).getWidth();
@@ -380,36 +378,14 @@ final class ImageBox extends View implements Node {
             bw = Math.max(1, ((Drawable) image).getIntrinsicWidth());
             bh = Math.max(1, ((Drawable) image).getIntrinsicHeight());
         }
+        float screenDensity = getResources().getDisplayMetrics().density;
+        ImageFit.fitDest(vw, vh, bw, bh, natWPt, natHPt, screenDensity, resizeMode, positionX, positionY, positionFlags, fitScratch);
+        float dx = fitScratch[0], dy = fitScratch[1], dw = fitScratch[2], dh = fitScratch[3];
         matrix.reset();
-        switch (resizeMode) {
-            case 2:
-                matrix.setScale(w / bw, h / bh);
-                break;
-            case 3:
-            case 4: {
-                // Preserve the intrinsic SVG dimensions within the decoded raster, as before.
-                float sx = naturalWidth > 0 ? Math.min(1, naturalWidth / bw) : 1;
-                float sy = naturalHeight > 0 ? Math.min(1, naturalHeight / bh) : 1;
-                if (resizeMode == 4) {
-                    // Scale-down: shrunk to fit the view where larger.
-                    float fit = Math.min(1, Math.min(w / (bw * sx), h / (bh * sy)));
-                    sx *= fit;
-                    sy *= fit;
-                }
-                matrix.setScale(sx, sy);
-                matrix.postTranslate(place(w - bw * sx, positionX, positionFlags), place(h - bh * sy, positionY, positionFlags >> 2));
-                break;
-            }
-            default: {
-                float scale = resizeMode == 1 ? Math.min(w / bw, h / bh) : Math.max(w / bw, h / bh);
-                matrix.setScale(scale, scale);
-                matrix.postTranslate(
-                        place(w - bw * scale, positionX, positionFlags), place(h - bh * scale, positionY, positionFlags >> 2));
-            }
-        }
+        matrix.setScale(dw / bw, dh / bh);
+        matrix.postTranslate(dx, dy);
         // Only where the image is (a shader clamps: repeats edge pixels).
-        dest.set(0, 0, bw, bh);
-        matrix.mapRect(dest);
+        dest.set(dx, dy, dx + dw, dy + dh);
         canvas.save();
         canvas.clipRect(dest);
         if (decor.rounded()) {
@@ -429,10 +405,10 @@ final class ImageBox extends View implements Node {
         } else if (image instanceof Bitmap) {
             paint.getShader().setLocalMatrix(matrix);
             paint.setAlpha(alpha);
-            canvas.drawRect(0, 0, w, h, paint);
+            canvas.drawRect(0, 0, vw, vh, paint);
         } else {
             Drawable d = (Drawable) image;
-            canvas.clipRect(0, 0, w, h);
+            canvas.clipRect(0, 0, vw, vh);
             canvas.concat(matrix);
             d.setBounds(0, 0, (int) bw, (int) bh);
             d.setAlpha(alpha);

@@ -198,3 +198,13 @@ test("an attribute written after a spread wins over it whenever the spread runs"
   assert.deepEqual(sets, [["cursor", "pointer"], ["testID", "own"], ["cursor", "pointer"], ["cursor", undefined]]);
   assert.equal(reads, 0);
 });
+
+test("disposing an owner wakes the engine to release its nodes", () => {
+  const log = [];
+  const cleanups = [];
+  const values = { nodeIds: new WeakMap(), nodes: new Map() };
+  createDom(op => { log.push(op); }, values, { getOwner: () => [1, 1], cleanup: fn => cleanups.push(fn) }, () => true, () => log.push("wake"));
+  values.makeNode(2);
+  for (const fn of cleanups) fn();
+  assert.deepEqual(log, [317, "wake"]);
+});

@@ -79,7 +79,19 @@ fn only_a_new_workspace_starts_from_the_app_lock() {
     fs::create_dir_all(&app).unwrap();
     fs::write(&entry, "").unwrap();
     fs::write(app.join("nsh.json"), r#"{"rust":["../a","../b"]}"#).unwrap();
-    write_crate(&dir.join("a"), "a", "", "");
+    // From a checkout: with nsh from crates.io, making the workspace resolves
+    // its lock there ([`crate::nsh_lock::share_release`]).
+    write_crate(&dir.join("nsh/crates/nsh-core"), "nsh-core", "", "");
+    fs::write(
+        dir.join("nsh/Cargo.toml"),
+        format!(
+            "[workspace]\nmembers = [\"crates/nsh-core\"]\n\n[workspace.package]\nversion = \"{}\"\n",
+            super::VERSION
+        ),
+    )
+    .unwrap();
+    let nsh = "nsh-core = { path = \"../nsh/crates/nsh-core\" }\n";
+    write_crate(&dir.join("a"), "a", "", nsh);
     write_crate(&dir.join("b"), "b", "", "");
     let generate = || {
         super::of(&entry, false, None)
@@ -107,7 +119,8 @@ fn only_a_new_workspace_starts_from_the_app_lock() {
     let runner = "version = 4\n\n[[package]]\nname = \"runner\"\nversion = \"0.1.0\"\n";
     fs::write(&generated, runner).unwrap();
     assert_eq!(fs::read(&source).unwrap(), initial);
-    write_crate(&dir.join("a"), "a", "", "b = { path = \"../b\" }\n");
+    let deps = format!("{nsh}b = {{ path = \"../b\" }}\n");
+    write_crate(&dir.join("a"), "a", "", &deps);
     assert_eq!(fs::read_to_string(generate()).unwrap(), runner);
     assert_ne!(fs::read(&source).unwrap(), initial);
     fs::remove_dir_all(dir).unwrap();

@@ -45,6 +45,18 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Taffy 0.15 custom measure callbacks must delegate to `taffy::compute_leaf_layout`** and only compute the content size. Returning the
   content size directly skips resolving the leaf's own style (width / height / padding / min / max), so leaves such as
   `<Image style={{width: 48}}>` end up with a zero size.
+- **Taffy sizes a flex item with an `aspectRatio` across by its content, or by the size its style asks for**, not by the size it
+  is flexed to: `flex: 1` in a row was as tall as its content (an empty box had no height), and a `width` that grew kept
+  the height of the width before. `View::ratio_cross_size` (`core/layout_tree.rs`) answers with the ratio of the flexed
+  size, and `FlexItemStyle` hides the ratio from Taffy where it would take the size from the style. An item stretched in a
+  column is as wide as its content, as in Chrome. An `aspectRatio` with a maximum across an item that is flexed, or with a
+  maximum along one whose size across is set, still follows Taffy.
+  - Taffy then takes that height for one the content gave, which percentages do not resolve against: a `100%` high photo in a
+    thumbnail kept its own height. `View::ratio_definite` marks it definite for the final layout.
+  - A minimum across written `auto` lets content enlarge the item, but not an image, a box with `overflow: "hidden"`, or an item
+    whose children take their size from it (`View::content_enlarges`).
+  - A column as wide as its content is measured with its items as they are before flexing, by the `height` in their style or by
+    their content, so it can be narrower than an item flexed in it, as in Chrome.
 - **Taffy 0.15's rounding pass is off; the core rounds layouts itself** (`rounded`, `Core::layout_origin`, the frame walk). Taffy rounds
   absolutely positioned nodes through their containing block's list of "hoisted" children, which it leaves stale: a childless node keeps
   the absolute child it last laid out, a hidden subtree's are never filled, a containing block served from the cache keeps its old ones.
@@ -564,7 +576,9 @@ Things that were found the hard way. Read the section of the area you change bef
   continuous corner) as `TriangulatingPathOp`, antialiased through a path atlas that a page of them fills
   (`Atlas full` in a `gfx` trace) on every frame it draws. `Decor.drawBorders` fills square solid sides of one color
   as rectangles: a list row's separator or a table cell's border was such a ring. Opaque bands overlap at the corners
-  (no antialiased seam where they meet); a translucent color takes the bands for one side only.
+  (no antialiased seam where they meet); a translucent color takes the bands for one side only. Dashed and
+  dotted borders whose sides differ are stroked side by side (a square single side directly with no clip, other
+  pattern sides clipped to their parts), not filled as a solid ring.
 - **Android, API levels and lint**: hosts that compile the Java runtime run Android Lint over it (NewApi,
   WrongConstant), while NSH's own build runs only javac. A class or helper reached only behind `SDK_INT >= N` carries
   `@TargetApi(N)`, as `Backdrop` does; a guard lint cannot see through (a helper that returns the check) is written at
@@ -634,6 +648,11 @@ Things that were found the hard way. Read the section of the area you change bef
   they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
   Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
   must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, a menu button and the views beside it**: a `Box` holding `MenuButton`'s native button gives a screen reader
+  that button alone, so the content under it is not read twice (`Box.addChildrenForAccessibility`). It takes for
+  granted that the button's siblings are its content: flattened away (`nsh-core` `flatten.rs`), a `MenuButton` that
+  needed no view of its own (no testID, no decoration) put its button among the page's views and hid them all.
+  `Flattener` gives the box around the button a view. `tests/text-reach/run.py` checks this too.
 - **Android, per-view maps outlive a deleted view**: node ids are never reused, so an entry `Mounter` keeps per id is
   freed only by `Mounter.delete`. Any map keyed by node id (or holding a view) needs its removal there. `effects`,
   `stickyHosts` and `stickyOffsets` had none: a deleted `ScrollBox` with sticky cells (sticky headers, a built-in
@@ -1053,6 +1072,9 @@ Things that were found the hard way. Read the section of the area you change bef
   draws the glyphs hinted with the baseline on the pixel grid, a pixel or so beyond. A view with text (or a text field)
   adds a clear node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
   that (`ViewState::draw_overhang`).
+- **Glyphs reach past their text's frame**: with a `lineHeight` shorter than the font, in a taller fallback font, or in a
+  frame that rounding made a pixel shorter than the text. A browser draws them, so `text::vertical_overflow` widens the
+  view's clip and damage by as much; lines past the frame of a box too short for its text are still cut.
 - **WebKitGTK hands back keys a page did not use, except arrows**: `PageClientImpl::doneWithKeyEvent` puts unused key
   presses back into GTK (so the window's bubble-phase controllers see Escape), but always keeps arrow keys, so Alt+Left
   never reaches the window from a focused page. `native/web.rs` takes the history keys in a capture-phase controller on
@@ -1141,6 +1163,10 @@ Things that were found the hard way. Read the section of the area you change bef
 
 ## macOS, AppKit
 
+- **AppKit clears the shadow of a view's own layer when the appearance changes**: a `setAppearance:` on the window or the application
+  (a theme change) sets `shadowOpacity` to 0 on every view under it. `drop-shadow()` lives there, so each view sets it again in
+  `viewDidChangeEffectiveAppearance` (`decor::apply_drop_shadow`, `tests/native/image_drop_shadow.rs`). Box shadows have layers of their
+  own, which AppKit leaves alone.
 - **`performWindowDragWithEvent:` moves the window only from the event AppKit is delivering**: given a press whose
   drags a `nextEventMatchingMask:` tracking loop already took off the queue, the window stayed put (#2274); given a
   drag that loop dequeued, it stayed put as well. Called from the view's `mouseDragged:` with that event, the window
@@ -1166,6 +1192,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `input::end_focus` before `removeFromSuperview`. A view inserted into another parent of the same window without being
   taken out first keeps the focus (`NshView::detach_for_same_window_insert`); one the batch removes and puts back
   hears its blur from `Mounter::report_moved_blurs`. `tests/host/FocusMove.test.tsx` checks both.
+
+- **`NSWindow` moves the first responder only for a press whose `clickCount` is 1**: a repeated press goes to the view
+  under it as it is. When the focus moved elsewhere between two presses at the same place (a shortcut calling
+  `focus()`), the second counts 2 and an `NSTextView` takes it without the focus, so typing goes to the other view. A
+  text view NSH hosts takes the focus itself in `mouseDown:` (`text_input::focus_pressed`); an `NSTextField` does so on
+  its own. `tests/host/RepeatPress.test.tsx` checks both.
 
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's

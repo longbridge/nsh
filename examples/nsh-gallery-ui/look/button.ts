@@ -3,10 +3,10 @@
 import type { TextStyle, ViewStyle } from "nsh";
 import { platform, token } from "nsh";
 import { alpha, colors, finish, focusRing, ghostFill, hovered, radius, terminal, TERMINAL_COLUMN, TERMINAL_ROW, tints } from "../theme";
-import { pressSink, pressTransition } from "./press";
+import { pressTransition } from "./press";
 
 /**
- * `primary` and `accent`: the citrus fill (the one main action of a
+ * `primary` and `accent`: the green fill (the one main action of a
  * decision area; a lit fill such as a counter's increment). `secondary`: a
  * raised neutral, the ordinary visible action. `ghost`: bare until the
  * pointer is over it, a quiet toolbar or inline action. `danger`: a
@@ -73,12 +73,9 @@ const TOUCH_TARGET = 44;
  * points without the control looking bigger: none with a pointer. */
 const slop = (height: number) => (pointer || terminal ? undefined : Math.max(0, (TOUCH_TARGET - height) / 2) || undefined);
 
-/** How far a press sinks a button (`activeStyle`): none with reduced motion. */
-const sink = (scale: number): ViewStyle => pressSink(scale).activeStyle;
-
-/** The properties a button's states change, eased over 150 ms: the press's
- * sink (Design Guides, "Motion") and the hover's and press's colors. */
-const transition = pressTransition("background-color, border-color, box-shadow, opacity");
+/** The properties a button's states change, eased over 150 ms: a press only
+ * shades a button, which keeps its size. */
+const transition = pressTransition("background-color, border-color, box-shadow");
 
 const read = <T,>(v: Live<T> | undefined): T | undefined => (typeof v === "function" ? (v as () => T)() : v);
 
@@ -89,29 +86,24 @@ const filled = (kind: ButtonKind) => kind === "primary" || kind === "accent";
  * neutral raised fill, quieter than the enabled buttons beside it. */
 function rest(kind: ButtonKind, selected: boolean, disabled = false): ViewStyle {
   if (filled(kind) && disabled) return finish.raised;
-  if (filled(kind)) return { ...finish.accent, opacity: selected ? 0.88 : 1 };
+  if (filled(kind)) return selected ? finish.accentPressed : finish.accent;
   if (kind === "danger") {
-    return {
-      boxShadow: finish.raised.boxShadow,
-      backgroundColor: selected ? alpha(colors.danger, 0.2) : tints.danger,
-      backgroundImage: "none",
-      borderColor: alpha(colors.danger, 0.32),
-    };
+    return selected ? finish.dangerPressed : finish.danger;
   }
   if (kind === "ghost") return { backgroundColor: selected ? token("accent") : ghostFill(), borderColor: "transparent" };
   // Selected stays on: `on`, apart from rest and from hover in both
   // appearances (a sunk `pressed` is a press's, too faint to hold).
-  return selected ? finish.on : finish.raised;
+  return selected ? finish.on : finish.clear;
 }
 
 /**
  * A button's props (spread them: `<Button {...buttonLook("primary")}>`, or
  * on a `View` with `onPress`): its style and its states. One row, its label
- * centered, `radius.control` with continuous corners; 28 points tall with a
+ * center; 28 points tall with a
  * pointer, 40 on a touch screen (`small` 24 / 36, `large` 34 / 48), a hit
  * slop making a touch target 44 points. Under the pointer a raised button
  * lightens, a ghost gets a whisper of the text color, a filled one a touch
- * of transparency; pressed it sinks to 97% (none with reduced motion) and
+ * of transparency; pressed it keeps its size and
  * shades (a raised button's inner shade, a filled one dims). Keyboard
  * focus: `focusRing()`. Disabled: half opacity, no hover or press (a filled one on the raised fill, its label muted). Pair it with
  * `buttonLabel` for the label and `buttonGlyph` for an icon.
@@ -125,8 +117,7 @@ export function buttonLook(kind: Live<ButtonKind> = "secondary", o?: ButtonLookO
       return {
         height: terminal ? TERMINAL_ROW : dims.height,
         paddingHorizontal: terminal ? TERMINAL_COLUMN : dims.pad,
-        borderRadius: radius.control,
-        borderCurve: "continuous",
+        borderRadius: dims.height / 2,
         borderWidth: 1,
         flexDirection: "row",
         alignItems: "center",
@@ -140,22 +131,17 @@ export function buttonLook(kind: Live<ButtonKind> = "secondary", o?: ButtonLookO
     get hoverStyle(): ViewStyle | undefined {
       if (idle() || read(o?.selected)) return undefined;
       const kind = k();
-      if (filled(kind)) return { opacity: 0.94 };
-      if (kind === "danger") return { backgroundColor: alpha(colors.danger, 0.16) };
-      return kind === "ghost" ? hovered() : finish.hover;
+      if (filled(kind)) return finish.accentHover;
+      if (kind === "danger") return { borderColor: alpha(colors.danger, 0.34) };
+      return kind === "ghost" ? hovered() : finish.clearHover;
     },
     get activeStyle(): ViewStyle | undefined {
       if (idle()) return undefined;
       const kind = k();
-      const shade: ViewStyle = filled(kind)
-        ? { opacity: 0.88 }
-        : kind === "danger"
-          ? { backgroundColor: alpha(colors.danger, 0.22), boxShadow: "none" }
-          : kind === "ghost"
-            ? // Its fill alone: a ghost has no edge or shade in any state.
-              { backgroundColor: alpha(colors.text, 0.1) }
-            : finish.pressed;
-      return { ...shade, ...sink(0.97) };
+      if (filled(kind)) return finish.accentPressed;
+      if (kind === "danger") return finish.dangerPressed;
+      // A ghost has no edge or shade in any state, its fill alone.
+      return kind === "ghost" ? { backgroundColor: alpha(colors.text, 0.085) } : finish.clearPressed;
     },
     get focusVisibleStyle(): ViewStyle {
       return focusRing();
@@ -174,7 +160,7 @@ function ink(live: Live<ButtonKind>, disabled = false) {
   return filled(kind) ? colors.onAccent : kind === "danger" ? colors.danger : colors.text;
 }
 
-/** The label of a `buttonLook` of the same kind and options: 13 points with a pointer, 15 on a touch screen (`small` 12 / 14, `large` 14 / 17), medium weight. */
+/** The label of a `buttonLook` of the same kind and options: 13 points with a pointer, 15 on a touch screen (`small` 12 / 14, `large` 14 / 17), regular weight. */
 export function buttonLabel(kind: Live<ButtonKind> = "secondary", o?: ButtonLookOptions): TextStyle {
   return {
     get color() {
@@ -183,7 +169,7 @@ export function buttonLabel(kind: Live<ButtonKind> = "secondary", o?: ButtonLook
     get fontSize() {
       return dimensions(o).font;
     },
-    fontWeight: "500",
+    fontWeight: "400",
   };
 }
 
@@ -215,8 +201,8 @@ export interface IconButtonLookOptions {
  * An icon-only button's props (spread them on a `Button` or a `View` with
  * `onPress`): a square of 28 points with a pointer, 40 on a touch screen
  * (a hit slop making 44), `radius.control`. A ghost by default, raised as
- * `secondary`; `on` takes a neutral fill. Pressed it sinks to 90% (none
- * with reduced motion). The terminal sizes it to its label.
+ * `secondary`; `on` takes a neutral fill. Pressed it takes its shade at the
+ * same size. The terminal sizes it to its label.
  */
 export function iconButtonLook(o: IconButtonLookOptions = {}) {
   const side = pointer ? 28 : 40;
@@ -229,8 +215,7 @@ export function iconButtonLook(o: IconButtonLookOptions = {}) {
         height: terminal ? undefined : side,
         alignItems: "center",
         justifyContent: "center",
-        borderRadius: radius.control,
-        borderCurve: "continuous",
+        borderRadius: side / 2,
         borderWidth: 1,
         borderColor: "transparent",
         backgroundColor: on ? alpha(colors.text, 0.08) : ghostFill(),
@@ -244,7 +229,7 @@ export function iconButtonLook(o: IconButtonLookOptions = {}) {
     },
     get activeStyle(): ViewStyle | undefined {
       if (read(o.disabled)) return undefined;
-      return { ...(raised ? finish.pressed : { backgroundColor: alpha(colors.text, 0.1) }), ...sink(0.9) };
+      return raised ? finish.pressed : { backgroundColor: alpha(colors.text, 0.085) };
     },
     get focusVisibleStyle(): ViewStyle {
       return focusRing();
@@ -266,9 +251,9 @@ export function iconButtonGlyph(o: IconButtonLookOptions = {}) {
 
 /**
  * A round icon button's props (a composer's send, a player's play):
- * `primary` the citrus fill, `secondary` raised; `size` across (28 with a
+ * `primary` the green fill, `secondary` raised; `size` across (28 with a
  * pointer, 40 on a touch screen, a hit slop making 44). Under the pointer
- * it lightens; pressed it sinks to 92% (none with reduced motion).
+ * it lightens; pressed it takes its shade at the same size.
  */
 export function roundButtonLook(variant: "primary" | "secondary" = "primary", o: { size?: number; disabled?: Live<boolean | undefined> } = {}) {
   const side = o.size ?? (pointer ? 28 : 40);
@@ -282,16 +267,17 @@ export function roundButtonLook(variant: "primary" | "secondary" = "primary", o:
         alignItems: "center",
         justifyContent: "center",
         borderWidth: 1,
-        ...(primary ? finish.accent : finish.raised),
+        ...(primary ? finish.accent : finish.clear),
         ...transition,
       };
     },
     get hoverStyle(): ViewStyle | undefined {
       if (read(o.disabled)) return undefined;
-      return primary ? { opacity: 0.94 } : finish.hover;
+      return primary ? finish.accentHover : finish.clearHover;
     },
     get activeStyle(): ViewStyle | undefined {
-      return read(o.disabled) ? undefined : sink(0.92);
+      if (read(o.disabled)) return undefined;
+      return primary ? finish.accentPressed : finish.clearPressed;
     },
     get focusVisibleStyle(): ViewStyle {
       return focusRing();
@@ -345,8 +331,7 @@ export function splitButtonLook(kind: Live<ButtonKind> = "primary", o?: ButtonLo
         return {
           flexDirection: "row",
           alignItems: "center",
-          borderRadius: radius.control,
-          borderCurve: "continuous",
+          borderRadius: dimensions(o).height / 2,
           borderWidth: 1,
           overflow: "hidden",
           ...rest(read(kind) ?? "primary", false),
@@ -365,7 +350,7 @@ export function splitButtonLook(kind: Live<ButtonKind> = "primary", o?: ButtonLo
             width: s?.round && !terminal ? side : undefined,
             margin: inset,
             paddingHorizontal: terminal ? TERMINAL_COLUMN : s?.round ? 0 : dims.pad - inset,
-            borderRadius: terminal ? 0 : s?.round ? side / 2 : radius.control - inset,
+            borderRadius: terminal ? 0 : side / 2,
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "center",

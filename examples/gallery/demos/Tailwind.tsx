@@ -133,14 +133,14 @@ function Buttons() {
       <View class="flex-row gap-2">
         <View
           onPress={() => count.set(0)}
-          class={`h-11 flex-1 items-center justify-center rounded-[10px] border ${finish.raised} transition active:scale-95 active:opacity-80`}
+          class={`h-11 flex-1 items-center justify-center rounded-[10px] border ${finish.raised} transition active:opacity-70`}
         >
           <Text class="text-[15px] font-semibold text-zinc-900 dark:text-zinc-100">Reset</Text>
         </View>
         <View
           onPress={() => busy.set(!busy())}
           disabled={busy()}
-          class={`h-11 flex-1 items-center justify-center rounded-[10px] border ${finish.accent} transition active:scale-95 hover:opacity-90 disabled:opacity-50`}
+          class={`h-11 flex-1 items-center justify-center rounded-[10px] border ${finish.accent} transition active:opacity-70 hover:opacity-90 disabled:opacity-50`}
         >
           <Text class="text-[15px] font-semibold text-on-brand">{busy() ? "Disabled" : "Disable me"}</Text>
         </View>

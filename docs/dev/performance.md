@@ -4,6 +4,21 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Prepare a paragraph with several fonts in linear time (`nsh-platform-linux` `text.rs`, 2026-12-23, Linux x86_64, this crate
+optimized, against `26ac11e21`): `natural_line_heights` asked Pango for the extents of the whole line once per font run, and
+Pango walks every run for them, so the time grew with the square of the length. It now takes the line's baseline from the
+layout iterator, which has it stored. The layouts are the same.
+
+`cargo test -p nsh-platform-linux --lib bench_prepare_mixed_paragraph -- --ignored --nocapture` (medians of 15, Chinese with
+Latin words in one paragraph; Latin alone does not change):
+
+| Characters | Before | After |
+|---:|---:|---:|
+| 500 | 2.4 ms | 0.25 ms |
+| 1,000 | 9.0 ms | 0.48 ms |
+| 2,000 | 34.6 ms | 0.94 ms |
+| 4,000 | 136.4 ms | 1.85 ms |
+
 Skip unchanged `<Input>` relayout on typing and IME composition (`nsh-core`
 `core/{input,nodes,text_measure,layout_tree,commit,mount,mod,config}.rs`, 2026-12-22, Apple M1 Max, release with
 `lto = "thin"`, against `cdffde3ad`):
@@ -2462,6 +2477,27 @@ Headless Chromium over CDP, a published package (`nsh package --target web`), 20
   99 → 76 `Layout`s, 3 → 2 large ones, `UpdateLayoutTree` 26 / 41 ms → 19 / 19 ms, longest task 307 / 362 ms →
   213 / 243 ms; its `Layout` total rose, 21 / 34 ms → 41 / 46 ms. Switching back measures nothing new (one layout
   before and after).
+- Screens stacked under the shown one at `opacity-0 pointer-events-none` (each fades in where it is, as tabs and
+  pages of a desktop app often do), 2026-12-23: a desktop app's whole-window prototype of 13 screens, 22 900
+  elements of which 21 600 sit on the hidden screens with 12 CSS spinners, headless Chromium 151 at 1600×1000 with
+  software rendering, the median of 20 pointer moves, each to the second frame after it. The browser repainted and
+  re-layerized the hidden screens for each frame a spinner drew (`Layerize` was most of a frame), so the page used
+  the main thread all the time. A view at opacity 0 that takes no pointer events and has no animated opacity now
+  falls asleep once its opacity transition has finished (`updateAsleep`: `.nsh-asleep`, `content-visibility: auto`
+  under an empty clip): ~50 ms instead of ~110 ms (p95 ~52 ms instead of ~128 ms), the idle main thread ~0.31 s busy
+  a second instead of 1.0 s, and a click that switches screens ~250 ms instead of ~280-315 ms. Taking in the content's
+  styles before the batch that shows it, instead of after, made a switch ~70 ms slower: the browser styled the screen
+  twice.
+- What has `content-visibility: auto` matters, as Chromium checks each such element against the viewport every frame.
+  Main-thread time a frame in plain pages of the same shape, headless Chromium 151, 2 s each:
+
+  | Hidden screens | Neither | On each child and row | On the sleeping view |
+  | --- | ---: | ---: | ---: |
+  | 13 screens of 870 direct children | 6.1 ms | 13.1 ms | 1.3 ms |
+  | The same in one wrapper each | 6.9 ms | 1.4 ms | 1.3 ms |
+  | 6 screens, each a scroll view of 500 rows | 2.8 ms | 2.1 ms | 1.0 ms |
+
+  `content-visibility: hidden` on the sleeping view took 1.0-1.4 ms in these, but nothing in it can take the focus.
 
 ## Linux startup memory budget
 
