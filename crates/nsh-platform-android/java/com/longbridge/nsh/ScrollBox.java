@@ -1408,6 +1408,8 @@ final class ScrollBox extends FrameLayout implements Node {
         private int shift;
         private int last;
         private boolean bounded;
+        /** An animated scroll ({@link #scrollTo}), not a fling. */
+        private boolean smooth;
         /** The bounded curve's end and direction. */
         private int max, dir;
 
@@ -1417,6 +1419,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         void start(int pos, int velocity, int max, boolean bounces) {
             bounded = bounces;
+            smooth = false;
             this.max = Math.max(0, max);
             dir = Integer.signum(velocity);
             shift = 0;
@@ -1443,9 +1446,15 @@ final class ScrollBox extends FrameLayout implements Node {
          */
         void scrollTo(int from, int to) {
             bounded = true;
+            smooth = true;
             shift = 0;
             last = 0;
             curve.startScroll(from, 0, to - from, 0, SMOOTH_SCROLL_MS);
+        }
+
+        /** Where a running animated scroll goes, else `at`; a fling is caught where it is. */
+        int goal(int at) {
+            return running() && smooth ? curve.getFinalX() + shift : at;
         }
 
         void shift(int d) {
@@ -1596,6 +1605,35 @@ final class ScrollBox extends FrameLayout implements Node {
         } else {
             scroller.scrollBy(dx, dy);
         }
+    }
+
+    boolean horizontal() {
+        return horizontal;
+    }
+
+    /** `sign` along this view's axis: Left and Right follow what a mirrored (right-to-left) list shows. */
+    private int keySign(int sign, boolean across) {
+        return across && mounter.mirrored(id) ? -sign : sign;
+    }
+
+    /** Whether a key can move this view towards `sign` ({@link KeyDispatch#scroll}); a zoomed one takes none. */
+    boolean keyScrolls(int sign, boolean across) {
+        if (scroller == null || !enabled || scroller instanceof ZScroll) return false;
+        int s = keySign(sign, across);
+        return horizontal ? scroller.canScrollHorizontally(s) : scroller.canScrollVertically(s);
+    }
+
+    /** Scrolls by a key as the user would, animated; a repeat goes on from where the running scroll goes. */
+    void keyScroll(int move, int sign, boolean across) {
+        Glide glide = scroller instanceof VScroll ? ((VScroll) scroller).glide : ((HScroll) scroller).glide;
+        int at = horizontal ? scroller.getScrollX() : scroller.getScrollY();
+        float[] room = scrollRoom();
+        int max = at + Math.round(horizontal ? room[1] : room[3]);
+        int to = ScrollKeys.target(move, keySign(sign, across), glide.goal(at),
+                horizontal ? scroller.getWidth() : scroller.getHeight(), max, mounter.density);
+        hostStop();
+        glide.scrollTo(at, to);
+        scroller.postInvalidateOnAnimation();
     }
 
     /** Ends a fling or a smooth scroll where it is; nothing when at rest. */

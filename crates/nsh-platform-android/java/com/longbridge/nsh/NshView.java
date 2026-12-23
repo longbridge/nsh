@@ -141,7 +141,7 @@ public class NshView extends FrameLayout {
      */
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent e) {
-        return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);
+        return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e) || keys.scroll(e);
     }
 
     /**

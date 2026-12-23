@@ -381,6 +381,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   scrolled page where it is, near what Android's own default focus picks (`ViewRootImpl`'s `restoreDefaultFocus`:
   the first focusable in tree order, in a scroll view the first one below its scrolled top that is on screen); from
   there Android's directional navigation moves the focus. Enter and the D-pad centre keep Android's default.
+  Android's scroll views scroll with the keyboard only while the focus is inside them, so a key that neither the app
+  nor Android took scrolls the page last (`KeyDispatch.scroll`, `ScrollKeys`), by the desktops' steps: an arrow (40
+  points) and Space (0.875 of a page) while nothing has the focus, Page Up / Down, Home and End also from a focused
+  control. An input and a hosted native view keep them. It moves the innermost scroll view in the middle of the
+  window (no mouse says which) that can go that way, in a dialog without one there the one that shows the most.
   A shown overlay's content is in the Tab order where the app put the overlay, not where its native view is (at the
   end of its root view), as WAI-ARIA's non-modal popups have it: a popover's content right after its trigger, so
   Shift+Tab from it goes back to the trigger and Tab past its last stop goes on to what follows the popover. A list
