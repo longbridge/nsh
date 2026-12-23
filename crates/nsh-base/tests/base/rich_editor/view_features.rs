@@ -814,7 +814,7 @@ fn an_arrow_steps_over_a_built_in_inline_image() {
     see(&mut app, "Sel 2-2");
 }
 
-/// An 80-point widget decoration at the start of the line, before `abcd`
+/// An 80-point view decoration at the start of the line, before `abcd`
 /// (1..5): what a plugin draws in a line with no position of its own.
 struct Spacer;
 
@@ -823,14 +823,14 @@ impl nsh_base::rich_editor::state::PluginSpec for Spacer {
         &self,
         state: &EditorState,
     ) -> Option<nsh_base::rich_editor::state::DecorationSet> {
-        let spec = [("class".to_owned(), json!("w-20 h-4"))]
-            .into_iter()
-            .collect();
-        let widget =
-            nsh_base::rich_editor::state::Decoration::widget(1, "spacer", -1).with_spec(spec);
+        let spec = [("key".to_owned(), json!("spacer"))].into_iter().collect();
+        let spacer = nsh_base::rich_editor::state::Decoration::view(1, -1, |_| {
+            view().w(px(80.0)).h(px(16.0))
+        })
+        .with_spec(spec);
         Some(nsh_base::rich_editor::state::DecorationSet::create(
             state.doc(),
-            vec![widget],
+            vec![spacer],
         ))
     }
 }
@@ -875,11 +875,11 @@ fn WidgetLine(props: WidgetLineProps) -> impl IntoElement {
         .child(text("Ready"))
 }
 
-/// A widget decoration is as wide as its view where the caret and presses
+/// A view decoration is as wide as its view where the caret and presses
 /// are placed, as an inline image is: the caret after it is past its
 /// width, and a point just past it is the position after it.
 #[test]
-fn the_caret_steps_over_a_widget_decorations_width() {
+fn the_caret_steps_over_a_view_decorations_width() {
     let schema = feature_schema();
     let mut plugins = starter::plugins(&schema);
     plugins.push(Arc::new(Spacer));
@@ -907,6 +907,78 @@ fn the_caret_steps_over_a_widget_decorations_width() {
     app.wait_for("text:Ready").unwrap();
     app.press("text:Measure").unwrap();
     see(&mut app, "Spacer ends at 80 past Some(1)");
+}
+
+static CHIPS_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A chip at the end of the first paragraph, handed out anew for every
+/// state: what a plugin that computes its decorations does.
+struct Chip;
+
+impl nsh_base::rich_editor::state::PluginSpec for Chip {
+    fn decorations(
+        &self,
+        state: &EditorState,
+    ) -> Option<nsh_base::rich_editor::state::DecorationSet> {
+        use nsh_base::rich_editor::state::{Decoration, DecorationSet};
+        let end = state.doc().child(0).content().size() + 1;
+        let chip = Decoration::view(end, 1, |cx| {
+            CHIPS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (session, get_pos) = (cx.session.clone(), cx.get_pos());
+            view()
+                .on_press(move || {
+                    let mut tr = session.state().tr();
+                    tr.insert_text("!", get_pos(), None);
+                    session.dispatch(tr).unwrap();
+                })
+                .child(text("3 references"))
+        })
+        .with_spec([("key".to_owned(), json!("references"))].into());
+        Some(DecorationSet::create(state.doc(), vec![chip]))
+    }
+}
+
+/// A view decoration shows what its function renders, keeps it while its
+/// `key` is the same, and acts on the document where it is now.
+#[test]
+fn a_view_decoration_is_kept_and_follows_its_place() {
+    let schema = feature_schema();
+    let mut plugins = starter::plugins(&schema);
+    plugins.push(Arc::new(Chip));
+    let doc = schema
+        .node_from_json(
+            &json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": "abcd"},
+            ]}]}),
+        )
+        .unwrap();
+    let state =
+        EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let shown = session.clone();
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<WidgetLine>(move || {
+            WidgetLineProps {
+                session: Some(shown.clone()),
+            }
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:3 references").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/abcd!/").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/abcd!!/").unwrap();
+    assert_eq!(session.state().doc().child(0).text_content(), "abcd!!");
+    // An edit before it keeps it too.
+    let mut tr = session.state().tr();
+    tr.insert_text("Go ", Some(1), Some(1));
+    session.dispatch(tr).unwrap();
+    app.wait_for("text:/Go abcd!!/").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/Go abcd!!!/").unwrap();
+    assert_eq!(CHIPS_MADE.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[derive(Clone, PartialEq, Props)]

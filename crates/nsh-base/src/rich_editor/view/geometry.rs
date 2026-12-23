@@ -24,8 +24,9 @@ pub(crate) fn slot_id(id: u64) -> u64 {
     id | (1 << 62)
 }
 
-/// The side of the run an input method's composition is drawn as: after
-/// every widget at the caret's position.
+/// The side of the run an input method's composition is drawn as. It is drawn
+/// where its text will be: after the views that stick before the caret's
+/// position, before the others.
 pub(crate) const COMPOSITION_SIDE: i32 = i32::MAX;
 
 /// A stretch of a textblock's content and of its rendered text.

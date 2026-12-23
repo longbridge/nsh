@@ -428,8 +428,52 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 ```
 
 - `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。handler 返回 `false` 时把按键交回（对应 ProseMirror 的 `handleKeyDown` 返回 `false`）：编辑器随后像没有捕获这个键一样移动光标或删除。返回值在下一个 JS 轮次才到，期间文档或选区变了（先输入了别的键），这次交回就会丢弃。
-- `editor.setDecorations(key, decorations)`：视图绘制在文档之上、不改变文档的行内属性、节点属性和小部件。它们随每次修改移动，直到再次设置。
+- `editor.setDecorations(key, decorations)`：不改变文档就能绘制的行内属性、节点属性和[文字里的组件](#components-in-the-text)。它们随每次修改移动，直到再次设置。
 - `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。`on("revision", …)` 收到每次修改，包括输入。
+
+#### 文字里的组件
+
+`kind: "view"` 的装饰在 `from` 所在的那一行里绘制一个组件：标题后的引用数、行尾的运行按钮、图片链接的预览。它不属于文档，因此不会被复制、保存，也不进入撤销记录。属于文档的内容请用[节点视图](#node-views)。
+
+```tsx
+import { Text } from "nsh";
+import { Button, RichEditorPlugin, StarterKit, createRichEditor, type RichDecorationViewProps } from "nsh/base";
+
+function ReferenceCount(props: RichDecorationViewProps) {
+  return (
+    <Button class="rounded bg-accent px-2" onPress={() => showReferences(props.getPos())}>
+      <Text class="text-xs">3 references</Text>
+    </Button>
+  );
+}
+
+const editor = createRichEditor({ extensions: [StarterKit], plugins: [new RichEditorPlugin("references")] });
+
+editor.setDecorations("references", [
+  { from: 13, kind: "view", side: 1, view: ReferenceCount, spec: { key: "references-plan", class: "pl-2" } },
+]);
+```
+
+- 组件得到 `editor` 和 `getPos()`：它现在的位置，消失后为 `null`。
+- `side` 决定在同一位置插入的内容放在哪边：为负时在组件之后，否则在组件之前。
+- `from` 要在一块文字之内：放在两个块之间时什么都不画。
+- 删除组件所在一侧的字符会一并移除组件，撤销也不会恢复；需要时请重新设置装饰。
+- `spec.key`（字符串或数字）是组件在多次调用之间的标识。在同一块文字里用相同的 key 再次设置时，已显示的组件连同状态和 `spec.class` 原样保留；没有 key 就重新创建。需要显示别的内容时，在组件里读取 signal，或者换一个 key。一个编辑器的所有插件共用这些 key，所以请以插件自己的 key 开头，例如 `references-plan`。
+- `spec.class` 是组件外层盒子的样式。
+
+屏幕阅读器读的是文档的文字，不读画在其中的组件：按钮能做的事，在菜单等其他地方也要提供。
+
+在 Rust 中，插件的 `decorations` 返回 `Decoration::view(pos, side, render)`：
+
+```rust
+Decoration::view(pos, 1, |cx| {
+    let get_pos = cx.get_pos();
+    button()
+        .on_press(move || show_references(get_pos()))
+        .child(text("3 references"))
+})
+.with_spec([("key".to_owned(), json!("references-plan"))].into())
+```
 
 #### 粘贴
 

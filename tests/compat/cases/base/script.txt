@@ -5860,6 +5860,30 @@ tap text:UndoTicker
 expect Ticker IBMX selected
 covers [nsh/base] RichNodeViewProps
 
+# base-rich-editor-decoration-view
+tap id:case-base-rich-editor-decoration-view
+# The app's component is drawn in the text, once.
+expect 3 references
+expect DecorationViewFacts: true true missing refused
+expect DecorationViewMounts: 1 pos none
+# An edit before it moves it, and it is not in the document's text.
+tap text:TypeBeforeReferences
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos 8 in Go Plan
+# Set again elsewhere with the same key, it is kept.
+tap text:MoveReferences
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos 3 in Go Plan
+tap text:ClearReferences
+absent 3 references
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos null in Go Plan
+# A transaction the app commits later brings the component with it.
+absent Shown later
+tap text:CommitHeld
+expect Shown later
+covers [nsh/base] RichDecorationViewProps
+
 # base-rich-editor-paste-hooks
 tap id:case-base-rich-editor-paste-hooks
 expect PasteHooks true paste true

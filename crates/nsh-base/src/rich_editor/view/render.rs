@@ -28,7 +28,7 @@ use serde_json::Value;
 use super::{
     controller::{BlockItem, Rv},
     geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
-    node_view::{MarkView, NodeView, NodeViewCx},
+    node_view::{DecorationViewCx, MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
 };
@@ -37,7 +37,7 @@ use crate::{
     link_hint::{HintAt, link_hint},
     rich_editor::{
         model::{DomOutputSpec, Mark, Node, utf16_len},
-        state::{Affinity, Decoration, DecorationKind},
+        state::{Affinity, Decoration, DecorationKind, DecorationView},
         tables::{TableRole, table_role},
     },
     syntax::Token,
@@ -1585,13 +1585,43 @@ enum Piece {
         offset: usize,
         text: Option<String>,
     },
-    /// A widget decoration (its `class`).
-    Widget { class: Option<String> },
+    /// A view decoration at `offset` of the content, with its `key` and
+    /// its box's `class`.
+    View {
+        view: DecorationView,
+        key: Option<Value>,
+        class: Option<String>,
+        offset: usize,
+    },
     /// What an input method is composing at the caret, before the
     /// document holds it: drawn in the line, in its block's typography.
     Composition { text: String },
     /// What keeps an empty textblock a line high.
     Filler,
+}
+
+impl Piece {
+    /// Whether they draw the same: a view decoration that only moved does.
+    fn draws_as(&self, other: &Piece) -> bool {
+        match (self, other) {
+            (
+                Piece::View {
+                    view, key, class, ..
+                },
+                Piece::View {
+                    view: other_view,
+                    key: other_key,
+                    class: other_class,
+                    ..
+                },
+            ) => match (key, other_key) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => view == other_view && class == other_class,
+                _ => false,
+            },
+            _ => self == other,
+        }
+    }
 }
 
 /// A textblock's content as pieces, and the map of its positions.
@@ -1615,7 +1645,7 @@ fn inline_of(
 ) -> Inline {
     let size = node.content().size();
     let end = start + size;
-    // Where inline decorations and tokens start and end, and widgets sit.
+    // Where inline decorations and tokens start and end, and views sit.
     let mut cuts: Vec<usize> = Vec::with_capacity(tokens.len() * 2 + decorations.len() * 2);
     for (a, b, _) in tokens {
         cuts.extend([*a, *b]);
@@ -1623,8 +1653,8 @@ fn inline_of(
     let mut inline: Vec<(usize, usize, usize, String)> = Vec::new();
     let mut raw_conceals: Vec<(usize, usize)> = Vec::new();
     let mut raw_glyphs: Vec<(usize, char)> = Vec::new();
-    // A widget's class, or the composition's text.
-    let mut widgets: Vec<(usize, i32, Result<Option<String>, String>)> = Vec::new();
+    // The view decorations and what an input method composes.
+    let mut widgets: Vec<(usize, i32, Piece)> = Vec::new();
     for d in decorations {
         match &d.kind {
             DecorationKind::Inline { attrs, .. }
@@ -1646,16 +1676,18 @@ fn inline_of(
             {
                 raw_glyphs.push((d.from - start, *glyph));
             }
-            DecorationKind::Widget { side, .. } if d.from >= start && d.from <= end => {
+            DecorationKind::View { view, side } if d.from >= start && d.from <= end => {
                 let at = d.from - start;
                 cuts.push(at);
                 widgets.push((
                     at,
                     *side,
-                    Ok(d.spec
-                        .get("class")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)),
+                    Piece::View {
+                        view: view.clone(),
+                        key: d.key().cloned(),
+                        class: class_of(&d.spec),
+                        offset: at,
+                    },
                 ));
             }
             _ => {}
@@ -1670,9 +1702,17 @@ fn inline_of(
         && !text.is_empty()
     {
         cuts.push(pos - start);
-        widgets.push((pos - start, COMPOSITION_SIDE, Err(text.to_owned())));
+        let text = text.to_owned();
+        widgets.push((pos - start, COMPOSITION_SIDE, Piece::Composition { text }));
     }
-    crate::sort::sort_by_key(&mut widgets, |w| (w.0, w.1));
+    crate::sort::sort_by_key(&mut widgets, |(at, side, piece)| {
+        let rank = match piece {
+            Piece::Composition { .. } => 0,
+            _ if *side < 0 => i64::from(*side),
+            _ => i64::from(*side) + 1,
+        };
+        (*at, rank)
+    });
     let mut out = Inline::default();
     let mut text_at = 0u32;
     let mut emitted = 0usize;
@@ -1680,15 +1720,12 @@ fn inline_of(
         while emitted < widgets.len()
             && (widgets[emitted].0 < upto || (inclusive && widgets[emitted].0 == upto))
         {
-            let (at, side, kind) = widgets[emitted].clone();
-            let len = match &kind {
-                Ok(_) => 1,
-                Err(text) => utf16_len(text) as u32,
+            let (at, side, piece) = widgets[emitted].clone();
+            let len = match &piece {
+                Piece::Composition { text } => utf16_len(text) as u32,
+                _ => 1,
             };
-            out.pieces.push(match kind {
-                Ok(class) => Piece::Widget { class },
-                Err(text) => Piece::Composition { text },
-            });
+            out.pieces.push(piece);
             out.map.runs.push(Run {
                 doc: at,
                 doc_len: 0,
@@ -1930,13 +1967,13 @@ fn inline_of(
     // after a trailing newline no line box with a glyph, so the caret there
     // would be drawn on the line before or too short. A zero-width space
     // gives it one; it maps to the content's end, before which the caret
-    // stands. Widgets at the end (a collaborator's cursor) draw no line
+    // stands. Views at the end (a collaborator's cursor) draw no line
     // break of their own and are looked past.
     let last = out
         .pieces
         .iter()
         .rev()
-        .find(|p| !matches!(p, Piece::Widget { .. }));
+        .find(|p| !matches!(p, Piece::View { .. }));
     let ends_in_break = match last {
         Some(Piece::Text { text, .. }) => text.ends_with(TextLineBreak::is_mandatory),
         Some(Piece::Leaf { node, text, .. }) => text
@@ -2298,7 +2335,8 @@ struct SpanRow {
 
 /// Assigns stable keys to a textblock's spans across edits by keeping keys
 /// on the unchanged prefix and suffix and allocating fresh keys only for the
-/// changed middle. Inline leaves always key by their ordinal and node pointer
+/// changed middle, where a view decoration keeps the key of the one with its
+/// `spec.key`. Inline leaves always key by their ordinal and node pointer
 /// so their node views survive edits before them.
 #[derive(Default)]
 struct SpanKeys {
@@ -2327,7 +2365,10 @@ impl SpanKeys {
             new_leaf,
         ) {
             (SpanKey::Leaf(a, b), Some(SpanKey::Leaf(c, d))) => a == c && b == d,
-            (SpanKey::Piece(_), None) => old_row.piece == *new_piece,
+            (SpanKey::Piece(_), None) => match (&old_row.piece, new_piece) {
+                (SpanPiece::Piece(old), SpanPiece::Piece(new)) => old.draws_as(new),
+                (old, new) => old == new,
+            },
             _ => false,
         };
 
@@ -2352,6 +2393,24 @@ impl SpanKeys {
 
         let suffix_new_start = new_len - suffix;
         let suffix_old_start = old_len - suffix;
+        // The old middle's rows not taken yet, by where the last one was
+        // found: views mostly keep their order.
+        let mut middle: Vec<Option<&SpanRow>> =
+            old[prefix..suffix_old_start].iter().map(Some).collect();
+        let mut from = 0usize;
+        let mut keyed = |piece: &SpanPiece| {
+            let SpanPiece::Piece(piece @ Piece::View { key: Some(_), .. }) = piece else {
+                return None;
+            };
+            let n = middle.len();
+            let at = (0..n).map(|i| (from + i) % n).find(|&i| {
+                middle[i].is_some_and(
+                    |row| matches!(&row.piece, SpanPiece::Piece(old) if old.draws_as(piece)),
+                )
+            })?;
+            from = at + 1;
+            middle[at].take().map(|row| row.key)
+        };
         let mut rows = Vec::with_capacity(new_len);
         for (i, piece) in pieces.into_iter().enumerate() {
             let key = if let Some(leaf) = leaf_keys[i] {
@@ -2360,6 +2419,8 @@ impl SpanKeys {
                 old[i].key
             } else if i >= suffix_new_start {
                 old[suffix_old_start + (i - suffix_new_start)].key
+            } else if let Some(key) = keyed(&piece) {
+                key
             } else {
                 self.next_id += 1;
                 SpanKey::Piece(self.next_id)
@@ -2465,9 +2526,44 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
             });
             leaf(rv, node, (id, offset), text, key)
         }
-        Piece::Widget { class } => view()
-            .app_class(class.map(SharedString::from))
-            .into_element(),
+        Piece::View { view, class, .. } => {
+            let SpanKey::Piece(piece) = first.key else {
+                unreachable!("a view decoration is keyed as a piece")
+            };
+            let key = SharedString::from(format!("d{id}.{piece}"));
+            // Read when asked: a line may hold hundreds, and an edit before
+            // them moves them all.
+            let live = Rc::new(Cell::new(true));
+            let get_pos: Rc<dyn Fn() -> Option<usize>> = {
+                let (live, rv) = (live.clone(), rv.clone());
+                Rc::new(move || {
+                    let offset = live.get().then(|| {
+                        row.with_untracked(|row| match row.piece {
+                            SpanPiece::Piece(Piece::View { offset, .. }) => Some(offset),
+                            _ => None,
+                        })
+                    })??;
+                    Some(rv.block_pos(id)? + 1 + offset)
+                })
+            };
+            cleanup(move || live.set(false));
+            // The document (its block moving) and its offset in the block,
+            // which settles after the document's revision.
+            let follow = {
+                let doc_rev = rv.doc_rev;
+                Rc::new(move || {
+                    doc_rev.get();
+                    row.with(|_| ());
+                })
+            };
+            let at = (rv.cx.__host(), key);
+            let cx = DecorationViewCx::new(rv.session.clone(), get_pos, at, follow);
+            // A box of its own, one unit of the text whatever it renders.
+            view_box()
+                .app_class(class.map(SharedString::from))
+                .child(view.render(&cx))
+                .into_element()
+        }
         Piece::Composition { text: t } => {
             part(text(t).underline(), rv, Part::Composition).into_element()
         }
@@ -3582,7 +3678,7 @@ mod tests {
         attrs.insert("class".into(), json!("hl"));
         let decorations = vec![
             Decoration::inline(2, 4, attrs),
-            Decoration::widget(4, "w", -1),
+            Decoration::view(4, -1, |_| view()),
         ];
         let inline = inline_of(&p, 1, &decorations, None, &[], |_| None);
         let texts: Vec<_> = inline
@@ -3590,7 +3686,7 @@ mod tests {
             .iter()
             .map(|p| match p {
                 Piece::Text { text, classes, .. } => format!("{text}{classes:?}"),
-                Piece::Widget { .. } => "W".into(),
+                Piece::View { .. } => "W".into(),
                 other => format!("{other:?}"),
             })
             .collect();
@@ -3927,7 +4023,7 @@ mod tests {
                 ]}
             ]}))
             .unwrap();
-        let widget = Decoration::widget(4, "cursor", 1);
+        let widget = Decoration::view(4, 1, |_| view());
         let inline = inline_of(&doc.child(0).clone(), 1, &[widget], None, &[], |_| None);
         assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
         assert_eq!(inline.map.len, 5);
@@ -4327,6 +4423,94 @@ mod tests {
                 ("j", vec![], None),
             ]
         );
+    }
+
+    /// A view decoration keeps its key by its `spec.key` when the text on
+    /// both sides of it changes, or it moves among them; one without is new.
+    #[test]
+    fn span_keys_follow_a_view_decorations_key() {
+        let txt = |s: &str| {
+            SpanPiece::Piece(Piece::Text {
+                text: s.to_owned(),
+                marks: Vec::new(),
+                classes: Vec::new(),
+                token: None,
+            })
+        };
+        let chip = |key: Option<Value>| {
+            let d = Decoration::view(1, 1, |_| view());
+            let DecorationKind::View { view, .. } = d.kind else {
+                unreachable!()
+            };
+            SpanPiece::Piece(Piece::View {
+                view,
+                key,
+                class: None,
+                offset: 0,
+            })
+        };
+        let (a, b) = (Some(json!("a")), Some(json!(2)));
+        let mut keys = SpanKeys::default();
+        let first = keys.sync(vec![
+            txt("ab"),
+            chip(a.clone()),
+            txt("cd"),
+            chip(b.clone()),
+            chip(None),
+        ]);
+        let second = keys.sync(vec![
+            txt("x"),
+            chip(b),
+            txt("y"),
+            chip(a.clone()),
+            chip(a),
+            chip(None),
+        ]);
+        assert_eq!(second[1].key, first[3].key);
+        assert_eq!(second[3].key, first[1].key);
+        let mut seen: Vec<_> = first.iter().map(|r| r.key).collect();
+        for i in [0, 2, 4, 5] {
+            assert!(!seen.contains(&second[i].key), "row {i} is new");
+            seen.push(second[i].key);
+        }
+    }
+
+    /// What an input method composes is drawn where its text will be:
+    /// before a view that comes after content inserted there.
+    #[test]
+    fn a_composition_is_drawn_before_a_view_that_follows_it() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "Plan"}]}
+            ]}))
+            .unwrap();
+        let decorations = [
+            Decoration::view(5, 1, |_| view()),
+            Decoration::view(5, 0, |_| view()),
+            Decoration::view(5, -1, |_| view()),
+        ];
+        let inline = inline_of(
+            &doc.child(0).clone(),
+            1,
+            &decorations,
+            Some((5, "ni")),
+            &[],
+            |_| None,
+        );
+        let drawn: Vec<_> = inline
+            .pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Text { text, .. } | Piece::Composition { text } => text.as_str(),
+                Piece::View { .. } => "V",
+                other => panic!("unexpected piece: {other:?}"),
+            })
+            .collect();
+        assert_eq!(drawn, ["Plan", "V", "ni", "V", "V"]);
+        // The caret's offset is the composition's start, and its end past it.
+        assert_eq!(inline.map.to_text(4), 5);
+        assert_eq!(inline.map.past_composition(4), Some(7));
     }
 
     #[test]

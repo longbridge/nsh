@@ -617,11 +617,63 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
   (ProseMirror's `handleKeyDown` returning `false`): the editor then moves the caret or deletes as if the key had not
   been captured. The answer comes a JS turn later, so a hand-back is dropped when the document or selection changed
   meanwhile (another key typed first).
-- `editor.setDecorations(key, decorations)`: inline attributes, node attributes and widgets the view draws over the
-  document without changing it. They follow every change until set again.
+- `editor.setDecorations(key, decorations)`: inline attributes, node attributes and [components in the
+  text](#components-in-the-text), drawn without changing the document. They follow every change until set again.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,
   `dispatch`, `setContent`, …) in that call: `filterTransaction` may drop one, `appendTransaction` may return one
   more to apply with it. `on("revision", …)` hears every change, typing included.
+
+#### Components in the text
+
+A decoration of `kind: "view"` draws a component in the line at `from`: a reference count after a heading, a run button
+at the end of a line, a preview of a linked image. It is not part of the document, so it is not copied, saved or
+undone. For content that is, use a [node view](#node-views).
+
+```tsx
+import { Text } from "nsh";
+import { Button, RichEditorPlugin, StarterKit, createRichEditor, type RichDecorationViewProps } from "nsh/base";
+
+function ReferenceCount(props: RichDecorationViewProps) {
+  return (
+    <Button class="rounded bg-accent px-2" onPress={() => showReferences(props.getPos())}>
+      <Text class="text-xs">3 references</Text>
+    </Button>
+  );
+}
+
+const editor = createRichEditor({ extensions: [StarterKit], plugins: [new RichEditorPlugin("references")] });
+
+editor.setDecorations("references", [
+  { from: 13, kind: "view", side: 1, view: ReferenceCount, spec: { key: "references-plan", class: "pl-2" } },
+]);
+```
+
+- The component gets `editor` and `getPos()`, where it is now (`null` once it is gone).
+- `side` says where content inserted at the same position goes: after the component when it is negative, before it
+  otherwise.
+- `from` is inside a block of text: between two blocks nothing is drawn.
+- Deleting the character on the component's side removes the component, and undo does not bring it back: set the
+  decorations again when it should.
+- `spec.key` (a string or a number) names the component across calls. Set again with the same key in the same block of
+  text, the one shown stays as it is, with its state and `spec.class`; without a key it is made anew. When it should show
+  something else, read a signal in it or change the key. Keys are shared by all plugins of an editor: start them with
+  the plugin's own, as in `references-plan`.
+- `spec.class` styles the box around it.
+
+A screen reader reads the document's text, not a component drawn in it: offer what its buttons do elsewhere too, such
+as in a menu.
+
+In Rust, a plugin's `decorations` returns `Decoration::view(pos, side, render)`:
+
+```rust
+Decoration::view(pos, 1, |cx| {
+    let get_pos = cx.get_pos();
+    button()
+        .on_press(move || show_references(get_pos()))
+        .child(text("3 references"))
+})
+.with_spec([("key".to_owned(), json!("references-plan"))].into())
+```
 
 #### Paste
 
