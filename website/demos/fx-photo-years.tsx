@@ -7,9 +7,27 @@
 // screen, through gestures and springs. `MAP` says where everything lies, for
 // the shader and for the labels alike. The photos are drawn; put real ones in
 // by drawing thumbnails at `placeOf(photo)`.
-import { announce, Animated, type AnimatedNode, cleanup, createAnimatedValue, effect, mount, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import {
+  announce,
+  Animated,
+  type AnimatedNode,
+  Canvas,
+  type CanvasRenderingContext2D,
+  cleanup,
+  createAnimatedValue,
+  effect,
+  mount,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  Shader,
+  signal,
+  Text,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button, Toggle } from "nsh/base";
-import { Icon, type IconName } from "./palette";
 
 // ---- The library -----------------------------------------------------------
 
@@ -46,19 +64,41 @@ const LIBRARY: Month[] = (() => {
     seed = (seed * 16807) % 2147483647;
     return seed / 2147483647;
   };
-  const byMonth = [[1, 3, 6], [3, 1, 6], [5, 2, 4], [5, 2, 4], [2, 5, 4], [0, 2, 5], [0, 4, 1], [0, 1, 4], [2, 4, 0], [2, 3, 6], [3, 6, 4], [3, 6, 1]];
-  return YEARS.flatMap((_, y) => MONTHS.map((_, m) => {
-    const id = y * 12 + m;
-    const warm = m >= 4 && m <= 8;
-    const none = id === 13 || id === 47;
-    const count = none ? 0 : Math.min(12, Math.floor((warm ? 8 : 4) + next() * 6.5));
-    const pick = byMonth[m]!;
-    const a = Math.floor(next() * 3);
-    const b = (a + 1 + Math.floor(next() * 2)) % 3;
-    const motifs: [number, number] = [pick[a]!, pick[b]!];
-    const place = (k: number) => MOTIFS[k]!.places[Math.floor(next() * 3)]!;
-    return { id, count, split: Math.ceil(count * (0.35 + 0.35 * next())), motifs, places: [place(motifs[0]), place(motifs[1])], days: [2 + Math.floor(next() * 10), 16 + Math.floor(next() * 9)] };
-  }));
+  const byMonth = [
+    [1, 3, 6],
+    [3, 1, 6],
+    [5, 2, 4],
+    [5, 2, 4],
+    [2, 5, 4],
+    [0, 2, 5],
+    [0, 4, 1],
+    [0, 1, 4],
+    [2, 4, 0],
+    [2, 3, 6],
+    [3, 6, 4],
+    [3, 6, 1],
+  ];
+  return YEARS.flatMap((_, y) =>
+    MONTHS.map((_, m) => {
+      const id = y * 12 + m;
+      const warm = m >= 4 && m <= 8;
+      const none = id === 13 || id === 47;
+      const count = none ? 0 : Math.min(12, Math.floor((warm ? 8 : 4) + next() * 6.5));
+      const pick = byMonth[m]!;
+      const a = Math.floor(next() * 3);
+      const b = (a + 1 + Math.floor(next() * 2)) % 3;
+      const motifs: [number, number] = [pick[a]!, pick[b]!];
+      const place = (k: number) => MOTIFS[k]!.places[Math.floor(next() * 3)]!;
+      return {
+        id,
+        count,
+        split: Math.ceil(count * (0.35 + 0.35 * next())),
+        motifs,
+        places: [place(motifs[0]), place(motifs[1])],
+        days: [2 + Math.floor(next() * 10), 16 + Math.floor(next() * 9)],
+      };
+    }),
+  );
 })();
 
 /** A photo: its month, and which of it. */
@@ -89,11 +129,19 @@ const MAP = (() => {
 
 interface Rect { x: number; y: number; width: number; height: number }
 
-const yearAt = (year: number, across: number): Rect => ({ x: (year % across) * (MAP.year.width + MAP.yearGap), y: Math.floor(year / across) * (MAP.year.height + MAP.yearGap), ...MAP.year });
+const yearAt = (year: number, across: number): Rect => ({
+  x: (year % across) * (MAP.year.width + MAP.yearGap),
+  y: Math.floor(year / across) * (MAP.year.height + MAP.yearGap),
+  ...MAP.year,
+});
 const monthAt = (id: number, across: number): Rect => {
   const y = yearAt(yearOf(id), across);
   const m = id % 12;
-  return { x: y.x + (m % 4) * (MAP.month.width + MAP.between), y: y.y + MAP.head + Math.floor(m / 4) * (MAP.month.height + MAP.monthGap), ...MAP.month };
+  return {
+    x: y.x + (m % 4) * (MAP.month.width + MAP.between),
+    y: y.y + MAP.head + Math.floor(m / 4) * (MAP.month.height + MAP.monthGap),
+    ...MAP.month,
+  };
 };
 const placeOf = (p: Photo, across: number): Rect => {
   const m = monthAt(p.month, across);
@@ -101,7 +149,12 @@ const placeOf = (p: Photo, across: number): Rect => {
 };
 const allAt = (across: number): Rect => {
   const down = Math.ceil(YEARS.length / across);
-  return { x: 0, y: 0, width: across * (MAP.year.width + MAP.yearGap) - MAP.yearGap, height: down * (MAP.year.height + MAP.yearGap) - MAP.yearGap };
+  return {
+    x: 0,
+    y: 0,
+    width: across * (MAP.year.width + MAP.yearGap) - MAP.yearGap,
+    height: down * (MAP.year.height + MAP.yearGap) - MAP.yearGap,
+  };
 };
 
 /** The whole map in one shader: only what is on the screen is ever drawn. */
@@ -138,11 +191,29 @@ fn air(month: f32, hour: f32) -> Air {
   var a: Air;
   a.hour = hour;
   if (hour < 0.5) {
-    a = Air(mix(vec3f(0.42, 0.68, 0.80), vec3f(0.70, 0.79, 0.85), cold), mix(vec3f(0.88, 0.92, 0.87), vec3f(0.94, 0.94, 0.93), cold), vec3f(1.0, 0.97, 0.86), mix(vec3f(0.60, 0.76, 0.79), vec3f(0.74, 0.81, 0.86), cold), hour);
+    a = Air(
+      mix(vec3f(0.42, 0.68, 0.80), vec3f(0.70, 0.79, 0.85), cold),
+      mix(vec3f(0.88, 0.92, 0.87), vec3f(0.94, 0.94, 0.93), cold),
+      vec3f(1.0, 0.97, 0.86),
+      mix(vec3f(0.60, 0.76, 0.79), vec3f(0.74, 0.81, 0.86), cold),
+      hour,
+    );
   } else if (hour < 1.5) {
-    a = Air(mix(vec3f(0.95, 0.72, 0.50), vec3f(0.92, 0.75, 0.66), cold), vec3f(0.99, 0.90, 0.74), vec3f(1.0, 0.96, 0.84), vec3f(0.86, 0.66, 0.55), hour);
+    a = Air(
+      mix(vec3f(0.95, 0.72, 0.50), vec3f(0.92, 0.75, 0.66), cold),
+      vec3f(0.99, 0.90, 0.74),
+      vec3f(1.0, 0.96, 0.84),
+      vec3f(0.86, 0.66, 0.55),
+      hour,
+    );
   } else {
-    a = Air(vec3f(0.17, 0.22, 0.40), mix(vec3f(0.86, 0.52, 0.48), vec3f(0.55, 0.52, 0.66), cold), vec3f(0.98, 0.93, 0.82), vec3f(0.38, 0.34, 0.50), hour);
+    a = Air(
+      vec3f(0.17, 0.22, 0.40),
+      mix(vec3f(0.86, 0.52, 0.48), vec3f(0.55, 0.52, 0.66), cold),
+      vec3f(0.98, 0.93, 0.82),
+      vec3f(0.38, 0.34, 0.50),
+      hour,
+    );
   }
   return a;
 }
@@ -167,12 +238,23 @@ fn sea(p: vec2f, a: Air, h: vec4f, s: f32) -> vec3f {
   c = over(c, a.far, max(line - 0.13 * smoothstep(0.50, 0.06, side) - 0.012 * sin(side * 40.0) * step(side, 0.4) - p.y, side - 0.55), s);
   c = over(c, water, line - p.y, s);
   let glint = abs(fract(p.y * 17.0 + 0.3 * h.x) - 0.5) - 0.13;
-  c = over(c, a.sun, max(glint * 0.05, abs(p.x - 0.22 - 0.56 * h.y) - (0.05 + 0.16 * (p.y - line)) * (0.45 + 0.75 * hash(vec2f(floor(p.y * 17.0 + 0.3 * h.x), h.y)))) + step(p.y, line + 0.03), s * 1.5);
+  c = over(
+    c,
+    a.sun,
+    max(glint * 0.05, abs(p.x - 0.22 - 0.56 * h.y) - (0.05 + 0.16 * (p.y - line)) * (0.45 + 0.75 * hash(vec2f(floor(p.y * 17.0 + 0.3 * h.x), h.y))))
+      + step(p.y, line + 0.03),
+    s * 1.5,
+  );
   if (h.w > 0.45) {
     // A boat.
     let b = (p - vec2f(0.72 - 0.40 * h.y, line + 0.13)) / 0.8;
     c = over(c, night(vec3f(0.98, 0.96, 0.91), a), max(max(0.008 - b.x, b.y + 0.015), dot(b - vec2f(0.01, -0.20), vec2f(0.86, -0.51))), s);
-    c = over(c, night(vec3f(0.91, 0.55, 0.36), a), max(max(b.x + 0.008, b.y + 0.015), dot(b - vec2f(-0.01, -0.16), vec2f(-0.89, -0.46))), s);
+    c = over(
+      c,
+      night(vec3f(0.91, 0.55, 0.36), a),
+      max(max(b.x + 0.008, b.y + 0.015), dot(b - vec2f(-0.01, -0.16), vec2f(-0.89, -0.46))),
+      s,
+    );
     c = over(c, night(vec3f(0.27, 0.20, 0.23), a), max(abs(b.x) - 0.125 + 1.1 * max(b.y, 0.0), max(-b.y, b.y - 0.045)), s);
   }
   // The near shore.
@@ -218,7 +300,15 @@ fn hills(p: vec2f, a: Air, h: vec4f, month: f32, s: f32) -> vec3f {
     let g = 0.61 + 0.07 * sin(x * 3.4 + 5.0 * h.y);
     c = over(c, night(vec3f(0.36, 0.26, 0.21), a), box(p - vec2f(x, g - r * 0.4), vec2f(0.006, r), 0.0), s);
     c = over(c, night(tree, a), length((p - vec2f(x, g - r * 1.9)) / vec2f(0.9, 1.1)) - r, s);
-    c = over(c, night(mix(tree, vec3f(1.0, 0.95, 0.75), 0.22), a), max(length((p - vec2f(x, g - r * 1.9)) / vec2f(0.9, 1.1)) - r, length((p - vec2f(x - r * 0.35, g - r * 2.2)) / vec2f(0.9, 1.1)) - r * 0.8), s);
+    c = over(
+      c,
+      night(mix(tree, vec3f(1.0, 0.95, 0.75), 0.22), a),
+      max(
+        length((p - vec2f(x, g - r * 1.9)) / vec2f(0.9, 1.1)) - r,
+        length((p - vec2f(x - r * 0.35, g - r * 2.2)) / vec2f(0.9, 1.1)) - r * 0.8,
+      ),
+      s,
+    );
   }
   let near = 0.80 - 0.09 * sin(p.x * 2.8 + 6.0 * h.z);
   c = over(c, night(mix(field, vec3f(0.24, 0.42, 0.26), 0.45), a), near - p.y, s);
@@ -281,8 +371,17 @@ fn harbour(p: vec2f, a: Air, h: vec4f, s: f32) -> vec3f {
   made = over(made, wall, house, s);
   made = over(made, night(vec3f(0.42, 0.27, 0.27), a), gable, s);
   let g = vec2f(abs(x) - 0.045, (fract((q.y - eave) / 0.10) - 0.55) * 0.10);
-  let lit = mix(night(vec3f(0.30, 0.36, 0.42), a), vec3f(1.0, 0.86, 0.52), step(1.5, a.hour) * step(0.4, hash(vec2f(n * 7.0 + sign(x), floor((q.y - eave) / 0.10)))));
-  made = over(made, lit, max(box(g, vec2f(0.017, 0.026), 0.002), max(eave + 0.01 - q.y, eave + 0.10 * (floor((q.y - eave) / 0.10) + 1.0) - line + 0.005)), s);
+  let lit = mix(
+    night(vec3f(0.30, 0.36, 0.42), a),
+    vec3f(1.0, 0.86, 0.52),
+    step(1.5, a.hour) * step(0.4, hash(vec2f(n * 7.0 + sign(x), floor((q.y - eave) / 0.10)))),
+  );
+  made = over(
+    made,
+    lit,
+    max(box(g, vec2f(0.017, 0.026), 0.002), max(eave + 0.01 - q.y, eave + 0.10 * (floor((q.y - eave) / 0.10) + 1.0) - line + 0.005)),
+    s,
+  );
   c = made;
   if (below) {
     c = mix(c, night(vec3f(0.22, 0.48, 0.55), a), 0.62);
@@ -300,7 +399,11 @@ fn flowers(p: vec2f, a: Air, h: vec4f, s: f32) -> vec3f {
   let paint = array<vec3f, 5>(vec3f(0.93, 0.42, 0.36), vec3f(0.98, 0.76, 0.32), vec3f(0.90, 0.55, 0.68), vec3f(0.98, 0.95, 0.90), vec3f(0.55, 0.50, 0.78));
   for (var i = 0; i < 3; i++) {
     let k = f32(i);
-    let at = select(select(vec2f(0.44 + 0.12 * h.x, 0.42 + 0.08 * h.y), vec2f(0.86, 0.80 - 0.1 * h.z), i == 1), vec2f(0.10, 0.88 - 0.14 * h.x), i == 0);
+    let at = select(
+      select(vec2f(0.44 + 0.12 * h.x, 0.42 + 0.08 * h.y), vec2f(0.86, 0.80 - 0.1 * h.z), i == 1),
+      vec2f(0.10, 0.88 - 0.14 * h.x),
+      i == 0,
+    );
     let r = select(0.17, 0.33, i == 2);
     let q = p - at;
     // Leaves behind each.
@@ -532,7 +635,10 @@ function measure() {
   const stage = { width, height: Math.max(320, height - 76 - 78) };
   const across = stage.width / stage.height > 1.15 ? 4 : 2;
   const pad = Math.min(16, width * 0.035);
-  const fit = (r: Rect, margin = pad): View2 => ({ scale: Math.min((stage.width - margin * 2) / r.width, (stage.height - margin * 2) / r.height), at: { x: r.x + r.width / 2, y: r.y + r.height / 2 } });
+  const fit = (r: Rect, margin = pad): View2 => ({
+    scale: Math.min((stage.width - margin * 2) / r.width, (stage.height - margin * 2) / r.height),
+    at: { x: r.x + r.width / 2, y: r.y + r.height / 2 },
+  });
   return { stage, across, middle: { x: stage.width / 2, y: stage.height / 2 }, fit };
 }
 
@@ -541,7 +647,8 @@ function Labels(props: { camera: ReturnType<typeof createCamera>; across: number
   const { camera } = props;
   const along = (q: AnimatedNode, f: AnimatedNode) => Animated.subtract(q, Animated.multiply(f, camera.s));
   /** Seen from one scale on, and gone again before a single photo fills the screen. */
-  const shows = (from: number, to: number) => camera.s.interpolate({ inputRange: [from, to, props.days * 1.15, props.days * 1.7], outputRange: [0, 1, 1, 0] });
+  const shows = (from: number, to: number) =>
+    camera.s.interpolate({ inputRange: [from, to, props.days * 1.15, props.days * 1.7], outputRange: [0, 1, 1, 0] });
   /** The photos of the four months side by side: on a wide screen all can be seen. */
   const row = () => {
     const first = Math.floor(props.photo.month / 4) * 4;
@@ -557,31 +664,127 @@ function Labels(props: { camera: ReturnType<typeof createCamera>; across: number
     >
       <Each of={YEARS}>
         {(year, i) => (
-          <Text style={{ position: "absolute", left: yearAt(i(), props.across).x * UNIT + 4, top: yearAt(i(), props.across).y * UNIT, width: 600, fontSize: 132, lineHeight: 150, fontWeight: "700", letterSpacing: -3, color: INK }}>{`${year()}`}</Text>
+          <Text
+            style={{
+              position: "absolute",
+              left: yearAt(i(), props.across).x * UNIT + 4,
+              top: yearAt(i(), props.across).y * UNIT,
+              width: 600,
+              fontSize: 132,
+              lineHeight: 150,
+              fontWeight: "700",
+              letterSpacing: -3,
+              color: INK,
+            }}
+          >{`${year()}`}</Text>
         )}
       </Each>
       <View style={{ position: "absolute", left: 0, top: 0, opacity: shows(props.months * 0.62, props.months * 0.85) }}>
         <Each of={LIBRARY}>
           {(m) => (
-            <Text style={{ position: "absolute", left: monthAt(m().id, props.across).x * UNIT + 3, top: monthAt(m().id, props.across).y * UNIT + 22, width: 296, fontSize: 45, lineHeight: 54, fontWeight: "600", letterSpacing: -0.6, color: m().count ? INK : MUTED }}>{MONTHS[m().id % 12]!}</Text>
+            <Text
+              style={{
+                position: "absolute",
+                left: monthAt(m().id, props.across).x * UNIT + 3,
+                top: monthAt(m().id, props.across).y * UNIT + 22,
+                width: 296,
+                fontSize: 45,
+                lineHeight: 54,
+                fontWeight: "600",
+                letterSpacing: -0.6,
+                color: m().count ? INK : MUTED,
+              }}
+            >
+              {MONTHS[m().id % 12]!}
+            </Text>
           )}
         </Each>
       </View>
       <View style={{ position: "absolute", left: 0, top: 0, opacity: shows(props.days * 0.9, props.days * 0.98) }}>
-        <Text style={{ position: "absolute", left: monthAt(props.photo.month, props.across).x * UNIT, top: monthAt(props.photo.month, props.across).y * UNIT + 22, width: 297, textAlign: "right", fontSize: 45, lineHeight: 54, fontWeight: "400", letterSpacing: -0.6, color: MUTED }}>{`${YEARS[yearOf(props.photo.month)]}`}</Text>
+        <Text
+          style={{
+            position: "absolute",
+            left: monthAt(props.photo.month, props.across).x * UNIT,
+            top: monthAt(props.photo.month, props.across).y * UNIT + 22,
+            width: 297,
+            textAlign: "right",
+            fontSize: 45,
+            lineHeight: 54,
+            fontWeight: "400",
+            letterSpacing: -0.6,
+            color: MUTED,
+          }}
+        >{`${YEARS[yearOf(props.photo.month)]}`}</Text>
       </View>
       <View style={{ position: "absolute", left: 0, top: 0, opacity: shows(props.days * 0.9, props.days * 0.98) }}>
         <Each of={row()}>
-          {(p) => <Text style={{ position: "absolute", left: placeOf(p(), props.across).x * UNIT + 3, top: placeOf(p(), props.across).y * UNIT + 99, width: 96, fontSize: 11.5, lineHeight: 15, color: MUTED, numberOfLines: 1 }}>{`${weekday(p()).slice(0, 3)} ${dayOf(p())}`}</Text>}
+          {(p) => (
+            <Text
+              style={{
+                position: "absolute",
+                left: placeOf(p(), props.across).x * UNIT + 3,
+                top: placeOf(p(), props.across).y * UNIT + 99,
+                width: 96,
+                fontSize: 11.5,
+                lineHeight: 15,
+                color: MUTED,
+                numberOfLines: 1,
+              }}
+            >{`${weekday(p()).slice(0, 3)} ${dayOf(p())}`}</Text>
+          )}
         </Each>
       </View>
     </View>
   );
 }
 
-function Round(props: { icon: IconName; label: string; onPress: () => void }) {
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  back: (cx: CanvasRenderingContext2D) => line(cx, [12.5, 5, 7.5, 10, 12.5, 15]),
+  chevron: (cx: CanvasRenderingContext2D) => line(cx, [7.5, 5, 12.5, 10, 7.5, 15]),
+};
+function Icon(props: { name: keyof typeof GLYPHS; size: number; tint: string }) {
   return (
-    <Button onPress={props.onPress} accessibilityLabel={props.label} hoverStyle={{ backgroundColor: "#e3dfd6" }} activeStyle={{ scale: 0.95 }} focusVisibleStyle={FOCUS} style={{ width: 46, height: 46, borderRadius: 23, alignItems: "center", justifyContent: "center", backgroundColor: FIELD, transitionProperty: "colors, transform", transitionDuration: 130 }}>
+    <Canvas
+      class="rtl:-scale-x-100"
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.6;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
+
+function Round(props: { icon: keyof typeof GLYPHS; label: string; onPress: () => void }) {
+  return (
+    <Button
+      onPress={props.onPress}
+      accessibilityLabel={props.label}
+      hoverStyle={{ backgroundColor: "#e3dfd6" }}
+      activeStyle={{ scale: 0.95 }}
+      focusVisibleStyle={FOCUS}
+      style={{
+        width: 46,
+        height: 46,
+        borderRadius: 23,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: FIELD,
+        transitionProperty: "colors, transform",
+        transitionDuration: 130,
+      }}
+    >
       <Icon name={props.icon} size={20} tint={INK} />
     </Button>
   );
@@ -631,10 +834,17 @@ function App() {
     const p = photo();
     const year = yearOf(p.month);
     switch (level()) {
-      case 0: return [pictures(ALL), `${YEARS[0]} to ${YEARS[YEARS.length - 1]}`];
-      case 1: return [pictures(countOf(year)), `${MONTHS[LIBRARY.slice(year * 12, year * 12 + 12).reduce((a, b) => (b.count > a.count ? b : a)).id % 12]} has the most`];
-      case 2: return [pictures(LIBRARY[p.month]!.count), places()];
-      default: return [`${dayOf(p)} ${MONTHS[p.month % 12]} ${YEARS[year]}`, `${p.index + 1} of ${LIBRARY[p.month]!.count}`];
+      case 0:
+        return [pictures(ALL), `${YEARS[0]} to ${YEARS[YEARS.length - 1]}`];
+      case 1:
+        return [
+          pictures(countOf(year)),
+          `${MONTHS[LIBRARY.slice(year * 12, year * 12 + 12).reduce((a, b) => (b.count > a.count ? b : a)).id % 12]} has the most`,
+        ];
+      case 2:
+        return [pictures(LIBRARY[p.month]!.count), places()];
+      default:
+        return [`${dayOf(p)} ${MONTHS[p.month % 12]} ${YEARS[year]}`, `${p.index + 1} of ${LIBRARY[p.month]!.count}`];
     }
   };
   const spoken = () => {
@@ -756,7 +966,15 @@ function App() {
     const fingers = Math.min(2, touches.length);
     const [a, b] = [touches[0]!, touches[1] ?? touches[0]!];
     const at = { x: (a.pageX + b.pageX) / 2, y: (a.pageY + b.pageY) / 2 };
-    hold = { fingers, at, f: camera.under({ x: at.x - corner.x, y: at.y - corner.y }), apart: Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY), scale: camera.now().s, far: hold?.far ?? 0, pinched: (hold?.pinched ?? false) || fingers > 1 };
+    hold = {
+      fingers,
+      at,
+      f: camera.under({ x: at.x - corner.x, y: at.y - corner.y }),
+      apart: Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY),
+      scale: camera.now().s,
+      far: hold?.far ?? 0,
+      pinched: (hold?.pinched ?? false) || fingers > 1,
+    };
     last = [];
   };
   const move = (touches: { pageX: number; pageY: number }[]) => {
@@ -767,7 +985,11 @@ function App() {
     hold.far = Math.max(hold.far, Math.hypot(page.x - hold.at.x, page.y - hold.at.y), Math.abs(apart - hold.apart));
     last = [...last.slice(-4), { t: Date.now(), at: page }];
     if (hold.far < 5) return;
-    camera.hold(hold.f, { x: page.x - corner.x, y: page.y - corner.y }, soft(hold.fingers > 1 && hold.apart > 0 ? (hold.scale * apart) / hold.apart : hold.scale));
+    camera.hold(
+      hold.f,
+      { x: page.x - corner.x, y: page.y - corner.y },
+      soft(hold.fingers > 1 && hold.apart > 0 ? (hold.scale * apart) / hold.apart : hold.scale),
+    );
   };
   let started = 0;
   const end = (remaining: { pageX: number; pageY: number }[]) => {
@@ -823,14 +1045,21 @@ function App() {
     }, 170);
   };
 
-  const words = () => camera.s.interpolate({ inputRange: [framing(3, photo()).scale * 0.9, framing(3, photo()).scale * 0.99], outputRange: [0, 1] });
+  const words = () =>
+    camera.s.interpolate({ inputRange: [framing(3, photo()).scale * 0.9, framing(3, photo()).scale * 0.99], outputRange: [0, 1] });
   const mark = () => placeOf(photo(), m().across);
 
   return (
     <Scroll style={{ flex: 1, backgroundColor: PAPER }} onScroll={find}>
       <View style={{ height: 76, flexDirection: "row", alignItems: "center", paddingHorizontal: 20 }}>
         <View style={{ flex: 1 }}>
-          <Text role="header" accessibilityLevel={1} style={{ fontSize: 24, lineHeight: 29, fontWeight: "700", letterSpacing: -0.4, color: INK, fontVariant: ["tabular-nums"] }}>{title()[0]}</Text>
+          <Text
+            role="header"
+            accessibilityLevel={1}
+            style={{ fontSize: 24, lineHeight: 29, fontWeight: "700", letterSpacing: -0.4, color: INK, fontVariant: ["tabular-nums"] }}
+          >
+            {title()[0]}
+          </Text>
           <Text style={{ fontSize: 14, lineHeight: 19, color: MUTED, numberOfLines: 1 }}>{title()[1]}</Text>
         </View>
         <If when={level() > 0}>
@@ -871,11 +1100,19 @@ function App() {
           if (tap) press({ x: e.pageX, y: e.pageY });
         }}
         onTouchCancel={(e) => end(e.touches)}
-        onWheel={(e) => scaleBy(Math.exp(-(e.deltaMode === "lines" ? e.delta.y * 24 : e.delta.y) * (e.modifiers.control ? 0.01 : 0.0035)), e.position)}
+        onWheel={(e) =>
+          scaleBy(Math.exp(-(e.deltaMode === "lines" ? e.delta.y * 24 : e.delta.y) * (e.modifiers.control ? 0.01 : 0.0035)), e.position)
+        }
         onPinch={(e) => {
           if (e.delta) scaleBy(1 + e.delta, e.position);
         }}
-        style={{ width: m().stage.width, height: m().stage.height, overflow: "hidden", outlineWidth: 0, cursor: level() === 3 ? "zoom-out" : "zoom-in" }}
+        style={{
+          width: m().stage.width,
+          height: m().stage.height,
+          overflow: "hidden",
+          outlineWidth: 0,
+          cursor: level() === 3 ? "zoom-out" : "zoom-in",
+        }}
       >
         <Shader
           source={LAND}
@@ -887,23 +1124,60 @@ function App() {
           style={{ position: "absolute", left: 0, top: 0, width: m().stage.width, height: m().stage.height }}
         />
         <Labels camera={camera} across={m().across} months={framing(1, photo()).scale} days={framing(2, photo()).scale} photo={photo()} />
-        <View accessibilityElementsHidden style={{ position: "absolute", left: m().middle.x - (framing(3, photo()).scale * 0.965) / 2 + 2, right: 12, top: m().middle.y + framing(3, photo()).scale / 2 - 34 + 14, opacity: words(), pointerEvents: "none" }}>
+        <View
+          accessibilityElementsHidden
+          style={{
+            position: "absolute",
+            left: m().middle.x - (framing(3, photo()).scale * 0.965) / 2 + 2,
+            right: 12,
+            top: m().middle.y + framing(3, photo()).scale / 2 - 34 + 14,
+            opacity: words(),
+            pointerEvents: "none",
+          }}
+        >
           <Text style={{ fontSize: 20, lineHeight: 26, fontWeight: "600", color: INK }}>{placeName(photo())}</Text>
           <Text style={{ fontSize: 15, lineHeight: 21, color: MUTED }}>{weekday(photo())}</Text>
         </View>
         {/* Over the map, which would cover an outline. */}
-        <View class={pressed() ? "opacity-0" : "opacity-0 group-focus-visible:opacity-100"} style={{ position: "absolute", left: 1, right: 1, top: 1, bottom: 1, borderRadius: 6, borderWidth: 2, borderColor: FOCUS.outlineColor, pointerEvents: "none" }} />
+        <View
+          class={pressed() ? "opacity-0" : "opacity-0 group-focus-visible:opacity-100"}
+          style={{
+            position: "absolute",
+            left: 1,
+            right: 1,
+            top: 1,
+            bottom: 1,
+            borderRadius: 6,
+            borderWidth: 2,
+            borderColor: FOCUS.outlineColor,
+            pointerEvents: "none",
+          }}
+        />
       </View>
 
       <View style={{ height: 78, alignItems: "center", justifyContent: "center" }}>
-        <View role="toolbar" accessibilityLabel="Zoom" style={{ flexDirection: "row", padding: 4, borderRadius: 15, backgroundColor: FIELD }}>
+        <View
+          role="toolbar"
+          accessibilityLabel="Zoom"
+          style={{ flexDirection: "row", padding: 4, borderRadius: 15, backgroundColor: FIELD }}
+        >
           <Each of={["Years", "Months", "Days", "Photo"]}>
             {(name, i) => (
               <Toggle
                 pressed={level() === i()}
                 onChange={() => to(i() as Level, photo())}
                 focusVisibleStyle={FOCUS}
-                style={{ height: 42, minWidth: 78, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: level() === i() ? "#ffffff" : "#ffffff00", boxShadow: level() === i() ? "0 1px 3px #23211f26" : "0 1px 3px #23211f00", transitionProperty: "colors", transitionDuration: 150 }}
+                style={{
+                  height: 42,
+                  minWidth: 78,
+                  borderRadius: 11,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: level() === i() ? "#ffffff" : "#ffffff00",
+                  boxShadow: level() === i() ? "0 1px 3px #23211f26" : "0 1px 3px #23211f00",
+                  transitionProperty: "colors",
+                  transitionDuration: 150,
+                }}
               >
                 <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: level() === i() ? MARK : MUTED }}>{name()}</Text>
               </Toggle>

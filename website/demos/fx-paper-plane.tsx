@@ -11,7 +11,22 @@
 //
 // What to take: `Desk` takes the people, the papers and a first draft. LETTER
 // is the fold and the flight, for any sheet of the same proportions.
-import { Canvas, createAnimatedValue, createMotion, Easing, mount, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import {
+  Canvas,
+  createAnimatedValue,
+  createMotion,
+  Easing,
+  mount,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  ShaderEffect,
+  signal,
+  Text,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button, Input } from "nsh/base";
 
 const INK = "#2b2d2c";
@@ -35,7 +50,8 @@ const PAPERS: Stationery[] = [
   { name: "White with clay", paper: "#fbfaf7", lining: "#bd6b4e" },
   { name: "Shell with green", paper: "#f8efe8", lining: "#4f7765" },
 ];
-const FIRST = "The fig tree survived the winter. I had given up on it in February and was rude to it every morning, and now it has eleven leaves.\n\nThe kitchen is still yellow. You were right about the yellow.\n\nCome in May if you can. I will keep the window side for you, and there will be figs, or at least a tree with opinions.\n\nYours, M.";
+const FIRST =
+  "The fig tree survived the winter. I had given up on it in February and was rude to it every morning, and now it has eleven leaves.\n\nThe kitchen is still yellow. You were right about the yellow.\n\nCome in May if you can. I will keep the window side for you, and there will be figs, or at least a tree with opinions.\n\nYours, M.";
 
 const rgb = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
 
@@ -63,7 +79,16 @@ function through(points: [number, number][]) {
 }
 
 /** A crease folded shut, starting at `t`. */
-const folded = (t: number): [number, number][] => [[0, 0], [t, 0], [t + 0.1, 0.35], [t + 0.2, 1.25], [t + 0.29, 2.3], [t + 0.38, 2.9], [t + 0.5, Math.PI], [END, Math.PI]];
+const folded = (t: number): [number, number][] => [
+  [0, 0],
+  [t, 0],
+  [t + 0.1, 0.35],
+  [t + 0.2, 1.25],
+  [t + 0.29, 2.3],
+  [t + 0.38, 2.9],
+  [t + 0.5, Math.PI],
+  [END, Math.PI],
+];
 
 const END = 2.7;
 /** The letter has left the desk: its place is free again. */
@@ -202,7 +227,8 @@ fn shade(uv: vec2f) -> vec4f {
   let cx = cos(uniforms.pitch); let sx = sin(uniforms.pitch);
   let cy = cos(uniforms.bank); let sy = sin(uniforms.bank);
   let cz = cos(uniforms.heading + uniforms.aim * uniforms.aimed); let sz = sin(uniforms.heading + uniforms.aim * uniforms.aimed);
-  let turned = mat3x3f(1.0, 0.0, 0.0, 0.0, cx, sx, 0.0, -sx, cx) * mat3x3f(cz, sz, 0.0, -sz, cz, 0.0, 0.0, 0.0, 1.0) * mat3x3f(cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy);
+  let turned = mat3x3f(1.0, 0.0, 0.0, 0.0, cx, sx, 0.0, -sx, cx) * mat3x3f(cz, sz, 0.0, -sz, cz, 0.0, 0.0, 0.0, 1.0)
+    * mat3x3f(cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy);
 
   let dir = (vec3f(q, 0.0) - EYE) / EYE.z;
   let r = Ray((EYE - place) * turned + PIVOT, dir * turned);
@@ -299,7 +325,14 @@ function Glyph(props: { name: "plane" | "undo"; tint: string }) {
   );
 }
 
-function PillButton(props: { label: string; icon?: "plane" | "undo"; strong?: boolean; disabled?: boolean; testID?: string; onPress: () => void }) {
+function PillButton(props: {
+  label: string;
+  icon?: "plane" | "undo";
+  strong?: boolean;
+  disabled?: boolean;
+  testID?: string;
+  onPress: () => void;
+}) {
   return (
     <Button
       testID={props.testID}
@@ -308,7 +341,17 @@ function PillButton(props: { label: string; icon?: "plane" | "undo"; strong?: bo
       class={FOCUS}
       hoverStyle={{ backgroundColor: props.strong ? "#3b3e3c" : "#c4cac1" }}
       activeStyle={{ scale: 0.97 }}
-      style={{ height: 44, borderRadius: 22, flexDirection: "row", alignItems: "center", gap: 9, paddingLeft: 18, paddingRight: 20, backgroundColor: props.strong ? INK : "#cfd4cc", opacity: props.disabled ? 0.45 : 1 }}
+      style={{
+        height: 44,
+        borderRadius: 22,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 9,
+        paddingLeft: 18,
+        paddingRight: 20,
+        backgroundColor: props.strong ? INK : "#cfd4cc",
+        opacity: props.disabled ? 0.45 : 1,
+      }}
     >
       {props.icon ? <Glyph name={props.icon} tint={props.strong ? "#ffffff" : INK} /> : null}
       <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: props.strong ? "#ffffff" : INK }}>{props.label}</Text>
@@ -320,9 +363,26 @@ function PillButton(props: { label: string; icon?: "plane" | "undo"; strong?: bo
 function Away(props: { name: string; place: string; day: string; onAnother: () => void }) {
   const shown = createMotion({ enter: "fadeIn", duration: 220 });
   return (
-    <View style={{ ...shown.style, position: "absolute", left: 0, right: 0, top: 0, bottom: 0, alignItems: "center", justifyContent: "center", gap: 10 }}>
-      <Text accessibilityLiveRegion="polite" style={{ fontFamily: SERIF, fontSize: 25, lineHeight: 34, textAlign: "center", color: INK }}>{`On its way to ${props.name}`}</Text>
-      <Text style={{ fontSize: 15, lineHeight: 22, textAlign: "center", color: SOFT }}>{`It lands in ${props.place} on ${props.day}.`}</Text>
+    <View
+      style={{
+        ...shown.style,
+        position: "absolute",
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 10,
+      }}
+    >
+      <Text
+        accessibilityLiveRegion="polite"
+        style={{ fontFamily: SERIF, fontSize: 25, lineHeight: 34, textAlign: "center", color: INK }}
+      >{`On its way to ${props.name}`}</Text>
+      <Text
+        style={{ fontSize: 15, lineHeight: 22, textAlign: "center", color: SOFT }}
+      >{`It lands in ${props.place} on ${props.day}.`}</Text>
       <View style={{ marginTop: 14 }}>
         <PillButton testID="another" label="New letter" onPress={props.onAnother} />
       </View>
@@ -334,7 +394,11 @@ const TEXT = { fontFamily: SERIF, fontSize: 16, lineHeight: 26, color: INK } as 
 
 /** What is written on a sheet. The desk and the letter in the air set it alike, so nothing moves when one becomes the other. */
 function Greeting(props: { name: string }) {
-  return <Text style={{ ...TEXT, height: 58, paddingTop: 32, paddingLeft: 32, paddingRight: 32, numberOfLines: 1 }}>{`Dear ${props.name},`}</Text>;
+  return (
+    <Text
+      style={{ ...TEXT, height: 58, paddingTop: 32, paddingLeft: 32, paddingRight: 32, numberOfLines: 1 }}
+    >{`Dear ${props.name},`}</Text>
+  );
 }
 
 /** The desk: a letter to one of `people`, on one of `papers`. */
@@ -448,9 +512,21 @@ function Desk(props: { people: Person[]; papers: Stationery[]; draft: string }) 
                     transitionDuration: 160,
                   }}
                 >
-                  <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: person() === index() ? "#ffffff" : INK }}>{who().initials}</Text>
+                  <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: person() === index() ? "#ffffff" : INK }}>
+                    {who().initials}
+                  </Text>
                 </View>
-                <Text style={{ fontSize: 12.5, lineHeight: 16, numberOfLines: 1, fontWeight: person() === index() ? "600" : "400", color: person() === index() ? INK : SOFT }}>{who().name.replace("Grandma ", "")}</Text>
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    lineHeight: 16,
+                    numberOfLines: 1,
+                    fontWeight: person() === index() ? "600" : "400",
+                    color: person() === index() ? INK : SOFT,
+                  }}
+                >
+                  {who().name.replace("Grandma ", "")}
+                </Text>
               </Button>
             )}
           </Each>
@@ -479,7 +555,16 @@ function Desk(props: { people: Person[]; papers: Stationery[]; draft: string }) 
               maxLength={460}
               value={text()}
               onChange={({ value }) => text.set(value)}
-              style={{ ...TEXT, flex: 1, placeholderColor: SOFT, caretColor: chosen().lining, paddingTop: 12, paddingBottom: 24, paddingLeft: 32, paddingRight: 32 }}
+              style={{
+                ...TEXT,
+                flex: 1,
+                placeholderColor: SOFT,
+                caretColor: chosen().lining,
+                paddingTop: 12,
+                paddingBottom: 24,
+                paddingLeft: 32,
+                paddingRight: 32,
+              }}
             />
           </View>
           <If when={stage() === "away"}>
@@ -487,13 +572,40 @@ function Desk(props: { people: Person[]; papers: Stationery[]; draft: string }) 
           </If>
         </View>
 
-        <View style={{ width: sheet().width, height: 44, marginTop: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <View
+          style={{
+            width: sheet().width,
+            height: 44,
+            marginTop: 20,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
           <If when={stage() === "desk"}>
             <View role="radiogroup" accessibilityLabel="Paper" style={{ flexDirection: "row", gap: 2, marginLeft: -6 }}>
               <Each of={papers}>
                 {(sort, index) => (
-                  <Button role="radio" aria-checked={stationery() === index()} accessibilityLabel={sort().name} onPress={() => stationery.set(index())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ width: 44, height: 44, borderRadius: 12, alignItems: "center", justifyContent: "center" }}>
-                    <View style={{ width: 32, height: 32, borderRadius: 9, borderWidth: 2, borderColor: stationery() === index() ? INK : "transparent", alignItems: "center", justifyContent: "center" }}>
+                  <Button
+                    role="radio"
+                    aria-checked={stationery() === index()}
+                    accessibilityLabel={sort().name}
+                    onPress={() => stationery.set(index())}
+                    class={FOCUS}
+                    activeStyle={{ scale: 0.97 }}
+                    style={{ width: 44, height: 44, borderRadius: 12, alignItems: "center", justifyContent: "center" }}
+                  >
+                    <View
+                      style={{
+                        width: 32,
+                        height: 32,
+                        borderRadius: 9,
+                        borderWidth: 2,
+                        borderColor: stationery() === index() ? INK : "transparent",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
                       <Canvas
                         style={{ width: 22, height: 22, borderRadius: 4, overflow: "hidden", pointerEvents: "none" }}
                         draw={(cx) => {
@@ -515,7 +627,14 @@ function Desk(props: { people: Person[]; papers: Stationery[]; draft: string }) 
           </If>
           <View style={{ flex: 1 }} />
           {/* One button in one place: what sent the letter also brings it back, and keeps the focus. */}
-          <PillButton testID="send" label={stage() === "desk" ? "Send" : "Undo"} icon={stage() === "desk" ? "plane" : "undo"} strong={stage() === "desk"} disabled={stage() === "desk" && !text().trim()} onPress={() => (stage() === "desk" ? seal() : undo())} />
+          <PillButton
+            testID="send"
+            label={stage() === "desk" ? "Send" : "Undo"}
+            icon={stage() === "desk" ? "plane" : "undo"}
+            strong={stage() === "desk"}
+            disabled={stage() === "desk" && !text().trim()}
+            onPress={() => (stage() === "desk" ? seal() : undo())}
+          />
         </View>
       </Scroll>
 

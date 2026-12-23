@@ -8,7 +8,25 @@
 // What to take: `SignaturePad` with `drawInk` and `penPoint` is the pen,
 // `createSigning` the state. Sending is simulated: `send` is the only part to
 // replace.
-import { Canvas, type CanvasRenderingContext2D, cleanup, createAnimatedValue, effect, type GestureResponderEvent, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import {
+  Canvas,
+  type CanvasRenderingContext2D,
+  cleanup,
+  createAnimatedValue,
+  effect,
+  type GestureResponderEvent,
+  mount,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  signal,
+  Text,
+  type TextStyle,
+  View,
+  type ViewRef,
+  type ViewStyle,
+  windowSize,
+} from "nsh";
 import { Button, Dialog } from "nsh/base";
 
 // ---------------------------------------------------------------------------
@@ -67,8 +85,12 @@ function written(through: [number, number][]): Stroke {
     const steps = Math.max(3, Math.round(Math.hypot(c[0] - b[0], c[1] - b[1]) / 4));
     for (let n = 0; n < steps; n++) {
       const t = n / steps;
-      const on = (k: 0 | 1) => 0.5 * (2 * b[k] + (c[k] - a[k]) * t + (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * t * t + (3 * b[k] - a[k] - 3 * c[k] + d[k]) * t * t * t);
-      const x = on(0), y = on(1), last = stroke[stroke.length - 1];
+      const on = (k: 0 | 1) =>
+        0.5 *
+        (2 * b[k] + (c[k] - a[k]) * t + (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * t * t + (3 * b[k] - a[k] - 3 * c[k] + d[k]) * t * t * t);
+      const x = on(0),
+        y = on(1),
+        last = stroke[stroke.length - 1];
       // Down strokes press harder.
       const w = last ? 2.1 + 1.3 * Math.max(0, (y - last.y) / Math.max(Math.hypot(x - last.x, y - last.y), 0.01)) : 2;
       stroke.push({ x, y, w: last ? last.w + (w - last.w) * 0.35 : w });
@@ -78,11 +100,102 @@ function written(through: [number, number][]): Stroke {
 }
 
 const SAVED: Stroke[] = [
-  written([[46, 112], [52, 84], [64, 44], [70, 40], [70, 66], [71, 104], [78, 84], [92, 44], [98, 42], [97, 72], [99, 106], [106, 106], [114, 92], [124, 84], [129, 88], [120, 92], [115, 104], [122, 109], [131, 98], [133, 88], [133, 104], [139, 107], [147, 90], [152, 86], [155, 91], [163, 88], [161, 103], [168, 107], [177, 95], [187, 85], [180, 90], [177, 104], [185, 108], [195, 92], [196, 88], [197, 105], [207, 104], [222, 92]]),
-  written([[220, 46], [226, 60], [234, 104], [238, 108], [246, 76], [260, 42], [262, 40], [250, 92], [258, 98], [266, 90], [262, 103], [270, 106], [280, 92], [279, 104], [290, 104], [312, 92]]),
+  written([
+    [46, 112],
+    [52, 84],
+    [64, 44],
+    [70, 40],
+    [70, 66],
+    [71, 104],
+    [78, 84],
+    [92, 44],
+    [98, 42],
+    [97, 72],
+    [99, 106],
+    [106, 106],
+    [114, 92],
+    [124, 84],
+    [129, 88],
+    [120, 92],
+    [115, 104],
+    [122, 109],
+    [131, 98],
+    [133, 88],
+    [133, 104],
+    [139, 107],
+    [147, 90],
+    [152, 86],
+    [155, 91],
+    [163, 88],
+    [161, 103],
+    [168, 107],
+    [177, 95],
+    [187, 85],
+    [180, 90],
+    [177, 104],
+    [185, 108],
+    [195, 92],
+    [196, 88],
+    [197, 105],
+    [207, 104],
+    [222, 92],
+  ]),
+  written([
+    [220, 46],
+    [226, 60],
+    [234, 104],
+    [238, 108],
+    [246, 76],
+    [260, 42],
+    [262, 40],
+    [250, 92],
+    [258, 98],
+    [266, 90],
+    [262, 103],
+    [270, 106],
+    [280, 92],
+    [279, 104],
+    [290, 104],
+    [312, 92],
+  ]),
 ];
 const COUNTERPARTY: Stroke[] = [
-  written([[62, 58], [84, 42], [112, 40], [98, 48], [90, 84], [78, 116], [58, 122], [50, 108], [70, 94], [104, 88], [118, 84], [108, 90], [104, 104], [112, 108], [122, 92], [124, 104], [134, 90], [140, 94], [138, 106], [150, 92], [160, 60], [164, 44], [156, 72], [152, 106], [164, 92], [174, 92], [172, 107], [184, 98], [194, 86], [188, 100], [196, 107], [210, 98], [240, 94], [276, 88]]),
+  written([
+    [62, 58],
+    [84, 42],
+    [112, 40],
+    [98, 48],
+    [90, 84],
+    [78, 116],
+    [58, 122],
+    [50, 108],
+    [70, 94],
+    [104, 88],
+    [118, 84],
+    [108, 90],
+    [104, 104],
+    [112, 108],
+    [122, 92],
+    [124, 104],
+    [134, 90],
+    [140, 94],
+    [138, 106],
+    [150, 92],
+    [160, 60],
+    [164, 44],
+    [156, 72],
+    [152, 106],
+    [164, 92],
+    [174, 92],
+    [172, 107],
+    [184, 98],
+    [194, 86],
+    [188, 100],
+    [196, 107],
+    [210, 98],
+    [240, 94],
+    [276, 88],
+  ]),
 ];
 
 const size = (strokes: Stroke[]) => strokes.reduce((n, s) => n + s.length, 0);
@@ -203,7 +316,14 @@ const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: BLUE, outlineOffset: 2
 const NOTE: TextStyle = { fontSize: 13, lineHeight: 18, color: MUTED };
 const BODY: TextStyle = { fontFamily: SERIF, fontSize: 14, lineHeight: 21, color: "#33393f" };
 
-function Action(props: { label: string; kind?: "primary" | "plain"; disabled?: boolean; testID?: string; ref?: (r: ViewRef) => void; onPress: () => void }) {
+function Action(props: {
+  label: string;
+  kind?: "primary" | "plain";
+  disabled?: boolean;
+  testID?: string;
+  ref?: (r: ViewRef) => void;
+  onPress: () => void;
+}) {
   const primary = () => props.kind === "primary";
   return (
     <Button
@@ -213,9 +333,18 @@ function Action(props: { label: string; kind?: "primary" | "plain"; disabled?: b
       onPress={props.onPress}
       class="active:scale-[0.97] transition duration-150 ease-out"
       focusVisibleStyle={FOCUS}
-      style={{ height: 44, borderRadius: 12, paddingHorizontal: primary() ? 22 : 14, alignItems: "center", justifyContent: "center", backgroundColor: primary() ? (props.disabled ? "#e4e7eb" : BLUE) : "transparent" }}
+      style={{
+        height: 44,
+        borderRadius: 12,
+        paddingHorizontal: primary() ? 22 : 14,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: primary() ? (props.disabled ? "#e4e7eb" : BLUE) : "transparent",
+      }}
     >
-      <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: primary() ? (props.disabled ? "#6b737c" : "#ffffff") : BLUE }}>{props.label}</Text>
+      <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: primary() ? (props.disabled ? "#6b737c" : "#ffffff") : BLUE }}>
+        {props.label}
+      </Text>
     </Button>
   );
 }
@@ -239,7 +368,15 @@ function Tick() {
 }
 
 /** One party's line on the paper. */
-function SignatureLine(props: { name: string; role: string; strokes: Stroke[]; signed?: string; onPress?: () => void; active?: boolean; ref?: (r: ViewRef) => void }) {
+function SignatureLine(props: {
+  name: string;
+  role: string;
+  strokes: Stroke[];
+  signed?: string;
+  onPress?: () => void;
+  active?: boolean;
+  ref?: (r: ViewRef) => void;
+}) {
   const INK = { width: 150, height: 150 * (PAD.height / PAD.width) };
   const empty = () => props.strokes.length === 0;
   return (
@@ -247,14 +384,35 @@ function SignatureLine(props: { name: string; role: string; strokes: Stroke[]; s
       ref={props.ref}
       onPress={props.onPress}
       role={props.onPress ? "button" : undefined}
-      accessibilityLabel={props.signed ? `${props.name}, ${props.role}, signed ${props.signed}` : `${props.name}, ${props.role}, not signed yet`}
-      style={{ height: 82, borderRadius: 10, cursor: props.onPress ? "pointer" : undefined, backgroundColor: props.active || props.onPress ? WASH : "transparent" }}
+      accessibilityLabel={
+        props.signed ? `${props.name}, ${props.role}, signed ${props.signed}` : `${props.name}, ${props.role}, not signed yet`
+      }
+      style={{
+        height: 82,
+        borderRadius: 10,
+        cursor: props.onPress ? "pointer" : undefined,
+        backgroundColor: props.active || props.onPress ? WASH : "transparent",
+      }}
       focusVisibleStyle={FOCUS}
     >
-      <View style={{ position: "absolute", left: 12, right: 12, top: 54, height: 1, backgroundColor: props.active || props.onPress ? BLUE : "#aeb5bd" }} />
-      <Canvas style={{ position: "absolute", left: 6, top: 54 - PAD.line * (INK.width / PAD.width) + 2, ...INK }} draw={(cx) => props.strokes.length && drawInk(cx, props.strokes, INK.width / PAD.width, BLUE)} />
+      <View
+        style={{
+          position: "absolute",
+          left: 12,
+          right: 12,
+          top: 54,
+          height: 1,
+          backgroundColor: props.active || props.onPress ? BLUE : "#aeb5bd",
+        }}
+      />
+      <Canvas
+        style={{ position: "absolute", left: 6, top: 54 - PAD.line * (INK.width / PAD.width) + 2, ...INK }}
+        draw={(cx) => props.strokes.length && drawInk(cx, props.strokes, INK.width / PAD.width, BLUE)}
+      />
       <If when={empty() && props.onPress}>
-        <Text style={{ position: "absolute", left: 12, top: 27, fontSize: 15, lineHeight: 20, fontWeight: "600", color: BLUE }}>Sign here</Text>
+        <Text style={{ position: "absolute", left: 12, top: 27, fontSize: 15, lineHeight: 20, fontWeight: "600", color: BLUE }}>
+          Sign here
+        </Text>
       </If>
       <View style={{ position: "absolute", left: 12, right: 12, top: 59, flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
         <Text style={{ ...NOTE, flexShrink: 1, numberOfLines: 1 }}>{`${props.name}, ${props.role}`}</Text>
@@ -279,8 +437,19 @@ const TERMS: [string, string][] = [
 function Lease(props: { signing: Signing; writing: boolean; onSign: () => void; line: (r: ViewRef) => void }) {
   const s = props.signing;
   return (
-    <View style={{ backgroundColor: PAPER, borderRadius: 14, paddingHorizontal: 22, paddingTop: 24, paddingBottom: 14, boxShadow: "0 1px 2px rgba(20,28,38,0.07), 0 8px 24px rgba(20,28,38,0.06)" }}>
-      <Text role="header" style={{ fontFamily: SERIF, fontSize: 23, lineHeight: 30, fontWeight: "700", color: TEXT }}>Studio lease renewal</Text>
+    <View
+      style={{
+        backgroundColor: PAPER,
+        borderRadius: 14,
+        paddingHorizontal: 22,
+        paddingTop: 24,
+        paddingBottom: 14,
+        boxShadow: "0 1px 2px rgba(20,28,38,0.07), 0 8px 24px rgba(20,28,38,0.06)",
+      }}
+    >
+      <Text role="header" style={{ fontFamily: SERIF, fontSize: 23, lineHeight: 30, fontWeight: "700", color: TEXT }}>
+        Studio lease renewal
+      </Text>
       <Text style={{ ...NOTE, marginTop: 3 }}>Shared workshop building</Text>
       <View style={{ marginTop: 16, marginBottom: 14 }}>
         <Each of={TERMS}>
@@ -292,7 +461,10 @@ function Lease(props: { signing: Signing; writing: boolean; onSign: () => void; 
           )}
         </Each>
       </View>
-      <Text style={BODY}>The studio is let as it stands. The tenant keeps it in good order, may work there at any hour, and returns it empty and clean. All other terms of the 2026 lease stay in force.</Text>
+      <Text style={BODY}>
+        The studio is let as it stands. The tenant keeps it in good order, may work there at any hour, and returns it empty and clean. All
+        other terms of the 2026 lease stay in force.
+      </Text>
       <View style={{ marginTop: 14, gap: 4, marginHorizontal: -12 }}>
         <SignatureLine name="Jonas Oberlin" role="landlord" strokes={COUNTERPARTY} signed="Yesterday" />
         <SignatureLine
@@ -367,15 +539,52 @@ function SignaturePad(props: { signing: Signing; width: number; onClose: () => v
           return true;
         }}
         onResponderMove={(e) => s.extend(point(e))}
-        style={{ width: width(), height: height(), borderRadius: 12, backgroundColor: WASH, borderWidth: 1, borderColor: complaint() ? "#b3372b" : "#d6def3", cursor: "crosshair", overflow: "hidden", userSelect: "none" }}
+        style={{
+          width: width(),
+          height: height(),
+          borderRadius: 12,
+          backgroundColor: WASH,
+          borderWidth: 1,
+          borderColor: complaint() ? "#b3372b" : "#d6def3",
+          cursor: "crosshair",
+          overflow: "hidden",
+          userSelect: "none",
+        }}
       >
-        <View style={{ position: "absolute", left: 20, right: 20, top: PAD.line * scale(), height: 1, backgroundColor: "#a9b8e2", pointerEvents: "none" }} />
+        <View
+          style={{
+            position: "absolute",
+            left: 20,
+            right: 20,
+            top: PAD.line * scale(),
+            height: 1,
+            backgroundColor: "#a9b8e2",
+            pointerEvents: "none",
+          }}
+        />
         <If when={empty()}>
-          <Text style={{ position: "absolute", left: 20, top: PAD.line * scale() - 28, fontSize: 15, lineHeight: 20, color: MUTED, pointerEvents: "none" }}>Write with your finger or mouse</Text>
+          <Text
+            style={{
+              position: "absolute",
+              left: 20,
+              top: PAD.line * scale() - 28,
+              fontSize: 15,
+              lineHeight: 20,
+              color: MUTED,
+              pointerEvents: "none",
+            }}
+          >
+            Write with your finger or mouse
+          </Text>
         </If>
-        <Canvas style={{ position: "absolute", left: 0, top: 0, width: width(), height: height(), pointerEvents: "none" }} draw={(cx) => drawInk(cx, s.strokes(), scale(), BLUE)} />
+        <Canvas
+          style={{ position: "absolute", left: 0, top: 0, width: width(), height: height(), pointerEvents: "none" }}
+          draw={(cx) => drawInk(cx, s.strokes(), scale(), BLUE)}
+        />
       </View>
-      <Text accessibilityLiveRegion="polite" style={{ ...NOTE, marginTop: 8, color: complaint() ? "#a32e23" : MUTED }}>{complaint() ?? "Signing means you agree to the lease above."}</Text>
+      <Text accessibilityLiveRegion="polite" style={{ ...NOTE, marginTop: 8, color: complaint() ? "#a32e23" : MUTED }}>
+        {complaint() ?? "Signing means you agree to the lease above."}
+      </Text>
       <View style={{ flexDirection: "row", alignItems: "center", marginTop: 10, marginLeft: -14 }}>
         <If
           when={empty()}
@@ -457,12 +666,28 @@ function App() {
         </Scroll>
       </View>
       <View style={{ backgroundColor: PAPER, borderTopWidth: 1, borderColor: HAIR, alignItems: "center" }}>
-        <View style={{ width: width(), height: BAR, paddingHorizontal: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+        <View
+          style={{
+            width: width(),
+            height: BAR,
+            paddingHorizontal: 20,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+          }}
+        >
           <View accessibilityLiveRegion="polite" style={{ flexShrink: 1 }}>
             <Text style={{ fontSize: 15, lineHeight: 21, fontWeight: "600", color: TEXT }}>{state().title}</Text>
             <Text style={{ ...NOTE, numberOfLines: 1 }}>{state().note}</Text>
           </View>
-          <Action ref={(r) => (button = r)} testID="action" label={state().action} kind={signing.status() === "waiting" ? "primary" : "plain"} onPress={() => (signing.status() === "waiting" ? open() : signing.reset())} />
+          <Action
+            ref={(r) => (button = r)}
+            testID="action"
+            label={state().action}
+            kind={signing.status() === "waiting" ? "primary" : "plain"}
+            onPress={() => (signing.status() === "waiting" ? open() : signing.reset())}
+          />
         </View>
       </View>
       <Dialog
@@ -474,7 +699,16 @@ function App() {
           writing.set(false);
         }}
         backdropStyle={{ backgroundColor: "rgba(28,32,36,0)" }}
-        style={{ position: "absolute", bottom: 0, left: (windowSize().width - width()) / 2, width: width(), backgroundColor: PAPER, borderTopLeftRadius: 20, borderTopRightRadius: 20, boxShadow: "0 -1px 0 rgba(20,28,38,0.06), 0 -10px 40px rgba(20,28,38,0.14)" }}
+        style={{
+          position: "absolute",
+          bottom: 0,
+          left: (windowSize().width - width()) / 2,
+          width: width(),
+          backgroundColor: PAPER,
+          borderTopLeftRadius: 20,
+          borderTopRightRadius: 20,
+          boxShadow: "0 -1px 0 rgba(20,28,38,0.06), 0 -10px 40px rgba(20,28,38,0.14)",
+        }}
       >
         <SignaturePad
           signing={signing}

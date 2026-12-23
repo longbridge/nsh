@@ -8,6 +8,7 @@
 // everything that changed place.
 import {
   announce,
+  cleanup,
   createAnimatedValue,
   Easing,
   Image,
@@ -52,7 +53,14 @@ const JOURNEY: Leg[] = [
     name: "Rail to Lyon",
     icon: "train",
     day: "Mon to Tue",
-    scans: scans("Loaded at Porto freight yard|9:15 pm", "Salamanca|2:30 am", "Crossed into France|8:10 am", "Bordeaux|11:45 am", "Clermont-Ferrand|5:20 pm", "Arrived in Lyon|8:55 pm"),
+    scans: scans(
+      "Loaded at Porto freight yard|9:15 pm",
+      "Salamanca|2:30 am",
+      "Crossed into France|8:10 am",
+      "Bordeaux|11:45 am",
+      "Clermont-Ferrand|5:20 pm",
+      "Arrived in Lyon|8:55 pm",
+    ),
   },
   { name: "Lyon sorting hall", icon: "hall", day: "Today", scans: scans("Unloaded|6:10 am", "Weighed and measured|7:25 am", "Sorted for Annecy|9:40 am", "Left the hall|11:30 am") },
   { name: "Road to Annecy", icon: "truck", day: "Today", scans: scans("On the A41|12:15 pm", "At the Annecy depot|1:50 pm") },
@@ -163,7 +171,11 @@ const UNFOLD = {
 } as const;
 
 const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: BLUE, outlineOffset: -2 };
-const QUICK: ViewStyle = { transitionProperty: "colors, opacity, transform", transitionDuration: 180, transitionTimingFunction: "ease-out" };
+const QUICK: ViewStyle = {
+  transitionProperty: "colors, opacity, transform",
+  transitionDuration: 180,
+  transitionTimingFunction: "ease-out",
+};
 const TITLE: TextStyle = { fontSize: 16, lineHeight: 21, fontWeight: "600", letterSpacing: -0.2, color: INK, numberOfLines: 1 };
 const NOTE: TextStyle = { fontSize: 13.5, lineHeight: 19, color: GRAY, numberOfLines: 1, fontVariant: ["tabular-nums"] };
 
@@ -171,10 +183,16 @@ const glyph = (d: string) =>
   `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="${d}" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`)}`;
 const ICONS = {
   box: glyph("M12 3.5 19.5 7.5v9L12 20.5l-7.5-4v-9zM4.7 7.6 12 11.5l7.3-3.9M12 11.5v9M8.3 5.5l7.3 4"),
-  train: glyph("M8 4h8a2.5 2.5 0 0 1 2.5 2.5V14a3 3 0 0 1-3 3h-7a3 3 0 0 1-3-3V6.5A2.5 2.5 0 0 1 8 4zM5.5 11h13M9 14.1h.1M15 14.1h.1M8.5 17 6.5 20.5M15.5 17l2 3.5"),
+  train: glyph(
+    "M8 4h8a2.5 2.5 0 0 1 2.5 2.5V14a3 3 0 0 1-3 3h-7a3 3 0 0 1-3-3V6.5A2.5 2.5 0 0 1 8 4zM5.5 11h13M9 14.1h.1M15 14.1h.1M8.5 17 6.5 20.5M15.5 17l2 3.5",
+  ),
   hall: glyph("M4 20V9.5L12 4.5l8 5V20M8 20v-7.5h8V20M8 16h8"),
-  truck: glyph("M3.5 6.5h10V16h-10zM13.5 10h3.8l3.2 3.3V16h-7M7.5 18.3a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6zM16.8 18.3a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z"),
-  van: glyph("M3.5 16V8a1.5 1.5 0 0 1 1.5-1.5h9.5c2.5 0 4.2 2.5 5.5 5.5.4.9.5 2 .5 4zM13 6.5V12h7M7.5 18a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6zM16.5 18a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z"),
+  truck: glyph(
+    "M3.5 6.5h10V16h-10zM13.5 10h3.8l3.2 3.3V16h-7M7.5 18.3a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6zM16.8 18.3a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z",
+  ),
+  van: glyph(
+    "M3.5 16V8a1.5 1.5 0 0 1 1.5-1.5h9.5c2.5 0 4.2 2.5 5.5 5.5.4.9.5 2 .5 4zM13 6.5V12h7M7.5 18a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6zM16.5 18a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6z",
+  ),
   door: glyph("M4.5 11 12 4.5l7.5 6.5M6.5 9.5V19.5h11V9.5M10.3 19.5v-5h3.4v5"),
   down: glyph("m6.5 9.5 5.5 5.5 5.5-5.5"),
   refresh: glyph("M19 12a7 7 0 1 1-2.2-5.1M19.2 4v4h-4"),
@@ -191,7 +209,22 @@ type Stage = "past" | "now" | "ahead";
 
 function Node(props: { icon: keyof typeof ICONS; stage: Stage; top: number }) {
   return (
-    <View style={{ position: "absolute", left: RAIL - NODE / 2, top: props.top + (HEAD - NODE) / 2, width: NODE, height: NODE, borderRadius: NODE / 2, borderWidth: 1.5, alignItems: "center", justifyContent: "center", borderColor: props.stage === "ahead" ? LINE : BLUE, backgroundColor: props.stage === "past" ? BLUE : props.stage === "now" ? PALE : "#ffffff", ...QUICK }}>
+    <View
+      style={{
+        position: "absolute",
+        left: RAIL - NODE / 2,
+        top: props.top + (HEAD - NODE) / 2,
+        width: NODE,
+        height: NODE,
+        borderRadius: NODE / 2,
+        borderWidth: 1.5,
+        alignItems: "center",
+        justifyContent: "center",
+        borderColor: props.stage === "ahead" ? LINE : BLUE,
+        backgroundColor: props.stage === "past" ? BLUE : props.stage === "now" ? PALE : "#ffffff",
+        ...QUICK,
+      }}
+    >
       <Icon name={props.icon} size={20} color={props.stage === "past" ? "#ffffff" : props.stage === "now" ? BLUE : GRAY} />
     </View>
   );
@@ -211,7 +244,17 @@ function LegRow(props: { parcel: Parcel; index: number; height: number }) {
       <Button
         expanded={open()}
         onPress={() => props.parcel.toggle(props.index)}
-        style={{ height: HEAD, marginHorizontal: 8, paddingLeft: RAIL + NODE / 2 + 6, paddingRight: 12, borderRadius: 16, flexDirection: "row", alignItems: "center", gap: 8, ...QUICK }}
+        style={{
+          height: HEAD,
+          marginHorizontal: 8,
+          paddingLeft: RAIL + NODE / 2 + 6,
+          paddingRight: 12,
+          borderRadius: 16,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          ...QUICK,
+        }}
         activeStyle={{ backgroundColor: "#eef0f5" }}
         focusVisibleStyle={FOCUS}
       >
@@ -229,8 +272,30 @@ function LegRow(props: { parcel: Parcel; index: number; height: number }) {
           const latest = () => props.parcel.at() === index;
           const ahead = () => props.parcel.at() < index;
           return (
-            <View accessible style={{ height: STEP, paddingBottom: 12, paddingLeft: 8 + RAIL + NODE / 2 + 6, paddingRight: 22, flexDirection: "row", alignItems: "center", gap: 12 }}>
-              <Text style={{ ...NOTE, flex: 1, fontSize: 14.5, color: latest() ? BLUE : ahead() ? GRAY : INK, fontWeight: latest() ? "600" : "400", ...QUICK }}>{scan.text}</Text>
+            <View
+              accessible
+              style={{
+                height: STEP,
+                paddingBottom: 12,
+                paddingLeft: 8 + RAIL + NODE / 2 + 6,
+                paddingRight: 22,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 12,
+              }}
+            >
+              <Text
+                style={{
+                  ...NOTE,
+                  flex: 1,
+                  fontSize: 14.5,
+                  color: latest() ? BLUE : ahead() ? GRAY : INK,
+                  fontWeight: latest() ? "600" : "400",
+                  ...QUICK,
+                }}
+              >
+                {scan.text}
+              </Text>
               <Text style={{ ...NOTE, color: latest() ? BLUE : GRAY, ...QUICK }}>{ahead() ? `about ${scan.time}` : scan.time}</Text>
             </View>
           );
@@ -249,14 +314,38 @@ function Way(props: { parcel: Parcel }) {
   return (
     <View>
       <View accessibilityElementsHidden style={{ position: "absolute", left: 0, top: 0, pointerEvents: "none" }}>
-        <View style={{ position: "absolute", left: RAIL - 1.5, top: HEAD / 2, width: 3, height: place().door - HEAD / 2, backgroundColor: LINE }} />
-        <View style={{ position: "absolute", left: RAIL - 1.5, top: HEAD / 2, width: 3, height: here() - HEAD / 2, backgroundColor: BLUE }} />
+        <View
+          style={{
+            position: "absolute",
+            left: RAIL - 1.5,
+            top: HEAD / 2,
+            width: 3,
+            height: place().door - HEAD / 2,
+            backgroundColor: LINE,
+          }}
+        />
+        <View
+          style={{ position: "absolute", left: RAIL - 1.5, top: HEAD / 2, width: 3, height: here() - HEAD / 2, backgroundColor: BLUE }}
+        />
         {parcel.legs.flatMap((leg, i) =>
           leg.scans.map((_, s) => {
             const index = parcel.firsts[i] + s;
             const size = () => (parcel.open().includes(i) ? 9 : 3);
             return (
-              <View style={{ position: "absolute", left: RAIL - size() / 2, top: place().marks[index] - size() / 2, width: size(), height: size(), borderRadius: 5, borderWidth: parcel.open().includes(i) ? 1.5 : 0, borderColor: parcel.at() >= index ? BLUE : "#aab1c0", backgroundColor: "#ffffff", ...QUICK }} />
+              <View
+                style={{
+                  position: "absolute",
+                  left: RAIL - size() / 2,
+                  top: place().marks[index] - size() / 2,
+                  width: size(),
+                  height: size(),
+                  borderRadius: 5,
+                  borderWidth: parcel.open().includes(i) ? 1.5 : 0,
+                  borderColor: parcel.at() >= index ? BLUE : "#aab1c0",
+                  backgroundColor: "#ffffff",
+                  ...QUICK,
+                }}
+              />
             );
           }),
         )}
@@ -265,8 +354,32 @@ function Way(props: { parcel: Parcel }) {
         ))}
         <Node icon="door" stage={delivered() ? "past" : "ahead"} top={place().door - HEAD / 2} />
         {/* The parcel. */}
-        <View style={{ position: "absolute", left: RAIL - 13, top: here() - 13, width: 26, height: 26, borderRadius: 13, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(47,79,208,0.16)", opacity: delivered() ? 0 : 1, ...QUICK }}>
-          <View style={{ width: 14, height: 14, borderRadius: 7, borderWidth: 2.5, borderColor: "#ffffff", backgroundColor: BLUE, boxShadow: "0 1px 3px rgba(20,30,80,0.35)" }} />
+        <View
+          style={{
+            position: "absolute",
+            left: RAIL - 13,
+            top: here() - 13,
+            width: 26,
+            height: 26,
+            borderRadius: 13,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: "rgba(47,79,208,0.16)",
+            opacity: delivered() ? 0 : 1,
+            ...QUICK,
+          }}
+        >
+          <View
+            style={{
+              width: 14,
+              height: 14,
+              borderRadius: 7,
+              borderWidth: 2.5,
+              borderColor: "#ffffff",
+              backgroundColor: BLUE,
+              boxShadow: "0 1px 3px rgba(20,30,80,0.35)",
+            }}
+          />
         </View>
       </View>
       {parcel.legs.map((_, i) => (
@@ -286,7 +399,13 @@ function Way(props: { parcel: Parcel }) {
 function Tracking(props: { legs: Leg[]; start: number }) {
   // Stands in for the carrier: half a second a scan, and one lost connection.
   let asked = 0;
-  const parcel = createParcel(props.legs, props.start, () => new Promise((done, fail) => setTimeout(() => (++asked === 3 ? fail(new Error("offline")) : done()), 500)));
+  let scan: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(scan));
+  const next = () =>
+    new Promise<void>((done, fail) => {
+      scan = setTimeout(() => (++asked === 3 ? fail(new Error("offline")) : done()), 500);
+    });
+  const parcel = createParcel(props.legs, props.start, next);
   const delivered = () => parcel.at() === parcel.total;
   const turn = createAnimatedValue(0);
   let turns = 0;
@@ -301,7 +420,16 @@ function Tracking(props: { legs: Leg[]; start: number }) {
   };
   return (
     <View style={{ flex: 1, backgroundColor: PAGE }}>
-      <Scroll style={{ flex: 1 }} scrollbar={false} contentStyle={{ alignItems: "center", paddingTop: safeArea().top + 24, paddingBottom: safeArea().bottom + 28, paddingHorizontal: 16 }}>
+      <Scroll
+        style={{ flex: 1 }}
+        scrollbar={false}
+        contentStyle={{
+          alignItems: "center",
+          paddingTop: safeArea().top + 24,
+          paddingBottom: safeArea().bottom + 28,
+          paddingHorizontal: 16,
+        }}
+      >
         <View style={{ width: "100%", maxWidth: COLUMN }}>
           <View style={{ flexDirection: "row", alignItems: "flex-start", paddingHorizontal: 6 }}>
             <View style={{ flex: 1 }}>
@@ -309,7 +437,18 @@ function Tracking(props: { legs: Leg[]; start: number }) {
               <Text role="header" style={{ marginTop: 6, fontSize: 32, lineHeight: 38, fontWeight: "600", letterSpacing: -1, color: INK }}>
                 {delivered() ? "Delivered" : "Tomorrow, 2 to 4 pm"}
               </Text>
-              <Text style={{ ...NOTE, fontSize: 14.5, lineHeight: 21, marginTop: 4, numberOfLines: 2, color: parcel.refreshing() === "failed" ? RUST : GRAY }}>{status()}</Text>
+              <Text
+                style={{
+                  ...NOTE,
+                  fontSize: 14.5,
+                  lineHeight: 21,
+                  marginTop: 4,
+                  numberOfLines: 2,
+                  color: parcel.refreshing() === "failed" ? RUST : GRAY,
+                }}
+              >
+                {status()}
+              </Text>
             </View>
             <Button
               accessibilityLabel={parcel.refreshing() === "failed" ? "Try again" : "Refresh"}
@@ -317,7 +456,17 @@ function Tracking(props: { legs: Leg[]; start: number }) {
               disabled={delivered()}
               onPress={refresh}
               hitSlop={4}
-              style={{ width: 40, height: 40, marginTop: -6, borderRadius: 20, alignItems: "center", justifyContent: "center", backgroundColor: "#ffffff", boxShadow: "0 1px 3px rgba(20,30,60,0.12)", ...QUICK }}
+              style={{
+                width: 40,
+                height: 40,
+                marginTop: -6,
+                borderRadius: 20,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: "#ffffff",
+                boxShadow: "0 1px 3px rgba(20,30,60,0.12)",
+                ...QUICK,
+              }}
               activeStyle={{ scale: 0.95 }}
               disabledStyle={{ opacity: 0 }}
               focusVisibleStyle={{ ...FOCUS, outlineOffset: 2 }}
@@ -327,7 +476,15 @@ function Tracking(props: { legs: Leg[]; start: number }) {
               </View>
             </Button>
           </View>
-          <View style={{ marginTop: 20, paddingVertical: 8, borderRadius: 24, backgroundColor: "#ffffff", boxShadow: "0 1px 2px rgba(20,30,60,0.05)" }}>
+          <View
+            style={{
+              marginTop: 20,
+              paddingVertical: 8,
+              borderRadius: 24,
+              backgroundColor: "#ffffff",
+              boxShadow: "0 1px 2px rgba(20,30,60,0.05)",
+            }}
+          >
             <Way parcel={parcel} />
           </View>
         </View>

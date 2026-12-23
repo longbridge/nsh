@@ -7,9 +7,26 @@
 // it. It is given the stay, the nights others have and the prices, and says what
 // is chosen; the page around it adds up the price. `LAKE` is only the picture.
 
-import { announce, type AnimatedValue, cleanup, computed, createAnimatedValue, mount, reduceMotion, Shader, ShaderEffect, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
+import {
+  announce,
+  type AnimatedValue,
+  Canvas,
+  type CanvasRenderingContext2D,
+  cleanup,
+  computed,
+  createAnimatedValue,
+  mount,
+  reduceMotion,
+  Shader,
+  ShaderEffect,
+  Scroll,
+  setColorScheme,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
-import { Icon } from "./palette";
 
 const INK = "#2b2620";
 const MUTED = "#6c6357";
@@ -24,7 +41,8 @@ const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MONTHS = [{ name: "June", from: 1 }, { name: "July", from: 31 }, { name: "August", from: 62 }];
 const ROWS = 6;
 const dateOf = (day: number) => new Date(Date.UTC(2027, 4, 31 + day));
-const monthOf = (day: number) => MONTHS.find((m) => m.from === 1 + [0, 30, 61][dateOf(day).getUTCMonth() - 5])?.name ?? (day < 1 ? "May" : "September");
+const monthOf = (day: number) =>
+  MONTHS.find((m) => m.from === 1 + [0, 30, 61][dateOf(day).getUTCMonth() - 5])?.name ?? (day < 1 ? "May" : "September");
 const named = (day: number) => `${WEEKDAYS[day % 7]} ${dateOf(day).getUTCDate()} ${monthOf(day)}`;
 const nights = (stay: Stay) => Array.from({ length: stay.to - stay.from }, (_, i) => stay.from + i);
 
@@ -44,7 +62,8 @@ interface Rules {
   taken: [from: number, to: number][];
 }
 
-const isFree = (night: number, { today, last, taken }: Rules) => night >= today && night < last && !taken.some(([from, to]) => night >= from && night < to);
+const isFree = (night: number, { today, last, taken }: Rules) =>
+  night >= today && night < last && !taken.some(([from, to]) => night >= from && night < to);
 
 /** The free days around a free night: nothing can reach beyond them. */
 function room(night: number, { today, last, taken }: Rules): Stay {
@@ -69,8 +88,18 @@ function limits(grip: Grip, stay: Stay, rules: Rules): [least: number, most: num
 function reason(grip: Grip, stay: Stay, beyond: boolean, rules: Rules): string {
   const { today, last, most } = rules;
   const around = room(stay.from, rules);
-  if (beyond && grip !== "from") return grip === "to" && stay.from + most < around.to ? `At most ${most} nights` : around.to === last ? "Closed from September" : `Taken from ${named(around.to)}`;
-  if (!beyond && grip !== "to") return grip === "from" && stay.to - most > around.from ? `At most ${most} nights` : around.from === today ? "Today is the first day" : `Taken until ${named(around.from)}`;
+  if (beyond && grip !== "from")
+    return grip === "to" && stay.from + most < around.to
+      ? `At most ${most} nights`
+      : around.to === last
+        ? "Closed from September"
+        : `Taken from ${named(around.to)}`;
+  if (!beyond && grip !== "to")
+    return grip === "from" && stay.to - most > around.from
+      ? `At most ${most} nights`
+      : around.from === today
+        ? "Today is the first day"
+        : `Taken until ${named(around.from)}`;
   return "One night at least";
 }
 
@@ -153,7 +182,10 @@ fn shade(uv: vec2f) -> vec4f {
   let body = strip(p, stay, 15.0);
   let ends = min(knob(p, stay.x), knob(p, stay.y));
   // What it lies on is a little darker under it.
-  let shadow = min(strip(p - vec2f(0.0, 2.5), stay, 14.0), min(knob(p - vec2f(0.0, 2.5), stay.x), knob(p - vec2f(0.0, 2.5), stay.y)) - 17.0);
+  let shadow = min(
+    strip(p - vec2f(0.0, 2.5), stay, 14.0),
+    min(knob(p - vec2f(0.0, 2.5), stay.x), knob(p - vec2f(0.0, 2.5), stay.y)) - 17.0,
+  );
   color = over(color, vec3f(0.26, 0.13, 0.06), 0.26 * smoothstep(5.0, -4.0, shadow));
   // Woven: a soft light along its middle, a stitched seam near each side, and dark where it turns round the card.
   let y = (p.y - floor(p.y / TALL) * TALL - MIDDLE) / 15.0;
@@ -245,7 +277,11 @@ fn shade(uv: vec2f) -> vec4f {
   let q = (p - house) / u;
   let k = u;
   color = mix(color, vec3f(0.20, 0.13, 0.12), cover(box(q, vec2f(0.055, -0.155), vec2f(0.011, 0.035)) * k));
-  color = mix(color, vec3f(0.36, 0.21, 0.17) * (0.92 + 0.08 * step(0.5, fract(-q.y * 62.0))), cover(box(q, vec2f(0.0, -0.046), vec2f(0.088, 0.048)) * k));
+  color = mix(
+    color,
+    vec3f(0.36, 0.21, 0.17) * (0.92 + 0.08 * step(0.5, fract(-q.y * 62.0))),
+    cover(box(q, vec2f(0.0, -0.046), vec2f(0.088, 0.048)) * k),
+  );
   let roof = max(dot(vec2f(abs(q.x), q.y + 0.176), normalize(vec2f(0.72, -1.0)) * vec2f(1.0, 1.0)), q.y + 0.09);
   color = mix(color, vec3f(0.12, 0.115, 0.17), cover(roof * k));
   let pane = box(q, vec2f(-0.036, -0.052), vec2f(0.023, 0.021));
@@ -275,9 +311,21 @@ fn shade(uv: vec2f) -> vec4f {
     }
   }
   color = mix(color, night, cover(pile));
-  color = mix(color, vec3f(0.05, 0.075, 0.12), 0.55 * cover(box(p, vec2f(0.5 * (left + size.x), deck + 0.074 * u), vec2f(0.5 * (size.x - left) + 6.0, 0.007 * u))));
-  color = mix(color, vec3f(0.235, 0.19, 0.20), cover(box(p, vec2f(0.5 * (left + size.x), deck), vec2f(0.5 * (size.x - left) + 6.0, 0.0075 * u))));
-  color = mix(color, vec3f(0.62, 0.45, 0.38), 0.5 * cover(box(p, vec2f(0.5 * (left + size.x), deck - 0.0065 * u), vec2f(0.5 * (size.x - left) + 6.0, 0.0012 * u))));
+  color = mix(
+    color,
+    vec3f(0.05, 0.075, 0.12),
+    0.55 * cover(box(p, vec2f(0.5 * (left + size.x), deck + 0.074 * u), vec2f(0.5 * (size.x - left) + 6.0, 0.007 * u))),
+  );
+  color = mix(
+    color,
+    vec3f(0.235, 0.19, 0.20),
+    cover(box(p, vec2f(0.5 * (left + size.x), deck), vec2f(0.5 * (size.x - left) + 6.0, 0.0075 * u))),
+  );
+  color = mix(
+    color,
+    vec3f(0.62, 0.45, 0.38),
+    0.5 * cover(box(p, vec2f(0.5 * (left + size.x), deck - 0.0065 * u), vec2f(0.5 * (size.x - left) + 6.0, 0.0012 * u))),
+  );
   // The first night is the lantern nearest to the house.
   for (var i = 0; i < 14; i++) {
     let on = smoothstep(0.0, 1.0, uniforms.lit - f32(i));
@@ -294,7 +342,8 @@ fn shade(uv: vec2f) -> vec4f {
   return vec4f(color, 1.0);
 }`;
 
-const glide = (value: AnimatedValue, to: number, duration: number) => (reduceMotion() ? value.set(to) : value.timing(to, { duration, easing: "easeOut" }));
+const glide = (value: AnimatedValue, to: number, duration: number) =>
+  reduceMotion() ? value.set(to) : value.timing(to, { duration, easing: "easeOut" });
 
 /** One month, with the stay as a ribbon that is pulled by its ends, moved, or laid anew from a free day. */
 export function StayCalendar(props: {
@@ -382,7 +431,8 @@ export function StayCalendar(props: {
     const now = props.stay;
     const [low, high] = limits(grip(), now, props.rules);
     const day = Math.min(high, Math.max(low, Math.floor(at)));
-    const beyond = at > high + 0.95 ? reason(grip(), now, true, props.rules) : at < low + 0.05 ? reason(grip(), now, false, props.rules) : "";
+    const beyond =
+      at > high + 0.95 ? reason(grip(), now, true, props.rules) : at < low + 0.05 ? reason(grip(), now, false, props.rules) : "";
     if (beyond && beyond !== stopped()) announce(beyond);
     stop(beyond);
     if (grip() === "from") choose({ from: day, to: now.to });
@@ -427,7 +477,13 @@ export function StayCalendar(props: {
     const day = Math.floor(dayAt(touch.x, touch.week));
     if (held !== "none") return;
     if (!isFree(day, props.rules)) {
-      stop(day < props.rules.today ? "Today is the first day" : props.rules.taken.some(([from]) => from === day) ? `The night of ${named(day)} is taken` : `${named(day)} is taken`);
+      stop(
+        day < props.rules.today
+          ? "Today is the first day"
+          : props.rules.taken.some(([from]) => from === day)
+            ? `The night of ${named(day)} is taken`
+            : `${named(day)} is taken`,
+      );
       announce(stopped());
       return;
     }
@@ -447,7 +503,13 @@ export function StayCalendar(props: {
     start.set(props.stay.from + 0.5);
     end.set(props.stay.to + 0.5);
     announce(stopped() || named(day));
-    if (day < first() || day >= first() + ROWS * 7) props.onMonth(Math.max(0, MONTHS.findIndex((m, i) => day >= m.from && day < (MONTHS[i + 1]?.from ?? props.rules.last + 1))));
+    if (day < first() || day >= first() + ROWS * 7)
+      props.onMonth(
+        Math.max(
+          0,
+          MONTHS.findIndex((m, i) => day >= m.from && day < (MONTHS[i + 1]?.from ?? props.rules.last + 1)),
+        ),
+      );
   };
 
   /** The day the note above the finger speaks of. */
@@ -492,9 +554,20 @@ export function StayCalendar(props: {
   const days = computed(() => Array.from({ length: ROWS * 7 }, (_, i) => first() + i));
 
   return (
-    <View style={{ width: props.width, borderRadius: 14, backgroundColor: CARD, boxShadow: "0 1px 2px rgba(70,50,20,0.10), 0 8px 24px rgba(70,50,20,0.08)" }}>
+    <View
+      style={{
+        width: props.width,
+        borderRadius: 14,
+        backgroundColor: CARD,
+        boxShadow: "0 1px 2px rgba(70,50,20,0.10), 0 8px 24px rgba(70,50,20,0.08)",
+      }}
+    >
       <View style={{ height: 34, flexDirection: "row", alignItems: "flex-end", paddingHorizontal: EDGE, paddingBottom: 6 }}>
-        <Each of={WEEKDAYS}>{(name: () => string) => <Text style={{ width: cell(), textAlign: "center", fontSize: 12, lineHeight: 16, color: MUTED }}>{name()}</Text>}</Each>
+        <Each of={WEEKDAYS}>
+          {(name: () => string) => (
+            <Text style={{ width: cell(), textAlign: "center", fontSize: 12, lineHeight: 16, color: MUTED }}>{name()}</Text>
+          )}
+        </Each>
       </View>
       <View
         pan={{ x }}
@@ -534,11 +607,36 @@ export function StayCalendar(props: {
               const begins = () => props.rules.taken.some(([from]) => from === day());
               const i = () => day() - first();
               return (
-                <View style={{ position: "absolute", left: EDGE + (i() % 7) * cell(), top: Math.floor(i() / 7) * TALL, width: cell(), height: TALL, alignItems: "center", paddingTop: MIDDLE - 11 }}>
-                  <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: inMonth() && (free() || begins()) && day() >= props.rules.today ? "600" : "400", color: free() && inMonth() ? INK : MUTED }}>
+                <View
+                  style={{
+                    position: "absolute",
+                    left: EDGE + (i() % 7) * cell(),
+                    top: Math.floor(i() / 7) * TALL,
+                    width: cell(),
+                    height: TALL,
+                    alignItems: "center",
+                    paddingTop: MIDDLE - 11,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 16,
+                      lineHeight: 22,
+                      fontWeight: inMonth() && (free() || begins()) && day() >= props.rules.today ? "600" : "400",
+                      color: free() && inMonth() ? INK : MUTED,
+                    }}
+                  >
                     {String(dateOf(day()).getUTCDate())}
                   </Text>
-                  <Text style={{ marginTop: 7, fontSize: 11, lineHeight: 13, fontWeight: mine() ? "700" : "400", color: mine() ? RIBBON : MUTED }}>
+                  <Text
+                    style={{
+                      marginTop: 7,
+                      fontSize: 11,
+                      lineHeight: 13,
+                      fontWeight: mine() ? "700" : "400",
+                      color: mine() ? RIBBON : MUTED,
+                    }}
+                  >
                     {free() ? `€${props.priceOf(day())}` : ""}
                   </Text>
                 </View>
@@ -582,6 +680,34 @@ export function StayCalendar(props: {
 const CLEANING = 40;
 const priceOf = (night: number) => (night % 7 === 4 || night % 7 === 5 ? 128 : 96) + (night >= 31 ? 22 : 0);
 const RULES: Rules = { today: 3, last: 93, most: 14, taken: [[5, 9], [18, 22], [26, 30], [35, 42], [49, 52], [58, 65], [73, 80]] };
+
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  back: (cx: CanvasRenderingContext2D) => line(cx, [12.5, 5, 7.5, 10, 12.5, 15]),
+  chevron: (cx: CanvasRenderingContext2D) => line(cx, [7.5, 5, 12.5, 10, 7.5, 15]),
+};
+function Icon(props: { name: keyof typeof GLYPHS; size: number; tint: string }) {
+  return (
+    <Canvas
+      class="rtl:-scale-x-100"
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = 1.9;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
 
 function App() {
   setColorScheme("light");
@@ -632,35 +758,69 @@ function App() {
         class={`size-10 items-center justify-center rounded-full ${off() ? "" : "hover:bg-[#e8dfd0] active:bg-[#ddd2c0]"} ${FOCUS}`}
         style={{ cursor: off() ? "default" : "pointer" }}
       >
-        <Icon name={icon} size={18} weight={1.9} tint={off() ? "#b9ae9d" : INK} />
+        <Icon name={icon} size={18} tint={off() ? "#b9ae9d" : INK} />
       </Button>
     );
   };
 
   return (
     // It scrolls where the window is lower than the calendar with the button.
-    <Scroll style={{ flex: 1, backgroundColor: PAGE }} contentStyle={{ flexGrow: 1, minHeight: wide() ? 640 : 0, flexDirection: wide() ? "row" : "column" }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: PAGE }}
+      contentStyle={{ flexGrow: 1, minHeight: wide() ? 640 : 0, flexDirection: wide() ? "row" : "column" }}
+    >
       <View style={wide() ? { flex: 1 } : { flex: 1, minHeight: 104, maxHeight: 300 }}>
-        <Shader accessible accessibilityLabel={`A house at a lake, with ${chosen().length} lanterns lit on the jetty`} source={LAKE} uniforms={{ lit }} style={{ flex: 1 }} />
+        <Shader
+          accessible
+          accessibilityLabel={`A house at a lake, with ${chosen().length} lanterns lit on the jetty`}
+          source={LAKE}
+          uniforms={{ lit }}
+          style={{ flex: 1 }}
+        />
       </View>
-      <View style={{ width: wide() ? 484 : "100%", alignItems: "center", justifyContent: wide() ? "center" : "flex-start", paddingTop: wide() ? 0 : 12, paddingBottom: wide() ? 0 : 14 }}>
+      <View
+        style={{
+          width: wide() ? 484 : "100%",
+          alignItems: "center",
+          justifyContent: wide() ? "center" : "flex-start",
+          paddingTop: wide() ? 0 : 12,
+          paddingBottom: wide() ? 0 : 14,
+        }}
+      >
         <View style={{ width: card() }}>
           <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: 6 }}>
             <View style={{ flex: 1 }}>
-              <Text role="header" style={{ fontSize: 20, lineHeight: 26, fontWeight: "700", letterSpacing: -0.3, color: INK }}>Boathouse, Vennmere</Text>
+              <Text role="header" style={{ fontSize: 20, lineHeight: 26, fontWeight: "700", letterSpacing: -0.3, color: INK }}>
+                Boathouse, Vennmere
+              </Text>
               <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>{`${MONTHS[month()].name} 2027`}</Text>
             </View>
             {turn(-1, "back", "The month before")}
             {turn(1, "chevron", "The next month")}
           </View>
           <View style={{ height: 10 }} />
-          <StayCalendar stay={stay()} month={month()} rules={RULES} priceOf={priceOf} width={card()} onChange={choose} onMonth={(to) => month.set(to)} onStopped={(why) => stopped.set(why)} />
+          <StayCalendar
+            stay={stay()}
+            month={month()}
+            rules={RULES}
+            priceOf={priceOf}
+            width={card()}
+            onChange={choose}
+            onMonth={(to) => month.set(to)}
+            onStopped={(why) => stopped.set(why)}
+          />
           <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 6, marginTop: wide() ? 22 : 14 }}>
             <View style={{ flex: 1 }}>
-              <Text style={{ fontSize: 17, lineHeight: 24, fontWeight: "600", color: INK }}>{`${named(stay().from)} to ${named(stay().to)}`}</Text>
-              <Text style={{ fontSize: 13, lineHeight: 19, fontVariant: ["tabular-nums"], color: stopped() ? "#a03421" : MUTED }}>{stopped() || sums()}</Text>
+              <Text
+                style={{ fontSize: 17, lineHeight: 24, fontWeight: "600", color: INK }}
+              >{`${named(stay().from)} to ${named(stay().to)}`}</Text>
+              <Text style={{ fontSize: 13, lineHeight: 19, fontVariant: ["tabular-nums"], color: stopped() ? "#a03421" : MUTED }}>
+                {stopped() || sums()}
+              </Text>
             </View>
-            <Text style={{ fontSize: 26, lineHeight: 34, fontWeight: "700", letterSpacing: -0.4, fontVariant: ["tabular-nums"], color: INK }}>{`€${total().toLocaleString("en-US")}`}</Text>
+            <Text
+              style={{ fontSize: 26, lineHeight: 34, fontWeight: "700", letterSpacing: -0.4, fontVariant: ["tabular-nums"], color: INK }}
+            >{`€${total().toLocaleString("en-US")}`}</Text>
           </View>
           <Button
             // Never disabled, which would take the focus from it: it only ignores a second press.

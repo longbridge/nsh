@@ -11,7 +11,21 @@
 //
 // What to take: `Review` takes a letter and its notes. `parse` reads the
 // changes from `[old|new]` in the text.
-import { type CanvasRenderingContext2D, Canvas, colorScheme, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
+import {
+  Canvas,
+  colorScheme,
+  type GestureResponderEvent,
+  type KeyEvent,
+  mount,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 /** `[old|new]` is a change; the notes say why, in the same order. */
@@ -22,7 +36,18 @@ const LETTER = [
   "Water will be off [on one occasion|once], on Wednesday morning. [We would like to take this opportunity to apologise|We are sorry] for the noise. If [you have any questions whatsoever|anything is unclear], [do not hesitate to contact|ask] Petra on the ground floor.",
   "The house committee",
 ];
-const NOTES = ["Shorter", "Shorter", "Takes out a doubt", "Plainer", "Says when", "Adds a date", "Shorter", "Plainer", "Plainer", "Shorter"];
+const NOTES = [
+  "Shorter",
+  "Shorter",
+  "Takes out a doubt",
+  "Plainer",
+  "Says when",
+  "Adds a date",
+  "Shorter",
+  "Plainer",
+  "Plainer",
+  "Shorter",
+];
 
 type Side = "both" | "old" | "new";
 type Word = { text: string; paragraph: number; change: number; side: Side; space: boolean; first: boolean };
@@ -67,8 +92,36 @@ function parse(letter: string[]): Word[] {
 type Verdict = "taken" | "left";
 type Verdicts = Readonly<Record<number, Verdict>>;
 
-const LIGHT = { page: "#f3f4f1", card: "#ffffff", ink: "#23272a", soft: "#5f666a", line: "#e7e9e5", quiet: "#eff1ed", fresh: "#17695a", take: "#dcefe8", leave: "#f6e7da", here: "#eceff3", ring: "#2d6fb0", strong: "#17695a", onStrong: "#ffffff" };
-const DARK: typeof LIGHT = { page: "#121514", card: "#1c201f", ink: "#e8ebea", soft: "#9fa7a5", line: "#2d3331", quiet: "#2a2f2d", fresh: "#7fd3bd", take: "#1d3f37", leave: "#45321f", here: "#2a3138", ring: "#8abcf0", strong: "#7fd3bd", onStrong: "#12201c" };
+const LIGHT = {
+  page: "#f3f4f1",
+  card: "#ffffff",
+  ink: "#23272a",
+  soft: "#5f666a",
+  line: "#e7e9e5",
+  quiet: "#eff1ed",
+  fresh: "#17695a",
+  take: "#dcefe8",
+  leave: "#f6e7da",
+  here: "#eceff3",
+  ring: "#2d6fb0",
+  strong: "#17695a",
+  onStrong: "#ffffff",
+};
+const DARK: typeof LIGHT = {
+  page: "#121514",
+  card: "#1c201f",
+  ink: "#e8ebea",
+  soft: "#9fa7a5",
+  line: "#2d3331",
+  quiet: "#2a2f2d",
+  fresh: "#7fd3bd",
+  take: "#1d3f37",
+  leave: "#45321f",
+  here: "#2a3138",
+  ring: "#8abcf0",
+  strong: "#7fd3bd",
+  onStrong: "#12201c",
+};
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2d6fb0] dark:focus-visible:outline-[#8abcf0]";
 const FONT = "system-ui";
 const SLIDE = 180;
@@ -104,7 +157,8 @@ function Review(props: { letter: string[]; notes: string[] }) {
   const current = signal(0);
   const typing = signal(false);
   const finished = signal(false);
-  const ruler = signal<CanvasRenderingContext2D | undefined>(undefined);
+  /** How wide every word and a space are, by the size of the type. */
+  const measured = signal<Record<number, { words: number[]; space: number }>>({});
 
   const open = () => all.filter((i) => !verdicts()[i]);
   /** How a change shows: settled, about to be, or still open. */
@@ -113,18 +167,14 @@ function Review(props: { letter: string[]; notes: string[] }) {
     if (s?.changes.includes(change)) return s.verdict;
     return preview()?.has(change) ? "taken" : undefined;
   };
-  const shown = (word: Word) => word.change < 0 || !verdicts()[word.change] || (verdicts()[word.change] === "taken" ? word.side === "new" : word.side === "old");
+  const shown = (word: Word) =>
+    word.change < 0 || !verdicts()[word.change] || (verdicts()[word.change] === "taken" ? word.side === "new" : word.side === "old");
 
-  const widths = () => {
-    const cx = ruler();
-    if (!cx) return undefined;
-    cx.font = `${size()}px ${FONT}`;
-    return { words: words.map((w) => cx.measureText(w.text).width), space: cx.measureText(" ").width };
-  };
+  const widths = () => measured()[size()];
   /** Breaks the words that count into lines. */
   const wrap = (counts: (word: Word) => boolean) => {
-    const measured = widths();
-    if (!measured) return [];
+    const measure = widths();
+    if (!measure) return [];
     const lines: number[] = [];
     let line = -1;
     let x = 0;
@@ -136,15 +186,15 @@ function Review(props: { letter: string[]; notes: string[] }) {
         x = 0;
       }
       if (counts(word)) {
-        const gap = x > 0 && (word.space || follows(word)) ? measured.space : 0;
+        const gap = x > 0 && (word.space || follows(word)) ? measure.space : 0;
         // A comma goes along with the word before it.
         const next = words[i + 1];
-        const tail = next && !next.space && !follows(next) && next.paragraph === paragraph ? measured.words[i + 1] : 0;
-        if (gap > 0 && x + gap + measured.words[i] + tail > width()) {
+        const tail = next && !next.space && !follows(next) && next.paragraph === paragraph ? measure.words[i + 1] : 0;
+        if (gap > 0 && x + gap + measure.words[i] + tail > width()) {
           line++;
           x = 0;
         }
-        x += (x > 0 ? gap : 0) + measured.words[i];
+        x += (x > 0 ? gap : 0) + measure.words[i];
       }
       lines[i] = line;
     });
@@ -152,8 +202,8 @@ function Review(props: { letter: string[]; notes: string[] }) {
   };
   const broken = signal<{ lines: number[]; words: number[]; space: number } | undefined>(undefined);
   const lay = () => {
-    const measured = widths();
-    if (measured) broken.set({ lines: wrap(finished() ? shown : () => true), ...measured });
+    const measure = widths();
+    if (measure) broken.set({ lines: wrap(finished() ? shown : () => true), ...measure });
   };
   /** Where every word stands now. */
   const places = (): Place[] => {
@@ -332,11 +382,17 @@ function Review(props: { letter: string[]; notes: string[] }) {
     const left = open();
     if (e.key === "ArrowDown") current.set(left.find((i) => i > current()) ?? current());
     else if (e.key === "ArrowUp") current.set([...left].reverse().find((i) => i < current()) ?? current());
-    else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && !verdicts()[current()]) settle([current()], e.key === "ArrowRight" ? "taken" : "left");
+    else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && !verdicts()[current()])
+      settle([current()], e.key === "ArrowRight" ? "taken" : "left");
   };
 
   const count = (n: number) => (n === 1 ? "1 change" : `${n} changes`);
-  const length = (taken: ReadonlySet<number>) => words.filter((w) => /\w/.test(w.text) && (w.change < 0 || (taken.has(w.change) ? w.side === "new" : verdicts()[w.change] ? shown(w) : w.side === "old"))).length;
+  const length = (taken: ReadonlySet<number>) =>
+    words.filter(
+      (w) =>
+        /\w/.test(w.text) &&
+        (w.change < 0 || (taken.has(w.change) ? w.side === "new" : verdicts()[w.change] ? shown(w) : w.side === "old")),
+    ).length;
   const status = () => {
     const s = stroke();
     if (s?.changes.length) return `${s.verdict === "taken" ? "Take" : "Leave out"} ${count(s.changes.length)}`;
@@ -371,7 +427,8 @@ function Review(props: { letter: string[]; notes: string[] }) {
       replace();
     }
   };
-  const mainLabel = () => (preview() ? `Take ${preview()!.size}` : open().length === total ? "Take all" : open().length ? "Take the rest" : "Finish");
+  const mainLabel = () =>
+    preview() ? `Take ${preview()!.size}` : open().length === total ? "Take all" : open().length ? "Take the rest" : "Finish";
 
   let letter: ViewRef | undefined;
   let drawn = 0;
@@ -399,16 +456,33 @@ function Review(props: { letter: string[]; notes: string[] }) {
       <Canvas
         style={{ position: "absolute", width: 1, height: 1 }}
         draw={(cx) => {
-          if (untracked(ruler) === undefined)
-            setTimeout(() => {
-              ruler.set(cx);
-              lay();
-              replace();
-            }, 0);
+          const all: Record<number, { words: number[]; space: number }> = {};
+          for (const px of [16, 17]) {
+            cx.font = `${px}px ${FONT}`;
+            all[px] = { words: words.map((w) => cx.measureText(w.text).width), space: cx.measureText(" ").width };
+          }
+          untracked(() => {
+            measured.set(all);
+            lay();
+            replace();
+          });
         }}
       />
-      <Scroll style={{ flex: 1 }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: wide() ? 32 : 12, paddingBottom: 16 }}>
-        <View style={{ width: width() + (wide() ? 80 : 40), borderRadius: wide() ? 18 : 0, backgroundColor: wide() ? c().card : "transparent", paddingLeft: wide() ? 40 : 20, paddingRight: wide() ? 40 : 20, paddingTop: wide() ? 34 : 8, paddingBottom: wide() ? 30 : 8 }}>
+      <Scroll
+        style={{ flex: 1 }}
+        contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: wide() ? 32 : 12, paddingBottom: 16 }}
+      >
+        <View
+          style={{
+            width: width() + (wide() ? 80 : 40),
+            borderRadius: wide() ? 18 : 0,
+            backgroundColor: wide() ? c().card : "transparent",
+            paddingLeft: wide() ? 40 : 20,
+            paddingRight: wide() ? 40 : 20,
+            paddingTop: wide() ? 34 : 8,
+            paddingBottom: wide() ? 30 : 8,
+          }}
+        >
           <View
             testID="letter"
             ref={(view) => {
@@ -461,12 +535,50 @@ function Review(props: { letter: string[]; notes: string[] }) {
                   }}
                 >
                   <If when={word.change >= 0}>
-                    <View style={{ position: "absolute", left: -2, width: reach() + 4, top: 3, bottom: 3, borderRadius: 4, backgroundColor: lean() === "taken" ? c().take : lean() === "left" ? c().leave : here() ? c().here : "transparent" }} />
-                    <View style={{ position: "absolute", left: 0, width: reach(), bottom: 4, height: 1, backgroundColor: c().soft, opacity: settled() ? 0.4 : 0 }} />
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: -2,
+                        width: reach() + 4,
+                        top: 3,
+                        bottom: 3,
+                        borderRadius: 4,
+                        backgroundColor: lean() === "taken" ? c().take : lean() === "left" ? c().leave : here() ? c().here : "transparent",
+                      }}
+                    />
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        width: reach(),
+                        bottom: 4,
+                        height: 1,
+                        backgroundColor: c().soft,
+                        opacity: settled() ? 0.4 : 0,
+                      }}
+                    />
                   </If>
-                  <Text style={{ fontSize: size(), lineHeight: 24, color: going() ? c().soft : pending() && word.side === "new" ? c().fresh : c().ink }}>{word.text}</Text>
+                  <Text
+                    style={{
+                      fontSize: size(),
+                      lineHeight: 24,
+                      color: going() ? c().soft : pending() && word.side === "new" ? c().fresh : c().ink,
+                    }}
+                  >
+                    {word.text}
+                  </Text>
                   <If when={word.change >= 0}>
-                    <View style={{ position: "absolute", left: 0, width: reach(), top: leading() / 2, height: 1, backgroundColor: c().soft, opacity: going() ? 1 : 0 }} />
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        width: reach(),
+                        top: leading() / 2,
+                        height: 1,
+                        backgroundColor: c().soft,
+                        opacity: going() ? 1 : 0,
+                      }}
+                    />
                   </If>
                 </View>
               );
@@ -477,12 +589,45 @@ function Review(props: { letter: string[]; notes: string[] }) {
               onTouchStart={() => {
                 answering = true;
               }}
-              style={{ position: "absolute", left: (wide() ? 40 : 20) + (answers()?.x ?? 0), top: (wide() ? 34 : 8) + (answers()?.y ?? 0), width: ANSWERS, flexDirection: "row", gap: 6 }}
+              style={{
+                position: "absolute",
+                left: (wide() ? 40 : 20) + (answers()?.x ?? 0),
+                top: (wide() ? 34 : 8) + (answers()?.y ?? 0),
+                width: ANSWERS,
+                flexDirection: "row",
+                gap: 6,
+              }}
             >
-              <Button onPress={() => answer("taken")} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 36, width: 62, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: c().strong, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+              <Button
+                onPress={() => answer("taken")}
+                class={FOCUS}
+                activeStyle={{ scale: 0.97 }}
+                style={{
+                  height: 36,
+                  width: 62,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  borderRadius: 10,
+                  backgroundColor: c().strong,
+                  boxShadow: "0 2px 8px rgba(0,0,0,0.18)",
+                }}
+              >
                 <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: 600, color: c().onStrong }}>Take</Text>
               </Button>
-              <Button onPress={() => answer("left")} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 36, width: 92, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: c().quiet, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+              <Button
+                onPress={() => answer("left")}
+                class={FOCUS}
+                activeStyle={{ scale: 0.97 }}
+                style={{
+                  height: 36,
+                  width: 92,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  borderRadius: 10,
+                  backgroundColor: c().quiet,
+                  boxShadow: "0 2px 8px rgba(0,0,0,0.18)",
+                }}
+              >
                 <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: 600, color: c().ink }}>Leave out</Text>
               </Button>
             </View>
@@ -492,14 +637,82 @@ function Review(props: { letter: string[]; notes: string[] }) {
 
       {/* What is left to do, always in reach. */}
       <View style={{ alignItems: "center", borderTopWidth: 1, borderTopColor: c().line, backgroundColor: c().card }}>
-        <View style={{ width: width() + (wide() ? 80 : 40), minHeight: 72, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: wide() ? 40 : 20, paddingRight: wide() ? 40 : 20 }}>
-          <Text style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 18, fontVariant: ["tabular-nums"], color: stroke()?.changes.length ? c().ink : c().soft, numberOfLines: 3 }}>{status()}</Text>
-          <Text accessibilityLiveRegion="polite" style={{ position: "absolute", left: 0, top: 0, width: 320, opacity: 0, pointerEvents: "none" }}>{typing() ? spoken() : ""}</Text>
-          <Button testID="other" disabled={!preview() && past().length === 0 && !finished()} onPress={() => (preview() ? preview.set(undefined) : undo())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 14, paddingRight: 14, borderRadius: 11, backgroundColor: c().quiet }}>
-            <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: !preview() && past().length === 0 && !finished() ? c().soft : c().ink }}>{preview() ? "Cancel" : "Undo"}</Text>
+        <View
+          style={{
+            width: width() + (wide() ? 80 : 40),
+            minHeight: 72,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingLeft: wide() ? 40 : 20,
+            paddingRight: wide() ? 40 : 20,
+          }}
+        >
+          <Text
+            style={{
+              flex: 1,
+              minWidth: 0,
+              fontSize: 13.5,
+              lineHeight: 18,
+              fontVariant: ["tabular-nums"],
+              color: stroke()?.changes.length ? c().ink : c().soft,
+              numberOfLines: 3,
+            }}
+          >
+            {status()}
+          </Text>
+          <Text
+            accessibilityLiveRegion="polite"
+            style={{ position: "absolute", left: 0, top: 0, width: 320, opacity: 0, pointerEvents: "none" }}
+          >
+            {typing() ? spoken() : ""}
+          </Text>
+          <Button
+            testID="other"
+            disabled={!preview() && past().length === 0 && !finished()}
+            onPress={() => (preview() ? preview.set(undefined) : undo())}
+            class={FOCUS}
+            activeStyle={{ scale: 0.97 }}
+            style={{
+              height: 42,
+              justifyContent: "center",
+              paddingLeft: 14,
+              paddingRight: 14,
+              borderRadius: 11,
+              backgroundColor: c().quiet,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 19,
+                fontWeight: 600,
+                color: !preview() && past().length === 0 && !finished() ? c().soft : c().ink,
+              }}
+            >
+              {preview() ? "Cancel" : "Undo"}
+            </Text>
           </Button>
-          <Button disabled={finished() || preview()?.size === 0} onPress={main} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 16, paddingRight: 16, borderRadius: 11, backgroundColor: preview() || open().length === 0 ? c().strong : c().quiet, opacity: finished() ? 0.45 : 1 }}>
-            <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: preview() || open().length === 0 ? c().onStrong : c().ink }}>{mainLabel()}</Text>
+          <Button
+            disabled={finished() || preview()?.size === 0}
+            onPress={main}
+            class={FOCUS}
+            activeStyle={{ scale: 0.97 }}
+            style={{
+              height: 42,
+              justifyContent: "center",
+              paddingLeft: 16,
+              paddingRight: 16,
+              borderRadius: 11,
+              backgroundColor: preview() || open().length === 0 ? c().strong : c().quiet,
+              opacity: finished() ? 0.45 : 1,
+            }}
+          >
+            <Text
+              style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: preview() || open().length === 0 ? c().onStrong : c().ink }}
+            >
+              {mainLabel()}
+            </Text>
           </Button>
         </View>
       </View>

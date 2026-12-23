@@ -9,13 +9,37 @@
 //
 // What to take: `createField` and DOTS are the display, `createTimers` and `answer` the timers and what they say.
 // `createSession` joins them.
-import { announce, cleanup, createAnimatedValue, effect, Image, keymap, mount, reduceMotion, Scroll, Shader, signal, Text, untracked, View, windowSize } from "nsh";
+import {
+  announce,
+  cleanup,
+  createAnimatedValue,
+  effect,
+  Image,
+  keymap,
+  mount,
+  reduceMotion,
+  Scroll,
+  Shader,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from "nsh";
 import type { AnimatedValue, ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
 
 // ---------------------------------------------------------------- look
 
-const ink = { high: "#f4ead8", mid: "#b3a995", page: "#0f0e0c", panel: "#191714", control: "#2a2622", accent: "#ff8f63", onAccent: "#24130b" };
+const ink = {
+  high: "#f4ead8",
+  mid: "#b3a995",
+  page: "#0f0e0c",
+  panel: "#191714",
+  control: "#2a2622",
+  accent: "#ff8f63",
+  onAccent: "#24130b",
+};
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f4ead8]/70";
 
 const PATHS = {
@@ -88,7 +112,8 @@ fn shade(uv: vec2f) -> vec4f {
   let shown = glyph * smoothstep(0.0, 1.2, front) * calm * uniforms.time;
 
   // Listening: hills along the bottom, drifting by, as high as the voice is loud. Only the ridge is bright.
-  let land = 0.15 + uniforms.level * 11.0 * (1.0 - 0.75 * middle * middle) * (0.12 + 0.88 * hills(x * 0.42 + t * 1.6) * (0.55 + 0.45 * hills(x * 0.9 - t * 1.1 + 40.0)));
+  let land = 0.15
+    + uniforms.level * 11.0 * (1.0 - 0.75 * middle * middle) * (0.12 + 0.88 * hills(x * 0.42 + t * 1.6) * (0.55 + 0.45 * hills(x * 0.9 - t * 1.1 + 40.0)));
   let ground = smoothstep(land + 0.7, land - 0.3, up);
   let heard = ground * mix(0.34, 0.95, smoothstep(2.4, 0.0, land - up)) * uniforms.hear;
 
@@ -121,13 +146,19 @@ type Picture = "time" | "hear" | "think" | "talk";
 
 function createField() {
   const still = reduceMotion();
-  const pictures: Record<Picture, AnimatedValue> = { time: createAnimatedValue(1), hear: createAnimatedValue(0), think: createAnimatedValue(0), talk: createAnimatedValue(0) };
+  const pictures: Record<Picture, AnimatedValue> = {
+    time: createAnimatedValue(1),
+    hear: createAnimatedValue(0),
+    think: createAnimatedValue(0),
+    talk: createAnimatedValue(0),
+  };
   const level = createAnimatedValue(0);
   const rise = createAnimatedValue(1);
   return {
     ...pictures, level, rise,
     show(...next: Picture[]) {
-      for (const name of Object.keys(pictures) as Picture[]) pictures[name].timing(next.includes(name) ? 1 : 0, { duration: still ? 100 : 220, easing: "easeOut" });
+      for (const name of Object.keys(pictures) as Picture[])
+        pictures[name].timing(next.includes(name) ? 1 : 0, { duration: still ? 100 : 220, easing: "easeOut" });
     },
     follow(track: number[], duration: number) {
       if (still) level.set(0.4);
@@ -155,7 +186,24 @@ function spokenTime(seconds: number) {
   return [part(Math.floor(seconds / 60), "minute"), part(seconds % 60, "second")].filter(Boolean).join(" and ") || "no time";
 }
 
-const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen"];
+const NUMBERS = [
+  "zero",
+  "one",
+  "two",
+  "three",
+  "four",
+  "five",
+  "six",
+  "seven",
+  "eight",
+  "nine",
+  "ten",
+  "eleven",
+  "twelve",
+  "thirteen",
+  "fourteen",
+  "fifteen",
+];
 
 function createTimers() {
   const list = signal<Timer[]>([]);
@@ -172,7 +220,10 @@ function createTimers() {
       now.set(Date.now());
       list.set([...list(), { id: ++ids, name, total: seconds, ends: Date.now() + seconds * 1000 }]);
     },
-    extend: (id: number, seconds: number) => list.set(list().map((t) => (t.id === id ? { ...t, total: t.total + seconds, ends: Math.max(t.ends, Date.now()) + seconds * 1000 } : t))),
+    extend: (id: number, seconds: number) =>
+      list.set(
+        list().map((t) => (t.id === id ? { ...t, total: t.total + seconds, ends: Math.max(t.ends, Date.now()) + seconds * 1000 } : t)),
+      ),
     remove: (id: number) => list.set(list().filter((t) => t.id !== id)),
     restore: (timer: Timer) => list.set([...list(), timer]),
   };
@@ -181,7 +232,10 @@ type Timers = ReturnType<typeof createTimers>;
 
 /** Understands a length and a name ("8 minutes for the pasta"), more time ("two more"), and "how long is left". */
 function answer(text: string, timers: Timers): string {
-  const plain = text.toLowerCase().replace(/[.,?!]/g, "").replace(/\b[a-z]+\b/g, (word) => (NUMBERS.includes(word) ? String(NUMBERS.indexOf(word)) : word));
+  const plain = text
+    .toLowerCase()
+    .replace(/[.,?!]/g, "")
+    .replace(/\b[a-z]+\b/g, (word) => (NUMBERS.includes(word) ? String(NUMBERS.indexOf(word)) : word));
   const more = /\bmore\b|\badd\b/.test(plain);
   const asked = /how long|left/.test(plain);
   const known = timers.list().find((t) => plain.includes(t.name));
@@ -189,7 +243,10 @@ function answer(text: string, timers: Timers): string {
   if ((more || asked) && !known && other && other !== "me" && other !== "it") return `There is no timer for the ${other}.`;
   const named = known ?? timers.next();
   if (asked) return named ? `${cap(spokenTime(timers.left(named)))} left on the ${named.name}.` : "Nothing is running.";
-  const seconds = [...plain.matchAll(/(\d+)\s*(more\s*)?(m|min|mins|minute|minutes|s|sec|secs|second|seconds)?\b/g)].reduce((sum, [, n, , unit]) => sum + Number(n) * (unit?.startsWith("s") ? 1 : 60), 0);
+  const seconds = [...plain.matchAll(/(\d+)\s*(more\s*)?(m|min|mins|minute|minutes|s|sec|secs|second|seconds)?\b/g)].reduce(
+    (sum, [, n, , unit]) => sum + Number(n) * (unit?.startsWith("s") ? 1 : 60),
+    0,
+  );
   if (!seconds || seconds > 5999) return "Tell me how long, and what for. Up to 99 minutes.";
   if (more) {
     if (!named) return "Nothing is running to add to.";
@@ -203,7 +260,12 @@ function answer(text: string, timers: Timers): string {
 
 // ---------------------------------------------------------------- the recorded samples
 
-const SAMPLES = ["Eight minutes for the pasta.", "Fifteen seconds to bloom the coffee.", "Give the pasta two more minutes.", "How long is left on the pasta?"];
+const SAMPLES = [
+  "Eight minutes for the pasta.",
+  "Fifteen seconds to bloom the coffee.",
+  "Give the pasta two more minutes.",
+  "How long is left on the pasta?",
+];
 const STEP = 60;
 
 /** When each word is spoken, and how loud the voice is every `STEP` milliseconds. */
@@ -213,7 +275,8 @@ function record(text: string, pace: number) {
   let at = 160;
   for (const word of text.split(" ")) {
     const syllables = Math.max(1, Math.round(word.length / 3.2));
-    for (let i = 0; i < syllables; i++) beats.push({ at: at + i * pace, until: at + (i + 1.4) * pace, loud: 0.6 + 0.4 * Math.abs(Math.sin(at * 0.013 + i * 2.1)) });
+    for (let i = 0; i < syllables; i++)
+      beats.push({ at: at + i * pace, until: at + (i + 1.4) * pace, loud: 0.6 + 0.4 * Math.abs(Math.sin(at * 0.013 + i * 2.1)) });
     words.push({ text: word, at });
     at += syllables * pace + 90 + (/[.?,]$/.test(word) ? 260 : 0);
   }
@@ -336,15 +399,31 @@ function Display(props: { session: Session; timers: Timers; pitch: number }) {
     return [m > 9 ? Math.floor(m / 10) : -1, m % 10, Math.floor((left % 60) / 10), left % 10];
   };
   const urgent = () => (timer() && props.timers.left(timer()!) === 0 ? 1 : 0);
-  const label = () => (timer() ? `${cap(timer()!.name)}, ${spokenTime(props.timers.left(timer()!))} left` : `The time is ${digits().slice(0, 2).join("")}:${digits().slice(2).join("")}`);
+  const label = () =>
+    timer()
+      ? `${cap(timer()!.name)}, ${spokenTime(props.timers.left(timer()!))} left`
+      : `The time is ${digits().slice(0, 2).join("")}:${digits().slice(2).join("")}`;
   return (
     <View role="image" accessibilityLabel={label()}>
       <Shader
         source={DOTS}
         paused={(props.session.phase() === "idle" || props.session.phase() === "typing" ? !urgent() : false) || reduceMotion()}
         uniforms={{
-          off: "#2b2722", ink: ink.high, accent: ink.accent, time: f.time, hear: f.hear, think: f.think, talk: f.talk, level: f.level, rise: f.rise, urgent: urgent(),
-          left: timer() ? props.timers.left(timer()!) / timer()!.total : 0, a: digits()[0], b: digits()[1], c: digits()[2], d: digits()[3],
+          off: "#2b2722",
+          ink: ink.high,
+          accent: ink.accent,
+          time: f.time,
+          hear: f.hear,
+          think: f.think,
+          talk: f.talk,
+          level: f.level,
+          rise: f.rise,
+          urgent: urgent(),
+          left: timer() ? props.timers.left(timer()!) / timer()!.total : 0,
+          a: digits()[0],
+          b: digits()[1],
+          c: digits()[2],
+          d: digits()[3],
         }}
         style={{ width: COLUMNS * props.pitch, height: ROWS * props.pitch }}
       />
@@ -356,10 +435,28 @@ function Display(props: { session: Session; timers: Timers; pitch: number }) {
 function TimerChip(props: { timer: Timer; left: number; onRemove: () => void }) {
   const done = () => props.left === 0;
   return (
-    <View style={{ height: 40, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 16, paddingRight: 4, borderRadius: 20, backgroundColor: done() ? ink.accent : ink.control }}>
+    <View
+      style={{
+        height: 40,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        paddingLeft: 16,
+        paddingRight: 4,
+        borderRadius: 20,
+        backgroundColor: done() ? ink.accent : ink.control,
+      }}
+    >
       <Text style={{ fontSize: 15, fontWeight: "500", color: done() ? ink.onAccent : ink.high }}>{cap(props.timer.name)}</Text>
-      <Text style={{ fontSize: 15, fontVariant: ["tabular-nums"], color: done() ? ink.onAccent : ink.mid }}>{done() ? "ready" : clock(props.left)}</Text>
-      <Button accessibilityLabel={`${done() ? "Dismiss" : "Cancel"} ${props.timer.name}`} onPress={props.onRemove} hitSlop={6} class={`size-8 items-center justify-center rounded-full transition duration-150 hover:bg-white/10 active:scale-[0.97] ${FOCUS}`}>
+      <Text style={{ fontSize: 15, fontVariant: ["tabular-nums"], color: done() ? ink.onAccent : ink.mid }}>
+        {done() ? "ready" : clock(props.left)}
+      </Text>
+      <Button
+        accessibilityLabel={`${done() ? "Dismiss" : "Cancel"} ${props.timer.name}`}
+        onPress={props.onRemove}
+        hitSlop={6}
+        class={`size-8 items-center justify-center rounded-full transition duration-150 hover:bg-white/10 active:scale-[0.97] ${FOCUS}`}
+      >
         <Glyph name="close" size={16} tint={done() ? ink.onAccent : ink.mid} />
       </Button>
     </View>
@@ -384,12 +481,18 @@ function TimerRow(props: { timers: Timers; centered: boolean }) {
     if (timer) t.restore(timer);
   };
   return (
-    <View accessibilityLiveRegion="polite" style={{ minHeight: 40, flexDirection: "row", flexWrap: "wrap", gap: 8, justifyContent: props.centered ? "center" : "flex-start" }}>
+    <View
+      accessibilityLiveRegion="polite"
+      style={{ minHeight: 40, flexDirection: "row", flexWrap: "wrap", gap: 8, justifyContent: props.centered ? "center" : "flex-start" }}
+    >
       <Each of={t.list()} key={(timer) => timer.id}>
         {(timer) => <TimerChip timer={timer()} left={t.left(timer())} onRemove={() => remove(timer())} />}
       </Each>
       <If when={removed() !== null}>
-        <Button onPress={undo} class={`h-10 flex-row items-center gap-2 rounded-full px-3 transition duration-150 hover:bg-white/6 active:scale-[0.97] ${FOCUS}`}>
+        <Button
+          onPress={undo}
+          class={`h-10 flex-row items-center gap-2 rounded-full px-3 transition duration-150 hover:bg-white/6 active:scale-[0.97] ${FOCUS}`}
+        >
           <Text style={{ fontSize: 15, color: ink.mid }}>{`${cap(removed()?.name ?? "")} cancelled`}</Text>
           <Text style={{ fontSize: 15, fontWeight: "600", color: ink.high }}>Undo</Text>
         </Button>
@@ -402,8 +505,24 @@ const TYPE = { fontSize: 20, lineHeight: 28 } as const;
 
 function Word(props: { text: string; dim: boolean }) {
   const here = signal(reduceMotion());
-  if (!here()) requestAnimationFrame(() => here.set(true));
-  return <Text style={{ ...TYPE, color: props.dim ? ink.mid : ink.high, opacity: here() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160, transitionTimingFunction: "ease-out" }}>{props.text}</Text>;
+  if (!here()) {
+    const frame = requestAnimationFrame(() => here.set(true));
+    cleanup(() => cancelAnimationFrame(frame));
+  }
+  return (
+    <Text
+      style={{
+        ...TYPE,
+        color: props.dim ? ink.mid : ink.high,
+        opacity: here() ? 1 : 0,
+        transitionProperty: "opacity",
+        transitionDuration: 160,
+        transitionTimingFunction: "ease-out",
+      }}
+    >
+      {props.text}
+    </Text>
+  );
 }
 
 function Caption(props: { session: Session; centered: boolean; focusMain: () => void }) {
@@ -434,7 +553,19 @@ function Caption(props: { session: Session; centered: boolean; focusMain: () => 
         returnKeyType="send"
         placeholder="5 minutes for the rice"
         accessibilityLabel="Timer"
-        style={{ width: "100%", height: 48, borderRadius: 14, paddingHorizontal: 16, fontSize: 18, color: ink.high, backgroundColor: ink.control, borderWidth: 0, placeholderColor: ink.mid, caretColor: ink.accent, outlineStyle: "none" }}
+        style={{
+          width: "100%",
+          height: 48,
+          borderRadius: 14,
+          paddingHorizontal: 16,
+          fontSize: 18,
+          color: ink.high,
+          backgroundColor: ink.control,
+          borderWidth: 0,
+          placeholderColor: ink.mid,
+          caretColor: ink.accent,
+          outlineStyle: "none",
+        }}
       />
     </If>
   );
@@ -442,7 +573,11 @@ function Caption(props: { session: Session; centered: boolean; focusMain: () => 
 
 function SideButton(props: { icon: keyof typeof PATHS; label: string; onPress: () => void }) {
   return (
-    <Button accessibilityLabel={props.label} onPress={props.onPress} class={`size-12 items-center justify-center rounded-full bg-[#2a2622] transition duration-150 hover:bg-[#38332d] active:scale-[0.97] ${FOCUS}`}>
+    <Button
+      accessibilityLabel={props.label}
+      onPress={props.onPress}
+      class={`size-12 items-center justify-center rounded-full bg-[#2a2622] transition duration-150 hover:bg-[#38332d] active:scale-[0.97] ${FOCUS}`}
+    >
       <Glyph name={props.icon} tint={ink.high} />
     </Button>
   );
@@ -462,8 +597,16 @@ function Controls(props: { session: Session; main: (button: ViewRef) => void }) 
   };
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-      <SideButton icon={quiet() ? "keyboard" : "close"} label={quiet() ? "Type instead" : "Close"} onPress={() => (quiet() ? s.type() : s.end())} />
-      <Button ref={props.main} onPress={() => step().run()} class={`h-12 w-36 flex-row items-center justify-center gap-2 rounded-full bg-[#ff8f63] transition duration-150 hover:bg-[#ffa07b] active:scale-[0.97] ${FOCUS}`}>
+      <SideButton
+        icon={quiet() ? "keyboard" : "close"}
+        label={quiet() ? "Type instead" : "Close"}
+        onPress={() => (quiet() ? s.type() : s.end())}
+      />
+      <Button
+        ref={props.main}
+        onPress={() => step().run()}
+        class={`h-12 w-36 flex-row items-center justify-center gap-2 rounded-full bg-[#ff8f63] transition duration-150 hover:bg-[#ffa07b] active:scale-[0.97] ${FOCUS}`}
+      >
         <If when={quiet()}>
           <Glyph name="mic" tint={ink.onAccent} />
         </If>
@@ -502,8 +645,18 @@ function App() {
   const wide = () => windowSize().width >= 820;
   const pitch = () => (wide() ? 20 : Math.min(16, Math.floor((windowSize().width - 40) / COLUMNS)));
   return (
-    <Scroll style={{ flex: 1, backgroundColor: ink.page }} contentStyle={{ flexGrow: 1, minHeight: 600, alignItems: "center", justifyContent: "center", gap: 16, paddingVertical: 20 }}>
-      <View style={{ padding: wide() ? 36 : 20, borderRadius: wide() ? 36 : 0, backgroundColor: wide() ? ink.panel : "transparent", gap: wide() ? 24 : 28 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: ink.page }}
+      contentStyle={{ flexGrow: 1, minHeight: 600, alignItems: "center", justifyContent: "center", gap: 16, paddingVertical: 20 }}
+    >
+      <View
+        style={{
+          padding: wide() ? 36 : 20,
+          borderRadius: wide() ? 36 : 0,
+          backgroundColor: wide() ? ink.panel : "transparent",
+          gap: wide() ? 24 : 28,
+        }}
+      >
         <Display session={session} timers={timers} pitch={pitch()} />
         <View style={{ width: COLUMNS * pitch(), gap: wide() ? 20 : 28 }}>
           <TimerRow timers={timers} centered={!wide()} />

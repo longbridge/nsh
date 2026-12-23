@@ -162,12 +162,28 @@ const PEEK = 102;
 const BAR = 60;
 
 const SPRING = { type: "spring", stiffness: 330, damping: 36.5, mass: 1 } as const;
-const MOVE: LayoutAnimationConfig = { duration: 320, create: { type: "easeOut", property: "opacity", duration: 180 }, update: SPRING, delete: { type: "easeOut", property: "opacity", duration: 100 } };
+const MOVE: LayoutAnimationConfig = {
+  duration: 320,
+  create: { type: "easeOut", property: "opacity", duration: 180 },
+  update: SPRING,
+  delete: { type: "easeOut", property: "opacity", duration: 100 },
+};
 
 const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: PINE, outlineOffset: 2 };
-const QUICK: ViewStyle = { transitionProperty: "colors, opacity, transform", transitionDuration: 180, transitionTimingFunction: "ease-out" };
+const QUICK: ViewStyle = {
+  transitionProperty: "colors, opacity, transform",
+  transitionDuration: 180,
+  transitionTimingFunction: "ease-out",
+};
 const NOTE: TextStyle = { fontSize: 14.5, lineHeight: 20, color: GRAY, fontVariant: ["tabular-nums"], numberOfLines: 1 };
-const LABEL: TextStyle = { fontSize: 17, lineHeight: 23, fontWeight: "600", letterSpacing: -0.2, fontVariant: ["tabular-nums"], numberOfLines: 1 };
+const LABEL: TextStyle = {
+  fontSize: 17,
+  lineHeight: 23,
+  fontWeight: "600",
+  letterSpacing: -0.2,
+  fontVariant: ["tabular-nums"],
+  numberOfLines: 1,
+};
 
 const glyph = (d: string, fill = "none") =>
   `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="${d}" fill="${fill}" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`)}`;
@@ -243,7 +259,14 @@ function place(i: number, n: number, item: { width: number; height: number; most
   return { x: ((i % columns) - (inRow - 1) / 2) * item.width * size, y: room.height / 2 - (rows - row - 0.5) * item.height * size, size };
 }
 /** One thing for each that is needed; one more makes the others move up. */
-function each(cx: Cx, on: Counter, count: (guests: number) => number, item: { width: number; height: number; most: number }, draw: (i: number) => void, room = BOX) {
+function each(
+  cx: Cx,
+  on: Counter,
+  count: (guests: number) => number,
+  item: { width: number; height: number; most: number },
+  draw: (i: number) => void,
+  room = BOX,
+) {
   for (let i = 0; i < count(MOST); i++) {
     // One that is not there yet waits, smaller, where it will stand, until the others have made room.
     const at = (guests: number) => place(i, Math.max(i + 1, count(guests)), item, room);
@@ -337,7 +360,13 @@ function butter(cx: Cx, on: Counter) {
   // A packet of 240 g on its side; the piece that is cut off is what the step needs.
   const [left, long, tall, deep, back] = [-158, 276, 74, 30, 34];
   const cut = (g: number) => left + (long * g) / MOST;
-  const block = (from: number | Node, to: number | Node, toBack: number | Node, fromBack: number | Node, colors: { front: Cx["fillStyle"]; top: string; end: string }) => {
+  const block = (
+    from: number | Node,
+    to: number | Node,
+    toBack: number | Node,
+    fromBack: number | Node,
+    colors: { front: Cx["fillStyle"]; top: string; end: string },
+  ) => {
     const face = (fill: Cx["fillStyle"], points: [number | Node, number][]) => {
       cx.fillStyle = cx.strokeStyle = fill;
       cx.lineWidth = 3;
@@ -370,24 +399,41 @@ function butter(cx: Cx, on: Counter) {
   cx.restore();
   cx.save();
   cx.translate(on.open(0, -10), 0);
-  block(left, on.by(cut), on.by((g) => cut(g) + back), left + back, { front: gradient(cx, 0, -20, 0, 54, "#f8dc84", "#f1cb62"), top: "#fdeeb4", end: "#e2b84f" });
+  block(
+    left,
+    on.by(cut),
+    on.by((g) => cut(g) + back),
+    left + back,
+    { front: gradient(cx, 0, -20, 0, 54, "#f8dc84", "#f1cb62"), top: "#fdeeb4", end: "#e2b84f" },
+  );
   cx.restore();
 }
 
 function garlic(cx: Cx, on: Counter) {
   cx.save();
   cx.translate(-64, 0);
-  each(cx, on, (g) => g, { width: 70, height: 92, most: 1.35 }, (i) => {
-    oval(cx, 3, 37, 25, 4.5, SHADE);
-    cx.save();
-    if (i % 2) cx.scale(-1, 1);
-    shape(cx, "M4 -42C-2 -24 -28 -8 -27 14C-26 32 -12 38 2 38C18 38 28 28 26 10C24 -10 8 -22 4 -42Z", gradient(cx, -20, -20, 24, 34, "#fffaf2", "#f3e6df", "#ddc3c4"));
-    cx.strokeStyle = "#d3b1b6";
-    cx.lineWidth = 1.8;
-    cx.lineCap = "round";
-    cx.stroke(new Path2D("M4 -36C8 -18 17 -6 16 12C16 22 12 29 8 32M2 -30C-4 -14 -16 -4 -16 13"));
-    cx.restore();
-  }, { width: 200, height: 212 });
+  each(
+    cx,
+    on,
+    (g) => g,
+    { width: 70, height: 92, most: 1.35 },
+    (i) => {
+      oval(cx, 3, 37, 25, 4.5, SHADE);
+      cx.save();
+      if (i % 2) cx.scale(-1, 1);
+      shape(
+        cx,
+        "M4 -42C-2 -24 -28 -8 -27 14C-26 32 -12 38 2 38C18 38 28 28 26 10C24 -10 8 -22 4 -42Z",
+        gradient(cx, -20, -20, 24, 34, "#fffaf2", "#f3e6df", "#ddc3c4"),
+      );
+      cx.strokeStyle = "#d3b1b6";
+      cx.lineWidth = 1.8;
+      cx.lineCap = "round";
+      cx.stroke(new Path2D("M4 -36C8 -18 17 -6 16 12C16 22 12 29 8 32M2 -30C-4 -14 -16 -4 -16 13"));
+      cx.restore();
+    },
+    { width: 200, height: 212 },
+  );
   cx.restore();
   // Cumin, a heap that grows wider and higher.
   cx.save();
@@ -426,22 +472,32 @@ function lemon(cx: Cx, on: Counter) {
 }
 
 function bowls(cx: Cx, on: Counter) {
-  each(cx, on, (g) => g, { width: 156, height: 112, most: 1.1 }, (n) => {
-    oval(cx, 4, 48, 46, 6, SHADE);
-    shape(cx, "M-70 -14C-68 26 -40 48 0 48C40 48 68 26 70 -14Z", gradient(cx, -60, 0, 64, 30, "#2f7a62", PINE, "#184c3c"));
-    oval(cx, 0, -14, 70, 25, "#3c8a71");
-    oval(cx, 0, -12, 63, 20, "#777a3f");
-    for (const [x, y, z] of scatter(64, 19 + n)) {
-      const r = Math.sqrt(y) * 0.92;
-      oval(cx, Math.cos(x * TURN) * 60 * r, -12 + Math.sin(x * TURN) * 18 * r, 4.6, 2.9, LENTIL[Math.floor(z * 4)], z * 3);
-    }
-    cx.strokeStyle = "#c98a3f";
-    cx.lineWidth = 3;
-    cx.lineCap = "round";
-    cx.stroke(new Path2D("M-46 -12q8 -9 20 -5M-40 -4q12 7 22 1M28 -20q14 1 17 8M22 0q12 1 18 -6"));
-    shape(cx, "M-24 -13C-26 -24 -10 -25 -5 -31C1 -37 9 -31 7 -27C20 -27 28 -19 23 -11C18 -3 -20 -3 -24 -13Z", gradient(cx, -14, -32, 14, -4, "#ffffff", "#ece5d8"));
-    for (const [x, y] of scatter(9, 5 + n)) oval(cx, x * 34 - 17, y * 12 - 22, 1.2, 1.1, "#4a4038");
-  });
+  each(
+    cx,
+    on,
+    (g) => g,
+    { width: 156, height: 112, most: 1.1 },
+    (n) => {
+      oval(cx, 4, 48, 46, 6, SHADE);
+      shape(cx, "M-70 -14C-68 26 -40 48 0 48C40 48 68 26 70 -14Z", gradient(cx, -60, 0, 64, 30, "#2f7a62", PINE, "#184c3c"));
+      oval(cx, 0, -14, 70, 25, "#3c8a71");
+      oval(cx, 0, -12, 63, 20, "#777a3f");
+      for (const [x, y, z] of scatter(64, 19 + n)) {
+        const r = Math.sqrt(y) * 0.92;
+        oval(cx, Math.cos(x * TURN) * 60 * r, -12 + Math.sin(x * TURN) * 18 * r, 4.6, 2.9, LENTIL[Math.floor(z * 4)], z * 3);
+      }
+      cx.strokeStyle = "#c98a3f";
+      cx.lineWidth = 3;
+      cx.lineCap = "round";
+      cx.stroke(new Path2D("M-46 -12q8 -9 20 -5M-40 -4q12 7 22 1M28 -20q14 1 17 8M22 0q12 1 18 -6"));
+      shape(
+        cx,
+        "M-24 -13C-26 -24 -10 -25 -5 -31C1 -37 9 -31 7 -27C20 -27 28 -19 23 -11C18 -3 -20 -3 -24 -13Z",
+        gradient(cx, -14, -32, 14, -4, "#ffffff", "#ece5d8"),
+      );
+      for (const [x, y] of scatter(9, 5 + n)) oval(cx, x * 34 - 17, y * 12 - 22, 1.2, 1.1, "#4a4038");
+    },
+  );
 }
 
 function Picture(props: { cooking: Cooking; draw: Drawing; current: boolean }) {
@@ -456,7 +512,8 @@ function Picture(props: { cooking: Cooking; draw: Drawing; current: boolean }) {
   const all = Array.from({ length: MOST }, (_, i) => i + 1);
   const on: Counter = {
     by: (of) => guests.interpolate({ inputRange: all, outputRange: all.map(of), extrapolate: "clamp" }),
-    from: (count, out, there) => guests.interpolate({ inputRange: [count - 0.35, count - 0.05], outputRange: [out, there], extrapolate: "clamp" }),
+    from: (count, out, there) =>
+      guests.interpolate({ inputRange: [count - 0.35, count - 0.05], outputRange: [out, there], extrapolate: "clamp" }),
     open: (from, to) => opened.interpolate({ inputRange: [0, 1], outputRange: [from, to] }),
   };
   return (
@@ -482,14 +539,38 @@ function Running(props: { cooking: Cooking; index: number; onRef: (pause: ViewRe
   const { cooking, index } = props;
   const left = () => (cooking.of(index) ? cooking.left(cooking.of(index)!) : 0);
   const paused = () => cooking.of(index)?.since === undefined;
-  const button: ViewStyle = { height: 48, paddingHorizontal: 20, borderRadius: 24, justifyContent: "center", backgroundColor: SAND, ...QUICK };
+  const button: ViewStyle = {
+    height: 48,
+    paddingHorizontal: 20,
+    borderRadius: 24,
+    justifyContent: "center",
+    backgroundColor: SAND,
+    ...QUICK,
+  };
   return (
     <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8 }}>
-      <Text accessibilityElementsHidden style={{ flex: 1, fontSize: 58, lineHeight: 60, fontWeight: "600", letterSpacing: -2, color: left() === 0 ? RUST : PINE, fontVariant: ["tabular-nums"] }}>
+      <Text
+        accessibilityElementsHidden
+        style={{
+          flex: 1,
+          fontSize: 58,
+          lineHeight: 60,
+          fontWeight: "600",
+          letterSpacing: -2,
+          color: left() === 0 ? RUST : PINE,
+          fontVariant: ["tabular-nums"],
+        }}
+      >
         {left() === 0 ? "Ready" : time(left())}
       </Text>
       <If when={left() > 0}>
-        <Button ref={(r: ViewRef) => props.onRef(r)} onPress={() => cooking.pause(index)} style={button} activeStyle={{ scale: 0.96 }} focusVisibleStyle={FOCUS}>
+        <Button
+          ref={(r: ViewRef) => props.onRef(r)}
+          onPress={() => cooking.pause(index)}
+          style={button}
+          activeStyle={{ scale: 0.96 }}
+          focusVisibleStyle={FOCUS}
+        >
           <Text style={{ ...LABEL, color: INK }}>{paused() ? "Go on" : "Pause"}</Text>
         </Button>
       </If>
@@ -507,22 +588,49 @@ function Running(props: { cooking: Cooking; index: number; onRef: (pause: ViewRe
   );
 }
 
-function StepPage(props: { cooking: Cooking; index: number; height: number; type: number; scrolled: ReturnType<typeof createAnimatedValue>; current: boolean; onOpen: () => void }) {
+function StepPage(props: {
+  cooking: Cooking;
+  index: number;
+  height: number;
+  type: number;
+  scrolled: ReturnType<typeof createAnimatedValue>;
+  current: boolean;
+  onOpen: () => void;
+}) {
   const { cooking, index } = props;
   const step = cooking.steps[index];
   const running = () => cooking.of(index);
   // Starting and clearing swap the buttons: the focus goes on to the one that comes.
   let start: ViewRef | undefined;
   let pause: ViewRef | undefined;
+  let focusing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(focusing));
   // The step that is open is dark, its neighbours are not yet; the finger moves between the two.
-  const color = () => props.scrolled.interpolate({ inputRange: [(index - 1) * props.height, index * props.height, (index + 1) * props.height], outputRange: [GRAY, INK, GRAY], extrapolate: "clamp" });
+  const color = () =>
+    props.scrolled.interpolate({
+      inputRange: [(index - 1) * props.height, index * props.height, (index + 1) * props.height],
+      outputRange: [GRAY, INK, GRAY],
+      extrapolate: "clamp",
+    });
   return (
     <View style={{ height: props.height, paddingTop: 22 }}>
       <Text style={NOTE}>
         Step {index + 1} of {cooking.steps.length}
       </Text>
-      <Text role="header" style={{ marginTop: 8, fontSize: props.type, lineHeight: Math.round(props.type * 1.24), fontWeight: "500", letterSpacing: -props.type * 0.022, color: color() }}>
-        {step.text.split(/[{}]/).map((part, i) => (i % 2 ? <Text style={{ fontWeight: "700" }}>{amount(part, cooking.guests())}</Text> : part))}
+      <Text
+        role="header"
+        style={{
+          marginTop: 8,
+          fontSize: props.type,
+          lineHeight: Math.round(props.type * 1.24),
+          fontWeight: "500",
+          letterSpacing: -props.type * 0.022,
+          color: color(),
+        }}
+      >
+        {step.text
+          .split(/[{}]/)
+          .map((part, i) => (i % 2 ? <Text style={{ fontWeight: "700" }}>{amount(part, cooking.guests())}</Text> : part))}
       </Text>
       <If when={step.timer !== undefined}>
         <View style={{ marginTop: 26, height: 60, flexDirection: "row", alignItems: "center" }}>
@@ -533,32 +641,61 @@ function StepPage(props: { cooking: Cooking; index: number; height: number; type
                 disabled={!props.current}
                 onPress={() => {
                   cooking.start(index);
-                  setTimeout(() => pause?.focus(), 0);
+                  focusing = setTimeout(() => pause?.focus(), 0);
                 }}
-                style={{ height: 60, paddingLeft: 20, paddingRight: 26, borderRadius: 30, flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: PINE }}
+                style={{
+                  height: 60,
+                  paddingLeft: 20,
+                  paddingRight: 26,
+                  borderRadius: 30,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 10,
+                  backgroundColor: PINE,
+                }}
                 activeStyle={{ opacity: 0.8 }}
                 focusVisibleStyle={FOCUS}
               >
                 <Icon name="timer" size={24} color="#ffffff" />
-                <Text style={{ ...LABEL, fontSize: 19, color: "#ffffff" }}>Start {step.timer!.seconds < 60 ? `${step.timer!.seconds} seconds` : `${step.timer!.seconds / 60} minutes`}</Text>
+                <Text style={{ ...LABEL, fontSize: 19, color: "#ffffff" }}>
+                  Start {step.timer!.seconds < 60 ? `${step.timer!.seconds} seconds` : `${step.timer!.seconds / 60} minutes`}
+                </Text>
               </Button>
             </View>
           </If>
           <If when={running() !== undefined}>
-            <Running cooking={cooking} index={index} onRef={(r) => (pause = r)} onClear={() => setTimeout(() => start?.focus(), 0)} />
+            <Running
+              cooking={cooking}
+              index={index}
+              onRef={(r) => (pause = r)}
+              onClear={() => (focusing = setTimeout(() => start?.focus(), 0))}
+            />
           </If>
         </View>
       </If>
       <Picture cooking={cooking} draw={step.drawing} current={props.current} />
       {/* A press on the step that peeks in opens it; the keyboard and screen readers have Next step. */}
       <If when={!props.current}>
-        <View accessibilityElementsHidden focusable={false} onPress={() => props.onOpen()} style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, cursor: "pointer" }} />
+        <View
+          accessibilityElementsHidden
+          focusable={false}
+          onPress={() => props.onOpen()}
+          style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, cursor: "pointer" }}
+        />
       </If>
     </View>
   );
 }
 
-function Steps(props: { cooking: Cooking; at: number; onAt: (step: number) => void; onGo: (step: number) => void; onRef: (ref: ScrollRef) => void; width: number; onPage: (height: number) => void }) {
+function Steps(props: {
+  cooking: Cooking;
+  at: number;
+  onAt: (step: number) => void;
+  onGo: (step: number) => void;
+  onRef: (ref: ScrollRef) => void;
+  width: number;
+  onPage: (height: number) => void;
+}) {
   const viewport = signal(600);
   const page = () => Math.max(240, viewport() - PEEK);
   const scrolled = createAnimatedValue(0);
@@ -602,7 +739,15 @@ function Steps(props: { cooking: Cooking; at: number; onAt: (step: number) => vo
       >
         <View style={{ width: "100%", maxWidth: COLUMN }}>
           {props.cooking.steps.map((_, i) => (
-            <StepPage cooking={props.cooking} index={i} height={page()} type={type()} scrolled={scrolled} current={props.at === i} onOpen={() => props.onGo(i)} />
+            <StepPage
+              cooking={props.cooking}
+              index={i}
+              height={page()}
+              type={type()}
+              scrolled={scrolled}
+              current={props.at === i}
+              onOpen={() => props.onGo(i)}
+            />
           ))}
         </View>
       </Scroll>
@@ -620,13 +765,41 @@ function TimerPill(props: { cooking: Cooking; timer: Timer; tight: boolean; onOp
   const ready = () => cooking.left(timer()) === 0;
   const ink = () => (ready() ? RUST : PINE);
   return (
-    <View sharedElement={`timer-${props.timer.step}`} sharedTransition={SPRING} style={{ flex: 1, maxWidth: 260, height: BAR, borderRadius: BAR / 2, flexDirection: "row", alignItems: "center", backgroundColor: ready() ? "#f8e4d8" : MINT, overflow: "hidden", ...QUICK }}>
-      <Button accessibilityLabel={`${timer().name}, ${ready() ? "ready" : `${time(cooking.left(timer()))} left`}. Go to its step`} onPress={() => props.onOpen()} style={{ flex: 1, height: BAR, paddingLeft: props.tight ? 16 : 18, justifyContent: "center", borderRadius: BAR / 2 }} activeStyle={{ opacity: 0.6 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -3 }}>
+    <View
+      sharedElement={`timer-${props.timer.step}`}
+      sharedTransition={SPRING}
+      style={{
+        flex: 1,
+        maxWidth: 260,
+        height: BAR,
+        borderRadius: BAR / 2,
+        flexDirection: "row",
+        alignItems: "center",
+        backgroundColor: ready() ? "#f8e4d8" : MINT,
+        overflow: "hidden",
+        ...QUICK,
+      }}
+    >
+      <Button
+        accessibilityLabel={`${timer().name}, ${ready() ? "ready" : `${time(cooking.left(timer()))} left`}. Go to its step`}
+        onPress={() => props.onOpen()}
+        style={{ flex: 1, height: BAR, paddingLeft: props.tight ? 16 : 18, justifyContent: "center", borderRadius: BAR / 2 }}
+        activeStyle={{ opacity: 0.6 }}
+        focusVisibleStyle={{ ...FOCUS, outlineOffset: -3 }}
+      >
         <Text style={{ ...NOTE, fontSize: 13, lineHeight: 17, color: ink() }}>{timer().name}</Text>
         <Text style={{ ...LABEL, lineHeight: 21, color: ink() }}>{ready() ? "Ready" : time(cooking.left(timer()))}</Text>
       </Button>
       <If when={!props.tight}>
-        <Button accessibilityLabel={ready() ? `Clear ${timer().name}` : timer().since === undefined ? `Go on with ${timer().name}` : `Pause ${timer().name}`} onPress={() => (ready() ? cooking.stop(timer().step) : cooking.pause(timer().step))} style={{ width: 48, height: BAR, alignItems: "center", justifyContent: "center", borderRadius: 24 }} activeStyle={{ opacity: 0.5 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -4 }}>
+        <Button
+          accessibilityLabel={
+            ready() ? `Clear ${timer().name}` : timer().since === undefined ? `Go on with ${timer().name}` : `Pause ${timer().name}`
+          }
+          onPress={() => (ready() ? cooking.stop(timer().step) : cooking.pause(timer().step))}
+          style={{ width: 48, height: BAR, alignItems: "center", justifyContent: "center", borderRadius: 24 }}
+          activeStyle={{ opacity: 0.5 }}
+          focusVisibleStyle={{ ...FOCUS, outlineOffset: -4 }}
+        >
           <Icon name={ready() ? "close" : timer().since === undefined ? "play" : "pause"} size={22} color={ink()} />
         </Button>
       </If>
@@ -651,30 +824,94 @@ function Cook(props: { steps: Step[] }) {
     if (key === "ArrowUp" || key === "PageUp") go(at() - 1);
   };
   return (
-    <View onLayout={(e) => width.set(e.bounds.size.width)} captureKeys={["down", "up", "pagedown", "pageup"]} onKeyDown={(e) => onKey(e.key)} style={{ flex: 1, backgroundColor: PAGE, paddingTop: safeArea().top + 18, paddingBottom: safeArea().bottom + 20 }}>
+    <View
+      onLayout={(e) => width.set(e.bounds.size.width)}
+      captureKeys={["down", "up", "pagedown", "pageup"]}
+      onKeyDown={(e) => onKey(e.key)}
+      style={{ flex: 1, backgroundColor: PAGE, paddingTop: safeArea().top + 18, paddingBottom: safeArea().bottom + 20 }}
+    >
       <View style={{ alignItems: "center", paddingHorizontal: 24 }}>
         <View style={{ width: "100%", maxWidth: COLUMN, height: 52, flexDirection: "row", alignItems: "center" }}>
           <Text style={{ ...LABEL, flex: 1, color: INK }}>Lentils and onions</Text>
-          <Button accessibilityLabel="One guest fewer" disabled={cooking.guests() === 1} onPress={() => cooking.guests.set(cooking.guests() - 1)} hitSlop={4} style={{ width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center", backgroundColor: SAND, ...QUICK }} activeStyle={{ scale: 0.94 }} disabledStyle={{ opacity: 0.4 }} focusVisibleStyle={FOCUS}>
+          <Button
+            accessibilityLabel="One guest fewer"
+            disabled={cooking.guests() === 1}
+            onPress={() => cooking.guests.set(cooking.guests() - 1)}
+            hitSlop={4}
+            style={{
+              width: 40,
+              height: 40,
+              borderRadius: 20,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: SAND,
+              ...QUICK,
+            }}
+            activeStyle={{ scale: 0.94 }}
+            disabledStyle={{ opacity: 0.4 }}
+            focusVisibleStyle={FOCUS}
+          >
             <Icon name="minus" size={20} color={INK} />
           </Button>
           <Text accessibilityLiveRegion="polite" style={{ ...LABEL, width: 76, fontSize: 16, textAlign: "center", color: INK }}>
             {cooking.guests() === 1 ? "for 1" : `for ${cooking.guests()}`}
           </Text>
-          <Button accessibilityLabel="One guest more" disabled={cooking.guests() === 12} onPress={() => cooking.guests.set(cooking.guests() + 1)} hitSlop={4} style={{ width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center", backgroundColor: SAND, ...QUICK }} activeStyle={{ scale: 0.94 }} disabledStyle={{ opacity: 0.4 }} focusVisibleStyle={FOCUS}>
+          <Button
+            accessibilityLabel="One guest more"
+            disabled={cooking.guests() === 12}
+            onPress={() => cooking.guests.set(cooking.guests() + 1)}
+            hitSlop={4}
+            style={{
+              width: 40,
+              height: 40,
+              borderRadius: 20,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: SAND,
+              ...QUICK,
+            }}
+            activeStyle={{ scale: 0.94 }}
+            disabledStyle={{ opacity: 0.4 }}
+            focusVisibleStyle={FOCUS}
+          >
             <Icon name="plus" size={20} color={INK} />
           </Button>
         </View>
       </View>
 
-      <Steps cooking={cooking} at={at()} width={Math.min(width(), COLUMN + 48) - 48} onRef={(r) => (scroll = r)} onPage={(h) => (page = h)} onAt={(step) => at() !== step && at.set(step)} onGo={go} />
+      <Steps
+        cooking={cooking}
+        at={at()}
+        width={Math.min(width(), COLUMN + 48) - 48}
+        onRef={(r) => (scroll = r)}
+        onPage={(h) => (page = h)}
+        onAt={(step) => at() !== step && at.set(step)}
+        onGo={go}
+      />
 
       <View style={{ alignItems: "center", paddingHorizontal: 16, paddingTop: 10 }}>
         <View style={{ width: "100%", maxWidth: COLUMN + 16, height: BAR, flexDirection: "row", gap: 8 }}>
           <Each of={cooking.timers()} key={(t: Timer) => t.step}>
             {(t) => <TimerPill cooking={cooking} timer={t()} tight={cooking.timers().length > 2} onOpen={() => go(t().step)} />}
           </Each>
-          <Button accessibilityLabel={last() ? "Back to the first step" : "Next step"} onPress={() => go(last() ? 0 : at() + 1)} style={{ marginLeft: "auto", flexGrow: cooking.timers().length ? 0 : 1, width: BAR, height: BAR, borderRadius: BAR / 2, flexDirection: "row", gap: 8, alignItems: "center", justifyContent: "center", backgroundColor: SAND }} activeStyle={{ opacity: 0.7 }} focusVisibleStyle={FOCUS}>
+          <Button
+            accessibilityLabel={last() ? "Back to the first step" : "Next step"}
+            onPress={() => go(last() ? 0 : at() + 1)}
+            style={{
+              marginLeft: "auto",
+              flexGrow: cooking.timers().length ? 0 : 1,
+              width: BAR,
+              height: BAR,
+              borderRadius: BAR / 2,
+              flexDirection: "row",
+              gap: 8,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: SAND,
+            }}
+            activeStyle={{ opacity: 0.7 }}
+            focusVisibleStyle={FOCUS}
+          >
             <Icon name={last() ? "first" : "next"} size={24} color={INK} />
             <If when={cooking.timers().length === 0}>
               <Text style={{ ...LABEL, color: INK }}>{last() ? "From the start" : "Next step"}</Text>

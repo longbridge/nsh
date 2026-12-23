@@ -10,7 +10,23 @@
 //
 // What to take: `Papers` takes the papers as a prop. STRIPS cuts whatever is
 // its child, so `Page` can be any view.
-import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, mount, type PanEvent, reduceMotion, Scroll, ShaderEffect, signal, Text, untracked, View, windowSize } from "nsh";
+import {
+  cleanup,
+  colorScheme,
+  createAnimatedValue,
+  Easing,
+  type GestureResponderEvent,
+  mount,
+  type PanEvent,
+  reduceMotion,
+  Scroll,
+  ShaderEffect,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from "nsh";
 import { Button, Checkbox } from "nsh/base";
 
 type Paper = {
@@ -34,8 +50,38 @@ const PAPERS: Paper[] = [
   { id: "card", name: "Library card form", note: "Moved away in 2018", size: "52 KB", from: "Public library", body: "Please fill in this form and hand it in at the desk with something that shows your address. Your card will be ready in a week. Books can be kept for four weeks.", rows: [["Name", "I. Varga"], ["Address", "Flat 14"], ["Card", "20 771"], ["Issued", "2 June 2014"]] },
 ];
 
-const LIGHT = { page: "#eceff2", card: "#ffffff", ink: "#20262d", soft: "#5f6872", line: "#e6e9ed", hover: "#f4f6f8", chosen: "#eaf0f6", quiet: "#eef1f4", strong: "#20262d", onStrong: "#ffffff", mark: "#2f5f8a", danger: "#a8362a", bar: "#30373f", lip: "#59636e" };
-const DARK: typeof LIGHT = { page: "#14171a", card: "#1e2226", ink: "#e9ecef", soft: "#9aa3ad", line: "#2d3238", hover: "#24292e", chosen: "#27313b", quiet: "#2b3137", strong: "#e9ecef", onStrong: "#1a1e22", mark: "#8fbce4", danger: "#c4493b", bar: "#050607", lip: "#48515a" };
+const LIGHT = {
+  page: "#eceff2",
+  card: "#ffffff",
+  ink: "#20262d",
+  soft: "#5f6872",
+  line: "#e6e9ed",
+  hover: "#f4f6f8",
+  chosen: "#eaf0f6",
+  quiet: "#eef1f4",
+  strong: "#20262d",
+  onStrong: "#ffffff",
+  mark: "#2f5f8a",
+  danger: "#a8362a",
+  bar: "#30373f",
+  lip: "#59636e",
+};
+const DARK: typeof LIGHT = {
+  page: "#14171a",
+  card: "#1e2226",
+  ink: "#e9ecef",
+  soft: "#9aa3ad",
+  line: "#2d3238",
+  hover: "#24292e",
+  chosen: "#27313b",
+  quiet: "#2b3137",
+  strong: "#e9ecef",
+  onStrong: "#1a1e22",
+  mark: "#8fbce4",
+  danger: "#c4493b",
+  bar: "#050607",
+  lip: "#48515a",
+};
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2f5f8a] dark:focus-visible:outline-[#8fbce4]";
 
 /** The page and what is under it, before scaling. */
@@ -143,9 +189,21 @@ fn shade(uv: vec2f) -> vec4f {
 function Page(props: { paper: Paper; k: number }) {
   const k = () => props.k;
   return (
-    <View style={{ position: "absolute", left: SIDE * k(), top: TOP * k(), width: W * k(), height: H * k(), padding: 28 * k(), backgroundColor: "#ffffff" }}>
+    <View
+      style={{
+        position: "absolute",
+        left: SIDE * k(),
+        top: TOP * k(),
+        width: W * k(),
+        height: H * k(),
+        padding: 28 * k(),
+        backgroundColor: "#ffffff",
+      }}
+    >
       <Text style={{ fontSize: 10.5 * k(), lineHeight: 15 * k(), color: "#5f6872" }}>{props.paper.from}</Text>
-      <Text style={{ marginTop: 14 * k(), fontSize: 18 * k(), lineHeight: 24 * k(), fontWeight: 600, color: "#20262d" }}>{props.paper.name}</Text>
+      <Text style={{ marginTop: 14 * k(), fontSize: 18 * k(), lineHeight: 24 * k(), fontWeight: 600, color: "#20262d" }}>
+        {props.paper.name}
+      </Text>
       <Text style={{ marginTop: 12 * k(), fontSize: 11.5 * k(), lineHeight: 18 * k(), color: "#2d343c" }}>{props.paper.body}</Text>
       <View style={{ marginTop: 14 * k() }}>
         {[0, 1, 2, 3].map((i) => (
@@ -160,7 +218,8 @@ function Page(props: { paper: Paper; k: number }) {
 }
 
 const files = (n: number) => (n === 1 ? "1 file" : `${n} files`);
-const rgb = (hex: string): [number, number, number] => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
+const rgb = (hex: string): [number, number, number] =>
+  [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
 
 /** The list, the page and the slot it goes through. */
 function Papers(props: { papers: Paper[] }) {
@@ -187,6 +246,7 @@ function Papers(props: { papers: Paper[] }) {
   /** Counts what happens to the page, so that what was waiting knows it is out of date. */
   let turn = 0;
   let clock: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(clock));
   let asked = 0;
   /** Of the shredded papers, the ones to tick again when they come back. */
   let wereTicked: string[] = [];
@@ -329,7 +389,10 @@ function Papers(props: { papers: Paper[] }) {
   const undoing = () => ticked().length === 0 && shredded() !== undefined;
 
   return (
-    <Scroll style={{ flex: 1, backgroundColor: c().page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 8, paddingBottom: 8 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: c().page }}
+      contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 8, paddingBottom: 8 }}
+    >
       <View
         onKeyDown={(e) => {
           if (e.key === "Escape" && stage() === "ask") stage.set("rest");
@@ -347,14 +410,41 @@ function Papers(props: { papers: Paper[] }) {
               /** How many papers are above it. */
               const place = () => papers.slice(0, papers.indexOf(p)).filter((other) => kept().includes(other.id)).length;
               return (
-                <View style={{ position: "absolute", left: 0, right: 0, top: 0, height: row(), translate: [0, row() * place()], opacity: here() ? 1 : 0, pointerEvents: here() ? "auto" : "none", transitionProperty: "opacity, translate", transitionDuration: reduceMotion() ? 0 : 220, transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)" }}>
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    height: row(),
+                    translate: [0, row() * place()],
+                    opacity: here() ? 1 : 0,
+                    pointerEvents: here() ? "auto" : "none",
+                    transitionProperty: "opacity, translate",
+                    transitionDuration: reduceMotion() ? 0 : 220,
+                    transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+                  }}
+                >
                   <If when={here()}>
                     <Button
                       accessibilityLabel={`Show ${p.name}`}
                       onPress={() => look(p.id)}
                       class={FOCUS}
                       hoverStyle={{ backgroundColor: shown() === p.id ? c().chosen : c().hover }}
-                      style={{ position: "absolute", left: 8, right: 8, top: 1, bottom: 1, borderRadius: 10, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 48, paddingRight: 12, backgroundColor: shown() === p.id ? c().chosen : "transparent" }}
+                      style={{
+                        position: "absolute",
+                        left: 8,
+                        right: 8,
+                        top: 1,
+                        bottom: 1,
+                        borderRadius: 10,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 12,
+                        paddingLeft: 48,
+                        paddingRight: 12,
+                        backgroundColor: shown() === p.id ? c().chosen : "transparent",
+                      }}
                     >
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Text style={{ fontSize: 14.5, lineHeight: 20, fontWeight: 500, color: c().ink, numberOfLines: 1 }}>{p.name}</Text>
@@ -370,22 +460,87 @@ function Papers(props: { papers: Paper[] }) {
                       hitSlop={12}
                       class={`rounded-md ${FOCUS}`}
                       style={{ position: "absolute", left: 22, top: row() / 2 - 10, width: 20, height: 20 }}
-                      indicatorStyle={{ width: 20, height: 20, borderRadius: 6, borderWidth: 1.5, alignItems: "center", justifyContent: "center", borderColor: on() ? c().mark : c().soft, backgroundColor: on() ? c().mark : "transparent", opacity: p.until ? 0.35 : 1 }}
-                      indicator={<View style={{ width: 10, height: 6, marginTop: -3, borderLeftWidth: 2, borderBottomWidth: 2, borderColor: c().card, rotate: "-45deg", opacity: on() ? 1 : 0 }} />}
+                      indicatorStyle={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 6,
+                        borderWidth: 1.5,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        borderColor: on() ? c().mark : c().soft,
+                        backgroundColor: on() ? c().mark : "transparent",
+                        opacity: p.until ? 0.35 : 1,
+                      }}
+                      indicator={
+                        <View
+                          style={{
+                            width: 10,
+                            height: 6,
+                            marginTop: -3,
+                            borderLeftWidth: 2,
+                            borderBottomWidth: 2,
+                            borderColor: c().card,
+                            rotate: "-45deg",
+                            opacity: on() ? 1 : 0,
+                          }}
+                        />
+                      }
                     />
                   </If>
                 </View>
               );
             })}
-            <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, alignItems: "center", justifyContent: "center", opacity: kept().length ? 0 : 1, pointerEvents: "none" }}>
+            <View
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                top: 0,
+                bottom: 0,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: kept().length ? 0 : 1,
+                pointerEvents: "none",
+              }}
+            >
               <Text style={{ fontSize: 14, lineHeight: 20, color: c().soft }}>Nothing left to shred</Text>
             </View>
           </View>
-          <View style={{ minHeight: wide() ? 72 : 64, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 20, paddingRight: 14, borderTopWidth: 1, borderTopColor: c().line }}>
-            <Text accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 19, color: refused() ? c().ink : c().soft, numberOfLines: 2 }}>{message()}</Text>
+          <View
+            style={{
+              minHeight: wide() ? 72 : 64,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              paddingLeft: 20,
+              paddingRight: 14,
+              borderTopWidth: 1,
+              borderTopColor: c().line,
+            }}
+          >
+            <Text
+              accessibilityLiveRegion="polite"
+              style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 19, color: refused() ? c().ink : c().soft, numberOfLines: 2 }}
+            >
+              {message()}
+            </Text>
             <If when={stage() === "ask" || (ticked().length > 0 && shredded() !== undefined)}>
-              <Button onPress={() => (stage() === "ask" ? stage.set("rest") : back())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 14, paddingRight: 14, borderRadius: 11, backgroundColor: c().quiet }}>
-                <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: c().ink }}>{stage() === "ask" ? "Keep" : "Put back"}</Text>
+              <Button
+                onPress={() => (stage() === "ask" ? stage.set("rest") : back())}
+                class={FOCUS}
+                activeStyle={{ scale: 0.97 }}
+                style={{
+                  height: 42,
+                  justifyContent: "center",
+                  paddingLeft: 14,
+                  paddingRight: 14,
+                  borderRadius: 11,
+                  backgroundColor: c().quiet,
+                }}
+              >
+                <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: c().ink }}>
+                  {stage() === "ask" ? "Keep" : "Put back"}
+                </Text>
               </Button>
             </If>
             <Button
@@ -393,9 +548,25 @@ function Papers(props: { papers: Paper[] }) {
               onPress={main}
               class={FOCUS}
               activeStyle={{ scale: 0.97 }}
-              style={{ height: 42, justifyContent: "center", paddingLeft: 18, paddingRight: 18, borderRadius: 11, backgroundColor: undoing() ? c().quiet : stage() === "ask" ? c().danger : ticked().length ? c().strong : c().quiet }}
+              style={{
+                height: 42,
+                justifyContent: "center",
+                paddingLeft: 18,
+                paddingRight: 18,
+                borderRadius: 11,
+                backgroundColor: undoing() ? c().quiet : stage() === "ask" ? c().danger : ticked().length ? c().strong : c().quiet,
+              }}
             >
-              <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: undoing() ? c().ink : stage() === "ask" ? "#ffffff" : ticked().length ? c().onStrong : c().soft }}>{undoing() ? "Put back" : "Shred"}</Text>
+              <Text
+                style={{
+                  fontSize: 14,
+                  lineHeight: 19,
+                  fontWeight: 600,
+                  color: undoing() ? c().ink : stage() === "ask" ? "#ffffff" : ticked().length ? c().onStrong : c().soft,
+                }}
+              >
+                {undoing() ? "Put back" : "Shred"}
+              </Text>
             </Button>
           </View>
         </View>
@@ -404,7 +575,16 @@ function Papers(props: { papers: Paper[] }) {
           <ShaderEffect
             source={STRIPS}
             paused
-            uniforms={{ k: k(), feed, limit: limit(), veil: shown() ? veil : 0, pile: together().length, night: colorScheme() === "dark" ? 1 : 0, bar: rgb(c().bar), lip: rgb(c().lip) }}
+            uniforms={{
+              k: k(),
+              feed,
+              limit: limit(),
+              veil: shown() ? veil : 0,
+              pile: together().length,
+              night: colorScheme() === "dark" ? 1 : 0,
+              bar: rgb(c().bar),
+              lip: rgb(c().lip),
+            }}
             accessibilityElementsHidden
             importantForAccessibility="no-hide-descendants"
             style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, pointerEvents: "none" }}
@@ -413,7 +593,9 @@ function Papers(props: { papers: Paper[] }) {
           </ShaderEffect>
           {/* What the hand holds: the part of the page above the slot. */}
           <If when={shown() !== undefined && stage() !== "through"}>
-            <View style={{ position: "absolute", left: 0, right: 0, top: 0, height: SLOT * k(), overflow: "hidden", pointerEvents: "box-none" }}>
+            <View
+              style={{ position: "absolute", left: 0, right: 0, top: 0, height: SLOT * k(), overflow: "hidden", pointerEvents: "box-none" }}
+            >
               <View
                 testID="page"
                 accessibilityLabel={shown() ? `${paper(shown()!).name}. ${paper(shown()!).body}` : ""}
@@ -422,7 +604,15 @@ function Papers(props: { papers: Paper[] }) {
                 onPanEnd={drop}
                 onTouchStart={press}
                 onTouchEnd={release}
-                style={{ position: "absolute", left: SIDE * k(), top: TOP * k(), width: W * k(), height: H * k(), cursor: "grab", translate: [0, feed] }}
+                style={{
+                  position: "absolute",
+                  left: SIDE * k(),
+                  top: TOP * k(),
+                  width: W * k(),
+                  height: H * k(),
+                  cursor: "grab",
+                  translate: [0, feed],
+                }}
               />
             </View>
           </If>

@@ -29,7 +29,15 @@ const SKY = {
 } as const;
 
 type Hour = { sky: keyof typeof SKY; temp: number; rain: number; wind: number; cloud: number; wet: number; dark: number };
-const hour = (sky: keyof typeof SKY, temp: number, rain: number, wind: number, cloud: number, wet = 0, dark = 0): Hour => ({ sky, temp, rain, wind, cloud, wet, dark });
+const hour = (sky: keyof typeof SKY, temp: number, rain: number, wind: number, cloud: number, wet = 0, dark = 0): Hour => ({
+  sky,
+  temp,
+  rain,
+  wind,
+  cloud,
+  wet,
+  dark,
+});
 
 // The forecast, from six in the morning to five the next: degrees Celsius, the
 // chance of rain in percent, wind in km/h, then what the window shows of it.
@@ -65,7 +73,12 @@ const START = 3;
 // How far beside the chart a finger still takes it.
 const GRIP = 12;
 
-const rgb = (hex: string): [number, number, number, number] => [parseInt(hex.slice(1, 3), 16) / 255, parseInt(hex.slice(3, 5), 16) / 255, parseInt(hex.slice(5, 7), 16) / 255, 1];
+const rgb = (hex: string): [number, number, number, number] => [
+  parseInt(hex.slice(1, 3), 16) / 255,
+  parseInt(hex.slice(3, 5), 16) / 255,
+  parseInt(hex.slice(5, 7), 16) / 255,
+  1,
+];
 const TABLES = {
   high: DAY.map((h) => rgb(SKY[h.sky][0])),
   middle: DAY.map((h) => rgb(SKY[h.sky][1])),
@@ -79,7 +92,18 @@ const clock = (index: number) => {
   const h = (index + 6) % 24;
   return `${h % 12 || 12} ${h < 12 ? "AM" : "PM"}`;
 };
-const sky = ({ rain, cloud, dark }: Hour) => (rain >= WET ? (rain > 90 ? "Heavy rain" : "Rain") : cloud > 0.6 ? "Cloudy" : cloud > 0.25 ? "Some cloud" : dark > 0.5 ? "Clear night" : "Clear");
+const sky = ({ rain, cloud, dark }: Hour) =>
+  rain >= WET
+    ? rain > 90
+      ? "Heavy rain"
+      : "Rain"
+    : cloud > 0.6
+      ? "Cloudy"
+      : cloud > 0.25
+        ? "Some cloud"
+        : dark > 0.5
+          ? "Clear night"
+          : "Clear";
 
 // What somebody about to go out asks: how long does this last?
 const next = (index: number) => {
@@ -344,17 +368,24 @@ fn shade(uv: vec2f) -> vec4f {
 
 const FOCUS = { outlineStyle: "solid", outlineWidth: 2, outlineColor: "#2f74c8", outlineOffset: 2 } as const;
 
-// Kept here: the page is laid out again with the window.
-const at = signal(START);
-const imperial = signal(false);
-
 function Chip(props: { label: string; text: string; theme: Theme; onPress: () => void }) {
   return (
     <Button
       accessibilityLabel={props.label}
       onPress={props.onPress}
       hitSlop={6}
-      style={{ height: 34, minWidth: 40, paddingLeft: 12, paddingRight: 12, borderRadius: 17, alignItems: "center", justifyContent: "center", backgroundColor: props.theme.soft, transitionProperty: "transform, colors", transitionDuration: 120 }}
+      style={{
+        height: 34,
+        minWidth: 40,
+        paddingLeft: 12,
+        paddingRight: 12,
+        borderRadius: 17,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.theme.soft,
+        transitionProperty: "transform, colors",
+        transitionDuration: 120,
+      }}
       hoverStyle={{ backgroundColor: props.theme.press }}
       activeStyle={{ scale: 0.97 }}
       focusVisibleStyle={FOCUS}
@@ -364,11 +395,19 @@ function Chip(props: { label: string; text: string; theme: Theme; onPress: () =>
   );
 }
 
-function Forecast(props: { width: number; height: number; theme: Theme }) {
+/** The hour one looks at, and the units. */
+function createView() {
+  return { at: signal(START), imperial: signal(false) };
+}
+
+function Forecast(props: { width: number; height: number; theme: Theme; view: ReturnType<typeof createView> }) {
   const { width: W, height: H, theme } = props;
+  const { at, imperial } = props.view;
   // Side by side where there is room, else the window over the panel.
   const wide = W >= 720;
-  const card = wide ? { width: Math.min(1120, W >= 900 ? W - 80 : W), height: Math.min(660, W >= 900 ? H - 80 : H) } : { width: W, height: H };
+  const card = wide
+    ? { width: Math.min(1120, W >= 900 ? W - 80 : W), height: Math.min(660, W >= 900 ? H - 80 : H) }
+    : { width: W, height: H };
   const panelWidth = wide ? Math.min(440, card.width * 0.48) : W;
   const panelHeight = wide ? card.height : Math.min(432, H * 0.66);
   const view = wide ? { width: card.width - panelWidth, height: card.height } : { width: W, height: H - panelHeight + 24 };
@@ -417,7 +456,16 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
 
   return (
     <View style={{ width: W, height: H, alignItems: "center", justifyContent: "center", backgroundColor: theme.page }}>
-      <View style={{ width: card.width, height: card.height, borderRadius: W >= 900 ? 28 : 0, overflow: "hidden", backgroundColor: theme.panel, ...(W >= 900 ? { boxShadow: "0 24px 60px rgba(20,28,40,0.14)" } : {}) }}>
+      <View
+        style={{
+          width: card.width,
+          height: card.height,
+          borderRadius: W >= 900 ? 28 : 0,
+          overflow: "hidden",
+          backgroundColor: theme.panel,
+          ...(W >= 900 ? { boxShadow: "0 24px 60px rgba(20,28,40,0.14)" } : {}),
+        }}
+      >
         <Shader
           source={WINDOW}
           uniforms={{ ...TABLES, hour: along }}
@@ -425,19 +473,52 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
           accessibilityElementsHidden
           style={{ position: "absolute", left: 0, top: 0, width: view.width, height: view.height, backgroundColor: SKY[DAY[START].sky][1] }}
         />
-        <View style={{ position: "absolute", right: 0, bottom: 0, width: panelWidth, height: panelHeight, paddingLeft: pad, paddingRight: pad, paddingTop: wide ? 30 : 22, paddingBottom: wide ? 30 : 24, justifyContent: "space-between", backgroundColor: theme.panel, borderTopLeftRadius: wide ? 0 : 24, borderTopRightRadius: wide ? 0 : 24 }}>
+        <View
+          style={{
+            position: "absolute",
+            right: 0,
+            bottom: 0,
+            width: panelWidth,
+            height: panelHeight,
+            paddingLeft: pad,
+            paddingRight: pad,
+            paddingTop: wide ? 30 : 22,
+            paddingBottom: wide ? 30 : 24,
+            justifyContent: "space-between",
+            backgroundColor: theme.panel,
+            borderTopLeftRadius: wide ? 0 : 24,
+            borderTopRightRadius: wide ? 0 : 24,
+          }}
+        >
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", height: 34 }}>
             <Text role="header" style={{ fontSize: 17, lineHeight: 22, fontWeight: "600", color: theme.ink }}>Lisbon</Text>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <If when={at() !== START}>
                 <Chip label="Back to now" text="Now" theme={theme} onPress={() => go(START)} />
               </If>
-              <Chip label={imperial() ? "Show degrees Celsius" : "Show degrees Fahrenheit"} text={imperial() ? "°C" : "°F"} theme={theme} onPress={() => imperial.set(!imperial())} />
+              <Chip
+                label={imperial() ? "Show degrees Celsius" : "Show degrees Fahrenheit"}
+                text={imperial() ? "°C" : "°F"}
+                theme={theme}
+                onPress={() => imperial.set(!imperial())}
+              />
             </View>
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 18 }}>
-            <Text style={{ width: roomy ? 142 : 118, fontSize: roomy ? 84 : 68, lineHeight: roomy ? 92 : 74, fontWeight: "300", letterSpacing: -2, color: theme.ink, fontVariant: ["tabular-nums"] }}>{degrees(now().temp)}</Text>
+            <Text
+              style={{
+                width: roomy ? 142 : 118,
+                fontSize: roomy ? 84 : 68,
+                lineHeight: roomy ? 92 : 74,
+                fontWeight: "300",
+                letterSpacing: -2,
+                color: theme.ink,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {degrees(now().temp)}
+            </Text>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={{ fontSize: 17, lineHeight: 23, fontWeight: "600", color: theme.ink }}>{sky(now())}</Text>
               <Text style={{ fontSize: 15, lineHeight: 21, color: theme.quiet }}>{next(at())}</Text>
@@ -448,12 +529,26 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
             testID="hours"
             role="adjustable"
             accessibilityLabel="Hour of the day"
-            accessibilityValue={{ min: 0, max: LAST, now: at(), text: `${clock(at())}, ${degrees(now().temp)}, ${sky(now())}. ${next(at())}` }}
+            accessibilityValue={{
+              min: 0,
+              max: LAST,
+              now: at(),
+              text: `${clock(at())}, ${degrees(now().temp)}, ${sky(now())}. ${next(at())}`,
+            }}
             accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
             onAccessibilityAction={({ actionName }) => go(aim + (actionName === "increment" ? 1 : -1))}
             focusable
             onKeyDown={({ key }) => {
-              const to = { ArrowRight: aim + 1, ArrowUp: aim + 1, ArrowLeft: aim - 1, ArrowDown: aim - 1, PageUp: aim + 6, PageDown: aim - 6, Home: 0, End: LAST }[key];
+              const to = {
+                ArrowRight: aim + 1,
+                ArrowUp: aim + 1,
+                ArrowLeft: aim - 1,
+                ArrowDown: aim - 1,
+                PageUp: aim + 6,
+                PageDown: aim - 6,
+                Home: 0,
+                End: LAST,
+              }[key];
               if (to !== undefined) go(to);
             }}
             pan={{ x }}
@@ -472,16 +567,81 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
             style={{ marginLeft: -GRIP, marginRight: -GRIP, borderRadius: 12, height: height + 30, cursor: "pointer" }}
             focusVisibleStyle={{ ...FOCUS, outlineOffset: 0 }}
           >
-            <Image accessibilityElementsHidden src={chart(width, height, foot, theme, y)} style={{ position: "absolute", left: GRIP - 6, top: 0, width: width + 12, height: height + 6, pointerEvents: "none" }} />
+            <Image
+              accessibilityElementsHidden
+              src={chart(width, height, foot, theme, y)}
+              style={{ position: "absolute", left: GRIP - 6, top: 0, width: width + 12, height: height + 6, pointerEvents: "none" }}
+            />
             <Each of={[0, 6, 12, 18, LAST]}>
               {(h) => (
-                <Text accessibilityElementsHidden style={{ position: "absolute", left: GRIP + h() * step - (h() === 0 ? 0 : h() === LAST ? 48 : 24), top: height + 9, width: 48, textAlign: h() === 0 ? "left" : h() === LAST ? "right" : "center", fontSize: 12, lineHeight: 16, color: theme.quiet, pointerEvents: "none" }}>{clock(h())}</Text>
+                <Text
+                  accessibilityElementsHidden
+                  style={{
+                    position: "absolute",
+                    left: GRIP + h() * step - (h() === 0 ? 0 : h() === LAST ? 48 : 24),
+                    top: height + 9,
+                    width: 48,
+                    textAlign: h() === 0 ? "left" : h() === LAST ? "right" : "center",
+                    fontSize: 12,
+                    lineHeight: 16,
+                    color: theme.quiet,
+                    pointerEvents: "none",
+                  }}
+                >
+                  {clock(h())}
+                </Text>
               )}
             </Each>
-            <View style={{ position: "absolute", left: GRIP - 0.75, top: 24, width: 1.5, height: height - 24, backgroundColor: theme.ink, opacity: 0.28, translate: [mark, 0], pointerEvents: "none" }} />
-            <View style={{ position: "absolute", left: GRIP - 8, top: -8, width: 16, height: 16, borderRadius: 8, borderWidth: 3, borderColor: theme.panel, backgroundColor: theme.ink, translate: [mark, dot], pointerEvents: "none" }} />
-            <View style={{ position: "absolute", left: GRIP, top: 0, width: 48, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: theme.ink, translate: [tag, 0], pointerEvents: "none" }}>
-              <Text accessibilityElementsHidden allowFontScaling={false} style={{ fontSize: 12, lineHeight: 16, fontWeight: "600", color: theme.panel }}>{clock(at())}</Text>
+            <View
+              style={{
+                position: "absolute",
+                left: GRIP - 0.75,
+                top: 24,
+                width: 1.5,
+                height: height - 24,
+                backgroundColor: theme.ink,
+                opacity: 0.28,
+                translate: [mark, 0],
+                pointerEvents: "none",
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: GRIP - 8,
+                top: -8,
+                width: 16,
+                height: 16,
+                borderRadius: 8,
+                borderWidth: 3,
+                borderColor: theme.panel,
+                backgroundColor: theme.ink,
+                translate: [mark, dot],
+                pointerEvents: "none",
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: GRIP,
+                top: 0,
+                width: 48,
+                height: 22,
+                borderRadius: 11,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: theme.ink,
+                translate: [tag, 0],
+                pointerEvents: "none",
+              }}
+            >
+              <Text
+                accessibilityElementsHidden
+                allowFontScaling={false}
+                style={{ fontSize: 12, lineHeight: 16, fontWeight: "600", color: theme.panel }}
+              >
+                {clock(at())}
+              </Text>
             </View>
           </View>
 
@@ -499,12 +659,16 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
 }
 
 function App() {
+  // Made here, not in `Forecast`, which is laid out anew with the window.
+  const view = createView();
   /** Below this the panel's figures would no longer fit: the page scrolls instead. */
   const tall = (size: { width: number; height: number }) => Math.max(size.height, size.width >= 720 ? 460 : 480);
   return (
     <Scroll style={{ flex: 1 }}>
       <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-        {(size) => <Forecast width={size().width} height={tall(size())} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+        {(size) => (
+          <Forecast view={view} width={size().width} height={tall(size())} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />
+        )}
       </Each>
     </Scroll>
   );

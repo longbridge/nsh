@@ -10,6 +10,8 @@
 
 import {
   announce,
+  Canvas,
+  type CanvasRenderingContext2D,
   cleanup,
   computed,
   type JSX,
@@ -26,7 +28,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Input } from "nsh/base";
-import { Icon, type IconName } from "./palette";
 
 const INK = "#1d2422";
 const MUTED = "#5d6865";
@@ -57,7 +58,10 @@ const CLAUSES: Clause[] = [
 ];
 
 /** Every paragraph in a row, with the clause it belongs to. */
-const PARAGRAPHS = CLAUSES.flatMap((clause, at) => [{ text: `${at + 1}. ${clause.title}`, clause: at, title: true }, ...clause.lines.map((text) => ({ text, clause: at, title: false }))]);
+const PARAGRAPHS = CLAUSES.flatMap((clause, at) => [
+  { text: `${at + 1}. ${clause.title}`, clause: at, title: true },
+  ...clause.lines.map((text) => ({ text, clause: at, title: false })),
+]);
 
 interface Match {
   paragraph: number;
@@ -96,7 +100,72 @@ type Mode = "tools" | "find" | "contents";
 const HEIGHT = 48;
 const TOOLS = 4 * 44 + 12;
 
-function BarButton(props: { icon: IconName; label: string; disabled?: boolean; onPress: () => void; ref?: (it: { focus(): void }) => void; children?: JSX.Element }) {
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  "arrow-up": (cx: CanvasRenderingContext2D) => {
+    line(cx, [10, 16, 10, 4]);
+    line(cx, [5, 9, 10, 4, 15, 9]);
+  },
+  "arrow-down": (cx: CanvasRenderingContext2D) => {
+    line(cx, [10, 4, 10, 16]);
+    line(cx, [5, 11, 10, 16, 15, 11]);
+  },
+  close: (cx: CanvasRenderingContext2D) => {
+    line(cx, [5.5, 5.5, 14.5, 14.5]);
+    line(cx, [14.5, 5.5, 5.5, 14.5]);
+  },
+  lists: (cx: CanvasRenderingContext2D) => {
+    for (const y of [5, 10, 15]) {
+      cx.beginPath();
+      cx.arc(4.5, y, 1.1, 0, Math.PI * 2);
+      cx.fill();
+      line(cx, [8, y, 17, y]);
+    }
+  },
+  minus: (cx: CanvasRenderingContext2D) => line(cx, [4, 10, 16, 10]),
+  plus: (cx: CanvasRenderingContext2D) => {
+    line(cx, [10, 4, 10, 16]);
+    line(cx, [4, 10, 16, 10]);
+  },
+  search: (cx: CanvasRenderingContext2D) => {
+    cx.beginPath();
+    cx.arc(8.5, 8.5, 5, 0, Math.PI * 2);
+    cx.stroke();
+    line(cx, [12.3, 12.3, 16.5, 16.5]);
+  },
+};
+type IconName = keyof typeof GLYPHS;
+function Icon(props: { name: IconName; size: number; tint: string }) {
+  return (
+    <Canvas
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.fillStyle = props.tint;
+        cx.lineWidth = 1.8;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
+
+function BarButton(props: {
+  icon: IconName;
+  label: string;
+  disabled?: boolean;
+  onPress: () => void;
+  ref?: (it: { focus(): void }) => void;
+  children?: JSX.Element;
+}) {
   return (
     <Button
       ref={(it) => props.ref?.(it)}
@@ -106,7 +175,7 @@ function BarButton(props: { icon: IconName; label: string; disabled?: boolean; o
       class={`items-center justify-center rounded-full hover:bg-white/12 active:bg-white/20 ${FOCUS}`}
       style={{ width: 44, height: 40, cursor: props.disabled ? "default" : "pointer" }}
     >
-      {props.children ?? <Icon name={props.icon} size={19} tint={props.disabled ? "#71847e" : ON_BAR} weight={1.8} />}
+      {props.children ?? <Icon name={props.icon} size={19} tint={props.disabled ? "#71847e" : ON_BAR} />}
     </Button>
   );
 }
@@ -169,12 +238,14 @@ function App() {
   const width = () => (mode() === "tools" ? TOOLS : mode() === "find" ? wide() : 248);
   const height = () => (mode() === "contents" ? CLAUSES.length * 40 + 16 : HEIGHT);
 
-  const show = (paragraph: number, vertical: "center" | "start", animated: boolean) => refs[paragraph]?.reveal({ vertical, animated: animated && !reduceMotion() });
+  const show = (paragraph: number, vertical: "center" | "start", animated: boolean) =>
+    refs[paragraph]?.reveal({ vertical, animated: animated && !reduceMotion() });
 
   /** By the keyboard the bar changes at once; by a press it is seen to change. */
   const change = (next: Mode, animated: boolean) => {
     if (mode() === next) return;
-    if (animated && !reduceMotion()) LayoutAnimation.configureNext({ duration: 170, update: { type: "bezier", bezier: [0.2, 0.7, 0.2, 1] } });
+    if (animated && !reduceMotion())
+      LayoutAnimation.configureNext({ duration: 170, update: { type: "bezier", bezier: [0.2, 0.7, 0.2, 1] } });
     clearTimeout(forget);
     kept.set(mode() === "find" && next === "tools" ? (current() ?? null) : null);
     if (kept()) forget = setTimeout(() => kept.set(null), 1600);
@@ -224,7 +295,12 @@ function App() {
       style={{ flex: 1, alignItems: "center", backgroundColor: "#ffffff" }}
     >
       <View style={{ flex: 1, width: room() }}>
-        <Scroll style={{ flex: 1 }} scrollbar={false} onScroll={(e) => (scrolled = e.offset.y)} contentStyle={{ paddingHorizontal: 24, paddingTop: 48, paddingBottom: 120 }}>
+        <Scroll
+          style={{ flex: 1 }}
+          scrollbar={false}
+          onScroll={(e) => (scrolled = e.offset.y)}
+          contentStyle={{ paddingHorizontal: 24, paddingTop: 48, paddingBottom: 120 }}
+        >
           <View onLayout={(e) => tall.set(e.bounds.size.height)}>
             <Text role="header" style={{ fontSize: 30, lineHeight: 38, fontWeight: "700", letterSpacing: -0.6, color: INK }}>{TITLE}</Text>
             <Text style={{ marginTop: 4, fontSize: 15, lineHeight: 22, color: MUTED }}>14 Tolk Lane, second floor. Signed 12 February</Text>
@@ -233,8 +309,16 @@ function App() {
                 const paragraph = PARAGRAPHS[i()];
                 const cut = computed(() => {
                   const last = kept();
-                  if (last) return last.paragraph === i() ? pieces(paragraph.text, [last], query().trim().length, last) : pieces(paragraph.text, [], 0, undefined);
-                  return pieces(paragraph.text, matches().filter((m) => m.paragraph === i()), query().trim().length, current());
+                  if (last)
+                    return last.paragraph === i()
+                      ? pieces(paragraph.text, [last], query().trim().length, last)
+                      : pieces(paragraph.text, [], 0, undefined);
+                  return pieces(
+                    paragraph.text,
+                    matches().filter((m) => m.paragraph === i()),
+                    query().trim().length,
+                    current(),
+                  );
                 });
                 return (
                   <View
@@ -248,11 +332,22 @@ function App() {
                   >
                     <Text
                       role={paragraph.title ? "header" : undefined}
-                      style={{ fontSize: body() + (paragraph.title ? 2 : 0), lineHeight: Math.round(body() * 1.55), fontWeight: paragraph.title ? "600" : "400", color: INK }}
+                      style={{
+                        fontSize: body() + (paragraph.title ? 2 : 0),
+                        lineHeight: Math.round(body() * 1.55),
+                        fontWeight: paragraph.title ? "600" : "400",
+                        color: INK,
+                      }}
                     >
                       <Each of={cut()}>
                         {(piece: () => { text: string; mark: string }) => (
-                          <Text style={{ backgroundColor: piece().mark === "current" ? CURRENT : piece().mark === "found" ? FOUND : "transparent" }}>{piece().text}</Text>
+                          <Text
+                            style={{
+                              backgroundColor: piece().mark === "current" ? CURRENT : piece().mark === "found" ? FOUND : "transparent",
+                            }}
+                          >
+                            {piece().text}
+                          </Text>
                         )}
                       </Each>
                     </Text>
@@ -320,7 +415,9 @@ function App() {
                 <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "600", color: size() === 0 ? "#71847e" : ON_BAR }}>A</Text>
               </BarButton>
               <BarButton icon="plus" label="Larger text" disabled={size() === SIZES.length - 1} onPress={() => size.set(size() + 1)}>
-                <Text style={{ fontSize: 20, lineHeight: 26, fontWeight: "600", color: size() === SIZES.length - 1 ? "#71847e" : ON_BAR }}>A</Text>
+                <Text style={{ fontSize: 20, lineHeight: 26, fontWeight: "600", color: size() === SIZES.length - 1 ? "#71847e" : ON_BAR }}>
+                  A
+                </Text>
               </BarButton>
               <BarButton ref={(it) => (findButton = it)} icon="search" label="Find" onPress={() => find(true)} />
             </View>
@@ -342,7 +439,15 @@ function App() {
                 accessibilityLabel="Find in the agreement"
                 style={{ flex: 1, height: 40, fontSize: 16, color: ON_BAR, placeholderColor: QUIET, caretColor: CURRENT }}
               />
-              <Text style={{ paddingHorizontal: 8, fontSize: 14, lineHeight: 20, fontVariant: ["tabular-nums"], color: none() ? "#ffb3a1" : QUIET }}>
+              <Text
+                style={{
+                  paddingHorizontal: 8,
+                  fontSize: 14,
+                  lineHeight: 20,
+                  fontVariant: ["tabular-nums"],
+                  color: none() ? "#ffb3a1" : QUIET,
+                }}
+              >
                 {none() ? "No match" : matches().length ? `${at() + 1} of ${matches().length}` : ""}
               </Text>
               <BarButton icon="arrow-up" label="Previous match" disabled={!matches().length} onPress={() => step(-1)} />
@@ -362,7 +467,9 @@ function App() {
                     class={`flex-row items-center rounded-2xl px-3 hover:bg-white/12 active:bg-white/20 ${FOCUS}`}
                     style={{ height: 40, gap: 10, cursor: "pointer" }}
                   >
-                    <Text style={{ width: 14, fontSize: 14, lineHeight: 20, fontVariant: ["tabular-nums"], color: QUIET }}>{String(it().i + 1)}</Text>
+                    <Text style={{ width: 14, fontSize: 14, lineHeight: 20, fontVariant: ["tabular-nums"], color: QUIET }}>
+                      {String(it().i + 1)}
+                    </Text>
                     <Text style={{ fontSize: 15, lineHeight: 21, color: ON_BAR }}>{it().clause.title}</Text>
                   </Button>
                 )}

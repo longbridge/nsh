@@ -10,9 +10,30 @@
 // about places: give it items, `renderItem` for a card and `renderPage` for
 // what lies under the picture once it is open. Fingers move animated values
 // that the views are bound to, so nothing runs in JS while a card moves.
-import { type AnimatedNode, announce, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type JSX, keymap, mount, reduceMotion, safeArea, Scroll, setColorScheme, signal, Text, untracked, View, type ViewRef } from "nsh";
+import {
+  type AnimatedNode,
+  announce,
+  Canvas,
+  type CanvasRenderingContext2D,
+  cleanup,
+  computed,
+  createAnimatedValue,
+  Easing,
+  effect,
+  type JSX,
+  keymap,
+  mount,
+  reduceMotion,
+  safeArea,
+  Scroll,
+  setColorScheme,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+} from "nsh";
 import { Button } from "nsh/base";
-import { Icon } from "./palette";
 
 // ---- The deck ----------------------------------------------------------------
 
@@ -386,8 +407,12 @@ function CardDeck<T>(props: DeckProps<T>) {
     return all.map(({ way, past, gone }, i) => {
       const c = cards[i];
       // A drag begins after a few points and then counts them too, so the nudge gives way to it.
-      const nudged = (value: AnimatedNode, by: AnimatedNode) => value.add(by.mul(value.interpolate({ inputRange: [-SLACK, 0, SLACK], outputRange: [0, 1, 0] })));
-      const x = nudged(way.interpolate({ inputRange: [-2 * far, -far, 0], outputRange: [0, -far, 0], extrapolateRight: "extend" }), c.nudgeX);
+      const nudged = (value: AnimatedNode, by: AnimatedNode) =>
+        value.add(by.mul(value.interpolate({ inputRange: [-SLACK, 0, SLACK], outputRange: [0, 1, 0] })));
+      const x = nudged(
+        way.interpolate({ inputRange: [-2 * far, -far, 0], outputRange: [0, -far, 0], extrapolateRight: "extend" }),
+        c.nudgeX,
+      );
       const turn = x.mul(c.lean);
       const sine = turn.interpolate({ inputRange: DEGREES, outputRange: SINE });
       const less = turn.interpolate({ inputRange: DEGREES, outputRange: COSINE });
@@ -421,7 +446,9 @@ function CardDeck<T>(props: DeckProps<T>) {
 
   const LONG = 620;
   const shut = computed(() => {
-    const away = open.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }).add(pull.y.interpolate({ inputRange: [0, LONG], outputRange: [0, 1] }));
+    const away = open
+      .interpolate({ inputRange: [0, 1], outputRange: [1, 0] })
+      .add(pull.y.interpolate({ inputRange: [0, LONG], outputRange: [0, 1] }));
     return away.interpolate({ inputRange: [0, 1], outputRange: [0, 1] });
   });
   const opening = computed(() => shut().interpolate({ inputRange: [0, 1], outputRange: [1, 0] }));
@@ -488,7 +515,17 @@ function CardDeck<T>(props: DeckProps<T>) {
   const closed = createAnimatedValue(0);
 
   return (
-    <View style={{ pointerEvents: "box-none", position: "absolute", left: 0, top: 0, width: props.stage.width, height: props.stage.height, opacity: parts.shown }}>
+    <View
+      style={{
+        pointerEvents: "box-none",
+        position: "absolute",
+        left: 0,
+        top: 0,
+        width: props.stage.width,
+        height: props.stage.height,
+        opacity: parts.shown,
+      }}
+    >
       <Each of={props.items}>
         {(item, index) => {
           const i = untracked(index);
@@ -509,7 +546,14 @@ function CardDeck<T>(props: DeckProps<T>) {
                 opacity: parts.opened() === i ? 0 : 1,
                 transform: [
                   { translateX: nodes()[i].x },
-                  { translateY: nodes()[i].y.add(nodes()[i].depth.interpolate({ inputRange: DEPTHS, outputRange: DEPTHS.map((d) => -((1 - SMALLER[d]) * card().height) / 2 - PEEK[d]) })) },
+                  {
+                    translateY: nodes()[i].y.add(
+                      nodes()[i].depth.interpolate({
+                        inputRange: DEPTHS,
+                        outputRange: DEPTHS.map((d) => -((1 - SMALLER[d]) * card().height) / 2 - PEEK[d]),
+                      }),
+                    ),
+                  },
                   { rotate: nodes()[i].turn },
                   { scale: nodes()[i].depth.interpolate({ inputRange: DEPTHS, outputRange: SMALLER.map((s) => s * small()) }) },
                 ],
@@ -537,21 +581,53 @@ function CardDeck<T>(props: DeckProps<T>) {
                   nudge(i, 0, 0);
                   parts.hold(i);
                 }}
-                onPanEnd={(e) => parts.release(i, { x: e.value?.x ?? 0, y: e.value?.y ?? 0 }, e.cancelled ? { x: 0, y: 0 } : e.velocity, card().width)}
+                onPanEnd={(e) =>
+                  parts.release(i, { x: e.value?.x ?? 0, y: e.value?.y ?? 0 }, e.cancelled ? { x: 0, y: 0 } : e.velocity, card().width)
+                }
                 ref={(view: ViewRef) => (tops[i] = view)}
                 onPress={(e) => {
                   if (!first()) return;
                   typed = e.clickCount === 0;
                   parts.show();
                 }}
-                style={{ flex: 1, borderRadius: radius(), borderCurve: "continuous", boxShadow: "0 18px 44px rgba(0,0,0,0.34), 0 2px 6px rgba(0,0,0,0.22)", cursor: "grab" }}
+                style={{
+                  flex: 1,
+                  borderRadius: radius(),
+                  borderCurve: "continuous",
+                  boxShadow: "0 18px 44px rgba(0,0,0,0.34), 0 2px 6px rgba(0,0,0,0.22)",
+                  cursor: "grab",
+                }}
               >
                 <View style={{ pointerEvents: "none", flex: 1, borderRadius: radius(), borderCurve: "continuous", overflow: "hidden" }}>
                   {props.renderItem(item(), faceOf(closed))}
-                  <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, backgroundColor: "#0b0d12", opacity: nodes()[i].depth.interpolate({ inputRange: DEPTHS, outputRange: DIMMED }) }} />
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: 0,
+                      top: 0,
+                      right: 0,
+                      bottom: 0,
+                      backgroundColor: "#0b0d12",
+                      opacity: nodes()[i].depth.interpolate({ inputRange: DEPTHS, outputRange: DIMMED }),
+                    }}
+                  />
                 </View>
                 {/* Its own view: an outline is moved under the picture where the card, before its scale, fills the screen. */}
-                <View class="hidden group-focus-visible:flex" style={{ pointerEvents: "none", position: "absolute", left: -5, top: -5, right: -5, bottom: -5, borderRadius: radius() + 5, borderCurve: "continuous", borderWidth: 2.5, borderColor: FOCUS.outlineColor }} />
+                <View
+                  class="hidden group-focus-visible:flex"
+                  style={{
+                    pointerEvents: "none",
+                    position: "absolute",
+                    left: -5,
+                    top: -5,
+                    right: -5,
+                    bottom: -5,
+                    borderRadius: radius() + 5,
+                    borderCurve: "continuous",
+                    borderWidth: 2.5,
+                    borderColor: FOCUS.outlineColor,
+                  }}
+                />
               </View>
             </View>
           );
@@ -562,7 +638,16 @@ function CardDeck<T>(props: DeckProps<T>) {
           <View
             focusable={false}
             onPress={() => props.deck.close()}
-            style={{ pointerEvents: props.deck.paged() ? "auto" : "none", position: "absolute", left: 0, top: 0, right: 0, bottom: 0, backgroundColor: "#0b0d12", opacity: opening().mul(0.72) }}
+            style={{
+              pointerEvents: props.deck.paged() ? "auto" : "none",
+              position: "absolute",
+              left: 0,
+              top: 0,
+              right: 0,
+              bottom: 0,
+              backgroundColor: "#0b0d12",
+              opacity: opening().mul(0.72),
+            }}
           />
           <View
             style={{
@@ -575,10 +660,43 @@ function CardDeck<T>(props: DeckProps<T>) {
             }}
           >
             {/* Two views that move against each other cut the page to the card's height. */}
-            <View style={{ pointerEvents: "box-none", flex: 1, overflow: "hidden", ...corners(), transform: [{ translateY: shut().mul(-cut()) }] }}>
-              <View style={{ ...page(), overflow: "hidden", ...corners(), backgroundColor: "#12151c", transform: [{ translateY: shut().mul(cut()) }] }}>
-                <View style={{ pointerEvents: "box-none", position: "absolute", right: 16, top: 16, marginTop: "env(safe-area-inset-top)", zIndex: 1, opacity: opening().interpolate({ inputRange: [0.6, 1], outputRange: [0, 1] }) }}>
-                  <Button ref={(view: ViewRef) => (shutter = view)} accessibilityLabel="Close" onPress={() => props.deck.close()} activeStyle={{ scale: 0.94 }} focusVisibleStyle={{ boxShadow: `0 0 0 2px #10181d, 0 0 0 4px ${FOCUS.outlineColor}, 0 0 0 6px #10181d` }} style={{ borderRadius: 22 }}>
+            <View
+              style={{
+                pointerEvents: "box-none",
+                flex: 1,
+                overflow: "hidden",
+                ...corners(),
+                transform: [{ translateY: shut().mul(-cut()) }],
+              }}
+            >
+              <View
+                style={{
+                  ...page(),
+                  overflow: "hidden",
+                  ...corners(),
+                  backgroundColor: "#12151c",
+                  transform: [{ translateY: shut().mul(cut()) }],
+                }}
+              >
+                <View
+                  style={{
+                    pointerEvents: "box-none",
+                    position: "absolute",
+                    right: 16,
+                    top: 16,
+                    marginTop: "env(safe-area-inset-top)",
+                    zIndex: 1,
+                    opacity: opening().interpolate({ inputRange: [0.6, 1], outputRange: [0, 1] }),
+                  }}
+                >
+                  <Button
+                    ref={(view: ViewRef) => (shutter = view)}
+                    accessibilityLabel="Close"
+                    onPress={() => props.deck.close()}
+                    activeStyle={{ scale: 0.94 }}
+                    focusVisibleStyle={{ boxShadow: `0 0 0 2px #10181d, 0 0 0 4px ${FOCUS.outlineColor}, 0 0 0 6px #10181d` }}
+                    style={{ borderRadius: 22 }}
+                  >
                     {props.renderClose()}
                   </Button>
                 </View>
@@ -597,7 +715,17 @@ function CardDeck<T>(props: DeckProps<T>) {
                 >
                   <View style={{ pointerEvents: "none", flex: 1 }}>{props.renderItem(props.items[parts.opened()], faceOf(opening()))}</View>
                 </View>
-                <View style={{ position: "absolute", left: 0, right: 0, top: picture(), height: page().height - picture(), backgroundColor: "#12151c", transform: [{ translateY: shut().mul(face().height - picture()) }] }}>
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    right: 0,
+                    top: picture(),
+                    height: page().height - picture(),
+                    backgroundColor: "#12151c",
+                    transform: [{ translateY: shut().mul(face().height - picture()) }],
+                  }}
+                >
                   {props.renderPage(props.items[parts.opened()])}
                 </View>
               </View>
@@ -687,9 +815,18 @@ const PLACES: Place[] = [
       hills(cx, w, h, "#2b6c78", [[-0.1, 0.60], [0.25, 0.575], [0.65, 0.63], [1.1, 0.585]]);
       hills(cx, w, h, "#123b45", [[-0.1, 0.70], [0.30, 0.735], [0.75, 0.69], [1.1, 0.73]]);
     },
-    about: "The train stops above the water and the path starts at the platform. Walk the cliffs on Saturday while the light is low, and leave Sunday for the beach: at low tide it is four kilometres of flat sand with nobody on it.",
-    facts: [["Best", "May to September"], ["Stay", "Rooms by the harbour"], ["Pack", "A wind jacket"]],
-    days: [["Saturday", "Cliff path to the lighthouse, 9 km"], ["Evening", "Mussels at the harbour wall"], ["Sunday", "The beach at low tide, 10:40"]],
+    about:
+      "The train stops above the water and the path starts at the platform. Walk the cliffs on Saturday while the light is low, and leave Sunday for the beach: at low tide it is four kilometres of flat sand with nobody on it.",
+    facts: [
+      ["Best", "May to September"],
+      ["Stay", "Rooms by the harbour"],
+      ["Pack", "A wind jacket"],
+    ],
+    days: [
+      ["Saturday", "Cliff path to the lighthouse, 9 km"],
+      ["Evening", "Mussels at the harbour wall"],
+      ["Sunday", "The beach at low tide, 10:40"],
+    ],
   },
   {
     name: "Fernhollow",
@@ -703,7 +840,16 @@ const PLACES: Place[] = [
       hills(cx, w, h, "#a9c2a6", [[-0.1, 0.40], [0.22, 0.27], [0.58, 0.38], [1.1, 0.24]]);
       hills(cx, w, h, "#6d9579", [[-0.1, 0.46], [0.35, 0.50], [0.75, 0.40], [1.1, 0.45]]);
       const pine = (x: number, foot: number, tall: number, color: string) => {
-        for (const [at, wide] of [[0, 0.16], [0.26, 0.24], [0.52, 0.32]]) shape(cx, w, h, color, [[x, foot - tall + tall * at], [x + tall * wide * 1.35, foot - tall * (0.52 - at)], [x - tall * wide * 1.35, foot - tall * (0.52 - at)]]);
+        for (const [at, wide] of [
+          [0, 0.16],
+          [0.26, 0.24],
+          [0.52, 0.32],
+        ])
+          shape(cx, w, h, color, [
+            [x, foot - tall + tall * at],
+            [x + tall * wide * 1.35, foot - tall * (0.52 - at)],
+            [x - tall * wide * 1.35, foot - tall * (0.52 - at)],
+          ]);
       };
       pine(0.12, 0.66, 0.34, "#2f5c49");
       pine(0.90, 0.68, 0.40, "#2f5c49");
@@ -713,9 +859,18 @@ const PLACES: Place[] = [
       shape(cx, w, h, "#ffd98f", [[0.55, 0.565], [0.615, 0.565], [0.615, 0.61], [0.55, 0.61]]);
       hills(cx, w, h, "#1b3a30", [[-0.1, 0.70], [0.40, 0.645], [0.80, 0.665], [1.1, 0.63]]);
     },
-    about: "The road ends at the gate and the last part is on foot. There is a stove, a kettle and a shelf of books that other people left behind. No signal, which is the point: tell someone where you are before you go in.",
-    facts: [["Best", "All year"], ["Stay", "The cabin, sleeps two"], ["Pack", "Food for two days"]],
-    days: [["Saturday", "Light the stove, then the ridge walk"], ["Evening", "Soup, and the book you never finish"], ["Sunday", "Swim in the pool under the bridge"]],
+    about:
+      "The road ends at the gate and the last part is on foot. There is a stove, a kettle and a shelf of books that other people left behind. No signal, which is the point: tell someone where you are before you go in.",
+    facts: [
+      ["Best", "All year"],
+      ["Stay", "The cabin, sleeps two"],
+      ["Pack", "Food for two days"],
+    ],
+    days: [
+      ["Saturday", "Light the stove, then the ridge walk"],
+      ["Evening", "Soup, and the book you never finish"],
+      ["Sunday", "Swim in the pool under the bridge"],
+    ],
   },
   {
     name: "Castelbrun",
@@ -741,9 +896,18 @@ const PLACES: Place[] = [
       house(0.62, 0.605, 0.32, "#e6b48c", "#a9452f");
       hills(cx, w, h, "#4a1f22", [[-0.1, 0.665], [0.35, 0.70], [0.70, 0.66], [1.1, 0.69]]);
     },
-    about: "The old town sits on a hill and is closed to cars, so the loudest thing on Sunday is the bell. Every street climbs to the same square. Book lunch, not dinner: the kitchens open at noon and nobody hurries you out.",
-    facts: [["Best", "April, October"], ["Stay", "Above the bakery"], ["Pack", "Shoes for cobbles"]],
-    days: [["Saturday", "Market in the lower town until one"], ["Evening", "The tower, for the last light"], ["Sunday", "Lunch at the long table, 12:30"]],
+    about:
+      "The old town sits on a hill and is closed to cars, so the loudest thing on Sunday is the bell. Every street climbs to the same square. Book lunch, not dinner: the kitchens open at noon and nobody hurries you out.",
+    facts: [
+      ["Best", "April, October"],
+      ["Stay", "Above the bakery"],
+      ["Pack", "Shoes for cobbles"],
+    ],
+    days: [
+      ["Saturday", "Market in the lower town until one"],
+      ["Evening", "The tower, for the last light"],
+      ["Sunday", "Lunch at the long table, 12:30"],
+    ],
   },
   {
     name: "Lake Orvel",
@@ -763,9 +927,18 @@ const PLACES: Place[] = [
       hills(cx, w, h, "#2b4f76", [[-0.1, 0.625], [0.35, 0.605], [0.72, 0.64], [1.1, 0.61]]);
       hills(cx, w, h, "#17324f", [[-0.1, 0.71], [0.30, 0.685], [0.70, 0.725], [1.1, 0.69]]);
     },
-    about: "The lake is eighteen degrees in August and you will go in anyway. A small boat crosses four times a day to the side without a road, where the path climbs through larches to a hut that sells cake until it is gone.",
-    facts: [["Best", "June to September"], ["Stay", "Guesthouse on the shore"], ["Pack", "Swimwear and a jumper"]],
-    days: [["Saturday", "First boat over, 8:15, then the hut"], ["Evening", "Swim from the wooden jetty"], ["Sunday", "Row to the island and back"]],
+    about:
+      "The lake is eighteen degrees in August and you will go in anyway. A small boat crosses four times a day to the side without a road, where the path climbs through larches to a hut that sells cake until it is gone.",
+    facts: [
+      ["Best", "June to September"],
+      ["Stay", "Guesthouse on the shore"],
+      ["Pack", "Swimwear and a jumper"],
+    ],
+    days: [
+      ["Saturday", "First boat over, 8:15, then the hut"],
+      ["Evening", "Swim from the wooden jetty"],
+      ["Sunday", "Row to the island and back"],
+    ],
   },
   {
     name: "Tamrit Dunes",
@@ -782,9 +955,18 @@ const PLACES: Place[] = [
       hills(cx, w, h, "#a9552f", [[-0.1, 0.50], [0.16, 0.52], [0.55, 0.635], [1.1, 0.60]]);
       hills(cx, w, h, "#5c2a1e", [[-0.1, 0.72], [0.35, 0.70], [0.78, 0.645], [1.1, 0.68]]);
     },
-    about: "You land in the afternoon and are on the sand before sunset. The camp is eight tents and one long table. Get up once in the night, walk to the top of the first dune and look up; everyone says so, and everyone is right.",
-    facts: [["Best", "October to March"], ["Stay", "Camp of eight tents"], ["Pack", "Something warm for the night"]],
-    days: [["Saturday", "Over the high dune at sunset"], ["Evening", "Bread baked in the sand"], ["Sunday", "Tea at the well, then the flight"]],
+    about:
+      "You land in the afternoon and are on the sand before sunset. The camp is eight tents and one long table. Get up once in the night, walk to the top of the first dune and look up; everyone says so, and everyone is right.",
+    facts: [
+      ["Best", "October to March"],
+      ["Stay", "Camp of eight tents"],
+      ["Pack", "Something warm for the night"],
+    ],
+    days: [
+      ["Saturday", "Over the high dune at sunset"],
+      ["Evening", "Bread baked in the sand"],
+      ["Sunday", "Tea at the well, then the flight"],
+    ],
   },
   {
     name: "Sanna Isle",
@@ -804,9 +986,18 @@ const PLACES: Place[] = [
       hills(cx, w, h, "#655fa3", [[-0.1, 0.60], [0.32, 0.575], [0.70, 0.615], [1.1, 0.58]]);
       hills(cx, w, h, "#2b2850", [[-0.1, 0.70], [0.32, 0.725], [0.72, 0.68], [1.1, 0.72]]);
     },
-    about: "Forty people live here all year, and on Friday evening you count as one of them. There is one shop, one road and a bicycle for every guest. When the ferry has gone the harbour is so still that you hear the cows on the hill.",
-    facts: [["Best", "May to August"], ["Stay", "The old post office"], ["Pack", "Cash, the shop takes no cards"]],
-    days: [["Saturday", "Round the island by bicycle, 14 km"], ["Evening", "Supper in the hall, ask at the shop"], ["Sunday", "The noon ferry home"]],
+    about:
+      "Forty people live here all year, and on Friday evening you count as one of them. There is one shop, one road and a bicycle for every guest. When the ferry has gone the harbour is so still that you hear the cows on the hill.",
+    facts: [
+      ["Best", "May to August"],
+      ["Stay", "The old post office"],
+      ["Pack", "Cash, the shop takes no cards"],
+    ],
+    days: [
+      ["Saturday", "Round the island by bicycle, 14 km"],
+      ["Evening", "Supper in the hall, ask at the shop"],
+      ["Sunday", "The noon ferry home"],
+    ],
   },
 ];
 
@@ -853,12 +1044,28 @@ function PlaceCard(props: { place: Place; saved: boolean; face: Face }) {
     return clamp(foot * height - (height - shorter - WORDS), 0, Math.min(top * height - 14, shorter));
   };
   return (
-    <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ width: props.face.width, height: props.face.height, backgroundColor: place.deep }}>
+    <View
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={{ width: props.face.width, height: props.face.height, backgroundColor: place.deep }}
+    >
       <View style={{ position: "absolute", left: 0, top: 0, transform: lifted(drawing()) }}>
-        <Canvas draw={(cx, { width, height }) => place.draw(cx, width, height)} style={{ width: props.face.width, height: props.face.height }} />
+        <Canvas
+          draw={(cx, { width, height }) => place.draw(cx, width, height)}
+          style={{ width: props.face.width, height: props.face.height }}
+        />
       </View>
       <View style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: 300, transform: lifted(props.face.shorter) }}>
-        <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, backgroundImage: `linear-gradient(to bottom, ${place.deep}00 32%, ${place.deep}26 38%, ${place.deep}80 44%, ${place.deep}d9 50%, ${place.deep}f2 57%, ${place.deep} 67%)` }} />
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            backgroundImage: `linear-gradient(to bottom, ${place.deep}00 32%, ${place.deep}26 38%, ${place.deep}80 44%, ${place.deep}d9 50%, ${place.deep}f2 57%, ${place.deep} 67%)`,
+          }}
+        />
         <View style={{ position: "absolute", left: 28, right: 28, bottom: 26, gap: 6 }}>
           <Text style={{ fontSize: 17, lineHeight: 22, fontWeight: "500", color: "#ffffffd9" }}>{place.travel}</Text>
           <Text style={{ fontSize: 36, lineHeight: 42, fontWeight: "700", letterSpacing: -0.6, color: "#ffffff" }}>{place.name}</Text>
@@ -866,7 +1073,20 @@ function PlaceCard(props: { place: Place; saved: boolean; face: Face }) {
         </View>
       </View>
       {props.saved && (
-        <View style={{ position: "absolute", right: 22, top: 22, width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: place.deep, opacity: props.face.open.interpolate({ inputRange: [0, 0.4], outputRange: [1, 0] }) }}>
+        <View
+          style={{
+            position: "absolute",
+            right: 22,
+            top: 22,
+            width: 44,
+            height: 44,
+            borderRadius: 22,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: place.deep,
+            opacity: props.face.open.interpolate({ inputRange: [0, 0.4], outputRange: [1, 0] }),
+          }}
+        >
           <Heart full size={22} tint={HEART} />
         </View>
       )}
@@ -877,6 +1097,38 @@ function PlaceCard(props: { place: Place; saved: boolean; face: Face }) {
 const press = { activeStyle: { scale: 0.97 } };
 const quick = { transitionProperty: "background-color, scale", transitionDuration: 120 } as const;
 
+/** A line through points, in a box of 20. */
+const line = (cx: CanvasRenderingContext2D, points: number[]) => {
+  cx.beginPath();
+  cx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) cx.lineTo(points[i], points[i + 1]);
+  cx.stroke();
+};
+const GLYPHS = {
+  back: (cx: CanvasRenderingContext2D) => line(cx, [12.5, 5, 7.5, 10, 12.5, 15]),
+  chevron: (cx: CanvasRenderingContext2D) => line(cx, [7.5, 5, 12.5, 10, 7.5, 15]),
+  close: (cx: CanvasRenderingContext2D) => {
+    line(cx, [5.5, 5.5, 14.5, 14.5]);
+    line(cx, [14.5, 5.5, 5.5, 14.5]);
+  },
+};
+function Icon(props: { name: keyof typeof GLYPHS; size: number; tint: string; weight: number }) {
+  return (
+    <Canvas
+      class={props.name === "close" ? undefined : "rtl:-scale-x-100"}
+      style={{ pointerEvents: "none", width: props.size, height: props.size }}
+      draw={(cx, { width }) => {
+        cx.scale(width / 20, width / 20);
+        cx.strokeStyle = props.tint;
+        cx.lineWidth = props.weight;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        GLYPHS[props.name](cx);
+      }}
+    />
+  );
+}
+
 function Round(props: { off: boolean; label: string; icon: "back" | "chevron" | "close"; onPress: () => void }) {
   return (
     <Button
@@ -886,7 +1138,15 @@ function Round(props: { off: boolean; label: string; icon: "back" | "chevron" | 
       {...press}
       hoverStyle={{ backgroundColor: "#2a2f3a" }}
       focusVisibleStyle={FOCUS}
-      style={{ width: 52, height: 52, borderRadius: 26, alignItems: "center", justifyContent: "center", backgroundColor: "#20242d", ...quick }}
+      style={{
+        width: 52,
+        height: 52,
+        borderRadius: 26,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: "#20242d",
+        ...quick,
+      }}
     >
       <Icon name={props.icon} size={20} weight={1.8} tint={INK} />
     </Button>
@@ -903,7 +1163,18 @@ function SaveButton(props: { ref?: (view: ViewRef) => void; off?: boolean; on: b
       {...press}
       hoverStyle={{ backgroundColor: props.on ? "#2a2f3a" : "#ffffff" }}
       focusVisibleStyle={FOCUS}
-      style={{ height: 52, minWidth: 148, borderRadius: 26, paddingHorizontal: 24, flexDirection: "row", gap: 9, alignItems: "center", justifyContent: "center", backgroundColor: props.on ? "#20242d" : "#eceef2", ...quick }}
+      style={{
+        height: 52,
+        minWidth: 148,
+        borderRadius: 26,
+        paddingHorizontal: 24,
+        flexDirection: "row",
+        gap: 9,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.on ? "#20242d" : "#eceef2",
+        ...quick,
+      }}
     >
       <Heart full={props.on} size={20} tint={props.on ? HEART : "#14171d"} />
       <Text style={{ fontSize: 17, fontWeight: "600", color: props.on ? INK : "#14171d" }}>{props.on ? "Saved" : "Save"}</Text>
@@ -948,7 +1219,8 @@ function Screen(props: { stage: Box }) {
   const saved = signal<number[]>([]);
   /** The last change to what is saved, until it is too late to undo. */
   const notice = signal<{ text: string; before: number[] } | undefined>(undefined);
-  let told = 0;
+  let hiding: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(hiding));
   let undoing = false;
   let save: ViewRef | undefined;
 
@@ -959,14 +1231,13 @@ function Screen(props: { stage: Box }) {
     const before = saved();
     saved.set(isSaved(i) ? before.filter((n) => n !== i) : [...before, i]);
     notice.set({ text: isSaved(i) ? `${PLACES[i].name} saved` : `${PLACES[i].name} removed`, before });
-    const mine = ++told;
     const over = () => {
-      if (mine !== told) return;
       // Not while the keyboard is on Undo.
-      if (undoing) setTimeout(over, 2000);
+      if (undoing) hiding = setTimeout(over, 2000);
       else notice.set(undefined);
     };
-    setTimeout(over, 5000);
+    clearTimeout(hiding);
+    hiding = setTimeout(over, 5000);
   };
   const undo = () => {
     const last = notice();
@@ -982,22 +1253,70 @@ function Screen(props: { stage: Box }) {
   keymap.bind("escape", () => deck.close());
 
   return (
-    <View style={{ flex: 1, backgroundColor: place().night, transitionProperty: "background-color", transitionDuration: reduceMotion() ? 0 : 400 }}>
-      <View style={{ position: "absolute", left: 28, right: 28, top: 28 + safeArea().top, flexDirection: "row", alignItems: "center", maxWidth: 1100, marginHorizontal: "auto", opacity: deck.around }}>
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: place().night,
+        transitionProperty: "background-color",
+        transitionDuration: reduceMotion() ? 0 : 400,
+      }}
+    >
+      <View
+        style={{
+          position: "absolute",
+          left: 28,
+          right: 28,
+          top: 28 + safeArea().top,
+          flexDirection: "row",
+          alignItems: "center",
+          maxWidth: 1100,
+          marginHorizontal: "auto",
+          opacity: deck.around,
+        }}
+      >
         <View style={{ flex: 1, gap: 2 }}>
-          <Text role="header" accessibilityLevel={1} style={{ fontSize: 26, lineHeight: 32, fontWeight: "700", letterSpacing: -0.4, color: INK }}>
+          <Text
+            role="header"
+            accessibilityLevel={1}
+            style={{ fontSize: 26, lineHeight: 32, fontWeight: "700", letterSpacing: -0.4, color: INK }}
+          >
             A weekend away
           </Text>
           <Text style={{ fontSize: 15, lineHeight: 20, color: QUIET }}>Six places, four hours at most</Text>
         </View>
         <View role="text" accessibilityLabel={`${saved().length} saved`} style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
           <Heart full={saved().length > 0} size={20} tint={saved().length > 0 ? HEART : QUIET} />
-          <Text style={{ fontSize: 17, fontWeight: "600", fontVariant: ["tabular-nums"], color: saved().length > 0 ? INK : QUIET }}>{saved().length}</Text>
+          <Text style={{ fontSize: 17, fontWeight: "600", fontVariant: ["tabular-nums"], color: saved().length > 0 ? INK : QUIET }}>
+            {saved().length}
+          </Text>
         </View>
       </View>
 
-      <View accessibilityElementsHidden={deck.paged()} importantForAccessibility={deck.paged() ? "no-hide-descendants" : "auto"} style={{ position: "absolute", left: 0, right: 0, bottom: 30 + safeArea().bottom, alignItems: "center", gap: 14, opacity: deck.around }}>
-        <View accessibilityLiveRegion="polite" style={{ height: 24, flexDirection: "row", alignItems: "center", gap: 12, opacity: notice() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160 }}>
+      <View
+        accessibilityElementsHidden={deck.paged()}
+        importantForAccessibility={deck.paged() ? "no-hide-descendants" : "auto"}
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 30 + safeArea().bottom,
+          alignItems: "center",
+          gap: 14,
+          opacity: deck.around,
+        }}
+      >
+        <View
+          accessibilityLiveRegion="polite"
+          style={{
+            height: 24,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 12,
+            opacity: notice() ? 1 : 0,
+            transitionProperty: "opacity",
+            transitionDuration: 160,
+          }}
+        >
           <Text style={{ fontSize: 15, color: QUIET }}>{notice()?.text ?? ""}</Text>
           {notice() && (
             <Button
@@ -1030,7 +1349,16 @@ function Screen(props: { stage: Box }) {
         renderItem={(item, face) => <PlaceCard place={item} saved={isSaved(PLACES.indexOf(item))} face={face} />}
         renderPage={(item) => <PlacePage place={item} saved={isSaved(PLACES.indexOf(item))} onSave={toggle} />}
         renderClose={() => (
-          <View style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: `${place().deep}d9` }}>
+          <View
+            style={{
+              width: 44,
+              height: 44,
+              borderRadius: 22,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: `${place().deep}d9`,
+            }}
+          >
             <Icon name="close" size={18} weight={1.9} tint="#ffffff" />
           </View>
         )}
@@ -1045,7 +1373,10 @@ function App() {
   // Changes once, so the screen keeps its place in the deck when the window changes size.
   const ready = computed(() => stage().width > 0 && stage().height > 0);
   return (
-    <View style={{ flex: 1, overflow: "hidden", backgroundColor: "#0e1016" }} onLayout={({ bounds }) => stage.set({ width: bounds.size.width, height: bounds.size.height })}>
+    <View
+      style={{ flex: 1, overflow: "hidden", backgroundColor: "#0e1016" }}
+      onLayout={({ bounds }) => stage.set({ width: bounds.size.width, height: bounds.size.height })}
+    >
       {ready() && <Screen stage={stage()} />}
     </View>
   );

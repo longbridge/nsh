@@ -14,7 +14,24 @@
 // `App` the part from "The one in the hand" to `carry`: peeling, coming free,
 // sticking down. `layout` and `home` say where the page and the sheet are.
 
-import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, type GestureResponderEvent, mount, Path2D, platform, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, windowSize } from "nsh";
+import {
+  Canvas,
+  type CanvasRenderingContext2D,
+  createAnimatedValue,
+  Easing,
+  type GestureResponderEvent,
+  mount,
+  Path2D,
+  platform,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  ShaderEffect,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 type Ink = { d: string; fill?: string; line?: string; width?: number };
@@ -48,7 +65,14 @@ const STICKERS: Sticker[] = [
     art: [
       { d: dot(50, 50, 48), fill: "#eea52b" },
       { d: dot(50, 50, 17), fill: WHITE },
-      { d: Array.from({ length: 12 }, (_, i) => { const a = (i * Math.PI) / 6; return `M${50 + 25 * Math.cos(a)} ${50 + 25 * Math.sin(a)}L${50 + (i % 2 ? 33 : 39) * Math.cos(a)} ${50 + (i % 2 ? 33 : 39) * Math.sin(a)}`; }).join(""), line: WHITE, width: 5 },
+      {
+        d: Array.from({ length: 12 }, (_, i) => {
+          const a = (i * Math.PI) / 6;
+          return `M${50 + 25 * Math.cos(a)} ${50 + 25 * Math.sin(a)}L${50 + (i % 2 ? 33 : 39) * Math.cos(a)} ${50 + (i % 2 ? 33 : 39) * Math.sin(a)}`;
+        }).join(""),
+        line: WHITE,
+        width: 5,
+      },
     ],
   },
   {
@@ -376,7 +400,16 @@ const ENTRIES = [
   { day: "Sunday", text: "Rain until noon, so we read. In the evening it cleared and the whole bay turned pink." },
 ];
 /** Free spots for a sticker that is placed without being dragged. */
-const SPOTS: Place[] = [[0.2, 0.7], [0.5, 0.75], [0.8, 0.69], [0.22, 0.88], [0.52, 0.91], [0.82, 0.87], [0.62, 0.6], [0.87, 0.09]].map(([x, y]) => ({ x, y }));
+const SPOTS: Place[] = [
+  [0.2, 0.7],
+  [0.5, 0.75],
+  [0.8, 0.69],
+  [0.22, 0.88],
+  [0.52, 0.91],
+  [0.82, 0.87],
+  [0.62, 0.6],
+  [0.87, 0.09],
+].map(([x, y]) => ({ x, y }));
 
 const PAGE = "#d3dcdd";
 const PAPER = "#ffffff";
@@ -398,7 +431,11 @@ function App() {
       const page = { width: Math.min(560 * k, width() - 300 * k), height: height() - 48 };
       const sheet = { width: 214 * k, height: 470 * k };
       const left = (width() - page.width - sheet.width - 2 * gap) / 2;
-      return { page: { ...page, left, top: 24 }, sheet: { ...sheet, left: left + page.width + 2 * gap, top: (height() - sheet.height) / 2 }, columns: 2 };
+      return {
+        page: { ...page, left, top: 24 },
+        sheet: { ...sheet, left: left + page.width + 2 * gap, top: (height() - sheet.height) / 2 },
+        columns: 2,
+      };
     }
     const sheet = { left: gap, width: width() - 2 * gap, height: 232 * k, top: height() - 232 * k - gap };
     return { page: { left: gap, top: gap, width: width() - 2 * gap, height: sheet.top - 2 * gap }, sheet, columns: 4 };
@@ -509,7 +546,11 @@ function App() {
     // Not enough has come up: it lies down again, with the hand's speed but never past flat.
     const back = (from: number, velocity: number) => {
       const most = -14 * from;
-      return { stiffness: 220, damping: 30, velocity: reduceMotion() ? 0 : velocity * most > 0 && Math.abs(velocity) > Math.abs(most) ? most : velocity };
+      return {
+        stiffness: 220,
+        damping: 30,
+        velocity: reduceMotion() ? 0 : velocity * most > 0 && Math.abs(velocity) > Math.abs(most) ? most : velocity,
+      };
     };
     pull.x.spring(0, back(hold.dx, hold.vx));
     const { finished } = await pull.y.spring(0, back(hold.dy, hold.vy));
@@ -568,9 +609,31 @@ function App() {
         }}
         style={{ height: height(), overflow: "hidden", backgroundColor: PAGE }}
       >
-        <View style={{ position: "absolute", ...layout().page, borderRadius: 6, backgroundColor: PAPER, boxShadow: "0 1px 2px rgba(24,36,44,0.10), 0 10px 28px rgba(24,36,44,0.08)", paddingHorizontal: 24 * scale(), paddingTop: 24 * scale() }}>
+        <View
+          style={{
+            position: "absolute",
+            ...layout().page,
+            borderRadius: 6,
+            backgroundColor: PAPER,
+            boxShadow: "0 1px 2px rgba(24,36,44,0.10), 0 10px 28px rgba(24,36,44,0.08)",
+            paddingHorizontal: 24 * scale(),
+            paddingTop: 24 * scale(),
+          }}
+        >
           <Text style={{ fontSize: 13 * scale(), lineHeight: 18 * scale(), color: MUTED }}>6 and 7 June</Text>
-          <Text role="header" style={{ marginTop: 2 * scale(), fontSize: 27 * scale(), lineHeight: 34 * scale(), fontWeight: "700", letterSpacing: -0.5, color: TEXT }}>Low Harbour</Text>
+          <Text
+            role="header"
+            style={{
+              marginTop: 2 * scale(),
+              fontSize: 27 * scale(),
+              lineHeight: 34 * scale(),
+              fontWeight: "700",
+              letterSpacing: -0.5,
+              color: TEXT,
+            }}
+          >
+            Low Harbour
+          </Text>
           <Each of={ENTRIES}>
             {(entry) => (
               <View style={{ marginTop: 16 * scale() }}>
@@ -588,11 +651,37 @@ function App() {
             }}
           />
         </View>
-        <View style={{ position: "absolute", ...layout().sheet, borderRadius: 14, backgroundColor: "#eef2f3", boxShadow: "0 1px 2px rgba(24,36,44,0.10), 0 6px 18px rgba(24,36,44,0.07)" }}>
-          <View style={{ height: 44 * scale(), marginTop: 2, paddingLeft: 18, paddingRight: 6, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>{wide() ? "Pull one off" : "Pull one off and stick it on the page"}</Text>
+        <View
+          style={{
+            position: "absolute",
+            ...layout().sheet,
+            borderRadius: 14,
+            backgroundColor: "#eef2f3",
+            boxShadow: "0 1px 2px rgba(24,36,44,0.10), 0 6px 18px rgba(24,36,44,0.07)",
+          }}
+        >
+          <View
+            style={{
+              height: 44 * scale(),
+              marginTop: 2,
+              paddingLeft: 18,
+              paddingRight: 6,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>
+              {wide() ? "Pull one off" : "Pull one off and stick it on the page"}
+            </Text>
             <If when={history().length}>
-              <Button testID="undo" onPress={undo} class="active:opacity-60" focusVisibleStyle={{ outlineWidth: 2, outlineColor: TEXT, outlineOffset: -2 }} style={{ height: 40, paddingHorizontal: 12, borderRadius: 10, justifyContent: "center" }}>
+              <Button
+                testID="undo"
+                onPress={undo}
+                class="active:opacity-60"
+                focusVisibleStyle={{ outlineWidth: 2, outlineColor: TEXT, outlineOffset: -2 }}
+                style={{ height: 40, paddingHorizontal: 12, borderRadius: 10, justifyContent: "center" }}
+              >
                 <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "600", color: TEXT }}>Undo</Text>
               </Button>
             </If>
@@ -635,7 +724,11 @@ function App() {
                 testID={`sticker-${i()}`}
                 role="button"
                 focusable
-                accessibilityLabel={places()[i()] ? `${sticker().name}, on the page. Arrow keys move it, Delete takes it off` : `${sticker().name}, on the sheet. Stick it on the page`}
+                accessibilityLabel={
+                  places()[i()]
+                    ? `${sticker().name}, on the page. Arrow keys move it, Delete takes it off`
+                    : `${sticker().name}, on the sheet. Stick it on the page`
+                }
                 onPress={() => press(i())}
                 onStartShouldSetResponder={() => true}
                 onResponderTerminationRequest={() => false}
@@ -652,7 +745,16 @@ function App() {
                   else if (e.key === "Delete" || e.key === "Backspace") takeOff(i());
                 }}
                 focusVisibleStyle={{ outlineWidth: 2, outlineColor: TEXT, outlineOffset: 2 }}
-                style={{ position: "absolute", left: at(i()).x - size()[0] / 2, top: at(i()).y - size()[1] / 2, width: size()[0], height: size()[1], borderRadius: 12, cursor: "grab", zIndex: order().indexOf(i()) }}
+                style={{
+                  position: "absolute",
+                  left: at(i()).x - size()[0] / 2,
+                  top: at(i()).y - size()[1] / 2,
+                  width: size()[0],
+                  height: size()[1],
+                  borderRadius: 12,
+                  cursor: "grab",
+                  zIndex: order().indexOf(i()),
+                }}
               />
             );
           }}

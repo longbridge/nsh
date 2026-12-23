@@ -38,7 +38,9 @@ type Place = { row: number; first: number; aim: number };
 
 const places = (row: number, party: number) => {
   const { seats } = HOUSE[row];
-  return Array.from({ length: seats.length - party + 1 }, (_, first) => first).filter((first) => !seats.slice(first, first + party).includes("x"));
+  return Array.from({ length: seats.length - party + 1 }, (_, first) => first).filter(
+    (first) => !seats.slice(first, first + party).includes("x"),
+  );
 };
 
 // The seats nearest to a point of the row, in seats from its left end, no farther
@@ -80,7 +82,9 @@ const sight = (place: Place, party: number) => {
   return `${metres} m from the stage, ${from}`;
 };
 const named = (place: Place, party: number) =>
-  party === 1 ? `Row ${letter(place.row)}, seat ${place.first + 1}` : `Row ${letter(place.row)}, seats ${place.first + 1} ${party === 2 ? "and" : "to"} ${place.first + party}`;
+  party === 1
+    ? `Row ${letter(place.row)}, seat ${place.first + 1}`
+    : `Row ${letter(place.row)}, seats ${place.first + 1} ${party === 2 ? "and" : "to"} ${place.first + party}`;
 // For the view: how many seats a row has, and a bit for each that is taken.
 const ROWS_TAKEN = HOUSE.map(({ seats }) => [seats.length, [...seats].reduce((bits, s, n) => bits + (s === "x" ? 2 ** n : 0), 0)] as const);
 const priceOf = (row: number) => ZONES[HOUSE[row].zone].price;
@@ -122,12 +126,15 @@ type Plan = ReturnType<typeof planOf>;
 const seatsOf = (width: number, plan: Plan, theme: Theme) => {
   const s = plan.size;
   const marks = HOUSE.map(({ seats }, row) =>
-    [...seats].map((state, n) => {
-      const { x, y } = plan.seat(row, n);
-      if (state === "o") return `<path d="M${x - s / 2} ${y - s / 2 + 3}a3 3 0 0 1 3-3h${s - 6}a3 3 0 0 1 3 3v${s / 2 - 3}a${s / 2} ${s / 2} 0 0 1-${s} 0z" fill="${theme.free}"/>`;
-      const r = s * 0.2;
-      return `<path d="M${x - r} ${y - r}l${2 * r} ${2 * r}M${x + r} ${y - r}l${-2 * r} ${2 * r}" stroke="${theme.taken}" stroke-width="1.6" stroke-linecap="round"/>`;
-    }).join(""),
+    [...seats]
+      .map((state, n) => {
+        const { x, y } = plan.seat(row, n);
+        if (state === "o")
+          return `<path d="M${x - s / 2} ${y - s / 2 + 3}a3 3 0 0 1 3-3h${s - 6}a3 3 0 0 1 3 3v${s / 2 - 3}a${s / 2} ${s / 2} 0 0 1-${s} 0z" fill="${theme.free}"/>`;
+        const r = s * 0.2;
+        return `<path d="M${x - r} ${y - r}l${2 * r} ${2 * r}M${x + r} ${y - r}l${-2 * r} ${2 * r}" stroke="${theme.taken}" stroke-width="1.6" stroke-linecap="round"/>`;
+      })
+      .join(""),
   ).join("");
   const w = plan.half * 0.62;
   const stage = `<path d="M${plan.middle - w} 6Q${plan.middle} 22 ${plan.middle + w} 6V0H${plan.middle - w}z" fill="${theme.stage}"/>`;
@@ -292,7 +299,11 @@ fn shade(uv: vec2f) -> vec4f {
     c = mix(c, in_, inside(opening, pixel * (-eye.z / ray.z)));
   }
 
-  c = mix(c, mix(vec3f(0.16, 0.105, 0.125), vec3f(0.26, 0.17, 0.17), smoothstep(5.0, 0.0, abs(lip.x))), smoothstep(FLOOR + px, FLOOR - px, lip.y));
+  c = mix(
+    c,
+    mix(vec3f(0.16, 0.105, 0.125), vec3f(0.26, 0.17, 0.17), smoothstep(5.0, 0.0, abs(lip.x))),
+    smoothstep(FLOOR + px, FLOOR - px, lip.y),
+  );
   c = mix(c, vec3f(0.90, 0.70, 0.46), inside(max(abs(lip.y - FLOOR + 0.03) - 0.03, abs(lip.x) - 4.6), px) * 0.85);
 
   let turned = ray.z / length(ray.xz);
@@ -323,7 +334,11 @@ fn shade(uv: vec2f) -> vec4f {
         let body = length(vec2f(max(abs(at.x) - 0.07, 0.0), at.y + 0.35)) - 0.155;
         let d = min(head, body);
         let rim = smoothstep(-0.045, 0.0, d) * smoothstep(-0.05, 0.12, at.y + 0.02);
-        c = mix(c, mix(mix(vec3f(0.105, 0.078, 0.115), vec3f(0.185, 0.130, 0.165), smoothstep(1.0, 5.0, near)), vec3f(0.60, 0.44, 0.36), rim * 0.5), inside(d, px) * shown);
+        c = mix(
+          c,
+          mix(mix(vec3f(0.105, 0.078, 0.115), vec3f(0.185, 0.130, 0.165), smoothstep(1.0, 5.0, near)), vec3f(0.60, 0.44, 0.36), rim * 0.5),
+          inside(d, px) * shown,
+        );
       }
     }
     c = mix(c, vec3f(0.075, 0.058, 0.085), smoothstep(ground + 0.16 + px, ground + 0.16 - px, p.y) * shown);
@@ -358,11 +373,10 @@ fn shade(uv: vec2f) -> vec4f {
 
 const FOCUS = (theme: Theme) => ({ outlineStyle: "solid", outlineWidth: 2, outlineColor: theme.accent, outlineOffset: 2 }) as const;
 
-// Kept here: the page is laid out again with the window.
-const party = signal(2);
-const chosen = signal<Place>(best(2)!);
-const suggested = signal(true);
-const held = signal(false);
+/** How many go, the seats they take, whether those are still the suggestion, and whether they are held. */
+function createChoice() {
+  return { party: signal(2), chosen: signal<Place>(best(2)!), suggested: signal(true), held: signal(false) };
+}
 
 function Step(props: { label: string; text: string; off: boolean; theme: Theme; onPress: () => void }) {
   return (
@@ -371,7 +385,17 @@ function Step(props: { label: string; text: string; off: boolean; theme: Theme; 
       disabled={props.off}
       onPress={props.onPress}
       hitSlop={6}
-      style={{ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: props.theme.soft, opacity: props.off ? 0.45 : 1, transitionProperty: "transform, colors", transitionDuration: 120 }}
+      style={{
+        width: 32,
+        height: 32,
+        borderRadius: 16,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.theme.soft,
+        opacity: props.off ? 0.45 : 1,
+        transitionProperty: "transform, colors",
+        transitionDuration: 120,
+      }}
       hoverStyle={{ backgroundColor: props.theme.press }}
       activeStyle={{ scale: 0.97 }}
       focusVisibleStyle={FOCUS(props.theme)}
@@ -381,8 +405,9 @@ function Step(props: { label: string; text: string; off: boolean; theme: Theme; 
   );
 }
 
-function Picker(props: { width: number; height: number; theme: Theme }) {
+function Picker(props: { width: number; height: number; theme: Theme; choice: ReturnType<typeof createChoice> }) {
   const { width: W, height: H, theme } = props;
+  const { party, chosen, suggested, held } = props.choice;
   // The view over the plan, or beside it where there is room.
   const wide = W >= 720;
   const low = wide && H < 560;
@@ -394,7 +419,9 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
   const natural = planOf(planWidth, 1).height;
   const room = wide ? H - head - (low ? 0 : foot) - 48 : H - head - foot - 34 - 128;
   const plan = planOf(planWidth, Math.min(wide && !low ? 1.25 : 1, (room - TOP) / (natural - TOP)));
-  const view = wide ? { width: W - panelWidth, height: low ? H - foot - 8 : H } : { width: W, height: Math.min(300, H - head - foot - 34 - plan.height) };
+  const view = wide
+    ? { width: W - panelWidth, height: low ? H - foot - 8 : H }
+    : { width: W, height: Math.min(300, H - head - foot - 34 - plan.height) };
 
   // The finger on the plan, and the rest of a glide to where it went down.
   const spot = (place: Place) => plan.seat(place.row, place.first + (party() - 1) / 2);
@@ -425,7 +452,10 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
     const old = offer();
     if (place?.row !== old?.row || place?.first !== old?.first || place?.aim !== old?.aim) offer.set(place);
   };
-  const inside = (px: number, py: number) => ({ x: Math.min(planWidth, Math.max(0, px)), y: Math.min(plan.height, Math.max(plan.rows[0] - plan.bend, py)) });
+  const inside = (px: number, py: number) => ({
+    x: Math.min(planWidth, Math.max(0, px)),
+    y: Math.min(plan.height, Math.max(plan.rows[0] - plan.bend, py)),
+  });
   const touch = async (px: number, py: number) => {
     touching.set(true);
     read(px, py);
@@ -497,16 +527,37 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
           <Text style={{ fontSize: 17, lineHeight: 23, fontWeight: "600", color: theme.ink }}>{title()}</Text>
           <Text style={{ numberOfLines: 1, fontSize: 14, lineHeight: 20, color: theme.quiet }}>{note()}</Text>
         </View>
-        <Text style={{ fontSize: 24, lineHeight: 30, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"], opacity: offer() ? 1 : 0 }}>{total()}</Text>
+        <Text
+          style={{
+            fontSize: 24,
+            lineHeight: 30,
+            fontWeight: "600",
+            color: theme.ink,
+            fontVariant: ["tabular-nums"],
+            opacity: offer() ? 1 : 0,
+          }}
+        >
+          {total()}
+        </Text>
       </View>
       <Button
         onPress={() => held.set(!held())}
-        style={{ height: 48, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: held() ? theme.soft : theme.accent, transitionProperty: "transform, colors", transitionDuration: 140 }}
+        style={{
+          height: 48,
+          borderRadius: 14,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: held() ? theme.soft : theme.accent,
+          transitionProperty: "transform, colors",
+          transitionDuration: 140,
+        }}
         hoverStyle={{ opacity: 0.92 }}
         activeStyle={{ scale: 0.97 }}
         focusVisibleStyle={FOCUS(theme)}
       >
-        <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: held() ? theme.ink : theme.on }}>{held() ? "Change seats" : party() === 1 ? "Hold this seat" : `Hold these ${party()} seats`}</Text>
+        <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: held() ? theme.ink : theme.on }}>
+          {held() ? "Change seats" : party() === 1 ? "Hold this seat" : `Hold these ${party()} seats`}
+        </Text>
       </Button>
     </View>
   );
@@ -518,7 +569,12 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
     <View style={{ width: W, height: H, backgroundColor: theme.panel }}>
       <Shader
         source={VIEW}
-        uniforms={{ rows: ROWS_TAKEN.map(([count, taken], i): [number, number, number, number] => [plan.rows[i], count, taken, 0]), finger, glide, plan: [plan.middle, plan.half, plan.bend, plan.pitch] }}
+        uniforms={{
+          rows: ROWS_TAKEN.map(([count, taken], i): [number, number, number, number] => [plan.rows[i], count, taken, 0]),
+          finger,
+          glide,
+          plan: [plan.middle, plan.half, plan.bend, plan.pitch],
+        }}
         role="image"
         accessibilityLabel={`The stage as seen from ${named(shown(), party())}`}
         style={{ position: "absolute", left: 0, top: 0, width: view.width, height: view.height, backgroundColor: "#1c1520" }}
@@ -529,16 +585,52 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
         </View>
       </If>
 
-      <View style={{ position: "absolute", right: 0, bottom: 0, width: panelWidth, height: wide ? H : H - view.height, paddingLeft: pad, paddingRight: pad, paddingTop: wide ? 24 : 14, paddingBottom: wide ? 24 : 16, justifyContent: "space-between" }}>
+      <View
+        style={{
+          position: "absolute",
+          right: 0,
+          bottom: 0,
+          width: panelWidth,
+          height: wide ? H : H - view.height,
+          paddingLeft: pad,
+          paddingRight: pad,
+          paddingTop: wide ? 24 : 14,
+          paddingBottom: wide ? 24 : 16,
+          justifyContent: "space-between",
+        }}
+      >
         <View style={{ height: head, flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
           <View style={{ flex: 1, gap: 1 }}>
-            <Text role="header" style={{ numberOfLines: 1, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink }}>The Keeper's Lamp</Text>
+            <Text role="header" style={{ numberOfLines: 1, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink }}>
+              The Keeper's Lamp
+            </Text>
             <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 18, color: theme.quiet }}>Friday 19:30, main stage</Text>
           </View>
-          <View role="group" accessibilityLabel="Seats together" style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 4 }}>
+          <View
+            role="group"
+            accessibilityLabel="Seats together"
+            style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 4 }}
+          >
             <Step label="One seat fewer" text="−" off={party() === 1 || held()} theme={theme} onPress={() => change(-1)} />
-            <Text accessibilityLabel={`${party()} together`} style={{ width: 22, textAlign: "center", fontSize: 16, lineHeight: 22, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"] }}>{`${party()}`}</Text>
-            <Step label="One seat more" text="+" off={held() || !best(party() + 1) || party() === MOST} theme={theme} onPress={() => change(1)} />
+            <Text
+              accessibilityLabel={`${party()} together`}
+              style={{
+                width: 22,
+                textAlign: "center",
+                fontSize: 16,
+                lineHeight: 22,
+                fontWeight: "600",
+                color: theme.ink,
+                fontVariant: ["tabular-nums"],
+              }}
+            >{`${party()}`}</Text>
+            <Step
+              label="One seat more"
+              text="+"
+              off={held() || !best(party() + 1) || party() === MOST}
+              theme={theme}
+              onPress={() => change(1)}
+            />
           </View>
         </View>
 
@@ -571,16 +663,64 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
             panning = false;
             lift();
           }}
-          style={{ width: planWidth, height: plan.height, borderRadius: 12, cursor: "pointer", pointerEvents: held() ? "none" : "auto", opacity: held() ? 0.55 : 1, transitionProperty: "opacity", transitionDuration: 160 }}
+          style={{
+            width: planWidth,
+            height: plan.height,
+            borderRadius: 12,
+            cursor: "pointer",
+            pointerEvents: held() ? "none" : "auto",
+            opacity: held() ? 0.55 : 1,
+            transitionProperty: "opacity",
+            transitionDuration: 160,
+          }}
           focusVisibleStyle={{ ...FOCUS(theme), outlineOffset: 4 }}
         >
-          <Shader source={SIGHT} uniforms={{ finger, glide, stage: [plan.middle, 7, plan.half * 0.6], tint: theme.cone }} accessibilityElementsHidden style={{ position: "absolute", left: 0, top: 0, width: planWidth, height: plan.height, pointerEvents: "none" }} />
-          <Image accessibilityElementsHidden src={seatsOf(planWidth, plan, theme)} style={{ position: "absolute", left: 0, top: 0, width: planWidth, height: plan.height, pointerEvents: "none" }} />
-          <Text accessibilityElementsHidden style={{ position: "absolute", left: plan.middle - 40, top: 19, width: 80, textAlign: "center", fontSize: 12, lineHeight: 16, color: theme.quiet, pointerEvents: "none" }}>Stage</Text>
+          <Shader
+            source={SIGHT}
+            uniforms={{ finger, glide, stage: [plan.middle, 7, plan.half * 0.6], tint: theme.cone }}
+            accessibilityElementsHidden
+            style={{ position: "absolute", left: 0, top: 0, width: planWidth, height: plan.height, pointerEvents: "none" }}
+          />
+          <Image
+            accessibilityElementsHidden
+            src={seatsOf(planWidth, plan, theme)}
+            style={{ position: "absolute", left: 0, top: 0, width: planWidth, height: plan.height, pointerEvents: "none" }}
+          />
+          <Text
+            accessibilityElementsHidden
+            style={{
+              position: "absolute",
+              left: plan.middle - 40,
+              top: 19,
+              width: 80,
+              textAlign: "center",
+              fontSize: 12,
+              lineHeight: 16,
+              color: theme.quiet,
+              pointerEvents: "none",
+            }}
+          >
+            Stage
+          </Text>
           <Each of={ZONES}>
             {(zone, i) => {
               const row = HOUSE.findIndex((r) => r.zone === i());
-              return <Text accessibilityElementsHidden style={{ position: "absolute", left: plan.middle - 60, top: plan.rows[row] - plan.size / 2 - 19, width: 120, textAlign: "center", fontSize: 12, lineHeight: 16, color: theme.quiet, pointerEvents: "none" }}>{`${zone().name} €${zone().price}`}</Text>;
+              return (
+                <Text
+                  accessibilityElementsHidden
+                  style={{
+                    position: "absolute",
+                    left: plan.middle - 60,
+                    top: plan.rows[row] - plan.size / 2 - 19,
+                    width: 120,
+                    textAlign: "center",
+                    fontSize: 12,
+                    lineHeight: 16,
+                    color: theme.quiet,
+                    pointerEvents: "none",
+                  }}
+                >{`${zone().name} €${zone().price}`}</Text>
+              );
             }}
           </Each>
           <Each of={Array.from({ length: party() }, (_, i) => i)}>
@@ -588,15 +728,73 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
               const at = () => plan.seat(shown().row, shown().first + i());
               const s = plan.size + 4;
               return (
-                <View style={{ position: "absolute", left: at().x - s / 2, top: at().y - s / 2, width: s, height: s, borderTopLeftRadius: 4, borderTopRightRadius: 4, borderBottomLeftRadius: s / 2, borderBottomRightRadius: s / 2, backgroundColor: theme.accent, opacity: offer() ? 1 : 0, alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
-                  <Text accessibilityElementsHidden allowFontScaling={false} style={{ fontSize: Math.round(plan.size * 0.58), lineHeight: Math.round(plan.size * 0.7), fontWeight: "700", color: theme.on }}>{`${shown().first + i() + 1}`}</Text>
+                <View
+                  style={{
+                    position: "absolute",
+                    left: at().x - s / 2,
+                    top: at().y - s / 2,
+                    width: s,
+                    height: s,
+                    borderTopLeftRadius: 4,
+                    borderTopRightRadius: 4,
+                    borderBottomLeftRadius: s / 2,
+                    borderBottomRightRadius: s / 2,
+                    backgroundColor: theme.accent,
+                    opacity: offer() ? 1 : 0,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    pointerEvents: "none",
+                  }}
+                >
+                  <Text
+                    accessibilityElementsHidden
+                    allowFontScaling={false}
+                    style={{
+                      fontSize: Math.round(plan.size * 0.58),
+                      lineHeight: Math.round(plan.size * 0.7),
+                      fontWeight: "700",
+                      color: theme.on,
+                    }}
+                  >{`${shown().first + i() + 1}`}</Text>
                 </View>
               );
             }}
           </Each>
           {/* Over the finger, which hides the seats it is on. */}
-          <View accessibilityElementsHidden style={{ position: "absolute", left: -TAG / 2, top: -66, width: TAG, height: 28, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: theme.ink, opacity: touching() ? 1 : 0, translate: [x.interpolate({ inputRange: [TAG / 2, planWidth - TAG / 2], outputRange: [TAG / 2, planWidth - TAG / 2], extrapolate: "clamp" }), y], pointerEvents: "none" }}>
-            <Text allowFontScaling={false} style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: theme.panel, fontVariant: ["tabular-nums"] }}>{offer() ? `${letter(shown().row)} ${shown().first + 1}${party() > 1 ? `–${shown().first + party()}` : ""}  ${total()}` : party() === 1 ? "Taken" : `No ${party()} here`}</Text>
+          <View
+            accessibilityElementsHidden
+            style={{
+              position: "absolute",
+              left: -TAG / 2,
+              top: -66,
+              width: TAG,
+              height: 28,
+              borderRadius: 14,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: theme.ink,
+              opacity: touching() ? 1 : 0,
+              translate: [
+                x.interpolate({
+                  inputRange: [TAG / 2, planWidth - TAG / 2],
+                  outputRange: [TAG / 2, planWidth - TAG / 2],
+                  extrapolate: "clamp",
+                }),
+                y,
+              ],
+              pointerEvents: "none",
+            }}
+          >
+            <Text
+              allowFontScaling={false}
+              style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: theme.panel, fontVariant: ["tabular-nums"] }}
+            >
+              {offer()
+                ? `${letter(shown().row)} ${shown().first + 1}${party() > 1 ? `–${shown().first + party()}` : ""}  ${total()}`
+                : party() === 1
+                  ? "Taken"
+                  : `No ${party()} here`}
+            </Text>
           </View>
         </View>
 
@@ -609,9 +807,13 @@ function Picker(props: { width: number; height: number; theme: Theme }) {
 }
 
 function App() {
+  // Made here, not in `Picker`, which is laid out anew with the window.
+  const choice = createChoice();
   return (
     <Each of={[windowSize()]} key={(size) => `${size.width}x${size.height}`}>
-      {(size) => <Picker width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />}
+      {(size) => (
+        <Picker choice={choice} width={size().width} height={size().height} theme={THEMES[colorScheme() === "dark" ? "dark" : "light"]} />
+      )}
     </Each>
   );
 }

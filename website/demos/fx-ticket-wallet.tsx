@@ -12,7 +12,22 @@
 //
 // What to take: SCENE draws the wallet from the cover's edge. `ticket`, `code`,
 // `pass` and `words` print what it holds, on canvases.
-import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, mount, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import {
+  Canvas,
+  type CanvasRenderingContext2D,
+  createAnimatedValue,
+  Easing,
+  mount,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  ShaderEffect,
+  signal,
+  Text,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 type Event = {
@@ -42,8 +57,19 @@ const round = (cx: CanvasRenderingContext2D, x: number, y: number, r: number, fr
 
 const EVENTS: Event[] = [
   {
-    title: ["Paper", "Lanterns"], kind: "Concert", venue: "Main Hall", day: "Tonight", time: "20:00", doors: "19:15", gate: "C", row: "8", seat: "14",
-    ink: "#fbf3e2", paper: "#1f5a46", accent: "#f2b64c", haze: [0.80, 0.87, 0.83],
+    title: ["Paper", "Lanterns"],
+    kind: "Concert",
+    venue: "Main Hall",
+    day: "Tonight",
+    time: "20:00",
+    doors: "19:15",
+    gate: "C",
+    row: "8",
+    seat: "14",
+    ink: "#fbf3e2",
+    paper: "#1f5a46",
+    accent: "#f2b64c",
+    haze: [0.8, 0.87, 0.83],
     draw(cx, e) {
       cx.fillStyle = e.accent;
       round(cx, 246, 58, 32);
@@ -54,8 +80,19 @@ const EVENTS: Event[] = [
     },
   },
   {
-    title: ["The Small", "Hours"], kind: "Theatre", venue: "Small Stage", day: "Fri 14 Jan", time: "19:30", doors: "19:00", gate: "A", row: "3", seat: "21",
-    ink: "#fff1e8", paper: "#a8452f", accent: "#ffc9a3", haze: [0.90, 0.82, 0.77],
+    title: ["The Small", "Hours"],
+    kind: "Theatre",
+    venue: "Small Stage",
+    day: "Fri 14 Jan",
+    time: "19:30",
+    doors: "19:00",
+    gate: "A",
+    row: "3",
+    seat: "21",
+    ink: "#fff1e8",
+    paper: "#a8452f",
+    accent: "#ffc9a3",
+    haze: [0.9, 0.82, 0.77],
     draw(cx, e) {
       cx.fillStyle = e.accent;
       round(cx, 242, 84, 42);
@@ -64,8 +101,19 @@ const EVENTS: Event[] = [
     },
   },
   {
-    title: ["Open", "Water"], kind: "Film", venue: "Screen 4", day: "Sun 2 Feb", time: "17:45", doors: "17:20", gate: "2", row: "F", seat: "9",
-    ink: "#eef4fb", paper: "#24407a", accent: "#8fc1ee", haze: [0.80, 0.85, 0.91],
+    title: ["Open", "Water"],
+    kind: "Film",
+    venue: "Screen 4",
+    day: "Sun 2 Feb",
+    time: "17:45",
+    doors: "17:20",
+    gate: "2",
+    row: "F",
+    seat: "9",
+    ink: "#eef4fb",
+    paper: "#24407a",
+    accent: "#8fc1ee",
+    haze: [0.8, 0.85, 0.91],
     draw(cx, e) {
       cx.fillStyle = e.accent;
       round(cx, 236, 92, 46, Math.PI, 0);
@@ -116,8 +164,13 @@ function code(cx: CanvasRenderingContext2D, x: number, y: number, size: number, 
   const next = () => (state = (state * 48271) % 2147483647) / 2147483647;
   const corner = (i: number, j: number) => (i < 8 && j < 8) || (i > n - 9 && j < 8) || (i < 8 && j > n - 9);
   cx.beginPath();
-  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) if (next() > 0.52 && !corner(i, j)) cx.rect(x + i * u, y + j * u, u + 0.05, u + 0.05);
-  for (const [i, j] of [[0, 0], [n - 7, 0], [0, n - 7]]) {
+  for (let j = 0; j < n; j++)
+    for (let i = 0; i < n; i++) if (next() > 0.52 && !corner(i, j)) cx.rect(x + i * u, y + j * u, u + 0.05, u + 0.05);
+  for (const [i, j] of [
+    [0, 0],
+    [n - 7, 0],
+    [0, n - 7],
+  ]) {
     cx.rect(x + i * u, y + j * u, 7 * u, u);
     cx.rect(x + i * u, y + (j + 6) * u, 7 * u, u);
     cx.rect(x + i * u, y + (j + 1) * u, u, 5 * u);
@@ -349,7 +402,14 @@ function App() {
           uniforms={{ scale: scale(), edge, swap, mid: [width() / 2, middle()], haze: [[...EVENTS[was()].haze, 1], [...event().haze, 1]] }}
           accessibilityElementsHidden
           importantForAccessibility="no-hide-descendants"
-          style={{ position: "absolute", left: 0, top: 0, width: width(), height: Math.max(height(), PRINT.height * scale()), pointerEvents: "none" }}
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: width(),
+            height: Math.max(height(), PRINT.height * scale()),
+            pointerEvents: "none",
+          }}
         >
           <Canvas
             style={{ position: "absolute", left: 0, top: 0, width: PRINT.width * scale(), height: PRINT.height * scale() }}
@@ -373,8 +433,18 @@ function App() {
           />
         </ShaderEffect>
 
-        <View style={{ position: "absolute", left: cover().left + 4, top: middle() - 336 * scale(), pointerEvents: "none", opacity: edge.interpolate({ inputRange: [OPEN * 0.55, OPEN * 0.25], outputRange: [0, 1] }) }}>
-          <Text role="header" style={{ fontSize: 22, lineHeight: 28, fontWeight: "700", color: "#1d211f" }}>Tickets</Text>
+        <View
+          style={{
+            position: "absolute",
+            left: cover().left + 4,
+            top: middle() - 336 * scale(),
+            pointerEvents: "none",
+            opacity: edge.interpolate({ inputRange: [OPEN * 0.55, OPEN * 0.25], outputRange: [0, 1] }),
+          }}
+        >
+          <Text role="header" style={{ fontSize: 22, lineHeight: 28, fontWeight: "700", color: "#1d211f" }}>
+            Tickets
+          </Text>
         </View>
 
         <View
@@ -400,10 +470,29 @@ function App() {
             swing(far > (opened() ? 0.7 : 0.3), e.velocity.y);
           }}
           class="focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1d211f]"
-          style={{ position: "absolute", ...cover(), top: middle() - (opened() ? 345 : 113) * scale(), height: (opened() ? 621 : 226) * scale(), borderRadius: 18, cursor: "pointer" }}
+          style={{
+            position: "absolute",
+            ...cover(),
+            top: middle() - (opened() ? 345 : 113) * scale(),
+            height: (opened() ? 621 : 226) * scale(),
+            borderRadius: 18,
+            cursor: "pointer",
+          }}
         />
 
-        <View role="radiogroup" accessibilityLabel="Event" style={{ position: "absolute", left: 0, right: 0, top: middle() + 312 * scale(), flexDirection: "row", justifyContent: "center", gap: 6 }}>
+        <View
+          role="radiogroup"
+          accessibilityLabel="Event"
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: middle() + 312 * scale(),
+            flexDirection: "row",
+            justifyContent: "center",
+            gap: 6,
+          }}
+        >
           <Each of={EVENTS}>
             {(item, i) => (
               <Button
@@ -412,7 +501,13 @@ function App() {
                 accessibilityState={{ checked: now() === i() }}
                 onPress={() => choose(i())}
                 class="focus-visible:outline-2 focus-visible:outline-[#1d211f] active:opacity-70"
-                style={{ height: 40, borderRadius: 20, paddingHorizontal: 16, justifyContent: "center", backgroundColor: now() === i() ? "#1d211f" : "rgba(29,33,31,0.07)" }}
+                style={{
+                  height: 40,
+                  borderRadius: 20,
+                  paddingHorizontal: 16,
+                  justifyContent: "center",
+                  backgroundColor: now() === i() ? "#1d211f" : "rgba(29,33,31,0.07)",
+                }}
               >
                 <Text style={{ fontSize: 14, fontWeight: "600", color: now() === i() ? "#f7f4ec" : "#3d423f" }}>{item().day}</Text>
               </Button>

@@ -8,7 +8,23 @@
 //
 // What to take: `Editor` takes the turns of a talk. `timeline` gives every word
 // its time; with a real recording, use the times that came with it.
-import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
+import {
+  cleanup,
+  colorScheme,
+  createAnimatedValue,
+  Easing,
+  type GestureResponderEvent,
+  type KeyEvent,
+  mount,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 type Turn = { who: string; text: string };
@@ -63,14 +79,43 @@ const noise = (n: number) => {
   return s - Math.floor(s);
 };
 
-const LIGHT = { page: "#f6f6f3", card: "#ffffff", ink: "#22262a", soft: "#646a70", faint: "#6c7176", line: "#e8e8e4", quiet: "#f0f0ec", bar: "#596269", accent: "#c03d2c", tint: "#fbe4df", now: "#ffe9a6", strong: "#22262a", onStrong: "#ffffff" };
-const DARK: typeof LIGHT = { page: "#131516", card: "#1d2022", ink: "#e9ebec", soft: "#a0a7ac", faint: "#90979c", line: "#2e3235", quiet: "#2a2e31", bar: "#98a1a7", accent: "#f08672", tint: "#4a2a24", now: "#5e4d16", strong: "#e9ebec", onStrong: "#1d2022" };
+const LIGHT = {
+  page: "#f6f6f3",
+  card: "#ffffff",
+  ink: "#22262a",
+  soft: "#646a70",
+  faint: "#6c7176",
+  line: "#e8e8e4",
+  quiet: "#f0f0ec",
+  bar: "#596269",
+  accent: "#c03d2c",
+  tint: "#fbe4df",
+  now: "#ffe9a6",
+  strong: "#22262a",
+  onStrong: "#ffffff",
+};
+const DARK: typeof LIGHT = {
+  page: "#131516",
+  card: "#1d2022",
+  ink: "#e9ebec",
+  soft: "#a0a7ac",
+  faint: "#90979c",
+  line: "#2e3235",
+  quiet: "#2a2e31",
+  bar: "#98a1a7",
+  accent: "#f08672",
+  tint: "#4a2a24",
+  now: "#5e4d16",
+  strong: "#e9ebec",
+  onStrong: "#1d2022",
+};
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2d6fb0] dark:focus-visible:outline-[#8abcf0]";
 
 const WAVE = 92;
 const FOLD = 260;
 const EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
-const clock = (time: number) => `${Math.floor(time / 60)}:${(Math.floor(time * 10) / 10 - Math.floor(time / 60) * 60).toFixed(1).padStart(4, "0")}`;
+const clock = (time: number) =>
+  `${Math.floor(time / 60)}:${(Math.floor(time * 10) / 10 - Math.floor(time / 60) * 60).toFixed(1).padStart(4, "0")}`;
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -122,6 +167,7 @@ function Editor(props: { turns: Turn[] }) {
   // The length runs to its new value along with the fold.
   const shownLength = signal(total);
   let counting: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(counting));
   const count = () => {
     clearTimeout(counting);
     const from = untracked(shownLength);
@@ -138,6 +184,7 @@ function Editor(props: { turns: Turn[] }) {
 
   // Playing: the line moves by itself, and a timer names the word it is on.
   let ticking: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(ticking));
   let since = 0;
   let base = 0;
   /** The time of the whole recording that a time of the edit stands for. */
@@ -150,7 +197,8 @@ function Editor(props: { turns: Turn[] }) {
     }
     return total;
   };
-  const now = () => (untracked(playing) ? Math.min(untracked(length), base + (Date.now() - since) / 1000) : untracked(() => keptAt(position())));
+  const now = () =>
+    untracked(playing) ? Math.min(untracked(length), base + (Date.now() - since) / 1000) : untracked(() => keptAt(position()));
   const pause = () => {
     if (!untracked(playing)) return;
     const at = now();
@@ -230,8 +278,10 @@ function Editor(props: { turns: Turn[] }) {
   /** The words take the keyboard's focus from a button that goes or has nothing left to do. */
   let transcript: ViewRef | undefined;
   let keyed = false;
+  let handing: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(handing));
   const hand = (over = true) => {
-    if (over && keyed) setTimeout(() => transcript?.focus(), 0);
+    if (over && keyed) handing = setTimeout(() => transcript?.focus(), 0);
   };
   /** Strikes the words of the stroke out, or brings them back. */
   const finish = () => {
@@ -341,8 +391,14 @@ function Editor(props: { turns: Turn[] }) {
       const mine = all[at].sentence;
       let to = at + (step ?? 0);
       // Up and down go by the sentence.
-      if (e.key === "ArrowDown") to = e.modifiers.shift ? all.findLastIndex((w) => w.sentence === (all[at + 1]?.sentence ?? mine)) : all.findIndex((w) => w.sentence === mine + 1);
-      if (e.key === "ArrowUp") to = all.findIndex((w) => w.sentence === (all[at].start === all.find((w) => w.sentence === mine)!.start ? Math.max(0, mine - 1) : mine));
+      if (e.key === "ArrowDown")
+        to = e.modifiers.shift
+          ? all.findLastIndex((w) => w.sentence === (all[at + 1]?.sentence ?? mine))
+          : all.findIndex((w) => w.sentence === mine + 1);
+      if (e.key === "ArrowUp")
+        to = all.findIndex(
+          (w) => w.sentence === (all[at].start === all.find((w) => w.sentence === mine)!.start ? Math.max(0, mine - 1) : mine),
+        );
       if (to < 0 && e.key === "ArrowDown") to = last;
       to = Math.max(0, Math.min(last, to));
       restoring.set(false);
@@ -370,9 +426,13 @@ function Editor(props: { turns: Turn[] }) {
   const speaking = () => (playing() ? wordAt(position()) : -1);
   const status = () => {
     const looking = review();
-    if (looking) return looking.size ? `${looking.size} ${looking.size === 1 ? "filler" : "fillers"}, ${seconds(looking).toFixed(1)} s. Press one to keep it.` : "None picked. Press one to pick it.";
+    if (looking)
+      return looking.size
+        ? `${looking.size} ${looking.size === 1 ? "filler" : "fillers"}, ${seconds(looking).toFixed(1)} s. Press one to keep it.`
+        : "None picked. Press one to pick it.";
     const words = all.map((_, i) => i).filter(inStroke);
-    if (words.length) return `${restoring() ? "Bring back" : "Cut"} ${words.length} ${words.length === 1 ? "word" : "words"}, ${seconds(words).toFixed(1)} s`;
+    if (words.length)
+      return `${restoring() ? "Bring back" : "Cut"} ${words.length} ${words.length === 1 ? "word" : "words"}, ${seconds(words).toFixed(1)} s`;
     if (cut().size === all.length) return "Everything is cut";
     if (cut().size) return `${(total - length()).toFixed(1)} s cut. Press a fold to bring it back.`;
     return "Draw across words to cut them";
@@ -395,14 +455,33 @@ function Editor(props: { turns: Turn[] }) {
       onPress={props.onPress}
       class={FOCUS}
       activeStyle={{ scale: 0.97 }}
-      style={{ height: 36, justifyContent: "center", paddingLeft: 13, paddingRight: 13, borderRadius: 10, backgroundColor: props.strong ? c().accent : c().quiet }}
+      style={{
+        height: 36,
+        justifyContent: "center",
+        paddingLeft: 13,
+        paddingRight: 13,
+        borderRadius: 10,
+        backgroundColor: props.strong ? c().accent : c().quiet,
+      }}
     >
-      <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: 600, color: props.strong ? c().card : props.disabled?.() ? c().faint : c().ink }}>{props.label}</Text>
+      <Text
+        style={{
+          fontSize: 13.5,
+          lineHeight: 18,
+          fontWeight: 600,
+          color: props.strong ? c().card : props.disabled?.() ? c().faint : c().ink,
+        }}
+      >
+        {props.label}
+      </Text>
     </Button>
   );
 
   return (
-    <Scroll style={{ flex: 1, backgroundColor: c().page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 12, paddingBottom: 12 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: c().page }}
+      contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 12, paddingBottom: 12 }}
+    >
       <View
         onTouchStart={() => (keyed = false)}
         onKeyDown={(e) => {
@@ -416,11 +495,21 @@ function Editor(props: { turns: Turn[] }) {
             head.set(untracked(() => keptAt(position())) * pace());
           }
         }}
-        style={{ width: width() + (wide() ? 64 : 32), borderRadius: 18, backgroundColor: c().card, paddingLeft: wide() ? 32 : 16, paddingRight: wide() ? 32 : 16, paddingTop: wide() ? 26 : 16, paddingBottom: wide() ? 24 : 14 }}
+        style={{
+          width: width() + (wide() ? 64 : 32),
+          borderRadius: 18,
+          backgroundColor: c().card,
+          paddingLeft: wide() ? 32 : 16,
+          paddingRight: wide() ? 32 : 16,
+          paddingTop: wide() ? 26 : 16,
+          paddingBottom: wide() ? 24 : 14,
+        }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <View style={{ flex: 1, minWidth: 0 }}>
-            <Text role="header" style={{ fontSize: 16, lineHeight: 22, fontWeight: 600, color: c().ink, numberOfLines: 1 }}>One loaf too many</Text>
+            <Text role="header" style={{ fontSize: 16, lineHeight: 22, fontWeight: 600, color: c().ink, numberOfLines: 1 }}>
+              One loaf too many
+            </Text>
             <Text style={{ fontSize: 13, lineHeight: 18, fontVariant: ["tabular-nums"], color: c().soft }}>{clock(shownLength())}</Text>
           </View>
           {tool({ id: "undo", label: "Undo", onPress: () => (undo(), hand(!past().length)), disabled: () => past().length === 0 })}
@@ -465,35 +554,130 @@ function Editor(props: { turns: Turn[] }) {
           {all.map((_, i) => {
             const here = () => cut().has(i) && !cut().has(i - 1);
             return (
-              <View style={{ position: "absolute", left: -11, top: 0, width: 22, height: WAVE + 26, translate: [kept()[i] * pace(), 0], pointerEvents: here() ? "auto" : "none", transitionProperty: "translate", transitionDuration: reduceMotion() ? 0 : FOLD, transitionTimingFunction: EASE }}>
+              <View
+                style={{
+                  position: "absolute",
+                  left: -11,
+                  top: 0,
+                  width: 22,
+                  height: WAVE + 26,
+                  translate: [kept()[i] * pace(), 0],
+                  pointerEvents: here() ? "auto" : "none",
+                  transitionProperty: "translate",
+                  transitionDuration: reduceMotion() ? 0 : FOLD,
+                  transitionTimingFunction: EASE,
+                }}
+              >
                 <If when={here()}>
-                  <Button accessibilityLabel={`Bring back ${quote(run(i))}, ${seconds(run(i)).toFixed(1)} seconds`} onPress={() => (restore(i), hand())} class={`group rounded-md ${FOCUS}`} style={{ width: 22, height: WAVE + 22, alignItems: "center" }}>
-                    <View class="group-hover:scale-125" style={{ marginTop: 4, width: 9, height: 9, borderRadius: 2, rotate: "45deg", backgroundColor: c().accent, transitionProperty: "transform", transitionDuration: 120 }} />
+                  <Button
+                    accessibilityLabel={`Bring back ${quote(run(i))}, ${seconds(run(i)).toFixed(1)} seconds`}
+                    onPress={() => (restore(i), hand())}
+                    class={`group rounded-md ${FOCUS}`}
+                    style={{ width: 22, height: WAVE + 22, alignItems: "center" }}
+                  >
+                    <View
+                      class="group-hover:scale-125"
+                      style={{
+                        marginTop: 4,
+                        width: 9,
+                        height: 9,
+                        borderRadius: 2,
+                        rotate: "45deg",
+                        backgroundColor: c().accent,
+                        transitionProperty: "transform",
+                        transitionDuration: 120,
+                      }}
+                    />
                     <View style={{ width: 1, flex: 1, marginTop: 2, backgroundColor: c().accent, opacity: 0.55 }} />
                   </Button>
                 </If>
               </View>
             );
           })}
-          <View style={{ position: "absolute", left: -1, top: 14, width: 2, height: WAVE + 8, borderRadius: 1, backgroundColor: c().ink, translate: [head, 0], pointerEvents: "none" }} />
+          <View
+            style={{
+              position: "absolute",
+              left: -1,
+              top: 14,
+              width: 2,
+              height: WAVE + 8,
+              borderRadius: 1,
+              backgroundColor: c().ink,
+              translate: [head, 0],
+              pointerEvents: "none",
+            }}
+          />
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginTop: 8 }}>
-          <Button accessibilityLabel={playing() ? "Pause" : "Play"} disabled={length() < 0.1} onPress={toggle} class={FOCUS} activeStyle={{ scale: 0.95 }} style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: c().strong, opacity: length() < 0.1 ? 0.4 : 1 }}>
-            <If when={playing()} else={<View style={{ marginLeft: 3, width: 0, height: 0, borderTopWidth: 7, borderBottomWidth: 7, borderLeftWidth: 12, borderTopColor: "transparent", borderBottomColor: "transparent", borderLeftColor: c().onStrong }} />}>
+          <Button
+            accessibilityLabel={playing() ? "Pause" : "Play"}
+            disabled={length() < 0.1}
+            onPress={toggle}
+            class={FOCUS}
+            activeStyle={{ scale: 0.95 }}
+            style={{
+              width: 44,
+              height: 44,
+              borderRadius: 22,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: c().strong,
+              opacity: length() < 0.1 ? 0.4 : 1,
+            }}
+          >
+            <If
+              when={playing()}
+              else={
+                <View
+                  style={{
+                    marginLeft: 3,
+                    width: 0,
+                    height: 0,
+                    borderTopWidth: 7,
+                    borderBottomWidth: 7,
+                    borderLeftWidth: 12,
+                    borderTopColor: "transparent",
+                    borderBottomColor: "transparent",
+                    borderLeftColor: c().onStrong,
+                  }}
+                />
+              }
+            >
               <View style={{ flexDirection: "row", gap: 4 }}>
                 <View style={{ width: 4, height: 14, borderRadius: 1, backgroundColor: c().onStrong }} />
                 <View style={{ width: 4, height: 14, borderRadius: 1, backgroundColor: c().onStrong }} />
               </View>
             </If>
           </Button>
-          <Text accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 18, fontVariant: ["tabular-nums"], color: c().soft, numberOfLines: 2 }}>{status()}</Text>
+          <Text
+            accessibilityLiveRegion="polite"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              fontSize: 13.5,
+              lineHeight: 18,
+              fontVariant: ["tabular-nums"],
+              color: c().soft,
+              numberOfLines: 2,
+            }}
+          >
+            {status()}
+          </Text>
           <If when={review() !== undefined}>{tool({ id: "keep", label: "Cancel", onPress: () => (review.set(undefined), hand()) })}</If>
           {tool({
             id: "fillers",
             get label() {
               const looking = review();
-              return looking ? (wide() ? `Cut ${looking.size}` : "Cut") : looseFillers().length ? looseFillers().length === 1 ? "Find 1 um" : `Find ${looseFillers().length} ums` : "No ums left";
+              return looking
+                ? wide()
+                  ? `Cut ${looking.size}`
+                  : "Cut"
+                : looseFillers().length
+                  ? looseFillers().length === 1
+                    ? "Find 1 um"
+                    : `Find ${looseFillers().length} ums`
+                  : "No ums left";
             },
             get strong() {
               return (review()?.size ?? 0) > 0;
@@ -533,7 +717,15 @@ function Editor(props: { turns: Turn[] }) {
           onResponderRelease={up}
           onResponderTerminate={() => stroke.set(undefined)}
           class="outline-none"
-          style={{ marginTop: wide() ? 18 : 10, paddingTop: wide() ? 18 : 10, borderTopWidth: 1, borderTopColor: c().line, gap: wide() ? 14 : 8, cursor: "text", userSelect: "none" }}
+          style={{
+            marginTop: wide() ? 18 : 10,
+            paddingTop: wide() ? 18 : 10,
+            borderTopWidth: 1,
+            borderTopColor: c().line,
+            gap: wide() ? 14 : 8,
+            cursor: "text",
+            userSelect: "none",
+          }}
         >
           {turns.map((turn, t) => (
             <View
@@ -542,7 +734,9 @@ function Editor(props: { turns: Turn[] }) {
               }}
               style={{ flexDirection: wide() ? "row" : "column", pointerEvents: "none" }}
             >
-              <Text style={{ width: 64, paddingTop: wide() ? 6 : 0, fontSize: 13, lineHeight: 20, fontWeight: 600, color: c().soft }}>{turn.who}</Text>
+              <Text style={{ width: 64, paddingTop: wide() ? 6 : 0, fontSize: 13, lineHeight: 20, fontWeight: 600, color: c().soft }}>
+                {turn.who}
+              </Text>
               <View
                 onLayout={(e) => {
                   textAt[t] = [e.bounds.origin.x, e.bounds.origin.y];
@@ -553,17 +747,57 @@ function Editor(props: { turns: Turn[] }) {
                   if (word.turn !== t) return null;
                   const out = () => cut().has(i);
                   /** The line runs on through the gap when the next word goes too. */
-                  const struck = (n: number) => all[n]?.turn === t && (restoring() && inStroke(n) ? false : cut().has(n) || inStroke(n) || (review()?.has(n) ?? false));
+                  const struck = (n: number) =>
+                    all[n]?.turn === t && (restoring() && inStroke(n) ? false : cut().has(n) || inStroke(n) || (review()?.has(n) ?? false));
                   const tinted = (n: number) => marked(i) && marked(n) && all[n]?.turn === t;
                   return (
                     <View
                       onLayout={(e) => {
-                        wordBoxes[i] = { x: e.bounds.origin.x, y: e.bounds.origin.y, width: e.bounds.size.width, height: e.bounds.size.height };
+                        wordBoxes[i] = {
+                          x: e.bounds.origin.x,
+                          y: e.bounds.origin.y,
+                          width: e.bounds.size.width,
+                          height: e.bounds.size.height,
+                        };
                       }}
-                      style={{ height: wide() ? 32 : 29, justifyContent: "center", paddingLeft: 1, paddingRight: 1, borderTopLeftRadius: tinted(i - 1) ? 0 : 5, borderBottomLeftRadius: tinted(i - 1) ? 0 : 5, borderTopRightRadius: tinted(i + 1) ? 0 : 5, borderBottomRightRadius: tinted(i + 1) ? 0 : 5, backgroundColor: marked(i) ? c().tint : speaking() === i ? c().now : "transparent", borderWidth: 1.5, borderColor: typing() && !stroke() && cursor() === i ? "#2d6fb0" : "transparent" }}
+                      style={{
+                        height: wide() ? 32 : 29,
+                        justifyContent: "center",
+                        paddingLeft: 1,
+                        paddingRight: 1,
+                        borderTopLeftRadius: tinted(i - 1) ? 0 : 5,
+                        borderBottomLeftRadius: tinted(i - 1) ? 0 : 5,
+                        borderTopRightRadius: tinted(i + 1) ? 0 : 5,
+                        borderBottomRightRadius: tinted(i + 1) ? 0 : 5,
+                        backgroundColor: marked(i) ? c().tint : speaking() === i ? c().now : "transparent",
+                        borderWidth: 1.5,
+                        borderColor: typing() && !stroke() && cursor() === i ? "#2d6fb0" : "transparent",
+                      }}
                     >
-                      <Text style={{ fontSize: wide() ? 17 : 16, lineHeight: 24, color: out() && !(restoring() && inStroke(i)) ? c().faint : c().ink }}>{word.text}</Text>
-                      <View style={{ position: "absolute", left: struck(i - 1) ? -1.5 : 0, right: struck(i + 1) ? -1.5 : 0, top: wide() ? 14.5 : 13, height: 1.5, backgroundColor: c().accent, transformOrigin: "left center", scale: [struck(i) ? 1 : 0, 1], transitionProperty: "transform", transitionDuration: reduceMotion() ? 0 : 110, transitionTimingFunction: "ease-out" }} />
+                      <Text
+                        style={{
+                          fontSize: wide() ? 17 : 16,
+                          lineHeight: 24,
+                          color: out() && !(restoring() && inStroke(i)) ? c().faint : c().ink,
+                        }}
+                      >
+                        {word.text}
+                      </Text>
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: struck(i - 1) ? -1.5 : 0,
+                          right: struck(i + 1) ? -1.5 : 0,
+                          top: wide() ? 14.5 : 13,
+                          height: 1.5,
+                          backgroundColor: c().accent,
+                          transformOrigin: "left center",
+                          scale: [struck(i) ? 1 : 0, 1],
+                          transitionProperty: "transform",
+                          transitionDuration: reduceMotion() ? 0 : 110,
+                          transitionTimingFunction: "ease-out",
+                        }}
+                      />
                     </View>
                   );
                 })}
@@ -571,7 +805,9 @@ function Editor(props: { turns: Turn[] }) {
             </View>
           ))}
         </View>
-        <Text style={{ marginTop: wide() ? 18 : 10, fontSize: 12.5, lineHeight: 17, color: c().soft }}>The sound on this page is simulated.</Text>
+        <Text style={{ marginTop: wide() ? 18 : 10, fontSize: 12.5, lineHeight: 17, color: c().soft }}>
+          The sound on this page is simulated.
+        </Text>
       </View>
     </Scroll>
   );
