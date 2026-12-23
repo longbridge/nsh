@@ -2462,6 +2462,16 @@ Headless Chromium over CDP, a published package (`nsh package --target web`), 20
   99 → 76 `Layout`s, 3 → 2 large ones, `UpdateLayoutTree` 26 / 41 ms → 19 / 19 ms, longest task 307 / 362 ms →
   213 / 243 ms; its `Layout` total rose, 21 / 34 ms → 41 / 46 ms. Switching back measures nothing new (one layout
   before and after).
+- Screens stacked under the shown one at `opacity-0 pointer-events-none` (each fades in where it is, as tabs and
+  pages of a desktop app often do), 2026-12-23: a desktop app's whole-window prototype of 13 screens, 22 900
+  elements of which 21 600 sit on the hidden screens with 12 CSS spinners, headless Chromium 159 at 1600×1000 with
+  software rendering, the median of 20 pointer moves each followed by two frames. The browser repainted and
+  re-layerized the hidden screens for each frame a spinner drew (`Layerize` was most of a frame), so the page used
+  the main thread all the time. A view at opacity 0 that takes no pointer events and has no animated opacity now
+  falls asleep once its opacity transition has ended (`updateAsleep`: `.nsh-asleep`, `content-visibility: hidden`):
+  a frame after a pointer move ~50 ms instead of ~150 ms (p95 57 ms instead of 188 ms), the idle main thread ~0.33 s
+  busy a second instead of ~0.99 s. In a page that holds two such apps side by side, ~0.6 s a frame instead of
+  ~3.3 s. Screenshots before and after a navigation between two screens are the same.
 
 ## Linux startup memory budget
 
