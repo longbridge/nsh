@@ -56,6 +56,8 @@
 //! combobox of several values toggles the item and stays open.
 
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     hash::{Hash, Hasher},
     rc::Rc,
     time::Duration,
@@ -69,6 +71,7 @@ use nsh_core::{
     time::{Instant, now},
 };
 use rustc_hash::FxHasher;
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     popup::{self, DropdownFrame, OpenChangeReason, Presence},
@@ -1243,19 +1246,22 @@ pub(crate) fn present(
     popup::dropdown(
         anchor,
         width,
-        // As wide as the trigger (`gpui-component`'s default
-        // `menu_width`); the app's popup style may set another.
-        false,
         parts.cover,
         frame,
         presence,
-        Rc::new(move |sheet| content(lb, sheet, parts, hooks.clone())),
+        Rc::new(move |sheet| content(lb, width, sheet, parts, hooks.clone())),
     )
 }
 
 /// What the popup or sheet holds: the search field, the rows, the `empty`
-/// slot while no item shows, and the footer.
-fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyElement> {
+/// slot while no item shows, and the footer. `width` is the trigger's.
+fn content(
+    lb: Listbox,
+    width: Signal<Option<Points>>,
+    sheet: bool,
+    parts: Parts,
+    hooks: Hooks,
+) -> Vec<AnyElement> {
     let query_changed = hooks.query_changed.clone();
     let field = parts.search;
     let search = when(
@@ -1333,11 +1339,26 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         .app_class(parts.list_class)
         .inline_style(parts.list_style)
         .child(rows);
+    // A popup fits its items, not what else it holds: what `empty` and the
+    // footer say often follows the query (`Create "…"`), and the popup would
+    // change its width under the user's typing. They are as wide as the
+    // popup's inside, which a margin as wide takes back from what they ask
+    // of it.
+    let fitted = !is_terminal() && !sheet;
+    let inside = signal(None::<Points>);
+    let given = move || inside.get().or(width.get()).unwrap_or_default();
     // While a search is under way no item showing is no answer yet, not
     // no match.
     let empty = when(
         move || lb.shown.with(|s| s.rows.is_empty()) && !parts.loading.get(),
-        move || parts.empty.place(|e| e),
+        move || {
+            parts.empty.place(move |e| match fitted {
+                true => e
+                    .w(move || Length::from(given()))
+                    .me(move || Length::from(-given())),
+                false => e,
+            })
+        },
     );
     // A terminal draws a rule under the field, as `Command` does: its
     // border is no Cell there, and the query would run into the first row.
@@ -1345,37 +1366,7 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
         move || field.is_some() && lb.searchable.get() && crate::terminal::is_terminal(),
         crate::terminal::rule_line,
     );
-    // The other platforms' rows tell no width either: a row of no height,
-    // styled as an item and holding the widest title, does. A popup whose
-    // width is `auto()` is then as wide as that title; one of a set width
-    // (the trigger's, by default) wraps it out of sight.
-    let sizer = (!is_terminal() && !sheet).then(|| {
-        // The longest title by characters: no text shaped per item, so a
-        // list of thousands costs no frame.
-        let title = move || {
-            lb.items.with(|items| {
-                items
-                    .iter()
-                    .max_by_key(|i| i.title.chars().count())
-                    .map(|i| i.title.clone())
-                    .unwrap_or_default()
-            })
-        };
-        view()
-            .flex_col()
-            .h(px(0.0))
-            .overflow_hidden()
-            .accessible(false)
-            .accessibility_elements_hidden(true)
-            .child(
-                view()
-                    .flex_shrink(0.0)
-                    .app_class(parts.item_class)
-                    .inline_style(move || parts.item_style.get())
-                    .child(text(title)),
-            )
-            .into_element()
-    });
+    let sizer = fitted.then(|| sizer(lb, width, inside, parts));
     let mut content = vec![
         search.into_element(),
         rule.into_element(),
@@ -1393,9 +1384,159 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
                     .child(footer.content.place(|c| c))
             },
         );
-        content.push(part.into_element());
+        content.push(match fitted {
+            true => view()
+                .w(move || Length::from(given()))
+                .me(move || Length::from(-given()))
+                .child(part)
+                .into_element(),
+            false => part.into_element(),
+        });
     }
     content
+}
+
+/// What `renderItem` draws of `entry`, under a key of its own for `place`.
+/// In the row's content box: it fills the row and shrinks to it, so the
+/// app's `min-w-0` / `flex-1` / a clamped text hold.
+fn drawn_item(parts: Parts, place: &'static str, entry: Memo<Option<SelectEntry>>) -> AnyElement {
+    dynamic(move || {
+        let render = parts.render_item.get()?;
+        let entry = entry.get()?;
+        Some(
+            render
+                .render(format!("{place}:{}", entry.index), entry)
+                .flex_auto(),
+        )
+    })
+}
+
+/// What `renderGroup` draws of a section's title and its first item, under
+/// a key of its own for `place`. In the header's box, as a child of its
+/// own: it fills and shrinks to the header (a view's default is
+/// `shrink-0`).
+fn drawn_group(
+    parts: Parts,
+    place: &'static str,
+    group: Memo<Option<(SharedString, usize)>>,
+) -> AnyElement {
+    dynamic(move || {
+        let render = parts.render_group.get()?;
+        let (title, first) = group.get()?;
+        Some(
+            render
+                .render(format!("{place}:{first}"), SelectGroup { title })
+                .flex_auto(),
+        )
+    })
+}
+
+/// How many of the longest titles [`widest`] measures.
+const MEASURED: usize = 8;
+
+/// Which of `titles` is the widest: the longest few by columns (a CJK
+/// character is two), measured. A list of thousands shapes no more text
+/// than that.
+fn widest<'a>(titles: impl Iterator<Item = (usize, &'a str)>) -> Option<usize> {
+    let mut longest = BinaryHeap::with_capacity(MEASURED + 1);
+    for (at, title) in titles {
+        longest.push(Reverse((title.width(), Reverse(at), title)));
+        if longest.len() > MEASURED {
+            longest.pop();
+        }
+    }
+    longest
+        .into_iter()
+        .map(|Reverse((_, Reverse(at), title))| (measure_text("", title), Reverse(at)))
+        .max_by(|a, b| a.0.0.total_cmp(&b.0.0).then(a.1.cmp(&b.1)))
+        .map(|(_, Reverse(at))| at)
+}
+
+/// What gives a popup its width: its rows are made as they come into view,
+/// so they tell none. Rows of no height, unseen and unheard, drawn as the
+/// item with the widest title and the header with the widest are. Of all
+/// the items rather than the ones the query leaves: the list keeps its
+/// width while the user types, as it does while they scroll.
+///
+/// It is at least as wide as the trigger (`width`) too. The popup has that
+/// as its minimum already, unless the app's style sets another (`min-w-32`,
+/// meant as one more floor): then this makes up for it, inside the popup's
+/// padding and border. `inside` is told how wide the popup's inside is.
+fn sizer(
+    lb: Listbox,
+    width: Signal<Option<Points>>,
+    inside: Signal<Option<Points>>,
+    parts: Parts,
+) -> AnyElement {
+    let floor = signal(Points::ZERO);
+    let entry = computed(move || {
+        lb.items.with(|items| {
+            let at = widest(items.iter().map(|i| &*i.title).enumerate())?;
+            Some(SelectEntry::of(&items[at], at))
+        })
+    });
+    let group = computed(move || {
+        lb.items.with(|items| {
+            let at = widest(items.iter().enumerate().filter_map(|(at, item)| {
+                let title = item.group.as_ref()?;
+                let first = at == 0 || items[at - 1].group.as_ref() != Some(title);
+                first.then_some((at, &**title))
+            }))?;
+            Some((items[at].group.clone()?, at))
+        })
+    });
+    let custom_item = computed(move || parts.render_item.with(Option::is_some));
+    let custom_group = computed(move || parts.render_group.with(Option::is_some));
+    let grouped = computed(move || group.with(Option::is_some));
+    view()
+        .flex_col()
+        .h(px(0.0))
+        .overflow_hidden()
+        .pointer_events(PointerEvents::None)
+        .accessible(false)
+        .accessibility_elements_hidden(true)
+        .self_stretch()
+        .on_layout(move |frame: &Bounds<Points>| {
+            inside.set(Some(frame.size.width));
+            let sides = frame.origin.x * 2.0;
+            let trigger = width.get_untracked().unwrap_or_default();
+            if frame.size.width + sides + px(0.5) < trigger {
+                floor.set(trigger - sides);
+            }
+        })
+        .child(view().w(move || Length::from(floor.get())))
+        .child(
+            view()
+                .flex_shrink(0.0)
+                .focusable(false)
+                .app_class(parts.item_class)
+                .inline_style(move || parts.item_style.get())
+                .child(dynamic(move || match custom_item.get() {
+                    true => drawn_item(parts, "sizer", entry),
+                    false => text(move || {
+                        entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
+                    })
+                    .into_element(),
+                })),
+        )
+        .child(when(
+            move || grouped.get(),
+            move || {
+                view()
+                    .flex_shrink(0.0)
+                    .focusable(false)
+                    .app_class(parts.group_class)
+                    .inline_style(parts.group_style)
+                    .child(dynamic(move || match custom_group.get() {
+                        true => drawn_group(parts, "sizer", group),
+                        false => text(move || {
+                            group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
+                        })
+                        .into_element(),
+                    }))
+            },
+        ))
+        .into_element()
 }
 
 /// The row the list shows at `at`: a section's header or an item.
@@ -1429,18 +1570,7 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
         })
         .child(dynamic(move || {
             if custom.get() {
-                let content = dynamic(move || {
-                    let render = parts.render_group.get()?;
-                    let (title, first) = group.get()?;
-                    // In the header's box, as a child of its own: it fills and
-                    // shrinks to the header (a view's default is `shrink-0`).
-                    Some(
-                        render
-                            .render(format!("group:{first}"), SelectGroup { title })
-                            .flex_auto(),
-                    )
-                });
-                return content;
+                return drawn_group(parts, "group", group);
             }
             // A terminal's header reads apart from the rows under it:
             // bold, in the muted foreground.
@@ -1552,17 +1682,7 @@ fn item_row(lb: Listbox, entry: Memo<Option<Row>>, parts: Parts, hooks: Hooks) -
         })
         .child(dynamic(move || {
             if custom.get() {
-                return dynamic(move || {
-                    let render = parts.render_item.get()?;
-                    let entry = entry.get()?;
-                    // In the row's content box: it fills the row and shrinks to
-                    // it, so the app's `min-w-0` / `flex-1` / a clamped text hold.
-                    Some(
-                        render
-                            .render(format!("item:{}", entry.index), entry)
-                            .flex_auto(),
-                    )
-                });
+                return drawn_item(parts, "item", entry);
             }
             let title = text(move || {
                 item.with(|i| i.as_ref().map(|i| i.title.clone()).unwrap_or_default())
