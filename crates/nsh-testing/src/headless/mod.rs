@@ -8268,6 +8268,31 @@ mod tests {
         app.wait_for("up b").unwrap();
     }
 
+    /// Every platform whose Tab stops at views gives the focused one its
+    /// keys, but a terminal, whose host delivers them.
+    #[test]
+    fn a_focused_view_hears_its_keys_on_the_desktops_and_the_web() {
+        use nsh_core::platform::{Idiom, Os};
+        for (os, idiom, hears) in [
+            (Os::MacOs, Idiom::Desktop, true),
+            (Os::Windows, Idiom::Desktop, true),
+            (Os::Linux, Idiom::Desktop, true),
+            (Os::Web, Idiom::Desktop, true),
+            (Os::MacOs, Idiom::Terminal, false),
+        ] {
+            let mut config = EngineConfig::new(crate::windowed_root::<KeyBubble>());
+            config.environment.os = os;
+            config.environment.idiom = idiom;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key("left").unwrap();
+            for heard in ["down ArrowLeft", "ancestor ArrowLeft false", "up ArrowLeft"] {
+                assert_eq!(app.shows(heard), hears, "{heard} on {os:?} {idiom:?}");
+            }
+        }
+    }
+
     /// A focusable pad that says when its keys and touches happened.
     #[component]
     fn TimedPad() -> impl IntoElement {

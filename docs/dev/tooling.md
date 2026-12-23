@@ -514,7 +514,9 @@ views that report it:
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused
-  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on a desktop, the
+  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on the desktops and the
+  web (`Headless::delivers_raw_input`), the focused view hears `KeyDown` and, once the key is up, `KeyUp`, which the
+  core bubbles, and a captured key stops there; then, on a desktop, the
   application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`) chooses its item with that shortcut
   (`MenuItem::find_shortcut`, keeping `MenuAction::fires_while_editing` while an input has the focus) and the root
   hears `Menu`, as the platforms' menus do after the keymap; else, on the desktops (macOS, Windows, Linux), the web and in a

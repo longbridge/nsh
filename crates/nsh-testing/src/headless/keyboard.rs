@@ -6,8 +6,8 @@
 //! focus is reports `onKeyCommand`; Return and Space on a focused control
 //! (in the newest modal over its window, if one shows) fire only the
 //! focus' own bindings (`KeyOptions::for_focus`), else they press the
-//! control. Then, on Linux (the simulated backend whose raw path
-//! delivers input), a view that has the keyboard focus hears the press
+//! control. Then, on the desktops and the web, a view that has the
+//! keyboard focus hears the press
 //! (its `on_key_down` and its ancestors'), the capture rule of it or of an
 //! enabled view around it deciding whether the platform keeps it
 //! (`capture_keys`): a captured press types nothing and runs no default,
@@ -184,7 +184,7 @@ impl Headless {
     /// [`Headless::press_key`] does, holds it for `repeats` auto-repeats
     /// (a binding that repeats fires on each, one that does not stays
     /// quiet), then lets it go: the release goes to the view focused then,
-    /// on Linux.
+    /// on the desktops and the web.
     pub fn hold_key(&mut self, keys: &str, repeats: usize) -> Result<(), String> {
         self.step(format!("keyboard.hold({keys}, {repeats})"));
         if self.send_key_as(keys, false, repeats == 0)? {
@@ -604,12 +604,14 @@ impl Headless {
         self.send(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
     }
 
-    /// Whether the platform gives a view its own input — a focused view its
-    /// keys, a view under the wheel its scrolling: Linux, outside a terminal
-    /// (the terminal host reads and delivers its own).
-    pub(super) fn delivers_raw_input(&self) -> bool {
-        self.environment.os == Os::Linux
-            && self.environment.idiom != nsh_core::platform::Idiom::Terminal
+    /// Whether a focused view hears its keys (`KeyDown`, `KeyUp`) here: on
+    /// the desktops and the web, outside a terminal (the terminal host reads
+    /// and delivers its own).
+    fn delivers_raw_input(&self) -> bool {
+        matches!(
+            self.environment.os,
+            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+        ) && self.environment.idiom != nsh_core::platform::Idiom::Terminal
     }
 
     /// Whether Tab stops at views (not only inputs), as on the desktops
