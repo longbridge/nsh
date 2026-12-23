@@ -6886,6 +6886,23 @@ class Player {
     requestAnimationFrame((t) => this.shaderFrame(t));
   }
 
+  /**
+   * The shaders' views in the order a frame draws them. When pictures are
+   * due, those they show draw before they are taken: what a view holds
+   * before it, what comes before it in the surface too (its backdrop), and
+   * the screens' last, which picture all.
+   */
+  shadersInOrder() {
+    const views = [...this.shaderViews];
+    if (views.length < 2 || !views.some((el) => el._shader?.stale)) return views;
+    const screen = (el) => el._shader?.layer.role >= 3;
+    return views.sort((a, b) => {
+      if (screen(a) !== screen(b)) return screen(a) ? 1 : -1;
+      const at = a.compareDocumentPosition(b);
+      return at & 16 ? 1 : at & 8 ? -1 : at & 4 ? -1 : at & 2 ? 1 : 0;
+    });
+  }
+
   shaderFrame(t) {
     this.shaderFrameQueued = false;
     // A loss or a restore whose event has not come yet (`shaderLost`).
@@ -6897,7 +6914,7 @@ class Player {
     let again = false;
     let shared = false;
     const now = performance.now();
-    for (const el of [...this.shaderViews]) {
+    for (const el of this.shadersInOrder()) {
       const s = el._shader;
       if (!s) {
         this.shaderViews.delete(el);

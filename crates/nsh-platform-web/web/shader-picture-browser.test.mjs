@@ -229,3 +229,41 @@ test("a picture draws text in the DOM's font, letter spacing and figures", { ski
   near(inked(got.spaced), inked(got.tight) + 30, 1, 'letter spacing');
   near(inked(got.both), got.both.width - 10, 10, 'both');
 });
+
+test('a picture is taken after the shaders in it drew their frame, once', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const outer = add(root, [0, 0, 100, 100]);
+    const inner = add(outer, [0, 0, 100, 100]);
+    inner._shaderCanvas = document.createElement('canvas');
+    inner._shaderCanvas.width = inner._shaderCanvas.height = 100;
+    inner._shaderCanvas._shaderOutput = true;
+    inner.append(inner._shaderCanvas);
+    let color = 'rgb(255,0,0)';
+    const drawn = [];
+    player.renderShader = (el) => {
+      drawn.push(el === outer ? 'outer ' + pixel(outer._shader.pictures[0], 50, 50) : 'inner');
+      if (el === inner) {
+        const g = inner._shaderCanvas.getContext('2d');
+        g.fillStyle = color;
+        g.fillRect(0, 0, 100, 100);
+      }
+      return true;
+    };
+    player.fitSharedCanvas = () => {};
+    let pictures = 0;
+    const paintHost = player.paintHost;
+    player.paintHost = function (...args) { pictures++; return paintHost.apply(this, args); };
+    // Mounted first, as a parent is.
+    shader(outer, 0);
+    shader(inner, 0);
+    for (const c of ['rgb(255,0,0)', 'rgb(0,128,0)']) {
+      color = c;
+      inner._shader.stale = 0;
+      inner._shader.dirty = true;
+      outer._shader.stale = 1;
+      player.shaderFrame(0);
+    }
+    return { drawn, pictures };
+  `);
+  assert.deepEqual(got, { drawn: ['inner', 'outer 255,0,0,255', 'inner', 'outer 0,128,0,255'], pictures: 2 });
+});

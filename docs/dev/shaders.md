@@ -490,7 +490,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   canvas) and isolates its stacking. While `paintHost` paints them it lifts `nsh-fx` (`nsh-painting` turns CSS
   transitions off for that moment). A `MutationObserver` with capture `scroll` and `load` listeners marks the
   content stale, as `["shi"]` does; stale pictures are painted again in `shaderFrame`, at most once per animation
-  frame. `shownChange` ignores the shaders' own canvases and painting's class toggles.
+  frame. The shaders in a view draw before it takes its picture (`shadersInOrder`). `shownChange` ignores the
+  shaders' own canvases and painting's class toggles.
 - **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), watched by one
   observer on the root for every backdrop shader; readers due in the same frame near each other share one painting
   (`shareBackdrops`, "Shared backdrops" above).
