@@ -123,7 +123,7 @@ pub(crate) use self::{
     animated::LiveNode,
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
-    component::{AnyInstance, caught, panic_message},
+    component::{Above, AnyInstance, caught, panic_message},
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,

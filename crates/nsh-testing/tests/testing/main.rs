@@ -1317,7 +1317,24 @@ fn content_kept_as_the_component_around_it_is_made_again_works() {
         .unwrap()
         .join("queries/KeptContent.test.tsx");
     let results = run_file(&run, &file, &mut |_| {}).unwrap();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
+}
+
+/// `<Menu>{items().map(..)}</Menu>` and `<Popover>{on() ? a : b}</Popover>`:
+/// the one child follows the signals its expression reads while it shows.
+#[test]
+fn a_lazy_component_s_lone_child_follows_its_expression() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo().parent().unwrap().join("queries/LoneChild.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 2);
     for result in &results {
         assert!(result.failure.is_none(), "{result:?}");
     }

@@ -3270,7 +3270,12 @@ pub(crate) fn ime(
             if wparam.0 != 0 {
                 place_custom_ime(surface, &view, hwnd);
             }
-            return Some(LRESULT(0));
+            // The default handling shows and hides the thread's IME window,
+            // which draws the candidates of IMM32 input methods. The app
+            // draws the composition.
+            let lparam = LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
+            // SAFETY: default handling of the window's message.
+            return Some(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) });
         }
         match msg {
             WM_IME_STARTCOMPOSITION => {

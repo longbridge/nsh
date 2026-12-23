@@ -1617,8 +1617,11 @@ impl<M: TextEngine> Core<M> {
                         }
                     }
                     // Its content extent is measured another way
-                    // (`scroll_extent`): laid out again to report it.
-                    if centers_content(&scroll.behavior) != centered
+                    // (`scroll_extent`): laid out again to report it. Right
+                    // to left, short content of a view that can zoom lies
+                    // elsewhere (`Core::frame_geometry`).
+                    let moved = scroll.behavior.zooms() != zoomed && scroll.horizontal && node.rtl;
+                    if (centers_content(&scroll.behavior) != centered || moved)
                         && let Some(layout) = node.layout
                     {
                         self.layout.mark_dirty(layout);
