@@ -1,4 +1,12 @@
-// Packing a case for a trip, an original design for Native Shell.
+// Our own idea.
+//
+// An open case, seen from above. A tap sends a thing to its own place in it, or back; a drag
+// carries it there by hand. The case says how full it is, the forecast says what is missing,
+// and closing the case folds the lid over everything.
+//
+// What to take: `createPacking` holds what is packed, `plan` says where all of
+// it lies at a window's size, `Thing` moves one thing between the two places it
+// can be, `Lid` closes the case.
 import {
   type AnimatedValue,
   Canvas,
@@ -19,12 +27,6 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button, Toggle } from "nsh/base";
-
-// An open case, seen from above. A tap sends a thing to its own place in it, or back; a drag
-// carries it there by hand. The case says how full it is, the forecast says what is missing,
-// and closing the case folds the lid over everything.
-// `createPacking` holds what is packed, `plan` says where all of it lies at a window's size,
-// `Thing` moves one thing between the two places it can be, `Lid` closes the case.
 
 /** Springs there, or is there at once for people who ask for less motion. */
 function springTo(value: AnimatedValue, to: number, config: Parameters<AnimatedValue["spring"]>[1]) {

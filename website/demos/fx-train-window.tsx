@@ -1,10 +1,14 @@
 // Our own idea.
-import { colorScheme, createAnimatedValue, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // A journey by train. The land outside is one shader that knows the whole line:
 // the finger on the line below writes one animated value, and the window shows the
 // place it points at. Left alone it is where the train is, rolling on slowly.
+//
+// What to take: LAND draws the view of any place on the line from one number,
+// `place`. `Journey` is the line with its finger and keys; put your own stops
+// in `STOPS`.
+import { colorScheme, createAnimatedValue, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 type Stop = { name: string; due: number; note?: string; brief?: string };
 const at = (hour: number, minute: number) => hour * 60 + minute;

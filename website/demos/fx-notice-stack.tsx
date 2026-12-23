@@ -1,6 +1,5 @@
-import { announce, cleanup, computed, createAnimatedValue, Easing, effect, type JSX, type KeyEvent, mount, type PanEvent, reduceMotion, Scroll, type ScrollRef, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+// Our own idea.
+//
 // A day's notices on a phone, in piles by sender. A press opens a pile like a hand
 // of cards. What the finger moves is what goes: a closed pile as a whole, one card
 // of an open pile; to the left it is cleared, to the right it is put off until the
@@ -10,8 +9,10 @@ import { Button } from "nsh/base";
 // which takes no room. Where it would push something away (an open pile, a pile under
 // a finger, a sender without a pile) it waits, and a small button says so.
 //
-// `createNotices` holds what is where; `place` turns that into positions; the views
-// only go where they are told.
+// What to take: `createNotices` holds what is where, with its undo. `place`
+// turns that into positions, and `Card` is the one the finger throws.
+import { announce, cleanup, computed, createAnimatedValue, Easing, effect, type JSX, type KeyEvent, mount, type PanEvent, reduceMotion, Scroll, type ScrollRef, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 // ---------------------------------------------------------------------------
 // Notices
