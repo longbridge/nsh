@@ -13,6 +13,8 @@ import {
   type CanvasRenderingContext2D,
   cleanup,
   computed,
+  effect,
+  lifecycle,
   mount,
   reduceMotion,
   Scroll,
@@ -20,6 +22,7 @@ import {
   signal,
   Text,
   type TextStyle,
+  untracked,
   View,
   type ViewRef,
   type ViewStyle,
@@ -117,6 +120,8 @@ const BEFORE = 240; // seconds of the chart before anything went wrong
 const SAMPLE = 4;
 /** The demo hurries while the agent works, and keeps real time while it waits. */
 const HURRY = 20;
+/** Milliseconds between two looks at the agent: the chart's end moves by less than a point in one. */
+const TICK = 100;
 
 const clock = (t: number) => {
   const m = 9 * 60 + 40 + Math.floor(t / 60);
@@ -183,17 +188,23 @@ function createIncident() {
   let timer: ReturnType<typeof setInterval> | undefined;
   const run = () => {
     clearInterval(timer);
+    if (lifecycle() === "background") return;
     if (mode() === "working") {
       timer = setInterval(() => {
-        advance(HURRY / 20);
+        advance((HURRY * TICK) / 1000);
         if (mode() === "working") return;
         turned = performance.now();
         run();
-      }, 50);
+      }, TICK);
     } else if (mode() === "asking" || mode() === "paused") timer = setInterval(() => advance(1), 1000);
   };
   cleanup(() => clearInterval(timer));
   start();
+  // Nobody sees a hidden tab: the agent waits there.
+  effect(() => {
+    lifecycle();
+    untracked(run);
+  });
 
   const go = (to: Mode) => {
     if (tooSoon()) return;
