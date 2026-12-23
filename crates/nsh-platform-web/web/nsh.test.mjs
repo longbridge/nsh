@@ -5538,6 +5538,156 @@ test("frameRate limits only time-driven shader frames", () => {
   }
 });
 
+/**
+ * Runs `f` with a player whose shaders draw: `mount(role, animated)` adds a
+ * view with one animated uniform, `drawn` lists each draw as `[view, uniform]`,
+ * `frames` the animation frames asked for, and `run(t)` runs those asked for
+ * before `t`, to the end of their microtasks.
+ */
+async function withShaderFrames(f) {
+  const { gl } = sizedGl();
+  const { player } = shaderPlayer({ gl, program: drawingProgram });
+  delete player.shaderDirty;
+  player.size = [200, 100];
+  const drawn = [];
+  const { drawShader } = player;
+  player.drawShader = function (el, t) {
+    drawn.push([el, new Float32Array(el._shader.words.buffer)[0]]);
+    return drawShader.call(this, el, t);
+  };
+  const mount = (role = 0, animated = false) => {
+    const el = sizedView(100, 50, role);
+    Object.assign(el, { classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, getBoundingClientRect() {} });
+    Object.assign(el._shader, { dirty: false, fresh: [], words: new Uint32Array(1) });
+    Object.assign(el._shader.layer, { animated, slots: [[0, 0]] });
+    player.shaderViews.add(el);
+    return el;
+  };
+  let frames = [];
+  const saved = [globalThis.requestAnimationFrame, globalThis.devicePixelRatio];
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.devicePixelRatio = 1;
+  const run = async (t) => {
+    const due = frames;
+    frames = [];
+    for (const callback of due) callback(t);
+    await task();
+  };
+  try {
+    await f({ player, mount, drawn, run, asked: () => frames.length });
+  } finally {
+    [globalThis.requestAnimationFrame, globalThis.devicePixelRatio] = saved;
+  }
+}
+
+test("a shader draws what the engine's frame writes in that frame, once", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const still = mount();
+    let value = 0;
+    // A spring: it moves a uniform twice in a batch, and wants more frames.
+    player.wasm.nsh_frame = () => {
+      player.shaderSlot(still, 0, value + 0.5);
+      player.shaderSlot(still, 0, ++value);
+      if (value < 3) player.requestFrame();
+      return -1;
+    };
+    player.requestFrame();
+    for (let i = 1; i <= 3; i++) {
+      await run(i * 16);
+      assert.deepEqual(drawn.splice(0), [[still, i]], `frame ${i}`);
+    }
+    assert.equal(asked(), 0, "nothing asks for a frame at rest");
+  });
+});
+
+test("a shader that runs all the time draws once a frame, after the engine", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const runs = mount(0, true);
+    let value = 0;
+    player.wasm.nsh_frame = () => {
+      player.shaderSlot(runs, 0, ++value);
+      if (value < 3) player.requestFrame();
+      return -1;
+    };
+    // The shader asked for its frame before the animation starts.
+    player.shaderDirty(runs);
+    await run(0);
+    drawn.length = 0;
+    player.requestFrame();
+    for (let i = 1; i <= 5; i++) await run(i * 16);
+    assert.deepEqual(drawn.map(([, v]) => v), [1, 2, 3, 3, 3]);
+  });
+});
+
+test("what a view's observer marks after the engine's frame draws in that frame", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const effect = mount();
+    player.wasm.nsh_frame = () => {
+      // As a `MutationObserver` runs, once the callback is over.
+      queueMicrotask(() => player.shaderDirty(effect));
+      return -1;
+    };
+    player.requestFrame();
+    await run(16);
+    assert.equal(drawn.length, 1);
+    assert.equal(asked(), 0);
+  });
+});
+
+test("a shader changed outside a frame waits for the next one", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const view = mount();
+    // Pointer moves: several between two frames.
+    for (const v of [1, 2, 3]) player.shaderSlot(view, 0, v);
+    await task();
+    assert.deepEqual(drawn, []);
+    assert.equal(asked(), 1);
+    await run(16);
+    assert.deepEqual(drawn, [[view, 3]]);
+    // One out of sight draws nothing, and asks for nothing more.
+    view._shaderVisible = false;
+    player.shaderSlot(view, 0, 4);
+    await run(32);
+    assert.equal(drawn.length, 1);
+    assert.equal(asked(), 0);
+  });
+});
+
+test("a transition the engine's frame starts draws its first frame once", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const change = mount(2);
+    player.view = () => change;
+    player.paintInputs = (el) => (el._shader.stale = 0);
+    player.wasm.nsh_frame = () => {
+      player.op_sht(["sht", 1, 1e6]);
+      return -1;
+    };
+    player.requestFrame();
+    await run(16);
+    assert.equal(drawn.length, 1, "in the frame it starts");
+    await run(32);
+    assert.equal(drawn.length, 2, "and it goes on in the next");
+  });
+});
+
+test("an app that stops leaves the frame its shaders asked for", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const view = mount();
+    let stepped = 0;
+    player.wasm.nsh_frame = () => (stepped++, -1);
+    player.requestFrame();
+    player.shaderDirty(view);
+    // What `stop` does with the engine's.
+    player.frame = false;
+    await run(16);
+    assert.equal(stepped, 0);
+    assert.equal(drawn.length, 1);
+    player.shaderDirty(view);
+    await run(32);
+    assert.equal(drawn.length, 2, "later changes still draw");
+  });
+});
+
 test("a screen effect over an animated shader asks for one shader frame at a time", () => {
   const { gl } = sizedGl();
   const { player } = shaderPlayer({ gl, program: drawingProgram });

@@ -2022,7 +2022,11 @@ class Player {
     this.trapped = false;
     // An `nsh_pump` is queued (`requestPump`).
     this.pumpRequested = false;
-    this.frame = 0;
+    // Whether the engine waits for the next animation frame
+    // (`requestFrame`), and the one callback it shares with the shaders
+    // (`askFrame`).
+    this.frame = false;
+    this.frameAsked = false;
     this.measure = measureContext();
     this.measureUses = 0;
     this.metricsCache = new Map();
@@ -3291,8 +3295,8 @@ class Player {
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
-    cancelAnimationFrame(this.frame);
-    this.frame = 0;
+    // Shaders that wait for the same callback still draw in it.
+    this.frame = false;
     clearTimeout(this.keeper?.timer);
     this.keeper = null;
     this.layoutEnds = this.layoutRuns = null;
@@ -3364,18 +3368,47 @@ class Player {
    * run, or JS asked for one. */
   requestFrame() {
     this.deadlineSoon();
-    if (this.frame) return;
-    this.frame = requestAnimationFrame((now) => {
-      this.frame = 0;
-      this.frameAt = performance.now();
-      // What the frame changes is drawn in it (`drawSoon`).
-      this.inFrame = true;
-      try {
-        this.call((w) => w.nsh_frame(this.frameTime(now), 1));
-      } finally {
-        this.inFrame = false;
-      }
-    });
+    this.frame = true;
+    this.askFrame();
+  }
+
+  /**
+   * Asks for the next animation frame, once for the engine and the shaders:
+   * with a callback each, shaders whose callback came first would draw
+   * before the engine moved what they read.
+   */
+  askFrame() {
+    if (this.frameAsked) return;
+    this.frameAsked = true;
+    requestAnimationFrame((now) => this.runFrame(now));
+  }
+
+  /**
+   * An animation frame: the engine steps its animations, then the shaders
+   * draw, once, with what it wrote, so a shader shows the same moment as
+   * the views the same value moves. They draw in a microtask, after those
+   * the engine's writes queued: canvases draw (`drawSoon`), and the
+   * observers mark the pictures that show a changed view (`watchInputs`).
+   */
+  runFrame(now) {
+    this.frameAsked = false;
+    if (!this.frame) {
+      if (this.shaderFrameQueued) this.shaderFrame(now);
+      return;
+    }
+    this.frame = false;
+    this.frameAt = performance.now();
+    // What the frame changes is drawn in it (`drawSoon`, `shaderDirty`).
+    this.inFrame = this.shadersWait = true;
+    try {
+      this.call((w) => w.nsh_frame(this.frameTime(now), 1));
+    } finally {
+      this.inFrame = false;
+      queueMicrotask(() => {
+        this.shadersWait = false;
+        if (this.shaderFrameQueued) this.shaderFrame(now);
+      });
+    }
   }
 
   /**
@@ -6221,7 +6254,7 @@ class Player {
       // its `sample_to` held while it goes back toward `sample_from`.
       s.running = { start: now - (r.ms - (now - r.start)), ms: r.ms, reverse: !r.reverse, held: !r.held };
       if (!s.running.held) s.stale |= 8;
-      if (this.renderShader(el, now)) this.shaderDirty(el);
+      if (this.renderShader(el, now)) this.shaderStarted(el);
       else this.shaderFailed(el);
       return;
     }
@@ -6245,7 +6278,7 @@ class Player {
     s.fresh[3] = true;
     s.stale |= 8;
     host.classList.add("nsh-fx");
-    if (this.renderShader(el, performance.now())) this.shaderDirty(el);
+    if (this.renderShader(el, performance.now())) this.shaderStarted(el);
     else this.shaderFailed(el);
   }
 
@@ -6324,7 +6357,7 @@ class Player {
     }
     host._navOverlay = o;
     this.shaderViews.add(o);
-    this.shaderDirty(o);
+    this.shaderStarted(o);
     // Its frames end it (`shaderFrame`); without them (a hidden tab) this
     // does, and the change is reported on time all the same.
     const running = o._shader.running;
@@ -7056,7 +7089,15 @@ class Player {
     if (el._shader) el._shader.dirty = true;
     if (this.shaderFrameQueued) return;
     this.shaderFrameQueued = true;
-    requestAnimationFrame((t) => this.shaderFrame(t));
+    // Marked by the engine's frame, it draws at the end of that one
+    // (`runFrame`); anything else waits for the next.
+    if (!this.shadersWait) this.askFrame();
+  }
+
+  /** A transition drew its first frame as it started: it goes on with the next animation frame, not again in the one it started in. */
+  shaderStarted(el) {
+    el._shader.started = Boolean(this.shadersWait);
+    this.shaderDirty(el);
   }
 
   /**
@@ -7101,6 +7142,8 @@ class Player {
         this.shaderViews.delete(el);
         continue;
       }
+      const started = s.started;
+      s.started = false;
       if (s.layer.role >= 3 && !s.nav) this.screenShown(el);
       if (!el.isConnected) {
         // A page's or a dialog's overlay whose host went: it ends.
@@ -7113,6 +7156,11 @@ class Player {
       }
       const runs = (s.layer.animated && s.since != null) || Boolean(s.running);
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
+      if (started) {
+        // Its first frame was drawn as it started, in this very frame.
+        again = true;
+        continue;
+      }
       const hz = s.layer.frameRate;
       const changed = s.dirty || s.stale;
       if (hz && !changed && !s.running && t + 1e-6 < s.nextFrame) {
@@ -7148,7 +7196,7 @@ class Player {
     // would run the next frame twice, and each of those twice again.
     if (again && !this.shaderFrameQueued) {
       this.shaderFrameQueued = true;
-      requestAnimationFrame((t) => this.shaderFrame(t));
+      this.askFrame();
     }
   }
 

@@ -421,6 +421,42 @@ test("a screen effect pictures each frame of an animated shader, whichever mount
   }
 });
 
+test("each frame shows an effect and the views the engine's frame moved at the same moment", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    // One that draws all the time: it asked for its frame before the animation starts.
+    mount(add(root, [0, 200, 50, 50]), 0, null, true);
+    const effect = mount(add(root, [0, 0, 200, 40], '', '<div style="left:0;top:0;width:20px;height:20px;background:rgb(255,0,0)"></div>'), 1, 0);
+    const child = effect.firstElementChild;
+    await frames(4);
+    const { drawShader } = Player.prototype;
+    let draws = 0;
+    player.drawShader = function (el, t) { if (el === effect) draws++; return drawShader.call(this, el, t); };
+    const apart = [], drawn = [];
+    let at = 0;
+    await new Promise((done) => {
+      player.wasm = {
+        nsh_frame() {
+          at += 10;
+          child.style.left = at + 'px';
+          // What this frame shows, once all its callbacks ran.
+          setTimeout(() => {
+            apart.push(ink(effect._shaderCanvas)[0] - at);
+            drawn.push(draws);
+            draws = 0;
+            if (at < 100) player.requestFrame();
+            else done();
+          }, 0);
+        },
+      };
+      player.requestFrame();
+    });
+    draws = 0;
+    await frames(5);
+    return { apart, drawn, rest: draws };
+  `);
+  assert.deepEqual(got, { apart: Array(10).fill(0), drawn: Array(10).fill(1), rest: 0 });
+});
+
 test("the pictures of a frame list the browser's animations once", { skip: !chromium }, async () => {
   const got = await inPage(`
     const list = root.getAnimations.bind(root);
