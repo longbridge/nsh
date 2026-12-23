@@ -178,10 +178,6 @@ expect Count c: 0
 absent Count b: 0
 expect Layout h([a* b]:200 [c*])
 expect Active a+ c+
-# Pressing the displayed tab is observable even without a selection change.
-tap text:Tab c*
-expect Presses c Moves -
-expect Active a+ c+
 frame parent:parent:parent:id:tab-b 60 0 60 24
 style parent:parent:parent:id:tab-a backgroundColor #336699ff
 prop parent:parent:parent:id:tab-b role tab
@@ -208,7 +204,6 @@ touch end
 absent Drop into
 absent Preview a
 expect Layout h([b*]:200 [c a*])
-expect Presses cba Moves aend
 expect Count a: 1
 expect Removed none
 # The ref closes a panel (its group goes), and zooms the group of c.
@@ -231,8 +226,6 @@ covers [props] DockArea.renderPanel
 covers [props] DockArea.renderDropIndicator
 covers [props] DockArea.renderDragPreview
 covers [events] DockArea.onLayoutChange
-covers [events] DockArea.onTabPress
-covers [events] DockArea.onPanelMove
 covers [events] DockArea.onPanelRemove
 covers [events] DockArea.onZoomChange
 covers [events] DockArea.onPanelActiveChange

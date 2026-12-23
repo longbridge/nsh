@@ -52,11 +52,11 @@ use nsh_core::{
 use super::{
     area::Group,
     dock_area::{
-        AreaCx, DockAreaEvent, DockDropIndicator, DockPanel, DockTab, DockTarget, DropAt, GroupRefs,
-        Strip, TabDrag, Zone,
+        AreaCx, DockAreaEvent, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, Strip,
+        TabDrag, Zone,
     },
     drag::{DropPlaceholderBounds, split_placement_at},
-    layout::{NodeId, PanelId},
+    layout::{InsertTarget, NodeId, PanelId},
 };
 use crate::autoscroll::{AUTOSCROLL_INNER_ZONE, AUTOSCROLL_PERIOD_MS, edge_speed};
 
@@ -492,10 +492,7 @@ pub(crate) fn tab(
         .app_class(a.props.tab_class)
         .inline_style(a.props.tab_style)
         .element_ref(&me)
-        .on_press(move || {
-            a.select(&pressed);
-            a.emit(DockAreaEvent::TabPress(pressed.clone()));
-        })
+        .on_press(move || a.select(&pressed))
         .on_mouse_enter(move |_: &MouseEvent| {
             hovered.replace(true);
         })
@@ -683,11 +680,12 @@ impl Strip {
         if !self.viewport.contains(&pointer) || self.limit <= Points::ZERO {
             return None;
         }
+        // A slower ramp gives the user time to aim between narrow tabs.
         let dx = edge_speed(
             pointer.x - self.viewport.left(),
             self.viewport.size.width,
             AUTOSCROLL_INNER_ZONE,
-        );
+        ) * 0.25;
         let x = (self.offset + dx).max(Points::ZERO).min(self.limit);
         (x != self.offset).then_some((self.view, x))
     }
@@ -868,18 +866,22 @@ impl AreaCx {
             }
             return;
         };
-        let target = DockTarget {
-            group: at.group.as_u64(),
-            side: at.side,
-            index: at.index,
-            ..Default::default()
+        let target = match at.side {
+            Some(placement) => InsertTarget::Split {
+                node: at.group,
+                placement,
+                size: None,
+            },
+            None => InsertTarget::Tabs {
+                node: at.group,
+                ix: at.index,
+                activate: true,
+            },
         };
         if self.compact.get_untracked() {
             self.current.set(Some(at.group));
         }
-        if self.edit(|area| area.move_panel(drag.panel.clone(), target.insert_target())) {
-            self.emit(DockAreaEvent::PanelMove(drag.panel, target));
-        }
+        self.edit(|area| area.move_panel(drag.panel, target));
     }
 
     /// Whether a tab released at `pointer` (in the root view's

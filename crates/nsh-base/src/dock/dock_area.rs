@@ -214,7 +214,7 @@ impl DockPanelOptions {
     }
 }
 
-/// Where `movePanel` puts a panel, also reported by `onPanelMove`.
+/// Where `movePanel` puts a panel.
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct DockTarget {
@@ -238,7 +238,7 @@ pub struct DockTarget {
 }
 
 impl DockTarget {
-    pub(super) fn insert_target(&self) -> InsertTarget {
+    fn insert_target(&self) -> InsertTarget {
         let node = NodeId::from_u64(self.group);
         match self.side {
             Some(placement) => InsertTarget::Split {
@@ -418,15 +418,6 @@ pub enum DockAreaEvent {
     /// modal (a `Dialog`) reports nothing.
     #[args(panel, screen_point)]
     PanelDropOutside(PanelId, Option<Point<Points>>),
-    /// A user pressed a tab, even the one already displayed. A selection
-    /// through the ref or a change of layout alone does not press a tab.
-    #[args(panel)]
-    TabPress(PanelId),
-    /// A tab drag proposed a different layout. After `onLayoutChange`,
-    /// once for the drop, with the destination in the original layout.
-    /// A controlled area still shows only the layout its owner passes back.
-    #[args(panel, target)]
-    PanelMove(PanelId, DockTarget),
 }
 
 /// The methods of a [`DockArea`]'s ref.

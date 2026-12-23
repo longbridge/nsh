@@ -49,8 +49,6 @@ export default function BaseDock() {
   const removed = signal("none");
   const zoom = signal("none");
   const active = signal<string[]>([]);
-  const presses = signal("");
-  const moves = signal("");
   let area: DockAreaRef | undefined;
   return (
     <View style={{ paddingTop: 20 }}>
@@ -60,10 +58,6 @@ export default function BaseDock() {
           compact={false}
           layout={layout()}
           onLayoutChange={({ layout: next }) => layout.set(next)}
-          onTabPress={({ panel }) => presses.set(presses() + panel)}
-          onPanelMove={({ panel, target }) =>
-            moves.set(moves() + panel + (target.side ?? target.index ?? "end"))
-          }
           onPanelRemove={({ panel }) => removed.set(panel)}
           onZoomChange={({ panel }) => zoom.set(panel ?? "out")}
           onPanelActiveChange={({ panel, active: on }) => active.set([...active(), `${panel}${on ? "+" : "-"}`])}
@@ -90,7 +84,6 @@ export default function BaseDock() {
       <Text>{() => `Removed ${removed()}`}</Text>
       <Text>{() => `Zoom ${zoom()}`}</Text>
       <Text>{() => `Active ${active().join(" ")}`}</Text>
-      <Text>{() => `Presses ${presses()} Moves ${moves() || "-"}`}</Text>
       <View style={{ flexDirection: "row" }}>
         <View testID="close-b" style={{ width: 20, height: 20 }} onPress={() => area?.closePanel("b")} />
         <View

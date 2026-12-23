@@ -126,10 +126,9 @@ An open overlay's Escape comes before every binding, so the compact drawer's `on
 and stays open; with no drag it dismisses the drawer.
 
 The drag watches each strip's scroll offset for its lifetime. Near an edge, the strip under the pointer
-scrolls at the editors' edge speed. The reported offset shifts the measured tabs in page coordinates
-and resolves the slot again, including when a pointer stays still. The clock stops outside the edge
-zone, at the scroll limit and when the drag ends. A press reports `onTabPress` even if the selection
-stayed put. An effective drop reports its `DockTarget` in `onPanelMove` after `onLayoutChange`.
+scrolls at a quarter of the editors' edge speed. Each reported offset shifts the measured tabs in page
+coordinates and updates the insertion slot even when the pointer stays still. The clock stops outside
+the edge zone, at the scroll limit and when the drag ends.
 
 A release with no target past the root view's edges (the size `watch_measure` reports, kept in `AreaCx::root`) is a
 tab dropped outside the window: on the desktops it reports `onPanelDropOutside` with the panel and
