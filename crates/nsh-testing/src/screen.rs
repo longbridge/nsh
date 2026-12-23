@@ -3538,6 +3538,30 @@ impl Screen {
         self.disabled_from(id, Some(self.window_of(id)))
     }
 
+    /// Whether `id` cannot be seen for its style or one around it: it has no
+    /// area (each view of a `display: none` subtree has an empty frame) or
+    /// is in a `visibility: hidden` view, as the desktops decide it
+    /// (`seen_by_keys` on macOS). Scrolled or clipped away it still can. A
+    /// link in a text is where its text is.
+    pub(crate) fn in_hidden_view(&self, id: NodeId) -> bool {
+        let id = self.span(id).map_or(id, |(text, ..)| text);
+        let Some(view) = self.nodes.get(&id) else {
+            return false;
+        };
+        let size = view.frame.size;
+        if size.width <= Points::ZERO || size.height <= Points::ZERO {
+            return true;
+        }
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id)) {
+            if view.hidden {
+                return true;
+            }
+            at = view.parent;
+        }
+        false
+    }
+
     /// Whether `id` or a view around it, up to `until` (else the root), is
     /// disabled.
     fn disabled_from(&self, mut id: NodeId, until: Option<NodeId>) -> bool {
