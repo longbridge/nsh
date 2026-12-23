@@ -9,7 +9,10 @@
 //! Document positions and visual places stay apart: a position at a line
 //! wrap is two places, which the selection's affinity tells apart.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use nsh_core::{TextGeometry, TextLine, TextLineBreak, TextPosition, prelude::*};
 
@@ -143,6 +146,13 @@ pub(crate) struct Geometry {
     /// The room each top-level block takes, as the window of a long document
     /// counts it ([`Geometry::measure_blocks`]); kept while it is unmounted.
     pub(crate) block_rooms: RefCell<rustc_hash::FxHashMap<u64, BlockRoom>>,
+    /// The spacer above the blocks mounted of a long document.
+    pub(crate) upper_spacer: Cell<UpperSpacer>,
+    /// The frames are the last layout's, and what they say about the space
+    /// above the first block mounted was not taken yet.
+    pub(crate) lead_laid_out: Cell<bool>,
+    /// The space above a long document's first block.
+    pub(crate) top_lead: Cell<f32>,
     /// Where a block's children start in its box, when they sit in a
     /// holder that is not the block's own origin (a task item's content,
     /// after its checkbox): their frames are in the holder, not the block.
@@ -248,8 +258,23 @@ pub(crate) struct BlockRoom {
     pub(crate) height: f32,
     /// From its top to the next block's.
     pub(crate) pitch: f32,
+    /// The space above it when it is the first one mounted, below the upper
+    /// spacer: its own margin and the gap, without the margin below the
+    /// block before it. `None` until it was the first.
+    pub(crate) lead: Option<f32>,
     /// The next block had no frame: `pitch` is worked out from the others.
     guessed: bool,
+}
+
+/// The spacer above the blocks mounted.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UpperSpacer {
+    /// The block it ends at.
+    pub(crate) first: u64,
+    /// The height it was given for that.
+    pub(crate) asked: f32,
+    /// The height it was last laid out with.
+    pub(crate) laid_out: f32,
 }
 
 /// The spaces two blocks can have between them. A larger one is no margin:
@@ -263,8 +288,14 @@ impl BlockRoom {
         Self {
             height,
             pitch,
+            lead: None,
             guessed: true,
         }
+    }
+
+    /// The space below it, where two frames told it.
+    pub(super) fn space_below(&self) -> Option<f32> {
+        (!self.guessed).then(|| (self.pitch - self.height).max(0.0))
     }
 }
 
@@ -279,7 +310,16 @@ impl Geometry {
     /// together, `step` of them, are noted together: pitches from one layout
     /// add up to the way it had between them, whatever each was rounded to,
     /// so the spacer that takes their place is as high within a pixel.
-    pub(super) fn measure_blocks(&self, mounted: &[BlockItem], step: usize, pixel_ratio: f32) {
+    ///
+    /// `at_start`: the document's first block is mounted, with no spacer
+    /// above it.
+    pub(super) fn measure_blocks(
+        &self,
+        mounted: &[BlockItem],
+        at_start: bool,
+        step: usize,
+        pixel_ratio: f32,
+    ) {
         let mut known_rooms = self.block_rooms.borrow_mut();
         let frames: Vec<Option<(f32, f32)>> = mounted
             .iter()
@@ -316,24 +356,38 @@ impl Geometry {
 
         // The space between the blocks changed (a style, not an edit of one
         // block): the blocks not mounted have the new one too. By rounding,
-        // pitches change to both sides and nothing in all.
-        let shifts: Vec<f32> = mounted
-            .iter()
-            .zip(&rooms)
-            .filter_map(|(item, room)| {
-                let (height, pitch) = (*room)?;
-                let known = known_rooms.get(&item.id).filter(|known| !known.guessed)?;
-                (!differs(height - known.height)).then_some(pitch? - known.pitch)
-            })
-            .collect();
+        // pitches change to both sides and nothing in all. Where the heights
+        // changed as well (a text zoom), only the spaces tell, and rounding
+        // can change every one of them by the same pixel, but by no more.
+        let (mut by_pitch, mut by_space) = (Vec::new(), Vec::new());
+        for (item, room) in mounted.iter().zip(&rooms) {
+            if let &Some((height, Some(pitch))) = room
+                && let Some(known) = known_rooms.get(&item.id).filter(|known| !known.guessed)
+            {
+                let (taller, by) = (height - known.height, pitch - known.pitch);
+                match differs(taller) {
+                    true => by_space.push(by - taller),
+                    false => by_pitch.push(by),
+                }
+            }
+        }
+        let (mut shifts, rounding) = match by_pitch.len() >= step / 2 {
+            true => (by_pitch, 0.25),
+            false => (by_space, 1.05),
+        };
+        let count = shifts.len();
+        shifts.sort_by(f32::total_cmp);
+        let median = shifts.get(count / 2).copied().unwrap_or_default();
+        // One block with another neighbour than before does not count.
+        shifts.retain(|by| !differs(by - median));
         let shift = shifts.iter().sum::<f32>() / shifts.len().max(1) as f32;
-        let along = shifts.iter().filter(|by| **by * shift > 0.0).count();
-        if shifts.len() >= step / 2
-            && along * 4 > shifts.len() * 3
-            && (shift * pixel_ratio).abs() > 0.25
+        if count >= step / 2
+            && shifts.len() * 4 > count * 3
+            && (shift * pixel_ratio).abs() > rounding
         {
             for room in known_rooms.values_mut() {
                 room.pitch += shift;
+                room.lead = room.lead.map(|lead| lead + shift);
             }
         }
 
@@ -357,17 +411,47 @@ impl Geometry {
                 let &Some((height, pitch)) = room else {
                     continue;
                 };
-                let room = match (pitch, known_rooms.get(&item.id)) {
+                let known = known_rooms.get(&item.id);
+                let room = match (pitch, known) {
                     (Some(pitch), _) => BlockRoom {
                         height,
                         pitch,
+                        lead: known.and_then(|known| known.lead),
                         guessed: false,
                     },
                     (None, Some(known)) if !differs(height - known.height) => continue,
-                    (None, _) => BlockRoom::guess(height, height + gap),
+                    (None, _) => BlockRoom {
+                        lead: known.and_then(|known| known.lead),
+                        ..BlockRoom::guess(height, height + gap)
+                    },
                 };
                 known_rooms.insert(item.id, room);
             }
+        }
+
+        // An edit or a scroll works the window out before it is laid out: its
+        // first block then has a frame below another spacer or other blocks.
+        if !self.lead_laid_out.take() {
+            return;
+        }
+        let (Some(first), Some(&Some((top, _)))) = (mounted.first(), frames.first()) else {
+            return;
+        };
+        if at_start {
+            if GAPS.contains(&top) && differs(top - self.top_lead.get()) {
+                self.top_lead.set(top);
+            }
+            return;
+        }
+        let spacer = self.upper_spacer.get();
+        let lead = top - spacer.laid_out;
+        if spacer.first == first.id
+            && !differs(spacer.asked - spacer.laid_out)
+            && GAPS.contains(&lead)
+            && let Some(room) = known_rooms.get_mut(&first.id)
+            && room.lead.is_none_or(|known| differs(lead - known))
+        {
+            room.lead = Some(lead);
         }
     }
 

@@ -4232,9 +4232,11 @@ impl Rv {
         self.doc_frames_pending.set(true);
         let pending = self.doc_frames_pending.clone();
         let revision = self.doc_frames_rev;
+        let geo = self.geo.clone();
         self.scroll_owner.run(|| {
             after_answer(move || {
                 pending.set(false);
+                geo.borrow().lead_laid_out.set(true);
                 revision.update(|r| *r += 1);
             });
         });

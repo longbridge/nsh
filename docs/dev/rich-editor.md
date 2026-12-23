@@ -210,7 +210,8 @@ mounted). Shorter documents mount every block. The window follows document chang
 and the viewport. It takes new top-level frames and the content inset together after layout (`doc_frames_rev`).
 Each block's height and its distance to the next (`Geometry::measure_blocks`) are kept while it is not mounted. One that
 changes by no more than a device pixel keeps its old value: frames are rounded to device pixels where they are, the
-spacers decide where that is, and following the rounding never comes to rest.
+spacers decide where that is, and following the rounding never comes to rest. The upper spacer leaves out the space
+above the first mounted block (its margin and the gap), which stands there already.
 
 Geometry (`geometry.rs`): maps document positions to laid-out coordinates and back by querying each textblock's
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers
