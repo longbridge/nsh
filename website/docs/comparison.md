@@ -255,7 +255,7 @@ Flutter already offers tables and text fields. For a code-review screen, compare
 GPUI proved that Rust and the GPU can build an app as complex as Zed, and it matters for high-performance custom drawing, complex editor UI and GPU control. But real performance is more than frame rate: it is also low idle cost, low power and longer battery life.
 
 
-**GPUI provides GPU rendering for the Zed desktop editor.** [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) is the Rust UI framework of the Zed editor; [GPUI Fast](https://github.com/longbridge/gpui-fast) is Longbridge's fork with retained rendering, scroll layers and native window compositing, and NSH comes from the same team.
+**GPUI provides GPU rendering for the Zed desktop editor.** [GPUI](https://github.com/zed-industries/gpui) is the Rust UI framework of the Zed editor; [GPUI Fast](https://github.com/longbridge/gpui-fast) is Longbridge's fork with retained rendering, scroll layers and native window compositing, and NSH comes from the same team.
 
 Where that hurts, for a general app:
 
