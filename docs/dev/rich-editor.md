@@ -630,7 +630,8 @@ commands of the built-in registry (`register_commands` of each module): `setLink
 - **CharacterCount** (`character_count(options) -> Plugin`, key `characterCount`): its state holds the current
   limit (the `characterCount` meta of `setCharacterLimit` changes it) and the options, which `characters(state,
   mode)` / `words(state)` / `character_limit(state)` read. `filter_transaction` refuses a change that grows the
-  count past the limit (a document over it already may shrink). The kernel's filters see a transaction and do not
+  count past the limit (a document over it already may shrink), and `EditorSession::run` then answers that the
+  command did not apply. The kernel's filters see a transaction and do not
   change it, so the paste trimming Tiptap does in its filter happens in `transform_pasted`: the longest start of
   the pasted slice whose result fits (a binary search over the slice's positions, each candidate applied with
   `Node::replace` and counted). The first transaction trims a first document over the limit (`auto_trim`).
