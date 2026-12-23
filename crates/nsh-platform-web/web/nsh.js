@@ -460,13 +460,18 @@ const KEYFRAMES = `
 .nsh-run { position: absolute; white-space: pre; }
 .nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
-.nsh-border { position: absolute; inset: 0; pointer-events: none; }
+.nsh-border, .nsh-inset { position: absolute; inset: 0; pointer-events: none; }
+/* The inset shadows of a view with a border: a box with the border's class, for its widths and corners, under all the
+   view holds, where CSS draws them. It shows the shadows only, and the border the rest. */
+.nsh-border { box-shadow: none !important; }
+.nsh-inset { border-color: transparent !important; }
 /* A view of no size (\`display: none\` lays it out at none) draws nothing of
    its own, as on the native backends, which draw inside its bounds: CSS
    would still draw its border overlay (a border-box is never smaller than
    its borders, so four 1px borders make a 2px square), its outline and its
    shadow's spread. Its children stay, a zero-size anchor's included. */
 .nsh-empty > .nsh-border { display: none; }
+.nsh-empty > .nsh-inset { display: none; }
 .nsh-v.nsh-empty { outline: none; box-shadow: none; }
 /* The mounter's own styles: no element has an inline style but its frame
    and animated values (generated classes, \`op_css\`, come after these). */
@@ -1156,6 +1161,11 @@ function restoreTransform(el) {
   el._transientTransform = false;
   const base = el._animation?.transform || el._transform || "";
   if (el.style.transform !== base) el.style.transform = base;
+}
+
+/** The first node of `el` over its inset shadows (`placeInset`). */
+function firstOver(el) {
+  return el._inset ? el._inset.nextSibling : el.firstChild;
 }
 
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
@@ -4314,11 +4324,31 @@ class Player {
       el._border.remove();
       el._border = null;
     }
+    this.placeInset(el, border && this.styleClass(border));
     el._corners = corners.length ? corners : null;
     this.placeCorners(el);
     if (el._kind === "image") {
       el._tint = tint;
       this.applyTint(el);
+    }
+  }
+
+  /** The inset shadows of `el`, whose border has class `border`: under
+   * its children, a border drawn over them or not. A scroll view would
+   * scroll the box away, so its own element draws them, under the border. */
+  placeInset(el, border) {
+    const shadow = border && CLASSES.rules.get(border)?.style.boxShadow;
+    const scrolls = el._kind === "scroll";
+    const outer = CLASSES.rules.get(el._class)?.style.boxShadow;
+    swapClass(el, "_insetClass", shadow && scrolls ? cssClass(`box-shadow:${outer ? `${outer},` : ""}${shadow};`, 3) : null);
+    if (shadow && !scrolls) {
+      el._inset ??= document.createElement("div");
+      el._inset.className = `nsh-inset ${border}`;
+      el._inset._cornerClass = null;
+      if (el._inset.parentNode !== el) el.insertBefore(el._inset, el.firstChild);
+    } else if (el._inset) {
+      el._inset.remove();
+      el._inset = null;
     }
   }
 
@@ -4353,6 +4383,7 @@ class Player {
       el.classList.toggle("nsh-curve-clip", !!clips);
     }
     if (el._border) swapClass(el._border, "_cornerClass", name);
+    if (el._inset) swapClass(el._inset, "_cornerClass", name);
   }
 
   /**
@@ -4588,7 +4619,7 @@ class Player {
     el._relinking = true;
     try {
       for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
-      el.insertBefore(frag, el.firstChild);
+      el.insertBefore(frag, firstOver(el));
       el._links = spans.length ? spans : null;
       this.linkStops(el);
       const part = focused === null ? null : spans.find((l) => l.node === focused && l.parts?.[0]?.tabIndex === 0)?.parts[0];
@@ -5820,7 +5851,7 @@ class Player {
       const canvas = document.createElement("canvas");
       canvas.className = role === 0 ? "nsh-fill nsh-shader" : "nsh-fill nsh-fx-out";
       canvas._shaderOutput = true;
-      if (role === 0) el.insertBefore(canvas, el.firstChild);
+      if (role === 0) el.insertBefore(canvas, firstOver(el));
       else host.append(canvas);
       el._shaderCanvas = canvas;
       el._shaderVisible = true;
@@ -5861,7 +5892,7 @@ class Player {
     const canvas = document.createElement("canvas");
     canvas.className = "nsh-fill nsh-shader nsh-gpu";
     canvas.dataset.nshGpu = String(id);
-    el.insertBefore(canvas, el.firstChild);
+    el.insertBefore(canvas, firstOver(el));
     (this.gpuViews ??= new Set()).add(el);
     el._gpuCanvas = canvas;
     // Node ids are local to a player. Its WebAssembly.Memory is shared

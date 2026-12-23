@@ -680,11 +680,14 @@ the console only (`web/nsh.test.mjs`). The page needs a reload to run again.
 
 A commit becomes one batch (`src/encode.rs`) that `nsh.js` applies item by item, one `op_<name>` method per kind of
 mount item, looked up on the player by a name made once per kind (`OP_METHODS`), not per item. Views are absolutely
-positioned at the core's frames; borders are an overlay element so they never move the content the core placed. A view
-of no size (`display: none` lays it out at none) is `nsh-empty`: it draws no border, outline or shadow of its own, as
-on the native backends, which draw inside a view's bounds (a CSS border-box is never smaller than its borders); its
-children still show. Native animation items stay in Rust (`src/animation.rs`); bound properties are applied after each
-batch and each `requestAnimationFrame` tick (or a frame a deadline runs without one: "Animation" below).
+positioned at the core's frames; borders are an overlay element so they never move the content the core placed. The
+inset shadows of a view with a border are in its border's class, drawn by a box of their own under all the view holds
+(`placeInset`), as CSS draws them inside the border; a scroll view, whose content would scroll the box away, draws them
+on its element, partly under the border. A view of no size (`display: none` lays it out at none) is `nsh-empty`: it
+draws no border, outline or shadow of its own, as on the native backends, which draw inside a view's bounds (a CSS
+border-box is never smaller than its borders); its children still show. Native animation items stay in Rust
+(`src/animation.rs`); bound properties are applied after each batch and each `requestAnimationFrame` tick (or a frame a
+deadline runs without one: "Animation" below).
 
 Shader views (`["sh", id, layer]`) draw with one WebGL 2 context (`docs/dev/shaders.md`, "The web").
 When only constants change, `["sh", id, word, bits, ...]` patches their 32-bit words in place. Effects and

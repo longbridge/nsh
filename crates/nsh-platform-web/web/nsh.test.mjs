@@ -12376,6 +12376,78 @@ test("a view styled again in its batch with a transition starts it from the styl
   }
 });
 
+test("a view's inset shadows are drawn inside its border and under all it holds", () => {
+  const { player } = fakePlayer();
+  // An element with what `op_s` uses of the DOM.
+  const element = () => {
+    const nodes = [];
+    let names = new Set();
+    const el = {
+      nodes,
+      _animation: {},
+      style: {},
+      get className() { return [...names].join(" "); },
+      set className(v) { names = new Set(v.split(" ")); },
+      classList: {
+        add: (n) => names.add(n),
+        remove: (n) => names.delete(n),
+        contains: (n) => names.has(n),
+        toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+      },
+      get firstChild() { return nodes[0] ?? null; },
+      get nextSibling() { return el.parentNode?.nodes[el.parentNode.nodes.indexOf(el) + 1] ?? null; },
+      insertBefore(node, before) {
+        node.remove?.();
+        nodes.splice(before ? nodes.indexOf(before) : nodes.length, 0, node);
+        node.parentNode = el;
+      },
+      remove() {
+        el.parentNode?.nodes.splice(el.parentNode.nodes.indexOf(el), 1);
+        el.parentNode = null;
+      },
+    };
+    return el;
+  };
+  const el = element();
+  const child = Object.assign(element(), { _kind: "view" });
+  el.insertBefore(child, null);
+  player.views = new Map([[1, el]]);
+  const rules = {
+    "nsh-t-plain": {},
+    "nsh-t-clips": { overflow: "clip" },
+    "nsh-t-border": {},
+    "nsh-t-inset": { boxShadow: "inset 0 0 0 4px red" },
+  };
+  for (const [name, style] of Object.entries(rules)) CLASSES.rules.set(name, { style });
+  const saved = globalThis.document;
+  globalThis.document = { createElement: element };
+  try {
+    const style = (view, border) => player.op_s([, 1, view, border, null, null]);
+    style("nsh-t-plain", "nsh-t-border");
+    assert.deepEqual(el.nodes, [el._border, child]);
+    // The box has the border's class, for its widths and corners.
+    style("nsh-t-plain", "nsh-t-inset");
+    const box = el._inset;
+    assert.equal(box.className, "nsh-inset nsh-t-inset");
+    assert.deepEqual(el.nodes, [box, el._border, child]);
+    // A view that clips has its border over its children, not its shadows.
+    style("nsh-t-clips", "nsh-t-inset");
+    assert.equal(el._inset, box, "the same box, so its shadow transitions");
+    assert.deepEqual(el.nodes, [box, child, el._border]);
+    style("nsh-t-clips", "nsh-t-border");
+    assert.deepEqual(el.nodes, [child, el._border]);
+    style("nsh-t-plain", "nsh-t-inset");
+    style("nsh-t-plain", null);
+    assert.deepEqual(el.nodes, [child]);
+  } finally {
+    globalThis.document = saved;
+    for (const name of Object.keys(rules)) CLASSES.rules.delete(name);
+  }
+  // Each of the two draws its own part of the class.
+  assert.match(source, /\.nsh-border \{ box-shadow: none !important; \}/);
+  assert.match(source, /\.nsh-inset \{ border-color: transparent !important; \}/);
+});
+
 test("the deadline query waits for the engine call it was reached from (#6653)", () => {
   const player = Object.create(Player.prototype);
   const log = [];
