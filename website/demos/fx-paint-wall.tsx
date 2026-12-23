@@ -64,7 +64,7 @@ struct Uniforms {
   // The paints of the left and the right side, the oldest first: each covers the
   // one before it as far as it is rolled on.
   paint: array<vec4f, 8>,
-  // Where on the wall each was begun, and how far there is to go, in metres.
+  // Where on the wall each was begun, in metres, and how many strokes there are to go.
   begun: array<vec4f, 8>,
   rolled_a: vec2f,
   rolled_b: vec2f,
@@ -80,6 +80,7 @@ struct Uniforms {
 const EYE = vec3f(0.35, 1.35, -3.4);
 const SIDE = -1.55;
 const HIGH = 2.6;
+const ROLLER = 0.26;
 const LAMP = vec3f(0.42, 1.54, -0.35);
 const CHAIR = vec3f(1.17, 0.0, -0.85);
 const PANE_Y = vec2f(0.82, 2.18);
@@ -167,24 +168,40 @@ fn lit(p: vec3f, n: vec3f, light: Light) -> vec3f {
   return light.sky.rgb * light.sky.a * (0.865 + 1.10 * open) + light.sun * sun(p, light.hour) + light.lamp * (glow(p, n) + 0.20);
 }
 
+fn rolled(k: i32) -> f32 {
+  let pair = array<vec2f, 4>(uniforms.rolled_a, uniforms.rolled_b, uniforms.rolled_c, uniforms.rolled_d);
+  return pair[k / 2][k % 2];
+}
+
+// The paint of a whole side, for the light it throws on the rest of the room.
+fn paint_of(side: i32) -> vec3f {
+  var c = linear(uniforms.paint[side * 4].rgb);
+  for (var k = side * 4 + 1; k < side * 4 + 4; k++) { c = mix(c, linear(uniforms.paint[k].rgb), clamp(rolled(k), 0.0, 1.0)); }
+  return c;
+}
+
 // The paint at a point of the wall.
 fn paint(p: vec2f, side: i32) -> vec4f {
   var c = uniforms.paint[side * 4].rgb;
   var wet = 0.0;
-  var done = array<f32, 8>(uniforms.rolled_a.x, uniforms.rolled_a.y, uniforms.rolled_b.x, uniforms.rolled_b.y, uniforms.rolled_c.x, uniforms.rolled_c.y, uniforms.rolled_d.x, uniforms.rolled_d.y);
   for (var i = 1; i < 4; i++) {
     let k = side * 4 + i;
-    if (done[k] <= 0.0) { continue; }
-    if (done[k] >= 1.0) { c = uniforms.paint[k].rgb; wet = 0.0; continue; }
-    // Strokes up and down, each beside the last, away from the first.
+    let done = rolled(k);
+    if (done <= 0.0) { continue; }
+    if (done >= 1.0) { c = uniforms.paint[k].rgb; wet = 0.0; continue; }
+    // The roller goes up and down the whole wall, and on to the next stroke beside
+    // it: up on one, down on the other. The first starts where the wall was touched.
     let at = uniforms.begun[k].xy;
-    let stroke = floor((p.x - at.x) / 0.26 + 0.5);
-    let reach = done[k] * uniforms.begun[k].z - abs(stroke) * 0.24 + (hash(vec2f(stroke, at.y)) - 0.5) * 0.30;
-    let rough = (noise(vec2f(p.x * 70.0, stroke * 7.0)) - 0.5) * 0.035;
-    let d = abs(p.y - at.y) - reach + rough;
-    let on = inside(d, 0.006);
+    let stroke = abs(floor((p.x - at.x) / ROLLER + 0.5));
+    let gone = (done * (uniforms.begun[k].z + 2.0) - stroke) / 2.0 * (HIGH + 0.10);
+    let up = p.y - gone;
+    let down = HIGH - p.y - gone;
+    var d = select(up, down, stroke % 2.0 < 0.5);
+    if (stroke < 0.5) { d = abs(p.y - at.y) - gone; }
+    d += (noise(vec2f(p.x * 60.0, stroke * 7.0)) - 0.5) * 0.016;
+    let on = select(0.0, inside(d, 0.012), gone > 0.0);
     c = mix(c, uniforms.paint[k].rgb, on);
-    wet = max(wet * (1.0 - on), on * smoothstep(-0.55, 0.0, d));
+    wet = max(wet * (1.0 - on), on * smoothstep(-1.3, 0.0, d) * smoothstep(1.0, 0.8, done));
   }
   return vec4f(linear(c), wet);
 }
@@ -209,8 +226,8 @@ fn shade(uv: vec2f) -> vec4f {
   // Which paints are on the wall, for what they throw on all the rest.
   let edge = -0.86 + uniforms.edge * unit;
   let edge_x = EYE.x - edge * EYE.z;
-  let left = paint(vec2f(-0.4, 1.4), 0).rgb;
-  let right = paint(vec2f(1.6, 1.4), 1).rgb;
+  let left = paint_of(0);
+  let right = paint_of(1);
   let thrown = mix(right, left, smoothstep(-1.6, 2.4, edge_x));
 
   let ray = vec3f(s, 1.0);
@@ -446,13 +463,13 @@ function Shop(props: { width: number; height: number; theme: Theme }) {
 
   // Paint goes on from the last place touched on its side of the wall.
   const touched: [[number, number], [number, number]] = [wall.at(from + 60, (wall.top + wall.bottom) / 2), wall.at(to - 60, (wall.top + wall.bottom) / 2)];
-  // To the far end of its side: a stroke for every step of the way, and the last one's height.
-  const farthest = (at: 0 | 1) => {
+  // How many strokes of the roller it is to the far end of its side.
+  const strokes = (at: 0 | 1) => {
     const meets = from + share() * (to - from);
-    const [x, y] = touched[at];
+    const [x] = touched[at];
     const [first] = wall.at(at ? meets : from, 0);
     const [last] = wall.at(at ? sceneWidth : meets, 0);
-    return Math.max(x - first, last - x, 0) * 0.93 + Math.max(y, 2.6 - y) + 0.3;
+    return Math.ceil(Math.max(x - first, last - x, 0) / 0.26) + 1;
   };
   const roll = (paint: number) => {
     const at = side();
@@ -463,10 +480,10 @@ function Shop(props: { width: number; height: number; theme: Theme }) {
     basket.set(null);
     const rolled = createAnimatedValue(reduceMotion() ? 1 : 0);
     const all: [Coat[], Coat[]] = [...coats()];
-    const fresh: Coat = { color: four(PAINTS[paint].color), begun: [...touched[at], farthest(at)], rolled };
+    const fresh: Coat = { color: four(PAINTS[paint].color), begun: [...touched[at], strokes(at)], rolled };
     all[at] = [...all[at], fresh].slice(-COATS);
     coats.set(all);
-    if (!reduceMotion()) rolled.timing(1, { duration: 620, easing: "easeOut" });
+    if (!reduceMotion()) rolled.timing(1, { duration: 260 + 45 * fresh.begun[2], easing: "linear" });
   };
 
   const paintOf = (at: 0 | 1) => PAINTS[chosen()[at]];
