@@ -286,6 +286,16 @@ final class Mounter {
         return selectedText != null || selectedArea != null;
     }
 
+    /** Ctrl+C and Ctrl+A on the selection: its toolbar's items, whose shortcuts a floating toolbar never hears. */
+    boolean selectionShortcut(android.view.KeyEvent e) {
+        android.view.ActionMode mode = selectedArea != null ? selectedArea.mode
+                : selectedText != null ? selectedText.mode : null;
+        if (mode == null || e.getAction() != android.view.KeyEvent.ACTION_DOWN) return false;
+        android.view.Menu menu = mode.getMenu();
+        menu.setQwertyMode(true);
+        return menu.performShortcut(e.getKeyCode(), e, 0);
+    }
+
     /** Ends the selection there is; false when there is none. */
     private boolean endSelection() {
         if (selectedArea != null) {

@@ -222,7 +222,9 @@
   (`TextView::in_selectable_view`). Resigning first responder clears, so a surface shows one selection. Android
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
-  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). The box around the highlight places that
+  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). Its items' Ctrl+C and Ctrl+A work for
+  areas and single texts alike (`Mounter.selectionShortcut`): from the root when a view has the focus and leaves the
+  key, and from the unhandled-key listener when none has, as after a touch. The box around the highlight places that
   toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
   each frame, so scrolling and layout report it again.
 - **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
