@@ -135,13 +135,13 @@ The values below are the dark theme's.
   seven glass arches, rendered with NSH's own `<Shader>` on a soft grey-green
   wash, with the name, slogan and platforms in Figtree.
 
-## The mark and its glass
+## The mark
 
-The next version of the mark, and the materials the design language grows from.
+The next version of the mark, where the design language starts.
 The site, the favicon and the brand page still wear the mark described under
 "Colour"; they change together, in one rollout. The files are in `design/`,
 which the build does not publish: open `design/index.html` in a browser to see
-the marks and materials drawn by their source, `design/mark.js`.
+the marks drawn by their source, `design/mark.js`.
 
 - **Shape.** The logo's own silhouette, unchanged: one unbroken glass arch
   over a bead. In the logo the arch is never cut, coloured in parts or
@@ -167,15 +167,6 @@ the marks and materials drawn by their source, `design/mark.js`.
   one green gradient and a flat bead; `design/nsh-mono.svg` is the shape in
   `currentColor`. These four are drafts.
 
-Two glass materials (`design/glass-materials.png`) come from the same tube
-and are kept for surfaces and illustrations, not for the logo. Each is even
-all the way through, tube and bead alike, with no dark or milky patches:
-
-- **Clear**: the body is transparent and shows only the ground behind it; the
-  wall and its lines of light carry the shape.
-- **White**: white throughout, with a barely tinted wall and a white line of
-  light.
-
 Variants (`design/mark-variants.png`) say something the logo does not, with
 the same glass, light and proportions. They never stand in for the logo:
 
@@ -188,9 +179,10 @@ the same glass, light and proportions. They never stand in for the logo:
 - **Rainbow**: for many-coloured moments. The colours follow the rainbow's
   order along the arch and blend into each other; there are no blocks, seams
   or dividers.
-- **Mascot**: the bead becomes two eyes, nearly all black glass pupil with a
-  thin white rim, a large highlight and a small second one. Little white
-  shows, or they stare. Both look the same way.
+- **Mascot**: the bead becomes two eyes, large black glass pupils with a
+  bright highlight and a small second one. Enough white shows, as a crescent
+  on one side, to read as eyes, and no more, or they stare. Both look the
+  same way.
 - The bead reflects whatever the arch shows, so it picks up the light's
   colour too.
 

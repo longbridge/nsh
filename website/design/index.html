@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
-<title>The NSH mark and its glass</title>
+<title>The NSH mark</title>
 <style>
   body { margin: 0; font: 14px/1.5 system-ui, sans-serif; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
   figure { margin: 0; padding: 24px; text-align: center; background: #fff; color: #333; }
@@ -12,13 +12,10 @@
 <body>
 <script src="mark.js"></script>
 <script>
-  // Open this file in a browser: the two marks, the arch in each glass material, then its variants.
+  // Open this file in a browser: the two marks, then their variants.
   for (const [name, options] of [
     ["The mark on light", { ground: "light" }],
     ["The mark on dark", { ground: "dark" }],
-    ["Clear glass on light", { ground: "light", material: "clear" }],
-    ["Clear glass on dark", { ground: "dark", material: "clear" }],
-    ["White glass", { ground: "dark", material: "white" }],
     ...["light", "dark"].flatMap((ground) => [
       ["Progress", { ground, material: "lit", at: 0.14, length: 0.2 }],
       ["Rainbow", { ground, material: "rainbow" }],
