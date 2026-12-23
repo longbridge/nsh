@@ -8,7 +8,7 @@
 //! signed before the app is ([`sign_macos`]).
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -16,53 +16,40 @@ use std::{
 
 use anyhow::{Context, bail};
 use nsh_core::platform::Os;
-use serde::Deserialize;
 
-use crate::build::{Asset, Built};
+use crate::{
+    build::{Asset, Built},
+    package::AppConfig,
+};
 
-/// `nsh.json` `assets`: one list for every desktop, or one per platform.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum AppAssets {
-    /// The files of every desktop package.
-    All(Vec<PathBuf>),
-    /// The files by platform ([`AppAssets::PLATFORMS`]).
-    Platforms(BTreeMap<String, Vec<PathBuf>>),
-}
-
-impl AppAssets {
-    /// The keys of [`AppAssets::Platforms`]. A phone runs no helper program
-    /// and a site would publish it, so their packages leave `assets` out.
-    pub(crate) const PLATFORMS: [&str; 3] = ["macos", "windows", "linux"];
-}
-
-/// Adds what `assets` lists for `os`, relative to `dir` (`nsh.json`'s
-/// directory), to the files `built` ships.
+/// Adds the files `config` lists for `os` to those `built` ships: `assets`,
+/// then the platform's own (`macos.assets`), relative to `dir` (`nsh.json`'s
+/// directory). A phone runs no helper program and a site would publish it,
+/// so their packages leave them out.
 pub(crate) fn add(
-    assets: Option<&AppAssets>,
+    config: &AppConfig,
     dir: &Path,
     os: Option<Os>,
     built: &mut Built,
 ) -> anyhow::Result<()> {
-    let platform = match os {
-        Some(Os::MacOs) => "macos",
-        Some(Os::Windows) => "windows",
-        Some(Os::Linux) => "linux",
+    let (platform, own) = match os {
+        Some(Os::MacOs) => ("macos", &config.macos.assets),
+        Some(Os::Windows) => ("windows", &config.windows.assets),
+        Some(Os::Linux) => ("linux", &config.linux.assets),
         _ => return Ok(()),
     };
-    let (key, paths) = match assets {
-        None => return Ok(()),
-        Some(AppAssets::All(paths)) => ("assets".to_owned(), paths),
-        Some(AppAssets::Platforms(platforms)) => match platforms.get(platform) {
-            Some(paths) => (format!("assets.{platform}"), paths),
-            None => return Ok(()),
-        },
-    };
+    let common = config.assets.iter().enumerate();
+    let listed = common
+        .map(|(index, path)| (format!("nsh.json assets[{index}]"), path))
+        .chain(
+            own.iter()
+                .enumerate()
+                .map(|(index, path)| (format!("nsh.json {platform}.assets[{index}]"), path)),
+        );
     // A Windows package holds no links: it gets what they name.
     let links = platform != "windows";
     let mut names: HashSet<String> = built.assets.iter().map(|a| a.path.clone()).collect();
-    for (index, path) in paths.iter().enumerate() {
-        let at = format!("nsh.json {key}[{index}]");
+    for (at, path) in listed {
         let name = asset_name(path)
             .with_context(|| format!("{at}: `{}` is not a path inside the app", path.display()))?;
         let mut found = Vec::new();
@@ -325,10 +312,10 @@ mod tests {
     }
 
     fn added(json: serde_json::Value, dir: &Path, os: Os) -> anyhow::Result<Vec<Asset>> {
-        let assets: AppAssets = serde_json::from_value(json).unwrap();
+        let config: AppConfig = serde_json::from_value(json).unwrap();
         let mut built = crate::build::rust_root();
         built.assets.clear();
-        add(Some(&assets), dir, Some(os), &mut built)?;
+        add(&config, dir, Some(os), &mut built)?;
         Ok(built.assets)
     }
 
@@ -337,14 +324,14 @@ mod tests {
     }
 
     #[test]
-    fn lists_files_and_directories_for_every_desktop_or_one() {
+    fn lists_files_and_directories_for_every_desktop_and_one() {
         let dir = temp("list");
         write(dir.join("worker/bin/worker"), b"x");
         write(dir.join("worker/locales/en.pak"), b"x");
         write(dir.join("worker/.DS_Store"), b"x");
         write(dir.join("notice.txt"), b"x");
 
-        let all = serde_json::json!(["./worker", "notice.txt", "worker/bin"]);
+        let all = serde_json::json!({ "assets": ["./worker", "notice.txt", "worker/bin"] });
         for os in [Os::Windows, Os::MacOs, Os::Linux] {
             assert_eq!(
                 paths(&added(all.clone(), &dir, os).unwrap()),
@@ -354,12 +341,19 @@ mod tests {
         for os in [Os::Web, Os::Ios, Os::Android] {
             assert!(added(all.clone(), &dir, os).unwrap().is_empty());
         }
-        let one = serde_json::json!({ "windows": ["notice.txt"] });
+        // A platform's own files join the common ones.
+        let more = serde_json::json!({
+            "assets": ["notice.txt"],
+            "windows": { "assets": ["worker/bin", "notice.txt"] }
+        });
         assert_eq!(
-            paths(&added(one.clone(), &dir, Os::Windows).unwrap()),
+            paths(&added(more.clone(), &dir, Os::Windows).unwrap()),
+            ["notice.txt", "worker/bin/worker"]
+        );
+        assert_eq!(
+            paths(&added(more, &dir, Os::Linux).unwrap()),
             ["notice.txt"]
         );
-        assert!(added(one, &dir, Os::Linux).unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -367,15 +361,21 @@ mod tests {
     fn refuses_paths_outside_the_app_and_missing_ones() {
         let dir = temp("refuse");
         for path in ["../x", "/etc", ".", "", "@pkg/x"] {
-            let error = added(serde_json::json!([path]), &dir, Os::Linux).unwrap_err();
+            let error =
+                added(serde_json::json!({ "assets": [path] }), &dir, Os::Linux).unwrap_err();
             assert!(
                 format!("{error:#}").contains("nsh.json assets[0]"),
                 "{error:#}"
             );
         }
-        let error = added(serde_json::json!({ "linux": ["gone"] }), &dir, Os::Linux).unwrap_err();
+        let error = added(
+            serde_json::json!({ "linux": { "assets": ["gone"] } }),
+            &dir,
+            Os::Linux,
+        )
+        .unwrap_err();
         assert!(
-            format!("{error:#}").contains("nsh.json assets.linux[0]"),
+            format!("{error:#}").contains("nsh.json linux.assets[0]"),
             "{error:#}"
         );
         fs::remove_dir_all(dir).unwrap();
@@ -399,7 +399,7 @@ mod tests {
         write(dir.join("elsewhere.txt"), b"y");
         symlink("../elsewhere.txt", dir.join("lib/note.txt")).unwrap();
 
-        let assets = added(serde_json::json!(["lib"]), &dir, Os::MacOs).unwrap();
+        let assets = added(serde_json::json!({ "assets": ["lib"] }), &dir, Os::MacOs).unwrap();
         let out = dir.join("out");
         copy(&assets, &out).unwrap();
         let kit = out.join("lib/Kit.framework");
@@ -418,7 +418,7 @@ mod tests {
 
         // A package that holds no links gets the files they name.
         assert_eq!(
-            paths(&added(serde_json::json!(["lib"]), &dir, Os::Windows).unwrap()),
+            paths(&added(serde_json::json!({ "assets": ["lib"] }), &dir, Os::Windows).unwrap()),
             [
                 "lib/Kit.framework/Kit",
                 "lib/Kit.framework/Versions/A/Kit",
@@ -427,7 +427,7 @@ mod tests {
             ]
         );
         symlink("..", dir.join("lib/up")).unwrap();
-        let error = added(serde_json::json!(["lib"]), &dir, Os::Windows).unwrap_err();
+        let error = added(serde_json::json!({ "assets": ["lib"] }), &dir, Os::Windows).unwrap_err();
         assert!(
             format!("{error:#}").contains("directory it is in"),
             "{error:#}"

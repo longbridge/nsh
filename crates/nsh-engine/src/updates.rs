@@ -145,6 +145,10 @@ pub fn launch(
     let assets = resources.join("assets");
     let config = std::fs::read(assets.join(nsh_updater::CONFIG_ASSET)).ok();
     let mut shipped = shipped;
+    // What the app ships it may run, unless a host narrows what it may do.
+    if shipped.policy.granted.is_none() {
+        shipped.system_paths.installed_assets = Some(assets.clone());
+    }
     let mut launch = match package_to_run(&mut shipped, config, support_dir, host) {
         Some(run) => Launch {
             bundle: run.bundle,
@@ -2595,6 +2599,16 @@ mod tests {
             launched.asset_dirs(),
             [launched.assets.clone(), resources.join("assets")]
         );
+        // It runs the installed app's programs, not its own.
+        assert_eq!(
+            bundle.system_paths.installed_assets,
+            Some(resources.join("assets"))
+        );
+        // A host that narrows what the app may do decides on them too.
+        let mut narrowed = shipped.clone();
+        narrowed.policy.granted = narrowed.policy.declared.clone();
+        let narrowed = launch(narrowed, &resources, None, &any_host());
+        assert!(narrowed.bundle.system_paths.installed_assets.is_none());
 
         // Without a data directory, or roots, the shipped bundle runs.
         let plain = launch(shipped.clone(), &resources, None, &any_host());

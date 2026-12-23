@@ -228,9 +228,11 @@ pub(crate) struct AppConfig {
     /// App icon: a square PNG, SVG or Apple `.icon`, relative to `nsh.json`;
     /// one for every target or one per platform ([`AppIcon`]).
     pub(crate) icon: Option<AppIcon>,
-    /// The files a desktop app ships besides those it imports, relative to
-    /// `nsh.json` ([`crate::app_assets`]).
-    pub(crate) assets: Option<crate::app_assets::AppAssets>,
+    /// The files and directories a desktop app ships besides those it
+    /// imports, relative to `nsh.json`; `macos`, `windows` and `linux` add
+    /// their own ([`crate::app_assets`]).
+    #[serde(default)]
+    pub(crate) assets: Vec<PathBuf>,
     /// The lowest runtime that runs a signed package (`nsh publish`).
     pub(crate) min_runtime: Option<String>,
     /// The NSH versions the app is written for (`">=0.5"`), which every
@@ -1816,15 +1818,6 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         )),
         None => None,
     };
-    if let Some(crate::app_assets::AppAssets::Platforms(platforms)) = &mut config.assets {
-        platforms.retain(|platform, _| {
-            let known = crate::app_assets::AppAssets::PLATFORMS.contains(&platform.as_str());
-            if !known {
-                ignored.push(format!("unknown key `assets.{platform}`"));
-            }
-            known
-        });
-    }
     crate::apple::keep_privacy_manifest(&mut config.ios.privacy_manifest, &mut ignored);
     warn_ignored(&path, fields, &ignored);
     config.ios.launch_screen = config
@@ -2568,7 +2561,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         crate::updater::add_config(config, &id, &config_dir(&entry), options.out, &mut built)?;
     }
     crate::app_assets::add(
-        config.assets.as_ref(),
+        config,
         &config_dir(&entry),
         options.target.asset_target(),
         &mut built,

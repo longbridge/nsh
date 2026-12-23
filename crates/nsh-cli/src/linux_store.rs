@@ -87,6 +87,10 @@ impl StoreConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LinuxConfig {
+    /// The files Linux packages ship besides `nsh.json` `assets`, relative to
+    /// `nsh.json` ([`crate::app_assets`]).
+    #[serde(default)]
+    pub(crate) assets: Vec<PathBuf>,
     /// The Flatpak manifest's options.
     #[serde(default)]
     pub(crate) flatpak: FlatpakConfig,

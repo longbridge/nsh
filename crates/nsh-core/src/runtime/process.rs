@@ -38,15 +38,15 @@ impl Process {
     #[allow(non_upper_case_globals)]
     pub(crate) const arch: &'static str = std::env::consts::ARCH;
 
-    /// Runs `command` (granted by capabilities.process.execute; no shell)
-    /// and captures up to 8 MiB per stream, with a default 30-second
+    /// Runs `command` (a program the installed app ships, as
+    /// `asset:/<path>`, or one capabilities.process.execute grants; no
+    /// shell) and captures up to 8 MiB per stream, with a default 30-second
     /// deadline. A child's environment is PATH, HOME, USERPROFILE,
     /// SystemRoot, TEMP, TMP, TMPDIR, LANG, LC_*, APPDATA, LOCALAPPDATA,
     /// PATHEXT, ComSpec and ProgramFiles from the host, plus the
     /// names capabilities.process.env grants; never the whole host
-    /// environment. Every failure rejects: a command
-    /// capabilities.process.execute does not grant (or a `cwd` outside
-    /// capabilities.fs.write) with `code` `ERR_ACCESS_DENIED`, a platform
+    /// environment. Every failure rejects: a command that is neither (or a
+    /// `cwd` outside capabilities.fs.write) with `code` `ERR_ACCESS_DENIED`, a platform
     /// without processes with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, a
     /// launch failure with the OS's code (`ENOENT`), the deadline with
     /// `ETIMEDOUT`, output past the limit with
@@ -581,24 +581,31 @@ mod native {
             if command.is_empty() || command.contains('\0') {
                 return Err(JsError::Type("invalid executable".into()));
             }
-            // The manifest grants the `asset:/<path>` name the
-            // app's source writes; the resolution to a real path (where the
-            // host put the file, in the packaged layout) comes after, and
-            // stays inside.
-            if !sys.access.allows_process(&command) {
-                return Err(JsError::access_denied(
-                    format!("`{command}` is not granted by capabilities.process.execute"),
-                    "process",
-                    command,
-                ));
-            }
-            let command = shipped_file(sys, command)?;
+            // The installed app's own programs are its code and need no
+            // grant. Any other command does, by the name the app's source
+            // writes: the path of a shipped file is the package's business.
+            let granted = sys.access.allows_process(&command);
+            let installed = (!granted).then(|| installed_program(sys, &command));
+            let command = match installed.flatten() {
+                Some(program) => program,
+                None => {
+                    let program = shipped_file(sys.asset_base.as_ref(), command.clone())?;
+                    if !granted {
+                        return Err(JsError::access_denied(
+                            format!("`{command}` is not granted by capabilities.process.execute"),
+                            "process",
+                            command,
+                        ));
+                    }
+                    program
+                }
+            };
             if args.len() > 4096 {
                 return Err(JsError::Type("too many arguments".into()));
             }
             let args = args
                 .into_iter()
-                .map(|arg| shipped_file(sys, arg))
+                .map(|arg| shipped_file(sys.asset_base.as_ref(), arg))
                 .collect::<Result<_, _>>()?;
             let cwd = match cwd {
                 // A child may write where it runs: its directory needs a write grant.
@@ -652,11 +659,11 @@ mod native {
     }
 
     /// The path of the file an `asset:/<path>` command or argument names,
-    /// where the host put it; any other text as it is. A path with a root
+    /// where the host put it (`base`); any other text as it is. A path with a root
     /// (`asset://bin/sh` strips to `/bin/sh`) or a `..` would leave the
     /// asset directories, and a file that has left them through a link is
     /// not the app's either.
-    fn shipped_file(sys: &System, text: String) -> Result<String, JsError> {
+    fn shipped_file(base: Option<&AssetBase>, text: String) -> Result<String, JsError> {
         let Some(path) = text.strip_prefix("asset:/") else {
             return Ok(text);
         };
@@ -675,7 +682,7 @@ mod native {
                     .with_code("ENOENT"),
             )
         };
-        let base = match sys.asset_base.as_ref() {
+        let base = match base {
             None => return missing("this host resolves no asset paths (run the packaged app)"),
             Some(AssetBase::Http(_)) => {
                 return missing(
@@ -698,6 +705,16 @@ mod native {
             }
             None => Err(JsError::Error(format!("the app ships no `{text}`")).with_code("ENOENT")),
         }
+    }
+
+    /// The program the installed app ships as `command`, an `asset:/` name
+    /// ([`installed_assets`](crate::access::TrustedPaths::installed_assets)).
+    /// It is looked for there alone: a downloaded package or an extension
+    /// that has a file of that name neither replaces nor hides it.
+    fn installed_program(sys: &System, command: &str) -> Option<String> {
+        let dir = sys.paths.installed_assets.clone()?;
+        command.starts_with("asset:/").then_some(())?;
+        shipped_file(Some(&AssetBase::Directory(dir)), command.to_owned()).ok()
     }
 
     /// The host variables a child gets: [`CHILD_ENV`], `LC_*`, and the names
@@ -1954,6 +1971,46 @@ mod tests {
         .err()
         .unwrap();
         assert!(message_of(error).contains("the app ships no"));
+
+        // What the installed app ships runs without a grant, its own copy
+        // under a downloaded package that has a file of that name. What only
+        // the package has needs one, and so does everything when the host
+        // names no installed app.
+        let package = temp.join(format!("nsh-asset-run-package-{}", std::process::id()));
+        for name in ["daemon/main.mjs", "new.mjs"] {
+            let file = package.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let run = |installed: Option<&std::path::Path>, grant: &str, name: &str| {
+            let mut sys = granted(grant);
+            sys.asset_base = Some(AssetBase::Directories(vec![
+                package.clone(),
+                assets.clone(),
+            ]));
+            sys.paths.installed_assets = installed.map(Into::into);
+            Launch::new(&sys, name.into(), Vec::new(), None, None)
+        };
+        let script = "asset:/daemon/main.mjs";
+        let launch = run(Some(&assets), "git", script).unwrap();
+        assert_eq!(launch.command, own.to_string_lossy());
+        let launch = run(Some(&assets), script, script).unwrap();
+        assert_eq!(
+            launch.command,
+            package.join("daemon/main.mjs").to_string_lossy()
+        );
+        for (installed, name) in [
+            (None, script),
+            (Some(&*assets), "asset:/new.mjs"),
+            (Some(&*assets), "node"),
+            (Some(&*assets), &*own.to_string_lossy()),
+        ] {
+            let error = run(installed, "git", name).err().unwrap();
+            assert!(message_of(error).contains("not granted"), "{name}");
+        }
+        let error = run(Some(&assets), "git", "asset:/gone").err().unwrap();
+        assert!(message_of(error).contains("the app ships no"));
+        std::fs::remove_dir_all(&package).unwrap();
 
         // A path leading out of the asset directories is refused, granted
         // as written.
