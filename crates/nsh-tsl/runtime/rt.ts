@@ -24,7 +24,10 @@ import {
   write,
   Owner,
 } from "nsh-reactive";
-import type { Bounds, InputRef, ListRef, Point, RevealOptions, ScrollRef } from "nsh:types";
+import type { Bounds, InputRef, JSX, ListRef, Point, RevealOptions, ScrollRef } from "nsh:types";
+// The declarations' types (that module imports `nsh:impl`, which imports this
+// one: types only).
+import type { ListProps, ListSlot } from "nsh:decl.d.ts";
 
 const warned: Set<string> = new Set<string>();
 
@@ -312,14 +315,20 @@ setDispatcher((id: number, name: string, payload: string): void => {
 
 // ----- components and control flow -----
 
-export function component<P, R>(c: (props: P) => R, props: P): R {
-  return untracked((): R => c(props));
+/** A component's render (`() => Comp(props)`), untracked. */
+export function component<R>(render: () => R): R {
+  return untracked(render);
 }
 
-export function cond(when: () => any, then: () => any, otherwise?: () => any): any {
+/** A component given no props (`<App />`; it may take no parameter). */
+export function bare<R>(c: (props: {}) => R): R {
+  return untracked((): R => c({}));
+}
+
+export function cond(when: () => unknown, then: () => JSX.Element, otherwise?: () => JSX.Element): JSX.Element {
   const w = memo<boolean>((): boolean => !!when(), null, false);
-  return memo<any>(
-    (): any => {
+  return memo<JSX.Element>(
+    (): JSX.Element => {
       if (w()) return untracked(then);
       return otherwise === undefined ? undefined : untracked(otherwise);
     },
@@ -332,7 +341,7 @@ class Row<T> {
   key: unknown;
   item: Cell<T>;
   index: Cell<number>;
-  value: any = undefined;
+  value: JSX.Element = undefined;
   dispose: () => void = (): void => {};
   constructor(key: unknown, item: T, index: number) {
     this.key = key;
@@ -343,18 +352,18 @@ class Row<T> {
 
 export function each<T>(
   list: () => readonly T[],
-  render: (item: () => T, index: () => number) => any,
+  render: (item: () => T, index: () => number) => JSX.Element,
   key?: (item: T) => unknown,
-): any {
+): JSX.Element {
   let rows: Row<T>[] = [];
   onCleanup((): void => {
     for (const r of rows) r.dispose();
     rows = [];
   });
-  return memo<any[]>(
-    (): any[] => {
+  return memo<JSX.Element>(
+    (): JSX.Element => {
       const items = list();
-      return untracked((): any[] => {
+      return untracked((): JSX.Element => {
         const old = rows;
         const used: boolean[] = [];
         for (let j = 0; j < old.length; j++) used.push(false);
@@ -397,7 +406,7 @@ export function each<T>(
         }
         for (let j = 0; j < old.length; j++) if (!used[j]) old[j].dispose();
         rows = next;
-        const out: any[] = [];
+        const out: JSX.Element[] = [];
         for (const r of next) out.push(r.value);
         return out;
       });
@@ -407,21 +416,35 @@ export function each<T>(
   );
 }
 
-/** Props of several sources, read through (getters kept). */
-export function merge(...parts: any[]): any {
+/** Calls component `c` with the props of `parts` (a function part: a
+ * spread whose value changes), read through (getters kept). A prop is the
+ * last part's that is not `undefined`: ts-lite gives an object literal's
+ * omitted optional properties as `undefined` ones, which must not hide an
+ * earlier part's (docs/nsh-integration.md in the ts-lite repository). */
+export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partial<P> | (() => unknown))[]): R {
   const out: any = {};
+  const sources: (() => any)[] = [];
   for (const part of parts) {
-    const get = (): any => (typeof part === "function" ? part() : part);
-    const src: any = get();
+    const p: any = part;
+    sources.push((): any => (typeof p === "function" ? p() : p));
+  }
+  for (let i = 0; i < sources.length; i++) {
+    const src: any = sources[i]();
     for (const k in src) {
       Object.defineProperty(out, k, {
-        get: (): any => get()[k],
+        get: (): any => {
+          for (let j = sources.length - 1; j >= 0; j--) {
+            const v: any = sources[j]()[k];
+            if (v !== undefined) return v;
+          }
+          return undefined;
+        },
         enumerable: true,
         configurable: true,
       });
     }
   }
-  return out;
+  return c(out);
 }
 
 /** `ref={target}`: calls a function target with the node (`true`), else
@@ -458,8 +481,46 @@ export function clone(t: any): ViewNode {
   return build(t);
 }
 
-export function list(props: any): any {
-  return undefined;
+/** The props of `<List>` that are not the scroll view's. */
+const LIST_KEYS: any = {
+  each: true,
+  children: true,
+  keyExtractor: true,
+  header: true,
+  footer: true,
+  empty: true,
+  separator: true,
+  initialScrollIndex: true,
+  initialScrollAtEnd: true,
+  onViewableItemsChange: true,
+  loadMoreThreshold: true,
+  onLoadMoreAtStart: true,
+  loadMoreAtStartThreshold: true,
+  contentClass: true,
+};
+
+function slot(s: ListSlot | undefined): any {
+  return typeof s === "function" ? s() : s;
+}
+
+/**
+ * `<List>`: for now a scroll view rendering every item (no virtualization,
+ * separators or viewability; see docs/nsh-integration.md in ts-lite).
+ */
+export function list<T>(props: ListProps<T>): JSX.Element {
+  const node = element("scroll");
+  spread(node, props, LIST_KEYS);
+  const key = props.keyExtractor;
+  const rows = each<T>(
+    (): readonly T[] => props.each,
+    (item: () => T, index: () => number): JSX.Element => props.children(item, index),
+    key === undefined ? undefined : (item: T): unknown => key(item, 0),
+  );
+  insert(node, (): any => {
+    const empty = props.each.length === 0 && props.empty !== undefined;
+    return [slot(props.header), empty ? slot(props.empty) : rows, slot(props.footer)];
+  });
+  return node;
 }
 
 export function metaUrl(): string {

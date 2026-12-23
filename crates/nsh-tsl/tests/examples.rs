@@ -332,3 +332,32 @@ fn survey_examples() {
     }
     println!("{started}/{} examples start", entries.len());
 }
+
+/// Starts the example `NSH_EXAMPLE` names (`tasks/App.tsx`) and prints its
+/// errors in full (long lines cut): for looking into a survey's failure.
+#[test]
+#[ignore = "a tool, not a check"]
+fn one() {
+    let Ok(example) = std::env::var("NSH_EXAMPLE") else {
+        return;
+    };
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            let path = format!("{}/../../examples/{example}", env!("CARGO_MANIFEST_DIR"))
+                .replace('\\', "/");
+            let source = std::fs::read_to_string(&path).unwrap();
+            match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()], &desktop()) {
+                Ok(_) => println!("started"),
+                Err(e) => {
+                    for line in e.0.lines() {
+                        let cut: String = line.chars().take(20000).collect();
+                        println!("{cut}");
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
