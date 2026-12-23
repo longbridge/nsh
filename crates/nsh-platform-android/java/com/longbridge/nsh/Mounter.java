@@ -2407,7 +2407,8 @@ final class Mounter {
         // Undo the previous ripple.
         if (f.ripple != null) {
             if (f.rippleForeground) v.setForeground(null);
-            else v.setBackground(decor);
+            else decor.decorate(v);
+            v.removeOnAttachStateChangeListener(Decor.UNBOUNDED_RIPPLE);
             f.ripple = null;
         }
         if ((flags & 1) == 0) return;
@@ -2443,6 +2444,10 @@ final class Mounter {
             v.setForeground(ripple);
         } else {
             v.setBackground(new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[] {decor, ripple}));
+            if (mask == null) {
+                v.addOnAttachStateChangeListener(Decor.UNBOUNDED_RIPPLE);
+                if (v.isAttachedToWindow()) Decor.UNBOUNDED_RIPPLE.onViewAttachedToWindow(v);
+            }
         }
     }
 

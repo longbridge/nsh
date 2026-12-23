@@ -1932,6 +1932,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   29 of 29 (10.1–11.9 ms in all) → 4–11 (1.9–5.4 ms); the rest run before the frame that shows them, while the UI
   thread gets to it. Frame times stay within the run-to-run spread on this GPU (~0.35 ms an upload); an upload costs
   more on slower GPUs and for larger bitmaps.
+- Android, decorations drawn without a background node (arm64 emulator, Android 16, packaged release; one page opened
+  and closed every 60 ms, every other opening with the change, medians of each opening against its neighbors, 49–82
+  a side; `FrameMetrics` of the first frame; `Decor.decorate`). `View.draw` records a background into a render node of
+  its own. Boxes, texts and images draw their decoration themselves: recording the frame takes 39% less on 200 empty
+  views (1.30 → 0.80 ms), 21% on 40 rows of texts, 17% on a `List`; syncing it to the RenderThread 46%, 36% and 35%
+  less. On 60 shadowed cards the recording stays within the spread (±7% between equal builds).
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.

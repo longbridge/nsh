@@ -14,6 +14,7 @@ import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.View;
 import android.view.ViewOutlineProvider;
+import android.view.ViewParent;
 
 /**
  * Background, border, rounded corners and drop shadow of a view, drawn as
@@ -83,6 +84,73 @@ final class Decor extends Drawable {
         if (o instanceof InputBox) return ((InputBox) o).decor;
         return null;
     }
+
+    /**
+     * Whether the view draws this itself ({@link #drawUnder}) and has no `View` background: Android records a
+     * background into a render node of its own, one more for every view to make, record, sync and walk each frame.
+     */
+    private boolean inView;
+    /** Whether a ripple without bounds is, or was, drawn onto it ({@link #UNBOUNDED_RIPPLE}). */
+    private boolean underRipple;
+
+    /**
+     * Has {@code v} show this under its content: drawn by the view itself ({@link #drawUnder}), or as its background
+     * where a ripple without bounds may be drawn onto it ({@link #UNBOUNDED_RIPPLE}), as those of the native views a
+     * box holds.
+     */
+    void decorate(View v) {
+        inView = !underRipple && !(v instanceof Box && v.getClass() != Box.class);
+        if (!inView) {
+            v.setBackground(this);
+            return;
+        }
+        v.setBackground(null);
+        setCallback(v);
+    }
+
+    /** Draws this as {@code View.draw} would its background, if {@code v} draws it itself. */
+    void drawUnder(Canvas canvas, View v) {
+        if (!inView || v.getBackground() != null) return;
+        setBounds(0, 0, v.getWidth(), v.getHeight());
+        draw(canvas);
+    }
+
+    /** What {@code v} draws under its content: its background, or the decoration it draws itself; null for nothing. */
+    static Drawable under(View v) {
+        Drawable background = v.getBackground();
+        if (background != null) return background;
+        Decor decor = of(v);
+        return decor != null && decor.inView && decor.getCallback() == v ? decor : null;
+    }
+
+    /**
+     * A ripple without bounds is drawn past its view onto the nearest background above it, which has to be a render
+     * node: the nearest view above such a ripple that draws its decoration itself gets it as its background instead.
+     */
+    static final View.OnAttachStateChangeListener UNBOUNDED_RIPPLE = new View.OnAttachStateChangeListener() {
+        @Override
+        public void onViewAttachedToWindow(View v) {
+            for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
+                View above = (View) p;
+                if (above.getBackground() != null) {
+                    // Enough for as long as it has it: without it (a ripple of its own that goes), the decoration is
+                    // the background.
+                    Decor own = of(above);
+                    if (own != null) own.underRipple = true;
+                    return;
+                }
+                Drawable decor = under(above);
+                if (decor != null) {
+                    ((Decor) decor).underRipple = true;
+                    ((Decor) decor).decorate(above);
+                    return;
+                }
+            }
+        }
+
+        @Override
+        public void onViewDetachedFromWindow(View v) {}
+    };
 
     /**
      * The clip path's rectangle in a box of {@code w} x {@code h} into
