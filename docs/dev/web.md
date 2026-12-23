@@ -743,10 +743,11 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   `sharedElement` restacks or `sharedBounds` reparenting) use atomic `moveBefore` when available so iframes do not
   reload and focus, scroll offsets, and animations remain intact; without `moveBefore`, a same-parent restack preserves
   focus first and otherwise moves non-focused, non-iframe siblings around an iframe-bearing view.
-- **Pages** push and pop as on Linux: a slide of 300 ms with the page under it moving by 30 % of the width, a
-  200 ms fade for `animation: "fade"` (and for every page with reduced motion), nothing for `"none"`, easing out
-  cubically (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
-  reconciled after it (`reconcileStacks`): the top one slides out when the app popped it. A back whose `popstate`
+- **Pages** push and pop as on Linux: for `animation: "slide"`, and by default on phones and tablets, a slide of
+  300 ms with the page under it moving by 30 % of the width (with reduced motion the fade), a 200 ms fade for
+  `"fade"`, nothing for `"none"` and by default in the desktop idiom (`screenMotion`), easing out cubically
+  (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
+  reconciled after it (`reconcileStacks`): the top one leaves with its motion when the app popped it. A back whose `popstate`
   says the browser showed its own motion (`hasUAVisualTransition`: iOS Safari's edge swipe) takes the page away at
   once (`browserMoved`), since a slide of the player's would move the page under it, already in place, again. NSH
   draws no header: a
@@ -931,6 +932,9 @@ browsers' touches into what phones report:
   presses hears them, after the focus the press gives, and no view around it does, as on Linux and Windows
   (`pointerDown`, `pressOut`). A tap's press waits for that focus only while the browser's mouse events of the tap
   last (`awaitFieldFocus`).
+- **Consecutive presses** (`PressEvent.clickCount`): a mouse and a pen count by time and place as they go down
+  (`clickCount`, 500 ms and 5 px), a finger by its finished taps on one view (`tapCount`, 500 ms and 24 px), with the
+  rules of `nsh_core::input::TapCounter`: a scroll, a long press, a cancelled press or a second finger starts again.
 - **Clicks with no pointer** (`element.click()`, a `click` a script makes: `detail` 0) press the view they land on as
   Return does, with no position (`clickPress`). A pointer's click counts its clicks (`detail` 1 or more) and adds
   nothing: the pointer pressed as it went up. Return and Space on a focused control make no click: `keyDown` prevents

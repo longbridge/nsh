@@ -120,50 +120,58 @@ pub fn styled_face(
             100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900
         )
     {
-        with_weight(&mut font, style.font_weight);
+        with_axes(&mut font, &[(*b"wght", f32::from(style.font_weight))]);
     }
+    // After the weight: a `wght` among them wins, as in CSS.
+    with_axes(&mut font, style.font_variation_settings.axes());
     font
 }
 
-/// Set the OpenType weight coordinate on a variable face. A static face
-/// retains the platform's trait-based matching.
-fn with_weight(font: &mut CFRetained<CTFont>, weight: u16) {
+/// Set axes of a variable face, each within its range; the others keep their
+/// values, and an axis the face lacks is ignored. A static face retains the
+/// platform's trait-based matching.
+fn with_axes(font: &mut CFRetained<CTFont>, wanted: &[([u8; 4], f32)]) {
     use objc2_core_foundation::CFNumber;
     use objc2_core_text::{
         kCTFontVariationAxisIdentifierKey, kCTFontVariationAxisMaximumValueKey,
         kCTFontVariationAxisMinimumValueKey,
     };
+    if wanted.is_empty() {
+        return;
+    }
     // SAFETY: CoreText returns an array of axis dictionaries with string
-    // keys and numeric identifiers and bounds. The descriptor copy changes
-    // only the specified axis; size and matrix remain those of the font.
+    // keys and numeric identifiers and bounds. The descriptor copies change
+    // only the specified axes; size and matrix remain those of the font.
     unsafe {
-        if let Some(axes) = font.variation_axes() {
-            let axes: &objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>> =
-                axes.cast_unchecked();
-            for axis in axes.iter() {
-                let number = |key: &CFString| axis.get(key)?.downcast::<CFNumber>().ok();
-                let Some(id) = number(kCTFontVariationAxisIdentifierKey) else {
-                    continue;
-                };
-                if id.as_i32() != Some(i32::from_be_bytes(*b"wght")) {
-                    continue;
-                }
-                let Some(min) =
-                    number(kCTFontVariationAxisMinimumValueKey).and_then(|n| n.as_cgfloat())
-                else {
-                    break;
-                };
-                let Some(max) =
-                    number(kCTFontVariationAxisMaximumValueKey).and_then(|n| n.as_cgfloat())
-                else {
-                    break;
-                };
-                let descriptor = font
-                    .font_descriptor()
-                    .copy_with_variation(&id, (weight as CGFloat).clamp(min, max));
-                *font = font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor));
-                return;
-            }
+        let Some(axes) = font.variation_axes() else {
+            return;
+        };
+        let axes: &objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>> =
+            axes.cast_unchecked();
+        let mut descriptor = None;
+        for axis in axes.iter() {
+            let number = |key: &CFString| axis.get(key)?.downcast::<CFNumber>().ok();
+            let Some(id) = number(kCTFontVariationAxisIdentifierKey) else {
+                continue;
+            };
+            let Some(&(_, value)) = wanted
+                .iter()
+                .find(|(tag, _)| id.as_i32() == Some(i32::from_be_bytes(*tag)))
+            else {
+                continue;
+            };
+            let bound = |key| number(key).and_then(|n| n.as_cgfloat());
+            let (Some(min), Some(max)) = (
+                bound(kCTFontVariationAxisMinimumValueKey),
+                bound(kCTFontVariationAxisMaximumValueKey),
+            ) else {
+                continue;
+            };
+            let from = descriptor.take().unwrap_or_else(|| font.font_descriptor());
+            descriptor = Some(from.copy_with_variation(&id, CGFloat::from(value).clamp(min, max)));
+        }
+        if let Some(descriptor) = descriptor {
+            *font = font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor));
         }
     }
 }

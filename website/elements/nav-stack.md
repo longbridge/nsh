@@ -244,7 +244,7 @@ the props' snake-case names.
 | `headerClass` | `.header_style_with(\|s\| ..)` | `string` | none | The same colors as classes: `bg-*`, `text-*` for the title, `tint-*` for the buttons (in Rust `.bg(..)`, `.text_color(..)`, `.tint_color(..)`, theme colors following the appearance). `headerStyle` wins over them. |
 | `popOnBack` | `.pop_on_back(..)` | `boolean` | `true` | The back buttons and the swipe back pop the page. See [Leaving a page](#leaving-a-page). |
 | `popOnSwipe` | `.pop_on_swipe(..)` | `boolean` | `true` | The interactive back gesture pops the page: iOS swipe back, Android predictive back that follows the finger. The back buttons pop either way. |
-| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. To choose the exit animation, update this prop before calling `pop()` or `popToRoot()` in the same handler. `"shared"` grows the page's shared elements out of the views with the same `sharedElement` key on the page below, and back into them when the page pops, while the rest of the page fades; they follow the back gesture on Android and the swipe back on iOS. See [Shared element transitions](#shared-element-transitions). |
+| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. `"default"` is the system's transition on mobile and no animation on desktop; `"slide"` slides the page in on desktop too. To choose the exit animation, update this prop before calling `pop()` or `popToRoot()` in the same handler. `"shared"` grows the page's shared elements out of the views with the same `sharedElement` key on the page below, and back into them when the page pops, while the rest of the page fades; they follow the back gesture on Android and the swipe back on iOS. See [Shared element transitions](#shared-element-transitions). |
 | `sharedScope` | `.shared_scope(..)` | `string` | none | The scope in which the page's shared elements, and its `ios={{ zoomTransition }}` key, find their views on the pages below. See [Shared element transitions](#shared-element-transitions). |
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | none | The page enters and leaves through a WGSL shader in place of its `animation`: `shade(uv)` reads the page below as `sample_from` and this page as `sample_to` while `nsh.progress` runs from 0 to 1 over `duration` milliseconds (350 by default), and from 1 back to 0 as the page leaves. When the system asks for less motion, the page takes its own `animation`. See [Shader](./shader.md). |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | none | iOS and Android: the status bar while the page is on top. See [Status bar](../modules/nsh-base.md#status-bar). |
@@ -439,6 +439,9 @@ To turn off only the swipe gesture and keep the back buttons, use `popOnSwipe={f
 - **Mac Catalyst**: as on iOS.
 - **Desktops (macOS, Windows, Linux, GPUI) and the web**: each page shows its `header` at the top and its content
   below it. Escape, Alt+Left and a mouse's back button go back on the desktops, the browser's back button on the web.
+- **[Desktop and mobile](../docs/platform-specific.md#desktop-and-mobile)**: on desktop, a desktop browser included, a
+  page shows at once whatever the window's size. For a page that should move, set `animation="slide"` (in Rust
+  `.animation(ScreenAnimation::Slide)`). With reduced motion it fades instead.
 
 For content shown over the stack and its header, such as a sheet or a full-screen flow, use a
 [Dialog](./dialog.md).

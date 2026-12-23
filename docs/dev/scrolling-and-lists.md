@@ -90,8 +90,9 @@
   zoomable: a scroll view made after layout (culled until then, such as a pager's page) sends its behavior with its
   creation, before the commands of that round. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
   (`viewForZoomingInScrollView:`), its bounds the unzoomed content size, so the core's frames stay valid; when a zoom
-  ends, texts and canvases are drawn again at the zoomed resolution and inline images decoded again at their zoomed
-  size. A zoom command sets the scale and then the offset (in a `UIView` animation when animated), not `zoomToRect`:
+  ends, texts and canvases are drawn again at the zoomed resolution and images that need no download decoded again at
+  their zoomed size (`Mounter::sharpen_zoomed_images`; one from a file or the app only once it is in sight, after the
+  zoom or after a pan of the zoomed content). A zoom command sets the scale and then the offset (in a `UIView` animation when animated), not `zoomToRect`:
   along an axis where the zoomed content fits the viewport the offset rests at the start, where the zoom view's position
   centers it, while `zoomToRect` pins it to the content's end less the viewport, which moved centered content off its
   place by the margin again. UIKit reports the end of a zoom only after a pinch or its own zoom animation, so a zoom
@@ -99,7 +100,8 @@
   `ScrollBox` switches to its `ZScroll`, which scales the
   content around its top left and scrolls both ways itself (ScaleGestureDetector around the focal point, panning with any
   number of fingers, OverScroller flings, rubber bands past the edges and the zoom limits). Pinches start only after
-  Android's minimum span (about 27 mm between the fingers). In a pager, as UIKit's nesting does: a `ZScroll` with
+  Android's minimum span (about 27 mm between the fingers). Once a zoom, a pan or a glide comes to rest, the images
+  in sight that need no download are decoded again at the size they show at (`Mounter.zoomRested`); texts and canvases are drawn at it on every frame. In a pager, as UIKit's nesting does: a `ZScroll` with
   content to pan keeps a scroll view around from intercepting until its drag passes the slop, then keeps the drag if it
   has content that way and leaves it otherwise; panning into an edge, it hands the rest of the drag to a scroll view
   around that can go on (the next or previous page). The web does the same with its own touch pans (`chainDrag` in

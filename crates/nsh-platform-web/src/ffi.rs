@@ -169,8 +169,8 @@ pub(crate) fn measure_text(font: &str, text: &str) -> f32 {
     unsafe { js_measure_text(font.as_ptr(), font.len(), text.as_ptr(), text.len()) as f32 }
 }
 
-/// The width of `text` with CSS `font`, `font-variant-numeric` and
-/// `font-feature-settings`, in points, as the DOM draws it.
+/// The width of `text` with CSS `font`, `font-variant-numeric` and font
+/// settings (`FontSettings::css`), in points, as the DOM draws it.
 pub(crate) fn measure_numeric_text(font: &str, numeric: &str, features: &str, text: &str) -> f32 {
     // SAFETY: the slices are valid for the call; JS only reads them.
     unsafe {
@@ -191,7 +191,7 @@ pub(crate) fn measure_numeric_text(font: &str, numeric: &str, features: &str, te
 /// (`measureBatch` in `nsh.js`), avoiding one forced reflow per token.
 ///
 /// `styles_meta` holds 6 `u32`s per style (`[font_off, font_len, numeric_off,
-/// numeric_len, features_off, features_len]` into `styles_buf`), and
+/// numeric_len, settings_off, settings_len]` into `styles_buf`), and
 /// `items_meta` holds 3 `u32`s per item (`[style_idx, text_off, text_len]`
 /// into `texts_buf`).
 pub(crate) fn measure_text_batch(

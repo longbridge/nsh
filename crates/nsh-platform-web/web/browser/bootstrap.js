@@ -3153,8 +3153,16 @@
 							return typeof v === "string" ? v.length : NaN;
 						}
 						case 4: {
-							const v = this.get(a), { read, written } = encoder.encodeInto(v, bytes(b, c));
-							return read === v.length ? written : -1;
+							const v = this.get(a);
+							if (typeof v !== "string") return NaN;
+							const to = bytes(b, c), n = v.length;
+							if (n <= 32 && n <= c) {
+								let i = 0;
+								for (let code; i < n && (code = v.charCodeAt(i)) < 128; i++) to[i] = code;
+								if (i === n) return n;
+							}
+							const { read, written } = encoder.encodeInto(v, to);
+							return read === n ? written : -n;
 						}
 						case 5: return ArrayBuffer.isView(this.get(a)) && Object.prototype.toString.call(this.get(a)) === "[object Uint8Array]" ? this.get(a).byteLength : NaN;
 						case 6:
@@ -3189,10 +3197,14 @@
 						case 18: return this.put(number);
 						case 19: return this.put(text(b, c));
 						case 20: return this.put(bytes(b, c).slice());
-						case 21: return this.put([]);
-						case 22:
-							this.get(a)[b] = this.get(c);
-							return 0;
+						case 21: {
+							const ids = new Uint32Array(memory().buffer, b, c).slice();
+							try {
+								return this.put(Array.from(ids, (id) => this.get(id)));
+							} finally {
+								for (const id of ids) if (id !== 4294967295) this.release(id);
+							}
+						}
 						case 23: return this.put({});
 						case 24:
 							Object.defineProperty(this.get(a), this.get(b), {
@@ -3204,6 +3216,15 @@
 							return 0;
 						case 25: return this.put(new Date(number));
 						case 26: return this.put(Reflect.apply(this.get(a), this.get(b), this.get(c)));
+						case 56: {
+							const f = this.get(a);
+							return this.put(number === 0 ? f() : number === 1 ? f(this.get(b)) : f(this.get(b), this.get(c)));
+						}
+						case 57: return this.put([a, b]);
+						case 58: {
+							const n = this.get(a)?.[b];
+							return typeof n === "number" ? n : NaN;
+						}
 						case 27: {
 							const error = this.error;
 							this.error = null;

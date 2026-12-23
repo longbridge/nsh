@@ -421,6 +421,17 @@ impl Headless {
                     }
                     break 'defaults;
                 }
+                // Select All and Copy act on the selectable view last
+                // pressed, as on the desktops.
+                if self.environment.desktop() {
+                    let os = self.environment.os;
+                    let is = |keys: &str| Keystroke::parse(keys, os).is_ok_and(|k| k == stroke);
+                    if (is("mod+a") && self.select_all_active())
+                        || (is("mod+c") && self.copy_selection())
+                    {
+                        break 'defaults;
+                    }
+                }
                 if stroke.key == keymap::Key::Escape
                     && plain
                     && !m.shift
@@ -731,6 +742,25 @@ impl Headless {
     pub(super) fn leave_disabled_views(&mut self) {
         let current = self.screen.focused().or(self.screen.key_focus());
         if current.is_some_and(|id| self.screen.in_disabled_view(id)) {
+            self.move_focus(None);
+        }
+    }
+
+    /// The keyboard focus in a view the batch hid (`visibility: hidden` or
+    /// `display: none` on it or around it) leaves it on the desktops and the
+    /// web, as their backends and browsers take it off what cannot be seen:
+    /// the view hears its blur. Nothing gets it instead. A phone's field
+    /// stays the first responder, and a terminal keeps its focus.
+    pub(super) fn leave_hidden_views(&mut self) {
+        if !matches!(
+            self.environment.os,
+            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+        ) || self.environment.idiom == nsh_core::platform::Idiom::Terminal
+        {
+            return;
+        }
+        let current = self.screen.focused().or(self.screen.key_focus());
+        if current.is_some_and(|id| self.screen.in_hidden_view(id)) {
             self.move_focus(None);
         }
     }

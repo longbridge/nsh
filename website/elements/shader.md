@@ -312,9 +312,9 @@ fn details() -> impl IntoElement {
 
 The shader takes the place of the page's or the dialog's `animation`, whatever it is (`"none"` too). The `animation`
 runs on a device without a GPU, when the user asks for less motion (Reduce Motion, Remove animations), and for a
-source that does not compile; with `"none"` the change then shows at once. A push, pop, show or close that starts
-while one runs completes that one first: its page or dialog arrives or leaves, its `onShow` or `onDismiss` fires, and
-the new change starts from there.
+source that does not compile; with `"none"`, and on desktop for a page without an `animation`, the change then shows
+at once. A push, pop, show or close that starts while one runs completes that one first: its page or dialog arrives or
+leaves, its `onShow` or `onDismiss` fires, and the new change starts from there.
 
 The platforms take the pictures when what they show changes, at most once per display frame. A picture is drawn by
 the platform's own renderer, so what it cannot draw into a picture (a video, a web page, another app's view) shows

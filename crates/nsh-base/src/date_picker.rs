@@ -1098,7 +1098,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                 })
         },
     );
-    let dropdown = popup::dropdown(anchor, width, true, None, frame, presence, content);
+    let dropdown = popup::dropdown(anchor, width, None, frame, presence, content);
     match terminal {
         // The app's trigger with the terminal's marks over its band's end
         // (`trigger_marks`), as a `Select`'s; dimmed with it.

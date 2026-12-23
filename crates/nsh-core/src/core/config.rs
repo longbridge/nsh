@@ -214,6 +214,7 @@ impl<M: TextEngine> Core<M> {
             shared_passes: None,
             inheriting: Vec::new(),
             queue: Vec::new(),
+            remeasure: Vec::new(),
             position_parents: Vec::new(),
             positional_parents: Default::default(),
             spacing_moved: Vec::new(),

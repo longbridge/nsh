@@ -406,7 +406,8 @@ pub(crate) fn root_began(target: &EventTarget, presses: &NSSet<UIPress>) -> bool
     let editing = match responder.as_deref() {
         Some(r)
             if r.downcast_ref::<crate::input::Field>().is_some()
-                || r.downcast_ref::<crate::input::Area>().is_some() =>
+                || r.downcast_ref::<crate::input::Area>().is_some()
+                || r.downcast_ref::<crate::input::CustomImeField>().is_some() =>
         {
             return false;
         }

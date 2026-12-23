@@ -21,13 +21,14 @@
 use jni::objects::GlobalRef;
 use nsh_core::{
     AccessibilityCurrent, AccessibilityRole, AudioSession, AutoCapitalize, AutoFill, BorderStyle,
-    Checked, Color, Command, DialogButtonStyle, EditAction, HeaderTitleAlign, InputConfig,
-    KeyCapture, KeyboardDismissMode, KeyboardTaps, KeyboardType, LayoutCurve, LayoutProperty,
-    LayoutTransition, LiveRegion, ModalAnimation, ModalPresentation, MountBatch, MountItem,
-    NativeProps, NodeId, PanDirection, PanEdge, PointerEvents, ResizeMode, ReturnKeyType,
-    ScreenAnimation, ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior, ViewKind,
-    ViewProps, ViewStyle, WebSource,
+    Checked, ClipPath, Color, Command, DialogButtonStyle, EditAction, HeaderTitleAlign,
+    InputConfig, KeyCapture, KeyboardDismissMode, KeyboardTaps, KeyboardType, LayoutCurve,
+    LayoutProperty, LayoutTransition, LiveRegion, ModalAnimation, ModalPresentation, MountBatch,
+    MountItem, NativeProps, NodeId, PanDirection, PanEdge, PointerEvents, ResizeMode,
+    ReturnKeyType, ScreenAnimation, ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior,
+    ViewKind, ViewProps, ViewStyle, WebSource,
     audio::AudioCommand,
+    canvas::FillRule,
     geometry::{DefiniteLength, REM_SIZE},
 };
 use rustc_hash::FxHashSet;
@@ -1219,7 +1220,8 @@ fn audio_command(e: &mut Encoded, command: AudioCommand) {
 /// The event kind with index `index` (`EventKind as u8`, the order of the
 /// constants in `Native.java`).
 /// `selectionMenu` (Mounter.java `selectionMenu`): the count, then per
-/// item its id (-1 a separator), whether it is enabled and its label.
+/// item its id (-1 a separator), whether it is enabled, its label and its
+/// icon's URI (-1: none).
 fn selection_menu(e: &mut Encoded, items: &[nsh_core::desktop::MenuItem]) {
     use nsh_core::desktop::MenuItem;
     let items: Vec<_> = items
@@ -1233,10 +1235,12 @@ fn selection_menu(e: &mut Encoded, items: &[nsh_core::desktop::MenuItem]) {
                 e.int(action.id as i32);
                 e.bool(action.enabled);
                 e.string(action.label.clone());
+                e.opt_string(action.icon.as_ref().map(|icon| &*icon.uri));
             }
             _ => {
                 e.int(-1);
                 e.bool(false);
+                e.int(-1);
                 e.int(-1);
             }
         }
@@ -1310,22 +1314,49 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
         }
     }
     e.bool(s.backface_hidden);
-    // `clipPath`: whether there is one, then each edge's offset (points)
-    // and fraction (top, right, bottom, left), then the radii from the top
-    // left (`Mounter.style`).
-    let clip = s.clip_path();
-    e.bool(clip.is_some());
-    let clip = clip.copied().unwrap_or_default();
-    for v in clip.offsets.to_array() {
-        e.float(v.0);
-    }
-    for v in clip.fractions.to_array() {
-        e.float(v.0);
-    }
-    for v in clip.radii.to_array() {
-        e.float(v.0);
-    }
+    clip_path(e, s.clip_path());
     effects(e, s);
+}
+
+/// `clipPath` (`Mounter.style`): its kind (0 none, 1 inset, 2 and 3 a
+/// `nonzero` and an `evenodd` polygon), then an inset's edges' offsets
+/// (points; top, right, bottom, left), their fractions and its radii from the
+/// top left, or a polygon's number of points, their offsets (points; x, y)
+/// and their fractions.
+fn clip_path(e: &mut Encoded, clip: Option<&ClipPath>) {
+    match clip {
+        Some(ClipPath::Inset(clip)) => {
+            e.int(1);
+            for v in clip.offsets.to_array() {
+                e.float(v.0);
+            }
+            for v in clip.fractions.to_array() {
+                e.float(v.0);
+            }
+            for v in clip.radii.to_array() {
+                e.float(v.0);
+            }
+        }
+        Some(ClipPath::Polygon {
+            fill_rule, points, ..
+        }) => {
+            e.int(match fill_rule {
+                FillRule::NonZero => 2,
+                FillRule::EvenOdd => 3,
+            });
+            e.int(points.len() as i32);
+            for (_, offset) in points.iter() {
+                e.float(offset.x.0);
+                e.float(offset.y.0);
+            }
+            for (fraction, _) in points.iter() {
+                e.float(fraction.x.0);
+                e.float(fraction.y.0);
+            }
+        }
+        // `#[non_exhaustive]`: core has no other shape.
+        Some(_) | None => e.int(0),
+    }
 }
 
 /// An angle in the degrees `Decor.java` takes, rounded to 1e-4 so that
@@ -1655,7 +1686,8 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.gesture_enabled);
     e.bool(c.prevent_back);
     e.int(match c.animation {
-        ScreenAnimation::Default => 0,
+        // The system's page transition.
+        ScreenAnimation::Default | ScreenAnimation::Slide => 0,
         // A page fades around its shared elements.
         ScreenAnimation::Fade | ScreenAnimation::Shared => 1,
         ScreenAnimation::None => 2,
@@ -1820,6 +1852,10 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     }
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
+    // A selectable view's document (0 none) and the line of it a text
+    // shows (-1 none): `SelectableView.java` hands both back.
+    e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
+    e.int(p.document_line.map_or(-1, |line| line as i32));
     selection_menu(e, &p.selection_menu);
     key_capture(e, &p.key_capture);
     // `focusable` (Mounter.java `focusProps`): -1 unset, 0 false, 1 true.
@@ -2060,6 +2096,10 @@ fn input(e: &mut Encoded, c: &InputConfig) {
     e.bool(c.report_scroll);
     match crate::text::font_features(s) {
         Some(features) => e.string(features),
+        None => e.int(-1),
+    }
+    match crate::text::font_axes(s) {
+        Some(axes) => e.string(axes),
         None => e.int(-1),
     }
 }
@@ -2850,7 +2890,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_carry_text_layout_align_letter_spacing_and_font_features() {
+    fn inputs_carry_text_layout_align_letter_spacing_and_font_settings() {
         use nsh_core::{FontVariant, InputConfig, Points, ResolvedTextStyle, TextAlign};
 
         let config = InputConfig {
@@ -2904,23 +2944,30 @@ mod tests {
         assert_eq!(with_variant[7], 2.5f32.to_bits() as i32);
         let encoded = encode_for(config.clone());
         assert!(
-            matches!(&encoded.objects[*with_variant.last().unwrap() as usize],
+            matches!(&encoded.objects[with_variant[with_variant.len() - 2] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'tnum' 1")
         );
+        assert_eq!(with_variant.last(), Some(&-1));
 
         let mut explicit = config.clone();
         explicit.style.font_feature_settings =
             nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
-        let index = *ints_for(explicit.clone()).last().unwrap() as usize;
-        assert!(matches!(&encode_for(explicit.clone()).objects[index],
+        explicit.style.font_variation_settings =
+            nsh_core::FontVariationSettings::parse("'wdth' 75.5, 'GRAD' 150").unwrap();
+        let ints = ints_for(explicit.clone());
+        let objects = encode_for(explicit.clone()).objects;
+        assert!(matches!(&objects[ints[ints.len() - 2] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'ss01' 3, 'tnum' 0"));
+        assert!(matches!(&objects[*ints.last().unwrap() as usize],
+            Obj::Str(s) if s == "'GRAD' 150, 'wdth' 75.5"));
 
         let mut reset = explicit;
         reset.style.letter_spacing = Points(0.0);
         reset.style.font_variant = FontVariant(0);
         reset.style.font_feature_settings = Default::default();
+        reset.style.font_variation_settings = Default::default();
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
-        assert_eq!(*reset_ints.last().unwrap(), -1);
+        assert_eq!(reset_ints[reset_ints.len() - 2..], [-1, -1]);
     }
 }
