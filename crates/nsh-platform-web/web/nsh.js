@@ -2023,8 +2023,8 @@ class Player {
     // An `nsh_pump` is queued (`requestPump`).
     this.pumpRequested = false;
     // Whether the engine waits for the next animation frame
-    // (`requestFrame`), and the one callback it shares with the shaders
-    // (`askFrame`).
+    // (`requestFrame`), and the one callback it shares with the player's
+    // own steps (`askStep`) and the shaders (`askFrame`).
     this.frame = false;
     this.frameAsked = false;
     this.measure = measureContext();
@@ -3373,9 +3373,52 @@ class Player {
   }
 
   /**
-   * Asks for the next animation frame, once for the engine and the shaders:
-   * with a callback each, shaders whose callback came first would draw
-   * before the engine moved what they read.
+   * Runs `step(now)` in the next animation frame, before the engine and the
+   * shaders: a motion of the player's own of `el` (a scroll, a zoom, a
+   * pull). With a callback of its own it could come after the shaders drew,
+   * and their pictures of `el` would trail it. Returns what `dropStep`
+   * takes, never 0.
+   */
+  askStep(el, step) {
+    const id = (this.lastStep = (this.lastStep ?? 0) + 1);
+    (this.frameSteps ??= new Map()).set(id, [el, step]);
+    this.askFrame();
+    return id;
+  }
+
+  /** The step `id` (`askStep`) no longer runs, as `cancelAnimationFrame`; 0 is none. */
+  dropStep(id) {
+    this.frameSteps?.delete(id);
+  }
+
+  /** Runs the steps that wait for this frame; one asked for by them waits for the next. All run: the first error is thrown after them. */
+  runSteps(now) {
+    let failed = null;
+    for (const [id, [el, step]] of [...(this.frameSteps ?? [])]) {
+      if (!this.frameSteps.delete(id)) continue;
+      const { scrollLeft, scrollTop } = el;
+      try {
+        step(now);
+      } catch (err) {
+        failed ??= { err };
+      }
+      if (el.scrollLeft !== scrollLeft || el.scrollTop !== scrollTop) this.scrolledInFrame(el);
+    }
+    if (failed) throw failed.err;
+  }
+
+  /** Marks the pictures that show `el`, scrolled in this frame: its scroll event comes in the next one (`watchInputs`). */
+  scrolledInFrame(el) {
+    for (const view of this.shaderViews) {
+      if (view._contentMark && this.shaderHost(view).contains(el)) view._contentMark();
+    }
+    this._backdropMark?.();
+  }
+
+  /**
+   * Asks for the next animation frame, once for the player's own steps
+   * (`askStep`), the engine and the shaders: with a callback each, shaders
+   * whose callback came first would draw before what they read moved.
    */
   askFrame() {
     if (this.frameAsked) return;
@@ -3384,26 +3427,38 @@ class Player {
   }
 
   /**
-   * An animation frame: the engine steps its animations, then the shaders
-   * draw, once, with what it wrote, so a shader shows the same moment as
-   * the views the same value moves. They draw in a microtask, after those
-   * the engine's writes queued: canvases draw (`drawSoon`), and the
-   * observers mark the pictures that show a changed view (`watchInputs`).
+   * An animation frame: the player's own motions step (`askStep`), the
+   * engine steps its animations, then the shaders draw, once, with what
+   * those wrote, so a shader shows the same moment as the views the same
+   * value moves. They draw in a microtask, after those the writes queued:
+   * canvases draw (`drawSoon`), and the observers mark the pictures that
+   * show a changed view (`watchInputs`).
    */
   runFrame(now) {
-    this.frameAsked = false;
-    if (!this.frame) {
+    const engine = this.frame;
+    if (!engine && !this.frameSteps?.size) {
+      this.frameAsked = false;
       if (this.shaderFrameQueued) this.shaderFrame(now);
       return;
     }
-    this.frame = false;
-    this.frameAt = performance.now();
     // What the frame changes is drawn in it (`drawSoon`, `shaderDirty`).
     this.inFrame = this.shadersWait = true;
     try {
-      this.call((w) => w.nsh_frame(this.frameTime(now), 1));
+      try {
+        // Before the engine: what they report to it (an offset) is in its step.
+        this.runSteps(now);
+      } finally {
+        if (engine) {
+          this.frame = false;
+          this.frameAt = performance.now();
+          this.call((w) => w.nsh_frame(this.frameTime(now), 1));
+        }
+      }
     } finally {
       this.inFrame = false;
+      // Asked for in this frame: the next one.
+      this.frameAsked = false;
+      if (this.frame || this.frameSteps?.size) this.askFrame();
       queueMicrotask(() => {
         this.shadersWait = false;
         if (this.shaderFrameQueued) this.shaderFrame(now);
@@ -8446,15 +8501,15 @@ class Player {
       const t = Math.min(1, (now - t0) / 250);
       const k = 1 - Math.pow(1 - t, 3);
       this.zoomContent(el, z0 + (scale - z0) * k, x0 + (cx - x0) * k, y0 + (cy - y0) * k, fx, fy);
-      if (t < 1) el._zoomAnimation = requestAnimationFrame(step);
+      if (t < 1) el._zoomAnimation = this.askStep(el, step);
       else done?.();
     };
-    el._zoomAnimation = requestAnimationFrame(step);
+    el._zoomAnimation = this.askStep(el, step);
   }
 
   /** Stops `el`'s zoom animation (`animateZoom`) where it is. */
   stopZoom(el) {
-    cancelAnimationFrame(el._zoomAnimation);
+    this.dropStep(el._zoomAnimation);
     el._zoomAnimation = 0;
   }
 
@@ -8732,14 +8787,14 @@ class Player {
       el._pullAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       this.setPull(el, from + (target - from) * (1 - Math.pow(1 - t, 3)));
-      if (t < 1) el._pullAnimation = requestAnimationFrame(step);
+      if (t < 1) el._pullAnimation = this.askStep(el, step);
     };
-    el._pullAnimation = requestAnimationFrame(step);
+    el._pullAnimation = this.askStep(el, step);
   }
 
   /** Stops `el`'s pull animation (`animatePull`) where it is. */
   stopPull(el) {
-    cancelAnimationFrame(el._pullAnimation);
+    this.dropStep(el._pullAnimation);
     el._pullAnimation = 0;
   }
 
@@ -14714,7 +14769,7 @@ class Player {
     el._wheelAt = performance.now();
     const a = el._glide;
     if (a) {
-      cancelAnimationFrame(a.frame);
+      this.dropStep(a.frame);
       clearTimeout(a.timer);
       clearTimeout(a.watch);
       el._glide = null;
@@ -14819,7 +14874,7 @@ class Player {
       this.ownEnd(el);
     };
     if (!smooth) {
-      cancelAnimationFrame(a.frame);
+      this.dropStep(a.frame);
       a.frame = 0;
       el.scrollLeft = a.x;
       el.scrollTop = a.y;
@@ -14836,10 +14891,10 @@ class Player {
         a.at = done ? [a.x, a.y] : [x, y];
         el.scrollLeft = a.at[0];
         el.scrollTop = a.at[1];
-        a.frame = done ? 0 : requestAnimationFrame(step);
+        a.frame = done ? 0 : this.askStep(el, step);
         if (done) settle();
       };
-      a.frame = requestAnimationFrame(step);
+      a.frame = this.askStep(el, step);
     }
     // Its frames stopped (a hidden tab): it is where it was going, and
     // ends there.
@@ -14849,7 +14904,7 @@ class Player {
         a.watch = setTimeout(watch, 200);
         return;
       }
-      cancelAnimationFrame(a.frame);
+      this.dropStep(a.frame);
       a.frame = 0;
       a.at = [a.x, a.y];
       el.scrollLeft = a.x;
@@ -14888,7 +14943,7 @@ class Player {
   cancelGlide(el) {
     const a = el._glide;
     if (!a) return false;
-    cancelAnimationFrame(a.frame);
+    this.dropStep(a.frame);
     clearTimeout(a.timer);
     clearTimeout(a.watch);
     el._glide = null;
@@ -14902,7 +14957,7 @@ class Player {
   stopPanGlide(el) {
     const a = el._panGlide;
     if (!a) return;
-    cancelAnimationFrame(a.frame);
+    this.dropStep(a.frame);
     a.end();
   }
 
@@ -14969,7 +15024,7 @@ class Player {
       el.scrollTop = a.y;
       this.endScrollAnimation(el, true);
     }, SCROLL_MS + 200);
-    if (!a.frame) a.frame = requestAnimationFrame(a.step);
+    if (!a.frame) a.frame = this.askStep(el, a.step);
   }
 
   /** One frame of `el`'s scroll animation (`animateScroll`). */
@@ -14979,7 +15034,7 @@ class Player {
     el.scrollLeft = a.fromX + (a.x - a.fromX) * k;
     el.scrollTop = a.fromY + (a.y - a.fromY) * k;
     if (t < 1) {
-      a.frame = requestAnimationFrame(a.step);
+      a.frame = this.askStep(el, a.step);
       return;
     }
     a.frame = 0;
@@ -14992,7 +15047,7 @@ class Player {
   endScrollAnimation(el, reached) {
     const a = el._smooth;
     if (!a) return;
-    cancelAnimationFrame(a.frame);
+    this.dropStep(a.frame);
     clearTimeout(a.watch);
     el._smooth = null;
     el.classList.remove("nsh-scroll-animating");
@@ -16059,10 +16114,10 @@ class Player {
       s.scrollLeft += w * dt;
       v *= Math.pow(0.995, dt);
       w *= Math.pow(0.995, dt);
-      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) pan.frame = requestAnimationFrame(step);
+      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) pan.frame = this.askStep(s, step);
       else end();
     };
-    pan = { frame: requestAnimationFrame(step), end };
+    pan = { frame: this.askStep(s, step), end };
     s._panGlide = pan;
   }
 

@@ -5205,11 +5205,12 @@ test("a touch on a zoomable view stops the pan glide it lands on, ending its mom
     player.drive(view, 1);
     player.glide(view, 0, -2000);
     assert.equal(pending(), 1, "the glide's frame");
+    assert.equal(player.frameSteps.size, 1);
     player.pointerDown({
       pointerId: 1, pointerType: "touch", button: 0, isPrimary: true,
       clientX: 10, clientY: 10, target: view, preventDefault() {},
     });
-    assert.equal(pending(), 0, "the touch stops the glide's frame");
+    assert.equal(player.frameSteps.size, 0, "the touch stops the glide's frame");
     const top = view.scrollTop;
     frame(performance.now() + 16);
     assert.equal(view.scrollTop, top, "the content does not move on under the finger");
@@ -5631,6 +5632,49 @@ test("what a view's observer marks after the engine's frame draws in that frame"
     await run(16);
     assert.equal(drawn.length, 1);
     assert.equal(asked(), 0);
+  });
+});
+
+test("the player's own motions step before the engine and the shaders, whichever asked first", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const view = mount();
+    const order = [];
+    player.wasm.nsh_frame = () => (order.push("engine"), -1);
+    player.requestFrame();
+    const el = { scrollLeft: 0, scrollTop: 0 };
+    const step = () => {
+      order.push("step");
+      player.shaderSlot(view, 0, 7);
+      if (order.length < 4) player.askStep(el, step);
+    };
+    player.askStep(el, step);
+    player.dropStep(player.askStep(el, () => order.push("dropped")));
+    await run(16);
+    assert.deepEqual(order, ["step", "engine"]);
+    assert.deepEqual(drawn.splice(0), [[view, 7]], "drawn in the frame, once");
+    assert.equal(asked(), 1, "a step asked for in a frame runs in the next");
+    await run(32);
+    await run(48);
+    assert.deepEqual(order, ["step", "engine", "step", "step"], "without the engine");
+    assert.equal(asked(), 0, "nothing asks for a frame at rest");
+  });
+});
+
+test("a motion that throws leaves the others, the engine and the shaders their frame", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const view = mount();
+    const ran = [];
+    player.wasm.nsh_frame = () => (ran.push("engine"), -1);
+    player.requestFrame();
+    player.askStep({}, () => { throw new Error("moved wrong"); });
+    player.askStep({}, () => { ran.push("other"); player.shaderSlot(view, 0, 1); });
+    await assert.rejects(run(16), /moved wrong/);
+    await task();
+    assert.deepEqual(ran, ["other", "engine"]);
+    assert.equal(drawn.length, 1);
+    player.askStep({}, () => ran.push("later"));
+    await run(32);
+    assert.equal(ran.at(-1), "later");
   });
 });
 
