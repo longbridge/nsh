@@ -1936,6 +1936,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
   The first frame still records the index again (it was `INVISIBLE`): 20–44 ms of UI-thread drawing.
+- Android, views made on an empty theme (arm64 emulator, Android 16, packaged release; one page opened and closed every
+  60 ms, every other opening with the change, medians of each opening against its neighbors, 60–82 a side;
+  `Mounter.unthemed`). The constructors of `View` and `ViewGroup` look all their attributes up in the context's theme
+  (`obtainStyledAttributes`, 12% of the UI thread while pages open). Boxes, texts and images are made with a context
+  whose theme is empty until they are made: `Mounter.apply` takes 26% less on 200 empty views (4.1 → 3.0 ms), 20% on 40 rows of texts, 14% on 60 cards
+  and 11% on a `List` (±7% between equal builds).
 - Android, push and back (Pixel 10 Pro, Android 17, 120 Hz, packaged release, the gallery's Text, Image, Scroll,
   List, Stocks and Canvas from the index and back with the back key, five rounds each, `gfxinfo framestats`): the
   screen a pop reveals keeping its display list (`StackBox.dispatchDraw`, `Decor.setVisible`) and the slides moving
