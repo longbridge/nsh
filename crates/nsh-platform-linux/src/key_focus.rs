@@ -374,8 +374,9 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
 
 /// Whether the keyboard focus of `window` went from `view`, in it, to a
 /// widget elsewhere in the window, which ends a selection in `view`. A GTK
-/// menu (an edit menu, the menu bar's) and an alert have the focus only
-/// until they close, and may leave the window without a focus widget.
+/// menu (an edit menu, the menu bar's), an alert and a dialog of the app's
+/// over `view` have the focus only until they close, and may leave the
+/// window without a focus widget.
 ///
 /// To be asked as the window's `focus-widget` is notified: while a focus
 /// controller hears of the change, GTK has no focus widget set, wherever
@@ -390,12 +391,18 @@ pub(crate) fn settled_outside(window: &gtk::Window, view: &NshView) -> bool {
         .filter_map(|menu| focus.ancestor(menu))
         .any(|menu| !view.is_ancestor(&menu))
     };
+    // `can-focus` is off under a dialog (`ScreenNav::scope_focus`).
+    let under_dialog = || {
+        std::iter::successors(Some(view.clone()), NshView::parent_view)
+            .any(|view| !view.can_focus())
+    };
     view.is_ancestor(window)
         && GtkWindowExt::focus(window).is_some_and(|focus| {
             focus != *view.upcast_ref::<gtk::Widget>()
                 && !focus.is_ancestor(view)
                 && !in_menu(&focus)
                 && !crate::system::in_dialog(&focus)
+                && !under_dialog()
         })
 }
 
@@ -1651,6 +1658,54 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// A dialog over a selection, with the focus in it, leaves the selection
+    /// and gives the focus back.
+    #[test]
+    fn a_dialog_over_a_selection_keeps_it() {
+        run(|| {
+            let surface = surface();
+            let window = selected_area(&surface);
+            let area = view(&surface, 5);
+            let mut events = EventMask::default();
+            events.set(EventKind::Press, true);
+            let mut items = Vec::new();
+            for (id, parent, kind) in [(20, ROOT_ID, ViewKind::Modal), (21, 20, ViewKind::View)] {
+                items.extend([
+                    MountItem::Create { id, kind },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ]);
+            }
+            items.extend([
+                MountItem::Events { id: 21, events },
+                MountItem::Command {
+                    id: 21,
+                    command: Command::Focus,
+                },
+            ]);
+            batch(&surface, &items);
+            let button = view(&surface, 21);
+            let selected = || crate::selectable_view::has_selection(&surface, &area);
+            // Focused again once the dialog's scope is set.
+            assert!(wait_until(|| button.is_mapped()));
+            focus(&button);
+            batch(&surface, &[area_text("Selectable text")]);
+            let open = (button.is_focus(), selected());
+            batch(&surface, &[MountItem::Remove { id: 20 }]);
+            let back = wait_until(|| area.is_focus());
+            let closed = selected();
+            window.destroy();
+            assert_eq!((open, back, closed), ((true, true), true, true));
+        });
     }
 
     /// An input's edit menu gives the focus back to the field, however soon
