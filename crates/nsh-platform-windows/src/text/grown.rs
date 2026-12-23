@@ -556,7 +556,30 @@ mod tests {
     use super::*;
 
     fn engine() -> DWriteTextEngine {
-        DWriteTextEngine::new(ui_family())
+        engine_in(ui_family())
+    }
+
+    /// An engine in `family` whose clock stands still: a busy runner can take
+    /// longer than [`HOT_REFLOW_TTL`] between two steps of a test, and the
+    /// texts kept would be forgotten.
+    fn engine_in(family: std::sync::Arc<str>) -> DWriteTextEngine {
+        let engine = DWriteTextEngine::new(family);
+        engine.set_hot_reflow_clock(Instant::now());
+        engine
+    }
+
+    /// Runs `test`, which makes its own engines, again when it fails while a
+    /// parallel test registers a font: no text kept before that is reused.
+    fn rerun_if_fonts_change(test: impl Fn()) {
+        loop {
+            let generation = font_generation();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&test));
+            match result {
+                Ok(()) => return,
+                Err(panic) if font_generation() == generation => std::panic::resume_unwind(panic),
+                Err(_) => {}
+            }
+        }
     }
 
     fn style(size: f32) -> ResolvedTextStyle {
@@ -1174,52 +1197,51 @@ mod tests {
     /// spans alters OpenType `kern` for subsequent paragraphs in `Segoe UI`).
     #[test]
     fn a_grown_text_with_baseline_shift_sets_unshifted_tails_as_whole() {
-        // Pin Segoe UI so the `Wa` kerning pair is exercised on non-en-US
-        // Windows hosts whose system UI font differs from CI's.
-        let (cached, whole) = (
-            DWriteTextEngine::new("Segoe UI".into()),
-            DWriteTextEngine::new("Segoe UI".into()),
-        );
-        let (_, t, alignments) = corpus(2200)
-            .into_iter()
-            .find(|(name, _, _)| *name == "shifts and padding")
-            .expect("shifts and padding corpus entry");
-        let units: Vec<u16> = t.text.encode_utf16().collect();
-        let needle: Vec<u16> = "Water is ".encode_utf16().collect();
-        let first_cut = paragraphs(&units)
-            .into_iter()
-            .map(|(_, _, end)| end as usize)
-            .find(|at| (MIN_UNITS..units.len()).contains(at))
-            .expect("a paragraph boundary past MIN_UNITS");
-        let unshifted_tail_end = (first_cut..units.len().saturating_sub(needle.len()))
-            .find(|&at| units[at..].starts_with(&needle))
-            .map(|at| at + needle.len())
-            .expect("unshifted Water is tail after shifted paragraph");
-        for k in 36..40 {
-            let (align, width, (writing_direction, rtl), indent) = setting(k);
-            let t = AttributedText {
-                align,
-                writing_direction,
-                rtl,
-                ..t.clone()
-            };
-            let mut reused = 0;
-            for (step, end) in [
-                first_cut,
-                unshifted_tail_end,
-                (first_cut + 60).min(units.len()),
-                units.len(),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let (t, alignments) = prefix(&t, &units, &alignments, end as u32);
-                let at = format!("shifts and padding, setting {k}, step {step}, {end} units");
-                let p = check_grown(&cached, &whole, &t, &alignments, indent, width, &at);
-                reused += seams(&p).len();
+        rerun_if_fonts_change(|| {
+            // Pin Segoe UI so the `Wa` kerning pair is exercised on non-en-US
+            // Windows hosts whose system UI font differs from CI's.
+            let (cached, whole) = (engine_in("Segoe UI".into()), engine_in("Segoe UI".into()));
+            let (_, t, alignments) = corpus(2200)
+                .into_iter()
+                .find(|(name, _, _)| *name == "shifts and padding")
+                .expect("shifts and padding corpus entry");
+            let units: Vec<u16> = t.text.encode_utf16().collect();
+            let needle: Vec<u16> = "Water is ".encode_utf16().collect();
+            let first_cut = paragraphs(&units)
+                .into_iter()
+                .map(|(_, _, end)| end as usize)
+                .find(|at| (MIN_UNITS..units.len()).contains(at))
+                .expect("a paragraph boundary past MIN_UNITS");
+            let unshifted_tail_end = (first_cut..units.len().saturating_sub(needle.len()))
+                .find(|&at| units[at..].starts_with(&needle))
+                .map(|at| at + needle.len())
+                .expect("unshifted Water is tail after shifted paragraph");
+            for k in 36..40 {
+                let (align, width, (writing_direction, rtl), indent) = setting(k);
+                let t = AttributedText {
+                    align,
+                    writing_direction,
+                    rtl,
+                    ..t.clone()
+                };
+                let mut reused = 0;
+                for (step, end) in [
+                    first_cut,
+                    unshifted_tail_end,
+                    (first_cut + 60).min(units.len()),
+                    units.len(),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (t, alignments) = prefix(&t, &units, &alignments, end as u32);
+                    let at = format!("shifts and padding, setting {k}, step {step}, {end} units");
+                    let p = check_grown(&cached, &whole, &t, &alignments, indent, width, &at);
+                    reused += seams(&p).len();
+                }
+                assert!(reused > 0, "setting {k}: nothing reused");
             }
-            assert!(reused > 0, "setting {k}: nothing reused");
-        }
+        });
     }
 
     /// A long text seen first is typeset whole and only recorded, and so is
@@ -1228,33 +1250,35 @@ mod tests {
     /// which the same text prepared again keeps.
     #[test]
     fn a_text_seen_first_is_typeset_whole() {
-        let (cached, whole) = (engine(), engine());
-        let none = AttachmentAlignments::default();
-        let line = "Some words on a line.\n";
-        for (at, text, cut) in [
-            ("first", line.repeat(80), vec![]),
-            ("again", line.repeat(80), vec![]),
-            ("grown", line.repeat(81), vec![1760]),
-            ("grown, again", line.repeat(81), vec![1760]),
-            ("ends unfinished", line.repeat(80) + "ab", vec![]),
-            (
-                "its unfinished end edited",
-                line.repeat(80) + "ax more\n",
-                vec![1760],
-            ),
-        ] {
-            let p = check_grown(
-                &cached,
-                &whole,
-                &plain_text(text),
-                &none,
-                None,
-                Some(200.0),
-                at,
-            );
-            assert_eq!(seams(&p), cut, "{at}");
-        }
-        assert_eq!(cached.grown.borrow().len(), 1);
+        rerun_if_fonts_change(|| {
+            let (cached, whole) = (engine(), engine());
+            let none = AttachmentAlignments::default();
+            let line = "Some words on a line.\n";
+            for (at, text, cut) in [
+                ("first", line.repeat(80), vec![]),
+                ("again", line.repeat(80), vec![]),
+                ("grown", line.repeat(81), vec![1760]),
+                ("grown, again", line.repeat(81), vec![1760]),
+                ("ends unfinished", line.repeat(80) + "ab", vec![]),
+                (
+                    "its unfinished end edited",
+                    line.repeat(80) + "ax more\n",
+                    vec![1760],
+                ),
+            ] {
+                let p = check_grown(
+                    &cached,
+                    &whole,
+                    &plain_text(text),
+                    &none,
+                    None,
+                    Some(200.0),
+                    at,
+                );
+                assert_eq!(seams(&p), cut, "{at}");
+            }
+            assert_eq!(cached.grown.borrow().len(), 1);
+        });
     }
 
     /// A text that did not grow from a recent one (shrunk, edited in a
@@ -1262,42 +1286,44 @@ mod tests {
     /// nothing: it is typeset whole.
     #[test]
     fn a_text_that_did_not_grow_is_typeset_whole() {
-        let whole = engine();
-        let none = AttachmentAlignments::default();
-        let line = "Some words on a line.\n";
-        let longer = format!("{}More.\n", line.repeat(81));
-        let cases = [
-            ("shrunk", plain_text(line.repeat(81)[..1500].into())),
-            ("edited", plain_text(longer.replacen(" on ", " in ", 1))),
-            (
-                "right to left",
-                AttributedText {
-                    writing_direction: Some(true),
-                    ..plain_text(longer)
-                },
-            ),
-        ];
-        for (at, t) in cases {
-            let cached = engine();
-            for n in [80, 81] {
-                let grew = check_grown(
-                    &cached,
-                    &whole,
-                    &plain_text(line.repeat(n)),
-                    &none,
-                    None,
-                    Some(200.0),
-                    at,
-                );
-                assert_eq!(
-                    seams(&grew),
-                    if n == 81 { vec![1760] } else { vec![] },
-                    "{at}: {n} lines"
-                );
+        rerun_if_fonts_change(|| {
+            let whole = engine();
+            let none = AttachmentAlignments::default();
+            let line = "Some words on a line.\n";
+            let longer = format!("{}More.\n", line.repeat(81));
+            let cases = [
+                ("shrunk", plain_text(line.repeat(81)[..1500].into())),
+                ("edited", plain_text(longer.replacen(" on ", " in ", 1))),
+                (
+                    "right to left",
+                    AttributedText {
+                        writing_direction: Some(true),
+                        ..plain_text(longer)
+                    },
+                ),
+            ];
+            for (at, t) in cases {
+                let cached = engine();
+                for n in [80, 81] {
+                    let grew = check_grown(
+                        &cached,
+                        &whole,
+                        &plain_text(line.repeat(n)),
+                        &none,
+                        None,
+                        Some(200.0),
+                        at,
+                    );
+                    assert_eq!(
+                        seams(&grew),
+                        if n == 81 { vec![1760] } else { vec![] },
+                        "{at}: {n} lines"
+                    );
+                }
+                let p = check_grown(&cached, &whole, &t, &none, None, Some(200.0), at);
+                assert_eq!(seams(&p), [0u32; 0], "{at}");
             }
-            let p = check_grown(&cached, &whole, &t, &none, None, Some(200.0), at);
-            assert_eq!(seams(&p), [0u32; 0], "{at}");
-        }
+        });
     }
 
     /// The start of a reused paragraph (a piece's end) is on that
@@ -1305,60 +1331,62 @@ mod tests {
     /// offset on the line it ends upstream and on the next downstream.
     #[test]
     fn a_caret_at_a_seam_is_on_the_line_the_paragraph_starts() {
-        let (cached, whole) = (engine(), engine());
-        let line = "A sentence long enough to wrap a few times at this width.\n";
-        let t = plain_text(line.repeat(40));
-        let units: Vec<u16> = t.text.encode_utf16().collect();
-        let none = AttachmentAlignments::default();
-        let mut checked = 0;
-        for end in (1100..=units.len() as u32).step_by(line.len()) {
-            let (t, _) = prefix(&t, &units, &none, end);
-            let p = check_grown(
-                &cached,
-                &whole,
-                &t,
-                &none,
-                None,
-                Some(150.0),
-                &format!("prefix {end}"),
-            );
-            let size = cached.measure(&p, Some(px(150.0)));
-            let laid = cached.layout(&p, size);
-            let lines = cached.lines(&laid);
-            let seams = seams(&p);
-            let y = |o, affinity| {
-                let caret = cached.caret_rect(&laid, TextPosition::new(o, affinity));
-                caret.expect("a caret").origin.y
-            };
-            for pair in lines.windows(2) {
-                let (above, below) = (&pair[0], &pair[1]);
-                if seams.contains(&below.start) {
-                    let carets = (
-                        y(below.start, Affinity::Upstream),
-                        y(below.start, Affinity::Downstream),
-                    );
-                    assert_eq!(
-                        carets,
-                        (below.y, below.y),
-                        "prefix {end}, seam {}",
-                        below.start
-                    );
-                    checked += 1;
-                } else if above.end == below.start {
-                    let carets = (
-                        y(above.end, Affinity::Upstream),
-                        y(above.end, Affinity::Downstream),
-                    );
-                    assert_eq!(
-                        carets,
-                        (above.y, below.y),
-                        "prefix {end}, wrap {}",
-                        above.end
-                    );
+        rerun_if_fonts_change(|| {
+            let (cached, whole) = (engine(), engine());
+            let line = "A sentence long enough to wrap a few times at this width.\n";
+            let t = plain_text(line.repeat(40));
+            let units: Vec<u16> = t.text.encode_utf16().collect();
+            let none = AttachmentAlignments::default();
+            let mut checked = 0;
+            for end in (1100..=units.len() as u32).step_by(line.len()) {
+                let (t, _) = prefix(&t, &units, &none, end);
+                let p = check_grown(
+                    &cached,
+                    &whole,
+                    &t,
+                    &none,
+                    None,
+                    Some(150.0),
+                    &format!("prefix {end}"),
+                );
+                let size = cached.measure(&p, Some(px(150.0)));
+                let laid = cached.layout(&p, size);
+                let lines = cached.lines(&laid);
+                let seams = seams(&p);
+                let y = |o, affinity| {
+                    let caret = cached.caret_rect(&laid, TextPosition::new(o, affinity));
+                    caret.expect("a caret").origin.y
+                };
+                for pair in lines.windows(2) {
+                    let (above, below) = (&pair[0], &pair[1]);
+                    if seams.contains(&below.start) {
+                        let carets = (
+                            y(below.start, Affinity::Upstream),
+                            y(below.start, Affinity::Downstream),
+                        );
+                        assert_eq!(
+                            carets,
+                            (below.y, below.y),
+                            "prefix {end}, seam {}",
+                            below.start
+                        );
+                        checked += 1;
+                    } else if above.end == below.start {
+                        let carets = (
+                            y(above.end, Affinity::Upstream),
+                            y(above.end, Affinity::Downstream),
+                        );
+                        assert_eq!(
+                            carets,
+                            (above.y, below.y),
+                            "prefix {end}, wrap {}",
+                            above.end
+                        );
+                    }
                 }
             }
-        }
-        assert!(checked > 100, "{checked} seams");
+            assert!(checked > 100, "{checked} seams");
+        });
     }
 
     /// Paragraphs typeset before a font was registered may set otherwise
@@ -1405,77 +1433,81 @@ mod tests {
     /// paragraphs or 16 Ki units, laid out as the text typeset whole.
     #[test]
     fn a_new_width_merges_the_kept_paragraphs_into_chunks() {
-        let (cached, whole) = (engine(), engine());
-        let none = AttachmentAlignments::default();
-        for (line, count, chunks) in [(40, 300, [256, 43, 0]), (100, 400, [163, 163, 73])] {
-            let t = plain_text(
-                (0..count)
-                    .map(|n| format!("{n:>w$}\n", w = line - 1))
-                    .collect(),
-            );
-            let units: Vec<u16> = t.text.encode_utf16().collect();
-            let last = (count * line - 1) as u32;
-            for n in 1..count {
-                let p = cached.prepare(&prefix(&t, &units, &none, (n * line - 1) as u32).0);
-                let size = cached.measure(&p, Some(px(900.0)));
-                cached.layout(&p, size);
+        rerun_if_fonts_change(|| {
+            let (cached, whole) = (engine(), engine());
+            let none = AttachmentAlignments::default();
+            for (line, count, chunks) in [(40, 300, [256, 43, 0]), (100, 400, [163, 163, 73])] {
+                let t = plain_text(
+                    (0..count)
+                        .map(|n| format!("{n:>w$}\n", w = line - 1))
+                        .collect(),
+                );
+                let units: Vec<u16> = t.text.encode_utf16().collect();
+                let last = (count * line - 1) as u32;
+                for n in 1..count {
+                    let p = cached.prepare(&prefix(&t, &units, &none, (n * line - 1) as u32).0);
+                    let size = cached.measure(&p, Some(px(900.0)));
+                    cached.layout(&p, size);
+                }
+                let (t, _) = prefix(&t, &units, &none, last);
+                let p = check_grown(
+                    &cached,
+                    &whole,
+                    &t,
+                    &none,
+                    None,
+                    Some(500.0),
+                    &format!("{line} units a line"),
+                );
+                let grown = p.grown.as_ref().expect("grown");
+                let paragraphs: Vec<u32> = grown.pieces.borrow().iter().map(|p| p.count).collect();
+                let chunks: Vec<u32> = chunks.into_iter().filter(|&n| n > 0).collect();
+                assert_eq!(paragraphs, chunks, "{line} units a line");
             }
-            let (t, _) = prefix(&t, &units, &none, last);
-            let p = check_grown(
-                &cached,
-                &whole,
-                &t,
-                &none,
-                None,
-                Some(500.0),
-                &format!("{line} units a line"),
-            );
-            let grown = p.grown.as_ref().expect("grown");
-            let paragraphs: Vec<u32> = grown.pieces.borrow().iter().map(|p| p.count).collect();
-            let chunks: Vec<u32> = chunks.into_iter().filter(|&n| n > 0).collect();
-            assert_eq!(paragraphs, chunks, "{line} units a line");
-        }
+        });
     }
 
     #[test]
     fn english_text_grows_with_arabic_paragraph() {
-        let (cached, whole) = (engine(), engine());
-        let none = AttachmentAlignments::default();
-        let base = "Some English words on a line.\n".repeat(40);
-        let steps = [
-            ("base", base.clone()),
-            ("first arabic", format!("{base}مرحبا بالعالم.\n")),
-            (
-                "second arabic",
-                format!("{base}مرحبا بالعالم.\nالمزيد من النص العربي.\n"),
-            ),
-            (
-                "back to english",
-                format!("{base}مرحبا بالعالم.\nالمزيد من النص العربي.\nBack to English.\n"),
-            ),
-        ];
-        for (k, (at, text)) in steps.iter().enumerate() {
-            let t = plain_text(text.clone());
-            let p_bounded = check_grown(&cached, &whole, &t, &none, None, Some(260.0), at);
-            let p_unbounded = check_grown(&cached, &whole, &t, &none, None, None, at);
-            let natural = cached.measure(&p_unbounded, None);
-            assert!(
-                natural.width.0 > 0.0 && natural.width.0 < 1000.0,
-                "{at}: {natural:?}"
-            );
-            if k >= 1 {
-                assert!(!seams(&p_bounded).is_empty(), "{at}: expected reused seams");
-                let size = cached.measure(&p_bounded, Some(px(260.0)));
-                let laid = cached.layout(&p_bounded, Size::new(px(260.0), size.height));
-                let lines = cached.lines(&laid);
-                assert!(lines[0].x.0 < 2.0, "{at}: english line {:?}", lines[0]);
+        rerun_if_fonts_change(|| {
+            let (cached, whole) = (engine(), engine());
+            let none = AttachmentAlignments::default();
+            let base = "Some English words on a line.\n".repeat(40);
+            let steps = [
+                ("base", base.clone()),
+                ("first arabic", format!("{base}مرحبا بالعالم.\n")),
+                (
+                    "second arabic",
+                    format!("{base}مرحبا بالعالم.\nالمزيد من النص العربي.\n"),
+                ),
+                (
+                    "back to english",
+                    format!("{base}مرحبا بالعالم.\nالمزيد من النص العربي.\nBack to English.\n"),
+                ),
+            ];
+            for (k, (at, text)) in steps.iter().enumerate() {
+                let t = plain_text(text.clone());
+                let p_bounded = check_grown(&cached, &whole, &t, &none, None, Some(260.0), at);
+                let p_unbounded = check_grown(&cached, &whole, &t, &none, None, None, at);
+                let natural = cached.measure(&p_unbounded, None);
                 assert!(
-                    (lines[40].x.0 + lines[40].width.0 - 260.0).abs() < 2.0,
-                    "{at}: arabic line {:?}",
-                    lines[40]
+                    natural.width.0 > 0.0 && natural.width.0 < 1000.0,
+                    "{at}: {natural:?}"
                 );
+                if k >= 1 {
+                    assert!(!seams(&p_bounded).is_empty(), "{at}: expected reused seams");
+                    let size = cached.measure(&p_bounded, Some(px(260.0)));
+                    let laid = cached.layout(&p_bounded, Size::new(px(260.0), size.height));
+                    let lines = cached.lines(&laid);
+                    assert!(lines[0].x.0 < 2.0, "{at}: english line {:?}", lines[0]);
+                    assert!(
+                        (lines[40].x.0 + lines[40].width.0 - 260.0).abs() < 2.0,
+                        "{at}: arabic line {:?}",
+                        lines[40]
+                    );
+                }
             }
-        }
+        });
     }
 
     /// At most four texts are kept, the latest, each until it has been
