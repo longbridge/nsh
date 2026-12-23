@@ -507,8 +507,8 @@ pub trait PickerBackend: Send + Sync {
 
 /// One picked image as a platform's codec reads it, for [`prepare_image`]:
 /// the platform decodes and encodes, the core decides what to do with it.
-/// Made by the backends that encode (Android, iOS, macOS), no API of apps':
-/// hidden from the docs, so it stays out of what NSH keeps compatible.
+/// Made by the backends that encode (Android, iOS, macOS, Windows), no API of
+/// apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub trait PickedSource: Sized {
     /// Its media type (`image/heic`).
@@ -537,7 +537,7 @@ pub trait PickedSource: Sized {
 /// scaled to [`PickRequest::scaled_size`] and encoded again as a PNG or a
 /// JPEG of [`PickRequest::jpeg_quality`]. One whose size the platform
 /// cannot tell stays as it is. `None` when it cannot be encoded. The flow
-/// every backend that encodes shares (Android, iOS, macOS), no API of
+/// every backend that encodes shares (Android, iOS, macOS, Windows), no API of
 /// apps': hidden from the docs, so it stays out of what NSH keeps
 /// compatible.
 #[doc(hidden)]
@@ -674,7 +674,7 @@ pub fn dialog_extensions(request: &PickRequest) -> &'static [&'static str] {
 }
 
 /// The files at `paths`, read as they are (the backends without an image
-/// encoder: Windows, Linux, GPUI), at most the request's limit; those that
+/// encoder: Linux, GPUI), at most the request's limit; those that
 /// cannot be read are left out.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_files(paths: &[std::path::PathBuf], request: &PickRequest) -> Vec<PickedFile> {

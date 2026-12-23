@@ -447,6 +447,12 @@ document's tables in order, and `Tree::table_holders` those in each other box), 
 (a memo of its block) wakes only the two tables a change of it concerns. The drop line is a region of its own too
 (`drop_line`).
 
+The controls are in a layer of their own over the content box, out of the document's flow. In a scroll view that culls
+its content, an `each` makes its rows past the 32nd later, and the core sizes their placeholders as the views in the
+flow beside them: beside the document's wrapper, every table past the 32nd added the document's whole height to the
+scroll range. The layer also holds an empty view placed absolutely, so the core asks for those rows at once
+(`Core::size_placeholders`), also when no table has controls yet (no resize handles, or the caret elsewhere).
+
 Each drawn table is memoized once per table node change (`Rv::track_table` -> `TableMemo` / `TableData` in
 `view/table.rs`, unified under the table block id for both plain tables and `editable_content_slot` node views).
 `TableData` seeds its `Arc<TableMap>` from `EditorState::table_map` (so maps already built by `fix_tables` or

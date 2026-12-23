@@ -3693,6 +3693,18 @@ pub(crate) fn clear(surface: &crate::surface::Surface) {
     surface.selection.area.clear(surface);
 }
 
+/// The batch is applied: the selection of a text it took out (`gone`) ends
+/// with it, not when the view is freed.
+pub(crate) fn end_batch(
+    surface: &crate::surface::Surface,
+    gone: impl Fn(&crate::view::NshView) -> bool,
+) {
+    if let Some(view) = surface.selection.get().filter(gone) {
+        select(&view, None);
+        surface.selection.set(None);
+    }
+}
+
 /// The primary button went down: on `view`'s selectable text at `(x, y)`
 /// (view coordinates), or elsewhere (`None`), the `clicks`th click in a
 /// row; `over_press` if a press target (a link, `onPress`) is under it.
@@ -3967,17 +3979,46 @@ pub(crate) fn register_services(app: &objc2_app_kit::NSApplication) {
 /// selection (`validRequestorForSendType:returnType:`), and the app menu
 /// holds the Services menu ([`crate::chrome`]), so AppKit can add the
 /// selection's services (Search With Google, the Services submenu) as it
-/// shows the menu. The items of the selectable view `area`'s
-/// `selectionMenu` follow, after a separator. Translate is not offered:
-/// `NSTextView`'s comes from a private framework, and the public
-/// translation UI is SwiftUI's only (`translationPresentation`). Returns
-/// once the menu closed.
+/// shows the menu. When `area` sets `contextMenu`, the app's items replace
+/// that menu entirely (none for an empty list); otherwise the system menu
+/// is shown alone. Translate is not offered: `NSTextView`'s comes from a
+/// private framework, and the public translation UI is SwiftUI's only
+/// (`translationPresentation`). Returns once the menu closed.
 pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crate::view::NshView>) {
     use nsh_core::desktop::MenuRole;
     use objc2::{MainThreadMarker, MainThreadOnly, sel};
     use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation::NSString;
 
+    let context = area.and_then(|area| area.state().props().context_menu.clone());
+    if let Some(items) = context {
+        if items.is_empty() {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(event) = app.currentEvent() else {
+            return;
+        };
+        let root = crate::input::event_root(surface);
+        let mut loads = Vec::new();
+        let (menu, target) = crate::chrome::popup_menu(surface, "", &items, &mut loads);
+        // Role items have no target and would go to the first responder (a
+        // focused field), not the selection.
+        for item in menu.itemArray().iter() {
+            let action = item.action();
+            if action == Some(sel!(copy:)) || action == Some(sel!(selectAll:)) {
+                // SAFETY: the root view answers both actions and outlives the menu.
+                unsafe { item.setTarget(Some(root.ns())) };
+            }
+        }
+        NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
+        drop(loads);
+        crate::chrome::dispatch_popup_choice(surface, &target);
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -4062,26 +4103,8 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     };
     holder.setSubmenu(Some(&speech));
     menu.addItem(&holder);
-    // The app's items (`selectionMenu`), built as its menus are: chosen,
-    // each reports its id as the root's `Menu` event.
-    let items = area.map(|a| a.state().props().selection_menu.clone());
-    let mut loads = Vec::new();
-    let mut popup_target = None;
-    if let Some(items) = items.filter(|items| !items.is_empty()) {
-        let (app, target) = crate::chrome::popup_menu(surface, "", &items, &mut loads);
-        popup_target = Some(target);
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        for item in app.itemArray().iter() {
-            app.removeItem(&item);
-            menu.addItem(&item);
-        }
-    }
     // Returns once the menu closed.
     NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
-    drop(loads);
-    if let Some(target) = popup_target {
-        crate::chrome::dispatch_popup_choice(surface, &target);
-    }
 }
 
 /// The titles of the selection menu's items `MenuCommands` lacks, in the

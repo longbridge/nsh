@@ -900,7 +900,9 @@ A view JS made (`<Chip>` in TSX) is made when its host is first in the root's tr
 placed it: it adopts the owner of the nearest component above it (where that one places its JS children, else its
 own owner), and `use_context` and failures reach that far (`owner_above`, `adopt`). Until then it waits
 (`components.waiting`). Its view also goes with the view of that component above, whatever order JS releases
-their nodes in, so it never runs on once the context it read is gone. A component a Rust view passes as a nested component's content, its children (`tabs().child(tab())`) or a slot's
+their nodes in, so it never runs on once the context it read is gone. When JS keeps the component and places it
+again (`{frame(height(), content)}`, a new `TitleBar` around the same content), its view is made again there on the
+same node: it has its props and reads the context of its new place, and state of its own starts over. A component a Rust view passes as a nested component's content, its children (`tabs().child(tab())`) or a slot's
 fill (`submenu().trigger(label())`), directly or inside plain views of that content
 (`tabs().child(view().child(tab()))`), joins that host as JS children and JS slot content do (`Instance::joined`)
 and waits the same way, so it reads the context of the view that places it, not only its maker's. Only the context
@@ -1228,7 +1230,13 @@ item and its indicator are sent (`crates/nsh-base/tests/base/menu.rs`).
 the room its overlay is told on its side, as the dropdown's list is, so the core picks the side at the popup's
 natural size and the items scroll past the room (`gpui-component`'s `PopupMenu` scrolls the same way past its
 `max_h`; NSH needs no `scrollable` switch, `api-naming.md`). The app draws the surface on the popup's own box
-(`popupClass` / `popupStyle`), around the scroll view, so its edges and shadow stay put. The keys measure where the
+(`popupClass` / `popupStyle`), around the scroll view, so its edges and shadow stay put. The app's `header` is the
+first level's popup's (or the sheet's, after its grabber) child before that scroll view, so it stays put too, and
+under a sheet's submenu, whose items replace the ones in the same scroll view. In a popup it is held to the popup's
+inside width, told by a view of no height across it, and a margin as wide takes that back, so a long header wraps
+and the items alone give the popup its width (as the dropdown's list holds its `empty` and footer). That view also
+keeps a popup with a header at least 128 points wide (`HEADER_FLOOR`): a menu has no trigger's width as its least,
+as a dropdown's list has, and a short title would wrap over narrow items. The keys measure where the
 items are: the item they move to is scrolled into view, and Page Up / Page Down go a viewport at a time
 (`crates/nsh-base/tests/base/menu.rs`).
 
@@ -1363,7 +1371,8 @@ without it replaces the value and closes. It keeps the value as the user last le
 reaches the props a turn after its `onChange` handler set it, so toggles in a row start from what the user did and
 `onConfirm`, sent on every close, reports it. The query is a `listbox::Query`: the search field's own, each opening
 starting from `defaultQuery`, or the app's `query`, whose changes highlight the first match as typing does. The
-footer is a part of the popup after the rows (`listbox::Footer`). Mod+Return closes it with `"select"`. A press on
+footer is a part of the popup after the rows (`listbox::Footer`). The app's `header`, `Select`'s too, is the popup's
+first child, before the search field and outside the rows' scroll view. Mod+Return closes it with `"select"`. A press on
 the input opens and closes the list in every idiom, as `gpui-component`'s trigger does (`"triggerPress"`); on touch
 screens the focus a tap gives opens it, and the press of that tap is then skipped (`focus_opened`). The input reports
 the press after the focus it takes: the terminal (`docs/dev/tui.md`), Linux (`docs/dev/linux.md`), Windows

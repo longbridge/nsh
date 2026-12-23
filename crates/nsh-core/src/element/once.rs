@@ -216,8 +216,12 @@ impl OnceState {
         }
         let host = self.host;
         let caller = self.caller;
+        let by_js = self.lifetime == Owner::detached();
         let (owner, node) = self.parent.run(|| {
             super::create_root(|| {
+                if by_js {
+                    super::reactive::report_end(host);
+                }
                 super::reactive::provide_context_from(caller);
                 make(host)
             })
@@ -226,7 +230,7 @@ impl OnceState {
         // lifetime: the view goes with the run, before what the run made
         // (state its view may read), as a component a run makes goes in
         // Solid.
-        if self.lifetime != Owner::detached() {
+        if !by_js {
             if self.lifetime.is_live() {
                 owner.dispose_with(self.lifetime);
             } else {
@@ -237,7 +241,8 @@ impl OnceState {
             // finalizes it: maybe after the one of the component it is
             // placed in (the web's collector keeps no order). Its view reads
             // that one's context, so it goes with that one's view, before
-            // what that view made.
+            // what that view made. JS may keep it and place it again: its
+            // view is made again there ([`Self::renew`]).
             owner.dispose_with(self.keeper);
         }
         self.owner = Some(owner);
@@ -251,6 +256,14 @@ impl OnceState {
         {
             owner.dispose();
         }
+    }
+
+    fn renew(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            owner.dispose();
+        }
+        self.parent = Owner::detached();
+        self.keeper = Owner::detached();
     }
 
     fn adopt(&mut self, parent: Owner, keeper: Owner) {
@@ -359,6 +372,10 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
 
     fn adopt(&mut self, parent: Owner, keeper: Owner) {
         self.state.adopt(parent, keeper);
+    }
+
+    fn renew(&mut self) {
+        self.state.renew();
     }
 
     fn place(&mut self, host: NodeId, parent: Owner, caller: Owner) {

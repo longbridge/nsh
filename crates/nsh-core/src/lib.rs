@@ -206,9 +206,9 @@ pub use crate::{
     input::FocusDirection,
     keyboard::{KeyCapture, KeyEvent},
     mount::{
-        AudioSession, HeroLink, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
-        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
-        VideoProps, ViewKind, WebProps,
+        AudioSession, HeaderHeightsSource, HeroLink, ImageOptions, InputConfig, ModalConfig,
+        MountBatch, MountItem, NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig,
+        ScrollBehavior, StickyCell, VideoProps, ViewKind, WebProps,
     },
     ops::{
         AlertDialogRequest, AutoCapitalize, AutoFill, AuxClickButton, AuxClickEvent, BackPhase,
