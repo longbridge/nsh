@@ -297,6 +297,12 @@ so Handoff continues it on the user's other devices. An address of the app's own
 Info.plist's `NSUserActivityTypes`. `run_app` turns it on when the bundle declares that type (`nsh.json`
 `"handoff": true`).
 
+A packaged app's code starts while macOS is still launching it, so the link that launched the app (a scheme it
+claims, a web link or a document it opens) can come after its code ran and after its first render, as a link opened while it runs does. Open
+it from [`UrlScheme.on("open")`](../modules/nsh.md#urlscheme), files from
+[`Application.on("openFiles")`](../modules/nsh-desktop.md#opening-files), rather than from `UrlScheme.url()` read at
+the start.
+
 `AppOptions::notifications` hands the process's [notifications](../modules/nsh.md#notifications) to the app the view runs:
 its banners, presses and badge. It is off by default, so an embedded app's notifications are `unavailable` and your
 app's stay yours; `run_app` sets it.
