@@ -1176,6 +1176,73 @@ fn right_to_left_horizontal_scrolls() {
     )));
 }
 
+/// Content shorter than a right-to-left horizontal scroll view starts at the
+/// view's right, as a browser's does, as the view and the content change
+/// size, and scrolls only once it is longer.
+#[test]
+fn short_right_to_left_scroll_content_starts_at_the_right() {
+    let sized = |width: f32| {
+        style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(width)),
+                ("height", StyleValue::Number(100.0)),
+                ("direction", StyleValue::Str("rtl")),
+                ("paddingRight", StyleValue::Number(8.0)),
+            ],
+        )
+    };
+    let child = |width: f32| style_op(3, &[("width", StyleValue::Number(width))]);
+    let left = |batch: &MountBatch| frame_of(batch, 3).map(|f| f.origin.x.0);
+    let scrolled = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::ScrollBy { id: 2, dx, .. } => Some(dx.0),
+            _ => None,
+        })
+    };
+    let mut c = padded_scroll(true, 50.0, vec![sized(236.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(58.0, 100.0)));
+    assert_eq!(left(&batch), Some(236.0 - 8.0 - 50.0));
+    // The view grows, then its content.
+    apply(&mut c, vec![sized(300.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(300.0 - 8.0 - 50.0));
+    assert_eq!(scrolled(&batch), None);
+    apply(&mut c, vec![child(100.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(300.0 - 8.0 - 100.0));
+    assert_eq!(scrolled(&batch), None);
+    // Past the view, it keeps the distance from its right end: what it is
+    // longer by lies to the left.
+    apply(&mut c, vec![child(400.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(0.0));
+    assert_eq!(scrolled(&batch), Some(108.0));
+
+    // In a view that can zoom, the content lies in its own width, centered
+    // by the platform or not: zoom would scale the room beside it.
+    let set = |prop| Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(prop),
+    };
+    for center in [false, true] {
+        let zoom = set(ScrollProp::MaxZoom(3.0));
+        let centered = set(ScrollProp::CenterContent(center));
+        let mut c = padded_scroll(true, 50.0, vec![sized(236.0), zoom, centered]);
+        let batch = c.commit().unwrap();
+        let content = scroll_content_size(&batch, 2).unwrap();
+        assert_eq!(content.width, px(58.0), "centered: {center}");
+        assert_eq!(left(&batch), Some(0.0), "centered: {center}");
+        // It starts at the right once the view cannot zoom, and back.
+        apply(&mut c, vec![set(ScrollProp::MaxZoom(1.0))]);
+        let batch = c.commit().unwrap();
+        assert_eq!(left(&batch), Some(236.0 - 8.0 - 50.0), "centered: {center}");
+        apply(&mut c, vec![set(ScrollProp::MaxZoom(3.0))]);
+        assert_eq!(left(&c.commit().unwrap()), Some(0.0), "centered: {center}");
+    }
+}
+
 #[test]
 fn host_foreground_is_inherited_without_resizing_the_viewport() {
     use crate::{element::AdaptiveColor, platform::Appearance};

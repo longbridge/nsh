@@ -169,6 +169,8 @@ impl<M: TextEngine> Core<M> {
             }
             // Right to left, a horizontal scroll view starts at its right
             // end and keeps its distance from it as the content changes.
+            // Content shorter than the viewport lies at the viewport's right
+            // (`Core::frame_geometry`) and has nothing to scroll over.
             if kind == Kind::Scroll && scroll.horizontal && rtl {
                 match old {
                     None => self.commands.push((
@@ -179,16 +181,18 @@ impl<M: TextEngine> Core<M> {
                             animated: false,
                         },
                     )),
-                    Some(old) if old.width != size.width => {
-                        let dx = size.width - old.width;
-                        self.mount.push(MountItem::ScrollBy {
-                            id,
-                            dx,
-                            dy: Points::ZERO,
-                        });
-                        self.scroll_issued(key, PendingScroll::By(dx.0));
+                    Some(old) => {
+                        let viewport = Points(viewport);
+                        let dx = size.width.max(viewport) - old.width.max(viewport);
+                        if dx != Points::ZERO {
+                            self.mount.push(MountItem::ScrollBy {
+                                id,
+                                dx,
+                                dy: Points::ZERO,
+                            });
+                            self.scroll_issued(key, PendingScroll::By(dx.0));
+                        }
                     }
-                    Some(_) => {}
                 }
             }
         }
