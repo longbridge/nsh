@@ -2728,6 +2728,8 @@ fn down(
                 press.is_some(),
             );
         }
+        // A button acts on the text selected elsewhere: it stays selected.
+        None if !native && keeps_selection(press.as_ref(), &views) => {}
         None => crate::text::selection_down(surface, None, 0.0, 0.0, clicks, shift, false),
     }
     let id = input.next_id.get();
@@ -3396,6 +3398,17 @@ fn find_press(
         }),
         generation,
     )
+}
+
+/// Whether `press` (`None`: nothing takes it) on `views`, innermost first,
+/// leaves the text selected elsewhere selected: it is on a link or a
+/// control ([`nsh_core::input::keeps_selection`]).
+fn keeps_selection(press: Option<&Press>, views: &[NshView]) -> bool {
+    press.is_some_and(|p| p.node != p.view.id())
+        || nsh_core::input::keeps_selection(views.iter().map(|v| {
+            let s = v.state();
+            (s.kind, s.events, s.props().focusable)
+        }))
 }
 
 /// Presses in: `onPressDown`, the first time. `at` is the pointer in root

@@ -4138,6 +4138,15 @@ impl InputState {
         let keep = keep
             || self.pending_selection.get().is_some()
             || self.config.borrow().select_text_on_focus;
+        if !self.focused.get()
+            && self.config.borrow().caret_hidden
+            && let Some((surface, _, _)) = self.cx.get()
+        {
+            // The user goes on in an Editor or a RichEditor: Copy and Select
+            // All are about its text, not one selected before around it
+            // ([`selects_around`]).
+            crate::text::clear(&surface);
+        }
         let editor = self.editor.borrow().clone();
         editor.focus(keep);
     }

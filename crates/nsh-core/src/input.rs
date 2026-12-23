@@ -722,6 +722,37 @@ pub fn has_tap(events: EventMask) -> bool {
         .any(|k| events.contains(k))
 }
 
+/// Whether a press on the views under the pointer (innermost first, each
+/// with its kind, events and `focusable`) leaves the text selected
+/// elsewhere in the window selected: it is on a control, whose action may
+/// be about that text (a Reply button quoting it).
+///
+/// AppKit, GTK, Win32 and the browsers keep a selection while a button is
+/// pressed. A press on blank space ends it, as in a browser page, and so
+/// does one on a view that handles the pointer or the keyboard itself: a
+/// field, an `Editor` or a slider (it hears touches), a `focusable` view
+/// without `onPress`. Copy is about that view's text from then on.
+#[doc(hidden)]
+pub fn keeps_selection(
+    views: impl IntoIterator<Item = (ViewKind, EventMask, Option<bool>)>,
+) -> bool {
+    for (kind, events, focusable) in views {
+        if kind == ViewKind::Input || events.contains(EventKind::Touch) {
+            return false;
+        }
+        if events.contains(EventKind::Press) {
+            return true;
+        }
+        if focusable == Some(true) {
+            return false;
+        }
+        if has_press(events) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The press of the views under the pointer, innermost first, each with
 /// its node, events, `delayLongPress` and whether it is disabled.
 ///
@@ -1633,6 +1664,48 @@ mod tests {
     fn menu(chain: &[&str]) -> Option<ContextMenuTarget> {
         let hops: Vec<_> = chain.iter().map(|s| hop(s)).collect();
         context_menu_target(&hops)
+    }
+
+    #[test]
+    fn a_press_on_a_control_keeps_the_selection_elsewhere() {
+        let on = |kinds: &[EventKind]| {
+            let mut events = EventMask::default();
+            for &kind in kinds {
+                events.set(kind, true);
+            }
+            events
+        };
+        let none = (ViewKind::View, on(&[]), None);
+        let button = (ViewKind::View, on(&[EventKind::Press]), None);
+        assert!(!keeps_selection([none, none]));
+        // Its label or icon is pressed.
+        assert!(keeps_selection([
+            (ViewKind::Text, on(&[]), None),
+            button,
+            none
+        ]));
+        assert!(keeps_selection([(
+            ViewKind::View,
+            on(&[EventKind::Press]),
+            Some(true)
+        )]));
+        // A menu's trigger, which opens as the button goes down.
+        assert!(keeps_selection([(
+            ViewKind::View,
+            on(&[EventKind::PressDown]),
+            None
+        )]));
+        // An `Editor`'s rows place the caret and select by the touches.
+        let editor = on(&[EventKind::PressDown, EventKind::Press, EventKind::Touch]);
+        let editor = (ViewKind::View, editor, Some(false));
+        assert!(!keeps_selection([none, editor, button]));
+        // A view with keys of its own takes the keyboard.
+        let keys = (ViewKind::View, on(&[EventKind::PressDown]), Some(true));
+        assert!(!keeps_selection([none, keys, button]));
+        assert!(!keeps_selection([
+            (ViewKind::Input, on(&[EventKind::Press]), None),
+            button
+        ]));
     }
 
     #[test]
