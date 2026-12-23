@@ -140,5 +140,5 @@ test('an @3x file is drawn at a third of its pixels by none and scale-down', { s
     // `onLoad` reports the file's pixels, and a source loads once per change of it.
     assert.equal(loads,
       '0:120x90 11:120x90 11:40x30 12:120x90 1:120x90 2:120x90 3:120x90 4:120x90 5:120x90 6:60x45 7:40x30 8:40x30 9:120x90');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
