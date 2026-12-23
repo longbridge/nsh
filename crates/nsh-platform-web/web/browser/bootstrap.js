@@ -3970,7 +3970,10 @@
 						ownedNodes.set(key, list);
 						reactive.cleanup(() => {
 							ownedNodes.delete(key);
-							if (live() && !values.closed && list.length) invoke(317, [list]);
+							if (live() && !values.closed && list.length) {
+								invoke(317, [list]);
+								wake();
+							}
 						});
 					}
 					list.push(id);
@@ -4296,7 +4299,12 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/components.js
-	function createComponents(invoke, values, reactive, dom) {
+	function createComponents(invoke, values, reactive, dom, wake) {
+		const write = (op, args) => {
+			const result = invoke(op, args);
+			wake();
+			return result;
+		};
 		const states = /* @__PURE__ */ new WeakMap();
 		const handler = (name) => "on" + name[0].toUpperCase() + name.slice(1);
 		const propsOf = (read) => new Proxy({}, {
@@ -4326,17 +4334,17 @@
 				lazy: reactive.signal(false)
 			};
 			states.set(node, state);
-			if (spec.events.length || spec.lazy || spec.props.some((p) => p.kind === "renderer")) invoke(305, [
+			if (spec.events.length || spec.lazy || spec.props.some((p) => p.kind === "renderer")) write(305, [
 				node,
 				"onNativeEvent",
 				true
 			]);
 			if (spec.events.some((name) => handler(name) in props)) {
-				invoke(316, [node, true]);
-				reactive.cleanup(() => invoke(316, [node, false]));
+				write(316, [node, true]);
+				reactive.cleanup(() => write(316, [node, false]));
 			}
 			const disposeRender = (entry) => {
-				invoke(306, [node, entry.holder]);
+				write(306, [node, entry.holder]);
 				entry.dispose();
 			};
 			reactive.cleanup(() => {
@@ -4378,7 +4386,7 @@
 				};
 				invoke(210, []);
 				try {
-					for (const prop of spec.props) if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, (value) => invoke(206, [
+					for (const prop of spec.props) if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, (value) => write(206, [
 						spec.id,
 						node,
 						prop.name,
@@ -4400,7 +4408,7 @@
 				reactive.untracked(() => props.ref(api));
 			}
 			if (spec.props.some((prop) => prop.kind === "children") && "children" in props) {
-				const children = spec.lazy ? rt.cond(state.lazy, () => props.children) : reactive.computed(() => props.children);
+				const children = reactive.computed(() => spec.lazy && !state.lazy() ? void 0 : props.children);
 				rt.insert(node, children, anchor);
 			}
 			return node;
@@ -4460,7 +4468,7 @@
 				const current = state(id), entries = current?.renders.get(prop), entry = entries?.get(key);
 				if (!entry) return;
 				entries.delete(key);
-				invoke(306, [current.node, entry.holder]);
+				write(306, [current.node, entry.holder]);
 				entry.dispose();
 			}
 		};
@@ -6062,7 +6070,12 @@
 			development: info.development === true
 		};
 	}
-	function createEnvironment(reactive, invoke, dom) {
+	function createEnvironment(reactive, invoke, dom, wake) {
+		const write = (op, args) => {
+			const result = invoke(op, args);
+			wake();
+			return result;
+		};
 		const fields = Object.fromEntries(Object.entries({
 			window: {
 				width: 0,
@@ -6153,7 +6166,7 @@
 			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError("setFontScale: expected a finite number above 0 or \"system\"");
 			requestedFontScale = scale === "system" ? null : scale;
 			if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
-			invoke(410, [requestedFontScale]);
+			write(410, [requestedFontScale]);
 		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
@@ -6199,7 +6212,7 @@
 					return invoke(402, [name, fields.colorScheme() === "dark"]);
 				},
 				setTheme(theme) {
-					invoke(406, [theme]);
+					write(406, [theme]);
 					tokens.update((value) => value + 1);
 				}
 			},
@@ -6268,7 +6281,7 @@
 					"dark",
 					"system"
 				].includes(scheme)) setColorScheme(scheme);
-				if (typeof statusBar === "string") invoke(405, [statusBar]);
+				if (typeof statusBar === "string") write(405, [statusBar]);
 				if (typeof app === "string") appInfo = readAppInfo(app);
 			}
 		};
@@ -6283,7 +6296,12 @@
 	* them too (ops 407, 408 and 409), for the core's components and the language
 	* it reports. The browser's own `Intl` formats every language, so the
 	* bundle's language data stays unused here. */
-	function createI18n(reactive, invoke, env) {
+	function createI18n(reactive, invoke, env, wake) {
+		const write = (op, args) => {
+			const result = invoke(op, args);
+			wake();
+			return result;
+		};
 		let translations = Object.create(null);
 		const version = reactive.signal(0);
 		/** `key`'s text in `locale`, each shorter tag, then English. */
@@ -6315,7 +6333,7 @@
 				},
 				setLocale(locale) {
 					if (locale == null) {
-						invoke(408, [null]);
+						write(408, [null]);
 						return;
 					}
 					let tag;
@@ -6326,7 +6344,7 @@
 					}
 					if (typeof locale !== "string" || !tag) throw new RangeError("setLocale: expected a BCP 47 language tag (\"zh-CN\") or null");
 					env.showLocale(tag);
-					invoke(408, [tag]);
+					write(408, [tag]);
 				},
 				availableLocales: () => {
 					version();
@@ -6357,7 +6375,7 @@
 					}
 					translations = next;
 					version.update((value) => value + 1);
-					invoke(409, [JSON.stringify(added)]);
+					write(409, [JSON.stringify(added)]);
 				}
 			},
 			setup(json) {
@@ -6376,7 +6394,7 @@
 				}
 				translations = next;
 				version.update((value) => value + 1);
-				invoke(407, [json]);
+				write(407, [json]);
 			}
 		};
 	}

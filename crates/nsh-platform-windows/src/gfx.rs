@@ -156,6 +156,7 @@ pub(crate) fn trim() {
     }
     crate::render::clear_motion_caches();
     crate::decor::clear_caches();
+    crate::canvas::clear_spare_tiles();
     crate::image::clear_bitmaps();
     // Drop unleased decoded CPU images after releasing GPU bitmaps so both
     // driver pools and process heaps can reclaim the freed buffers below.

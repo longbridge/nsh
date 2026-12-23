@@ -3,11 +3,15 @@
 // download from `public/brand/`, with its colors and typeface.
 import Button from './ui/Button.astro';
 import { url, type Lang } from '../lib/site';
+import { currentVersion, isLatestVersion } from '../lib/versions';
 
 export interface Props { lang: Lang }
 const { lang } = Astro.props;
 const isZh = lang === 'zh-CN';
-const asset = (name: string) => url(`brand/${name}`);
+// An earlier release is published without its own copy of these files
+// (`scripts/versions.js`): its page shows the root's.
+const own = currentVersion === 'main' || isLatestVersion;
+const asset = (name: string) => (own ? url(`brand/${name}`) : `/brand/${name}`);
 
 const t = isZh
   ? {

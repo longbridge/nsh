@@ -688,17 +688,7 @@ impl Decor {
             }
         }
 
-        if let Some((x, y, blur, color)) = crate::visual::drop_shadow(style) {
-            // `drop-shadow()`: follows the content's shape (no path).
-            layer.setShadowColor(cg_color(Color(color.0 | 0xff)).as_deref());
-            layer.setShadowOpacity((color.0 & 0xff) as f32 / 255.0);
-            layer.setShadowOffset(CGSize::new(x as CGFloat, y as CGFloat));
-            layer.setShadowRadius(blur as CGFloat / 2.0);
-            layer.setShadowPath(None);
-        } else {
-            layer.setShadowOpacity(0.0);
-            layer.setShadowPath(None);
-        }
+        sync_drop_shadow(layer, style);
         let covered = covers_shadows && kind != Kind::Text;
         // The corner mask sits on the view's own layer when there is no
         // container: the visual masks that layer too, and chains its masks
@@ -910,6 +900,30 @@ pub(crate) fn hide_children(view: &NshView, hidden: bool) {
         let mask = CALayer::new();
         // SAFETY: a fresh, empty mask layer owned by the container's layer.
         quiet(|| unsafe { layer.setMask(Some(&mask)) });
+    }
+}
+
+/// Sets the shadow of `style`'s `drop-shadow()` on the view's own layer.
+fn sync_drop_shadow(layer: &CALayer, style: &ViewStyle) {
+    if let Some((x, y, blur, color)) = crate::visual::drop_shadow(style) {
+        // `drop-shadow()`: follows the content's shape (no path).
+        layer.setShadowColor(cg_color(Color(color.0 | 0xff)).as_deref());
+        layer.setShadowOpacity((color.0 & 0xff) as f32 / 255.0);
+        layer.setShadowOffset(CGSize::new(x as CGFloat, y as CGFloat));
+        layer.setShadowRadius(blur as CGFloat / 2.0);
+        layer.setShadowPath(None);
+    } else {
+        layer.setShadowOpacity(0.0);
+        layer.setShadowPath(None);
+    }
+}
+
+/// AppKit clears a view layer's `shadowOpacity` when its appearance changes
+/// (`-[NSView _viewDidChangeAppearance:]`); re-apply the view's `drop-shadow()`
+/// without waiting for a shape change that the decor cache would skip.
+pub(crate) fn apply_drop_shadow(view: &NshView) {
+    if let Some(layer) = view.ns().layer() {
+        sync_drop_shadow(&layer, view.state().style());
     }
 }
 

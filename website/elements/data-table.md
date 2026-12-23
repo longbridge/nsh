@@ -200,11 +200,11 @@ own data.
 
 Rows count from 0 in the data, and a column is its index among `columns`, whatever order the user moved them to.
 `onSelectionChange` reports what the user selected (`null` for nothing). The `selection` prop sets the selection from
-the app; leave it unset and the table keeps it. `onDoublePress` reports a row, a cell or a title pressed twice in a
-row, and `onContextMenu` a secondary or long press with the point to open the app's [`Menu`](./menu.md) at. Both name
-the cell under the pointer (its `row` and `column`), a row's number (`row` only) or a title (`column` only). Until the
-next press, the cell a menu was asked for has the `cellActive` part, or its row the `rowActive` part where cells do
-not select.
+the app, and going from a selection to `null` clears it; leave it unset and the table keeps it. `onDoublePress`
+reports a row, a cell or a title pressed twice in a row, and `onContextMenu` a secondary or long press with the point
+to open the app's [`Menu`](./menu.md) at. Both name the cell under the pointer (its `row` and `column`), a row's
+number (`row` only) or a title (`column` only). Until the next press, the cell a menu was asked for has the
+`cellActive` part, or its row the `rowActive` part where cells do not select.
 
 Screen readers get a grid (named by `accessibilityLabel`) whose header and body rows hold their group labels,
 column headers and cells, the selected ones said to be selected.

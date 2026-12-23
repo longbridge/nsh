@@ -317,6 +317,29 @@ error Mac Catalyst: uncaught exception: Error: tap boom
 `nsh build` 把 source map 写为 `bundle.js.map`；从文件夹加载 bundle 的嵌入式应用会从 bundle 旁边读取它，
 [签名包](./signed-packages.md)中也带有它，除非把它放在包旁边、再用 `nsh symbolicate` 映射（[已发布包的报错](./signed-packages.md#已发布包的报错)）。
 
+### 打包应用的报错
+
+`nsh package` 把 source map 写到包的旁边，不放进应用，所以你分发出去的应用里没有源码：
+
+```text
+✓ Wrote the source map to .nsh/out/Notes-macos.map (6.1 KB)
+```
+
+打包后的应用在日志里记录 bundle 中的位置，用 `nsh symbolicate` 换成源码位置，一段调用栈或整个日志文件都可以：
+
+```sh
+nsh symbolicate .nsh/out/Notes-macos.map app.log
+```
+
+```text
+2026-12-23T11:01:06.399Z ERROR js: uncaught exception: Error: boom
+    at a (App.tsx:4:3)
+```
+
+文件名是 `<Name>-<target>.map`，下次为同一目标运行 `nsh package` 时会被覆盖。source map 只对应同时生成的那次构建，
+请随每个发布版本各存一份；它包含应用的原始源码，上传安装包时不要一起上传。Rust 应用没有 bundle，不会生成；
+Web 也不生成，浏览器报告的是站点自身文件中的位置。
+
 ## 调试技巧
 
 - **编辑后没有任何更新**：查看终端是否有构建错误；宿主上的浮层也会显示它。
