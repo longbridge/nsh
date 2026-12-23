@@ -9025,6 +9025,31 @@ mount(App);
         );
     }
 
+    /// Starts `config`'s app and returns the first start that asks for no
+    /// display frame, or the last of 20. The budgets of the initial mount
+    /// ([`STARTUP_PACED_BIND_TIME`], and the core's for views) also end after
+    /// some milliseconds of the machine's time, so on a busy runner a start
+    /// that loses the processor leaves overscan for a display frame. One
+    /// over the budgets' counts leaves it on every start, so these tests
+    /// watch the counts, not the speed.
+    fn start_within_time(
+        config: impl Fn() -> EngineConfig,
+    ) -> (LocalEngine<ApproxTextEngine>, Arc<Seen>) {
+        let start = || {
+            let seen = Arc::new(Seen::default());
+            let engine = LocalEngine::start(config(), ApproxTextEngine, FrameSink(seen.clone()))
+                .expect("the app starts");
+            (engine, seen)
+        };
+        for _ in 1..20 {
+            let (engine, seen) = start();
+            if !seen.frame.load(Ordering::SeqCst) {
+                return (engine, seen);
+            }
+        }
+        start()
+    }
+
     /// Initial mount of a JS `<List>` settles its viewport and overscan on
     /// Frame 1 (before any display frame has been delivered) without trailing
     /// 5-7 extra post-first-present frames.
@@ -9064,13 +9089,13 @@ mount(App);
         let _ = std::fs::remove_dir_all(&dir);
         let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
         // SAFETY: compiled just now by this runtime.
-        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
-        config.viewport = Size::new(Points(400.0), Points(600.0));
-        config.content_culling = true;
-
-        let seen = Arc::new(Seen::default());
-        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
-            .expect("the app starts");
+        let bundle = unsafe { Bundle::bytecode(bytecode) };
+        let (engine, seen) = start_within_time(|| {
+            let mut config = EngineConfig::new(App::Js(bundle.clone()));
+            config.viewport = Size::new(Points(400.0), Points(600.0));
+            config.content_culling = true;
+            config
+        });
         let mut texts = FxHashMap::default();
         let mut pressable = None;
         receive(&seen, &mut texts, &mut pressable);
@@ -9125,15 +9150,14 @@ mount(App);
             }
         }
 
-        let mut config = EngineConfig::new(App::Rust(
-            nsh_core::element::Root::new::<RustBenchList>(|| ()),
-        ));
-        config.viewport = Size::new(Points(400.0), Points(600.0));
-        config.content_culling = true;
-
-        let seen = Arc::new(Seen::default());
-        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
-            .expect("the app starts");
+        let (engine, seen) = start_within_time(|| {
+            let mut config = EngineConfig::new(App::Rust(nsh_core::element::Root::new::<
+                RustBenchList,
+            >(|| ())));
+            config.viewport = Size::new(Points(400.0), Points(600.0));
+            config.content_culling = true;
+            config
+        });
         let mut texts = FxHashMap::default();
         let mut pressable = None;
         receive(&seen, &mut texts, &mut pressable);

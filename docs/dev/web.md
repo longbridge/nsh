@@ -789,7 +789,8 @@ on nothing of the browser and are tested on the host (`tests/text`); the layout,
 positions have host tests with stubbed measurements in `tests/text_engine`, and `web/text-browser.test.mjs` checks
 measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
-native backends cut it (`tests/text_engine`).
+native backends cut it (`tests/text_engine`). An empty text is one line of its own style (font and line height), so it
+is as tall as the line that fills in.
 
 Each run is a span placed at its position. The characters a line broke at (the space a soft break ate, a hard
 break's newline: a run's `after`) stand between the spans as text nodes (`Player.lineBreaks`), so a text's
@@ -801,6 +802,11 @@ A run whose line is taller or shorter than its font (a line height the text sets
 gets a `line-height` of its line and moves up by the half-leading the DOM adds (`Player.placeRun`, measured per font
 and height on the metrics probe, `lineBaseline`, as the browser snaps it), so its baseline stays where layout put it
 and a selection highlights the whole line, as on a browser's own text, not the font's height.
+CSS `text-align` has nothing to act on there, so `textAlign: "justify"` is laid out in Rust: a line that wrapped and does
+not end in an ellipsis spreads the width it leaves evenly over its spaces (`spread_per_space`), and its runs take that as
+CSS `word-spacing` (`Run::word_spacing`), which the caret's measurements and the canvas picture of a page set too. The
+last line of a paragraph, a line without spaces (Chinese and Japanese) and a line with a tab, whose stops `word-spacing`
+would move, stay at the start. An input field's text is never spread.
 
 ## Styles as classes
 

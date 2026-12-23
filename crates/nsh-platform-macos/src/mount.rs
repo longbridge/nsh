@@ -454,7 +454,14 @@ impl Mounter {
                             !crate::decor::boxable_style(style)
                         },
                     ),
-                    MountItem::Events { id, events } => (id, *events != Default::default()),
+                    MountItem::Events { id, events } => (
+                        id,
+                        if texts.contains(id) {
+                            !crate::view::leaf_events(*events)
+                        } else {
+                            *events != Default::default()
+                        },
+                    ),
                     MountItem::TrackStates { id, states } => (id, *states != 0),
                     MountItem::Shader { id, layer } => (id, layer.is_some()),
                     MountItem::GpuView { id, source } => (id, source.is_some()),
