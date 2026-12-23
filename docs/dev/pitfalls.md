@@ -51,6 +51,12 @@ Things that were found the hard way. Read the section of the area you change bef
   size, and `FlexItemStyle` hides the ratio from Taffy where it would take the size from the style. An item stretched in a
   column is as wide as its content, as in Chrome. An `aspectRatio` with a maximum across an item that is flexed, or with a
   maximum along one whose size across is set, still follows Taffy.
+  - Taffy then takes that height for one the content gave, which percentages do not resolve against: a `100%` high photo in a
+    thumbnail kept its own height. `View::ratio_definite` marks it definite for the final layout.
+  - A minimum across written `auto` lets content enlarge the item, but not an image, a box with `overflow: "hidden"`, or an item
+    whose children take their size from it (`View::content_enlarges`).
+  - A column as wide as its content is measured with its items as they are before flexing, by the `height` in their style or by
+    their content, so it can be narrower than an item flexed in it, as in Chrome.
 - **Taffy 0.15's rounding pass is off; the core rounds layouts itself** (`rounded`, `Core::layout_origin`, the frame walk). Taffy rounds
   absolutely positioned nodes through their containing block's list of "hoisted" children, which it leaves stale: a childless node keeps
   the absolute child it last laid out, a hidden subtree's are never filled, a containing block served from the cache keeps its old ones.

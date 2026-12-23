@@ -5,6 +5,7 @@ use super::*;
 impl<M: TextEngine> Core<M> {
     pub(super) fn with_engine(text_engine: M, viewport: Size<Points>) -> Self {
         let mut layout = LayoutTree::with_capacity(256);
+        layout.set_replaced(LeafContext::is_image);
         let root_layout = layout.new_leaf(root_style(viewport));
         let mut nodes = Slab::with_capacity(256);
         let base_inherited = Rc::new(Inherited::default());

@@ -288,6 +288,9 @@ fn random_style(
     );
     if ratios && rng.chance(25) {
         style.push(("aspectRatio", rng.pick(&[N(0.5), N(2.0), N(3.0)])));
+        if rng.chance(30) {
+            style.push((rng.pick(&["minHeight", "minWidth"]), S("auto")));
+        }
     }
     if rng.chance(10) {
         style.push(("position", S("absolute")));

@@ -66,11 +66,11 @@ use taffy::{
     CompactLength, Contain, ContainingBlockClaims, CoreStyle, DetailedGridInfo, DetailedLayoutInfo,
     Dimension, Direction, Display, FlexDirection, FlexWrap, FlexboxItemStyle, Layout,
     LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer,
-    LayoutInput, LayoutOutput, LayoutPartialTree, LengthPercentage, LengthPercentageAuto, NodeId,
-    Overflow, Point, Position, Rect, RequestedAxis, ResolveOrZero, RunMode, Size, SizingMode,
-    Style, TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
-    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_oof_layout,
-    compute_root_layout,
+    LayoutInput, LayoutOutput, LayoutPartialTree, LengthPercentage, LengthPercentageAuto,
+    MaybeMath, MaybeResolve, NodeId, Overflow, Point, Position, Rect, RequestedAxis, ResolveOrZero,
+    RunMode, Size, SizingMode, Style, TraversePartialTree, TraverseTree, compute_block_layout,
+    compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
+    compute_oof_layout, compute_root_layout,
 };
 
 use super::{
@@ -239,6 +239,9 @@ pub(crate) struct LayoutTree<C> {
     /// The style of an unstyled view (`crate::style::unstyled_layout()`),
     /// shared directly on node creation and by text-only nodes.
     default_style: Rc<Style>,
+    /// Whether what measures a leaf stands for a replaced element of CSS, an
+    /// image ([`LayoutTree::set_replaced`]).
+    replaced: fn(&C) -> bool,
     /// How many nodes currently in the tree have `align-items: baseline` or
     /// `align-self: baseline`: when 0, baseline alignment updates are skipped.
     baseline_nodes: usize,
@@ -304,10 +307,17 @@ impl<C> LayoutTree<C> {
             plain: Style::DEFAULT,
             shared: Vec::new(),
             default_style: Rc::new(crate::style::unstyled_layout()),
+            replaced: |_| false,
             baseline_nodes: 0,
             computed: 0,
             lookups: 0,
         }
+    }
+
+    /// Tells the leaves that are replaced elements by what measures them:
+    /// content does not enlarge one past its `aspectRatio`.
+    pub(crate) fn set_replaced(&mut self, replaced: fn(&C) -> bool) {
+        self.replaced = replaced;
     }
 
     /// `style`, shared with nodes styled alike via a bounded 4-way
@@ -1614,11 +1624,20 @@ where
     // and leaves a gap below them (#4182). As in CSS, the items are laid out
     // again at the column's final width. Its parent asks for that width
     // too, so the answer comes from the cache.
-    if vertical
+    //
+    // A column laid out without a width (a root) also settles it first where
+    // an item takes its width from the height it is flexed to: the column is
+    // as wide as the item is before flexing (`View::ratio_cross_size`).
+    let space = inputs.available_space.width.into_option();
+    let unsized_column = vertical
         && inputs.axis != RequestedAxis::Horizontal
-        && inputs.known_dimensions.width.is_none()
-        && let AvailableSpace::Definite(space) = inputs.available_space.width
-    {
+        && inputs.known_dimensions.width.is_none();
+    let follows = unsized_column
+        && inputs.run_mode == RunMode::PerformLayout
+        && view
+            .child_ids(node)
+            .any(|child| view.ratio_container(child).is_some());
+    if unsized_column && (space.is_some() || follows) {
         let width = view
             .compute_child_layout(
                 node,
@@ -1631,7 +1650,7 @@ where
             )
             .size
             .width;
-        if width > space {
+        if follows || space.is_some_and(|space| width > space) {
             inputs.known_dimensions.width = Some(width);
         }
     }
@@ -1995,22 +2014,48 @@ where
         input
     }
 
+    /// The flex container `node` is an item of, where the item's
+    /// `aspectRatio` gives its cross size: `width` and `height` do not.
+    fn ratio_container(&self, node: NodeId) -> Option<&Style> {
+        let style = &self.node(node).style;
+        style.aspect_ratio.filter(|r| *r > 0.0)?;
+        if style.display == Display::None
+            || style.position.is_out_of_flow()
+            || self.tree.grid().is_some()
+        {
+            return None;
+        }
+        let parent = &self.node(self.tree.layout_parent(node)?).style;
+        let cross = if is_row(parent.flex_direction) {
+            style.size.height
+        } else {
+            style.size.width
+        };
+        (parent.display == Display::Flex && cross.is_auto() && flexing_sets_ratio(style, parent))
+            .then_some(parent)
+    }
+
     /// The cross size a flex container asks of `node`, its item, when the
     /// item's `aspectRatio` gives it: from the main size flexing gave the
     /// item (`flex: 1` in a row is as tall as it grew wide), as CSS does.
     /// Taffy asks for the size of the content there, so a box without any
-    /// had no height. Whether content may still make it larger: only where
-    /// its minimum is written `auto`.
+    /// had no height. With it, the input to measure the content with where
+    /// that may make it larger ([`Self::content_enlarges`]).
+    ///
+    /// A column whose own width comes from its items is measured first, and
+    /// CSS measures them as they are before flexing: by the ratio of the
+    /// `height` in their style, or else by their content.
     ///
     /// Asked again each time and not cached: it depends on the direction of
     /// the container, which the inputs do not tell.
-    fn ratio_cross_size(&self, node: NodeId, inputs: &LayoutInput) -> Option<(Size<f32>, bool)> {
+    fn ratio_cross_size(
+        &self,
+        node: NodeId,
+        inputs: &LayoutInput,
+    ) -> Option<(Size<f32>, Option<LayoutInput>)> {
         let style = &self.node(node).style;
-        let ratio = style.aspect_ratio.filter(|r| *r > 0.0)?;
-        if inputs.run_mode != RunMode::ComputeSize
-            || inputs.sizing_mode != SizingMode::ContentSize
-            || style.display == Display::None
-            || self.tree.grid().is_some()
+        let ratio = style.aspect_ratio?;
+        if inputs.run_mode != RunMode::ComputeSize || inputs.sizing_mode != SizingMode::ContentSize
         {
             return None;
         }
@@ -2031,42 +2076,96 @@ where
             ) => false,
             _ => return None,
         };
-        let parent = &self.node(self.tree.layout_parent(node)?).style;
-        if parent.display != Display::Flex
-            || is_row(parent.flex_direction) != row
-            || !flexing_sets_ratio(style, parent)
-        {
+        if is_row(self.ratio_container(node)?.flex_direction) != row {
             return None;
         }
+        let parent = inputs.parent_size;
+        let none = |_, _| 0.0;
+        let insets = (style.padding.resolve_or_zero(parent.width, none)
+            + style.border.resolve_or_zero(parent.width, none))
+        .sum_axes();
         // The ratio is of the box `width` and `height` size.
         let edges = match style.box_sizing {
             BoxSizing::BorderBox => Size::ZERO,
-            BoxSizing::ContentBox => (style
-                .padding
-                .resolve_or_zero(inputs.parent_size.width, |_, _| 0.0)
-                + style
-                    .border
-                    .resolve_or_zero(inputs.parent_size.width, |_, _| 0.0))
-            .sum_axes(),
+            BoxSizing::ContentBox => insets,
         };
-        let known = inputs.known_dimensions;
-        let (size, cross, min) = if let Some(width) = known.width {
+        let enlarged = self.content_enlarges(node, row).then_some(*inputs);
+        if let Some(width) = inputs.known_dimensions.width {
             let height = (width - edges.width).max(0.0) / ratio + edges.height;
-            (
-                Size { width, height },
-                style.size.height,
-                style.min_size.height,
-            )
-        } else {
-            let height = known.height?;
-            let width = (height - edges.height).max(0.0) * ratio + edges.width;
-            (
-                Size { width, height },
-                style.size.width,
-                style.min_size.width,
-            )
+            return Some((Size { width, height }, enlarged));
+        }
+        let flexed = inputs.known_dimensions.height?;
+        let wide = |height: f32| Size {
+            width: (height - edges.height).max(0.0) * ratio + edges.width,
+            height: flexed,
         };
-        cross.is_auto().then_some((size, min.is_auto()))
+        if parent.width.is_some() {
+            return Some((wide(flexed), enlarged));
+        }
+        let resolve = |v: LengthPercentageAuto| v.maybe_resolve(parent.height, none);
+        if let Some(height) = style.size.height.maybe_resolve(parent.height, none) {
+            let height = height.maybe_clamp(
+                resolve(style.min_size.height),
+                resolve(style.max_size.height),
+            );
+            return Some((wide((height + edges.height).max(insets.height)), enlarged));
+        }
+        let mut content = *inputs;
+        content.known_dimensions.height = None;
+        Some((wide(insets.height), Some(content)))
+    }
+
+    /// Whether content larger than the cross size `node`'s `aspectRatio`
+    /// gives makes it larger, in a row or a column: CSS's automatic minimum
+    /// size, where `minHeight` (in a row) is written `auto`. An image and a
+    /// box that clips have none. Nor is there one to measure where a child
+    /// takes its size from the one the ratio gives: a percentage of it, or
+    /// a share (`flex: 1`).
+    fn content_enlarges(&self, node: NodeId, row: bool) -> bool {
+        let replaced = |n: &LayoutNode<C>| n.context.as_deref().is_some_and(self.tree.replaced);
+        let percent = |v: Dimension| v.into_raw().tag() == CompactLength::PERCENT_TAG;
+        let n = self.node(node);
+        let min = if row {
+            n.style.min_size.height
+        } else {
+            n.style.min_size.width
+        };
+        let column = n.style.display == Display::Flex && !is_row(n.style.flex_direction);
+        min.is_auto()
+            && n.style.overflow.x == Overflow::Visible
+            && n.style.overflow.y == Overflow::Visible
+            && !replaced(n)
+            && !self.child_ids(node).any(|child| {
+                let child = self.node(child);
+                !child.style.position.is_out_of_flow()
+                    && if row {
+                        percent(child.style.size.height)
+                            || (column
+                                && !child.style.flex_basis.is_auto()
+                                && (child.style.flex_grow > 0.0 || percent(child.style.flex_basis)))
+                    } else {
+                        // A percentage width still leaves a box its content's
+                        // minimum, and an image none.
+                        replaced(child) && percent(child.style.size.width)
+                    }
+            })
+    }
+
+    /// The final layout of an item as tall as its `aspectRatio` makes it in
+    /// a row: percentage heights in it are of that height, as in CSS. Taffy
+    /// takes a height it asked the item for as one its content gave, which
+    /// percentages have nothing to be of. (A width is always one they are
+    /// of.)
+    fn ratio_definite(&self, node: NodeId, mut inputs: LayoutInput) -> LayoutInput {
+        if inputs.run_mode == RunMode::PerformLayout
+            && !inputs.known_dimensions_are_definite.height
+            && self
+                .ratio_container(node)
+                .is_some_and(|parent| is_row(parent.flex_direction))
+        {
+            inputs.known_dimensions_are_definite.height = true;
+        }
+        inputs
     }
 
     /// What both `compute_child_layout` and `compute_block_child_layout`
@@ -2082,10 +2181,13 @@ where
             self.tree.nodes[key(node)].last = None;
             return compute_hidden_layout(self, node);
         }
+        let inputs = self.ratio_definite(node, inputs);
         let ratio = self.ratio_cross_size(node, &inputs);
-        if let Some((size, false)) = ratio {
-            return LayoutOutput::from_outer_size(size);
-        }
+        let inputs = match ratio {
+            Some((size, None)) => return LayoutOutput::from_outer_size(size),
+            Some((_, Some(content))) => content,
+            None => inputs,
+        };
         let keyed = self.keyed(node, inputs);
         self.tree.lookups += 1;
         let output = compute_cached_layout(self, node, keyed, |view, node, _| {
@@ -2117,7 +2219,7 @@ where
         if inputs.run_mode == RunMode::PerformLayout {
             self.tree.nodes[key(node)].last = Some((inputs, output.clone()));
         }
-        if let Some((size, true)) = ratio {
+        if let Some((size, _)) = ratio {
             let size = Size {
                 width: size.width.max(output.size.width),
                 height: size.height.max(output.size.height),
@@ -2868,8 +2970,8 @@ mod tests {
 
     use rustc_hash::FxHashSet;
     use taffy::{
-        AlignItems, Dimension, Display, FlexDirection, GridPlacement, JustifyContent,
-        LengthPercentage, LengthPercentageAuto, Line, Rect, Size, Style,
+        AlignItems, AvailableSpace, Dimension, Display, FlexDirection, GridPlacement,
+        JustifyContent, LengthPercentage, LengthPercentageAuto, Line, Rect, Size, Style,
     };
 
     use super::{LayoutTree, SHARED_SETS, SHARED_WAYS, hash_taffy_style};
@@ -2920,6 +3022,51 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// A column laid out as a root without a width of its own is as wide as
+    /// its item before flexing, and the item as its `aspectRatio` makes it
+    /// from the height it is flexed to (Chrome's sizes).
+    #[test]
+    fn a_root_column_is_as_wide_as_its_item_before_flexing() {
+        let mut tree = LayoutTree::<()>::with_capacity(0);
+        let item = tree.new_leaf(Style {
+            display: Display::Flex,
+            flex_grow: 1.0,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(100.0),
+            },
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::length(0.0),
+            },
+            aspect_ratio: Some(2.0),
+            ..Style::DEFAULT
+        });
+        let root = tree.new_with_children(
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FLEX_START,
+                size: Size {
+                    width: Dimension::auto(),
+                    height: Dimension::length(200.0),
+                },
+                ..Style::DEFAULT
+            },
+            &[item],
+        );
+        let space = Size {
+            width: AvailableSpace::MaxContent,
+            height: AvailableSpace::MaxContent,
+        };
+        tree.compute_layout_with_measure(root, space, |input, _, _, style, _| {
+            taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO)
+        });
+        let size = |node| tree.unrounded_layout(node).size;
+        assert_eq!((size(root).width, size(root).height), (200.0, 200.0));
+        assert_eq!((size(item).width, size(item).height), (400.0, 200.0));
     }
 
     #[test]
