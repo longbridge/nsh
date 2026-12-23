@@ -20,9 +20,9 @@
 //   `WALL`, `PACK` and `STRIP`. `drawPack` is its print.
 // - the whole of it: `PackOpening`, which is given the players and the packs.
 
-import { Animated, Canvas, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type AnimatedNode, type AnimatedValue, type CanvasRenderingContext2D, type PanEvent, type ViewStyle } from "nsh";
+import { Animated, Canvas, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type AnimatedNode, type AnimatedValue, type CanvasRenderingContext2D, type PanEvent, type ViewRef, type ViewStyle } from "nsh";
 import { Button } from "nsh/base";
-import { button, buttonText, focusRing } from "./palette";
+import { button, buttonText } from "./palette";
 
 // ---- Shaders ---------------------------------------------------------------
 
@@ -2104,6 +2104,11 @@ type Foil = ReturnType<typeof createPack>;
 
 type Camera = (x: AnimatedNode, y: AnimatedNode) => ViewStyle["transform"];
 
+/** For what only the pointer uses: the keyboard and screen readers have the button under it all. */
+const POINTER = { focusable: false, accessibilityElementsHidden: true, importantForAccessibility: "no-hide-descendants" } as const;
+/** The keyboard's focus: a clear line on the dark mat. */
+const RING: ViewStyle = { outlineStyle: "solid", outlineWidth: 2, outlineColor: "#f4f1ea", outlineOffset: 8 };
+
 /** A box in the middle of the stage. */
 const inMiddle = (stage: Size, box: Size) => ({ position: "absolute", left: stage.width / 2 - box.width / 2, top: stage.height / 2 - box.height / 2, width: box.width, height: box.height }) as const;
 
@@ -2180,6 +2185,7 @@ function TearHandle(props: { foil: Foil; wide: number; stage: Size; onOpen: () =
   return (
     <View style={{ pointerEvents: "box-none", zIndex: 40, ...inMiddle(props.stage, { width: props.wide, height: props.wide * 1.45 }), transform: [{ translateX: x }, { translateY: y }, { rotate: foil.at.spin }] }}>
       <View
+        {...POINTER}
         pan={foil.nudge}
         onTouchStart={(e) => {
           foil.touch.x.set(e.locationX / props.wide - 0.5);
@@ -2195,6 +2201,7 @@ function TearHandle(props: { foil: Foil; wide: number; stage: Size; onOpen: () =
         style={{ ...LAYER, cursor: "grab" }}
       />
       <View
+        {...POINTER}
         testID="tear"
         pan={{ x: foil.drag }}
         onTouchStart={(e) => foil.grab(e.locationX - 30)}
@@ -2270,6 +2277,7 @@ function StackTop(props: {
   return (
     <View style={{ pointerEvents: "box-none", ...LAYER }}>
       <View
+        {...POINTER}
         testID="top"
         pan={card.drag}
         onTouchStart={(e) => {
@@ -2303,7 +2311,6 @@ function StackTop(props: {
 function InHand(props: {
   card: CardMotion;
   wide: number;
-  label: string;
   onTurn: () => void;
   /** Let go: where it turns on to. Without it, it turns back. */
   onTurned?: (e: PanEvent) => void;
@@ -2313,8 +2320,7 @@ function InHand(props: {
   const tip = (value: AnimatedValue, at: number, most: number) => value.timing(clamp(at - 0.5, -0.5, 0.5) * most, { duration: 90, easing: Easing.linear });
   return (
     <View
-      role="button"
-      accessibilityLabel={props.label}
+      {...POINTER}
       pan={card.turn}
       onPanStart={() => {
         props.onTurn();
@@ -2335,7 +2341,6 @@ function InHand(props: {
         card.hover.y.spring(0, { stiffness: 60, damping: 16 });
       }}
       onPress={props.onPress}
-      focusVisibleStyle={focusRing(14)}
       style={{ ...LAYER, cursor: "grab" }}
     />
   );
@@ -2779,8 +2784,19 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
   const label = () => {
     if (step() === "sealed") return "Tear the pack open";
     if (step() === "cards") return `Take the card of ${playerOf(taken()).first} ${playerOf(taken()).last}, ${HIT - taken()} left before the last`;
+    if (picked() >= 0) return `Put the card of ${playerOf(picked()).first} ${playerOf(picked()).last} back`;
     if (step() === "last") return cased() ? "Open another pack" : "Put the last card in its case";
     return "Opening";
+  };
+
+  /** The button for the keyboard: it lies around what it acts on, so that its ring does. It takes the focus of a button that goes away. */
+  let main: ViewRef | undefined;
+  const around = () => {
+    if (step() === "sealed") return { ...centered({ width: packWide(), height: packTall() }), borderRadius: 6, transform: [...camera(origin.add(sealedAt().x), origin.add(sealedAt().y)), { rotate: `${PACK_SPIN}deg` }] };
+    // The last card is held up, nearer to the eye.
+    const near = step() === "last" ? 1.04 : 1;
+    const box = cased() ? { width: cardWide() * 1.24, height: cardWide() * 1.68 } : { width: cardWide() * near, height: cardTall() * near };
+    return { ...centered(box), borderRadius: 10, transform: camera(origin.add(stackAt().x), origin.add(stackAt().y + (step() === "last" ? cardWide() * 0.02 : 0))) };
   };
 
   // Each hint is there until its step has been done once, by hand or by key,
@@ -2859,18 +2875,37 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
         uniforms={{ stage: [w(), h()], lamp: LAMP }}
         style={{ pointerEvents: "none", ...centered({ width: w() + 24, height: h() + spare() * 2 }), transform: camera(origin, origin) }}
       />
-      {/* The next step for the keyboard; the pointer has the things themselves. */}
-      <View
-        role="button"
-        accessibilityLabel={label()}
-        onPress={(e) => e.clickCount === 0 && next()}
-        focusVisibleStyle={{ ...focusRing(10), outlineOffset: -6 }}
-        style={LAYER}
-      />
       <View style={{ pointerEvents: "box-none", ...LAYER, opacity: fade, transform: [{ translateY: slide }] }}>
         <Pack foil={foil} wide={packWide()} stage={stage()} home={sealedAt()} camera={camera} frontOver={frontOver()} stripOver={stripOver()} />
 
         <View style={{ pointerEvents: "none", position: "absolute", left: -40, right: -40, top: -40, bottom: -40, zIndex: 9, backgroundColor: "#0b0c10", opacity: dim }} />
+        {/* The next step for the keyboard; the pointer has the things themselves. */}
+        <View
+          ref={(r) => (main = r)}
+          role="button"
+          accessibilityLabel={label()}
+          onPress={(e) => e.clickCount === 0 && next()}
+          focusVisibleStyle={RING}
+          style={{ zIndex: 9, ...around() }}
+        />
+        {/* And the cards that lie on the mat, each with its ring over the others. */}
+        <Each of={cards}>
+          {(card, index) => {
+            const i = untracked(index);
+            const c = untracked(card);
+            return (
+              <If when={step() === "last" && i !== HIT && picked() !== i}>
+                <View
+                  role="button"
+                  accessibilityLabel={`Pick up the card of ${playerOf(i).first} ${playerOf(i).last}`}
+                  onPress={() => (pick(i), main?.focus())}
+                  focusVisibleStyle={RING}
+                  style={{ pointerEvents: "none", zIndex: 9, ...centered({ width: cardWide(), height: cardTall() }), borderRadius: 10, transform: [...camera(c.x, c.y), { rotate: c.spin }] }}
+                />
+              </If>
+            );
+          }}
+        </Each>
         <Each of={cards}>
           {(card, index) => {
             const i = untracked(index);
@@ -2921,14 +2956,13 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
                     <InHand
                       card={c}
                       wide={drawn(i)}
-                      label={i === HIT ? label() : `Put the card of ${playerOf(i).last} back`}
                       onTurn={() => still(i)}
                       onTurned={i === HIT ? (e) => turnHit(Math.round(((e.value?.x ?? 0) + e.velocity.x * 0.16) / halfTurn()), e.velocity.x) : undefined}
                       onPress={() => (i === HIT ? toggleCase() : pick(i))}
                     />
                   )}
                   {step() === "last" && i !== HIT && picked() !== i && (
-                    <View role="button" accessibilityLabel={`Pick up the card of ${playerOf(i).first} ${playerOf(i).last}`} onPress={() => pick(i)} focusVisibleStyle={focusRing(14)} style={{ ...LAYER, cursor: "pointer" }} />
+                    <View {...POINTER} onPress={() => (pick(i), main?.focus())} style={{ ...LAYER, cursor: "pointer" }} />
                   )}
                 </View>
               </View>
@@ -2947,11 +2981,11 @@ function PackOpening(props: { players: Player[]; packs: PackOf[] }) {
           </Button>
         )}
         {step() === "last" ? (
-          <Button onPress={another} {...button("secondary", { style: BUTTON })}>
+          <Button onPress={() => (another(), main?.focus())} {...button("secondary", { style: BUTTON })}>
             <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Open another</Text>
           </Button>
         ) : (
-          <Button disabled={step() === "busy"} onPress={skip} {...button("secondary", { style: BUTTON, disabled: () => step() === "busy" })}>
+          <Button disabled={step() === "busy"} onPress={() => (skip(), main?.focus())} {...button("secondary", { style: BUTTON, disabled: () => step() === "busy" })}>
             <Text style={{ ...buttonText("secondary"), fontSize: 14 }}>Skip</Text>
           </Button>
         )}
