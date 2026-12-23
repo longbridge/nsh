@@ -1303,6 +1303,26 @@ fn a_child_moved_into_a_wrapper_in_a_button_is_laid_out_in_it() {
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
 }
 
+/// #7518: content JS made once keeps working as the component around it is
+/// made again (`{frame(height(), content)}` with a `TitleBar`).
+#[test]
+fn content_kept_as_the_component_around_it_is_made_again_works() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/KeptContent.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 4);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
+}
+
 #[test]
 fn data_table_rows_follow_new_arrays_of_kept_and_new_rows() {
     let run = TestRun {

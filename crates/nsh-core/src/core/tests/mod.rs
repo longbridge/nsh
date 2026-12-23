@@ -4034,6 +4034,8 @@ mod download_decisions;
 
 mod reconciliation_cleanup;
 
+mod renewed_views;
+
 mod component_host;
 
 mod host_children;
