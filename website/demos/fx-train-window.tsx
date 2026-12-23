@@ -5,7 +5,7 @@
 // What to take: LAND draws the view of any place on the line from one number,
 // `place`. `Journey` is the line with its finger and keys; put your own stops
 // in `STOPS`.
-import { colorScheme, createAnimatedValue, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
+import { cleanup, colorScheme, createAnimatedValue, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
 type Stop = { name: string; due: number; note?: string; brief?: string };
@@ -381,17 +381,21 @@ function Journey(props: { width: number; height: number; theme: Theme; look: Ret
   const looked = y.interpolate({ inputRange: [0, track], outputRange: [0, LAST], ...ends });
   const mark = y.interpolate({ inputRange: [0, track], outputRange: [0, track], ...ends });
 
-  // The train rolls on, slowly, while one looks out from where it is.
+  // The train rolls on, slowly, while one looks out from where it is. Left alone
+  // for half a minute it slows to a stop, and nothing is drawn; a touch sets it going.
   const rolled = createAnimatedValue(0);
-  const FAR = 3600;
   const ride = () => {
     if (reduceMotion()) return;
     rolled.getValue().then((from) => {
-      if (!ahead()) rolled.timing(from + FAR * 0.05, { duration: FAR * 1000, easing: "linear" });
+      if (ahead()) return;
+      rolled.timing(from + 1.5, { duration: 30_000, easing: "linear" }).then(({ finished }) => {
+        if (finished) rolled.timing(from + 1.7, { duration: 7000, easing: "easeOut" });
+      });
     });
   };
   const halt = () => rolled.getValue().then((now) => rolled.set(now));
   ride();
+  cleanup(() => rolled.stop());
 
   const read = (value: number) => {
     const next = Math.round((Math.min(track, Math.max(0, value)) / row) * 50) / 50;
@@ -431,7 +435,7 @@ function Journey(props: { width: number; height: number; theme: Theme; look: Ret
   const middle = (i: number) => row * (i + 0.5);
 
   return (
-    <View style={{ width: W, height: H, backgroundColor: theme.panel }}>
+    <View onTouchStart={() => !ahead() && ride()} style={{ width: W, height: H, backgroundColor: theme.panel }}>
       <Shader
         source={LAND}
         paused
