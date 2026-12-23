@@ -183,7 +183,7 @@ fn shade(uv: vec2f) -> vec4f {
   var shadow = 0.0;
   for (var i = 0; i < 12; i++) {
     let a = f32(i) * 2.399963;
-    
+
     // The shadow waits on the board: wide and faint while the letter is still above it.
     let s = letter(p - vec2f(0.9, 2.6) * deep - vec2f(cos(a), sin(a)) * sqrt(f32(i) / 12.0) * deep * (1.5 + 3.0 * (1.0 - come)), 0.0);
     shadow += max(s.x, s.y * come) / 12.0;
