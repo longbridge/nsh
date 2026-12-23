@@ -483,8 +483,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   (`paintStyle`) until a change reaches it: one `MutationObserver` on the root (`watchPaint`) stamps each element a
   mutation changes (`_touched`), and a kept style is read again when it or an ancestor carries a newer stamp, or the
   color scheme changed. A style that changes with no mutation is never kept: that of an element the browser animates,
-  or one an effect hides. The boxes come from `getBoundingClientRect`, after the one layout the first read makes
-  (painting writes nothing). A picture is in its view's own coordinates: under a rotated or scaled ancestor the boxes
+  of what inherits from it, or one an effect hides. The boxes come from `getBoundingClientRect`, after the one layout the first read makes
+  (painting writes nothing). A picture is in its view's own coordinates: under a rotated or scaled ancestor (by a CSS `zoom` too) the boxes
   come from the layout and the transforms instead. A picture's canvas is resized only when its size changes (setting a
   canvas's size reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer
   per view.
@@ -493,7 +493,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   canvas) and isolates its stacking. While `paintHost` paints them it lifts `nsh-fx` (`nsh-painting` turns CSS
   transitions off for that moment). A `MutationObserver` with capture `scroll` and `load` listeners marks the
   content stale, as `["shi"]` does; stale pictures are painted again in `shaderFrame`, at most once per animation
-  frame. The shaders in a view draw before it takes its picture (`shadersInOrder`). `shownChange` ignores the
+  frame. Views draw in the order they paint (`shadersInOrder`): the shaders in an effect draw before it takes its
+  picture, and a fill, which is under what it holds, before the backdrops there. `shownChange` ignores the
   shaders' own canvases and painting's class toggles.
 - **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), the effects the view
   is in lifted as their own pictures lift them, watched by one

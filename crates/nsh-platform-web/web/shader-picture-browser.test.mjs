@@ -59,7 +59,7 @@ async function inPage(body) {
         const head = '#version 300 es\\nprecision highp float;';
         player.view = () => el;
         player.op_sh(['sh', 1, {
-          key: plain ? 'plain' : 'copy', role, overflow: 0, words: [], slots: [], animated, progress: 0,
+          key: plain ? 'plain' : 'copy' + input, role, overflow: 0, words: [], slots: [], animated, progress: 0,
           pictures: plain ? [] : [['t', input]],
           vs: head + 'out vec2 uv; void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);'
             + 'uv = vec2(p.x, 1.0 - p.y); gl_Position = vec4(p * 2.0 - 1.0, 0, 1); }',
@@ -435,4 +435,110 @@ test("the pictures of a frame list the browser's animations once", { skip: !chro
     return lists;
   `);
   assert.equal(got, 1);
+});
+
+test('a fill draws before what it holds pictures its backdrop', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const card = add(root, [0, 0, 200, 200]);
+    const glass = add(card, [50, 50, 100, 100]);
+    mount(card, 0, null);
+    mount(glass, 0, 1);
+    await frames(3);
+    return pixel(glass._shader.pictures[1], 50, 50);
+  `);
+  assert.equal(got, '0,255,0,255');
+});
+
+test('fills and effects in one another draw in the order they paint', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const page = add(root, [0, 0, 400, 400]);
+    const names = new Map();
+    const make = (name, parent, frame) => { const el = add(parent, frame); names.set(el, name); return el; };
+    const card = make('card', page, [0, 0, 200, 200]);
+    const effect = make('effect', card, [20, 20, 160, 160]);
+    const fill = make('fill', effect, [20, 20, 100, 100]);
+    const inner = make('inner effect', fill, [10, 10, 60, 60]);
+    const glass = make('glass', inner, [10, 10, 40, 40]);
+    const after = make('after', page, [220, 0, 50, 50]);
+    const over = make('over', page, [100, 100, 50, 50]);
+    names.set(page, 'screen');
+    const drawn = [];
+    const { drawShader } = Player.prototype;
+    player.drawShader = function (el, t) { drawn.push(names.get(el)); return drawShader.call(this, el, t); };
+    // In no order of theirs.
+    mount(page, 3, 0);
+    mount(glass, 0, 1);
+    mount(over, 0, 1);
+    mount(effect, 1, 0);
+    mount(after, 0, null);
+    mount(card, 0, null);
+    mount(inner, 1, 0);
+    mount(fill, 0, null);
+    await frames(1);
+    const first = drawn.slice();
+    await frames(3);
+    return { first, glass: pixel(glass._shader.pictures[1], 20, 20), inner: pixel(inner._shader.pictures[0], 30, 30),
+      effect: pixel(effect._shader.pictures[0], 60, 60), over: pixel(over._shader.pictures[1], 10, 10) };
+  `);
+  const green = '0,255,0,255';
+  assert.deepEqual(got, { first: ['card', 'fill', 'glass', 'inner effect', 'effect', 'after', 'over', 'screen'],
+    glass: green, inner: green, effect: green, over: green });
+});
+
+test('a picture draws a view with a CSS zoom at the size it shows, and what it holds', { skip: !chromium }, async () => {
+  const got = await inPage(`
+    // Three times as large and zoomed to a third, or as it shows.
+    const image = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect width="60" height="60" fill="#00f"/></svg>');
+    const content = (k) => {
+      const at = (l, t, w, h) => 'left:' + l * k + 'px;top:' + t * k + 'px;width:' + w * k + 'px;height:' + h * k + 'px;';
+      return '<div style="' + at(10, 20, 90, 60) + 'background:rgb(255,0,0);border:' + 3 * k + 'px solid rgb(0,128,0);border-radius:' + 12 * k + 'px;overflow:hidden;zoom:' + 1 / k + '">'
+        + '<div style="' + at(30, 12, 80, 20) + 'background:rgb(255,255,0)"></div>'
+        + '<div style="' + at(10, 36, 20, 10) + 'background:rgb(0,0,0);transform:rotate(90deg)"></div></div>'
+        + '<img src="' + image + '" style="position:absolute;left:0;top:0;width:' + 20 * k + 'px;height:' + 20 * k + 'px;object-fit:none;zoom:' + 1 / k + (k === 1 ? ';object-fit:fill' : '') + '">';
+    };
+    const under = async (k, css) => {
+      const el = add(add(root, [50, 50, 200, 200], css), [20, 30, 120, 100], '', content(k));
+      await el.querySelector('img').decode();
+      const c = picture(el, 0);
+      return { c, spots: [[15, 40], [60, 40], [33, 56], [10, 10], [11, 50]].map(([x, y]) => pixel(c, x, y)) };
+    };
+    const [flat, zoomed, turned] = [await under(1, ''), await under(3, ''), await under(3, 'transform:rotate(30deg)')];
+    // A reader in a zoomed view over two squares: 100 by 50 as it shows.
+    add(root, [300, 300, 50, 50], 'background:rgb(255,0,0)');
+    add(root, [350, 300, 50, 50], 'background:rgb(0,0,255)');
+    const reader = add(add(root, [600, 600, 200, 100], 'zoom:0.5'), [0, 0, 200, 100]);
+    const behind = picture(reader, 1);
+    return { spots: flat.spots, zoomed: zoomed.spots, turned: turned.spots, ink: [flat, zoomed, turned].map(({ c }) => ink(c)),
+      behind: [pixel(behind, 50, 50), pixel(behind, 150, 50), pixel(behind, 90, 50)] };
+  `);
+  // Red, the yellow view, the end of the turned bar, the image, the border.
+  assert.deepEqual(got.spots, ['255,0,0,255', '255,255,0,255', '0,0,0,255', '0,0,255,255', '0,128,0,255']);
+  assert.deepEqual(got.zoomed, got.spots);
+  assert.deepEqual(got.turned, got.spots);
+  for (const at of got.ink) assert.deepEqual(at.map(Math.round), [0, 0, 100, 80]);
+  assert.deepEqual(got.behind, ['255,0,0,255', '0,0,255,255', '255,0,0,255']);
+});
+
+test("a picture taken after a color's transition ended shows it in the text that inherits it", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const card = add(root, [0, 0, 100, 40], 'color:rgb(255,0,0);transition:color 200ms linear',
+      '<div style="left:0;top:0;width:100px;height:40px"><span class="nsh-run" style="left:0;top:0;font:40px Arial">\u2588\u2588</span></div>');
+    const other = add(root, [300, 300, 5, 5]);
+    const glass = mount(add(root, [0, 0, 100, 40]), 0, 1);
+    await frames(4);
+    const seen = [pixel(glass._shader.pictures[1], 20, 20)];
+    card.style.color = 'rgb(0,0,255)';
+    await wait(100);
+    other.style.left = '301px';
+    await frames(2);
+    seen.push(pixel(glass._shader.pictures[1], 20, 20));
+    await wait(300);
+    other.style.left = '302px';
+    await frames(4);
+    seen.push(pixel(glass._shader.pictures[1], 20, 20));
+    return seen;
+  `);
+  assert.equal(got[0], '255,0,0,255');
+  assert.ok(!['255,0,0,255', '0,0,255,255'].includes(got[1]), `${got[1]} on the way`);
+  assert.equal(got[2], '0,0,255,255');
 });

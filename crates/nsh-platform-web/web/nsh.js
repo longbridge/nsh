@@ -1191,6 +1191,19 @@ function paintTransform(cs, el) {
   };
 }
 
+/** What `inherits` found of each animation: reading the keyframes of many takes longer than listing them. */
+const INHERITS = new WeakMap();
+
+/** Whether animation `a` changes a style its element's children inherit and pictures paint (their text's color, say). */
+function inherits(a) {
+  const known = INHERITS.get(a);
+  if (known !== undefined) return known;
+  const names = a.transitionProperty ? [a.transitionProperty] : (a.effect.getKeyframes?.() ?? []).flatMap((k) => Object.keys(k));
+  const found = names.some((name) => /^(--|color$|visibility$|font|letter)/.test(name));
+  INHERITS.set(a, found);
+  return found;
+}
+
 /** `font-stretch`'s keywords, the only widths a `font` shorthand takes, by percentage. */
 const STRETCHES = { "50%": "ultra-condensed", "62.5%": "extra-condensed", "75%": "condensed", "87.5%": "semi-condensed",
   "112.5%": "semi-expanded", "125%": "expanded", "150%": "extra-expanded", "200%": "ultra-expanded" };
@@ -1229,7 +1242,16 @@ function placePieces(cx, text, w, tabular, apart) {
   });
 }
 
-/** `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where its parent's content starts (`contentOrigin`). */
+/** The CSS `zoom` of computed style `cs`: 1 for none. */
+function zoomIn(cs) {
+  return parseFloat(cs.zoom) || 1;
+}
+
+/**
+ * `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where
+ * its parent's content starts (`contentOrigin`). All in `el`'s own points: a
+ * CSS `zoom` of its own scales the place in its parent as it scales the box.
+ */
 function layoutBox(el) {
   // Inside an inline SVG: nothing a picture paints.
   if (el.offsetWidth === undefined) return [0, 0, 0, 0];
@@ -6256,7 +6278,7 @@ class Player {
     this.flushDraws();
     this.watchPaint();
     let touched = 0;
-    for (let n = host; n; n = n.parentElement) touched = Math.max(touched, n._touched ?? 0);
+    for (let n = host; n; n = n.parentElement) touched = this.stampOf(n, touched);
     const lifted = host.classList.contains("nsh-fx") ? [host] : [];
     for (const el of stop instanceof Map ? stop.keys() : stop ? [stop] : []) {
       for (let n = this.effectAbove(el, host); n; n = this.effectAbove(n, host)) if (!lifted.includes(n)) lifted.push(n);
@@ -6297,8 +6319,8 @@ class Player {
 
   /**
    * Whether `el` or an ancestor (the page's around the root among them) is
-   * rotated, scaled or skewed: its rectangle in the window is then not its
-   * box. A move alone does not count.
+   * rotated, scaled (by a CSS `zoom` too) or skewed: its rectangle in the
+   * window is then not its box. A move alone does not count.
    */
   turned(el) {
     const path = [];
@@ -6309,9 +6331,14 @@ class Player {
     for (let i = path.length - 1; i >= 0; i--) {
       const n = path[i];
       kept ||= n === this.root;
-      touched = Math.max(touched, n._touched ?? 0);
-      const t = kept ? this.paintStyle(n, touched).transform : paintTransform(getComputedStyle(n), n);
-      if (t?.turns) return true;
+      touched = this.stampOf(n, touched);
+      if (kept) {
+        const { transform, zoom } = this.paintStyle(n, touched);
+        if (transform?.turns || zoom !== 1) return true;
+        continue;
+      }
+      const cs = getComputedStyle(n);
+      if (paintTransform(cs, n)?.turns || zoomIn(cs) !== 1) return true;
     }
     return false;
   }
@@ -6325,10 +6352,18 @@ class Player {
     let x = 0, y = 0;
     for (let i = path.length - 1; i >= 0; i--) {
       const n = path[i];
+      const cs = getComputedStyle(n);
+      const zoom = zoomIn(cs);
+      if (zoom !== 1) {
+        // From here on in its own points.
+        m.translateSelf(at[0], at[1]);
+        m.scaleSelf(zoom);
+        at = [0, 0];
+      }
       const box = layoutBox(n);
       x = at[0] + box[0];
       y = at[1] + box[1];
-      const t = paintTransform(getComputedStyle(n), n);
+      const t = paintTransform(cs, n);
       if (t) {
         m.translateSelf(x + t.x, y + t.y);
         m.multiplySelf(new DOMMatrix(t.matrix));
@@ -6346,14 +6381,19 @@ class Player {
    * scheme stales all. Called before painting reads any: what changed since
    * the last picture is read again, and `moving` holds the elements an
    * animation or a CSS transition of the browser's runs on now, whose
-   * styles change with no mutation (null for none). Listing those costs as
+   * styles change with no mutation (null for none), each with whether that
+   * changes the styles of what it holds too (`inherits`). Listing those costs as
    * much as there are, so all the pictures of a frame share one list:
    * what takes pictures forgets it first (`moving` undefined).
    */
   watchPaint() {
     if (this.moving === undefined) {
       const running = this.root?.getAnimations?.({ subtree: true });
-      this.moving = running?.length ? new Set(running.map((a) => a.effect?.target)) : null;
+      this.moving = running?.length ? new Map() : null;
+      for (const a of running ?? []) {
+        const el = a.effect?.target;
+        if (el) this.moving.set(el, this.moving.get(el) || inherits(a));
+      }
     }
     if (this._paintObserver) {
       this.touchAll(this._paintObserver.takeRecords());
@@ -6374,16 +6414,22 @@ class Player {
     for (const m of list) if (m.type !== "characterData") m.target._touched = ++this.paintGen;
   }
 
+  /** The newest stamp of `el` and of what is above it, whose own is `above`; `Infinity` while an animation changes what they pass down. */
+  stampOf(el, above) {
+    return this.moving?.get(el) ? Infinity : Math.max(above, el._touched ?? 0);
+  }
+
   /**
    * What `el` paints with from its computed style, kept until a change
    * reaches it: `touched` is the newest stamp of it and its ancestors
    * (`watchPaint`), so a picture taken again reads the styles of what
    * changed only. A style that changes with no mutation is not kept: while
-   * the browser animates the element (`moving`), and while an effect hides
-   * it, which puts it at an opacity that is not its own.
+   * the browser animates the element (`moving`) or one it inherits from
+   * (`touched` is `Infinity`, `stampOf`), and while an effect hides it,
+   * which puts it at an opacity that is not its own.
    */
   paintStyle(el, touched) {
-    const passing = this.moving?.has(el) || el.parentElement?.classList?.contains("nsh-fx");
+    const passing = touched === Infinity || this.moving?.has(el) || el.parentElement?.classList?.contains("nsh-fx");
     const kept = passing ? null : el._paintStyle;
     if (kept && kept.stamp >= touched && kept.stamp >= this.paintReset) return kept;
     const cs = getComputedStyle(el);
@@ -6428,6 +6474,7 @@ class Player {
       color: cs.color,
       objectFit: cs.objectFit,
       transform: paintTransform(cs, el),
+      zoom: zoomIn(cs),
     };
     if (!passing) el._paintStyle = style;
     return style;
@@ -6687,7 +6734,7 @@ class Player {
    * transform's origin). Stops at `stop` (returns true); skips `owner`'s own
    * shader canvas. Gradients and shadows are left out. Boxes are the
    * window's rectangles where nothing is transformed; from a rotated,
-   * scaled or skewed view down they are its layout's, drawn through its
+   * scaled (by a CSS `zoom` too) or skewed view down they are its layout's, drawn through its
    * matrix, and `within` is where `node`'s content starts in `cx`. `stop`
    * can be a `Map` of elements to callbacks instead (`shareBackdrops`):
    * each is called where painting would stop at its element, which leaves
@@ -6709,7 +6756,7 @@ class Player {
       if (child.classList.contains("nsh-nav-shader")) continue;
       // An effect's output shows in place of its children.
       if (veiled && !child.classList.contains("nsh-fx-out")) continue;
-      const stamp = Math.max(touched, child._touched ?? 0);
+      const stamp = this.stampOf(child, touched);
       const cs = this.paintStyle(child, stamp);
       if (!cs.shown) continue;
       const t = cs.transform;
@@ -6729,15 +6776,19 @@ class Player {
       // Boxes come from the layout the first one reads (painting writes
       // nothing that would lay it out again).
       let at = within;
-      if (t?.turns && !at) {
+      const zoom = cs.zoom;
+      if ((t?.turns || zoom !== 1) && !at) {
         const r = node.getBoundingClientRect();
         at = contentOrigin(node, r.left - base.left, r.top - base.top);
       }
       let x, y, w, h;
       if (at) {
         [x, y, w, h] = layoutBox(child);
-        x += at[0];
-        y += at[1];
+        // Zoomed, it and what it holds are painted in its own points.
+        if (zoom === 1) {
+          x += at[0];
+          y += at[1];
+        }
       } else {
         const r = child.getBoundingClientRect();
         x = r.left - base.left;
@@ -6751,6 +6802,10 @@ class Player {
         cx.roundRect(x, y, w, h, radii);
       };
       cx.save();
+      if (zoom !== 1) {
+        cx.translate(at[0], at[1]);
+        cx.scale(zoom, zoom);
+      }
       if (at && t) {
         cx.translate(x + t.x, y + t.y);
         cx.transform(...t.matrix);
@@ -6926,18 +6981,24 @@ class Player {
   /**
    * The shaders' views in the order a frame draws them. When pictures are
    * due, or may come due as the frame draws (a screen effect's, by each
-   * shader in the surface), those they show draw before they are taken:
-   * what a view holds before it, what comes before it in the surface too
-   * (its backdrop), and the screens' last, which picture all.
+   * shader in the surface), those they show draw before they are taken, so
+   * in the order the views paint: what comes before a view in the surface
+   * before it, a fill, which is under what it holds (their backdrop),
+   * before that, any other, which pictures what it holds, after that, and
+   * the screens' last, which picture all.
    */
   shadersInOrder() {
     const views = [...this.shaderViews];
     if (views.length < 2 || !(this.screenShader || views.some((el) => el._shader?.stale))) return views;
     const screen = (el) => el._shader?.layer.role >= 3;
+    const fill = (el) => el._shader?.layer.role === 0;
     return views.sort((a, b) => {
       if (screen(a) !== screen(b)) return screen(a) ? 1 : -1;
       const at = a.compareDocumentPosition(b);
-      return at & 16 ? 1 : at & 8 ? -1 : at & 4 ? -1 : at & 2 ? 1 : 0;
+      // One holds the other: a fill comes first, another role last.
+      if (at & 16) return fill(a) ? -1 : 1;
+      if (at & 8) return fill(b) ? 1 : -1;
+      return at & 4 ? -1 : at & 2 ? 1 : 0;
     });
   }
 
