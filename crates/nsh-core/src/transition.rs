@@ -967,14 +967,21 @@ impl Timing {
         // The rates of the two terms of a damped oscillator's motion, from
         // its equation: x'' = -2 ζ ω x' - ω² x.
         let carry = spring_carry(zeta, omega, (elapsed - old.delay).max(0.0));
-        let mut at = old.mix(p);
-        at.rates = Some(Rates {
+        let mut rates = Rates {
             p: omega * omega * carry,
             carry: 1.0 - p - 2.0 * zeta * omega * carry,
             speeds: Speeds::new(),
+        };
+        mix(&mut Mix {
+            p,
+            speeds: Some(MixSpeeds {
+                started: &old.speeds,
+                carry,
+                next: (0, 0),
+                now: Some(&mut rates),
+            }),
         });
-        mix(&mut at);
-        self.speeds = at.rates.map(|r| r.speeds).unwrap_or_default();
+        self.speeds = rates.speeds;
         self.last = old.last;
     }
 
@@ -987,15 +994,19 @@ impl Timing {
     }
 
     /// Interpolates its values at its last step, `p` of the way.
+    #[inline]
     fn mix(&self, p: f32) -> Mix<'_> {
         let mut mix = Mix::at(p);
         if !self.speeds.is_empty()
             && let Some((zeta, omega)) = self.curve.oscillator(self.duration)
         {
-            // Without a delay ([`Timing::take_over`]).
-            let elapsed = self.elapsed().max(0.0);
-            mix.carry = spring_carry(zeta, omega, elapsed);
-            mix.speeds = &self.speeds;
+            mix.speeds = Some(MixSpeeds {
+                started: &self.speeds,
+                // Without a delay ([`Timing::take_over`]).
+                carry: spring_carry(zeta, omega, self.elapsed().max(0.0)),
+                next: (0, 0),
+                now: None,
+            });
         }
         mix
     }
@@ -1172,24 +1183,31 @@ type Channel = (u8, u16);
 /// The speeds, per ms, of the numbers that move.
 type Speeds = Vec<(Channel, f32)>;
 
-/// Interpolates a change's numbers, one after the other in an order that
-/// depends only on what they belong to: each by how far along the change is,
+/// Interpolates a change's numbers, each by how far along the change is,
 /// plus how far the speed it started at has carried it.
 pub(crate) struct Mix<'a> {
     /// How much of the way is behind (past 1 it overshoots).
     p: f32,
-    /// [`spring_carry`] by now.
-    carry: f32,
-    /// The speeds it started at.
-    speeds: &'a [(Channel, f32)],
-    /// The number that comes next.
-    next: Channel,
-    /// Notes the current speeds too.
-    rates: Option<Rates>,
+    /// `None` for a change from rest that nothing replaces: its numbers
+    /// need no telling apart.
+    speeds: Option<MixSpeeds<'a>>,
 }
 
-/// How fast [`Mix::p`] and [`Mix::carry`] change (per ms), and the speeds
-/// that gives the numbers interpolated.
+/// The speeds of the numbers a [`Mix`] interpolates, one after the other in
+/// an order that depends only on what they belong to.
+struct MixSpeeds<'a> {
+    /// The speeds they started at.
+    started: &'a [(Channel, f32)],
+    /// [`spring_carry`] by now.
+    carry: f32,
+    /// The number that comes next.
+    next: Channel,
+    /// Notes their speeds now.
+    now: Option<&'a mut Rates>,
+}
+
+/// How fast [`Mix::p`] and [`MixSpeeds::carry`] change (per ms), and the
+/// speeds that gives the numbers interpolated.
 struct Rates {
     p: f32,
     carry: f32,
@@ -1199,25 +1217,32 @@ struct Rates {
 impl Mix<'_> {
     /// `t` of the way, from rest.
     pub(crate) fn at(t: f32) -> Self {
-        Mix {
-            p: t,
-            carry: 0.0,
-            speeds: &[],
-            next: (0, 0),
-            rates: None,
-        }
+        Mix { p: t, speeds: None }
     }
 
     /// The numbers of `group` come next.
     fn group(&mut self, group: u8) {
-        self.next = (group, 0);
+        if let Some(speeds) = &mut self.speeds {
+            speeds.next = (group, 0);
+        }
     }
 
     /// Passes over `n` numbers that do not change.
     fn skip(&mut self, n: u16) {
-        self.next.1 += n;
+        if let Some(speeds) = &mut self.speeds {
+            speeds.next.1 += n;
+        }
     }
 
+    /// Forgets the speeds noted in `group`, whose numbers do not move after
+    /// all.
+    fn forget(&mut self, group: u8) {
+        if let Some(rates) = self.speeds.as_mut().and_then(|s| s.now.as_deref_mut()) {
+            rates.speeds.retain(|((g, _), _)| *g != group);
+        }
+    }
+
+    #[inline]
     pub(crate) fn number(&mut self, a: f32, b: f32) -> f32 {
         lerp(a, b, self.p) + self.carried(b - a, true)
     }
@@ -1229,26 +1254,12 @@ impl Mix<'_> {
     /// How far the speed the next number started at has carried it, the
     /// way it goes being `way` long. `moving`: it follows `p` (a color's
     /// parts do not overshoot).
+    #[inline]
     fn carried(&mut self, way: f32, moving: bool) -> f32 {
-        let channel = self.next;
-        self.next.1 += 1;
-        // One that is where it goes stays there.
-        if way == 0.0 {
-            return 0.0;
+        match &mut self.speeds {
+            None => 0.0,
+            Some(speeds) => speeds.carried(way, moving),
         }
-        let started = self
-            .speeds
-            .iter()
-            .find(|(c, _)| *c == channel)
-            .map_or(0.0, |(_, speed)| *speed);
-        if let Some(rates) = &mut self.rates {
-            let p = if moving { rates.p } else { 0.0 };
-            let speed = way * p + started * rates.carry;
-            if speed != 0.0 && speed.is_finite() {
-                rates.speeds.push((channel, speed));
-            }
-        }
-        started * self.carry
     }
 
     /// Interpolates colors in premultiplied RGBA, as CSS does, so that
@@ -1279,6 +1290,31 @@ impl Mix<'_> {
             channel(p[2] / alpha),
             channel(alpha),
         )
+    }
+}
+
+impl MixSpeeds<'_> {
+    /// [`Mix::carried`].
+    fn carried(&mut self, way: f32, moving: bool) -> f32 {
+        let channel = self.next;
+        self.next.1 += 1;
+        // One that is where it goes stays there.
+        if way == 0.0 {
+            return 0.0;
+        }
+        let started = self
+            .started
+            .iter()
+            .find(|(c, _)| *c == channel)
+            .map_or(0.0, |(_, speed)| *speed);
+        if let Some(rates) = self.now.as_deref_mut() {
+            let p = if moving { rates.p } else { 0.0 };
+            let speed = way * p + started * rates.carry;
+            if speed != 0.0 && speed.is_finite() {
+                rates.speeds.push((channel, speed));
+            }
+        }
+        started * self.carry
     }
 }
 
@@ -1420,12 +1456,9 @@ fn mix_masks(a: &[Gradient], b: &[Gradient], mix: &mut Mix) -> Option<Vec<Gradie
     if a.is_empty() || a.len() != b.len() {
         return None;
     }
-    let mixed = a.iter().zip(b).map(|(a, b)| a.mix(b, mix)).collect();
-    if let (None, Some(rates)) = (&mixed, &mut mix.rates) {
-        // Its first layers did, but none of them moves.
-        rates
-            .speeds
-            .retain(|((group, _), _)| *group != TransitionProps::MASK);
+    let mixed: Option<_> = a.iter().zip(b).map(|(a, b)| a.mix(b, mix)).collect();
+    if mixed.is_none() {
+        mix.forget(TransitionProps::MASK);
     }
     mixed
 }
