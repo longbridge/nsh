@@ -127,6 +127,12 @@ pub(crate) fn modules(
         let implementation = implementation(set, &dts, &decl_name);
         let implemented = crate::stubs::exported_names(&implementation);
         let decl = crate::stubs::declarations(&dts, &impl_name, &implemented, IMPORTS);
+        if let Some(dir) = std::env::var_os("NSH_TSL_DUMP") {
+            let dir = std::path::Path::new(&dir);
+            let file = specifier.replace('/', "_");
+            let _ = std::fs::write(dir.join(format!("{file}.impl.ts")), &implementation);
+            let _ = std::fs::write(dir.join(format!("{file}.decl.d.ts")), &decl);
+        }
         out.push((impl_name, implementation));
         out.push((decl_name, decl));
         out.push((
@@ -215,7 +221,7 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
         .collect();
     let mut out = String::from(
         "// Made by nsh-tsl from the set's registry.\n\
-         import { rustComponent, hostComponent } from \"nsh:components\";\n",
+         import { rustComponent, hostComponent, rustAsync, rustOp, rustSync } from \"nsh:components\";\n",
     );
     // What `INPUT` and the components need of `nsh:types`, and what the
     // declarations import of it.
@@ -330,6 +336,84 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
         );
         done.extend(NAVIGATION_TYPES.iter().map(|t| (*t).to_owned()));
     }
+    for m in set.module_specs() {
+        if done.contains(m.name) {
+            continue;
+        }
+        if let Some(spec) = components.get(m.name) {
+            // A component with functions (`TextView.parse`): a function
+            // with properties, of the declared type.
+            let Some(ty) = declared_type(dts, m.name) else {
+                continue;
+            };
+            let Some(props) = ty
+                .split_once("(props: ")
+                .and_then(|(_, r)| r.split_once(") =>"))
+                .map(|(p, _)| p.to_owned())
+            else {
+                continue;
+            };
+            done.insert(m.name.to_owned());
+            let _ = writeln!(
+                body,
+                "export const {name}: {ty} = ((): {ty} => {{\n  const f = (props: {props}): JSX.Element => rustComponent({spec:?}, props);",
+                name = m.name
+            );
+            for f in m.functions.iter().filter(|f| !f.getter && !f.setter) {
+                let (params, ret, call) = function_ts(m.name, f);
+                let _ = writeln!(body, "  f.{} = ({params}): {ret} => {call};", f.name);
+            }
+            body.push_str("  return f;\n})();\n");
+            continue;
+        }
+        if m.flat {
+            for f in m.functions.iter().filter(|f| !f.getter && !f.setter) {
+                if done.insert(f.name.to_owned()) {
+                    let (params, ret, call) = function_ts(m.name, f);
+                    let _ = writeln!(
+                        body,
+                        "export function {}({params}): {ret} {{\n  return {call};\n}}",
+                        f.name
+                    );
+                }
+            }
+            continue;
+        }
+        let module_type = format!("{}Module", m.name);
+        if !types.contains(&module_type) {
+            continue;
+        }
+        done.insert(m.name.to_owned());
+        let _ = writeln!(body, "export const {}: {module_type} = {{", m.name);
+        for c in &m.constants {
+            let value = match c.value {
+                nsh_core::element::ConstantValue::Undefined => "undefined".to_owned(),
+                nsh_core::element::ConstantValue::String(v) => format!("{v:?}"),
+                nsh_core::element::ConstantValue::Number(v) => format!("{v}"),
+                nsh_core::element::ConstantValue::Bool(v) => format!("{v}"),
+            };
+            let _ = writeln!(body, "  {}: {value},", c.name);
+        }
+        for f in &m.functions {
+            let (params, ret, call) = function_ts(m.name, f);
+            if f.getter {
+                let _ = writeln!(
+                    body,
+                    "  get {}(): {ret} {{\n    return {call};\n  }},",
+                    f.name
+                );
+            } else if f.setter {
+                let _ = writeln!(body, "  set {}({params}) {{\n    {call};\n  }},", f.name);
+            } else {
+                let _ = writeln!(
+                    body,
+                    "  {}({params}): {ret} {{\n    return {call};\n  }},",
+                    f.name
+                );
+            }
+        }
+        body.push_str("};\n");
+    }
     let core_types: Vec<_> = core_types.into_iter().collect();
     let _ = writeln!(
         out,
@@ -341,4 +425,71 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
         let _ = writeln!(out, "import type {{ {} }} from {decl:?};", types.join(", "));
     }
     out + &body
+}
+
+/// Module function `f` of `module` in TypeScript: its parameters, its
+/// result type and the call (through `nsh:components`' `rustSync`,
+/// `rustOp` or `rustAsync`, its arguments as JSON).
+fn function_ts(module: &str, f: &nsh_core::element::FunctionSpec) -> (String, String, String) {
+    use nsh_core::element::FunctionKind;
+    if !f.overloads.is_empty() {
+        let call = if f.promises() {
+            format!("rustAsync<any>({module:?}, {:?}, args)", f.name)
+        } else {
+            format!("rustSync<any>({module:?}, {:?}, args)", f.name)
+        };
+        return ("...args: any[]".to_owned(), "any".to_owned(), call);
+    }
+    let params = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ts, optional))| format!("p{i}{}: {ts}", if *optional { "?" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = (0..f.params.len())
+        .map(|i| format!("p{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let value = f.returns.clone().unwrap_or_else(|| "void".to_owned());
+    let name = f.name;
+    if f.promises() {
+        let call = format!("rustAsync<{value}>({module:?}, {name:?}, [{args}])");
+        return (params, format!("Promise<{value}>"), call);
+    }
+    let call = match (f.kind, &f.returns) {
+        (FunctionKind::Sync, Some(_)) => {
+            format!("rustSync<{value}>({module:?}, {name:?}, [{args}])")
+        }
+        _ => format!("rustOp({module:?}, {name:?}, [{args}])"),
+    };
+    (params, value, call)
+}
+
+/// The type `dts` declares `export declare const name` of, comments left
+/// out (it may span lines: `((props: P) => JSX.Element) & { ... }`).
+fn declared_type(dts: &str, name: &str) -> Option<String> {
+    let head = format!("export declare const {name}: ");
+    let mut lines = dts.lines();
+    let first = lines.find_map(|l| l.strip_prefix(head.as_str()))?;
+    let mut text = String::new();
+    let mut depth = 0i32;
+    for line in std::iter::once(first).chain(lines) {
+        // (Doc comments may hold braces: `{ action, value }`.)
+        let code = match (line.find("/*"), line.rfind("*/")) {
+            (Some(a), Some(b)) if b > a => format!("{}{}", &line[..a], &line[b + 2..]),
+            _ => line.to_owned(),
+        };
+        let code = code.trim();
+        if code.is_empty() {
+            continue;
+        }
+        depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+        text.push_str(code);
+        text.push(' ');
+        if depth <= 0 && code.ends_with(';') {
+            break;
+        }
+    }
+    Some(text.trim().trim_end_matches(';').to_owned())
 }

@@ -81,7 +81,9 @@ impl Script {
         self.app.borrow_mut().dispatch_event(id, kind, payload);
     }
 
-    pub(crate) fn deliver(&self, _: nsh_core::element::JsEvent) {}
+    pub(crate) fn deliver(&self, event: nsh_core::element::JsEvent) {
+        self.app.borrow_mut().deliver(event);
+    }
 
     pub(crate) fn bind_list(&self, _: NodeId, _: &[(u32, u32)]) {}
 

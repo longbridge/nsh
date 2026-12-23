@@ -18,6 +18,8 @@ use nsh_core::{
 /// JSON values by slot.
 pub(crate) struct JsonHost {
     slots: RefCell<Vec<JsonValue>>,
+    /// A call's: the root is the array of its arguments.
+    call: bool,
 }
 
 impl JsonHost {
@@ -25,6 +27,15 @@ impl JsonHost {
     pub(crate) fn new(root: JsonValue) -> Self {
         Self {
             slots: RefCell::new(vec![root]),
+            call: false,
+        }
+    }
+
+    /// A host for a call with arguments `args` (an array; [`JsHost::arg`]).
+    pub(crate) fn for_call(args: JsonValue) -> Self {
+        Self {
+            slots: RefCell::new(vec![args]),
+            call: true,
         }
     }
 
@@ -257,8 +268,15 @@ impl JsHost for JsonHost {
         ))
     }
 
-    fn arg(&self, _i: usize) -> JsRaw {
-        self.undefined()
+    fn arg(&self, i: usize) -> JsRaw {
+        let v = self
+            .call
+            .then(|| self.with(self.root(), |a| a.get(i).cloned()))
+            .flatten();
+        match v {
+            Some(v) => self.push(v),
+            None => self.undefined(),
+        }
     }
 
     fn this(&self) -> JsRaw {

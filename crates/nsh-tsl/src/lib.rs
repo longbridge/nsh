@@ -61,6 +61,41 @@ struct Shared {
     /// Told of the embedding app's events and answers: `(kind, key,
     /// JSON)`, see [`App::host_event`].
     host_listener: Option<Root<HostListener>>,
+    /// The UI sets' module functions, by module and name.
+    functions: HashMap<(String, String), nsh_core::element::FunctionCall>,
+    /// Told of the answers of module functions' calls: `(call, ok, JSON)`.
+    reply_listener: Option<Root<ReplyListener>>,
+    /// The last call number given (0: none waits).
+    last_call: u32,
+}
+
+/// The function the runtime gives the answers of module functions' calls
+/// to: the call's number, whether it succeeded, and the value (or the
+/// error, [`thrown_json`]) as JSON.
+type ReplyListener = TsFunc<(f64, bool, String), ()>;
+
+/// A module function's error as JSON for the runtime: `{ class, message,
+/// fields }`.
+fn thrown_json(thrown: &nsh_core::element::Thrown) -> String {
+    use nsh_core::element::Thrown;
+    let (class, message, fields) = match thrown {
+        Thrown::Type(m) => ("TypeError", m.clone(), serde_json::Map::new()),
+        Thrown::Range(m) => ("RangeError", m.clone(), serde_json::Map::new()),
+        Thrown::Error(m) => ("Error", m.clone(), serde_json::Map::new()),
+        Thrown::Fields(f) => (
+            match f.class {
+                nsh_core::element::ErrorClass::Type => "TypeError",
+                nsh_core::element::ErrorClass::Range => "RangeError",
+                _ => "Error",
+            },
+            f.message.clone(),
+            f.fields
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        ),
+    };
+    serde_json::json!({ "class": class, "message": message, "fields": fields }).to_string()
 }
 
 /// The function the runtime gives the embedding app's events (`"event"`,
@@ -150,10 +185,19 @@ impl App {
         env: &Environment,
         host: Option<Rc<dyn nsh_core::host_channel::HostBridge>>,
     ) -> Result<App, Error> {
+        let mut functions = HashMap::new();
+        for set in ui_sets.iter().flat_map(nsh_core::element::Registry::sets) {
+            for m in set.module_specs() {
+                for f in &m.functions {
+                    functions.insert((m.name.to_owned(), f.name.to_owned()), f.call);
+                }
+            }
+        }
         let shared = Rc::new(RefCell::new(Shared {
             specs: ui_sets::Specs::new(ui_sets),
             env: *env,
             host,
+            functions,
             ..Shared::default()
         }));
         let mut vm = Vm::new();
@@ -264,6 +308,40 @@ impl App {
         };
         let result = listener.call(&mut self.vm, ());
         self.shared.borrow_mut().env_listener = Some(listener);
+        if let Err(e) = result {
+            log::error!(target: "js", "uncaught: {e}");
+        }
+        if let Err(e) = self.vm.run_microtasks() {
+            log::error!(target: "js", "uncaught: {e}");
+        }
+    }
+
+    /// What the core tells JS: for now the answers of module functions'
+    /// calls (their promises settle).
+    pub fn deliver(&mut self, event: nsh_core::element::JsEvent) {
+        let nsh_core::element::JsEvent::Reply { call, result } = event else {
+            return;
+        };
+        let (ok, json) = match result {
+            Ok(value) => {
+                let host = json_host::JsonHost::new(nsh_core::JsonValue::Null);
+                match value.to_js_value(&host) {
+                    Ok(v) => {
+                        let raw = v.into_raw();
+                        let json = nsh_core::element::JsHost::to_json(&host, raw)
+                            .unwrap_or(nsh_core::JsonValue::Null);
+                        (true, json.to_string())
+                    }
+                    Err(e) => (false, thrown_json(&nsh_core::element::Thrown::Type(e.0))),
+                }
+            }
+            Err(thrown) => (false, thrown_json(&thrown)),
+        };
+        let Some(listener) = self.shared.borrow_mut().reply_listener.take() else {
+            return;
+        };
+        let result = listener.call(&mut self.vm, (f64::from(call), ok, json));
+        self.shared.borrow_mut().reply_listener = Some(listener);
         if let Err(e) = result {
             log::error!(target: "js", "uncaught: {e}");
         }
@@ -441,6 +519,67 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         "setEnvironmentListener",
         move |cx: &mut ts_lite::HostCx, f: TsFunc<(), ()>| {
             s.borrow_mut().env_listener = Some(Root::new(cx, &f));
+        },
+    );
+    // A UI set's module function `name` of `module` with arguments `args`
+    // (a JSON array): `{ ok }` (its value) or `{ error }` (thrown_json) for
+    // one run in the call, `{ call }` for one the core runs (its answer
+    // comes to the reply listener by that number, 0 when none waits).
+    let s = shared.clone();
+    let module = module.func(
+        "moduleCall",
+        move |module: String, name: String, args: String, wait: bool| -> String {
+            use nsh_core::element::{FunctionCall, RustCall, RustOp};
+            let Some(call) = s
+                .borrow()
+                .functions
+                .get(&(module.clone(), name.clone()))
+                .copied()
+            else {
+                let thrown = nsh_core::element::Thrown::Type(format!(
+                    "{module}.{name} is not a function of the UI sets"
+                ));
+                return format!("{{\"error\":{}}}", thrown_json(&thrown));
+            };
+            let args = serde_json::from_str(&args).unwrap_or(nsh_core::JsonValue::Null);
+            let host = json_host::JsonHost::for_call(args);
+            let run = match call {
+                FunctionCall::Sync(f) => {
+                    return match f(&host) {
+                        Ok(raw) => {
+                            let v = nsh_core::element::JsHost::to_json(&host, raw)
+                                .unwrap_or(nsh_core::JsonValue::Null);
+                            serde_json::json!({ "ok": v }).to_string()
+                        }
+                        Err(thrown) => format!("{{\"error\":{}}}", thrown_json(&thrown)),
+                    };
+                }
+                FunctionCall::Op(make) => make(&host).map(RustCall::Op),
+                FunctionCall::Async(start) | FunctionCall::Start(start) => {
+                    start(&host).map(RustCall::Task)
+                }
+            };
+            match run {
+                Ok(run) => {
+                    let mut s = s.borrow_mut();
+                    let call = if wait {
+                        s.last_call = s.last_call.wrapping_add(1).max(1);
+                        s.last_call
+                    } else {
+                        0
+                    };
+                    s.ops.push(Op::Rust(RustOp { call, run }));
+                    format!("{{\"call\":{call}}}")
+                }
+                Err(thrown) => format!("{{\"error\":{}}}", thrown_json(&thrown)),
+            }
+        },
+    );
+    let s = shared.clone();
+    let module = module.func(
+        "setReplyListener",
+        move |cx: &mut ts_lite::HostCx, f: ReplyListener| {
+            s.borrow_mut().reply_listener = Some(Root::new(cx, &f));
         },
     );
     let s = shared.clone();

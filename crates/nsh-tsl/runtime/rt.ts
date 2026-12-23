@@ -24,7 +24,7 @@ import {
   write,
   Owner,
 } from "nsh-reactive";
-import type { Bounds, InputRef, JSX, ListRef, Point, RevealOptions, ScrollRef } from "nsh:types";
+import type { Bounds, InputRef, JSX, ListRef, NativeComponentRef, Point, RevealOptions, ScrollRef } from "nsh:types";
 // The declarations' types (that module imports `nsh:impl`, which imports this
 // one: types only).
 import type { ListProps, ListSlot } from "nsh:decl.d.ts";
@@ -40,7 +40,7 @@ function notYet(name: string): void {
 /** A host element (or text) the core knows by its id: what `ref` gets
  * (`ViewRef` and the refs of the elements; their methods are not
  * implemented yet). */
-export class ViewNode implements InputRef, ScrollRef, ListRef {
+export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRef {
   id: number;
   tag: string;
   constructor(id: number, tag: string) {
@@ -49,6 +49,9 @@ export class ViewNode implements InputRef, ScrollRef, ListRef {
   }
   focus(): void {
     notYet("focus()");
+  }
+  command(name: string, args?: unknown): void {
+    notYet("command()");
   }
   blur(): void {
     notYet("blur()");
