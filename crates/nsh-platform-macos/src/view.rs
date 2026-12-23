@@ -2369,6 +2369,7 @@ define_class!(
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn view_did_change_effective_appearance(&self) {
+            crate::decor::apply_drop_shadow(&NshView(self.retain()));
             if let Some(surface) = self.surface() {
                 crate::system::appearance_changed(&surface);
             }
