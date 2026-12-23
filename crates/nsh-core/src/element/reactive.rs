@@ -1210,8 +1210,10 @@ fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<
 /// Runs `f` before the current owner runs again or is disposed (TS:
 /// `cleanup(fn)`). It still reads and writes the signals and [`Stored`]
 /// values the owner made, which go after it, and reads its memos' last
-/// values. With no owner it never runs; under an owner disposed
-/// while it ran ([`Owner::scope`]) it runs at once.
+/// values. Nothing follows such a write any more: no memo of the owner (so
+/// not the value of its [`linked_signal`]) and nothing outside it. With no
+/// owner it never runs; under an owner disposed while it ran
+/// ([`Owner::scope`]) it runs at once.
 pub fn cleanup(f: impl FnOnce() + 'static) {
     cleanup_boxed(Box::new(f));
 }

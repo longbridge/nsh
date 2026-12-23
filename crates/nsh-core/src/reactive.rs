@@ -346,6 +346,9 @@ pub struct Graph<H: Host> {
     /// Emptied `updates`/`effects` queues kept for the next round, so a
     /// round allocates no queue of its own ([`Graph::queue`]).
     spare: Vec<Vec<u32>>,
+    /// The values kept for the cleanups running now, the innermost owner's
+    /// last ([`clean_node`]): one stack, so an owner allocates no list.
+    kept: Vec<SlotRef>,
     exec: u64,
     runs: u64,
     /// Monotonic per-run counter used to ignore superseded failure rollbacks.
@@ -399,6 +402,7 @@ impl<H: Host> Graph<H> {
             effect_sites: Default::default(),
             flushable: false,
             spare: Vec::new(),
+            kept: Vec::new(),
             exec: 0,
             runs: 0,
             run_seq: 0,
@@ -1649,7 +1653,7 @@ fn clean_node<H: Host>(h: H, id: u32) {
     // What runs here may let the node go (a cleanup disposing its owner),
     // and its slot may hold another node by the next step: that node's
     // children and cleanups are not this one's.
-    let mut values = Vec::new();
+    let kept = g(h).kept.len();
     while let Some(c) = {
         let graph = g(h);
         if !graph.has_slot(slot) {
@@ -1666,15 +1670,20 @@ fn clean_node<H: Host>(h: H, id: u32) {
         }
     } {
         if cleans {
-            let n = &mut g(h).nodes[c.id as usize];
+            let graph = g(h);
+            let n = &mut graph.nodes[c.id as usize];
             match n.kind {
+                // Unlinked now, as a disposed memo is: what reads it outside
+                // would run after the round, when the signal is gone.
                 Kind::Signal => {
-                    values.push(c);
+                    graph.unlink_observers(c.id);
+                    graph.kept.push(c);
                     continue;
                 }
-                Kind::Memo if !n.handle => {
+                // One whose last run failed may hold no value to keep.
+                Kind::Memo if !n.handle && !n.failed => {
                     n.handle = true;
-                    values.push(c);
+                    graph.kept.push(c);
                 }
                 _ => {}
             }
@@ -1690,15 +1699,19 @@ fn clean_node<H: Host>(h: H, id: u32) {
     } {
         h.run_cleanup(f);
     }
-    for value in values {
-        let graph = g(h);
-        if graph.is_live_slot(value) {
-            dispose(h, value.id);
-        } else if graph.has_slot(value)
-            && let Some(held) = graph.drop_handle(value.id)
-        {
-            held.free(h);
+    if cleans {
+        for at in kept..g(h).kept.len() {
+            let graph = g(h);
+            let value = graph.kept[at];
+            if graph.is_live_slot(value) {
+                dispose(h, value.id);
+            } else if graph.has_slot(value)
+                && let Some(held) = graph.drop_handle(value.id)
+            {
+                held.free(h);
+            }
         }
+        g(h).kept.truncate(kept);
     }
     let graph = g(h);
     if graph.has_slot(slot) {

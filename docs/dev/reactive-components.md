@@ -111,7 +111,9 @@ untracked(|| count.get());
 - Owners are Solid's: a component's body, an effect, a branch of `when`, a row of `each` and a list cell each own what
   they create, and dispose it (signals, effects, timers, tasks, subscriptions) when they go. What it made is disposed
   first, the last made first, then its cleanups run, then its values (signals, `stored`, the last values of its memos)
-  are freed: a cleanup still reads and writes them (`clean_node`).
+  are freed: a cleanup still reads and writes them (`clean_node`). A write to one of them there wakes
+  nothing: the memos no longer run (its own `linked_signal` set in a cleanup still reads as before) and readers
+  outside are already unlinked.
 
 ### Components
 

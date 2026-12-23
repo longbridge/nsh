@@ -1221,7 +1221,8 @@ fn a_cleanup_reads_and_writes_what_its_owner_made() {
     let _entered = runtime.enter();
     let log = Rc::new(RefCell::new(Vec::new()));
     let again = signal(0);
-    // Outlives the owner and reads its signal: a cleanup's write reaches it.
+    // Outlives the owner and reads its signal: a cleanup's write does not
+    // wake it, as the signal goes right after.
     let shown: Rc<Cell<Option<Signal<i32>>>> = Rc::default();
     let (outer, handles) = create_root(|| {
         let (seen, shown) = (log.clone(), shown.clone());
@@ -1271,7 +1272,7 @@ fn a_cleanup_reads_and_writes_what_its_owner_made() {
         taken(),
         ["last 5", "first 5", "own (5, 10, [5])", "written (-1, 2)"]
     );
-    assert_eq!(*watched.borrow(), [5, -1]);
+    assert_eq!(*watched.borrow(), [5]);
     // Once the cleanups ran they are gone, their slots with them.
     for (count, twice, kept) in handles.borrow().iter() {
         assert_eq!((count.try_get(), twice.try_get()), (None, None));
@@ -1280,4 +1281,71 @@ fn a_cleanup_reads_and_writes_what_its_owner_made() {
     watcher.dispose();
     let (used, _) = graph().slots();
     assert_eq!(used, 1, "only `again` is left");
+}
+
+#[test]
+fn a_cleanup_that_disposes_its_owner_leaves_no_value_behind() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let again = signal(0);
+    let root: Rc<Cell<Option<Owner>>> = Rc::default();
+    let read = Rc::new(Cell::new(None));
+    let (outer, ()) = create_root(|| {
+        let (root, read) = (root.clone(), read.clone());
+        effect(move || {
+            let count = signal(again.get());
+            let twice = computed(move || count.get() + 1);
+            let (root, read) = (root.clone(), read.clone());
+            cleanup(move || {
+                if let Some(root) = root.take() {
+                    root.dispose();
+                    read.set(twice.try_get());
+                }
+            });
+        });
+    });
+    root.set(Some(outer));
+    again.set(5);
+    assert_eq!(read.get(), Some(1));
+    let (used, _) = graph().slots();
+    assert_eq!(used, 1, "only `again` is left");
+}
+
+/// In a round, as every event handler is, what a write wakes runs once the
+/// owner's values are gone: a cleanup's write to one wakes nothing outside,
+/// which would read it then and panic.
+#[test]
+fn a_cleanup_writing_its_owners_signal_wakes_no_reader_outside() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let made: Rc<Cell<Option<Signal<i32>>>> = Rc::default();
+    let set = made.clone();
+    let (owner, ()) = create_root(|| {
+        let count = signal(1);
+        set.set(Some(count));
+        cleanup(move || assert!(count.try_set(-1)));
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let (count, log) = (made.get().unwrap(), seen.clone());
+    let (reader, ()) = create_root(|| effect(move || log.borrow_mut().push(count.get())));
+    batch(|| owner.dispose());
+    assert_eq!(*seen.borrow(), [1]);
+    assert!(graph().data.failures.is_empty(), "the reader panicked");
+    reader.dispose();
+}
+
+/// A memo that never had a value reads as gone in a cleanup, not as a
+/// panic that ends the cleanup.
+#[test]
+fn a_cleanup_finds_a_failed_memo_gone() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let read = Rc::new(Cell::new(None));
+    let set = read.clone();
+    let (owner, ()) = create_root(|| {
+        let failed: Memo<i32> = computed(|| panic!("no value"));
+        cleanup(move || set.set(Some(failed.try_get())));
+    });
+    owner.dispose();
+    assert_eq!(read.get(), Some(None));
 }
