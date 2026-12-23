@@ -295,7 +295,10 @@ the components it registers by name (`ComponentElement::by_name`, told apart per
 they reach, so making one component by name does not keep every part. The `nsh_feature_shader` gate (naga's GLSL ES
 back end) goes the same way when no code reachable from the other exports (and the part gates that stay) makes a shader view
 or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the function every `shader()`-like
-constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runtime with every
+constructor and `transition_shader` calls, kept by a test in `nsh-core`). A TSX app's runtime has it where the app's
+JS shows a shader, and also where the Rust code of the app's own UI sets does (`web::place_shader_gate`): in the main module
+when code linked there does, otherwise as a side module loaded before the parts that do, and not at all when nothing
+does. A runtime with every
 component (the website's, the development host's) serves every app.
 
 The WOFF/WOFF2 decoder is a gate like the others: linked when the app's own fonts need it at start, otherwise loaded

@@ -2564,7 +2564,8 @@ stopped, one turn applied them all, and the buffers along the commit path kept t
 
 The loop now takes queued messages for a frame at most (`COALESCE_LONGEST`, `nsh_core::time::FRAME`) before it turns.
 A quiet moment still collects only with nothing queued, but once the longest wait since the last collection is over
-(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames come one after another) the engine collects whatever the
+(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames, scrolls or drags come one after another:
+`Message::paces_frames`) the engine collects whatever the
 queue holds (`collection_overdue`). Messages that arrive together still share a turn; nothing changes unless taking
 them lasts longer than a frame, or the queue stays full past the longest wait.
 

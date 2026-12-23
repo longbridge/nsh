@@ -1029,7 +1029,7 @@ final class Mounter {
 
                     @Override
                     public void progress(long loaded, long total) {
-                        if (wants(id, Native.PROGRESS)) {
+                        if (!self[0].sharpening && wants(id, Native.PROGRESS)) {
                             eventMap(id, Native.PROGRESS, new String[] {"loaded", "total"},
                                     new Object[] {(double) loaded, (double) total});
                         }
@@ -1643,7 +1643,13 @@ final class Mounter {
             Box.place(v);
         }
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
-        if (v instanceof ImageBox) loadImage((ImageBox) v);
+        if (v instanceof ImageBox) {
+            ImageBox image = (ImageBox) v;
+            image.laidWidth = to[2] - to[0];
+            image.laidHeight = to[3] - to[1];
+            loadImage(image);
+            sharpenImage(image);
+        }
     }
 
     private Decor decor(View v) {
@@ -3326,8 +3332,9 @@ final class Mounter {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
-        // A covering image decodes for its view's shape (`CoverDecode.side`), the other modes do not.
-        boolean sameDecode = (mode == 0) == (image.resizeMode == 0);
+        // A covering image decodes for its view's shape (`CoverDecode.side`), a centered one at its own size
+        // (`Images.NATURAL`), the other modes for the view's longer side.
+        boolean sameDecode = (mode == 0) == (image.resizeMode == 0) && (mode == 3) == (image.resizeMode == 3);
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
         boolean same = sameDecode
@@ -3392,6 +3399,8 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image, int maxPx) {
+        // `center` shows the image at its own size: decoded for the view's, it would shrink with the view.
+        if (image.resizeMode == 3) maxPx = Images.NATURAL;
         // A covering image fills its box, so it decodes for the box's shape, not just its longer side.
         Box.Frame f = Box.frame(image);
         boolean cover = image.resizeMode == 0 && maxPx > 0;
@@ -3431,6 +3440,43 @@ final class Mounter {
         }
     }
 
+    /**
+     * Decodes the image shown again once its view is laid out larger than it was decoded for (a thumbnail that
+     * opens, a Markdown image whose box grows once its size is known), as iOS does. The one shown stays until
+     * then, and the app hears of nothing: its image loaded already. A view that shrinks keeps the larger one.
+     */
+    private void sharpenImage(ImageBox image) {
+        Images.Image shown = image.shown();
+        if (shown == null || !image.imageShown || image.requestedPx != 0 || image.pixelSource) return;
+        // `center` shows the decoded pixels as they are, so its size would change.
+        if (image.resizeMode == 3) return;
+        int maxPx = Math.max(image.laidWidth, image.laidHeight);
+        boolean cover = image.resizeMode == 0;
+        int coverWidth = cover ? image.laidWidth : 0, coverHeight = cover ? image.laidHeight : 0;
+        int side = shown.vector ? maxPx : CoverDecode.side(maxPx, coverWidth, coverHeight, shown.width, shown.height);
+        if (side <= image.sharpenedSide || !shown.coarserThan(side)) return;
+        image.sharpenedSide = side;
+        image.sharpening = true;
+        image.requestedPx = maxPx;
+        image.coverWidth = coverWidth;
+        image.coverHeight = coverHeight;
+        Images.Image cached =
+                images.request(image.uri, maxPx, coverWidth, coverHeight, image.blurPx, false, image.callback);
+        if (cached == null) return;
+        image.requestedPx = 0;
+        image.sharpening = false;
+        sharpened(image, cached);
+    }
+
+    /**
+     * The shown image decoded again. One still smaller than asked for is all the decoder's budgets allow (a long
+     * SVG): it is not asked for again, and the very one shown is left alone, with its fade.
+     */
+    private static void sharpened(ImageBox image, Images.Image result) {
+        if (result != image.shown()) image.setImage(result, 0);
+        if (result.coarserThan(image.sharpenedSide)) image.sharpenedSide = Integer.MAX_VALUE;
+    }
+
     private void cancelImage(ImageBox image) {
         if (image.uri != null && image.requestedPx != 0) {
             images.cancel(image.uri, image.requestedPx, image.coverWidth, image.coverHeight, image.blurPx,
@@ -3441,17 +3487,23 @@ final class Mounter {
                     image.placeholderCoverHeight, 0, image.pixelPlaceholder, image.placeholderCallback);
         }
         image.requestedPx = 0;
+        image.sharpening = false;
+        image.sharpenedSide = 0;
         image.placeholderPx = 0;
         image.imageSettled = false;
         image.placeholderSettled = false;
     }
 
     private void imageDone(ImageBox image, Images.Image result, String error) {
+        boolean sharpened = image.sharpening;
         image.requestedPx = 0;
+        image.sharpening = false;
         image.imageSettled = true;
         int id = image.id;
         if (views.get(id) != image) return;
-        if (result != null) {
+        if (sharpened) {
+            if (result != null) sharpened(image, result);
+        } else if (result != null) {
             // React Native fades in images on Android (300 ms by default); the next frame of a pixel buffer stream,
             // which keeps the one shown until it arrives (`image`), replaces it without one.
             int fadeMs = image.imageShown ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs;
@@ -3464,6 +3516,8 @@ final class Mounter {
             if (wants(id, Native.ERROR)) event(id, Native.ERROR, error, 0, 0, 0);
             if (wants(id, Native.LOAD_END)) event(id, Native.LOAD_END);
         }
+        // It may have been laid out larger while it loaded.
+        sharpenImage(image);
     }
 
     private void placeholderDone(ImageBox image, Images.Image result) {
