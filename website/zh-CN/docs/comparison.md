@@ -255,7 +255,7 @@ Flutter 已有表格和输入控件。迁移代码审阅页时，值得比较的
 GPUI 证明了 Rust 和 GPU 能构建 Zed 这样复杂的专业桌面应用，在高性能自绘、复杂编辑器界面和 GPU 控制上都有重要价值。但真正的高性能不只是高帧率，还包括静止时的低开销、低功耗和更长的电池续航。
 
 
-**GPUI 为 Zed 桌面编辑器提供 GPU 渲染。** [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 是 Zed 编辑器的 Rust UI 框架；[GPUI Fast](https://github.com/longbridge/gpui-fast) 是 Longbridge 的分支，加入了保留式渲染、滚动图层和原生窗口合成，NSH 出自同一个团队。
+**GPUI 为 Zed 桌面编辑器提供 GPU 渲染。** [GPUI](https://github.com/zed-industries/gpui) 是 Zed 编辑器的 Rust UI 框架；[GPUI Fast](https://github.com/longbridge/gpui-fast) 是 Longbridge 的分支，加入了保留式渲染、滚动图层和原生窗口合成，NSH 出自同一个团队。
 
 对通用应用来说，代价在这里：
 
