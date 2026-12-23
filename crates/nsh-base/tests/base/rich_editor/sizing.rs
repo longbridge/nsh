@@ -1025,6 +1025,17 @@ fn reverse_cell_selection_scrolls_to_head_cell() {
 /// yank the scroll view back to the old caret.
 #[test]
 fn unresolvable_scroll_target_clears_pending_before_manual_scroll_and_resize() {
+    unresolvable_scroll_target_clears_pending(true);
+}
+
+/// The same with the block out of view: its text never gets a layout, so the
+/// request has to end without one.
+#[test]
+fn a_scroll_to_text_that_never_gets_a_layout_does_not_come_back() {
+    unresolvable_scroll_target_clears_pending(false);
+}
+
+fn unresolvable_scroll_target_clears_pending(target_in_view: bool) {
     use nsh_base::rich_editor::state::{Decoration, Selection};
 
     struct ConditionalSlot;
@@ -1090,8 +1101,10 @@ fn unresolvable_scroll_target_clears_pending_before_manual_scroll_and_resize() {
 
     // 1. Scroll down first, then request scroll_into_view on a selection inside
     // the collapsed block whose `scroll_target_rect` is `None`.
-    app.scroll("id:resizable", px(1000.0)).unwrap();
-    app.wait(Duration::from_millis(40)).unwrap();
+    if target_in_view {
+        app.scroll("id:resizable", px(1000.0)).unwrap();
+        app.wait(Duration::from_millis(40)).unwrap();
+    }
     let last_pos = {
         let st = ed.state();
         let doc_node = st.doc();
