@@ -34,8 +34,8 @@ pub fn Shell() -> impl IntoElement {
 }
 
 /// A fill whose red follows an animated uniform, and whose first frame
-/// shows as text.
-fn fill(id: &'static str, blue: f32) -> impl IntoElement {
+/// shows as text. `green` is WGSL for 1.0.
+fn fill(id: &'static str, green: &str, blue: f32) -> impl IntoElement {
     let ready = signal(false);
     let amount = animated_value(0.0);
     Animation::timing(&amount, 1.0, Timing::new(1000.0, Easing::Linear))
@@ -43,7 +43,7 @@ fn fill(id: &'static str, blue: f32) -> impl IntoElement {
         .start();
     let source = format!(
         "struct Uniforms {{ amount: f32 }}
-fn shade(uv: vec2f) -> vec4f {{ return vec4f(uniforms.amount, step(0.0, nsh.size.x), {blue:.1}, 1.0); }}"
+fn shade(uv: vec2f) -> vec4f {{ return vec4f(uniforms.amount, {green}, {blue:.1}, 1.0); }}"
     );
     view()
         .test_id(id)
@@ -58,14 +58,15 @@ fn shade(uv: vec2f) -> vec4f {{ return vec4f(uniforms.amount, step(0.0, nsh.size
         .child(text(move || if ready.get() { "drawn" } else { "waiting" }))
 }
 
-/// Made only by name: no TSX imports it.
+/// Made only by name: no TSX imports it. Its shader does not read `nsh`, and
+/// is the first on its page: no other shader's built-ins are bound.
 #[component]
 pub fn Named() -> impl IntoElement {
-    fill("named", 0.0)
+    fill("named", "1.0", 0.0)
 }
 
-/// Imported by the chunk `Later.tsx` only.
+/// Imported by the chunk `Later.tsx` only. Its shader reads `nsh`.
 #[component]
 pub fn Later() -> impl IntoElement {
-    fill("later", 1.0)
+    fill("later", "step(0.0, nsh.size.x)", 1.0)
 }
