@@ -1567,15 +1567,18 @@ impl Piece {
     fn draws_as(&self, other: &Piece) -> bool {
         match (self, other) {
             (
-                Piece::View { view, key, .. },
+                Piece::View {
+                    view, key, class, ..
+                },
                 Piece::View {
                     view: other_view,
                     key: other_key,
+                    class: other_class,
                     ..
                 },
             ) => match (key, other_key) {
                 (Some(a), Some(b)) => a == b,
-                (None, None) => view == other_view,
+                (None, None) => view == other_view && class == other_class,
                 _ => false,
             },
             _ => self == other,

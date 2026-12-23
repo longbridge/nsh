@@ -211,13 +211,13 @@ impl Drop for JsNodeView {
     fn drop(&mut self) {
         // Elsewhere (a session dropped on another thread) the entry stays:
         // the function cannot be released there anyway.
-        let _ = ENTRIES.try_with(|entries| {
-            if let Ok(mut entries) = entries.try_borrow_mut()
-                && let Some(slot) = entries.get_mut(self.index)
-            {
-                *slot = None;
-            }
+        let gone = ENTRIES.try_with(|entries| {
+            let mut entries = entries.try_borrow_mut().ok()?;
+            entries.get_mut(self.index)?.take()
         });
+        // Released after the table: it may hold the last of a transaction
+        // whose decorations have views of their own.
+        drop(gone);
     }
 }
 

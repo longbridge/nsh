@@ -28,7 +28,6 @@ use nsh_core::{
     prelude::*,
 };
 use regex::Regex;
-use rustc_hash::FxHashMap;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -47,8 +46,8 @@ use crate::rich_editor::{
     },
     model::{Attrs, Schema},
     state::{
-        Decoration, DecorationKind, DecorationSet, EditorState, KeyEvent, Plugin, PluginKey,
-        PluginSpec, PluginState, Selection, Transaction, TransactionOrigin,
+        Decoration, DecorationSet, EditorState, KeyEvent, Plugin, PluginKey, PluginSpec,
+        PluginState, Selection, Transaction, TransactionOrigin,
     },
 };
 
@@ -736,7 +735,8 @@ pub(crate) enum RichDecorationKind {
 }
 
 impl RichDecoration {
-    pub(crate) fn to_kernel(&self) -> Result<Decoration, String> {
+    /// The kernel's decoration, for an editor of `parts`.
+    fn to_kernel(&self, parts: impl FnOnce() -> SessionParts) -> Result<Decoration, String> {
         let attrs = attrs_of(&self.attrs)?.unwrap_or_default();
         let to = self.to.unwrap_or(self.from);
         let decoration = match self.kind {
@@ -744,11 +744,15 @@ impl RichDecoration {
                 self.inclusive_start.unwrap_or(false),
                 self.inclusive_end.unwrap_or(false),
             ),
-            // Checked here; `decorations_json` gives the component.
-            RichDecorationKind::View if self.view.is_none() => {
-                return Err("a `view` decoration needs a `view`".into());
+            RichDecorationKind::View => {
+                let Some(func) = &self.view else {
+                    return Err("a `view` decoration needs a `view`".into());
+                };
+                let js = JsNodeView::new(NodeViewFn(func.0.clone()), Value::Null, parts());
+                Decoration::view(self.from, self.side.unwrap_or(0), move |cx| {
+                    js.decoration(cx)
+                })
             }
-            RichDecorationKind::View => Decoration::view(self.from, 0, |_| view().into_element()),
             RichDecorationKind::Node => Decoration::node(self.from, to, attrs),
         };
         Ok(match attrs_of(&self.spec)? {
@@ -790,6 +794,10 @@ impl PluginSpec for JsPlugin {
         _old: &EditorState,
         new: &EditorState,
     ) -> PluginState {
+        if let Some(decorations) = tr.get_meta_any::<Vec<Decoration>>(self.key.name()) {
+            return Arc::new(DecorationSet::create(new.doc(), decorations.to_vec()));
+        }
+        // A transaction the app made or changed as JSON.
         if let Some(Value::Array(items)) = tr
             .get_plugin_meta(&self.key)
             .and_then(|meta| meta.get("decorations"))
@@ -873,38 +881,6 @@ impl PluginSpec for JsPlugin {
     }
 }
 
-nsh_core::pooled_thread_local! {
-    /// The components of the `setDecorations` call running, by the number
-    /// its transaction's JSON holds for each.
-    static VIEWS: RefCell<FxHashMap<u64, Decoration>> = RefCell::default();
-}
-
-/// The components a `setDecorations` call hands to its transaction, for as
-/// long as the call runs.
-#[derive(Default)]
-pub(crate) struct DecorationViews(Vec<u64>);
-
-impl DecorationViews {
-    fn add(&mut self, func: &DecorationViewFn, parts: SessionParts) -> u64 {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let js = JsNodeView::new(NodeViewFn(func.0.clone()), Value::Null, parts);
-        let decoration = Decoration::view(0, 0, move |cx| js.decoration(cx));
-        VIEWS.with(|views| views.borrow_mut().insert(id, decoration));
-        self.0.push(id);
-        id
-    }
-}
-
-impl Drop for DecorationViews {
-    fn drop(&mut self) {
-        for id in &self.0 {
-            let gone = VIEWS.with(|views| views.borrow_mut().remove(id));
-            drop(gone);
-        }
-    }
-}
-
 fn decoration_from_json(item: &Value) -> Option<Decoration> {
     let from = item.get("from")?.as_u64()? as usize;
     let to = item
@@ -918,16 +894,8 @@ fn decoration_from_json(item: &Value) -> Option<Decoration> {
             .unwrap_or_default()
     };
     let decoration = match item.get("kind").and_then(Value::as_str).unwrap_or("inline") {
-        "view" => {
-            let id = item.get("view")?.as_u64()?;
-            let side = item.get("side").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let mut made = VIEWS.with(|views| views.borrow().get(&id).cloned())?;
-            (made.from, made.to) = (from, from);
-            if let DecorationKind::View { side: at, .. } = &mut made.kind {
-                *at = side;
-            }
-            made
-        }
+        // JSON holds no component.
+        "view" => return None,
         "node" => Decoration::node(from, to, attrs("attrs")),
         _ => Decoration::inline(from, to, attrs("attrs")).inclusive(
             item.get("inclusiveStart")
@@ -946,18 +914,21 @@ fn decoration_from_json(item: &Value) -> Option<Decoration> {
     })
 }
 
-/// The JSON a transaction carries for a plugin's new decorations, and the
-/// components it names, to keep until the transaction was applied.
-pub(crate) fn decorations_json(
+/// Puts a plugin's new decorations in `tr`: as they are for the plugin, and
+/// as JSON for the app's hooks, which holds all but a view's component.
+pub(crate) fn set_decorations_meta(
+    tr: &mut Transaction,
+    key: &PluginKey,
     decorations: &[RichDecoration],
     parts: impl Fn() -> SessionParts,
-) -> Result<(Value, DecorationViews), String> {
-    let mut views = DecorationViews::default();
-    let items = decorations
+) -> Result<(), String> {
+    let kernel = decorations
+        .iter()
+        .map(|d| d.to_kernel(&parts))
+        .collect::<Result<Vec<_>, String>>()?;
+    let items: Vec<Value> = decorations
         .iter()
         .map(|d| {
-            // Checked here, so a bad one throws in the app's call.
-            d.to_kernel()?;
             let mut item = Map::new();
             item.insert("from".into(), json!(d.from));
             item.insert("to".into(), json!(d.to.unwrap_or(d.from)));
@@ -974,9 +945,6 @@ pub(crate) fn decorations_json(
                     item.insert(key.into(), value.0.clone());
                 }
             }
-            if let Some(view) = &d.view {
-                item.insert("view".into(), json!(views.add(view, parts())));
-            }
             if let Some(side) = d.side {
                 item.insert("side".into(), json!(side));
             }
@@ -986,10 +954,12 @@ pub(crate) fn decorations_json(
             if let Some(end) = d.inclusive_end {
                 item.insert("inclusiveEnd".into(), json!(end));
             }
-            Ok(Value::Object(item))
+            Value::Object(item)
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok((json!({ "decorations": items }), views))
+        .collect();
+    tr.set_plugin_meta(key, json!({ "decorations": items }));
+    tr.set_meta_any(key.name(), Arc::new(kernel));
+    Ok(())
 }
 
 /// A plugin whose behavior is the app's: keys it captures while it says so

@@ -8,9 +8,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use serde_json::Value;
-
 use nsh_core::prelude::AnyElement;
+use serde_json::Value;
 
 use crate::rich_editor::{model::Node, transform::Mappable, view::DecorationViewCx};
 

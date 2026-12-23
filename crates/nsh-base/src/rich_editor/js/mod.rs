@@ -42,7 +42,7 @@ use self::{
     },
     plugins::{
         CallGuard, HookRef, KeyBindings, PluginEntry, RichDecoration, RichInputRule,
-        RichInputRuleKind, RichPluginKind, decorations_json, in_js_call, resolve_plugins,
+        RichInputRuleKind, RichPluginKind, in_js_call, resolve_plugins, set_decorations_meta,
         transaction_from_json, transaction_json,
     },
 };
@@ -1018,24 +1018,24 @@ impl RichEditorSession {
     }
 
     /// Gives a `RichEditorPlugin`'s decorations (keyed by its `key`):
-    /// highlights, placeholders, components in the text. They map through every change
-    /// natively until set again.
+    /// highlights, placeholders, components in the text. They map through
+    /// every change natively until set again.
     pub(crate) fn set_decorations(
         this: Instance<Self>,
         key: String,
         decorations: Vec<RichDecoration>,
     ) -> Result<(), JsError> {
         let (session, _) = Self::handles(&this);
-        let (meta, _views) =
-            decorations_json(&decorations, || this.with(|e| e.parts())).map_err(JsError::Type)?;
         let state = session.state();
-        if PluginKey::new(&key).get(&state).is_none() {
+        let plugin = PluginKey::new(&key);
+        if plugin.get(&state).is_none() {
             return Err(JsError::Type(format!(
                 "setDecorations: the editor has no plugin with the key `{key}`"
             )));
         }
         let mut tr = state.tr();
-        tr.set_plugin_meta(&PluginKey::new(&key), meta);
+        set_decorations_meta(&mut tr, &plugin, &decorations, || this.with(|e| e.parts()))
+            .map_err(JsError::Type)?;
         tr.set_meta(super::state::ADD_TO_HISTORY, JsonValue::Bool(false));
         tr.set_origin(TransactionOrigin::Plugin(key));
         let _guard = CallGuard::enter();
