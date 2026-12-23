@@ -546,6 +546,9 @@ impl FrameTarget {
     /// the window was configured drops it: wgpu panics, instead of returning
     /// an error, when a texture is asked of a surface its lost device left
     /// unconfigured.
+    ///
+    /// Only GPU views come here, on their own render thread: a shader's
+    /// frame goes to its window as a [`WindowFrame`].
     fn acquire(&mut self) -> Option<Destination> {
         let window = self.window.as_mut()?;
         if window.lost.load(Ordering::Acquire) {
@@ -737,8 +740,9 @@ impl FrameTarget {
                     .submitted(i, self.serial, queue);
                 return;
             }
-            // Presented once submitted, on this thread: the next frame's
-            // texture is acquired only after.
+            // A GPU view's frame (see [`Self::acquire`]), presented once
+            // submitted, on this thread: the next frame's texture is
+            // acquired only after.
             #[cfg(target_os = "android")]
             Destination::Window => {
                 let _ = send;
@@ -799,6 +803,8 @@ impl FrameTarget {
         if self.surfaces.as_ref().is_some_and(|s| s.pending()) {
             return true;
         }
+        // Readbacks from before the view had a window do not count: `collect`
+        // no longer takes them.
         #[cfg(target_os = "android")]
         if let Some(window) = &self.window {
             return window.turn.load(Ordering::Acquire) != turn::IDLE;
