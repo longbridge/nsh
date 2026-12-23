@@ -329,8 +329,12 @@ When you remove a link, its text stays unlinked across Markdown export and impor
 For example, RichEditor writes a plain `https://example.org` as `https\://example.org`.
 It also escapes the first dot in `www.example.org` and the `@` in plain email addresses.
 
-Paragraphs keep their leading spaces and tabs when you export and reimport Markdown.
+Paragraphs keep leading and trailing spaces and tabs when you export and reimport Markdown.
 For example, RichEditor writes a space followed by `# Plan` as `&#32;# Plan` so the line stays a paragraph.
+When two or more spaces precede a soft break, RichEditor writes the last one as `&#32;` to avoid a hard break.
+
+Headings keep leading and trailing spaces and tabs when you export and reimport Markdown.
+For example, `## &#32;# Plan&#9;` preserves the space before `# Plan` and the tab after it.
 
 Multiline headings stay together when you export and reimport Markdown.
 RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
@@ -343,8 +347,9 @@ when you export and reimport Markdown.
 Adjacent lists stay separate when you export and reimport Markdown. Each ordered list keeps its starting number.
 For example, RichEditor can start one list with `1.` and the next with `5)`.
 
-RichEditor writes backticks in a code block's language as `&#96;` in Markdown.
-When you import it again, the block keeps its language and the following text stays outside the block.
+RichEditor writes backticks and ASCII whitespace in a code block's language as character references in Markdown.
+For example, it writes `Objective C` as `Objective&#32;C` and a backtick as `&#96;`.
+When you import the Markdown again, the block keeps its full language and the code stays unchanged.
 
 ## Commands
 

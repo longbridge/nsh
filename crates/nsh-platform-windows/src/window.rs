@@ -945,6 +945,10 @@ pub(crate) fn sync_size_now(surface: &Rc<Surface>, hwnd: HWND) {
 /// `surface.pixel_size()`, meaning `WM_SIZE` will immediately follow
 /// `WM_WINDOWPOSCHANGED` and report `window_state` after `sync_size`.
 fn client_size_differs(surface: &Surface, hwnd: HWND) -> bool {
+    // `sync_size` takes no size from a minimized window.
+    if is_minimized(hwnd) {
+        return false;
+    }
     let mut rect = RECT::default();
     // SAFETY: plain query with a local out value.
     unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() && {
@@ -956,8 +960,13 @@ fn client_size_differs(surface: &Surface, hwnd: HWND) -> bool {
     }
 }
 
-/// Tells the surface the window's client size and scale.
+/// Tells the surface the window's client size and scale. A minimized window
+/// keeps what it had, for the first frame of the restore to be laid out at:
+/// the restore's `WM_SIZE` comes here again before it draws.
 fn sync_size(surface: &Rc<Surface>, hwnd: HWND) {
+    if is_minimized(hwnd) {
+        return;
+    }
     let mut rect = RECT::default();
     // SAFETY: plain call with a local out value.
     let _ = unsafe { GetClientRect(hwnd, &mut rect) };
@@ -1046,6 +1055,14 @@ pub(crate) fn invalidate(hwnd: HWND) {
         // SAFETY: a plain call on a window of this thread.
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
+}
+
+/// True when `hwnd` itself is minimized. Its client area is then its icon's:
+/// empty under a system frame, but not without one (`WM_NCCALCSIZE` makes the
+/// whole window client area), so its size alone does not tell.
+pub(crate) fn is_minimized(hwnd: HWND) -> bool {
+    // SAFETY: a plain window state query on a handle.
+    unsafe { IsIconic(hwnd) }.as_bool()
 }
 
 /// True when `hwnd` is visible and neither it nor its root window is minimized.

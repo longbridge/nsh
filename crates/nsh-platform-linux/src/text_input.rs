@@ -2038,6 +2038,29 @@ pub(crate) fn commit_composition(view: &NshView) {
     }
 }
 
+/// Whether the input method of the field `focus` (an input's editor or a
+/// widget in it) takes the key `event`, offered before the app's bindings,
+/// which run in the capture phase and would otherwise take it from the
+/// field ([`crate::key_focus::press`]). False for a widget of no input, or
+/// a read-only one (whose editor has no input method).
+pub(crate) fn input_method_takes(focus: &gtk::Widget, event: &gtk::gdk::Event) -> bool {
+    let Some(view) = focus
+        .ancestor(NshView::static_type())
+        .and_downcast::<NshView>()
+    else {
+        return false;
+    };
+    let Some(input) = view.state().input.clone() else {
+        return false;
+    };
+    // Not borrowed while the input method runs: its signals come back here.
+    let editor = input.editor.borrow().widget();
+    if editor != *focus && !focus.is_ancestor(&editor) {
+        return false;
+    }
+    im_context(&editor).is_some_and(|im| im.filter_keypress(event))
+}
+
 /// The input method context of an editor (`gtk::Text`, `gtk::TextView`).
 /// GTK keeps it private and hands it to the editor's own key controller
 /// (`gtk_event_controller_key_set_im_context`) while it is editable. It is

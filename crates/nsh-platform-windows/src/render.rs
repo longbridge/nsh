@@ -38,7 +38,7 @@ mod motion_cache;
 
 use std::{cell::RefCell, rc::Rc};
 
-use nsh_core::{BlendMode, Bounds, Color, CornerRadii, Points, Size, ViewKind};
+use nsh_core::{BlendMode, Bounds, ClipPath, Color, CornerRadii, Points, Size, ViewKind};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
@@ -1469,7 +1469,8 @@ fn draw_view_inner(
     let faded = opacity < 1.0 && !layered && paints_one_shape(view, &state);
     // `clipPath`: everything below is drawn inside it, the view's shadows,
     // border and children included.
-    let clip_path = state.style.clip_path().map(|c| c.resolve(state.frame.size));
+    let clip_path = state.style.clip_path().cloned();
+    let clip_size = state.frame.size;
     drop(state);
     cx.set_transform(world);
     let grouped = opacity < 1.0 && !faded;
@@ -1487,8 +1488,13 @@ fn draw_view_inner(
             cx.rounded_geometry(crate::geom::rect(0.0, 0.0, w, h), CornerRadii::default());
         cx.push_mask(brush, geometry, rect_f(0.0, 0.0, w, h));
     }
-    if let Some((rect, radii)) = clip_path {
-        cx.push_clip_rounded(rect, radii);
+    match &clip_path {
+        Some(ClipPath::Inset(inset)) => {
+            let (rect, radii) = inset.resolve(clip_size);
+            cx.push_clip_rounded(rect, radii);
+        }
+        Some(clip) => crate::decor::push_clip_path(cx, clip, clip_size),
+        None => {}
     }
     let (alpha, fade) = (cx.alpha, cx.fade);
     cx.alpha *= opacity;
@@ -8635,6 +8641,76 @@ mod tests {
                 "{deco_style:?} escaped overflow: hidden: max_y={clipped_max:?}, fy1={fy1}"
             );
         }
+    }
+
+    /// `backgroundClip: "text"` paints the background inside the glyphs and
+    /// under the text's own color, never in the box around them.
+    #[test]
+    fn background_clip_text_is_painted_in_the_glyphs_under_their_color() {
+        use nsh_core::{AttributedText, ResolvedTextStyle, StyleValue, TextEngine, TextSpan};
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (140, 80);
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        // The pixels as BGR, in a box with room around the text.
+        let render = |color: Color| -> Vec<[u8; 3]> {
+            let text = std::sync::Arc::new(AttributedText {
+                text: "MW".into(),
+                spans: vec![TextSpan {
+                    start: 0,
+                    end: 2,
+                    style: ResolvedTextStyle {
+                        font_size: Points(40.0),
+                        color,
+                        ..Default::default()
+                    },
+                }],
+                ..Default::default()
+            });
+            let prepared = engine.prepare(&text);
+            let measured = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, measured);
+            let surface = Surface::new(Default::default());
+            surface.resized(size, 1.0);
+            surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+            let tv = view(
+                Some(&surface.root),
+                2,
+                ViewKind::Text,
+                rect(0.0, 0.0, size.0 as f32, size.1 as f32),
+            );
+            let mut style = nsh_core::Style::default();
+            for (key, value) in [
+                ("backgroundImage", "linear-gradient(#00ff00, #00ff00)"),
+                ("backgroundClip", "text"),
+            ] {
+                style.set(key, StyleValue::Str(value)).unwrap();
+            }
+            *tv.state_mut().style = style.view;
+            let content = Bounds::new(Point::new(Points(10.0), Points(10.0)), measured);
+            crate::text::set(&tv, &text, &layout, content);
+            let into = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+            read_opaque(&gfx, &into, size)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| [p[0], p[1], p[2]])
+                .collect()
+        };
+        let count =
+            |pixels: &[[u8; 3]], color: [u8; 3]| pixels.iter().filter(|p| **p == color).count();
+        let (white, green, red) = ([255, 255, 255], [0, 255, 0], [0, 0, 255]);
+
+        let transparent = render(Color::TRANSPARENT);
+        assert_eq!(transparent[0], white, "the box's corner is painted");
+        assert!(count(&transparent, green) > 50, "no gradient in the glyphs");
+        assert!(count(&transparent, white) > transparent.len() / 2);
+
+        let opaque = render(Color::rgba(255, 0, 0, 255));
+        assert!(count(&opaque, red) > 50, "the text's color is not drawn");
+        assert_eq!(count(&opaque, green), 0, "the gradient covers the color");
     }
 
     /// `Readback::read` and `read_back` match an opaque `D2D1_ALPHA_MODE_IGNORE`

@@ -368,11 +368,37 @@ impl ViewState {
         b
     }
 
-    /// Its background color, animated or not.
+    /// Its box's background color, animated or not: none when
+    /// `backgroundClip: "text"` paints it inside its text instead
+    /// ([`Self::text_background`]).
     pub(crate) fn background(&self) -> nsh_core::Color {
+        if self.clips_background_to_text() {
+            return nsh_core::Color::TRANSPARENT;
+        }
         self.anim()
             .background
             .unwrap_or(self.style().background_color)
+    }
+
+    /// Whether `backgroundClip: "text"` paints its background (color and
+    /// gradients) inside its text's glyphs instead of its box.
+    pub(crate) fn clips_background_to_text(&self) -> bool {
+        self.style()
+            .effects
+            .as_deref()
+            .is_some_and(|e| e.background_clip_text)
+    }
+
+    /// The background color and gradients (top first) its text's glyphs
+    /// show, under `backgroundClip: "text"`.
+    pub(crate) fn text_background(&self) -> Option<(nsh_core::Color, &[nsh_core::Gradient])> {
+        let style = self.style();
+        let effects = style
+            .effects
+            .as_deref()
+            .filter(|e| e.background_clip_text)?;
+        let color = self.anim().background.unwrap_or(style.background_color);
+        Some((color, &effects.background_images[..]))
     }
 
     /// True if its children are clipped to its rounded bounds: by its
@@ -1218,10 +1244,7 @@ define_class!(
                     msg_send![super(self), scrollWheel: event]
                 },
                 // Scrolls move views: a frame for the performance monitor.
-                Some(surface) => surface.measure(true, || {
-                    crate::input::event(&surface, event);
-                    surface.revisit_if_moved();
-                }),
+                Some(surface) => surface.measure(true, || crate::input::event(&surface, event)),
                 // SAFETY: NSResponder's own handling (passes it up).
                 None => unsafe { msg_send![super(self), scrollWheel: event] },
             }
@@ -2251,12 +2274,7 @@ impl ViewObj {
                     | NSEventType::RightMouseDragged
                     | NSEventType::OtherMouseDragged
             );
-            surface.measure(drag, || {
-                crate::input::event(&surface, event);
-                if drag {
-                    surface.revisit_if_moved();
-                }
-            });
+            surface.measure(drag, || crate::input::event(&surface, event));
         }
     }
 

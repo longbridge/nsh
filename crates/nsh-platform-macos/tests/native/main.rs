@@ -201,6 +201,8 @@ mod title_bar;
 #[cfg(target_os = "macos")]
 mod tooltip_hover;
 #[cfg(target_os = "macos")]
+mod tooltip_panel_reuse;
+#[cfg(target_os = "macos")]
 mod transition_hover;
 #[cfg(target_os = "macos")]
 mod tray_access;
@@ -530,6 +532,8 @@ fn main() {
                 unbound_animation::run();
             } else if std::env::var_os("NSH_TOOLTIP_HOVER_CHECK_ONLY").is_some() {
                 tooltip_hover::run();
+            } else if std::env::var_os("NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY").is_some() {
+                tooltip_panel_reuse::run();
             } else if std::env::var_os("NSH_WINDOW_BACKDROP_CHECK_ONLY").is_some() {
                 window_backdrop::run();
             } else if std::env::var_os("NSH_STALE_TEXT_OVERFLOW_CHECK_ONLY").is_some() {
@@ -634,6 +638,7 @@ fn main() {
                 scroll_indicator_hold::run();
                 scroll_hover::run();
                 tooltip_hover::run();
+                tooltip_panel_reuse::run();
                 transition_hover::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();

@@ -642,7 +642,11 @@ the mouse over the numbers selects those it goes over. `onLineSelectionChange` r
 `onLineNumberPress({ line })` (`{ side, line, number, file }`, `file` the index of its file among `files()` for a patch: pass the 0-based `line` back to `DiffAnnotation`, `DiffLineRange`, and `setSelectedLines`; use the 1-based `number` for display or matching source/patch line numbers, including any patch offset). With `selectLineOnPress`, tapping code selects that line and emits `onLineNumberPress` too while long presses keep text selection. The ref reads the selection (`selectedLines()`, `selectedText()`) and sets it.
 
 `annotations` puts the app's content under lines: each `{ id, side, line }` is drawn by `renderAnnotation` across its
-line's side (the whole view when unified), as tall as it lays out, and shows while its line does. `renderAddAnnotation`
+line's side (the whole view when unified), as tall as it lays out. It is created the first time its line comes in view or
+near it and stays while its line shows, so what it keeps (a comment being written) is not lost when the view scrolls
+away; one whose line is collapsed, or that the app drops, is created again when its line is near. When `layout` switches between
+split and unified, the wrapper of every card is made again, as it was before; what `renderAnnotation` returns is rendered again
+or moved to the new wrapper under the same key, so do not rely on a card's own state surviving the switch. `renderAddAnnotation`
 is the app's control to add one, at the right of the gutter of the line the pointer is over and of the last selected
 line; it gets the selected lines when its line is one of them, else that line.
 

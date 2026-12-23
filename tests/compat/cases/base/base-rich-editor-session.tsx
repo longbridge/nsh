@@ -122,6 +122,12 @@ function App() {
       const blocks = schema.parseMarkdown(md).content ?? [];
       return `${blocks.length} ${blocks.every((block, i) => block.type === "paragraph" && block.content?.[0]?.text === text[i])}`;
     });
+    step("Paragraph trailing whitespace", () => {
+      const text = "one  \ntwo\t";
+      const doc = schema.check({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] });
+      const runs = schema.parseMarkdown(schema.serialize(doc)).content?.[0]?.content;
+      return `${runs?.length} ${runs?.[0]?.text === text}`;
+    });
     step("Code span", () => {
       const md = schema.serialize(schema.parseMarkdown("`  a  `"));
       return `[${schema.parseMarkdown(md).content?.[0].content?.[0].text}]`;
@@ -129,6 +135,11 @@ function App() {
     step("Heading hashes", () => {
       const md = schema.serialize(schema.parseMarkdown("Issue ###\n---"));
       return schema.parseMarkdown(md).content?.[0].content?.[0].text ?? "";
+    });
+    step("Heading whitespace", () => {
+      const md = schema.serialize(schema.parseMarkdown("## &#32;# Plan&#9;"));
+      const title = schema.parseMarkdown(md).content?.[0];
+      return `${title?.type} ${title?.attrs?.level} ${title?.content?.[0]?.text === " # Plan\t"}`;
     });
     step("Multiline heading", () => {
       const md = schema.serialize(schema.parseMarkdown("First\nsecond\n---"));
@@ -152,6 +163,11 @@ function App() {
       const blocks = schema.parseMarkdown(md).content;
       const code = blocks?.[0];
       return `${code?.type} ${code?.attrs?.language} ${code?.content?.[0]?.text} ${blocks?.[1]?.type}`;
+    });
+    step("Code language whitespace", () => {
+      const md = schema.serialize(schema.parseMarkdown("~~~Objective&#32;C\none\n~~~\n\n~~~a&#10;b\ntwo\n~~~"));
+      const blocks = schema.parseMarkdown(md).content;
+      return `${blocks?.[0]?.attrs?.language} ${blocks?.[1]?.attrs?.language === "a\nb"} ${blocks?.[1]?.content?.[0]?.text}`;
     });
     step("Serialize", () => tiny.serialize(tiny.parse("a\nb"), "text").replace("\n", "|"));
     step("Check", () => schema.check({ type: "doc", content: [{ type: "heading", content: [{ type: "text", text: "x" }] }] }).content?.[0].attrs?.level as unknown as string);

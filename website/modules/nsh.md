@@ -1798,6 +1798,8 @@ platform does not say (iOS, Android, Linux, a GPUI host, a terminal). NSH never 
 Show "Copied" only for `"written"`, and keep a way to copy by hand for `"failed"`. In Rust the answer is a
 `ClipboardWrite`; drop it when the result does not matter, the write happens either way.
 
+Android's clipboard takes a text of up to about 1 MB; a larger one leaves it as it was.
+
 ```tsx tabs
 import { signal, Text, View } from "nsh";
 import { Clipboard } from "nsh";
@@ -2613,6 +2615,8 @@ A URL that is not a string, longer than 16 KiB or with whitespace is a `TypeErro
 the whole page, is one that is not a URL of the page's origin. The app keeps one address, which Rust reads too, and `url()` reads it as it is: a link,
 Rust's `set_app_url` and `setUrl` show at once. On the platforms
 above, the link that launched the app is there before its code runs, so the first `url()` reads it, and it also comes as the first `open`
+(on macOS the app's code starts while the system is still launching it, so that link can come after the first `url()`:
+the first `open` always brings it)
 (on the web the page's address is there from the start). Every page pushed
 on a shown stack keeps its own history entry on the web, so the browser's back goes back in the app: the stack's pages
 go back and the address becomes the entry's, with no `open`, as for any page the app pops (a page the app keeps, with
@@ -2716,6 +2720,9 @@ audio and following the silent switch), Windows with XAudio2 and Media Foundatio
 audio element (sound starts after the user's first gesture on the page). Check `Sound.available()` where the platform may have no sound; there `load`
 and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_player` of `nsh_core::prelude`; TSX
 imports `Sound` and `AudioPlayer` from `nsh`.
+
+On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
+`"paused"`, and `play()` goes on.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";

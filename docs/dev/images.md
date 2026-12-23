@@ -2,9 +2,18 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling, same coalescing; downloads and file and asset reads run on threads of their own
+  `BitmapFactory` sampling, same coalescing; a cancelled download's connection is closed, as an interrupt does not wake a thread waiting on a socket;
+  `BitmapFactory` ignores a photo's EXIF orientation, so `Images.decode` turns the bitmap upright and `getSize` measures it so; downloads and file and asset reads run on threads of their own
   apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
-  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. Android's reusable bitmaps are entries of the process
+  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. On Android `fill`
+  does too, and a bitmap goes from its power-of-two sample to the exact size its view needs (`CoverDecode.size`) when that
+  saves 256 KiB or more. An image that does not fill its view keeps its sample's size inside a scroll view that zooms in,
+  where the pixels past the view's show (`CoverDecode.SAMPLED`). An image whose
+  view is laid out larger than it was decoded for (a thumbnail that opens, a Markdown image whose box grows once its size
+  is known) decodes again (iOS `Mounter::queue_sharper_image`, Android `Mounter.sharpenImage`): the one shown stays until
+  then, and the app gets no load events for it. On Android an animated image is a new drawable and plays from its first
+  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Android's
+  reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
   baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
@@ -112,7 +121,7 @@
   the image and the `objectPosition` style (`ObjectPosition`, CSS's `object-position`, parsed by
   `css::object_position`; `object-top`, ... set it) places it, both computed by one function, `ResizeMode::fit`
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
-  `scale-down`, on every platform). The
+  `scale-down`, on every platform). iOS and Android decode a `Center` image at its own size, not its view's. The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
   sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
   `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's

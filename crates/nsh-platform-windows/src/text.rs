@@ -54,7 +54,7 @@ use windows::{
                 D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
                 D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
-                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1Brush,
                 ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             DirectWrite::{
@@ -79,11 +79,11 @@ use windows::{
                 IDWriteFactory2, IDWriteFactory5, IDWriteFont, IDWriteFontCollection,
                 IDWriteFontCollection1, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
                 IDWriteFontFile, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
-                IDWriteInlineObject_Impl, IDWriteNumberSubstitution, IDWritePixelSnapping_Impl,
-                IDWriteRenderingParams, IDWriteRenderingParams1, IDWriteRenderingParams2,
-                IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl, IDWriteTextFormat,
-                IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1, IDWriteTextRenderer,
-                IDWriteTextRenderer_Impl, IDWriteTypography,
+                IDWriteInlineObject_Impl, IDWriteLocalizedStrings, IDWriteNumberSubstitution,
+                IDWritePixelSnapping_Impl, IDWriteRenderingParams, IDWriteRenderingParams1,
+                IDWriteRenderingParams2, IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl,
+                IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1,
+                IDWriteTextRenderer, IDWriteTextRenderer_Impl, IDWriteTypography,
             },
             Gdi::{AddFontMemResourceEx, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
         },
@@ -985,12 +985,13 @@ impl ResolvedFamily {
     }
 }
 
-/// Builds a DirectWrite fallback chain over `families` followed by the
-/// system's fallback (`None` when `families` is empty).
-fn build_fallback(
+/// Builds a DirectWrite fallback chain over `families`, optionally followed
+/// by the system's fallback (`None` when `families` is empty).
+fn build_fallback_chain(
     factory: &IDWriteFactory2,
     families: &[(HSTRING, bool)],
     custom: Option<&IDWriteFontCollection>,
+    include_system: bool,
 ) -> Option<IDWriteFontFallback> {
     if families.is_empty() {
         return None;
@@ -1016,11 +1017,21 @@ fn build_fallback(
                 )
                 .ok()?;
         }
-        if let Ok(system) = factory.GetSystemFontFallback() {
+        if include_system && let Ok(system) = factory.GetSystemFontFallback() {
             let _ = builder.AddMappings(&system);
         }
         builder.CreateFontFallback().ok()
     }
+}
+
+/// Builds a DirectWrite fallback chain over `families` followed by the
+/// system's fallback (`None` when `families` is empty).
+fn build_fallback(
+    factory: &IDWriteFactory2,
+    families: &[(HSTRING, bool)],
+    custom: Option<&IDWriteFontCollection>,
+) -> Option<IDWriteFontFallback> {
+    build_fallback_chain(factory, families, custom, true)
 }
 
 /// Resolves a `fontFamily` stack (with CSS generics, Apple-platform aliases,
@@ -1093,13 +1104,10 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
     }
 }
 
-/// The DirectWrite family name of `font` (English when it has one): the
-/// name `fontFamily` and RichEdit's DirectWrite mode use, the same for every
-/// weight of the family.
-fn dwrite_family_name(font: &IDWriteFont) -> Option<String> {
+/// Reads the English name (or the first available) from `strings`.
+fn localized_name(strings: &IDWriteLocalizedStrings) -> Option<String> {
     // SAFETY: COM calls on live objects with local out values and sized buffers.
     unsafe {
-        let strings = font.GetFontFamily().ok()?.GetFamilyNames().ok()?;
         if strings.GetCount() == 0 {
             return None;
         }
@@ -1122,13 +1130,23 @@ fn dwrite_family_name(font: &IDWriteFont) -> Option<String> {
     }
 }
 
-/// Text for DirectWrite's font fallback ([`fallback_faces`]): one
-/// left-to-right paragraph in one locale.
+/// The DirectWrite family name of `font` (English when it has one): the
+/// name `fontFamily` and RichEdit's DirectWrite mode use, the same for every
+/// weight of the family.
+fn dwrite_family_name(font: &IDWriteFont) -> Option<String> {
+    // SAFETY: COM calls on live objects.
+    let strings = unsafe { font.GetFontFamily().ok()?.GetFamilyNames().ok()? };
+    localized_name(&strings)
+}
+
+/// Text for DirectWrite's font fallback ([`fallback_faces`] and per-span
+/// fallback mapping): one paragraph direction and locale.
 #[implement(IDWriteTextAnalysisSource)]
 struct FallbackSource {
     text: Vec<u16>,
     /// NUL-terminated.
     locale: Vec<u16>,
+    reading_direction: DWRITE_READING_DIRECTION,
 }
 
 impl IDWriteTextAnalysisSource_Impl for FallbackSource_Impl {
@@ -1174,7 +1192,7 @@ impl IDWriteTextAnalysisSource_Impl for FallbackSource_Impl {
     }
 
     fn GetParagraphReadingDirection(&self) -> DWRITE_READING_DIRECTION {
-        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+        self.reading_direction
     }
 
     fn GetLocaleName(
@@ -1252,6 +1270,7 @@ pub(crate) fn fallback_faces(
         let source: IDWriteTextAnalysisSource = FallbackSource {
             text: text.to_vec(),
             locale: locale_w,
+            reading_direction: DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
         }
         .into();
         let len = text.len() as u32;
@@ -1309,10 +1328,15 @@ struct Face {
     custom: bool,
     /// Its primary font's metrics.
     metrics: Metrics,
+    /// The other installed/registered families of its `fontFamily` list, in order.
+    fallback_families: Box<[(HSTRING, bool)]>,
     /// The other families of its `fontFamily` list the system has, which
     /// characters the first lacks are taken from before the system's
     /// fallback (`None`: the system's alone).
     fallback: Option<IDWriteFontFallback>,
+    /// The other families alone (without the system fallback), built lazily
+    /// when a paragraph applies fallback chains per span.
+    span_fallback: OnceCell<Option<IDWriteFontFallback>>,
     /// Resolve color and coverage only for faces used by presentation clusters.
     presentation: OnceCell<PresentationStack>,
 }
@@ -2049,6 +2073,18 @@ struct DWriteState {
     indents: Vec<(u32, IDWriteInlineObject)>,
     /// The width of an ellipsis at the end of a paragraph (0: none).
     ellipsis_width: f32,
+    /// Whether spans have different fallback family lists and need per-span
+    /// `MapCharacters` resolution instead of a format-wide fallback.
+    per_span_fallback: bool,
+}
+
+/// Shared context for mapping explicit per-span fallback families in `build`.
+struct SpanFallback<'a> {
+    layout: &'a IDWriteTextLayout,
+    text: &'a [u16],
+    custom: Option<&'a IDWriteFontCollection>,
+    locale: &'a [u16],
+    reading_direction: DWRITE_READING_DIRECTION,
 }
 
 /// Engine-thread-only transient shaping state shared weakly with
@@ -2581,7 +2617,9 @@ impl DWriteTextEngine {
                     name: name.into(),
                     custom: true,
                     metrics,
+                    fallback_families: Box::new([]),
                     fallback: None,
+                    span_fallback: OnceCell::new(),
                     presentation: OnceCell::new(),
                 });
             }
@@ -2590,7 +2628,9 @@ impl DWriteTextEngine {
                 name: name.into(),
                 custom: false,
                 metrics,
+                fallback_families: Box::new([]),
                 fallback: None,
+                span_fallback: OnceCell::new(),
                 presentation: OnceCell::new(),
             })
         };
@@ -2610,7 +2650,9 @@ impl DWriteTextEngine {
                     name: names[0].as_str().into(),
                     custom: false,
                     metrics,
+                    fallback_families: Box::new([]),
                     fallback: None,
+                    span_fallback: OnceCell::new(),
                     presentation: OnceCell::new(),
                 }
             });
@@ -2625,6 +2667,7 @@ impl DWriteTextEngine {
             }
         }
         face.fallback = self.fallback(&others, custom);
+        face.fallback_families = others.into_boxed_slice();
         let face = Rc::new(face);
         self.faces.borrow_mut().insert(key, face.clone());
         face
@@ -2655,8 +2698,126 @@ impl DWriteTextEngine {
         Some(typography)
     }
 
-    /// The paragraph format of `t`.
-    fn format(&self, t: &AttributedText, rtl: bool) -> Option<IDWriteTextFormat> {
+    /// Whether any non-empty span has a different fallback family list from
+    /// the paragraph base (so a single `IDWriteTextFormat1::SetFontFallback`
+    /// would apply the wrong chain to some spans).
+    fn needs_per_span_fallback(
+        &self,
+        t: &AttributedText,
+        custom: Option<&IDWriteFontCollection>,
+    ) -> bool {
+        let base = t.paragraph_strut_or_first();
+        let mut base_face: Option<Rc<Face>> = None;
+        t.spans.iter().any(|span| {
+            if span.start >= span.end {
+                return false;
+            }
+            if span.style.font_family == base.font_family
+                && span.style.font_weight == base.font_weight
+                && span.style.italic == base.italic
+            {
+                return false;
+            }
+            let base_face = base_face.get_or_insert_with(|| self.face_in(&base, custom));
+            self.face_in(&span.style, custom).fallback_families != base_face.fallback_families
+        })
+    }
+
+    /// Maps characters in `r` that `face`'s primary font lacks through
+    /// `face.fallback_families` alone, leaving uncovered characters for
+    /// `format`'s native system fallback.
+    fn apply_span_fallback(
+        &self,
+        ctx: &SpanFallback<'_>,
+        r: DWRITE_TEXT_RANGE,
+        face: &Face,
+        style: &ResolvedTextStyle,
+    ) {
+        let Some(fallback) = face.span_fallback.get_or_init(|| {
+            build_fallback_chain(&self.factory, &face.fallback_families, ctx.custom, false)
+        }) else {
+            return;
+        };
+        let base_collection = if face.custom {
+            ctx.custom
+        } else {
+            self.system.as_ref()
+        };
+        // `MapCharacters` looks the base family up only in the collection it
+        // is given (#6596), never falling back to the system collection.
+        let Some(base_collection) = base_collection else {
+            return;
+        };
+        let start = r.startPosition as usize;
+        let Some(span_units) = ctx.text.get(start..start + r.length as usize) else {
+            return;
+        };
+        let source: IDWriteTextAnalysisSource = FallbackSource {
+            text: span_units.to_vec(),
+            locale: ctx.locale.to_vec(),
+            reading_direction: ctx.reading_direction,
+        }
+        .into();
+        let len = r.length;
+        let weight = DWRITE_FONT_WEIGHT(i32::from(style.font_weight));
+        let style = font_style(style.italic);
+        let primary = face.name.to_string_lossy();
+        let mut pos = 0u32;
+        // SAFETY: COM calls on live objects; `source` owns its buffers for
+        // the loop and sub-ranges stay within `r` (inside `ctx.layout`).
+        unsafe {
+            while pos < len {
+                let mut mapped = 0u32;
+                let mut mapped_font: Option<IDWriteFont> = None;
+                let mut scale = 1.0f32;
+                if fallback
+                    .MapCharacters(
+                        &source,
+                        pos,
+                        len - pos,
+                        Some(base_collection),
+                        &face.name,
+                        weight,
+                        style,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        &mut mapped,
+                        &mut mapped_font,
+                        &mut scale,
+                    )
+                    .is_err()
+                    || mapped == 0
+                {
+                    break;
+                }
+                if let Some(font) = mapped_font
+                    && let Ok(family) = font.GetFontFamily()
+                    && let Ok(names) = family.GetFamilyNames()
+                    && let Some(mapped_name) = localized_name(&names)
+                    && let Ok(mapped_collection) = family.GetFontCollection()
+                {
+                    let same_collection = mapped_collection.as_raw() == base_collection.as_raw();
+                    if !same_collection || !mapped_name.eq_ignore_ascii_case(&primary) {
+                        let sub = range(r.startPosition + pos, r.startPosition + pos + mapped);
+                        let _ = ctx.layout.SetFontCollection(Some(&mapped_collection), sub);
+                        let _ = ctx
+                            .layout
+                            .SetFontFamilyName(&HSTRING::from(&mapped_name), sub);
+                    }
+                }
+                pos += mapped;
+            }
+        }
+    }
+
+    /// The paragraph format of `t`. When `format_fallback` is false, the
+    /// format keeps Windows's system fallback so per-span chains can resolve
+    /// without the paragraph base's fallback bleeding into other spans.
+    fn format(
+        &self,
+        t: &AttributedText,
+        rtl: bool,
+        format_fallback: bool,
+    ) -> Option<IDWriteTextFormat> {
         let base = t.paragraph_strut_or_first();
         let face = self.face(&base);
         let custom = if face.custom { self.custom() } else { None };
@@ -2678,7 +2839,8 @@ impl DWriteTextEngine {
                     &locale_name,
                 )
                 .ok()?;
-            if let Some(fallback) = &face.fallback
+            if format_fallback
+                && let Some(fallback) = &face.fallback
                 && let Ok(format1) = format.cast::<IDWriteTextFormat1>()
             {
                 let _ = format1.SetFontFallback(fallback);
@@ -2740,6 +2902,7 @@ impl DWriteTextEngine {
         t: &AttributedText,
         format: &IDWriteTextFormat,
         block: &Block<'_>,
+        per_span_fallback: bool,
     ) -> Option<IDWriteTextLayout> {
         // SAFETY: COM calls on live objects with ranges inside the text.
         unsafe {
@@ -2747,6 +2910,32 @@ impl DWriteTextEngine {
                 .factory
                 .CreateTextLayout(block.text, format, UNBOUNDED_WIDTH, UNBOUNDED)
                 .ok()?;
+            let custom = self.custom();
+            let locale: Vec<u16> = if per_span_fallback {
+                t.locale
+                    .as_ref()
+                    .map(|l| {
+                        l.as_str()
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec![0])
+            } else {
+                Vec::new()
+            };
+            let reading_direction = if per_span_fallback {
+                format.GetReadingDirection()
+            } else {
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+            };
+            let fallback_ctx = per_span_fallback.then(|| SpanFallback {
+                layout: &layout,
+                text: block.text,
+                custom: custom.as_ref(),
+                locale: &locale,
+                reading_direction,
+            });
             let spacing: Option<IDWriteTextLayout1> = layout.cast().ok();
             let set_font_style = |r, style: &ResolvedTextStyle, reset_spacing: bool| {
                 let _ = layout.SetFontSize(style.font_size.0.max(0.1), r);
@@ -2763,17 +2952,22 @@ impl DWriteTextEngine {
                 if r.length == 0 {
                     return;
                 }
-                let face = self.face(style);
+                let face = self.face_in(style, custom.as_ref());
                 let _ = layout.SetFontFamilyName(&face.name, r);
                 // Restate the collection for every span: the range before it
                 // may have been set in the registered fonts, and a family
                 // name is only looked up in the collection in force.
                 let collection = if face.custom {
-                    self.custom()
+                    custom.as_ref()
                 } else {
-                    self.system.clone()
+                    self.system.as_ref()
                 };
-                let _ = layout.SetFontCollection(collection.as_ref(), r);
+                let _ = layout.SetFontCollection(collection, r);
+                if let Some(ctx) = &fallback_ctx
+                    && !face.fallback_families.is_empty()
+                {
+                    self.apply_span_fallback(ctx, r, &face, style);
+                }
                 set_font_style(r, style, false);
                 if (style.font_variant.0 != 0 || style.font_feature_settings != Default::default())
                     && let Some(typography) = self.typography(style)
@@ -2811,7 +3005,6 @@ impl DWriteTextEngine {
                 let _ = layout.SetInlineObject(object, range(*at, *at + 1));
             }
             if let Some(first) = next_presentation(block.text, 0) {
-                let custom = self.custom();
                 let default = ResolvedTextStyle::default();
                 let mut pieces = block.pieces;
                 apply_variation_selectors(
@@ -2865,7 +3058,9 @@ impl DWriteTextEngine {
             return true;
         }
         let t = &p.attributed;
-        let Some(format) = self.format(t, p.rtl) else {
+        let custom = self.custom();
+        let per_span_fallback = self.needs_per_span_fallback(t, custom.as_ref());
+        let Some(format) = self.format(t, p.rtl, !per_span_fallback) else {
             return false;
         };
         let placeholders: Vec<IDWriteInlineObject> = t
@@ -2890,6 +3085,7 @@ impl DWriteTextEngine {
                 placeholders: &placeholders,
                 indents: &indents,
             },
+            per_span_fallback,
         ) else {
             return false;
         };
@@ -2904,6 +3100,7 @@ impl DWriteTextEngine {
             placeholders,
             indents,
             ellipsis_width,
+            per_span_fallback,
         });
         true
     }
@@ -2995,6 +3192,7 @@ impl DWriteTextEngine {
             ascent: m.ascent * size,
             descent: m.descent * size,
             line_height: style.line_height.0,
+            baseline_shift: style.baseline_shift.0,
         }
     }
 
@@ -3018,7 +3216,8 @@ impl DWriteTextEngine {
             let first = p.spans.partition_point(|s| s.end <= start);
             for s in p.spans[first..].iter().take_while(|s| s.start < end) {
                 let (a, b) = (s.start.max(start), s.end.min(end));
-                if s.line_height <= 0.0 && placeholders(a, b) >= b - a {
+                if (s.line_height <= 0.0 || s.baseline_shift != 0.0) && placeholders(a, b) >= b - a
+                {
                     continue;
                 }
                 let (up, down) = s.extents();
@@ -3352,6 +3551,7 @@ impl DWriteTextEngine {
                 placeholders: &placeholders,
                 indents: &indents,
             },
+            dw.per_span_fallback,
         )?;
         // SAFETY: COM calls on a layout of this thread.
         unsafe {
@@ -3559,6 +3759,7 @@ impl DWriteTextEngine {
                     placeholders: &placeholders,
                     indents: &indents,
                 },
+                dw.per_span_fallback,
             )?;
             // SAFETY: COM calls on a layout of this thread.
             let fits = unsafe {
@@ -5239,6 +5440,10 @@ impl YClip {
 struct Painter<'a> {
     dc: &'a ID2D1DeviceContext,
     brush: &'a ID2D1SolidColorBrush,
+    /// `backgroundClip: "text"`: the view's background brush. A painter
+    /// with one paints only that background, inside the glyphs, and leaves
+    /// their colors and decorations to the text's own pass.
+    fill: Option<&'a ID2D1Brush>,
     res: &'a Resources,
     /// Context world transform, to snap glyph baselines and decorations to
     /// device pixels under axis-aligned transforms.
@@ -5304,7 +5509,7 @@ impl Painter<'_> {
         y: f32,
         color: Color,
     ) {
-        if glyphs.is_empty() || color.is_transparent() {
+        if glyphs.is_empty() || (self.fill.is_none() && color.is_transparent()) {
             return;
         }
         let run = DWRITE_GLYPH_RUN {
@@ -5319,6 +5524,20 @@ impl Painter<'_> {
             isSideways: false.into(),
             bidiLevel: bidi,
         };
+        if let Some(fill) = self.fill {
+            // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
+            // outlive it.
+            unsafe {
+                self.dc.DrawGlyphRun(
+                    Vector2 { X: x, Y: y },
+                    &run,
+                    None,
+                    fill,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                )
+            };
+            return;
+        }
         let brush = self.color(color);
         let color_f = crate::render::color_f(color);
         // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
@@ -5531,6 +5750,9 @@ impl Painter<'_> {
                 &pieces,
                 |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
                 |run, left, right| {
+                    if self.fill.is_some() {
+                        return;
+                    }
                     for piece in run {
                         self.decorate(piece, (left.0, (right - left).0));
                     }
@@ -6106,6 +6328,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
     let y_clip = YClip::from_cx(cx);
     let y_clip = y_clip.as_ref();
+    draw_clipped_background(cx, state, drawn, layout, y_clip);
     if drawn.text.has_backgrounds() {
         layout.background_rects_clipped(&drawn.text, oy, y_clip, |x, y, w, h, r, color| {
             let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
@@ -6135,6 +6358,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let brush = cx.solid(Color::BLACK).clone();
     let scale = cx.scale.max(0.01);
     let painter = Painter {
+        fill: None,
         dc: cx.dc,
         brush: &brush,
         res: &res,
@@ -6169,6 +6393,35 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
 }
 
+/// `backgroundClip: "text"`: paints the view's background inside its
+/// text's glyphs, under everything the text draws, as in CSS: a text color
+/// that is not transparent covers it.
+fn draw_clipped_background(
+    cx: &mut DrawCx<'_>,
+    state: &ViewState,
+    drawn: &DrawnText,
+    layout: &WinLayout,
+    y_clip: Option<&YClip>,
+) {
+    let Some(fill) = crate::decor::text_clip_brush(cx, state) else {
+        return;
+    };
+    let Some(res) = resources(cx.gfx) else { return };
+    let brush = cx.solid(Color::BLACK).clone();
+    let scale = cx.scale.max(0.01);
+    let painter = Painter {
+        fill: Some(&fill),
+        dc: cx.dc,
+        brush: &brush,
+        res: &res,
+        transform: cx.transform.to_3x2(),
+        scale,
+        px: 1.0 / scale,
+    };
+    let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    painter.paint_clipped(&drawn.text, layout, ox, oy, None, y_clip, (0.0, 0.0));
+}
+
 /// Draws a blurred text shadow from a cached glyph recording through
 /// Direct2D's shadow effect.
 fn draw_shadow(
@@ -6187,6 +6440,7 @@ fn draw_shadow(
             || shadow.text_params != cx.text_params
     }) {
         let painter = Painter {
+            fill: None,
             dc: &res.recorder,
             brush: &res.brush,
             res,
@@ -7234,6 +7488,8 @@ pub(crate) fn reset_draw_counts() {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Graphics::DirectWrite::IDWriteFontFace3;
+
     use super::*;
 
     /// #6452: Simplified Chinese characters a Japanese face has no glyph
@@ -8119,7 +8375,7 @@ mod tests {
                 ..plain(20.0)
             };
             let t = text(&[("1111 abc", style)]);
-            let format = engine.format(&t, false).unwrap();
+            let format = engine.format(&t, false, true).unwrap();
             let units: Vec<u16> = t.text.encode_utf16().collect();
             // SAFETY: COM calls with valid text and live objects.
             let layout = unsafe {
@@ -9451,6 +9707,318 @@ mod tests {
         assert!(face.custom);
         assert!(face.fallback.is_some());
         an_inline_system_span_is_set_in_the_system_collection(&engine);
+        a_registered_font_works_in_span_fallback_chains(&engine);
+    }
+
+    fn run_family_name(face: &IDWriteFontFace) -> Option<String> {
+        // SAFETY: COM calls on a live font face.
+        unsafe {
+            let face3: IDWriteFontFace3 = face.cast().ok()?;
+            let names = face3.GetFamilyNames().ok()?;
+            localized_name(&names)
+        }
+    }
+
+    fn family_at_utf16(layout: &WinLayout, offset: u32) -> Option<String> {
+        layout.runs.iter().find_map(|run| {
+            run.indices
+                .contains(&offset)
+                .then(|| run_family_name(&run.font.face.0))
+                .flatten()
+        })
+    }
+
+    fn glyph_at_utf16(layout: &WinLayout, offset: u32) -> Option<u16> {
+        layout.runs.iter().find_map(|run| {
+            let idx = run.indices.iter().position(|&i| i == offset)?;
+            run.glyphs.get(idx).copied()
+        })
+    }
+
+    fn system_fallback_family(
+        engine: &DWriteTextEngine,
+        system: &IDWriteFontCollection,
+        base_name: &str,
+        ch: char,
+    ) -> Option<String> {
+        // SAFETY: COM calls on live objects with local out values.
+        let fallback = unsafe { engine.factory.GetSystemFontFallback().ok()? };
+        let mut units = [0u16; 2];
+        let len = ch.encode_utf16(&mut units).len() as u32;
+        let source: IDWriteTextAnalysisSource = FallbackProbe { units, len }.into();
+        let base = HSTRING::from(base_name);
+        let mut mapped_len = 0u32;
+        let mut mapped_font: Option<IDWriteFont> = None;
+        let mut scale = 1.0f32;
+        // SAFETY: as above; `source` holds `units` for the call.
+        unsafe {
+            fallback
+                .MapCharacters(
+                    &source,
+                    0,
+                    len,
+                    Some(system),
+                    &base,
+                    DWRITE_FONT_WEIGHT(400),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    &mut mapped_len,
+                    &mut mapped_font,
+                    &mut scale,
+                )
+                .ok()?;
+        }
+        dwrite_family_name(&mapped_font?)
+    }
+
+    fn find_fallback_pair(
+        engine: &DWriteTextEngine,
+        avoid_system_match: bool,
+    ) -> Option<(String, String, String, char)> {
+        let system = engine.system.as_ref()?;
+        let primaries = [
+            "Impact",
+            "Arial",
+            "Georgia",
+            "Courier New",
+            "Consolas",
+            "Times New Roman",
+            "Segoe UI",
+        ];
+        let fallbacks = [
+            "Consolas",
+            "Times New Roman",
+            "Georgia",
+            "Courier New",
+            "Segoe UI",
+            "Segoe UI Symbol",
+            "Microsoft YaHei",
+            "SimSun",
+            "Arial",
+        ];
+        let chars = [
+            '\u{2500}', '\u{2502}', '\u{25A0}', '\u{25CF}', '\u{2190}', '\u{2192}', '\u{2260}',
+            '\u{2264}', '\u{03B1}', '\u{03A9}', '\u{0416}', '\u{4E2D}',
+        ];
+        for p in primaries {
+            let Some(p_font) = find_matching_font(system, p, 400, false) else {
+                continue;
+            };
+            let Some(p_name) = dwrite_family_name(&p_font) else {
+                continue;
+            };
+            if !font_has_char(&p_font, u32::from('A')) {
+                continue;
+            }
+            for ch in chars {
+                if font_has_char(&p_font, u32::from(ch)) {
+                    continue;
+                }
+                let sys_fb = avoid_system_match
+                    .then(|| system_fallback_family(engine, system, &p_name, ch))
+                    .flatten();
+                let mut chosen: Vec<String> = Vec::new();
+                for f in fallbacks {
+                    let Some(f_font) = find_matching_font(system, f, 400, false) else {
+                        continue;
+                    };
+                    let Some(f_name) = dwrite_family_name(&f_font) else {
+                        continue;
+                    };
+                    if f_name.eq_ignore_ascii_case(&p_name)
+                        || !font_has_char(&f_font, u32::from(ch))
+                        || chosen.iter().any(|c| c.eq_ignore_ascii_case(&f_name))
+                    {
+                        continue;
+                    }
+                    if chosen.is_empty()
+                        && avoid_system_match
+                        && sys_fb
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&f_name))
+                    {
+                        continue;
+                    }
+                    chosen.push(f_name);
+                    if chosen.len() == 2 {
+                        let f2 = chosen.pop()?;
+                        let f1 = chosen.pop()?;
+                        return Some((p_name, f1, f2, ch));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn per_span_font_fallback_chains() {
+        let engine = engine();
+        let Some((p, f1, f2, ch)) = find_fallback_pair(&engine, false) else {
+            eprintln!("no suitable (primary, fallback1, fallback2, char) tuple found: skipped");
+            return;
+        };
+        let style = |family: &str| ResolvedTextStyle {
+            font_family: Some(FontFamily::new(family)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let chunk = format!("A{ch}");
+        let mut t = text(&[
+            (&chunk, style(&format!("{p}, {f1}"))),
+            (&chunk, style(&format!("{p}, {f2}"))),
+        ]);
+        t.paragraph_strut = Some(style("Segoe UI"));
+        let (_, layout) = layout_of(&engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        let fam = |offset| family_at_utf16(l, offset).unwrap_or_default();
+        assert!(fam(0).eq_ignore_ascii_case(&p), "{} vs {p}", fam(0));
+        assert!(fam(1).eq_ignore_ascii_case(&f1), "{} vs {f1}", fam(1));
+        assert!(fam(2).eq_ignore_ascii_case(&p), "{} vs {p}", fam(2));
+        assert!(fam(3).eq_ignore_ascii_case(&f2), "{} vs {f2}", fam(3));
+    }
+
+    #[test]
+    fn root_fallback_does_not_bleed_into_other_spans() {
+        let engine = engine();
+        let Some((p, f1, f2, ch)) = find_fallback_pair(&engine, true) else {
+            eprintln!("no suitable (primary, fallback1, fallback2, char) tuple found: skipped");
+            return;
+        };
+        let style = |family: &str| ResolvedTextStyle {
+            font_family: Some(FontFamily::new(family)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let root = style(&format!("{p}, {f1}"));
+        let chunk = format!("A{ch}");
+        let mut t = text(&[
+            (&chunk, root),
+            (&chunk, style(&format!("{p}, {f2}"))),
+            (&chunk, style(&p)),
+        ]);
+        t.paragraph_strut = Some(root);
+        let (_, layout) = layout_of(&engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        let fam = |offset| family_at_utf16(l, offset).unwrap_or_default();
+        assert!(fam(0).eq_ignore_ascii_case(&p), "{} vs {p}", fam(0));
+        assert!(fam(1).eq_ignore_ascii_case(&f1), "{} vs {f1}", fam(1));
+        assert!(fam(2).eq_ignore_ascii_case(&p), "{} vs {p}", fam(2));
+        assert!(fam(3).eq_ignore_ascii_case(&f2), "{} vs {f2}", fam(3));
+        assert!(fam(4).eq_ignore_ascii_case(&p), "{} vs {p}", fam(4));
+        let plain_fb = fam(5);
+        assert!(!plain_fb.is_empty());
+        assert!(
+            !plain_fb.eq_ignore_ascii_case(&f1),
+            "root fallback {f1} bled into plain span ({plain_fb})"
+        );
+        assert!(!plain_fb.eq_ignore_ascii_case(&p), "{plain_fb} vs {p}");
+    }
+
+    #[test]
+    fn unlisted_glyphs_still_use_system_fallback() {
+        let engine = engine();
+        let Some(system) = engine.system.as_ref() else {
+            return;
+        };
+        let (Some(impact), Some(georgia)) = (
+            find_matching_font(system, "Impact", 400, false),
+            find_matching_font(system, "Georgia", 400, false),
+        ) else {
+            eprintln!("Impact or Georgia is not installed: skipped");
+            return;
+        };
+        if !font_has_char(&impact, u32::from('A'))
+            || font_has_char(&impact, u32::from('中'))
+            || font_has_char(&georgia, u32::from('中'))
+            || font_has_char(&impact, u32::from('文'))
+            || font_has_char(&georgia, u32::from('文'))
+        {
+            eprintln!("Impact/Georgia CJK coverage differs from expected: skipped");
+            return;
+        }
+        let style = |family: &str| ResolvedTextStyle {
+            font_family: Some(FontFamily::new(family)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let mut t = text(&[("A中文", style("Impact, Georgia"))]);
+        t.paragraph_strut = Some(style("Segoe UI"));
+        let (_, layout) = layout_of(&engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        let fam = |offset| family_at_utf16(l, offset).unwrap_or_default();
+        assert!(fam(0).eq_ignore_ascii_case("Impact"), "{}", fam(0));
+        for (offset, ch) in [(1, '中'), (2, '文')] {
+            let f = fam(offset);
+            assert!(!f.is_empty(), "no font for {ch}");
+            assert!(!f.eq_ignore_ascii_case("Impact"), "{ch} used {f}");
+            assert!(!f.eq_ignore_ascii_case("Georgia"), "{ch} used {f}");
+            assert_ne!(glyph_at_utf16(l, offset), Some(0), "tofu glyph for {ch}");
+        }
+    }
+
+    /// Registered fonts work as both primary and fallback inside inline spans
+    /// when a paragraph uses per-span fallback chains.
+    ///
+    /// Part of `registered_fonts_lay_out`, after it registers Pacifico.
+    fn a_registered_font_works_in_span_fallback_chains(engine: &DWriteTextEngine) {
+        let family = |name: &str| ResolvedTextStyle {
+            font_family: Some(FontFamily::new(name)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let custom = engine.custom().expect("custom collection");
+        let system = engine.system.as_ref().expect("system collection");
+        let pacifico = find_matching_font(&custom, "Pacifico", 400, false).expect("Pacifico");
+        let consolas = find_matching_font(system, "Consolas", 400, false).expect("Consolas");
+        let ch = [
+            '\u{2500}', '\u{2502}', '\u{2190}', '\u{2192}', '\u{2260}', '\u{03B1}', '\u{0416}',
+        ]
+        .into_iter()
+        .find(|&c| {
+            !font_has_char(&pacifico, u32::from(c)) && font_has_char(&consolas, u32::from(c))
+        })
+        .expect("character missing from Pacifico and present in Consolas");
+        let chunk = format!("A{ch}");
+        let mut t = text(&[(&chunk, family("Pacifico, Consolas"))]);
+        t.paragraph_strut = Some(family("Segoe UI"));
+        let (_, layout) = layout_of(engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        assert_eq!(family_at_utf16(l, 0).as_deref(), Some("Pacifico"));
+        assert_eq!(family_at_utf16(l, 1).as_deref(), Some("Consolas"));
+
+        // System primary with registered Pacifico as fallback, including ASCII
+        // when the primary font lacks it (for example an icon or symbol font).
+        let primaries = [
+            "Segoe MDL2 Assets",
+            "Segoe Fluent Icons",
+            "Marlett",
+            "Symbol",
+            "Impact",
+            "Consolas",
+            "Times New Roman",
+        ];
+        let chars = [
+            'A', 'g', 'e', '\u{00E9}', '\u{0101}', '\u{0142}', '\u{20AC}',
+        ];
+        let pair = primaries.into_iter().find_map(|p| {
+            let font = find_matching_font(system, p, 400, false)?;
+            let p_name = dwrite_family_name(&font)?;
+            let c = chars.into_iter().find(|&c| {
+                !font_has_char(&font, u32::from(c)) && font_has_char(&pacifico, u32::from(c))
+            })?;
+            Some((p_name, c))
+        });
+        let (p_name, c) = pair.expect("system font lacking a glyph Pacifico provides");
+        let mut t = text(&[(&c.to_string(), family(&format!("{p_name}, Pacifico")))]);
+        t.paragraph_strut = Some(family("Segoe UI"));
+        let (_, layout) = layout_of(engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        assert_eq!(
+            family_at_utf16(l, 0).as_deref(),
+            Some("Pacifico"),
+            "primary={p_name}, char={c:?}"
+        );
     }
 
     /// An inline span whose family is a system font is looked up in the
@@ -9844,6 +10412,7 @@ mod tests {
                 M32: m32,
             };
             let painter = Painter {
+                fill: None,
                 dc: &gfx.dc,
                 brush: &brush,
                 res: &res,
@@ -9858,6 +10427,7 @@ mod tests {
                 "scale={scale} m32={m32} y={y}: dev_y={dev_y}"
             );
             let x_painter = Painter {
+                fill: None,
                 transform: Matrix3x2 {
                     M31: m32,
                     M32: 0.0,
@@ -9873,6 +10443,7 @@ mod tests {
             );
         }
         let rotated = Painter {
+            fill: None,
             dc: &gfx.dc,
             brush: &brush,
             res: &res,
@@ -9945,6 +10516,7 @@ mod tests {
                         255, 255, 255, 255,
                     ))));
                     let painter = Painter {
+                        fill: None,
                         dc: &gfx.dc,
                         brush: &brush,
                         res: &res,
@@ -10800,7 +11372,7 @@ mod tests {
         let state = prepared.transient.dwrite.borrow();
         let text_layout = &state.as_ref().unwrap().layout;
         let units = prepared.laid();
-        let format = engine.format(&attributed, false).unwrap();
+        let format = engine.format(&attributed, false, true).unwrap();
         // SAFETY: the format and UTF-16 buffer are live for the call.
         let layout = unsafe {
             engine
@@ -10958,6 +11530,7 @@ mod tests {
                     255, 255, 255, 255,
                 ))));
                 let painter = Painter {
+                    fill: None,
                     dc: &gfx.dc,
                     brush: &brush,
                     res: &res,

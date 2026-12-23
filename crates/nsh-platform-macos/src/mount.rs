@@ -426,6 +426,17 @@ impl Mounter {
             }));
     }
 
+    /// Shows the texts `rasters` painted again out of sparse atlases
+    /// ([`crate::text::Rasters::take_moved`]) in their views, which let go
+    /// of the old atlases.
+    pub(crate) fn show_moved(&self, mut rasters: crate::text::Rasters) {
+        for (id, moved, from) in rasters.take_moved() {
+            if let Some(view) = self.get(id) {
+                view.show_moved(moved, from);
+            }
+        }
+    }
+
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
@@ -438,14 +449,10 @@ impl Mounter {
                 }
             }
         }
-        // Texts the batch left alone, painted again out of sparse atlases.
-        for (id, moved, from) in self.rasters.take_moved() {
-            if let Some(view) = self.get(id) {
-                view.show_moved(moved, from);
-            }
-        }
-        // Pictures of items the batch did not apply (their views gone).
-        self.rasters = crate::text::Rasters::default();
+        // Texts the batch left alone, painted again out of sparse atlases;
+        // the pictures of items it did not apply (their views gone) go.
+        let rasters = std::mem::take(&mut self.rasters);
+        self.show_moved(rasters);
         self.draw_shown();
         crate::view::compact_gone_leaves();
         self.deleting.clear();
@@ -737,6 +744,10 @@ impl Mounter {
                 crate::transition::style_changed(surface, view, old);
                 view.moved();
                 crate::decor::style_changed(view, old);
+                // `backgroundClip: "text"` paints in the text's own picture.
+                if view.state().text.is_some() && text_background_changed(old, style) {
+                    self.draw_when_shown(view, Damage::All);
+                }
                 // A leaf that gets a decoration becomes a view (#2066).
                 view.settle_leaf();
                 crate::access::style_changed(view, old);
@@ -1236,4 +1247,13 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
             }
         }
     });
+}
+
+/// Whether what `backgroundClip: "text"` paints inside a text changed.
+fn text_background_changed(old: &nsh_core::ViewStyle, new: &nsh_core::ViewStyle) -> bool {
+    fn clipped(s: &nsh_core::ViewStyle) -> Option<(nsh_core::Color, &[nsh_core::Gradient])> {
+        let e = s.effects.as_deref().filter(|e| e.background_clip_text)?;
+        Some((s.background_color, &e.background_images[..]))
+    }
+    clipped(old) != clipped(new)
 }

@@ -309,6 +309,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     // player started (`player.baseURL`), not the realm's document's.
     setBase(value) { base = value; },
     rootProp: (name, value) => prop(root, name, value),
+    rootCommand: name => call(314, [values.nodeIds.get(root), name]),
     listen(node, name, value) {
       let events = handlers.get(node);
       if (!events) handlers.set(node, events = new Map());

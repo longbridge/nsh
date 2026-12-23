@@ -436,7 +436,7 @@ function Unsaved() {
               color: colors.text,
               backgroundColor: colors.field,
               borderWidth: 1,
-              borderColor: focused() ? colors.accent : colors.fieldBorder,
+              borderColor: focused() ? colors.text : colors.fieldBorder,
               borderRadius: radius.control,
               ...finish.field,
             }}
@@ -496,7 +496,7 @@ function Headerless() {
             </Section>
           </Appear>
           <View style={{ flex: 1 }} />
-          <Button label="Back" onPress={() => nav.pop()} />
+          <Button variant="secondary" label="Back" onPress={() => nav.pop()} />
         </View>
       </View>
     </NavPage>
@@ -568,7 +568,7 @@ function ModalBody(props: { title: string; note: string; body: string; fullScree
           <Insets />
         </Section>
         <View style={{ flex: 1 }} />
-        <Button label="Close" onPress={props.onClose} />
+        <Button variant="secondary" label="Close" onPress={props.onClose} />
       </View>
     </View>
   );

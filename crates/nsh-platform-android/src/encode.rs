@@ -21,13 +21,14 @@
 use jni::objects::GlobalRef;
 use nsh_core::{
     AccessibilityCurrent, AccessibilityRole, AudioSession, AutoCapitalize, AutoFill, BorderStyle,
-    Checked, Color, Command, DialogButtonStyle, EditAction, HeaderTitleAlign, InputConfig,
-    KeyCapture, KeyboardDismissMode, KeyboardTaps, KeyboardType, LayoutCurve, LayoutProperty,
-    LayoutTransition, LiveRegion, ModalAnimation, ModalPresentation, MountBatch, MountItem,
-    NativeProps, NodeId, PanDirection, PanEdge, PointerEvents, ResizeMode, ReturnKeyType,
-    ScreenAnimation, ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior, ViewKind,
-    ViewProps, ViewStyle, WebSource,
+    Checked, ClipPath, Color, Command, DialogButtonStyle, EditAction, HeaderTitleAlign,
+    InputConfig, KeyCapture, KeyboardDismissMode, KeyboardTaps, KeyboardType, LayoutCurve,
+    LayoutProperty, LayoutTransition, LiveRegion, ModalAnimation, ModalPresentation, MountBatch,
+    MountItem, NativeProps, NodeId, PanDirection, PanEdge, PointerEvents, ResizeMode,
+    ReturnKeyType, ScreenAnimation, ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior,
+    ViewKind, ViewProps, ViewStyle, WebSource,
     audio::AudioCommand,
+    canvas::FillRule,
     geometry::{DefiniteLength, REM_SIZE},
 };
 use rustc_hash::FxHashSet;
@@ -1310,22 +1311,49 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
         }
     }
     e.bool(s.backface_hidden);
-    // `clipPath`: whether there is one, then each edge's offset (points)
-    // and fraction (top, right, bottom, left), then the radii from the top
-    // left (`Mounter.style`).
-    let clip = s.clip_path();
-    e.bool(clip.is_some());
-    let clip = clip.copied().unwrap_or_default();
-    for v in clip.offsets.to_array() {
-        e.float(v.0);
-    }
-    for v in clip.fractions.to_array() {
-        e.float(v.0);
-    }
-    for v in clip.radii.to_array() {
-        e.float(v.0);
-    }
+    clip_path(e, s.clip_path());
     effects(e, s);
+}
+
+/// `clipPath` (`Mounter.style`): its kind (0 none, 1 inset, 2 and 3 a
+/// `nonzero` and an `evenodd` polygon), then an inset's edges' offsets
+/// (points; top, right, bottom, left), their fractions and its radii from the
+/// top left, or a polygon's number of points, their offsets (points; x, y)
+/// and their fractions.
+fn clip_path(e: &mut Encoded, clip: Option<&ClipPath>) {
+    match clip {
+        Some(ClipPath::Inset(clip)) => {
+            e.int(1);
+            for v in clip.offsets.to_array() {
+                e.float(v.0);
+            }
+            for v in clip.fractions.to_array() {
+                e.float(v.0);
+            }
+            for v in clip.radii.to_array() {
+                e.float(v.0);
+            }
+        }
+        Some(ClipPath::Polygon {
+            fill_rule, points, ..
+        }) => {
+            e.int(match fill_rule {
+                FillRule::NonZero => 2,
+                FillRule::EvenOdd => 3,
+            });
+            e.int(points.len() as i32);
+            for (_, offset) in points.iter() {
+                e.float(offset.x.0);
+                e.float(offset.y.0);
+            }
+            for (fraction, _) in points.iter() {
+                e.float(fraction.x.0);
+                e.float(fraction.y.0);
+            }
+        }
+        // `#[non_exhaustive]`: core has no other shape.
+        Some(_) | None => e.int(0),
+    }
 }
 
 /// An angle in the degrees `Decor.java` takes, rounded to 1e-4 so that
@@ -1422,6 +1450,8 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
     }
     gradients(e, fx.map_or(&[][..], |f| &f.background_images[..]));
     gradients(e, fx.map_or(&[][..], |f| &f.mask_images[..]));
+    // `backgroundClip: "text"`: the background fills a text's glyphs, not its box.
+    e.bool(fx.is_some_and(|f| f.background_clip_text));
     let filter_list = |e: &mut Encoded, list: &[Filter]| {
         // Color filters as one composed matrix, then blur, then the drop
         // shadow (what Android's render effects take): the widest of the
