@@ -1373,3 +1373,99 @@ fn a_thumb_is_centered_on_a_track_styled_without_an_indicator() {
         );
     }
 }
+
+#[test]
+fn off_grid_value_in_a_short_last_step_decrements_to_the_last_grid_value() {
+    #[derive(Clone, PartialEq, Props)]
+    struct ShortLastStepProps {
+        initial: f64,
+    }
+    #[component]
+    fn ShortLastStep(props: ShortLastStepProps) -> impl IntoElement {
+        let value = signal(SliderValue::Single(props.initial));
+        let changes = signal(Vec::<String>::new());
+        let ends = signal(Vec::<String>::new());
+        view()
+            .child(
+                view().p(px(20.0)).child(
+                    slider()
+                        .min(0.0)
+                        .max(10.0)
+                        .step(3.0)
+                        .accessibility_label("Volume")
+                        .track_style(|s| s.w(px(200.0)).h(px(20.0)).justify_center())
+                        .indicator_style(|s| s.h(px(4.0)))
+                        .thumb_style(|s| s.size(px(10.0)))
+                        .value(move || value.get())
+                        .on_change(move |v: &SliderValue| {
+                            changes.update(|c| c.push(show(*v)));
+                            value.set(*v);
+                        })
+                        .on_change_end(move |v: &SliderValue| ends.update(|e| e.push(show(*v)))),
+                ),
+            )
+            .child(text(move || format!("Value {}", show(value.get()))))
+            .child(text(move || {
+                format!("Changes {}", changes.get().join(", "))
+            }))
+            .child(text(move || format!("Ends {}", ends.get().join(", "))))
+    }
+    let start_short = |initial: f64| {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<ShortLastStep>(
+                move || ShortLastStepProps { initial },
+            ))
+        };
+        config.environment.os = Os::Linux;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.wait_for("text:Ends").unwrap();
+        app
+    };
+
+    // Keyboard down from 9.8 lands on 9, not 6, then steps to 6.
+    let mut app = start_short(9.8);
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    app.press_key("down").unwrap();
+    app.wait_for("text:Value 6").unwrap();
+    assert!(app.shows("Changes 9, 6"));
+    assert!(app.shows("Ends 9, 6"));
+
+    // Screen reader decrement from 9.8 also lands on 9, then 6.
+    let mut app = start_short(9.8);
+    accessibility_action(&mut app, "label:Volume", "decrement");
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    accessibility_action(&mut app, "label:Volume", "decrement");
+    app.wait_for("text:Value 6").unwrap();
+    assert!(app.shows("Changes 9, 6"));
+    assert!(app.shows("Ends 9, 6"));
+
+    // Stepping up from 7.0 lands on 9, not 10, then reaches 10.
+    let mut app = start_short(7.0);
+    app.press_key("tab").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 10").unwrap();
+    assert!(app.shows("Changes 9, 10"));
+    assert!(app.shows("Ends 9, 10"));
+
+    // Screen reader increment from 7.0 also lands on 9, then 10.
+    let mut app = start_short(7.0);
+    accessibility_action(&mut app, "label:Volume", "increment");
+    app.wait_for("text:Value 9").unwrap();
+    assert!(app.shows("Changes 9"));
+    assert!(app.shows("Ends 9"));
+    accessibility_action(&mut app, "label:Volume", "increment");
+    app.wait_for("text:Value 10").unwrap();
+    assert!(app.shows("Changes 9, 10"));
+    assert!(app.shows("Ends 9, 10"));
+}
