@@ -43,6 +43,10 @@ fn Images(props: ImagesProps) -> impl IntoElement {
 /// A 200 x 100 image alone in its paragraph (or, a block, between the
 /// paragraphs), then `after`.
 fn image_session(block: bool) -> EditorSession {
+    session_of(block, json!({"src": "a.png", "width": 200, "height": 100}))
+}
+
+fn session_of(block: bool, attrs: serde_json::Value) -> EditorSession {
     let schema = schema();
     let mut spec = schema.spec().clone();
     if block {
@@ -51,7 +55,7 @@ fn image_session(block: bool) -> EditorSession {
         image.group = Some("block".into());
     }
     let schema = nsh_base::rich_editor::model::Schema::new(spec).unwrap();
-    let image = json!({"type": "image", "attrs": {"src": "a.png", "width": 200, "height": 100}});
+    let image = json!({"type": "image", "attrs": attrs});
     let image = match block {
         true => image,
         false => json!({"type": "paragraph", "content": [image]}),
@@ -126,4 +130,85 @@ fn an_image_shrinks_with_the_box_its_classes_give() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_image_stands_where_its_box_places_it() {
+    let sized = json!({"src": "a.png", "width": 200, "height": 100});
+    // Its height is not known until it loads.
+    let loading = json!({"src": "a.png", "width": 200});
+    // In the box: the image's x, y, width and height; then the box's size.
+    let cases = [
+        (false, &sized, "w-full", [0, 0, 200, 100, 400, 100]),
+        (
+            false,
+            &sized,
+            "w-full justify-center items-center",
+            [100, 0, 200, 100, 400, 100],
+        ),
+        (
+            false,
+            &sized,
+            "md:w-full flex-row justify-center",
+            [100, 0, 200, 100, 400, 100],
+        ),
+        (
+            false,
+            &sized,
+            "w-full max-h-[40px]",
+            [0, 0, 80, 40, 400, 40],
+        ),
+        (
+            false,
+            &sized,
+            "items-center max-h-[40px]",
+            [0, 0, 80, 40, 80, 40],
+        ),
+        (false, &loading, "", [0, 0, 200, 0, 200, 0]),
+        (true, &sized, "items-center", [100, 0, 200, 100, 400, 100]),
+        (true, &sized, "items-end", [200, 0, 200, 100, 400, 100]),
+        (
+            true,
+            &sized,
+            "max-h-[40px] flex-row",
+            [0, 0, 80, 40, 400, 40],
+        ),
+        (true, &loading, "", [0, 0, 200, 0, 400, 0]),
+    ];
+    let sessions: Vec<_> = cases
+        .iter()
+        .map(|(block, attrs, ..)| session_of(*block, (*attrs).clone()))
+        .collect();
+    let classes: Vec<_> = cases.iter().map(|case| case.2.to_owned()).collect();
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(2000.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Images>(move || {
+            ImagesProps {
+                sessions: sessions.clone(),
+                loose: false,
+                classes: classes.clone(),
+            }
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let nodes = app.screen().layout_nodes();
+    let images: Vec<_> = nodes.iter().filter(|n| n.kind == ViewKind::Image).collect();
+    assert_eq!(images.len(), cases.len());
+    for ((block, _, class, expected), image) in cases.iter().zip(images) {
+        let parent = |n: &nsh_testing::LayoutNode| {
+            nodes.iter().find(|p| p.id == n.parent).expect("a parent")
+        };
+        let (image, around) = (image.bounds, parent(parent(image)).bounds);
+        let got = [
+            image.origin.x - around.origin.x,
+            image.origin.y - around.origin.y,
+            image.size.width,
+            image.size.height,
+            around.size.width,
+            around.size.height,
+        ]
+        .map(|side| side.0.round() as i32);
+        assert_eq!(got, *expected, "block={block} {class:?}");
+    }
 }

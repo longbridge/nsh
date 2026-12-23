@@ -102,6 +102,13 @@ fn is_gap_class(class: &str) -> bool {
         .is_some_and(|value| !value.starts_with("x-"))
 }
 
+/// Whether `class` sets a width (`w-full`, `size-10`), under any variants.
+fn is_width_class(class: &str) -> bool {
+    let utility = class.rsplit(':').next().unwrap_or(class);
+    let utility = utility.trim_start_matches('!');
+    (utility.starts_with("w-") && utility != "w-auto") || utility.starts_with("size-")
+}
+
 /// `el` with the classes and styles of each part of `list`, in order.
 pub(crate) fn parts<E: Element>(el: E, rv: &Rv, list: &'static [Part]) -> E {
     let props = rv.props;
@@ -1206,6 +1213,8 @@ fn image_of(node: &Node) -> (View, impl Fn() -> f32 + Copy + 'static) {
     let size = move || image_box(width, height, natural.get());
     let aspect = move || match size() {
         (w, h) if w > 0.0 && h > 0.0 => w / h,
+        // The height is not known yet: next to none, as `size` says.
+        (w, _) if w > 0.0 => 1e6,
         _ => 1.0,
     };
     // The app's classes are on the node's box, which may be smaller than the
@@ -1219,7 +1228,6 @@ fn image_of(node: &Node) -> (View, impl Fn() -> f32 + Copy + 'static) {
         .max_w_full()
         .min_h(px(0.0))
         .flex_shrink_1()
-        .self_start()
         .child(
             view()
                 .w_full()
@@ -2563,11 +2571,32 @@ fn leaf(
     if render_kind(&node) == Some("image") {
         // In a line the node's box is as wide as the image, not as the text:
         // both boxes keep the image's aspect ratio, so capped on one side
-        // they narrow on the other.
-        let (image, aspect) = image_of(&node);
-        return styled(view_box().aspect_ratio(aspect))
-            .child(image.aspect_ratio(aspect))
-            .into_element();
+        // they narrow on the other. A box the app gives a width keeps that,
+        // is as high as the image and places the image in it.
+        let class_node = node.clone();
+        let sized = computed(move || {
+            props.classes.with(|c| {
+                parts::node_classes(c, &class_node)
+                    .iter()
+                    .flat_map(|classes| classes.split_whitespace())
+                    .any(is_width_class)
+            }) || props.styles.with(|s| {
+                parts::node_styles(s, &class_node)
+                    .iter()
+                    .flat_map(|style| style.decls())
+                    .any(|decl| matches!(decl, StyleDecl::Set(StyleKey::Width, _)))
+            })
+        });
+        return dynamic(move || {
+            let (image, aspect) = image_of(&node);
+            if sized.get() {
+                styled(view_box()).child(image)
+            } else {
+                styled(view_box().aspect_ratio(aspect))
+                    .child(image.aspect_ratio(aspect).self_start())
+            }
+        })
+        .into_element();
     }
     if let Some(drawn) = drawn {
         let (class_node, style_node) = (node.clone(), node);
