@@ -779,6 +779,14 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
         input.cursor_changed.set(true);
     }
     crate::file_drop::invalidate_subtree(surface, view);
+    // Before the presses and the hover: a state report carries every state of
+    // its view, and the core, which blurred the removed view, would take
+    // `FOCUSED` for a new focus. A modal reports the blur in it as it is
+    // dismissed.
+    if view.kind() != ViewKind::Modal {
+        crate::keyboard::forget(surface, view);
+    }
+    crate::text_input::removed(surface, view);
     clear_removed_captures(surface, view);
     let mut left = Vec::new();
     input.hovered.borrow_mut().retain(|v| {
@@ -812,7 +820,6 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
         input.last_key.set(Key::Mouse);
         input.last_pen.set(None);
     }
-    crate::text_input::removed(surface, view);
 }
 
 /// Whether node `id` is `root` or a mounted descendant of `root`.
