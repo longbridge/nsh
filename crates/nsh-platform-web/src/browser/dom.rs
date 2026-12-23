@@ -12,7 +12,7 @@ use nsh_core::{
 use super::{
     bindings::Bindings,
     compat, protocol,
-    values::{Value, invoke},
+    values::{Args, Value, invoke},
 };
 
 struct Node {
@@ -375,7 +375,7 @@ impl Dom {
                 }
             }
             6 => {
-                let value = value.call(&Value(0), &Value::array([])?)?;
+                let value = value.call0()?;
                 self.flatten(value, previous, out, depth + 1)?;
             }
             _ => {
@@ -588,10 +588,10 @@ impl Dom {
             }
         }
     }
-    pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         match op {
             315 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let call = args.index(2)?.as_number().unwrap_or(0.0) as u32;
                 // `ref.measureScrollPosition()` names what it measures.
                 let command = match args.index(1)?.index(0)?.as_string().as_deref() {
@@ -605,11 +605,11 @@ impl Dom {
                 Ok(Value(0))
             }
             317 => {
-                self.mark_disposed(&args.index(0)?)?;
+                self.mark_disposed(args.index(0)?)?;
                 Ok(Value(0))
             }
             316 => {
-                let host = Self::id(&args.index(0)?)?;
+                let host = Self::id(args.index(0)?)?;
                 self.bindings.ops.borrow_mut().push(Op::SetListened {
                     host,
                     listened: args.index(1)?.truthy(),
@@ -644,7 +644,7 @@ impl Dom {
                     .as_string()
                     .ok_or_else(|| PropError("invalid command".into()))?;
                 if let Some(command) =
-                    protocol::decode_command(&name, compat::Value::new(args.index(2)?))?
+                    protocol::decode_command(&name, compat::Value::new(args.index(2)?.clone()))?
                 {
                     self.bindings
                         .ops
@@ -669,14 +669,14 @@ impl Dom {
                 self.new_node(None, Some(text))
             }
             302 => {
-                let parent = Self::id(&args.index(0)?)?;
+                let parent = Self::id(args.index(0)?)?;
                 let child = args.index(1)?;
                 let before = args.index(2)?.node();
-                self.insert(parent, child, before)?;
+                self.insert(parent, child.clone(), before)?;
                 Ok(Value(0))
             }
             303 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let name = args
                     .index(1)?
                     .as_string()
@@ -703,8 +703,13 @@ impl Dom {
                     other => (id, tag, other),
                 };
                 let mut warnings = protocol::Warnings::deferred();
-                let decoded =
-                    protocol::decode_prop(id, tag, name, compat::Value::new(value), &mut warnings)?;
+                let decoded = protocol::decode_prop(
+                    id,
+                    tag,
+                    name,
+                    compat::Value::new(value.clone()),
+                    &mut warnings,
+                )?;
                 self.warnings.borrow_mut().merge(warnings);
                 if let Some(op) = decoded {
                     self.bindings.ops.borrow_mut().push(op);
@@ -712,7 +717,7 @@ impl Dom {
                 Ok(Value(0))
             }
             304 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let text = args
                     .index(1)?
                     .as_string()
@@ -721,7 +726,7 @@ impl Dom {
                 Ok(Value(0))
             }
             305 | 309 => {
-                let id = Self::id(&args.index(0)?)?;
+                let id = Self::id(args.index(0)?)?;
                 let name = args
                     .index(1)?
                     .as_string()
@@ -748,7 +753,7 @@ impl Dom {
                 Ok(Value(0))
             }
             308 => {
-                let parent = Self::id(&args.index(0)?)?;
+                let parent = Self::id(args.index(0)?)?;
                 let value = args.index(1)?;
                 let old = args.index(2)?;
                 let before = args.index(3)?.node();
@@ -756,7 +761,7 @@ impl Dom {
                     .map(|index| old.index(index))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut next = Vec::new();
-                self.flatten(value, &previous, &mut next, 0)?;
+                self.flatten(value.clone(), &previous, &mut next, 0)?;
                 let next_ids = next.iter().map(Self::id).collect::<Result<Vec<_>, _>>()?;
                 let prev_ids = previous
                     .iter()
@@ -823,8 +828,8 @@ impl Dom {
                 Value::array(next)
             }
             306 => {
-                let parent = Self::id(&args.index(0)?)?;
-                let child = Self::id(&args.index(1)?)?;
+                let parent = Self::id(args.index(0)?)?;
+                let child = Self::id(args.index(1)?)?;
                 self.remove_child(parent, child)?;
                 Ok(Value(0))
             }

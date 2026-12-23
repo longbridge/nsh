@@ -183,7 +183,7 @@ async function fixture() {
     const wasm = values.bind(raw);
     wasm.nsh_browser_initialize();
     let live = true;
-    const invoke = (op, args) => values.boundary(() => values.with([args], ([id]) => values.result(wasm.nsh_browser_call(op, id))), () => raw.nsh_browser_trace());
+    const invoke = (op, args) => values.boundary(() => values.with(args, ids => values.result(wasm.nsh_browser_call(op, ...ids))), () => raw.nsh_browser_trace());
     const api = createReactive(invoke, () => live, values);
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
@@ -622,7 +622,7 @@ test("a canvas redrawn for long reuses its value slots once their generations ar
   // A slot rests at most once between two accountings, so the generations
   // each moved, modulo 4,096, count the slot's uses.
   let used = 0, t = 0;
-  for (let round = 0; round < 50; round++) {
+  for (let round = 0; round < 90; round++) {
     const before = generations();
     for (let frame = 0; frame < 60; frame++) tick.set(++t);
     used += generations().reduce((sum,generation,i)=>sum+((generation-(before[i]??0))&4095),0);
@@ -2283,6 +2283,50 @@ test("direct signal reads and writes avoid per-field handle unpacking across the
     assert.equal(count.set(2), 2);
     assert.ok(f.valueCalls <= 2, `expected <= 2 value bridge calls for write, got ${f.valueCalls}`);
     assert.equal(count(), 2);
+  } finally { f.close(); }
+});
+
+// #7423: every argument crossed as an item of an array, to be read, retained
+// and released on its own, so a static view took some 200 calls.
+test("making an element takes a few value bridge calls per prop", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    let node;
+    const count = body => { f.resetValueCalls(); body(); return f.valueCalls; };
+    f.api.root(() => {
+      const created = count(() => { node = f.dom.rt.element("view"); });
+      assert.ok(created <= 6, `element: ${created}`);
+      const prop = count(() => f.dom.rt.prop(node, "testID", "a"));
+      assert.ok(prop <= 6, `string prop: ${prop}`);
+      const style = count(() => f.dom.rt.prop(node, "style", { width: 20 }));
+      assert.ok(style <= 15, `style of one property: ${style}`);
+      const effect = count(() => f.api.renderEffect(() => {}));
+      assert.ok(effect <= 5, `effect: ${effect}`);
+      const untracked = count(() => f.api.untracked(() => {}));
+      assert.ok(untracked <= 1, `untracked: ${untracked}`);
+      const computed = count(() => f.api.computed(() => 1));
+      assert.ok(computed <= 5, `computed: ${computed}`);
+    });
+  } finally { f.close(); }
+});
+
+test("call arguments keep their values, missing ones are undefined and text of any length crosses whole", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    // A context's fallback comes back as it was given.
+    const symbol = Symbol("s"), object = {}, fn = () => {};
+    for (const value of [undefined, null, false, true, 0, NaN, 4294967295, -1, "", "é", "😀".repeat(40), "a".repeat(64), "a".repeat(65), symbol, object, fn, 5n]) {
+      assert.ok(Object.is(f.invoke(112, [{}, value]), value), String(value));
+    }
+    assert.equal(f.invoke(112, [{}]), undefined);
+    // Text around the sizes of the buffers it is read into.
+    const { echo } = f.modules().exports.get("test/browser").CallbackBox;
+    for (const text of ["", "a", "é", "a".repeat(32), "a".repeat(33), "a".repeat(31) + "é", "é".repeat(32), "é".repeat(33), "a".repeat(63) + "é", "a".repeat(64), "a".repeat(65), "中".repeat(200), "😀".repeat(200)]) {
+      assert.equal(echo(text), text);
+    }
+    assert.equal(echo("\ud800"), "\ufffd");
+    assert.throws(() => f.invoke(301, [1]), /expected text/);
+    assert.throws(() => f.invoke(301, []), /expected text/);
   } finally { f.close(); }
 });
 
