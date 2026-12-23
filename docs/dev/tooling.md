@@ -716,7 +716,10 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
   while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
-  step is answered within it; a function that throws fails the request and the step. With
+  step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
+  step itself runs on meanwhile, and an answer held longer is owed (`RouteServer::owed`) and passed on in a later step;
+  `nsh/host` and module fakes are answered the same way. A function that throws fails the request and the step it throws
+  in. With
   `TestRun::trace` every app observes its batches and prints them under their step (`print_batch`).
 - `expect` checks values as Jest does, in Rust over the VM's values (`values.rs`), never through JSON: the value it was
   given and each matcher's argument are kept as JS made them (`Kept`, a value `JsHost::retain` keeps, as
