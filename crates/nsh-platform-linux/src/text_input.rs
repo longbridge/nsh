@@ -249,6 +249,11 @@ pub(crate) struct InputState {
     cancelling_composition: Cell<bool>,
     /// A multiline editor's lines of the configured height.
     lines: RefCell<LineBoxes>,
+    /// Does the paragraphs off the screen after a width change.
+    rewrap: RefCell<Option<glib::SourceId>>,
+    /// Does those that scroll on screen before that, in the frame that shows
+    /// them.
+    scrolled: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
     /// JS's value set during a composition, with its count: setting the
     /// text then would reset the input method, so it is applied when the
     /// composition ends.
@@ -708,10 +713,78 @@ impl Drop for InputState {
         {
             window.disconnect(handler);
         }
+        if let Some(source) = self.rewrap.take() {
+            source.remove();
+        }
+        self.forget_scrolled();
     }
 }
 
 impl InputState {
+    /// Gives the paragraphs that came on screen their line boxes before they
+    /// are painted, if a width change left them for later.
+    ///
+    /// Not at once: GTK also scrolls while it lays lines out, and aborts when
+    /// a tag then invalidates one (`gtk_text_view_validate_onscreen`).
+    fn scrolled_lines(self: &Rc<Self>) {
+        if self.lines.borrow().pending.is_none() || self.scrolled.borrow().is_some() {
+            return;
+        }
+        let Some(clock) = self.editor.borrow().widget().frame_clock() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let handler = clock.connect_layout(move |_| {
+            let Some(input) = weak.upgrade() else { return };
+            input.forget_scrolled();
+            if let Editor::Area { scroller, view } = &*input.editor.borrow() {
+                let composition = input.composition.borrow();
+                let preedit = composition.as_deref().unwrap_or_default();
+                let height = scroller.height() as f32;
+                input.lines.borrow_mut().on_screen(view, height, preedit);
+                // GTK lays the lines out in this frame's layout, not as it
+                // paints them.
+                view.queue_allocate();
+            }
+        });
+        clock.request_phase(gtk::gdk::FrameClockPhase::LAYOUT);
+        *self.scrolled.borrow_mut() = Some((clock, handler));
+    }
+
+    fn forget_scrolled(&self) {
+        if let Some((clock, handler)) = self.scrolled.take() {
+            clock.disconnect(handler);
+        }
+    }
+
+    /// Does the paragraphs a width change left for later once the main loop
+    /// is idle, a slice at a time.
+    fn rewrap(self: &Rc<Self>) {
+        if self.lines.borrow().pending.is_none() || self.rewrap.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let source = glib::idle_add_local_full(LineBoxes::PRIORITY.into(), move || {
+            let Some(input) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let more = match &*input.editor.borrow() {
+                Editor::Area { view, .. } => {
+                    let composition = input.composition.borrow();
+                    let preedit = composition.as_deref().unwrap_or_default();
+                    input.lines.borrow_mut().rest(view, preedit)
+                }
+                Editor::Line(_) => false,
+            };
+            if !more {
+                input.rewrap.take();
+                input.forget_scrolled();
+            }
+            more.into()
+        });
+        *self.rewrap.borrow_mut() = Some(source);
+    }
+
     /// Gives the paragraphs an edit touched their line boxes.
     fn edited_lines(&self) {
         let Editor::Area { view, .. } = &*self.editor.borrow() else {
@@ -895,6 +968,8 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         composition: RefCell::new(None),
         cancelling_composition: Cell::new(false),
         lines: RefCell::default(),
+        rewrap: RefCell::default(),
+        scrolled: RefCell::default(),
         held: RefCell::new(None),
         cx: std::cell::OnceCell::new(),
         window: RefCell::new(None),
@@ -1037,6 +1112,18 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
                     c.deleted(&input);
                 }
             });
+            // Text copied from this editor brings its tags when it is pasted,
+            // after its paragraphs have their own (which hold `lines` as they
+            // are set).
+            let c = cx.clone();
+            buffer.connect_apply_tag(move |b, _, _, _| {
+                if c.input
+                    .upgrade()
+                    .is_some_and(|i| i.lines.try_borrow().is_ok())
+                {
+                    b.stop_signal_emission_by_name("apply-tag");
+                }
+            });
             let c = cx.clone();
             view.connect_paste_clipboard(move |view| {
                 if !c.pasting(view.upcast_ref()) {
@@ -1063,7 +1150,12 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
             // Scrolling the text moves the caret.
             let c = cx.clone();
             let adjustment = scroller.vadjustment();
-            adjustment.connect_value_changed(move |_| c.caret_moved());
+            adjustment.connect_value_changed(move |_| {
+                if let Some(input) = c.input.upgrade() {
+                    input.scrolled_lines();
+                }
+                c.caret_moved();
+            });
             // And moves a built-in bar's thumb, as the text's size does.
             let c = cx.clone();
             adjustment.connect_value_changed(move |_| c.scrolled());
@@ -1206,6 +1298,12 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             attach(cx, &editor, &input);
         }
         *input.editor.borrow_mut() = editor.clone();
+        // The tags are the old editor's.
+        let width = input.lines.borrow().width;
+        input.lines.replace(LineBoxes {
+            width,
+            ..Default::default()
+        });
         crate::access::editor_replaced(surface, view, &editor.widget());
         input.replace_text(&text);
         place(view, &input);
@@ -1358,7 +1456,7 @@ fn auto_focus(input: &Rc<InputState>, editor: &Editor) {
 }
 
 /// Places the editor and the placeholder at the content box.
-fn place(view: &NshView, input: &InputState) {
+fn place(view: &NshView, input: &Rc<InputState>) {
     let content = input.content.get().unwrap_or_else(|| {
         let f = view.state().frame;
         Bounds {
@@ -1458,7 +1556,9 @@ fn place(view: &NshView, input: &InputState) {
             let width = content.size.width.0.ceil() as i32;
             let composition = input.composition.borrow();
             let preedit = composition.as_deref().unwrap_or_default();
-            input.lines.borrow_mut().wrap(text, width, preedit);
+            let height = content.size.height.0;
+            input.lines.borrow_mut().wrap(text, width, height, preedit);
+            input.rewrap();
             view.set_native(scroller, content);
         }
     }
@@ -1487,6 +1587,11 @@ fn place(view: &NshView, input: &InputState) {
 /// ([`natural_factors`]): one for the whole paragraph would squeeze the lines
 /// that hold only the main font.
 ///
+/// Those lines depend on the width. As GTK does with its own line layout, a
+/// width change does the paragraphs on screen at once ([`Self::on_screen`])
+/// and the rest while the main loop is idle ([`Self::rest`]). Until then they
+/// keep the boxes of an older width, a few pixels off.
+///
 /// GTK gives an input method's composition no line height: one in a taller
 /// fallback font makes its own line taller until it is committed, with
 /// either kind of line.
@@ -1502,6 +1607,9 @@ struct LineBoxes {
     main: (f32, f32),
     /// The tags of the text that does not have the main font's box.
     tags: Vec<(ParagraphBox, gtk::TextTag)>,
+    /// A tag without a look, on the text whose boxes may be another width's.
+    /// It moves with the text as that is edited.
+    pending: Option<gtk::TextTag>,
     /// The character range edited, until the buffer says it has changed.
     edited: Option<(i32, i32)>,
 }
@@ -1519,6 +1627,13 @@ struct Measured {
 }
 
 impl LineBoxes {
+    /// Just before GTK lays out the lines off the screen, which it then does
+    /// once, and after input and painting.
+    const PRIORITY: i32 = gtk::TEXT_VIEW_PRIORITY_VALIDATE as i32 - 1;
+    /// How long the main thread does paragraphs before it looks for input: a
+    /// quarter of a frame at 120 Hz.
+    const SLICE: std::time::Duration = std::time::Duration::from_millis(2);
+
     /// Measures the boxes for `style`, unless they are measured already.
     fn configure(&mut self, view: &gtk::TextView, style: &ResolvedTextStyle) {
         let font = crate::text::main_font_description(style);
@@ -1534,7 +1649,8 @@ impl LineBoxes {
             return;
         }
         let table = view.buffer().tag_table();
-        for (_, tag) in self.tags.drain(..) {
+        let tags = self.tags.drain(..).map(|(_, tag)| tag);
+        for tag in tags.chain(self.pending.take()) {
             table.remove(&tag);
         }
         self.main = font_line(view, &measured.font, "Ag");
@@ -1579,42 +1695,102 @@ impl LineBoxes {
         self.edited = Some((start, end));
     }
 
-    /// Notes the width the lines wrap at. What a run beside others needs
-    /// depends on the lines, so paragraphs with such runs are done again.
-    fn wrap(&mut self, view: &gtk::TextView, width: i32, preedit: &str) {
-        if std::mem::replace(&mut self.width, width) == width {
-            return;
-        }
-        if self.measured.as_ref().is_none_or(|m| m.height > 0) {
-            return;
-        }
-        let buffer = view.buffer();
-        let mut at = buffer.start_iter();
-        // A tag that starts or ends inside a paragraph.
-        while at.forward_to_tag_toggle(None::<&gtk::TextTag>) {
-            if !at.starts_line() {
-                self.apply(view, at.line(), at.line(), preedit);
-                // Tagging leaves the text, and so the line, as it was.
-                let line = at.line();
-                let Some(next) = buffer.iter_at_line(line + 1) else {
-                    break;
-                };
-                at = next;
-                at.backward_char();
+    /// Notes the width the lines wrap at, in a view `height` high. What a run
+    /// beside others needs depends on the lines, so paragraphs with such runs
+    /// are done again: here those on screen, the others in [`Self::rest`].
+    fn wrap(&mut self, view: &gtk::TextView, width: i32, height: f32, preedit: &str) {
+        let wraps = self.measured.as_ref().is_some_and(|m| m.height <= 0);
+        if std::mem::replace(&mut self.width, width) != width && wraps {
+            let buffer = view.buffer();
+            let (start, end) = buffer.bounds();
+            if self.pending.is_none() && next_mixed(start).is_some() {
+                let tag = gtk::TextTag::new(None);
+                buffer.tag_table().add(&tag);
+                self.pending = Some(tag);
+            }
+            if let Some(pending) = &self.pending {
+                buffer.apply_tag(pending, &start, &end);
+            }
+            if !preedit.is_empty() {
+                let caret = buffer.iter_at_mark(&buffer.get_insert()).line();
+                self.apply(view, caret, caret, preedit);
             }
         }
-        if !preedit.is_empty() {
-            let caret = buffer.iter_at_mark(&buffer.get_insert()).line();
-            self.apply(view, caret, caret, preedit);
+        self.on_screen(view, height, preedit);
+    }
+
+    /// Does the pending paragraphs on screen in a view `height` high.
+    ///
+    /// It adds up the heights the paragraphs have at the new width, as GTK
+    /// still has the old ones where it has not laid the text out again. One
+    /// that is not measured here counts as a single line, so some below the
+    /// screen are done too.
+    fn on_screen(&mut self, view: &gtk::TextView, height: f32, preedit: &str) {
+        if self.pending.is_none() {
+            return;
+        }
+        // GTK keeps the first paragraph where it is. Where that leaves the
+        // view past the end of the text it scrolls, and so comes back here.
+        let y = view.vadjustment().map_or(0.0, |a| a.value()) as i32;
+        let (first, top) = view.line_at_y(y);
+        let (first, over) = (first.line(), (y - top) as f32);
+        let mut below = 0.0;
+        for line in first..view.buffer().line_count() {
+            if below >= over + height {
+                break;
+            }
+            below += self.redo(view, line, preedit);
         }
     }
 
+    /// Does the paragraph `line` if it is pending: the least height it has.
+    fn redo(&mut self, view: &gtk::TextView, line: i32, preedit: &str) -> f32 {
+        let mut lines = 1;
+        if let Some(pending) = &self.pending
+            && let Some(start) = view.buffer().iter_at_line(line)
+            && start.has_tag(pending)
+            && next_mixed(start) == Some(line)
+        {
+            lines = self.apply(view, line, line, preedit);
+        }
+        // GTK rounds a paragraph's height.
+        (lines as f32 * self.natural).floor()
+    }
+
+    /// Does pending paragraphs from the top for [`Self::SLICE`]: whether any
+    /// are left.
+    fn rest(&mut self, view: &gtk::TextView, preedit: &str) -> bool {
+        let until = std::time::Instant::now() + Self::SLICE;
+        let buffer = view.buffer();
+        while let Some(pending) = self.pending.clone() {
+            let mut start = buffer.start_iter();
+            if !start.has_tag(&pending) && !start.forward_to_tag_toggle(Some(&pending)) {
+                buffer.tag_table().remove(&pending);
+                self.pending = None;
+                break;
+            }
+            start.set_line_offset(0);
+            let mixed = next_mixed(start).and_then(|line| buffer.iter_at_line(line));
+            let end = mixed.unwrap_or(buffer.end_iter());
+            buffer.remove_tag(&pending, &start, &end);
+            if let Some(mixed) = mixed.filter(|at| *at == start || at.has_tag(&pending)) {
+                self.apply(view, mixed.line(), mixed.line(), preedit);
+            }
+            if std::time::Instant::now() >= until {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Gives the paragraphs `first` to `last` their boxes. `preedit` is the
-    /// input method's composition, shown at the caret.
-    fn apply(&mut self, view: &gtk::TextView, first: i32, last: i32, preedit: &str) {
+    /// input method's composition, shown at the caret. Returns how many lines
+    /// they have at least.
+    fn apply(&mut self, view: &gtk::TextView, first: i32, last: i32, preedit: &str) -> usize {
         let Some(measured) = self.measured.clone() else {
-            return;
+            return 0;
         };
+        let mut lines = 0;
         let height = measured.height;
         let buffer = view.buffer();
         let caret = buffer.iter_at_mark(&buffer.get_insert());
@@ -1635,6 +1811,7 @@ impl LineBoxes {
                 composed = at..at + preedit.len();
             }
             // The boxes, and the character of the paragraph each starts at.
+            let mut wrapped = 1;
             let boxes = if height > 0 {
                 let metrics = if text.is_ascii() {
                     self.main
@@ -1645,10 +1822,16 @@ impl LineBoxes {
             } else if text.is_ascii() {
                 vec![(0, natural_main_box(self.natural, self.main))]
             } else {
-                self.natural_boxes(view, &measured, &text, composed)
+                let runs = font_runs(view, &measured, self.width, &text);
+                wrapped = runs.len();
+                self.natural_boxes(&runs, &text, composed)
             };
+            lines += wrapped;
             let mut next = start;
             next.forward_line();
+            if let Some(pending) = &self.pending {
+                buffer.remove_tag(pending, &start, &next);
+            }
             let tags: Vec<_> = boxes
                 .iter()
                 .map(|(_, b)| (*b != plain).then(|| self.tag(&buffer, *b)))
@@ -1677,19 +1860,18 @@ impl LineBoxes {
                 }
             }
         }
+        lines
     }
 
     /// The boxes of a paragraph of `text` without a `lineHeight`, each with
-    /// the character it starts at. The bytes `composed` of the text are an
-    /// input method's, not the buffer's.
+    /// the character it starts at, from the runs of its `lines`. The bytes
+    /// `composed` of the text are an input method's, not the buffer's.
     fn natural_boxes(
         &self,
-        view: &gtk::TextView,
-        measured: &Measured,
+        lines: &[Vec<FontRun>],
         text: &str,
         composed: std::ops::Range<usize>,
     ) -> Vec<(i32, ParagraphBox)> {
-        let lines = font_runs(view, measured, self.width, text);
         // GTK does not shrink the composition, so pixels would come on top of
         // its own line's height.
         let (above, mut below) = if composed.is_empty() {
@@ -1767,6 +1949,17 @@ impl LineBoxes {
     }
 }
 
+/// The next paragraph from the start of one, `at`, that has a tag on a part of
+/// it: several fonts. The others need the same boxes at any width.
+fn next_mixed(mut at: gtk::TextIter) -> Option<i32> {
+    while at.forward_to_tag_toggle(None::<&gtk::TextTag>) && !at.is_end() {
+        if !at.starts_line() {
+            return Some(at.line());
+        }
+    }
+    None
+}
+
 /// The ascent and height of a line of `text` in `font`, with its fallback
 /// fonts.
 fn font_line(view: &gtk::TextView, font: &gtk::pango::FontDescription, text: &str) -> (f32, f32) {
@@ -1836,6 +2029,8 @@ fn font_runs(
             break;
         }
     }
+    // Nothing follows the last line.
+    lines.pop_if(|line| line.is_empty());
     lines
 }
 
@@ -2804,8 +2999,8 @@ mod tests {
                         buffer.set_text(text);
                         boxes.apply(&view, 0, buffer.line_count() - 1, "");
                         // Laid out narrower first: other runs share a line then.
-                        boxes.wrap(&view, 120, "");
-                        boxes.wrap(&view, 220, "");
+                        boxes.wrap(&view, 120, f32::MAX, "");
+                        boxes.wrap(&view, 220, f32::MAX, "");
                         let mut measured = nsh_core::AttributedText::default();
                         measured.push(text, style);
                         if text.is_empty() || text.ends_with('\n') {
@@ -2991,7 +3186,7 @@ mod tests {
             add_provider(&view, &provider);
             let boxes = Rc::new(RefCell::new(LineBoxes::default()));
             boxes.borrow_mut().configure(&view, &style);
-            boxes.borrow_mut().wrap(&view, 220, "");
+            boxes.borrow_mut().wrap(&view, 220, f32::MAX, "");
             // As `preedit_changed` does, before the view shows the text.
             let b = boxes.clone();
             view.connect_preedit_changed(move |view, text| {
@@ -3049,6 +3244,529 @@ mod tests {
                 let grown = if preedit.is_ascii() { 0.0 } else { taller };
                 assert!(((during - before) as f32 - grown).abs() <= 1.0, "{name}");
             }
+        });
+    }
+
+    /// A shown area of paragraphs in two fonts.
+    struct Area {
+        surface: Rc<Surface>,
+        window: gtk::Window,
+        input: Rc<InputState>,
+        scroller: gtk::ScrolledWindow,
+        view: gtk::TextView,
+        config: InputConfig,
+    }
+
+    impl Area {
+        const ID: nsh_core::NodeId = 2;
+
+        /// `count` paragraphs in a box `width` × `height`, all laid out.
+        fn new(count: usize, width: f32, height: f32) -> Area {
+            use nsh_core::{MountItem, ROOT_ID, ViewKind};
+            let config = InputConfig {
+                multiline: true,
+                style: ResolvedTextStyle {
+                    font_size: Points(16.0),
+                    font_family: Some(nsh_core::FontFamily::new("Liberation Sans")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let surface = crate::gtk_test::surface();
+            let id = Area::ID;
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Input {
+                        id,
+                        config: Box::new(config.clone()),
+                    },
+                ],
+            );
+            let input = crate::gtk_test::view(&surface, id).state().input.clone();
+            let input = input.expect("input state");
+            let Editor::Area { scroller, view } = input.editor.borrow().clone() else {
+                panic!("a multiline editor");
+            };
+            let window = gtk::Window::new();
+            window.set_default_size(700, 500);
+            window.set_child(Some(&surface.root));
+            window.present();
+            let area = Area {
+                surface,
+                window,
+                input,
+                scroller,
+                view,
+                config,
+            };
+            let text: Vec<_> = (0..count).map(paragraph).collect();
+            area.view.buffer().set_text(&text.join("\n"));
+            area.resize(width, height);
+            area.settle();
+            area
+        }
+
+        fn resize(&self, width: f32, height: f32) {
+            let frame = crate::gtk_test::frame(0.0, 0.0, width, height);
+            crate::gtk_test::apply(
+                &self.surface,
+                &[
+                    nsh_core::MountItem::Frame {
+                        id: Area::ID,
+                        frame,
+                    },
+                    nsh_core::MountItem::InputContent {
+                        id: Area::ID,
+                        content: frame,
+                    },
+                ],
+            );
+        }
+
+        fn configure(&self, config: &InputConfig) {
+            let view = crate::gtk_test::view(&self.surface, Area::ID);
+            super::config(&self.surface, &view, config);
+        }
+
+        fn pending(&self) -> bool {
+            self.input.lines.borrow().pending.is_some()
+        }
+
+        /// Waits until the editor has the size of the box and nothing is left
+        /// to do, by it or by GTK.
+        fn settle(&self) {
+            assert!(crate::gtk_test::wait_until(|| {
+                let content = self.input.content.get().expect("a box").size;
+                self.view.width() as f32 == content.width.0
+                    && self.scroller.height() as f32 == content.height.0
+                    && !self.pending()
+                    && self.input.rewrap.borrow().is_none()
+            }));
+            // GTK is through once an idle of a lower priority runs.
+            let idle = Rc::new(Cell::new(false));
+            let set = idle.clone();
+            glib::idle_add_local_once(move || set.set(true));
+            assert!(crate::gtk_test::wait_until(|| idle.get()));
+        }
+
+        /// Runs the main loop until a part of the pending work is done.
+        fn begin(&self) {
+            let before = self.pending_start().expect("pending work");
+            assert!(crate::gtk_test::wait_until(
+                || self.pending_start() != Some(before)
+            ));
+            assert!(self.pending(), "too little text to stop in the middle");
+        }
+
+        /// Whether one of the paragraphs `lines` is pending.
+        fn waits(&self, mut lines: std::ops::RangeInclusive<usize>) -> bool {
+            let pending = self.input.lines.borrow().pending.clone();
+            let buffer = self.view.buffer();
+            pending.is_some_and(|tag| {
+                lines.any(|i| {
+                    buffer
+                        .iter_at_line(i as i32)
+                        .is_some_and(|at| at.has_tag(&tag))
+                })
+            })
+        }
+
+        /// The first pending character.
+        fn pending_start(&self) -> Option<i32> {
+            let pending = self.input.lines.borrow().pending.clone()?;
+            let mut at = self.view.buffer().start_iter();
+            (at.has_tag(&pending) || at.forward_to_tag_toggle(Some(&pending))).then(|| at.offset())
+        }
+
+        /// The boxes of each paragraph: where they start, and what they are.
+        fn boxes(&self) -> Vec<Vec<(i32, Option<ParagraphBox>)>> {
+            boxes(&self.view, &self.input.lines.borrow())
+        }
+
+        /// The boxes a new editor `width` wide gives this text.
+        fn expected(&self, width: i32) -> Vec<Vec<(i32, Option<ParagraphBox>)>> {
+            let view = gtk::TextView::new();
+            view.set_wrap_mode(gtk::WrapMode::WordChar);
+            add_providers(&view, &self.input);
+            let mut lines = LineBoxes {
+                width,
+                ..Default::default()
+            };
+            view.buffer().set_text(&self.input.editor.borrow().text());
+            lines.configure(&view, &self.input.config.borrow().style);
+            boxes(&view, &lines)
+        }
+
+        /// The first and last paragraph on screen, where GTK has them now.
+        fn shown(&self) -> std::ops::RangeInclusive<usize> {
+            let y = self.scroller.vadjustment().value() as i32;
+            let line = |y| self.view.line_at_y(y).0.line() as usize;
+            line(y)..=line(y + self.view.height() - 1)
+        }
+
+        /// Checks each frame painted from now on: the paragraphs it shows have
+        /// the boxes of a new editor `width` wide.
+        fn watch(&self, width: i32) -> Watch {
+            let expected = self.expected(width);
+            let clock = self.view.frame_clock().expect("a shown view");
+            let (input, view) = (self.input.clone(), self.view.clone());
+            let bar = self.scroller.vadjustment();
+            let frames = Rc::new(Cell::new(0));
+            let wrong = Rc::new(RefCell::new(Vec::new()));
+            let (count, found) = (frames.clone(), wrong.clone());
+            let handler = clock.connect_after_paint(move |_| {
+                if view.width() != width {
+                    return;
+                }
+                let lines = input.lines.borrow();
+                frames.set(frames.get() + 1);
+                let y = bar.value() as i32;
+                let line = |y| view.line_at_y(y).0.line();
+                for i in line(y)..=line(y + view.height() - 1) {
+                    if paragraph_boxes(&view, &lines, i) != expected[i as usize] {
+                        wrong.borrow_mut().push((i, y));
+                    }
+                }
+            });
+            Watch {
+                clock,
+                handler: Some(handler),
+                frames: count,
+                wrong: found,
+            }
+        }
+
+        fn close(self) {
+            self.window.destroy();
+        }
+    }
+
+    /// The frames painted since [`Area::watch`].
+    struct Watch {
+        clock: gtk::gdk::FrameClock,
+        handler: Option<glib::SignalHandlerId>,
+        frames: Rc<Cell<i32>>,
+        /// The paragraphs painted with other boxes, and the scroll offsets.
+        wrong: Rc<RefCell<Vec<(i32, i32)>>>,
+    }
+
+    impl Watch {
+        /// Waits for another frame.
+        fn frame(&self) {
+            let before = self.frames.get();
+            assert!(crate::gtk_test::wait_until(|| self.frames.get() > before));
+        }
+
+        fn end(mut self) {
+            self.clock
+                .disconnect(self.handler.take().expect("a handler"));
+            assert_eq!(*self.wrong.borrow(), [], "paragraphs painted wrong");
+        }
+    }
+
+    /// About 130 Chinese characters with a Latin word somewhere in them.
+    fn paragraph(i: usize) -> String {
+        let cjk = |n| "\u{4e2d}\u{6587}".repeat(n);
+        let before = 5 + i * 7 % 50;
+        format!("{} wrapped {}", cjk(before), cjk(61 - before))
+    }
+
+    fn boxes(view: &gtk::TextView, lines: &LineBoxes) -> Vec<Vec<(i32, Option<ParagraphBox>)>> {
+        (0..view.buffer().line_count())
+            .map(|line| paragraph_boxes(view, lines, line))
+            .collect()
+    }
+
+    fn paragraph_boxes(
+        view: &gtk::TextView,
+        lines: &LineBoxes,
+        line: i32,
+    ) -> Vec<(i32, Option<ParagraphBox>)> {
+        let at = |at: &gtk::TextIter| {
+            let mut on = lines.tags.iter().filter(|(_, tag)| at.has_tag(tag));
+            let found = on.next().map(|(b, _)| *b);
+            assert!(on.next().is_none(), "two boxes at {}", at.offset());
+            found
+        };
+        let mut iter = view.buffer().iter_at_line(line).expect("a line");
+        let mut out = vec![(0, at(&iter))];
+        while iter.forward_to_tag_toggle(None::<&gtk::TextTag>) && iter.line() == line {
+            out.push((iter.line_offset(), at(&iter)));
+        }
+        out.dedup_by_key(|(_, b)| *b);
+        out
+    }
+
+    /// A width change does the paragraphs on screen at once and the rest when
+    /// idle, for the newest width, and then stops.
+    #[test]
+    fn a_width_change_does_the_screen_first() {
+        crate::gtk_test::run(|| {
+            let area = Area::new(300, 220.0, 200.0);
+            let bar = area.scroller.vadjustment();
+            let old = area.boxes();
+            assert_eq!(old, area.expected(220));
+            // Scrolled to the top, the middle, and the end, where a wider
+            // view shows more paragraphs above.
+            for part in [0.0, 0.5, 1.0] {
+                area.resize(220.0, 200.0);
+                area.settle();
+                bar.set_value((bar.upper() - bar.page_size()) * part);
+                area.settle();
+                let watch = area.watch(600);
+                area.resize(600.0, 400.0);
+                let expected = area.expected(600);
+                let done = area.boxes();
+                let off = (0..300).filter(|i| done[*i] != expected[*i]).count();
+                assert!(off > 100, "{off} paragraphs left at {part}");
+                watch.frame();
+                area.settle();
+                watch.end();
+                assert_eq!(area.boxes(), expected, "at {part}");
+            }
+            // The newest width wins, also over work half done.
+            area.resize(300.0, 400.0);
+            area.begin();
+            area.resize(350.0, 400.0);
+            area.resize(400.0, 400.0);
+            area.settle();
+            assert_eq!(area.boxes(), area.expected(400));
+            // Back to the old width.
+            area.resize(220.0, 200.0);
+            area.settle();
+            area.resize(500.0, 200.0);
+            area.begin();
+            area.resize(220.0, 200.0);
+            area.settle();
+            assert_eq!(area.boxes(), old);
+            area.close();
+        });
+    }
+
+    /// What scrolls on screen before its turn is done as it does.
+    #[test]
+    fn scrolling_does_the_paragraphs_it_shows() {
+        crate::gtk_test::run(|| {
+            let area = Area::new(600, 220.0, 200.0);
+            let bar = area.scroller.vadjustment();
+            let mut width = 400;
+            for part in [0.6, 0.62, 0.3, 1.0, 0.8] {
+                bar.set_value(0.0);
+                area.settle();
+                let watch = area.watch(width);
+                area.resize(width as f32, 200.0);
+                watch.frame();
+                bar.set_value((bar.upper() - bar.page_size()) * part);
+                let shown = area.shown();
+                assert!(area.waits(shown), "too little text to scroll in time");
+                watch.frame();
+                area.settle();
+                watch.end();
+                assert_eq!(area.boxes(), area.expected(width), "at {part}");
+                width = 700 - width;
+            }
+            // A box that grows shows more of them.
+            let watch = area.watch(width);
+            area.resize(width as f32, 100.0);
+            watch.frame();
+            area.resize(width as f32, 480.0);
+            watch.frame();
+            area.settle();
+            watch.end();
+            area.close();
+        });
+    }
+
+    /// Paragraphs above the screen that change height leave what is on screen
+    /// where it is, the caret too.
+    #[test]
+    fn paragraphs_above_the_screen_move_nothing() {
+        crate::gtk_test::run(|| {
+            let area = Area::new(300, 220.0, 200.0);
+            let bar = area.scroller.vadjustment();
+            for part in [0.5, 1.0] {
+                area.resize(220.0, 200.0);
+                area.settle();
+                bar.set_value((bar.upper() - bar.page_size()) * part);
+                area.settle();
+                // The caret goes on the paragraph in the middle of the screen.
+                let middle = area.view.line_at_y(bar.value() as i32 + 100).0;
+                area.view.buffer().place_cursor(&middle);
+                area.settle();
+                area.resize(300.0, 200.0);
+                assert!(crate::gtk_test::wait_until(|| area.view.width() == 300));
+                let caret = || {
+                    let caret = area.view.cursor_locations(None).0;
+                    (caret.y() - bar.value() as i32, caret.height())
+                };
+                let (at, first) = (caret(), *area.shown().start());
+                let (value, mut moved) = (bar.value(), 0.0f64);
+                let mut frames = 0;
+                assert!(area.pending());
+                let idle = Rc::new(Cell::new(false));
+                let set = idle.clone();
+                glib::idle_add_local_once(move || set.set(true));
+                assert!(crate::gtk_test::wait_until(|| {
+                    assert_eq!((caret(), *area.shown().start()), (at, first), "at {part}");
+                    moved = moved.max((bar.value() - value).abs());
+                    frames += 1;
+                    idle.get() && !area.pending()
+                }));
+                assert!(frames > 5, "{frames} turns of the main loop");
+                // The paragraphs above did change.
+                assert!(moved > 100.0, "{moved} px at {part}");
+                area.settle();
+                assert_eq!(area.boxes(), area.expected(300));
+            }
+            area.close();
+        });
+    }
+
+    /// The text and its style can change while paragraphs wait.
+    #[test]
+    fn edits_and_styles_while_paragraphs_wait() {
+        crate::gtk_test::run(|| {
+            let area = Area::new(300, 220.0, 200.0);
+            let buffer = area.view.buffer();
+            let line = |line| buffer.iter_at_line(line).expect("a line");
+            type Edit<'a> = &'a dyn Fn();
+            let edits: [(&str, Edit); 6] = [
+                ("typing in one that waits", &|| {
+                    buffer.insert(&mut line(200), "\u{4e2d} word \u{6587}");
+                }),
+                ("a paragraph at the top", &|| {
+                    buffer.insert(&mut line(0), "word \u{4e2d}\n\n");
+                }),
+                ("joining one done and one that waits", &|| {
+                    let waits = buffer.iter_at_offset(area.pending_start().expect("work"));
+                    let mut before = waits;
+                    before.backward_chars(3);
+                    buffer.delete(&mut before.clone(), &mut waits.clone());
+                }),
+                ("deleting many", &|| {
+                    buffer.delete(&mut line(20), &mut line(120));
+                }),
+                ("pasting text that waits", &|| {
+                    let (from, to) = (line(100), line(103));
+                    buffer.insert_range(&mut line(1), &from, &to);
+                }),
+                ("deleting the end", &|| {
+                    buffer.delete(&mut line(150), &mut buffer.end_iter());
+                }),
+            ];
+            let mut width = 400;
+            for (name, edit) in edits {
+                area.resize(width as f32, 200.0);
+                area.begin();
+                edit();
+                area.settle();
+                assert_eq!(area.boxes(), area.expected(width), "{name}");
+                width = 700 - width - 10;
+            }
+            // Text pasted from beside a Latin word to a line without one leaves
+            // its boxes behind.
+            let at = |i, chars| {
+                let mut at = line(i);
+                at.forward_chars(chars);
+                at
+            };
+            buffer.insert_range(&mut at(1, 110), &at(10, 48), &at(10, 50));
+            assert_eq!(area.boxes(), area.expected(700 - width - 10), "pasting");
+            area.close();
+
+            let area = Area::new(300, 220.0, 200.0);
+            let mut config = area.config.clone();
+            for (width, size, height) in [(400, 20.0, 0.0), (300, 20.0, 30.0), (400, 16.0, 0.0)] {
+                area.resize(width as f32, 200.0);
+                if size != 16.0 && height == 0.0 {
+                    area.begin();
+                }
+                config.style.font_size = Points(size);
+                config.style.line_height = Points(height);
+                area.configure(&config);
+                assert!(!area.pending(), "a new style does all");
+                area.settle();
+                assert_eq!(
+                    area.boxes(),
+                    area.expected(width),
+                    "{size} px, {height} high"
+                );
+            }
+            area.close();
+        });
+    }
+
+    /// Nothing is left in the main loop, nor in the text, once the work is
+    /// done or its input goes.
+    #[test]
+    fn waiting_paragraphs_end_with_their_input() {
+        crate::gtk_test::run(|| {
+            let source = |area: &Area| {
+                let id = area.input.rewrap.borrow().as_ref().map(|id| id.as_raw())?;
+                // SAFETY: only looks the source up.
+                let found = unsafe {
+                    glib::ffi::g_main_context_find_source_by_id(std::ptr::null_mut(), id)
+                };
+                (!found.is_null()).then_some(id)
+            };
+            let gone = |id| {
+                // SAFETY: only looks the source up.
+                unsafe {
+                    glib::ffi::g_main_context_find_source_by_id(std::ptr::null_mut(), id).is_null()
+                }
+            };
+            // Done: the tag that marks the text goes too.
+            let area = Area::new(300, 220.0, 200.0);
+            area.resize(400.0, 200.0);
+            let id = source(&area).expect("a source");
+            let tags = area.view.buffer().tag_table();
+            let size = tags.size();
+            area.settle();
+            assert!(gone(id));
+            assert_eq!(tags.size(), size - 1);
+
+            // A single line in the meantime, and back.
+            area.resize(300.0, 200.0);
+            area.begin();
+            let id = source(&area).expect("a source");
+            let mut config = area.config.clone();
+            config.multiline = false;
+            area.configure(&config);
+            assert!(crate::gtk_test::wait_until(|| gone(id)));
+            assert!(area.input.rewrap.borrow().is_none());
+            area.configure(&area.config);
+            let Editor::Area { view, .. } = area.input.editor.borrow().clone() else {
+                panic!("a multiline editor");
+            };
+            assert_eq!(boxes(&view, &area.input.lines.borrow()), area.expected(300));
+
+            // The input goes.
+            let area = Area::new(300, 220.0, 200.0);
+            area.resize(400.0, 200.0);
+            area.begin();
+            let id = source(&area).expect("a source");
+            let (input, view) = (Rc::downgrade(&area.input), area.view.downgrade());
+            crate::gtk_test::apply(
+                &area.surface,
+                &[
+                    nsh_core::MountItem::Remove { id: Area::ID },
+                    nsh_core::MountItem::Delete { id: Area::ID },
+                ],
+            );
+            area.close();
+            assert!(input.upgrade().is_none(), "the input is freed");
+            assert!(gone(id));
+            assert!(crate::gtk_test::wait_until(|| view.upgrade().is_none()));
         });
     }
 
