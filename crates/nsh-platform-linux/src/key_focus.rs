@@ -404,12 +404,21 @@ pub(crate) fn settled_outside(window: &gtk::Window, view: &NshView) -> bool {
 /// to whatever widget comes first: the view takes it here if it can (a text
 /// with a selection, an input), or no widget has it.
 pub(crate) fn unparent_menu(menu: &gtk::PopoverMenu) {
-    if let Some(root) = menu.root()
-        && root.focus().is_some_and(|focus| focus.is_ancestor(menu))
-        && !menu
-            .parent()
-            .is_some_and(|view| view.is_focusable() && view.grab_focus())
+    let in_menu = || {
+        menu.root()
+            .filter(|root| root.focus().is_some_and(|focus| focus.is_ancestor(menu)))
+    };
+    if in_menu().is_some()
+        && let Some(view) = menu.parent().and_downcast::<NshView>()
     {
+        // An input's own view takes no focus, its field does.
+        if view.kind() == ViewKind::Input {
+            crate::text_input::focus(&view);
+        } else if view.is_focusable() {
+            view.grab_focus();
+        }
+    }
+    if let Some(root) = in_menu() {
         root.set_focus(None::<&gtk::Widget>);
     }
     menu.unparent();
@@ -1642,6 +1651,42 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// An input's edit menu gives the focus back to the field, however soon
+    /// it is gone.
+    #[test]
+    fn a_menu_over_a_field_gives_the_focus_back() {
+        run(|| {
+            let surface = surface();
+            pane(&surface);
+            let window = show(&surface);
+            let field = view(&surface, 4);
+            assert!(wait_until(|| field.is_mapped()));
+            batch(
+                &surface,
+                &[MountItem::Command {
+                    id: 4,
+                    command: Command::Focus,
+                }],
+            );
+            let in_field = || GtkWindowExt::focus(&window).is_some_and(|f| f.is_ancestor(&field));
+            assert!(in_field());
+            let model = gtk::gio::Menu::new();
+            model.append(Some("Copy"), Some("clipboard.copy"));
+            let menu = gtk::PopoverMenu::from_model(Some(&model));
+            menu.set_parent(&field);
+            menu.popup();
+            let opened = wait_until(|| {
+                GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&menu))
+            });
+            menu.popdown();
+            unparent_menu(&menu);
+            frames();
+            let back = in_field();
+            window.destroy();
+            assert_eq!((opened, back), (true, true));
+        });
     }
 
     /// An alert over a selection has the focus until it closes: the area
