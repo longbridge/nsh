@@ -761,7 +761,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   shipped (`compatibility.md`). Each platform asks its editor: UIKit `caretRectForPosition:` (the shown caret's,
   even with `caret={false}`, through the input classes' `nshCaretRectForPosition:`), converted to the input's
   container; Android the EditText's `Layout` (`getPrimaryHorizontal`, the line's top and bottom, the total padding
-  and scroll; Java reports `caretX` / `caretY` / `caretWidth` / `caretHeight`, which `Native.eventMap` folds
+  and scroll; Java reports `boundsX` / `boundsY` / `boundsWidth` / `boundsHeight`, which `Native.eventMap` folds
   into `bounds`); AppKit the editing text view's `firstRectForCharacterRange:` (the field editor while a field
   edits), from the screen to the input view; GTK `gtk_text_compute_cursor_extents` and
   `gtk_text_view_get_cursor_locations`; Windows and GPUI their own editors' caret (`caret_rect`); the web a hidden
