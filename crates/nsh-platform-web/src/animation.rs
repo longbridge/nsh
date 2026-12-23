@@ -122,6 +122,8 @@ pub(crate) struct UiAnimation {
     /// An operation on a waiting view since the last drawn frame: it waits
     /// for a frame without one.
     outdated: bool,
+    /// Values whose views were taken back since the last outputs.
+    changed: FxHashSet<NodeId>,
     reach: ReachScratch,
 }
 
@@ -152,6 +154,7 @@ impl Default for UiAnimation {
             taken_back: Vec::new(),
             waiting: FxHashSet::default(),
             outdated: false,
+            changed: FxHashSet::default(),
             reach: ReachScratch::default(),
         }
     }
@@ -560,10 +563,15 @@ impl UiAnimation {
         if !self.handed.is_empty() && self.handoff_epoch != Some(self.graph.drivers_epoch()) {
             self.handoff_epoch = None;
             self.cancel_handoff(out);
+        } else if self.handoff_epoch != Some(self.graph.drivers_epoch()) {
+            // None is handed off (a drag took over the only one): the next
+            // sampling takes all the views, so none waits.
+            self.waiting.clear();
         }
         for view in self.taken_back.drain(..) {
             out.handoff(view, 0.0, 0.0, "");
         }
+        self.changed.clear();
         for (view, css) in self.unbound.drain(..) {
             out.animation(view, css, "");
         }
@@ -662,8 +670,16 @@ impl UiAnimation {
                 self.handoff_epoch = None;
                 return;
             }
-            _ => return,
+            // Another node may read the values now.
+            _ => {
+                self.changed.clear();
+                return;
+            }
         };
+        // A value set again in the batch: its views are taken back already.
+        if !self.changed.insert(node) {
+            return;
+        }
         let (node_views, bindings) = (&self.node_views, &self.bindings);
         let (handed, waiting) = (&mut self.handed, &mut self.waiting);
         let (taken_back, outdated) = (&mut self.taken_back, &mut self.outdated);
@@ -1168,6 +1184,26 @@ mod tests {
         }));
         let sent = batch(&mut a);
         assert!(sent.contains("[\"w\",7,0,0,null]"), "{sent}");
+    }
+
+    /// What a `set()` of a value with many readers costs: they are walked
+    /// once a batch, and not at all when no view is handed off or waits.
+    #[test]
+    fn the_readers_of_a_value_are_walked_once_a_batch() {
+        let set = |a: &mut UiAnimation, value| {
+            a.apply(&MountItem::Animation(AnimationOp::Set { node: 1, value }));
+        };
+        let mut a = fade(300.0);
+        handoff(&mut a, 1000.0);
+        assert!(handoff(&mut a, 1016.0).contains("[\"w\",7,"));
+        start(&mut a, 2, timing(0.5));
+        assert!(a.changed.contains(&1) && a.waiting.contains(&7));
+        // The value stops with no view handed off any more: none waits.
+        set(&mut a, 0.2);
+        assert!(batch(&mut a).contains("[\"w\",7,0,0,null]"));
+        assert!(a.changed.is_empty() && a.waiting.is_empty());
+        set(&mut a, 0.3);
+        assert!(a.changed.is_empty(), "nothing to take back: no walk");
     }
 
     /// Nodes reading value 2 through each input of each node kind.
