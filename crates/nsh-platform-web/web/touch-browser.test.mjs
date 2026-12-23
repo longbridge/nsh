@@ -850,12 +850,12 @@ const panPage = (module, options, scene) => `<!doctype html><meta name="viewport
       pans.length = 0;
       return out;
     };
+    window.pointer = (pointerType, type, id, [clientX, clientY]) => p.view(id).dispatchEvent(new PointerEvent(type,
+      { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, pointerType, button: 0,
+        buttons: type === 'pointerup' ? 0 : 1, clientX, clientY }));
     // A mouse drag from the first point through the others.
-    window.mouse = (id, ...points) => points.concat([points.at(-1)]).forEach(([clientX, clientY], i) => {
-      const type = i === 0 ? 'pointerdown' : i === points.length ? 'pointerup' : 'pointermove';
-      p.view(id).dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true,
-        pointerType: 'mouse', button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX, clientY }));
-    });
+    window.mouse = (id, ...points) => points.concat([points.at(-1)]).forEach((at, i) =>
+      pointer('mouse', i === 0 ? 'pointerdown' : i === points.length ? 'pointerup' : 'pointermove', id, at));
     Object.assign(window, { p, box, activation });
     document.body.dataset.ready = '1';
   </script>`;
@@ -902,6 +902,22 @@ test('a finger scrolls the list across the axis a pan is bound along', { skip: !
     await t.test('a pan that started stays when the finger turns', async () => {
       const turned = await after([[250, 80], [210, 80], [205, 10]], 2);
       assert.deepEqual(turned, { started: [10], ended: 2, moved: [-45, -70], scrolled: still });
+    });
+
+    // DevTools sends no pen: whether the browser is kept from the touches a pen has on a phone or a tablet.
+    await t.test('a pan that a pen or a finger started keeps the touches from the browser', async () => {
+      for (const type of ['pen', 'touch']) {
+        const kept = await evaluate(`(() => {
+          const kept = () => !p.view(10).dispatchEvent(new Event('touchmove', { bubbles: true, cancelable: true }));
+          pointer('${type}', 'pointerdown', 10, [250, 50]);
+          const before = kept();
+          pointer('${type}', 'pointermove', 10, [230, 50]);
+          const during = kept();
+          pointer('${type}', 'pointerup', 10, [230, 50]);
+          return [before, during, kept(), take(2).started];
+        })()`);
+        assert.deepEqual(kept, [false, true, false, [10]], type);
+      }
     });
 
     await t.test('a mouse drags it whichever way it starts', async () => {
@@ -1004,6 +1020,21 @@ test('a swipe across a pan reaches the pan around it, and the page around an emb
     assert.deepEqual([sheet.started, sheet.ended, sheet.scrolled], [[5], 2, { 0: [0, 0] }]);
     await swipe(...left);
     assert.deepEqual((await evaluate('take(0)')).started, [6]);
+    // A pan unbound since the finger went down leaves the drag to the one around it.
+    for (const inner of [null, [10, null, null, 8, null, null]]) {
+      const unbound = await evaluate(`(() => {
+        activation(6, ${JSON.stringify(inner)});
+        p.op_g(['g', 5, ${X | Y}, false, false]);
+        pointer('touch', 'pointerdown', 6, [250, 50]);
+        p.op_g(['g', 6, 0, false, false]);
+        pointer('touch', 'pointermove', 6, [220, 50]);
+        pointer('touch', 'pointerup', 6, [220, 50]);
+        p.op_g(['g', 6, ${X}, false, false]);
+        p.op_g(['g', 5, ${Y}, false, false]);
+        return take(0);
+      })()`);
+      assert.deepEqual([unbound.started, unbound.ended], [[5], 2]);
+    }
     // So does one that fails the inner pan's activation; a mouse only ever drags the nearest pan.
     await evaluate('activation(6, [10, null, null, 8, null, null])');
     await swipe(...up);

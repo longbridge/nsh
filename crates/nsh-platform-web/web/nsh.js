@@ -13076,10 +13076,10 @@ class Player {
     // already scrolls (`cancelable` false) stays the browser's, as a
     // native scroll view that started dragging first takes them over.
     root.addEventListener("touchmove", (e) => {
-      // So does a pan that started (its `pointermove` comes first): along one
-      // axis it leaves the other to the browser, which would take over a
-      // drag that turns.
-      const panned = () => [...this.pointers.values()].some((p) => p.mode === "pan" && p.pointerType === "touch" && p.pan?.contains(e.target));
+      // So does a pan that started (its `pointermove` comes first), of a
+      // finger or a pen, which has touches too: along one axis it leaves the
+      // other to the browser, which would take over a drag that turns.
+      const panned = () => [...this.pointers.values()].some((p) => p.mode === "pan" && p.pointerType !== "mouse" && p.pan?.contains(e.target));
       if (e.cancelable && (this.responderBlocks || panned())) e.preventDefault();
     }, { passive: false });
     // A link (`Link` with an `href`) is the app's to press: a plain click
@@ -15463,16 +15463,15 @@ class Player {
    * starts when that activates; one along one axis takes only touches (and
    * pens) that move mostly along it, as the browser scrolls the others. An
    * inner scroll view keeps any touch drag it can scroll. A touch that a pan
-   * does not take goes to the one around it. */
+   * does not take, or whose pan was unbound since it went down, goes to the
+   * one around it. */
   pickPan(p, dx, dy) {
     while (p.pan) {
       const activation = p.pan._props?.panActivation;
-      let decision = true;
-      if (activation) decision = this.decideActivation(activation, dx, dy);
-      else if (p.pointerType !== "mouse") {
-        const { x, y } = this.panAxes(p.pan) ?? { x: true, y: true };
-        decision = (x && y) || (Math.abs(dx) > Math.abs(dy) ? x : y);
-      }
+      const axes = p.pointerType === "mouse" ? { x: true, y: true } : this.panAxes(p.pan);
+      let decision = false;
+      if (axes && activation) decision = this.decideActivation(activation, dx, dy);
+      else if (axes) decision = (axes.x && axes.y) || (Math.abs(dx) > Math.abs(dy) ? axes.x : axes.y);
       if (decision && this.scrollTakes(p.panScrolls, dx, dy)) decision = false;
       if (decision !== false) return decision;
       const outer = p.outerPans?.shift();

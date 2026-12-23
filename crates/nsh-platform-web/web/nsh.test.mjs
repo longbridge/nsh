@@ -2026,7 +2026,7 @@ test("a native pan with a way starts only that way, and its start says where it 
   for (const [dx, started] of [[30, true], [-30, false]]) {
     const { player } = fakePlayer();
     const sent = [];
-    const pan = { _id: 12, _props: { panActivation: [null, null, null, null, "right", null] } };
+    const pan = { _id: 12, _gestures: { pan: 1 }, _props: { panActivation: [null, null, null, null, "right", null] } };
     player.pointers = new Map([[7, {
       pan, touchPath: [], states: [], mode: null, gate: null, gateState: 0,
       startX: 10, startY: 20, x: 10, y: 20, t: 0, layer: null,
