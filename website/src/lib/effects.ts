@@ -59,18 +59,18 @@ export const TILE_WIDTH = 320;
 
 export const EFFECTS: Effect[] = [
   {
-    id: 'liquid-glass-tabs',
-    name: 'Liquid glass tab bar',
-    demo: 'fx-liquid-glass-tabs',
+    id: 'glass-contents',
+    name: 'Glass contents bar',
+    demo: 'fx-glass-contents',
     category: 'Menus & search',
     use: 'product',
     stage: 'phone',
     height: 560,
-    description: 'A bar of dark glass over the page, with a pill to drag between tabs and a status menu that grows out of the bar.',
-    goodFor: 'Good for the main navigation of reading, photo and media apps.',
+    description: 'A bar of glass over a long read shows the chapter and the time left, and grows into the list of chapters.',
+    goodFor: 'Good for articles, books, documentation and long forms.',
     techniques: ['Drag', 'Spring', 'Shader'],
     credit: {
-      kind: 'recreated',
+      kind: 'inspired',
       title: 'Liquid Glass tab bar with expanding status menu',
       creator: 'rit3zh',
       url: 'https://kitesmotion.com/a/liquid-glass-tab-bar-with-expanding-status-menu-930074',

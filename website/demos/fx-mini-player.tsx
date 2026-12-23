@@ -207,7 +207,7 @@ function Player(props: { width: number; height: number }) {
     open.set(up);
     const to = up ? 0 : DOWN;
     if (reduceMotion()) y.timing(to, { duration: 1 });
-    else y.spring(to, { stiffness: 340, damping: 37, velocity });
+    else y.spring(to, { stiffness: 700, damping: 53, velocity });
   };
   const play = (index: number, direction = 1) => {
     const next = (index + TRACKS.length) % TRACKS.length;

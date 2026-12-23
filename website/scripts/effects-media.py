@@ -87,10 +87,12 @@ def sway(hand):
     hand.path(4, lambda t: (0.5 + 0.32 * math.sin(t * math.tau), 0.5 - 0.2 * math.sin(2 * t * math.tau)))
 
 
-def tabs(hand):
-    for tab in (2, 1, 3, 0):
-        hand.press(f"tab-{tab}")
-        hand.wait(0.95)
+def chapters(hand):
+    for chapter in (3, 0):
+        hand.press("bar")
+        hand.wait(1)
+        hand.press(f"chapter-{chapter}")
+        hand.wait(1)
 
 
 def player(hand):
@@ -113,7 +115,7 @@ def bag(hand):
 # What to do with each effect while it is recorded. A scene ends as it began,
 # so the loop has no seam.
 SCENES = {
-    "liquid-glass-tabs": tabs,
+    "glass-contents": chapters,
     "mini-player": player,
     "rolling-numbers": bag,
 }
