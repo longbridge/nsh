@@ -290,7 +290,8 @@ the dialog) is `sample_from` and the upper `sample_to`; `nsh.progress` goes from
 comes and from 1 to 0 as it goes, so one shader draws both ways. On the web, write the key `transitionShader` out in
 the app's code: a web package has shaders only when the app's code names them, so a change whose key comes only from
 data (`{...props}`) does not run through its shader; the page's or the dialog's `animation` runs instead. The package
-loads its shaders when the app first uses one, so the first such change usually runs its `animation` too.
+of an app with a Rust root loads its shaders when the app first uses one, so the first such change there usually runs
+its `animation` too.
 
 ```tsx tabs
 <NavPage title="Details" transitionShader={{ source: RIPPLE, duration: 500 }}>…</NavPage>
