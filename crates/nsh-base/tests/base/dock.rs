@@ -1593,6 +1593,105 @@ fn a_layout_the_app_writes_again_keeps_its_groups() {
     );
 }
 
+/// A dock area whose app writes its center anew, without ids, on each
+/// press of `next`: the entries of `centers` in turn.
+#[derive(Clone, PartialEq, Props)]
+struct RewrittenProps {
+    centers: Vec<DockNode>,
+}
+
+#[component]
+fn Rewritten(props: RewrittenProps) -> impl IntoElement {
+    let step = signal(0usize);
+    let centers = props.centers.clone();
+    view()
+        .child(
+            view().w(px(800.0)).h(px(600.0)).child(
+                dock_area()
+                    .layout(move || DockAreaLayout::new(centers[step.get()].clone()))
+                    .tab_bar_class("flex-row h-6")
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .test_id(&format!("tab-{}", tab.panel))
+                            .w(px(80.0))
+                            .h(px(24.0))
+                    })
+                    .render_panel(|panel: &DockPanel| text(format!("Panel {}", panel.id)))
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Step {}", step.get())))
+        .child(
+            view()
+                .test_id("next")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || step.update(|n| *n += 1)),
+        )
+}
+
+/// Starts [`Rewritten`] over `centers`, goes through them all, and expects
+/// the view of the group's tab panel to stay the one it was at first.
+fn expect_group_kept(centers: Vec<DockNode>) {
+    let steps = centers.len();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Rewritten>(move || {
+            RewrittenProps {
+                centers: centers.clone(),
+            }
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Step 0").unwrap();
+    let ids = |app: &Headless| {
+        let screen = app.screen();
+        (
+            screen.id("role:tablist").unwrap(),
+            screen.id("role:tabpanel").unwrap(),
+            screen.id("id:tab-b").unwrap(),
+        )
+    };
+    let before = ids(&app);
+    for step in 1..steps {
+        app.press("id:next").unwrap();
+        app.wait_for(&format!("Step {step}")).unwrap();
+        assert_eq!(ids(&app), before, "step {step} made the group again");
+    }
+}
+
+fn tabs_without_id(panels: &[&'static str], active_index: usize) -> DockNode {
+    DockNode::Tabs {
+        id: None,
+        panels: panels.iter().map(|panel| PanelId::from(*panel)).collect(),
+        active_index,
+    }
+}
+
+#[test]
+fn a_center_written_as_one_tab_group_keeps_its_views() {
+    expect_group_kept(vec![
+        tabs_without_id(&["a", "b", "c"], 0),
+        // Another tab, the first one closed, one opened before it.
+        tabs_without_id(&["a", "b", "c"], 1),
+        tabs_without_id(&["b", "c"], 0),
+        tabs_without_id(&["d", "b", "c"], 0),
+    ]);
+}
+
+#[test]
+fn a_center_split_written_again_keeps_its_views_without_its_first_panel() {
+    let split = |panels: &[&'static str]| DockNode::Split {
+        id: None,
+        axis: Axis::Horizontal,
+        children: vec![tabs_without_id(panels, 0)],
+        sizes: vec![None],
+    };
+    expect_group_kept(vec![split(&["a", "b"]), split(&["b"]), split(&["c", "b"])]);
+}
+
 #[test]
 fn a_center_emptied_of_its_last_group_takes_panels_again() {
     let mut app = start(two_groups(), 1000.0);

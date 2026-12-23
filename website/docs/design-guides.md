@@ -115,7 +115,7 @@ screenshot looks right.
 | `ui` component | Wraps | Not |
 |---|---|---|
 | `Button`, `IconButton` | `Button` | a pressable `View` with a `Text` |
-| `Select` | `Select` (popup as wide as the trigger on desktop, sheet on phones) | a `Popover` with a list, a `Menu` of values |
+| `Select` | `Select` (popup at least as wide as the trigger and expanding to fit items on desktop, sheet on phones) | a `Popover` with a list, a `Menu` of values |
 | `Combobox` | `Combobox` | an `Input` plus a hand-placed list |
 | `Menu`, context menus | `Menu` with `Submenu` for nested items | rows that expand nested items in place, `MenuButton` as an anchored drop-down |
 | `Tabs`, segmented control | `Tabs` / `Tab`, `ToggleGroup` | a row of pressables with a selected flag |
@@ -134,8 +134,8 @@ as icons in GUI targets: they change with the font, misalign with the text basel
 TUI targets, which draw cells, are the exception.
 
 **Common mistakes** (each seen in generated apps):
-- A select built from `Popover`, whose list is narrower or wider than the field. Wrap `Select`; its popup already
-  matches the trigger width.
+- A select built from `Popover`, whose list is narrower than the field or overflows the screen. Wrap `Select`; its popup
+  is already at least as wide as the trigger and expands cleanly to fit its items.
 - A `▾` character as the drop-down indicator. Use the `ui` `Icon` chevron in the trigger.
 - A text (I-beam) cursor over a button, tab or menu item, usually from a selectable region or `cursor` set around it.
   Leave `cursor` unset on controls; keep text selection off containers of controls.
@@ -1964,7 +1964,7 @@ report each group as passed or as what was fixed. A group not checked is not pas
 - [ ] Every new look or behavior a feature needed was added to `ui` as a variant, size or component.
 - [ ] Every `ui` control wraps its `nsh/base` counterpart ("Build each `ui` control on its `nsh/base` counterpart");
   none is rebuilt from a view and a pressable.
-- [ ] Select and combobox popups are as wide as their trigger on desktop and web.
+- [ ] Select and combobox popups are at least as wide as their trigger on desktop and web, expanding to fit their items.
 - [ ] Every icon comes from the `ui` `Icon` component; no text characters or emoji used as icons in GUI targets.
 - [ ] Buttons, tabs, menu items and rows show the default cursor, never the text cursor.
 

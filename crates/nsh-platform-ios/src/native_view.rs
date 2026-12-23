@@ -7,7 +7,7 @@ use std::{cell::RefCell, sync::Arc};
 
 use block2::RcBlock;
 use nsh_core::{
-    Accessibility, AccessibilityCurrent, AccessibilityRole, Checked, ClipInset, EventKind,
+    Accessibility, AccessibilityCurrent, AccessibilityRole, Checked, ClipPath, EventKind,
     EventMask, EventPayload, FadingEdge, NodeId, PayloadValue, PointerEvents, Points, ViewProps,
     keymap::Keystroke,
     scroll::{EdgeFade, fading_edges},
@@ -561,7 +561,7 @@ pub(crate) struct NshViewIvars {
     overflow: std::cell::Cell<Option<CGRect>>,
     /// `clipPath`: outside it, touches reach neither the view nor its
     /// subviews.
-    clip: std::cell::Cell<Option<ClipInset>>,
+    clip: RefCell<Option<ClipPath>>,
     /// The view that holds the children inside interactive glass
     /// (`Decor::set_glass`): a touch on it, between the children, is a touch
     /// on this view, which must land inside the glass for it to react.
@@ -955,7 +955,7 @@ impl NshView {
 
     /// The point is outside the view's `clipPath`.
     fn clipped_out(&self, point: CGPoint) -> bool {
-        self.ivars().clip.get().is_some_and(|clip| {
+        self.ivars().clip.borrow().as_ref().is_some_and(|clip| {
             let b = self.bounds();
             let size =
                 nsh_core::geometry::size(Points(b.size.width as f32), Points(b.size.height as f32));
@@ -1303,8 +1303,8 @@ impl NshView {
     }
 
     /// `clipPath`: where touches reach the view and its subviews.
-    pub(crate) fn set_clip_path(&self, clip: Option<ClipInset>) {
-        self.ivars().clip.set(clip);
+    pub(crate) fn set_clip_path(&self, clip: Option<ClipPath>) {
+        *self.ivars().clip.borrow_mut() = clip;
     }
 
     /// The view that holds the children inside interactive glass, while

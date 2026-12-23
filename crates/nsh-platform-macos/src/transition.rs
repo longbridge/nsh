@@ -303,7 +303,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
         }
         let old_frame = s.frame;
         let old_transform = s.transform();
-        let old_clip = s.style().clip_path().copied();
+        let old_clip = s.style().clip_path().cloned();
         let Some(mut live) = s.live.take() else {
             return Next::Done;
         };
@@ -328,7 +328,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, geometry_moved: &mut bo
         }
         if s.frame != old_frame
             || s.transform() != old_transform
-            || s.style().clip_path().copied() != old_clip
+            || s.style().clip_path() != old_clip.as_ref()
         {
             *geometry_moved = true;
         }

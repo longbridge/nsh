@@ -64,7 +64,7 @@ NSH 分三层：`nsh-core` 提供原语、布局和渲染；`nsh-base`（`nsh/ba
 | `ui` 组件 | 封装 | 不要 |
 |---|---|---|
 | `Button`、`IconButton` | `Button` | 可按下的 `View` 加一个 `Text` |
-| `Select` | `Select`（桌面上弹层与触发器同宽，手机上是 sheet） | 带列表的 `Popover`、列出值的 `Menu` |
+| `Select` | `Select`（桌面上弹层至少与触发器同宽并按条目展开，手机上是 sheet） | 带列表的 `Popover`、列出值的 `Menu` |
 | `Combobox` | `Combobox` | `Input` 加一个手动定位的列表 |
 | `Menu`、右键菜单 | `Menu`，嵌套项用 `Submenu` | 原地展开嵌套项的行、把 `MenuButton` 当作锚定的下拉菜单 |
 | `Tabs`、分段控件 | `Tabs` / `Tab`、`ToggleGroup` | 一排带选中标记的可按下 view |
@@ -78,7 +78,7 @@ NSH 分三层：`nsh-core` 提供原语、布局和渲染；`nsh-base`（`nsh/ba
 **图标是画出来的，从不是打出来的。** `ui` 层有一个 `Icon` 组件，覆盖一套 SVG 图标（除非应用的设计系统指定了别的，否则用 Lucide），以 `.svg` 资源或 `data:` URI 导入，颜色来自 token。V 形箭头、勾、关闭、菜单、箭头和展开三角都是图标。在 GUI 目标中，不要用文字字符（`▾ ▼ › ✕ ☰ ✓ …`）或 emoji 当图标：它们随字体变化，和文字基线对不齐，也不跟随图标尺寸。绘制字符格的 TUI 目标是例外。
 
 **常见错误**（每一条都在生成的应用里见过）：
-- 用 `Popover` 搭的 select，列表比输入框窄或宽。封装 `Select`；它的弹层本来就和触发器同宽。
+- 用 `Popover` 搭的 select，列表比输入框窄或溢出屏幕。封装 `Select`；它的弹层本来就至少与触发器同宽并按条目展开。
 - 用 `▾` 字符当下拉指示。在触发器里用 `ui` 的 `Icon` V 形箭头。
 - 按钮、标签页或菜单项上出现文字（I 形）光标，通常来自可选中的区域或外层设置的 `cursor`。控件上不要设置 `cursor`；控件的容器不要开文字选择。
 - 自己维护选中状态的手搭标签页。封装 `Tabs`（分段控件用 `ToggleGroup`）。
@@ -1354,7 +1354,7 @@ AI 输出只有在人能够解释 hierarchy、density、component choice 与所�
 - [ ] 功能代码只使用 `ui` 组件和布局原语：不从 `nsh/base` 导入控件，不写颜色、圆角、padding 或字号，不用可按下的 view 手搭控件。
 - [ ] 功能需要的每个新外观或行为都以 variant、size 或组件的形式加入了 `ui`。
 - [ ] 每个 `ui` 控件都封装了对应的 `nsh/base` 元素（“每个 `ui` 控件都建在对应的 `nsh/base` 元素上”）；没有一个是用 view 加可按下的 view 重搭的。
-- [ ] 在桌面和 Web 上，select 和 combobox 的弹层与触发器同宽。
+- [ ] 在桌面和 Web 上，select 和 combobox 的弹层至少与触发器同宽，并按条目内容展开。
 - [ ] 每个图标都来自 `ui` 的 `Icon` 组件；GUI 目标中没有把文字字符或 emoji 当图标。
 - [ ] 按钮、标签页、菜单项和行显示默认光标，从不显示文字光标。
 
