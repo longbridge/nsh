@@ -1904,13 +1904,14 @@ fn an_image_with_a_percentage_is_not_answered_from_the_other_pass() {
 /// what is at it, as they do without the percentages worked out: each box
 /// was laid out at the width of every one around it, over and over, 12,013
 /// times in all 16 deep, 56,259 with padding and 486,470 with an image in
-/// each too.
+/// each too. Working them out for the innermost few only is not enough:
+/// their widths differ, and every box around them is laid out for each.
 #[test]
 fn nested_boxes_with_percentages_do_not_multiply_layouts() {
     let (number, text) = (StyleValue::Number, StyleValue::Str);
     // With `line` in each box, or an image, and a box styled `between`
     // around it.
-    let layouts = |depth: u32, padding: f32, line: Option<&str>, between: &[_]| {
+    let layouts = |depth: u32, reply: &[_], line: Option<&str>, between: &[_]| {
         let mut c = core();
         let mut ops = Vec::new();
         for level in 0..=depth {
@@ -1919,11 +1920,7 @@ fn nested_boxes_with_percentages_do_not_multiply_layouts() {
             let style = if level == 0 {
                 vec![("width", number(300.0))]
             } else {
-                vec![
-                    ("alignSelf", text("flex-start")),
-                    ("maxWidth", text("90%")),
-                    ("padding", number(padding)),
-                ]
+                [&[("alignSelf", text("flex-start"))], reply].concat()
             };
             ops.extend([
                 Op::Create { id, tag: Tag::View },
@@ -1981,21 +1978,33 @@ fn nested_boxes_with_percentages_do_not_multiply_layouts() {
         ("overflow", text("hidden")),
         ("maxWidth", text("90%")),
     ];
-    // With the percentages left unresolved, as before the pass that works
-    // them out: 294, 1,085, 2,316, 356, 2,906, 1,214 and 4,558.
-    for (depth, padding, line, between, most) in [
-        (8, 0.0, short, &[][..], 400),
-        (16, 0.0, short, &[], 1300),
-        (16, 4.0, short, &[], 2800),
-        (8, 0.0, long, &[], 550),
-        (16, 0.0, long, &[], 4700),
-        (16, 4.0, None, &[], 1900),
-        (12, 0.0, short, &flexed, 5500),
+    let indented = [
+        ("flex", number(1.0)),
+        ("justifyContent", text("center")),
+        ("marginLeft", text("5%")),
+    ];
+    let paragraph = Some(
+        "a paragraph that goes on for a good while, so that it takes several lines at every \
+         width there is here, the widest and the narrowest too",
+    );
+    let most = ("maxWidth", text("90%"));
+    let (plain, padded) = ([most], [most, ("padding", number(4.0))]);
+    // As many as with the percentages left unresolved.
+    for (depth, reply, line, between, count) in [
+        (8, &plain[..], short, &[][..], 294),
+        (16, &plain, short, &[], 1085),
+        (16, &padded, short, &[], 2316),
+        (8, &plain, long, &[], 356),
+        (16, &plain, long, &[], 2906),
+        (16, &padded, None, &[], 1214),
+        (12, &plain, short, &flexed, 4558),
+        // With the innermost three worked out, 96,624.
+        (12, &[], paragraph, &indented, 8202),
     ] {
-        let layouts = layouts(depth, padding, line, between);
+        let layouts = layouts(depth, reply, line, between);
         assert!(
-            layouts <= most,
-            "{depth} deep, padding {padding}, {line:?}: {layouts} layouts"
+            layouts <= count,
+            "{depth} deep, {reply:?} in {between:?}, {line:?}: {layouts} layouts"
         );
     }
 }
