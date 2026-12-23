@@ -5022,6 +5022,34 @@ thread_local! {
     static ENVIRONMENTS: RefCell<HashMap<String, EnvState>> = RefCell::default();
 }
 
+/// Lets go of this UI thread's environments once its last surface closes. A
+/// web view opened later asks for a new one.
+pub(super) fn clear_thread_cache() {
+    // Taken out first: releasing a proxy of the browser process may run the
+    // message loop, which must not find the map borrowed.
+    let environments = ENVIRONMENTS.try_with(|envs| std::mem::take(&mut *envs.borrow_mut()));
+    drop(environments);
+}
+
+/// Records `env` as the answer for profile `folder`, and returns who waits
+/// for it. Nobody does once the thread's surfaces closed
+/// ([`clear_thread_cache`]): the late environment is then not kept.
+fn answer_environment(folder: &str, env: Option<&ICoreWebView2Environment>) -> Vec<EnvCallback> {
+    ENVIRONMENTS.with_borrow_mut(|envs| match envs.get_mut(folder) {
+        Some(state @ EnvState::Pending(_)) => {
+            let answered = match env {
+                Some(env) => EnvState::Ready(env.clone()),
+                None => EnvState::Failed,
+            };
+            match std::mem::replace(state, answered) {
+                EnvState::Pending(waiting) => waiting,
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    })
+}
+
 /// Calls `f` with the environment of profile `folder` once it is made
 /// (`None` when it cannot be).
 fn with_environment(folder: &str, f: impl FnOnce(Option<ICoreWebView2Environment>) + 'static) {
@@ -5058,18 +5086,7 @@ fn start_environment(folder: &str) {
                 log::warn!("web view: no WebView2 environment: {err}");
             }
             let env = result.ok().and(env);
-            let waiting = ENVIRONMENTS.with(|envs| {
-                let mut envs = envs.borrow_mut();
-                let state = match &env {
-                    Some(env) => EnvState::Ready(env.clone()),
-                    None => EnvState::Failed,
-                };
-                match envs.insert(key.clone(), state) {
-                    Some(EnvState::Pending(waiting)) => waiting,
-                    _ => Vec::new(),
-                }
-            });
-            for f in waiting {
+            for f in answer_environment(&key, env.as_ref()) {
                 f(env.clone());
             }
             Ok(())
@@ -5092,16 +5109,7 @@ fn start_environment(folder: &str) {
     };
     if let Err(err) = result.ok() {
         log::warn!("web view: cannot start WebView2: {err}");
-        let waiting = ENVIRONMENTS.with(|envs| {
-            match envs
-                .borrow_mut()
-                .insert(folder.to_string(), EnvState::Failed)
-            {
-                Some(EnvState::Pending(waiting)) => waiting,
-                _ => Vec::new(),
-            }
-        });
-        for f in waiting {
+        for f in answer_environment(&folder.to_string(), None) {
             f(None);
         }
     }
@@ -8085,6 +8093,95 @@ mod tests {
             // SAFETY: destroys this test's own hidden host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
         }
+    }
+
+    /// Asks for `folder`'s environment and waits for the answer (`None`
+    /// where the WebView2 runtime is not installed).
+    fn wait_for_environment(folder: &str) -> Option<ICoreWebView2Environment> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let answer = Rc::new(RefCell::new(None));
+        let slot = answer.clone();
+        with_environment(folder, move |env| *slot.borrow_mut() = Some(env));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let mut msg = MSG::default();
+            // SAFETY: a message loop on the test's own thread.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            if let Some(env) = answer.borrow_mut().take() {
+                return env;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "WebView2 did not answer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn dropping_the_last_surface_releases_the_environments() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
+        let folder =
+            std::env::temp_dir().join(format!("nsh-test-environment-{}", std::process::id()));
+        let profile = folder.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            // SAFETY: the test's own thread, paired below.
+            unsafe { OleInitialize(None) }.expect("OLE");
+            // Twice: a web view opened after the release gets an environment.
+            for _ in 0..2 {
+                let surface = Surface::new(nsh_core::platform::Environment::default());
+                let made = wait_for_environment(&profile).is_some();
+                ENVIRONMENTS.with_borrow(|envs| match envs.get(&profile) {
+                    Some(EnvState::Ready(_)) => assert!(made),
+                    Some(EnvState::Failed) => assert!(!made),
+                    _ => panic!("the answer is kept"),
+                });
+                drop(surface);
+                assert!(ENVIRONMENTS.with_borrow(HashMap::is_empty));
+            }
+            // SAFETY: pairs the call above; the environments are gone.
+            unsafe { OleUninitialize() };
+        })
+        .join()
+        .expect("isolated WebView2 thread panicked");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn an_environment_made_after_the_last_surface_is_not_kept() {
+        std::thread::spawn(|| {
+            let surface = Surface::new(nsh_core::platform::Environment::default());
+            let called = Rc::new(Cell::new(0));
+            let wait = || {
+                let called = called.clone();
+                EnvState::Pending(vec![Box::new(move |_| called.set(called.get() + 1))])
+            };
+            ENVIRONMENTS.with_borrow_mut(|envs| envs.insert("p".into(), wait()));
+            drop(surface);
+            assert!(answer_environment("p", None).is_empty());
+            assert!(ENVIRONMENTS.with_borrow(HashMap::is_empty));
+
+            // While a surface waits, its answer is kept and handed over once.
+            ENVIRONMENTS.with_borrow_mut(|envs| envs.insert("p".into(), wait()));
+            for f in answer_environment("p", None) {
+                f(None);
+            }
+            assert_eq!(called.get(), 1);
+            assert!(answer_environment("p", None).is_empty());
+            assert!(
+                ENVIRONMENTS.with_borrow(|envs| matches!(envs.get("p"), Some(EnvState::Failed)))
+            );
+        })
+        .join()
+        .expect("isolated environment thread panicked");
     }
 
     fn test_web_item() -> (Rc<Surface>, Rc<WebItem>) {

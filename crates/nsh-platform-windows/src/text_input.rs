@@ -2100,14 +2100,32 @@ fn indicator_thumb(
 /// The distance between lines of several lines in `style`, as the core
 /// measures the field ([`crate::text::DWriteTextEngine`]): its line height,
 /// else its font's natural one.
-fn line_pitch(style: &nsh_core::ResolvedTextStyle) -> f32 {
-    thread_local! {
-        static ENGINE: crate::text::DWriteTextEngine = crate::text::DWriteTextEngine::default();
-    }
+pub(crate) fn line_pitch(style: &nsh_core::ResolvedTextStyle) -> f32 {
     if style.line_height.0 > 0.0 {
         return style.line_height.0;
     }
-    ENGINE.with(|e| e.natural_line_height(style))
+    LINE_ENGINE.with_borrow_mut(|engine| {
+        engine
+            .get_or_insert_with(Default::default)
+            .natural_line_height(style)
+    })
+}
+
+thread_local! {
+    /// The engine [`line_pitch`] measures fonts with, kept from its first use.
+    static LINE_ENGINE: RefCell<Option<crate::text::DWriteTextEngine>> =
+        const { RefCell::new(None) };
+}
+
+/// Drops the engine, with its DirectWrite fonts, this UI thread measures
+/// lines with.
+pub(crate) fn clear_thread_cache() {
+    let _ = LINE_ENGINE.try_with(|engine| engine.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    LINE_ENGINE.with_borrow(Option::is_some)
 }
 
 fn scroll_flags(config: &InputConfig) -> u32 {

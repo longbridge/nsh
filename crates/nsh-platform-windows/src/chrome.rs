@@ -2389,34 +2389,48 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
     }
 }
 
+thread_local! {
+    /// [`icon_format`], kept from its first use (`Some(None)`: no such font).
+    static ICON_FORMAT: RefCell<Option<Option<IDWriteTextFormat>>> = const { RefCell::new(None) };
+}
+
+/// Drops this UI thread's caption glyph format.
+pub(crate) fn clear_thread_cache() {
+    let _ = ICON_FORMAT.try_with(|format| format.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    ICON_FORMAT.with_borrow(Option::is_some)
+}
+
 /// The caption glyphs' font, the one the system's title bars use, centered
 /// in a button; `None` when no such font is installed.
-fn icon_format() -> Option<IDWriteTextFormat> {
-    thread_local! {
-        static FORMAT: Option<IDWriteTextFormat> = icon_font().and_then(|family| {
-            let factory = crate::gfx::dwrite();
-            // SAFETY: COM calls with valid strings.
-            unsafe {
-                let format = factory
-                    .CreateTextFormat(
-                        &HSTRING::from(family),
-                        None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        // The size Windows' caption buttons use.
-                        10.0,
-                        &HSTRING::new(),
-                    )
-                    .ok()?;
-                let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                Some(format)
-            }
-        });
+pub(crate) fn icon_format() -> Option<IDWriteTextFormat> {
+    ICON_FORMAT.with_borrow_mut(|format| format.get_or_insert_with(make_icon_format).clone())
+}
+
+fn make_icon_format() -> Option<IDWriteTextFormat> {
+    let family = icon_font()?;
+    // SAFETY: COM calls with valid strings.
+    unsafe {
+        let format = crate::gfx::dwrite()
+            .CreateTextFormat(
+                &HSTRING::from(family),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                // The size Windows' caption buttons use.
+                10.0,
+                &HSTRING::new(),
+            )
+            .ok()?;
+        let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        Some(format)
     }
-    FORMAT.with(Clone::clone)
 }
 
 /// The installed icon font with the caption glyphs, newest first.

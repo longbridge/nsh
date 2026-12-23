@@ -1991,9 +1991,10 @@ fn wait_for_strip_tab(app: &mut Headless, id: &str, x: f32) {
         &format!("{id} at {x}"),
         std::time::Duration::from_secs(5),
         |screen| {
-            screen.layout_nodes().iter().any(|node| {
-                node.test_id.as_deref() == Some(id) && node.bounds.origin.x == px(x)
-            })
+            screen
+                .layout_nodes()
+                .iter()
+                .any(|node| node.test_id.as_deref() == Some(id) && node.bounds.origin.x == px(x))
         },
     )
     .unwrap();

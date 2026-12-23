@@ -888,6 +888,18 @@ thread_local! {
     static PRESENTATION_FONTS: RefCell<Option<Option<PresentationFonts>>> = const { RefCell::new(None) };
 }
 
+/// Drops the system fonts this UI thread keeps for emoji presentation. They
+/// belong to DirectWrite, not to the graphics device, so losing the device
+/// keeps them.
+pub(crate) fn clear_presentation_fonts() {
+    let _ = PRESENTATION_FONTS.try_with(|fonts| fonts.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn presentation_fonts_cached() -> bool {
+    PRESENTATION_FONTS.with_borrow(Option::is_some)
+}
+
 #[derive(Debug)]
 struct PresentationFamily {
     name: HSTRING,
