@@ -545,20 +545,28 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// `run` without the white space at its ends.
+    /// `run` without the white space and hard breaks at its ends: a textblock
+    /// that ends in a break cannot be written (its `\` reads as text).
     fn trimmed(&self, mut run: Vec<Node>) -> Vec<Node> {
-        while let Some(first) = run.first()
-            && let Some(text) = first.text()
-            && text.starts_with(char::is_whitespace)
-        {
-            let kept = self.text(text.trim_start(), first.marks().to_vec());
+        let is_break = |node: &Node| node.ty().name() == self.names.hard_break;
+        while let Some(first) = run.first() {
+            let kept = match first.text() {
+                Some(text) if text.starts_with(char::is_whitespace) => {
+                    self.text(text.trim_start(), first.marks().to_vec())
+                }
+                None if is_break(first) => Vec::new(),
+                _ => break,
+            };
             run.splice(..1, kept);
         }
-        while let Some(last) = run.last()
-            && let Some(text) = last.text()
-            && text.ends_with(char::is_whitespace)
-        {
-            let kept = self.text(text.trim_end(), last.marks().to_vec());
+        while let Some(last) = run.last() {
+            let kept = match last.text() {
+                Some(text) if text.ends_with(char::is_whitespace) => {
+                    self.text(text.trim_end(), last.marks().to_vec())
+                }
+                None if is_break(last) => Vec::new(),
+                _ => break,
+            };
             run.splice(run.len() - 1.., kept);
         }
         run
@@ -1145,13 +1153,18 @@ impl Writer<'_> {
             // The starter schema fills in a paragraph before a leading
             // block. A blank line after a bare marker ends the item, so
             // put the block on the very next line, indented as usual.
+            // A task's checkbox needs text on its own line, which an image
+            // is, so there it follows the checkbox.
             let body = if let [first, next, ..] = blocks
-                && child.ty().name() == self.names.list_item
                 && first.ty().name() == self.names.paragraph
                 && first.child_count() == 0
                 && next.ty().name() != self.names.paragraph
+                && (child.ty().name() == self.names.list_item
+                    || next.ty().name() == self.names.image)
             {
-                item.push_str(marker.trim_end());
+                if child.ty().name() == self.names.list_item {
+                    item.push_str(marker.trim_end());
+                }
                 self.block_nodes(&blocks[1..])
             } else {
                 self.blocks(child)

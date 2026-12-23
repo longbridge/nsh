@@ -308,6 +308,70 @@ fn markdown_reads_and_writes_block_images() {
     }
 }
 
+/// What splitting a textblock at an image leaves reads back as it was
+/// written: no piece ends in a hard break, and a task keeps its checkbox.
+#[test]
+fn markdown_beside_a_block_image_reads_back() {
+    let manager = block_images();
+    let format = MarkdownFormat::default();
+    let read = |text: &str| {
+        let doc = format.parse(manager.schema(), text).unwrap();
+        doc.check().unwrap();
+        doc
+    };
+    let x = r#"<img src="a.png" alt="x">"#;
+    let y = r#"<img src="b.png" alt="y">"#;
+    for (text, html, markdown) in [
+        (
+            "Caption:  \n![x](a.png)",
+            format!("<p>Caption:</p>{x}"),
+            "Caption:\n\n![x](a.png)",
+        ),
+        (
+            "![x](a.png)\\\nafter",
+            format!("{x}<p>after</p>"),
+            "![x](a.png)\n\nafter",
+        ),
+        (
+            "**bold  \n![x](a.png)**",
+            format!("<p><strong>bold</strong></p>{x}"),
+            "**bold**\n\n![x](a.png)",
+        ),
+        (
+            "![x](a.png)  \n![y](b.png)",
+            format!("{x}{y}"),
+            "![x](a.png)\n\n![y](b.png)",
+        ),
+    ] {
+        let doc = read(text);
+        assert_eq!(doc_to_html(&doc), html, "{text:?}");
+        let written = format.serialize(&doc).unwrap();
+        assert_eq!(written.trim_end(), markdown, "{text:?}");
+        assert_eq!(read(&written), doc, "{text:?}");
+    }
+    for (text, checked) in [
+        ("- [ ] ![x](a.png)", false),
+        ("- [x] ![x](a.png) after", true),
+        ("- [x] ![x](a.png)\n- [ ] next", true),
+        ("- [ ] ![x](a.png)  \n  ![y](b.png)", false),
+    ] {
+        let doc = read(text);
+        let written = format.serialize(&doc).unwrap();
+        let again = read(&written);
+        assert_eq!(again, doc, "{text:?} written as {written:?}");
+        let list = again.child(0);
+        assert_eq!(list.ty().name(), "taskList", "{text:?}");
+        assert_eq!(
+            list.child(0).attrs().get("checked"),
+            Some(&json!(checked)),
+            "{text:?}"
+        );
+    }
+    // A plain item keeps the image on the line under its marker.
+    let doc = read("- ![x](a.png)\n- next");
+    assert_eq!(read(&format.serialize(&doc).unwrap()), doc);
+}
+
 #[test]
 fn markdown_reads_a_block_image_in_a_table_cell() {
     let manager = ExtensionManager::with_core(vec![
