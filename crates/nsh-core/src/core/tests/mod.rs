@@ -182,6 +182,7 @@ fn js_events<M: TextEngine>(c: &mut Core<M>) -> Vec<(NodeId, EventKind, EventPay
                     serde_json::json!({ "prop": prop, "key": key.as_str() }),
                 ),
                 JsEvent::Rows(ids) => native(ROOT_ID, "$rows", serde_json::json!(ids)),
+                JsEvent::Typed { .. } => return None,
                 JsEvent::Reply { call, result } => native(
                     ROOT_ID,
                     "$return",
@@ -5538,6 +5539,7 @@ fn row_around_max_width_text(
 }
 
 mod animation;
+mod controlled_inputs;
 mod events;
 mod focus;
 mod hero_links;

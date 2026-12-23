@@ -83,6 +83,12 @@ export function createDom(invoke, values, reactive, live, wake) {
     wake();
     return result;
   };
+  const inputs = new WeakSet();
+  const element = tag => {
+    const node = call(300, [tag]);
+    if (tag === "input") inputs.add(node);
+    return node;
+  };
   const ref = (target, node, name) => {
     if (values.signals.has(target)) { target.set(node); return true; }
     if (values.memos.has(target)) throw new TypeError("a ref cannot be a memo, which is read-only");
@@ -90,7 +96,9 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (typeof name === "string") throw new TypeError(`ref={${name}}: binding cannot be assigned and is neither a signal nor a function`);
     return false;
   };
-  const prop = (node, name, value) => {
+  // `bound`: the running effect sets it, and sets it again when what it
+  // reads changes.
+  const prop = (node, name, value, bound = false) => {
     if (name === "children") return;
     // A write of a name a platform prop set: the platform prop sets it
     // again even when unchanged (`platformProps` marks its own writes fresh).
@@ -113,7 +121,9 @@ export function createDom(invoke, values, reactive, live, wake) {
     // The browser's selection menu cannot take the app's items.
     if (name === "selectionMenu") return;
     if (PLATFORM_PROPS.has(name)) { platformProps(node, name, value); return; }
-    call(303, [node, name, value]);
+    // Rust sets an input's bound text again after a write that changes
+    // nothing, for which no effect runs (`Dom::edited` in `dom.rs`).
+    call(303, bound && name === "value" ? [node, name, value, true] : [node, name, value]);
     hold(node, name, value);
   };
   const hold = (node, name, value) => {
@@ -197,7 +207,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (values.nodeIds.has(child)) call(302, [parent, child, null]);
     else insert(parent, child);
   };
-  const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+  const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read(), true));
   // A static subtree the compiler packed, `[tag, props, ...children]` (a
   // child a nested array or raw text), made node by node as `element`,
   // `prop`, `text` and `append` make it: QuickJS' renderer sends each
@@ -289,13 +299,19 @@ export function createDom(invoke, values, reactive, live, wake) {
   // passes them), which win over it: they are left out, or a run after theirs
   // would set the spread's values over them.
   const spread = (node, source, skip = {}) => {
+    // An input's text is followed by itself: set with the other props, it
+    // would go over what the user types whenever one of them changed.
+    if (inputs.has(node) && typeof source !== "function" && !Object.hasOwn(skip, "value") && reactive.untracked(() => Object.hasOwn(given(source) ?? {}, "value"))) {
+      bindProp(node, "value", () => source.value);
+      skip = { ...skip, value: 1 };
+    }
     let keys = [];
     reactive.renderEffect(() => {
       const props = given(source) ?? {};
       const next = Object.keys(props).filter(key => !Object.hasOwn(skip, key));
       for (const key of keys) if (!next.includes(key)) prop(node, key, undefined);
       // `children` builds the content, which the element's own children render.
-      for (const key of next) if (key !== "children") prop(node, key, props[key]);
+      for (const key of next) if (key !== "children") prop(node, key, props[key], true);
       keys = next;
     });
   };
@@ -316,7 +332,7 @@ export function createDom(invoke, values, reactive, live, wake) {
       if (typeof value === "function") events.set(name, value); else events.delete(name);
       call(309, [node, name, typeof value === "function"]);
     },
-    rt: { element: tag => call(300, [tag]), text: value => call(301, [String(value)]),
+    rt: { element, text: value => call(301, [String(value)]),
       prop, bindProp, insert, append, component, cond, each, merge, spread,
       metaUrl: path => new URL(path, base ?? document.baseURI).href,
       ref, template, clone,

@@ -82,6 +82,12 @@ impl Drop for CallDepth<'_> {
         self.0.call_depth.set(depth);
         if depth == 0 && !self.0.bindings.stopped.get() {
             self.0.dom.flush_releases();
+            // An input goes back to its text at the next pump
+            // (`Dom::rewrite_texts`). JavaScript queued no op for it, and so
+            // asked for none: a timer's write has no other.
+            if self.0.reactive.has_rewritten() {
+                crate::ffi::request_pump();
+            }
         }
     }
 }
@@ -146,7 +152,7 @@ impl Runtime {
             800..=807 => self.resources.call(op, args),
             900..=906 => self.standard.call(op, args),
             700..=702 => self.gestures.call(&self.bindings, op, args),
-            313..=317 => self.dom.call(op, args),
+            313..=318 => self.dom.call(op, args),
             600..=606 => canvas::call(&self.bindings, op, args),
             500..=507 => self.animation.call(&self.bindings, op, args),
             450..=451 => keymap::call(&self.bindings, op, args),

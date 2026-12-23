@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use super::{
-    Accessible, AnyElement, Interactive, IntoReactive,
-    builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
+    Accessible, AnyElement, Interactive, IntoReactive, Reactive,
+    builder::{BoundAttrs, ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
         self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
         ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
@@ -759,8 +759,12 @@ pub fn native(name: &str) -> NativeView {
 impl Input {
     /// The text, when the component controls it (update it from
     /// [`Self::on_change`]).
-    pub fn value(self, text: impl IntoReactive<String>) -> Self {
-        self.bind_prop(text, |text: String| Prop::Value(text))
+    pub fn value(mut self, text: impl IntoReactive<String>) -> Self {
+        match text.into_reactive() {
+            Reactive::Static(text) => set_in(&mut self.0.attrs.props, Prop::Value(text)),
+            Reactive::Bound(text) => self.0.bound_attrs.push(BoundAttrs::Value(text)),
+        }
+        self
     }
 
     /// The first text, when the input keeps its own.

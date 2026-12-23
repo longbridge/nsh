@@ -282,6 +282,7 @@ export function createBrowserHost(player) {
             case "reply": modules?.reply(...args); break;
             case "component": components.component(...args); break;
             case "children": components.children(...args); break;
+            case "typed": components.typed(...args); break;
             case "render": components.render(...args); break;
             case "unrender": components.unrender(...args); break;
             case "environment": env.update(args[0]); break;

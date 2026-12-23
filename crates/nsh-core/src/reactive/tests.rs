@@ -109,6 +109,23 @@ fn render_effect(f: impl Fn() + 'static) -> u32 {
     )
 }
 
+/// An effect whose value is what `f` gives, as a host's effect that sets a
+/// prop keeps it.
+fn binding(f: impl Fn() -> i64 + 'static) -> TextBinding {
+    let id = effect(Test, Kind::Effect, func(move |_| f()), 0);
+    TextBinding {
+        id,
+        generation: graph().generation(id),
+        whole: false,
+    }
+}
+
+/// The inputs that go back to their bindings' texts, since the last call.
+fn rewritten() -> Vec<u32> {
+    let rewritten = graph().take_rewritten();
+    rewritten.into_iter().map(|(input, _)| input).collect()
+}
+
 fn user_effect(f: impl Fn() + 'static) -> u32 {
     effect(
         Test,
@@ -177,6 +194,160 @@ fn equal_writes_and_equal_memos_stop_there() {
     assert_eq!(runs.get(), 1, "a memo that stays equal stops the change");
     set(a, 4);
     assert_eq!(runs.get(), 2);
+}
+
+#[test]
+fn an_equal_write_gives_an_edited_input_back_and_runs_no_one() {
+    let a = signal(1);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    render_effect(move || {
+        get(a);
+        r.set(r.get() + 1);
+    });
+    let text = binding(move || get(a));
+    set(a, 1);
+    assert!(rewritten().is_empty(), "no one typed");
+    graph().edited(7, &[text]);
+    assert!(
+        rewritten().is_empty(),
+        "a write made before the edit is not one"
+    );
+    set(a, 1);
+    assert_eq!(rewritten(), [7]);
+    assert!(rewritten().is_empty(), "given once");
+    assert_eq!(runs.get(), 1, "an equal write notifies no one");
+    assert!(!graph().has_edits());
+}
+
+#[test]
+fn a_write_an_edited_text_does_not_read_leaves_it() {
+    let (a, b) = (signal(1), signal(1));
+    let text = binding(move || get(a));
+    graph().edited(7, &[text]);
+    set(b, 1);
+    set(b, 2);
+    assert!(rewritten().is_empty());
+    set(a, 1);
+    assert_eq!(rewritten(), [7], "still watched");
+}
+
+#[test]
+fn a_write_that_a_memo_stops_gives_an_edited_input_back() {
+    let a = signal(1);
+    let parity = computed(move || get(a) % 2);
+    let named = computed(move || get(parity) + 10);
+    let text = binding(move || get(named));
+    for value in [1, 3] {
+        graph().edited(7, &[text]);
+        set(a, value);
+        assert_eq!(rewritten(), [7], "wrote {value}");
+    }
+    graph().edited(7, &[text]);
+    set(a, 4);
+    assert!(
+        rewritten().is_empty(),
+        "another text goes to the input by itself"
+    );
+    assert!(!graph().has_edits());
+}
+
+#[test]
+fn a_run_that_gives_the_same_text_gives_an_edited_input_back() {
+    let a = signal(1);
+    let text = binding(move || get(a) % 2);
+    graph().edited(7, &[text]);
+    set(a, 3);
+    assert_eq!(rewritten(), [7]);
+    // Written away and back before anything runs.
+    graph().edited(7, &[text]);
+    batch(Test, || {
+        set(a, 4);
+        set(a, 3);
+    });
+    assert_eq!(rewritten(), [7]);
+    graph().edited(7, &[text]);
+    set(a, 4);
+    assert!(
+        rewritten().is_empty(),
+        "another text goes to the input by itself"
+    );
+    set(a, 4);
+    assert!(rewritten().is_empty(), "and it shows that one");
+}
+
+/// A Rust view's binding is a memo: what it gives goes on to the input
+/// through what reads it.
+#[test]
+fn a_memo_that_gives_an_edited_text_ends_the_watch_with_another_one() {
+    let a = signal(1);
+    let id = computed(move || get(a) % 2);
+    let text = TextBinding {
+        id,
+        generation: graph().generation(id),
+        whole: false,
+    };
+    graph().edited(7, &[text]);
+    set(a, 3);
+    assert_eq!(rewritten(), [7]);
+    graph().edited(7, &[text]);
+    set(a, 4);
+    assert!(rewritten().is_empty());
+    assert!(
+        !graph().has_edits(),
+        "an edit the app takes leaves no watch"
+    );
+}
+
+#[test]
+fn a_later_edit_is_not_answered_by_a_write_before_it() {
+    let a = signal(1);
+    let text = binding(move || get(a));
+    graph().edited(7, &[text]);
+    set(a, 1);
+    graph().edited(7, &[text]);
+    assert!(rewritten().is_empty());
+    set(a, 1);
+    assert_eq!(rewritten(), [7]);
+}
+
+#[test]
+fn only_the_input_typed_into_goes_back() {
+    let a = signal(1);
+    let (one, other) = (binding(move || get(a)), binding(move || get(a)));
+    graph().edited(7, &[one]);
+    set(a, 1);
+    assert_eq!(rewritten(), [7]);
+    graph().edited(7, &[one]);
+    graph().edited(9, &[other]);
+    set(a, 1);
+    assert_eq!(rewritten(), [7, 9]);
+}
+
+#[test]
+fn a_binding_disposed_after_the_edit_gives_nothing_back() {
+    let a = signal(1);
+    let (root, text) = with_root(Test, || binding(move || get(a)));
+    graph().edited(7, &[text]);
+    set(a, 1);
+    dispose_owner(Test, root);
+    assert!(rewritten().is_empty());
+    graph().edited(7, &[text]);
+    assert!(!graph().has_edits(), "one that is gone is not watched");
+}
+
+/// A component's own signal of a prop its parent bound: what is written is
+/// the parent's signal, and the copy stays as it was.
+#[test]
+fn a_text_read_through_a_copied_signal_follows_what_it_copies() {
+    let theirs = signal(1);
+    let own = signal(1);
+    let copy = render_effect(move || set(own, get(theirs)));
+    graph().set_copied_by(own, copy);
+    let text = binding(move || get(own));
+    graph().edited(7, &[text]);
+    set(theirs, 1);
+    assert_eq!(rewritten(), [7]);
 }
 
 #[test]

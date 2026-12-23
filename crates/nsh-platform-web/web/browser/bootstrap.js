@@ -3984,6 +3984,12 @@
 			wake();
 			return result;
 		};
+		const inputs = /* @__PURE__ */ new WeakSet();
+		const element = (tag) => {
+			const node = call(300, [tag]);
+			if (tag === "input") inputs.add(node);
+			return node;
+		};
 		const ref = (target, node, name) => {
 			if (values.signals.has(target)) {
 				target.set(node);
@@ -3997,7 +4003,7 @@
 			if (typeof name === "string") throw new TypeError(`ref={${name}}: binding cannot be assigned and is neither a signal nor a function`);
 			return false;
 		};
-		const prop = (node, name, value) => {
+		const prop = (node, name, value, bound = false) => {
 			if (name === "children") return;
 			const shadowed = platformKeys.get(node);
 			if (shadowed?.has(name)) shadowed.set(name, true);
@@ -4031,7 +4037,12 @@
 				platformProps(node, name, value);
 				return;
 			}
-			call(303, [
+			call(303, bound && name === "value" ? [
+				node,
+				name,
+				value,
+				true
+			] : [
 				node,
 				name,
 				value
@@ -4118,7 +4129,7 @@
 			]);
 			else insert(parent, child);
 		};
-		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read(), true));
 		const template = (desc) => ({ desc });
 		const make = (desc) => {
 			if (typeof desc === "string") return call(301, [desc]);
@@ -4202,12 +4213,19 @@
 			return props;
 		};
 		const spread = (node, source, skip = {}) => {
+			if (inputs.has(node) && typeof source !== "function" && !Object.hasOwn(skip, "value") && reactive.untracked(() => Object.hasOwn(given(source) ?? {}, "value"))) {
+				bindProp(node, "value", () => source.value);
+				skip = {
+					...skip,
+					value: 1
+				};
+			}
 			let keys = [];
 			reactive.renderEffect(() => {
 				const props = given(source) ?? {};
 				const next = Object.keys(props).filter((key) => !Object.hasOwn(skip, key));
 				for (const key of keys) if (!next.includes(key)) prop(node, key, void 0);
-				for (const key of next) if (key !== "children") prop(node, key, props[key]);
+				for (const key of next) if (key !== "children") prop(node, key, props[key], true);
 				keys = next;
 			});
 		};
@@ -4242,7 +4260,7 @@
 				]);
 			},
 			rt: {
-				element: (tag) => call(300, [tag]),
+				element,
 				text: (value) => call(301, [String(value)]),
 				prop,
 				bindProp,
@@ -4316,10 +4334,15 @@
 			const rt = dom.rt;
 			const node = rt.element("view");
 			rt.prop(node, "component", spec.name);
+			const owner = reactive.getOwner();
+			const previous = /* @__PURE__ */ new Map();
 			const state = {
+				spec,
 				node,
 				props,
-				owner: reactive.getOwner(),
+				owner,
+				sent: previous,
+				followed: /* @__PURE__ */ new Set(),
 				renders: /* @__PURE__ */ new Map(),
 				lazy: reactive.signal(false)
 			};
@@ -4361,7 +4384,6 @@
 				rt.append(node, holder);
 				anchor ??= holder;
 			}
-			const previous = /* @__PURE__ */ new Map();
 			reactive.renderEffect(() => {
 				let failed;
 				const update = (name, set) => {
@@ -4419,6 +4441,25 @@
 			},
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
+			},
+			typed(id) {
+				const current = state(id);
+				if (!current) return;
+				const { spec, node, props, owner, sent, followed } = current;
+				reactive.runWithOwner(owner, () => {
+					for (const { name, kind } of spec.props) {
+						if (kind !== "value" || followed.has(name) || !["string", "number"].includes(typeof sent.get(name))) continue;
+						followed.add(name);
+						reactive.renderEffect(() => {
+							invoke(318, [
+								spec.id,
+								node,
+								name
+							]);
+							return props[name];
+						});
+					}
+				});
 			},
 			render(id, prop, key, value, spread, inline, func, call) {
 				const current = state(id);

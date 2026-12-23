@@ -1574,9 +1574,14 @@ fn compile_linked_signal(cx: *mut JsContext) -> JsValue {
 /// Makes a render effect running `func` (owned) under the current owner,
 /// runs it, and returns the value of that first run (owned).
 pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
-    let id = r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED);
+    let id = render_effect_node(cx, func);
     // SAFETY: a dup of the node's value (a disposed node holds undefined).
     unsafe { qjs::JS_DupValue(cx, *graph(cx).value(id)) }
+}
+
+/// [`render_effect`], returning its node.
+pub(crate) fn render_effect_node(cx: *mut JsContext, func: JsValue) -> u32 {
+    r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED)
 }
 
 /// Makes a user effect (`createEffect`) running `func` (owned) under the

@@ -122,6 +122,8 @@ pub fn App() -> impl IntoElement {
 
 既然值由你控制，就可以变换用户输入的内容：`.on_change(move |t: &str| tag.set(t.to_uppercase()))` 转为大写，`onChange={({ value }) => code.set(value.replace(/[^0-9]/g, ""))}` 只保留数字。
 
+写入 signal 后，输入框就会回到 signal 的值，写入的值和原来相同时也一样：在只保留数字的输入框里输入字母，字母会被去掉。没有写入 signal 时，输入框保留用户输入的内容，因此你可以晚一点（防抖或校验之后）再更新，也可以不处理这次编辑。
+
 ### 输入法
 
 中文、日文、韩文输入法先组字再上屏：拼音在选字后变成“腾”。`onCompositionChange`（Rust 的 `.on_composition_change(..)`） 随组字报告其状态：用户输入时为 `{ composing: true, text: "teng" }`，结束时为 `{ composing: false, text: "" }`；上屏的文本先经 `onChange` 报告，然后才报告结束。在 iOS、Android、macOS 和 Web 上，系统把正在组的字放在输入框里，`onChange` 也会报告它；在 Windows、Linux 和 GPUI 上，`onChange` 报告上屏后的文本。受控输入框无论应用如何处理值，组字都会继续：用户组字时设置的 `value` 在组字结束后显示，因此转大写或过滤文本的输入框也能正常输入拼音。

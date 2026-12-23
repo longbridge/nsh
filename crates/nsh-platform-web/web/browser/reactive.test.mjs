@@ -174,6 +174,8 @@ async function fixture() {
     assert.doesNotMatch(entry.name, /rquickjs/);
   }
   imports.nsh_browser = { value: (...args) => { valueCalls++; return bridge.value(...args); } };
+  let pumps = 0;
+  imports.nsh.request_pump = () => { pumps++; };
   const raw = (await WebAssembly.instantiate(module, imports)).exports;
   // As `nsh.js` does: link every part, standard module and feature the runtime kept.
   for (const name of Object.keys(raw)) if (/^nsh_(part|std|feature)_/.test(name)) raw[name]();
@@ -188,7 +190,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -1598,6 +1600,138 @@ test("a listener runs unowned while its view's owner lives, as QuickJS runs it",
   count.set(5);
   assert.equal(doubled(), 10);
   close();
+});
+
+/** An app whose events reach their handlers, and the `value`s its inputs are given since the last call. */
+async function inputs() {
+  const f = await fixture();
+  f.invoke(400, [(name, args) => {
+    if (name === "event") f.dom.event(...args);
+    if (name === "typed") f.components.typed(...args);
+  }]);
+  return { ...f, given: () => f.takeOps().filter(([op]) => op === "value").map(([, , text]) => text) };
+}
+
+test("an input the user typed into goes back to its value for a write that changes nothing", { skip: !path }, async () => {
+  const { api, values, dom, edit, given, hasPendingOps, takePumps, close } = await inputs();
+  try {
+    const code = api.signal("12"), limit = api.signal(3);
+    let reads = 0;
+    const input = dom.rt.element("input");
+    dom.rt.bindProp(input, "value", () => { reads++; return code().slice(0, limit()); });
+    dom.rt.prop(input, "onChange", ({ value }) => { if (value !== "later") code.set(value.replace(/\D/g, "")); });
+    const id = values.nodeIds.get(input);
+    assert.deepEqual(given(), ["12"]);
+    code.set("12");
+    assert.deepEqual([given(), takePumps()], [[], 0], "no one typed");
+    edit(id, "12a");
+    assert.deepEqual(given(), ["12"]);
+    code.set("12");
+    assert.deepEqual(given(), [], "it shows its value already");
+    assert.equal(reads, 1);
+    // Its handler leaves this edit for later: whatever writes then asks the
+    // engine to look, no op being queued.
+    edit(id, "later");
+    takePumps();
+    assert.deepEqual(given(), []);
+    assert.ok(!hasPendingOps());
+    code.set("12");
+    assert.ok(takePumps() > 0);
+    assert.ok(hasPendingOps());
+    assert.deepEqual(given(), ["12"]);
+    assert.ok(!hasPendingOps());
+    // The write for an edit does not answer the one after it.
+    edit(id, "12b");
+    edit(id, "later");
+    assert.deepEqual(given(), []);
+    // Nor does a write its value does not read, and one that gives another
+    // text is told as any is.
+    api.signal(0).set(0);
+    assert.deepEqual(given(), []);
+    code.set("1234");
+    assert.deepEqual(given(), ["123"]);
+    // The value runs again and gives the text it gave.
+    edit(id, "12345");
+    assert.deepEqual(given(), ["123"]);
+  } finally { close(); }
+});
+
+test("an input's value in a spread goes back as its own does, and no other prop puts it back", { skip: !path }, async () => {
+  const { api, values, dom, edit, given, close } = await inputs();
+  try {
+    const code = api.signal("12"), hint = api.signal("Code");
+    const own = { get value() { return code(); }, get placeholder() { return hint(); } };
+    const spreads = [own, dom.rt.merge(() => ({ value: code() }), { get placeholder() { return hint(); } }), () => ({ value: code() })];
+    for (const [i, source] of spreads.entries()) {
+      const input = dom.rt.element("input");
+      dom.rt.spread(input, source, { onChange: 1 });
+      const id = values.nodeIds.get(input);
+      assert.deepEqual(given(), ["12"]);
+      edit(id, "12a");
+      hint.set(`Code ${i}`);
+      assert.deepEqual(given(), [], "what the user typed stays");
+      code.set("12");
+      assert.deepEqual(given(), ["12"]);
+    }
+  } finally { close(); }
+});
+
+test("of two inputs of one signal, the one its handler takes out is told nothing", { skip: !path }, async () => {
+  const { api, values, dom, edit, takeOps, close } = await inputs();
+  try {
+    const code = api.signal("12");
+    const field = change => {
+      let id;
+      api.root(dispose => {
+        const input = dom.rt.element("input");
+        dom.rt.bindProp(input, "value", () => code());
+        dom.rt.prop(input, "onChange", () => change(dispose));
+        id = values.nodeIds.get(input);
+      });
+      return id;
+    };
+    const kept = field(() => {}), gone = field(dispose => { code.set("12"); dispose(); });
+    takeOps();
+    edit(kept, "12k");
+    edit(gone, "12a");
+    assert.deepEqual(takeOps().filter(([op]) => op === "value"), [["value", kept, "12"]]);
+  } finally { close(); }
+});
+
+// The input a component written in Rust shows its text in is the component's:
+// the app gives it the text as a prop.
+test("a component typed into is given a text again for a write that changes nothing", { skip: !path }, async () => {
+  const { api, values, modules, typed, takeOps, takePumps, close } = await inputs();
+  try {
+    const { Field } = modules().exports.get("test/browser");
+    const code = api.signal("12"), length = api.signal(4), locked = api.signal(false);
+    const field = api.root(() => Field({
+      get value() { return code(); }, get length() { return length(); }, get locked() { return locked(); }, onChange() {},
+    }));
+    const id = values.nodeIds.get(field);
+    const given = () => takeOps().filter(([op, to]) => op === "prop" && to === id).map(([, , name]) => name);
+    assert.deepEqual(given(), ["value", "length", "locked"]);
+    code.set("12");
+    assert.deepEqual(given(), [], "no one typed");
+    typed(id);
+    takePumps();
+    assert.deepEqual(given(), [], "nothing was written since");
+    code.set("12");
+    assert.ok(takePumps() > 0);
+    assert.deepEqual(given(), ["value"]);
+    code.set("12");
+    assert.deepEqual(given(), [], "it was given again already");
+    typed(id);
+    locked.set(false);
+    assert.deepEqual(given(), [], "no input shows a boolean");
+    length.set(4);
+    assert.deepEqual(given(), ["length"]);
+    // A write that changes it gives it once, as before anyone typed.
+    code.set("3");
+    assert.deepEqual(given(), ["value"]);
+    code.set("3");
+    assert.deepEqual(given(), []);
+  } finally { close(); }
 });
 
 test("an on* prop NSH does not know is skipped, as QuickJS skips it", { skip: !path }, async () => {

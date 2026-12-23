@@ -215,6 +215,22 @@ control({role:'combobox',accessibilityLabel:'Hinted',accessibilityHint:'Opens a 
 control({role:'adjustable',accessibilityLabel:'Volume',accessibilityValue:{min:0,max:100,now:40,text:'40 percent'}});
 return root;});
 ''')
+        (root / "inputs.js").write_text('''import {mount,signal} from 'nsh';
+import {element,prop,bindProp,append,insert} from 'nsh:rt';
+import {Command} from 'nsh/base';
+mount(()=>{const root=element('view'),label=element('text'),heard=signal(0);
+prop(label,'testID','heard');insert(label,()=>String(heard()));append(root,label);
+const field=(name,first,change)=>{const value=signal(first),input=element('input');
+prop(input,'testID',name);prop(input,'style',{width:200,height:30});bindProp(input,'value',()=>value());
+prop(input,'onChange',e=>{heard.update(n=>n+1);change(value,e.value);});append(root,input);return value;};
+field('digits','',(value,typed)=>value.set(typed.replace(/[^0-9]/g,'')));
+field('short','',(value,typed)=>value.set(typed.slice(0,3)));
+const later=field('later','ok',()=>{});window.answer=()=>later.set('ok');
+const query=signal('');
+append(root,Command({testID:'search',items:[],searchStyle:{width:200,height:30},get query(){return query();},
+onQueryChange:e=>{heard.update(n=>n+1);query.set(e.query.replace(/[^0-9]/g,''));}}));
+return root;});
+''')
         (root / "touch.js").write_text('''import {mount} from 'nsh';
 import {element,prop} from 'nsh:rt';
 const fields=({pointerType,pressure,tiltX,tiltY})=>[pointerType,pressure,tiltX,tiltY];
@@ -549,6 +565,59 @@ async def check_value_descriptions(page):
             "aria-value*": ["Volume"],
         },
         "Due's node left": False,
+    }, seen
+    assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
+    await page.evaluate("player.stop()")
+
+
+async def check_rejected_typing(page):
+    """An input goes back to the value the app writes, the one it held too: with the edit its handler writes it for,
+    an input method's once it is done composing, and whenever the app writes it for one the handler left. So does the
+    input in a component written in Rust (`search`: a `Command`'s), whose text the app gives as a prop."""
+    await page.evaluate("errors.length=0; player.options.onError=e=>errors.push(e); player.runModule('./inputs.js')")
+    field = lambda name: page.locator(f"[data-testid={name}] input")
+    await field("later").wait_for()
+    cdp = await page.context.new_cdp_session(page)
+    seen, heard = {}, 0
+
+    async def shown(name):
+        # What an edit's handler changes shows together: its answer has reached the field once its count shows.
+        nonlocal heard
+        label = "Number(document.querySelector('[data-testid=heard]').textContent)"
+        await page.wait_for_function(f"n => {label} > n", arg=heard)
+        heard = await page.evaluate(label)
+        return await field(name).input_value()
+
+    for name, keys in [("digits", "12a3"), ("short", "abcd"), ("search", "12a3"), ("later", "x")]:
+        await field(name).click()
+        seen[name] = []
+        for key in keys:
+            await page.keyboard.press(key)
+            seen[name].append(await shown(name))
+
+    await field("digits").click()
+    seen["composing"] = []
+    for text in ["n", "ni"]:
+        await cdp.send("Input.imeSetComposition", {"text": text, "selectionStart": len(text), "selectionEnd": len(text)})
+        seen["composing"].append(await shown("digits"))
+    await cdp.send("Input.insertText", {"text": "\u4f60"})
+    seen["composed"] = await shown("digits")
+
+    # Nothing else changes with this write. Without the fix the text stays: the assertion below says so.
+    await page.evaluate("document.querySelector('iframe').contentWindow.answer()")
+    try:
+        await page.wait_for_function("document.querySelector('[data-testid=later] input').value === 'ok'", timeout=3000)
+    except TimeoutError:
+        pass
+    seen["answered"] = await field("later").input_value()
+    assert seen == {
+        "digits": ["1", "12", "12", "123"],
+        "short": ["a", "ab", "abc", "abc"],
+        "search": ["1", "12", "12", "123"],
+        "later": ["okx"],
+        "composing": ["123n", "123ni"],
+        "composed": "123",
+        "answered": "ok",
     }, seen
     assert await page.evaluate("errors.length") == 0, await page.evaluate("errors.map(String)")
     await page.evaluate("player.stop()")
@@ -1184,6 +1253,7 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                             ("tooltip", check_tooltip_function),
                             ("scroll-content", check_scroll_content),
                             ("value-descriptions", check_value_descriptions),
+                            ("rejected-typing", check_rejected_typing),
                         ]]
                     passed = [await run_case(browser, url, directory, *case) for case in cases]
                     summary.update(passed=sum(passed), total=len(passed), status="passed" if all(passed) else "failed")

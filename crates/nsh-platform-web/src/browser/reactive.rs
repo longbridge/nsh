@@ -9,9 +9,10 @@ enum Cleanup {
     Rust(RustCleanup),
 }
 use nsh_core::{
+    NodeId,
     element::PropError,
     js::host::HostInput,
-    reactive::{self as r, Equals, Host as _, Kind},
+    reactive::{self as r, Equals, Host as _, Kind, TextBinding},
 };
 
 use super::values::{Args, Value, invoke};
@@ -222,6 +223,34 @@ impl Runtime {
     }
     pub(super) fn dispose(&self, owner: u32) {
         r::dispose_owner(self.host(), owner);
+    }
+    /// The running effect, as what gives a text: its runs return it, or,
+    /// with `whole`, do not.
+    pub(super) fn text_binding(&self, whole: bool) -> TextBinding {
+        let graph = unsafe { self.host().graph() };
+        let id = graph.owner();
+        TextBinding {
+            id,
+            generation: graph.generation(id),
+            whole,
+        }
+    }
+    /// The user typed over the texts `bindings` give node `id`
+    /// ([`r::Graph::edited`]); with none, it shows what it was given.
+    pub(super) fn edited(&self, id: NodeId, bindings: &[TextBinding]) {
+        unsafe { self.host().graph() }.edited(id, bindings);
+    }
+    /// Whether [`Self::take_rewritten`] has nodes to give.
+    pub(super) fn has_rewritten(&self) -> bool {
+        unsafe { self.host().graph() }.has_rewritten()
+    }
+    /// The nodes that are given their texts again, with what gives each.
+    pub(super) fn take_rewritten(&self) -> Vec<(NodeId, TextBinding)> {
+        unsafe { self.host().graph() }.take_rewritten()
+    }
+    /// What the last run of live effect `binding` returned.
+    pub(super) fn value(&self, binding: TextBinding) -> Value {
+        unsafe { self.host().graph() }.value(binding.id).clone()
     }
     pub(super) fn read_direct(&self, id: u32, generation: u32) -> Result<Value, PropError> {
         let h = self.host();

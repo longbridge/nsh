@@ -47,6 +47,9 @@ pub(crate) struct Shared {
     /// Where in `ops` each run of one component's props begins and ends:
     /// the ops one element update wrote together, as only the writer knows.
     pub(crate) prop_runs: RefCell<nsh_core::PropRuns>,
+    /// Whether the app may answer an input's edit by writing the text the
+    /// input had, which queues no op ([`Host::take_ops`] looks for it).
+    pub(crate) watches_texts: Cell<bool>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -808,6 +811,11 @@ impl Host {
                     return;
                 }
                 let raw = cx.as_raw().as_ptr();
+                // Before its handler, whose writes answer this edit, and
+                // without one: any write after the edit counts.
+                if event == EventKind::ChangeText {
+                    crate::dom::edited(raw, id);
+                }
                 // Nodes hold their handlers natively: check before allocating
                 // JS payload objects for unhandled events.
                 let handler = crate::dom::handler(raw, id, event);
@@ -977,10 +985,41 @@ impl Host {
     /// Takes the ops committed by JS since the last call, with the runs of
     /// props that one element update wrote.
     pub fn take_ops(&self) -> nsh_core::TakenOps {
+        if self.shared.watches_texts.get() {
+            self.rewrite_texts();
+        }
         let mut taken = nsh_core::TakenOps::default();
         self.shared.prop_runs.borrow_mut().take(0, &mut taken.runs);
         self.move_ops(&mut taken.ops);
         taken
+    }
+
+    /// Queues the texts that inputs the user typed into go back to
+    /// ([`crate::dom::rewrite_texts`]). Here, once for all the app wrote
+    /// since the edit: a later edit, or a write that changes the text,
+    /// leaves nothing to queue.
+    #[cold]
+    fn rewrite_texts(&self) {
+        if !self.cx.is_live() {
+            return;
+        }
+        self.cx.with(|cx| {
+            let watching = crate::dom::rewrite_texts(cx.as_raw().as_ptr()).unwrap_or_else(|_| {
+                self.report::<()>(&cx, Err(rquickjs::Error::Exception));
+                true
+            });
+            self.shared.watches_texts.set(watching);
+        });
+    }
+
+    /// Whether [`Self::rewrite_texts`] has something to queue.
+    fn has_rewritten_texts(&self) -> bool {
+        self.shared.watches_texts.get()
+            && self.cx.is_live()
+            && self.cx.with(|cx| {
+                // SAFETY: a short borrow of the live context's graph.
+                unsafe { crate::reactive::graph(cx.as_raw().as_ptr()) }.has_rewritten()
+            })
     }
 
     fn move_ops(&self, out: &mut Vec<Op>) {
@@ -1350,6 +1389,7 @@ impl Host {
         !self.shared.ops.borrow().is_empty()
             || !self.shared.releases.borrow().is_empty()
             || !self.shared.animation_releases.borrow().is_empty()
+            || self.has_rewritten_texts()
     }
 
     /// Whether calls Rust queued wait for [`Host::run_posted`].
