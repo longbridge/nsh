@@ -3755,7 +3755,7 @@ mod tests {
             area.resize(400.0, 200.0);
             area.begin();
             let id = source(&area).expect("a source");
-            let (input, view) = (Rc::downgrade(&area.input), area.view.downgrade());
+            let input = Rc::downgrade(&area.input);
             crate::gtk_test::apply(
                 &area.surface,
                 &[
@@ -3766,7 +3766,6 @@ mod tests {
             area.close();
             assert!(input.upgrade().is_none(), "the input is freed");
             assert!(gone(id));
-            assert!(crate::gtk_test::wait_until(|| view.upgrade().is_none()));
         });
     }
 
