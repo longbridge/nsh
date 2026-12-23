@@ -1506,6 +1506,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `onMouseEnter` came twice. `installMouse` takes no enter or leave whose `relatedTarget` is in the view, and
   `installHover` no such leave (`withinView`). `installMouse` drops the second enter of one input by its `timeStamp`,
   not by `_hoverIn`, which stays set on a view removed from under the mouse: it hears no `pointerleave` (Chrome 158).
+- **A `reading-flow` in content that `content-visibility: auto` skips from its first layout on crashes the page**: a
+  box with `content-visibility: auto`, clipped away or below the screen, that holds an element with
+  `reading-flow: source-order` or a flex box with `flex-visual` takes the renderer down as the page opens (Chrome 159
+  and Chromium 151, macOS; Chromium's headless shell does not crash). Content drawn once before it is skipped is
+  fine, as is `content-visibility: hidden`. A view that sleeps (`nsh-asleep`) with a scroll view in it did this, so
+  what is in it has no `reading-flow` until it wakes (`nsh-reading`).
 - **A clip with `corner-shape` corners breaks the backdrop filters inside it**: under a view with `overflow: clip`
   (or `hidden`), a radius and `corner-shape: superellipse(…)`, a descendant's `backdrop-filter` showed nothing, or
   blurred its whole box with its `mask-image` ignored (Chrome 156, headed and headless alike; the gallery's
