@@ -3693,6 +3693,18 @@ pub(crate) fn clear(surface: &crate::surface::Surface) {
     surface.selection.area.clear(surface);
 }
 
+/// The batch is applied: the selection of a text it took out (`gone`) ends
+/// with it, not when the view is freed.
+pub(crate) fn end_batch(
+    surface: &crate::surface::Surface,
+    gone: impl Fn(&crate::view::NshView) -> bool,
+) {
+    if let Some(view) = surface.selection.get().filter(gone) {
+        select(&view, None);
+        surface.selection.set(None);
+    }
+}
+
 /// The primary button went down: on `view`'s selectable text at `(x, y)`
 /// (view coordinates), or elsewhere (`None`), the `clicks`th click in a
 /// row; `over_press` if a press target (a link, `onPress`) is under it.
