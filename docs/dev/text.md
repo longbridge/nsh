@@ -341,8 +341,11 @@
   moves its background and decorations. DirectWrite (Windows) shifts each run's baseline in `WinLayout`, splits runs
   across differing shifts (keeping default shaping without `SetTypography`, so kerning stays identical across
   paragraphs), grows the line by the shifted font's extent (without shifting half-leading on fixed `lineHeight`), and
-  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux), GPUI and the terminal draw
-  shifted runs on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote
+  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux) places each shifted run's box
+  with a rise and a line height (`shifted_box`, `natural_line_heights`), so the line grows to hold the run's line box, or
+  with a fixed `lineHeight` only where its font reaches past that; `LinuxLayout` raises the run's baseline, which glyphs,
+  backgrounds and decorations follow. GPUI and the terminal draw shifted runs on the baseline so far (their attachments
+  shift). `TextView` sets `super` on `<sup>` and footnote
   references and `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub`
   from the app's part classes.
 - **Hidden spans**: `visibility: "hidden"` on a nested `<Text>` (`.invisible()`) marks its runs, and those of the
