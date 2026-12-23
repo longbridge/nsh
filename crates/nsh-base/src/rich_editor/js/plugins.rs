@@ -28,11 +28,14 @@ use nsh_core::{
     prelude::*,
 };
 use regex::Regex;
+use rustc_hash::FxHashMap;
 use serde_json::{Map, Value, json};
 
 use super::{
+    SessionParts,
     commands::{RichCommand, attrs_of, resolve},
     json::{AttrsJson, SliceJson, StateJson, TransactionJson},
+    node_views::{DecorationViewFn, JsNodeView, NodeViewFn},
 };
 use crate::rich_editor::{
     commands::{BoxCommand, base_keymap, command},
@@ -44,8 +47,8 @@ use crate::rich_editor::{
     },
     model::{Attrs, Schema},
     state::{
-        Decoration, DecorationSet, EditorState, KeyEvent, Plugin, PluginKey, PluginSpec,
-        PluginState, Selection, Transaction, TransactionOrigin,
+        Decoration, DecorationKind, DecorationSet, EditorState, KeyEvent, Plugin, PluginKey,
+        PluginSpec, PluginState, Selection, Transaction, TransactionOrigin,
     },
 };
 
@@ -695,7 +698,7 @@ pub(crate) fn resolve_plugins(
 pub(crate) struct RichDecoration {
     /// Where it starts.
     pub(crate) from: usize,
-    /// Where it ends (`from` for a widget).
+    /// Where it ends (`from` for a view).
     #[prop(skip_none)]
     pub(crate) to: Option<usize>,
     /// What it draws.
@@ -703,10 +706,10 @@ pub(crate) struct RichDecoration {
     /// `inline` and `node`: the attributes it gives (`class`, `style`).
     #[prop(skip_none)]
     pub(crate) attrs: Option<AttrsJson>,
-    /// `widget`: what the view makes the widget from.
+    /// `view`: the component drawn at `from`.
     #[prop(skip_none)]
-    pub(crate) widget: Option<String>,
-    /// `widget`: negative to stay before content inserted at its position.
+    pub(crate) view: Option<DecorationViewFn>,
+    /// `view`: negative to stay before content inserted at its position.
     #[prop(skip_none)]
     pub(crate) side: Option<i32>,
     /// `inline`: content inserted at its start joins it.
@@ -726,8 +729,8 @@ pub(crate) enum RichDecorationKind {
     /// Attributes on the inline content of the range.
     #[default]
     Inline,
-    /// A widget at `from`.
-    Widget,
+    /// A component drawn in the text at `from`.
+    View,
     /// Attributes on the node spanning the range.
     Node,
 }
@@ -741,11 +744,11 @@ impl RichDecoration {
                 self.inclusive_start.unwrap_or(false),
                 self.inclusive_end.unwrap_or(false),
             ),
-            RichDecorationKind::Widget => Decoration::widget(
-                self.from,
-                self.widget.as_deref().unwrap_or_default(),
-                self.side.unwrap_or(0),
-            ),
+            // Checked here; `decorations_json` gives the component.
+            RichDecorationKind::View if self.view.is_none() => {
+                return Err("a `view` decoration needs a `view`".into());
+            }
+            RichDecorationKind::View => Decoration::view(self.from, 0, |_| view().into_element()),
             RichDecorationKind::Node => Decoration::node(self.from, to, attrs),
         };
         Ok(match attrs_of(&self.spec)? {
@@ -870,6 +873,38 @@ impl PluginSpec for JsPlugin {
     }
 }
 
+nsh_core::pooled_thread_local! {
+    /// The components of the `setDecorations` call running, by the number
+    /// its transaction's JSON holds for each.
+    static VIEWS: RefCell<FxHashMap<u64, Decoration>> = RefCell::default();
+}
+
+/// The components a `setDecorations` call hands to its transaction, for as
+/// long as the call runs.
+#[derive(Default)]
+pub(crate) struct DecorationViews(Vec<u64>);
+
+impl DecorationViews {
+    fn add(&mut self, func: &DecorationViewFn, parts: SessionParts) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let js = JsNodeView::new(NodeViewFn(func.0.clone()), Value::Null, parts);
+        let decoration = Decoration::view(0, 0, move |cx| js.decoration(cx));
+        VIEWS.with(|views| views.borrow_mut().insert(id, decoration));
+        self.0.push(id);
+        id
+    }
+}
+
+impl Drop for DecorationViews {
+    fn drop(&mut self) {
+        for id in &self.0 {
+            let gone = VIEWS.with(|views| views.borrow_mut().remove(id));
+            drop(gone);
+        }
+    }
+}
+
 fn decoration_from_json(item: &Value) -> Option<Decoration> {
     let from = item.get("from")?.as_u64()? as usize;
     let to = item
@@ -883,13 +918,16 @@ fn decoration_from_json(item: &Value) -> Option<Decoration> {
             .unwrap_or_default()
     };
     let decoration = match item.get("kind").and_then(Value::as_str).unwrap_or("inline") {
-        "widget" => Decoration::widget(
-            from,
-            item.get("widget")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            item.get("side").and_then(Value::as_i64).unwrap_or(0) as i32,
-        ),
+        "view" => {
+            let id = item.get("view")?.as_u64()?;
+            let side = item.get("side").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let mut made = VIEWS.with(|views| views.borrow().get(&id).cloned())?;
+            (made.from, made.to) = (from, from);
+            if let DecorationKind::View { side: at, .. } = &mut made.kind {
+                *at = side;
+            }
+            made
+        }
         "node" => Decoration::node(from, to, attrs("attrs")),
         _ => Decoration::inline(from, to, attrs("attrs")).inclusive(
             item.get("inclusiveStart")
@@ -908,8 +946,13 @@ fn decoration_from_json(item: &Value) -> Option<Decoration> {
     })
 }
 
-/// The JSON a transaction carries for a plugin's new decorations.
-pub(crate) fn decorations_json(decorations: &[RichDecoration]) -> Result<Value, String> {
+/// The JSON a transaction carries for a plugin's new decorations, and the
+/// components it names, to keep until the transaction was applied.
+pub(crate) fn decorations_json(
+    decorations: &[RichDecoration],
+    parts: impl Fn() -> SessionParts,
+) -> Result<(Value, DecorationViews), String> {
+    let mut views = DecorationViews::default();
     let items = decorations
         .iter()
         .map(|d| {
@@ -922,7 +965,7 @@ pub(crate) fn decorations_json(decorations: &[RichDecoration]) -> Result<Value, 
                 "kind".into(),
                 json!(match d.kind {
                     RichDecorationKind::Inline => "inline",
-                    RichDecorationKind::Widget => "widget",
+                    RichDecorationKind::View => "view",
                     RichDecorationKind::Node => "node",
                 }),
             );
@@ -931,8 +974,8 @@ pub(crate) fn decorations_json(decorations: &[RichDecoration]) -> Result<Value, 
                     item.insert(key.into(), value.0.clone());
                 }
             }
-            if let Some(widget) = &d.widget {
-                item.insert("widget".into(), json!(widget));
+            if let Some(view) = &d.view {
+                item.insert("view".into(), json!(views.add(view, parts())));
             }
             if let Some(side) = d.side {
                 item.insert("side".into(), json!(side));
@@ -946,7 +989,7 @@ pub(crate) fn decorations_json(decorations: &[RichDecoration]) -> Result<Value, 
             Ok(Value::Object(item))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok(json!({ "decorations": items }))
+    Ok((json!({ "decorations": items }), views))
 }
 
 /// A plugin whose behavior is the app's: keys it captures while it says so

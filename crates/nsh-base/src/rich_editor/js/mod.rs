@@ -131,6 +131,7 @@ pub(crate) fn register(registry: &mut Registry) {
         .class::<RichEditorSession>()
         .class::<RichEditorPlugin>()
         .class::<node_views::RichNodeViewProps>()
+        .class::<node_views::RichDecorationViewProps>()
         .module::<RichEditorApi>()
         .module::<tables::RichTableApi>();
     extension_api::register(registry);
@@ -1017,7 +1018,7 @@ impl RichEditorSession {
     }
 
     /// Gives a `RichEditorPlugin`'s decorations (keyed by its `key`):
-    /// highlights, placeholders, widgets. They map through every change
+    /// highlights, placeholders, components in the text. They map through every change
     /// natively until set again.
     pub(crate) fn set_decorations(
         this: Instance<Self>,
@@ -1025,7 +1026,8 @@ impl RichEditorSession {
         decorations: Vec<RichDecoration>,
     ) -> Result<(), JsError> {
         let (session, _) = Self::handles(&this);
-        let meta = decorations_json(&decorations).map_err(JsError::Type)?;
+        let (meta, _views) =
+            decorations_json(&decorations, || this.with(|e| e.parts())).map_err(JsError::Type)?;
         let state = session.state();
         if PluginKey::new(&key).get(&state).is_none() {
             return Err(JsError::Type(format!(
