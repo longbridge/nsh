@@ -3,7 +3,10 @@
 //! UIViews cannot: `pointerEvents`, `hitSlop` and accessibility computed
 //! from the app's properties.
 
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 use block2::RcBlock;
 use nsh_core::{
@@ -40,6 +43,12 @@ use crate::target::EventTarget;
 struct NshScrollViewIvars {
     /// Outer scroll mask currently owned by [`crate::visual::Visual`].
     mask: RefCell<Option<Weak<CALayer>>>,
+    /// The layer that holds a ring or dashed border, at the viewport
+    /// ([`set_border_overlay`]).
+    border_overlay: RefCell<Option<Weak<CALayer>>>,
+    /// Whether `follow_origin` last put an animation on `border_overlay`,
+    /// to clear when the scroll view's ends.
+    border_overlay_mirrored: Cell<bool>,
     /// Its fading edges (`fadingEdgeLength`), while it has any
     /// ([`set_fade`]).
     fade: RefCell<Option<Fade>>,
@@ -118,6 +127,7 @@ define_class!(
             // SAFETY: calling UIScrollView's implementation.
             let _: () = unsafe { msg_send![super(self), setBounds: bounds] };
             self.sync_mask();
+            self.sync_border_overlay();
             self.sync_fade();
         }
 
@@ -159,6 +169,28 @@ impl NshScrollView {
         }
         crate::decor::quiet(|| mask.setPosition(self.bounds().origin));
         self.follow_origin(&mask);
+    }
+
+    /// Keeps the layer that holds a ring or dashed border at the viewport,
+    /// like the mask. It has no size: nothing is clipped to it.
+    fn sync_border_overlay(&self) {
+        let overlay = {
+            let slot = self.ivars().border_overlay.borrow();
+            match slot.as_ref().and_then(Weak::load) {
+                Some(overlay) => overlay,
+                None => return,
+            }
+        };
+        let origin = self.bounds().origin;
+        if overlay.position() != origin {
+            crate::decor::quiet(|| overlay.setPosition(origin));
+        }
+        // SAFETY: plain Core Animation getter on the view's layer.
+        let animating =
+            unsafe { self.layer().animationForKey(ns_string!("bounds.origin")) }.is_some();
+        if self.ivars().border_overlay_mirrored.replace(animating) || animating {
+            self.follow_origin(&overlay);
+        }
     }
 
     /// Mirrors a running `bounds.origin` animation (UIKit's keyboard
@@ -493,6 +525,17 @@ pub(crate) fn set_scroll_mask(view: &UIView, mask: Option<&CALayer>) {
         if mask.is_some() {
             scroll.sync_mask();
         }
+    }
+}
+
+/// Keeps `overlay`, a layer of a scroll view, at the viewport while the
+/// content scrolls; `None` lets go of it.
+pub(crate) fn set_border_overlay(view: &UIView, overlay: Option<&CALayer>) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
+        let ivars = scroll.ivars();
+        ivars.border_overlay.replace(overlay.map(Weak::new));
+        ivars.border_overlay_mirrored.set(false);
+        scroll.sync_border_overlay();
     }
 }
 

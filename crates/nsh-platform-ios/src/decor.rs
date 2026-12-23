@@ -88,6 +88,9 @@ pub(crate) struct Decor {
     tint: Option<(Color, Retained<CALayer>)>,
     /// Borders whose sides differ: one even-odd ring per color.
     ring: Vec<Retained<CAShapeLayer>>,
+    /// On scroll views, holds `stroke` and `ring` at the viewport
+    /// ([`crate::native_view::set_border_overlay`]).
+    border_overlay: Option<Retained<CALayer>>,
     /// The shapes depend on the view's size: update them on resize.
     sized: bool,
     /// Layered shadows, gradients, outline, backdrop blur.
@@ -721,11 +724,32 @@ impl Decor {
         // Border: a stroke behind the children or for odd corners, else the
         // layer's own (on the content view when there is one, so the
         // children do not cover it).
+        // A scroll view's sublayers scroll with its content: there the shapes
+        // go into an overlay that the view keeps at its viewport.
+        let overlay = kind == Kind::Scroll && (stroke || ring);
+        match (overlay, &self.border_overlay) {
+            (true, None) => {
+                let o = CALayer::new();
+                o.setAnchorPoint(CGPoint::ZERO);
+                o.setZPosition(IN_FRONT);
+                layer.addSublayer(&o);
+                crate::native_view::set_border_overlay(view, Some(&o));
+                self.border_overlay = Some(o);
+            }
+            (false, Some(o)) => {
+                crate::native_view::set_border_overlay(view, None);
+                o.removeFromSuperlayer();
+                self.border_overlay = None;
+            }
+            _ => {}
+        }
+        let border_paint = self.border_overlay.clone().unwrap_or_else(|| paint.clone());
+
         match (stroke, &self.stroke) {
             (true, None) => {
                 let s = CAShapeLayer::new();
                 s.setFillColor(None);
-                paint.addSublayer(&s);
+                border_paint.addSublayer(&s);
                 self.stroke = Some(s);
             }
             (false, Some(s)) => {
@@ -773,7 +797,7 @@ impl Decor {
             });
         }
         self.set_ring(
-            paint.as_ref(),
+            border_paint.as_ref(),
             ring.then_some(borders),
             local,
             radii,
@@ -1810,5 +1834,278 @@ mod tests {
             assert_eq!(size_of(&from, key), old, "{key} starts at the old size");
             assert_eq!(size_of(&to, key), new, "{key} ends at the new size");
         }
+    }
+
+    fn make_border_scroll(
+        mtm: MainThreadMarker,
+    ) -> (Retained<UIView>, Retained<objc2_ui_kit::UIScrollView>) {
+        let host = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(260.0, 260.0)),
+        );
+        host.addSubview(&crate::native_view::scroll_view(mtm));
+        let scroll = crate::mount::first_scroll_view(&host).unwrap();
+        scroll.setFrame(CGRect::new(
+            CGPoint::new(20.0, 20.0),
+            CGSize::new(220.0, 220.0),
+        ));
+        scroll.setContentSize(CGSize::new(900.0, 2000.0));
+        (host, scroll)
+    }
+
+    fn apply_border_kv(
+        decor: &mut Decor,
+        scroll: &UIView,
+        kv: &[(&str, StyleValue)],
+        mtm: MainThreadMarker,
+    ) {
+        let mut style = Style::default();
+        for &(k, ref v) in kv {
+            style.set(k, v.clone()).unwrap();
+        }
+        decor.apply(scroll, Kind::Scroll, &style.view, Color::TRANSPARENT, mtm);
+    }
+
+    /// Renders `host` offscreen into fresh BGRA bytes (rows still bottom-up in
+    /// the raw buffer; `red_at` maps top-down coordinates).
+    fn render_bgra(host: &UIView) -> Vec<u8> {
+        let cx = bitmap_context(260, 260).unwrap();
+        host.layer().renderInContext(&cx);
+        // SAFETY: live 260x260 bitmap of 4-byte BGRA pixels.
+        unsafe {
+            std::slice::from_raw_parts(
+                CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                260 * 260 * 4,
+            )
+            .to_vec()
+        }
+    }
+
+    fn red_at(px: &[u8], x: usize, y: usize) -> bool {
+        let i = 4 * ((259 - y) * 260 + x);
+        px[i + 2] > 150 && px[i + 1] < 90 && px[i] < 100
+    }
+
+    fn red_frac(px: &[u8], horiz: bool, fixed: usize, a: usize, b: usize) -> f64 {
+        (a..b)
+            .filter(|&t| {
+                if horiz {
+                    red_at(px, t, fixed)
+                } else {
+                    red_at(px, fixed, t)
+                }
+            })
+            .count() as f64
+            / (b - a) as f64
+    }
+
+    fn red_bits(px: &[u8], horiz: bool, fixed: usize, a: usize, b: usize) -> Vec<bool> {
+        (a..b)
+            .map(|t| {
+                if horiz {
+                    red_at(px, t, fixed)
+                } else {
+                    red_at(px, fixed, t)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scroll_ring_stroke_and_layer_borders_stay_fixed_in_viewport_pixels() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+
+        let run_case = |label: &str, kv: &[(&str, StyleValue)], widths: [usize; 4], solid: bool| {
+            let (host, scroll) = make_border_scroll(mtm);
+            let content = UIView::new(mtm);
+            content.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(900.0, 2000.0)));
+            content.setBackgroundColor(Some(&UIColor::whiteColor()));
+            scroll.addSubview(&content);
+            let mut decor = Decor::default();
+            apply_border_kv(&mut decor, &scroll, kv, mtm);
+
+            let [tw, rw, bw, lw] = widths;
+            let top_y = 20 + tw / 2;
+            let right_x = 20 + 220 - (rw + 1) / 2;
+            let bottom_y = 20 + 220 - (bw + 1) / 2;
+            let left_x = 20 + lw / 2;
+
+            let sample = || {
+                let px = render_bgra(&host);
+                (
+                    [
+                        red_frac(&px, true, top_y, 60, 180),
+                        red_frac(&px, false, right_x, 60, 200),
+                        red_frac(&px, true, bottom_y, 60, 180),
+                        red_frac(&px, false, left_x, 60, 200),
+                    ],
+                    red_bits(&px, true, bottom_y, 60, 180),
+                    red_bits(&px, false, left_x, 60, 200),
+                )
+            };
+
+            let (base_f, base_b, base_l) = sample();
+            for (i, f) in base_f.iter().enumerate() {
+                if solid {
+                    assert!(
+                        *f > 0.9,
+                        "{label}: initial solid border line {i} red fraction {f} (expected >0.9)"
+                    );
+                } else {
+                    assert!(
+                        *f > 0.25 && *f < 0.8,
+                        "{label}: initial dashed line {i} fraction {f}"
+                    );
+                }
+            }
+
+            for (ox, oy) in [(0.0, 430.0), (25.0, 710.0)] {
+                let offset = CGPoint::new(ox, oy);
+                scroll.setContentOffset(offset);
+                assert_eq!(scroll.bounds().origin, offset);
+                let (f, bot, left) = sample();
+                for (i, v) in f.iter().enumerate() {
+                    let ok = if solid {
+                        *v > 0.9 && *v <= 1.0
+                    } else {
+                        *v > 0.25 && *v < 0.8
+                    };
+                    assert!(
+                        ok,
+                        "{label} after scroll ({ox},{oy}): border line {i} red fraction {v} moved with content"
+                    );
+                }
+                assert_eq!(
+                    bot, base_b,
+                    "{label} after scroll ({ox},{oy}): bottom border pixel pattern shifted"
+                );
+                assert_eq!(
+                    left, base_l,
+                    "{label} after scroll ({ox},{oy}): left border pixel pattern shifted"
+                );
+            }
+        };
+
+        run_case(
+            "ring unequal widths",
+            &[
+                ("borderTopWidth", StyleValue::Number(14.0)),
+                ("borderRightWidth", StyleValue::Number(18.0)),
+                ("borderBottomWidth", StyleValue::Number(10.0)),
+                ("borderLeftWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            [14, 18, 10, 8],
+            true,
+        );
+        run_case(
+            "uniform dashed stroke",
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+                ("borderStyle", StyleValue::Str("dashed".into())),
+            ],
+            [8, 8, 8, 8],
+            false,
+        );
+        run_case(
+            "uniform solid layer border control",
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            [8, 8, 8, 8],
+            true,
+        );
+    }
+
+    #[test]
+    fn scroll_border_overlay_releases_when_border_removed_or_becomes_layer_border() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (host, scroll) = make_border_scroll(mtm);
+        let mut decor = Decor::default();
+
+        let sample = || {
+            let px = render_bgra(&host);
+            (
+                red_frac(&px, true, 235, 60, 180),
+                red_frac(&px, true, 236, 60, 180),
+                red_frac(&px, false, 24, 60, 200),
+            )
+        };
+
+        // 1. Non-uniform ring: stays at viewport bottom after scroll.
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("borderTopWidth", StyleValue::Number(14.0)),
+                ("borderRightWidth", StyleValue::Number(18.0)),
+                ("borderBottomWidth", StyleValue::Number(10.0)),
+                ("borderLeftWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 350.0));
+        assert!(sample().0 > 0.9);
+
+        // 2. Remove border: no red left anywhere on border lines (no stray leftover layers).
+        apply_border_kv(&mut decor, &scroll, &[], mtm);
+        assert_eq!(scroll.layer().borderWidth(), 0.0);
+        scroll.setContentOffset(CGPoint::new(0.0, 120.0));
+        let after_remove = sample();
+        assert!(
+            after_remove.0 < 0.05 && after_remove.1 < 0.05 && after_remove.2 < 0.05,
+            "leftover red after removal: {after_remove:?}"
+        );
+
+        // 3. Uniform solid -> layer's own border, fixed after scroll.
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 610.0));
+        assert!(sample().0 > 0.95);
+
+        // 4. Switch same uniform border to dashed: fixed at bottom (y = 236) after scroll.
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+                ("borderStyle", StyleValue::Str("dashed".into())),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 900.0));
+        let dash_at_900 = sample().1;
+        assert!(
+            dash_at_900 > 0.2 && dash_at_900 < 0.85,
+            "dashed bottom fraction {dash_at_900}"
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 1300.0));
+        assert!((sample().1 - dash_at_900).abs() < 0.03);
+
+        // 5. Back to uniform solid: dashed stroke layer removed, solid layer border remains.
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 1500.0));
+        assert!(sample().0 > 0.95);
     }
 }
