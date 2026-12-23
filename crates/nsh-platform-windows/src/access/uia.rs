@@ -397,6 +397,11 @@ fn top_elements(surface: &Surface, tree: NodeId) -> Vec<NshView> {
     kids
 }
 
+/// Whether `view` is hidden behind a modal open in its UIA tree.
+pub(super) fn is_behind_modal(surface: &Surface, view: &NshView) -> bool {
+    behind_modal(surface, tree_of(surface, view), view)
+}
+
 /// Whether `view` is left out of its tree by a modal open over it.
 fn behind_modal(surface: &Surface, tree: NodeId, view: &NshView) -> bool {
     crate::navigation::modal_of(surface, tree).is_some_and(|m| !is_within(&m, view))
@@ -890,10 +895,14 @@ fn raise_focus_target(focus: FocusTarget) {
     let p: IRawElementProviderSimple = match focus {
         FocusTarget::Element(key, id) => {
             // The surface or the element may be gone by now.
-            if target(key, id).is_err() {
+            let Ok(t) = target(key, id) else {
+                return;
+            };
+            let view = super::effective_focus(&t.surface, &t.view);
+            if view.id() != id && target(key, view.id()).is_err() {
                 return;
             }
-            Element { key, id }.into()
+            Element { key, id: view.id() }.into()
         }
         FocusTarget::SystemDialog(key, serial, button) => {
             let Ok(surface) = surface_of(key) else {
@@ -1338,13 +1347,15 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             }
             UIA_IsEnabledPropertyId => Var::bool(!view.state().props.accessibility.state.disabled),
             UIA_IsKeyboardFocusablePropertyId => {
-                Var::bool(is_keyboard_focusable(&view.state(), control))
+                let has_focus = super::keyboard_focused_in(&t.surface, window_of(&t.surface, view))
+                    .is_some_and(|f| f == *view);
+                Var::bool(is_keyboard_focusable(&view.state(), control) || has_focus)
             }
             UIA_HasKeyboardFocusPropertyId => {
                 let window = window_of(&t.surface, view);
-                let focused = crate::keyboard::focused_in(&t.surface, window)
-                    .or_else(|| crate::text_input::focused_in(&t.surface, window));
-                Var::bool(focused.is_some_and(|f| f == *view))
+                Var::bool(
+                    super::keyboard_focused_in(&t.surface, window).is_some_and(|f| f == *view),
+                )
             }
             UIA_IsOffscreenPropertyId => {
                 Var::bool(placement(view).and_then(|p| p.visible).is_none())
@@ -1848,6 +1859,11 @@ fn prompt_at(_key: u64, _window: NodeId, _p: POINT) -> Option<IRawElementProvide
 #[cfg(not(feature = "dev"))]
 fn prompt_focus(_key: u64, _window: NodeId) -> Option<IRawElementProviderFragment> {
     None
+}
+
+/// Whether the dev host's update prompt holds focus in `window`.
+pub(super) fn is_prompt_focused(surface: &Surface, window: NodeId) -> bool {
+    prompt_focus(surface.key(), window).is_some()
 }
 
 /// The update prompt showed: the window's tree changed, and assistive
@@ -3958,6 +3974,551 @@ mod tests {
         }
         crate::popup::clear(&surface, app.hwnd());
         crate::access::clear_focus(&surface, ROOT_ID);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn initial_environment_enables_reads_active_descendants_across_updates() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        assert!(surface.environment.get().reads_active_descendants);
+        crate::system::host_environment_changed(surface);
+        assert!(surface.environment.get().reads_active_descendants);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn input_combobox_active_descendant_redirects_uia_focus_and_keeps_editor_focus() {
+        use nsh_core::{Accessibility, AccessibilityRole as Role, MountItem, ViewProps};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        {
+            let mut m = surface.mounter.borrow_mut();
+            let mount_item = |m: &mut crate::mount::Mounter,
+                              id: NodeId,
+                              kind: ViewKind,
+                              test_id: &str,
+                              role: Role,
+                              focusable: Option<bool>| {
+                let props = ViewProps {
+                    test_id: Some(test_id.into()),
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        label: Some(test_id.into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create { id, kind },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+            };
+            mount_item(&mut m, 10, ViewKind::Input, "combo", Role::Combobox, None);
+            mount_item(
+                &mut m,
+                11,
+                ViewKind::View,
+                "opt1",
+                Role::Option,
+                Some(false),
+            );
+            mount_item(
+                &mut m,
+                12,
+                ViewKind::View,
+                "opt2",
+                Role::Option,
+                Some(false),
+            );
+        }
+
+        let input = surface.view(10).unwrap();
+        let opt1 = surface.view(11).unwrap();
+        let opt2 = surface.view(12).unwrap();
+        crate::text_input::create(surface, &input);
+        crate::text_input::config(surface, &input, &nsh_core::InputConfig::default());
+        crate::text_input::focus(&input);
+
+        let root: IRawElementProviderFragmentRoot = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let bool_prop = |view: &NshView, prop: UIA_PROPERTY_ID| -> bool {
+            let frag: IRawElementProviderFragment = Element {
+                key: surface.key(),
+                id: view.id(),
+            }
+            .into();
+            read_prop(&frag, prop) == VarVal::Bool(true)
+        };
+
+        // SAFETY: GetFocus on live test root provider.
+        unsafe {
+            assert_eq!(
+                read_prop(&root.GetFocus().unwrap(), UIA_AutomationIdPropertyId),
+                VarVal::Str("combo".to_owned())
+            );
+        }
+        assert!(bool_prop(&input, UIA_HasKeyboardFocusPropertyId));
+        assert!(bool_prop(&input, UIA_IsKeyboardFocusablePropertyId));
+        assert!(!bool_prop(&opt1, UIA_HasKeyboardFocusPropertyId));
+        assert!(!bool_prop(&opt1, UIA_IsKeyboardFocusablePropertyId));
+
+        input.state_mut().props.accessibility.active_descendant = Some(11);
+        assert_eq!(
+            crate::text_input::focused_in(surface, ROOT_ID),
+            Some(input.clone())
+        );
+        // SAFETY: GetFocus on live test root provider.
+        unsafe {
+            assert_eq!(
+                read_prop(&root.GetFocus().unwrap(), UIA_AutomationIdPropertyId),
+                VarVal::Str("opt1".to_owned())
+            );
+        }
+        assert!(!bool_prop(&input, UIA_HasKeyboardFocusPropertyId));
+        assert!(bool_prop(&input, UIA_IsKeyboardFocusablePropertyId));
+        assert!(bool_prop(&opt1, UIA_HasKeyboardFocusPropertyId));
+        assert!(bool_prop(&opt1, UIA_IsKeyboardFocusablePropertyId));
+        assert!(!bool_prop(&opt2, UIA_HasKeyboardFocusPropertyId));
+        assert!(!bool_prop(&opt2, UIA_IsKeyboardFocusablePropertyId));
+
+        input.state_mut().props.accessibility.active_descendant = Some(12);
+        // SAFETY: GetFocus on live test root provider.
+        unsafe {
+            assert_eq!(
+                read_prop(&root.GetFocus().unwrap(), UIA_AutomationIdPropertyId),
+                VarVal::Str("opt2".to_owned())
+            );
+        }
+        assert!(!bool_prop(&opt1, UIA_HasKeyboardFocusPropertyId));
+        assert!(!bool_prop(&opt1, UIA_IsKeyboardFocusablePropertyId));
+        assert!(bool_prop(&opt2, UIA_HasKeyboardFocusPropertyId));
+        assert!(bool_prop(&opt2, UIA_IsKeyboardFocusablePropertyId));
+
+        input.state_mut().props.accessibility.active_descendant = None;
+        // SAFETY: GetFocus on live test root provider.
+        unsafe {
+            assert_eq!(
+                read_prop(&root.GetFocus().unwrap(), UIA_AutomationIdPropertyId),
+                VarVal::Str("combo".to_owned())
+            );
+        }
+        assert!(bool_prop(&input, UIA_HasKeyboardFocusPropertyId));
+        assert!(!bool_prop(&opt2, UIA_HasKeyboardFocusPropertyId));
+
+        crate::access::clear_focus(surface, ROOT_ID);
+        crate::text_input::destroyed(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn popup_active_descendant_reports_focus_on_host_and_popup_roots_and_blocks_under_dialog() {
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AlertDialogRequest, Bounds, DialogButton,
+            DialogButtonStyle, MountItem, Point, Size, ViewProps,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        env.window = Size::new(Points(640.0), Points(400.0));
+        surface.environment.set(env);
+        surface.root.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(640.0), Points(400.0)),
+        );
+
+        {
+            let mut m = surface.mounter.borrow_mut();
+            let trigger_props = ViewProps {
+                test_id: Some("trigger".into()),
+                focusable: Some(true),
+                accessibility: Accessibility {
+                    role: Role::Combobox,
+                    label: Some("Fruit".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let opt_props = ViewProps {
+                test_id: Some("popup-opt".into()),
+                focusable: Some(false),
+                accessibility: Accessibility {
+                    role: Role::Option,
+                    label: Some("Apple".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for item in [
+                MountItem::Create {
+                    id: 20,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 20,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id: 20,
+                    props: Box::new(trigger_props),
+                },
+                MountItem::Create {
+                    id: 42,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 42,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 43,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 42,
+                    child: 43,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id: 43,
+                    props: Box::new(opt_props),
+                },
+            ] {
+                m.apply(&surface, &item);
+            }
+        }
+
+        let trigger = surface.view(20).unwrap();
+        trigger.state_mut().frame = crate::geom::rect(0.0, 0.0, 120.0, 32.0);
+        let overlay = surface.view(42).unwrap();
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 120.0, 48.0);
+        overlay.state_mut().props.beyond_root = true;
+        let opt = surface.view(43).unwrap();
+        opt.state_mut().frame = crate::geom::rect(0.0, 0.0, 120.0, 48.0);
+        crate::popup::sync(&surface);
+        assert!(crate::keyboard::focus_control(&surface, &trigger));
+
+        let host_root: IRawElementProviderFragmentRoot = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let popup_root: IRawElementProviderFragmentRoot = Root {
+            key: surface.key(),
+            window: 42,
+        }
+        .into();
+        let opt_frag: IRawElementProviderFragment = Element {
+            key: surface.key(),
+            id: 43,
+        }
+        .into();
+
+        trigger.state_mut().props.accessibility.active_descendant = Some(43);
+        // SAFETY: COM calls on live test providers.
+        unsafe {
+            assert_eq!(
+                read_prop(&host_root.GetFocus().unwrap(), UIA_AutomationIdPropertyId),
+                VarVal::Str("popup-opt".to_owned())
+            );
+            assert_eq!(
+                read_prop(&popup_root.GetFocus().unwrap(), UIA_AutomationIdPropertyId),
+                VarVal::Str("popup-opt".to_owned())
+            );
+            let opt_root = opt_frag.FragmentRoot().unwrap();
+            let opt_root_frag: IRawElementProviderFragment = opt_root.cast().unwrap();
+            let first = opt_root_frag
+                .Navigate(NavigateDirection_FirstChild)
+                .unwrap();
+            assert_eq!(
+                read_prop(&first, UIA_AutomationIdPropertyId),
+                VarVal::Str("popup-opt".to_owned())
+            );
+            assert_eq!(
+                read_prop(&opt_frag, UIA_HasKeyboardFocusPropertyId),
+                VarVal::Bool(true)
+            );
+            assert_eq!(
+                read_prop(&opt_frag, UIA_IsKeyboardFocusablePropertyId),
+                VarVal::Bool(true)
+            );
+        }
+
+        trigger.state_mut().props.accessibility.active_descendant = None;
+        // SAFETY: COM calls on live test providers.
+        unsafe {
+            assert_eq!(
+                read_prop(&host_root.GetFocus().unwrap(), UIA_AutomationIdPropertyId),
+                VarVal::Str("trigger".to_owned())
+            );
+            assert!(popup_root.GetFocus().is_err());
+        }
+
+        trigger.state_mut().props.accessibility.active_descendant = Some(43);
+        let req = AlertDialogRequest {
+            id: 11,
+            title: Some("Modal".into()),
+            message: None,
+            buttons: vec![DialogButton {
+                text: "OK".into(),
+                style: DialogButtonStyle::Default,
+            }],
+            cancelable: false,
+            sheet: false,
+            input: None,
+        };
+        crate::system::show_dialog(&surface, ROOT_ID, &req);
+        // SAFETY: COM calls on live test providers.
+        unsafe {
+            assert_eq!(
+                read_prop(&host_root.GetFocus().unwrap(), UIA_NamePropertyId),
+                VarVal::Str("OK".to_owned())
+            );
+            assert!(popup_root.GetFocus().is_err());
+        }
+
+        crate::system::clear(&surface);
+        // Hide the host before clearing popups so activation returning to the
+        // host cannot re-open the popup while it closes.
+        // SAFETY: hides this test's own host window.
+        unsafe {
+            let _ = ShowWindow(app.hwnd(), SW_HIDE);
+        }
+        crate::popup::clear(&surface, app.hwnd());
+        crate::access::clear_focus(&surface, ROOT_ID);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn active_descendant_ignores_hidden_self_detached_and_other_window_targets() {
+        use nsh_core::{Accessibility, AccessibilityRole as Role, MountItem, ViewProps};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            let mount_in = |m: &mut crate::mount::Mounter,
+                            parent: NodeId,
+                            id: NodeId,
+                            test_id: &str,
+                            role: Role,
+                            focusable: Option<bool>| {
+                let props = ViewProps {
+                    test_id: Some(test_id.into()),
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        label: Some(test_id.into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+            };
+            mount_in(&mut m, ROOT_ID, 10, "owner", Role::Combobox, Some(true));
+            mount_in(&mut m, ROOT_ID, 11, "hidden", Role::Option, Some(false));
+            mount_in(&mut m, 7, 70, "other-window", Role::Option, Some(false));
+        }
+
+        let owner = surface.view(10).unwrap();
+        owner.state_mut().frame = crate::geom::rect(0.0, 0.0, 120.0, 32.0);
+        surface.view(11).unwrap().state_mut().style.hidden = true;
+        assert!(crate::keyboard::focus_control(surface, &owner));
+
+        let root: IRawElementProviderFragmentRoot = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let owner_frag: IRawElementProviderFragment = Element {
+            key: surface.key(),
+            id: 10,
+        }
+        .into();
+
+        for target in [10, 11, 999, 70] {
+            owner.state_mut().props.accessibility.active_descendant = Some(target);
+            // SAFETY: GetFocus on live test root provider.
+            unsafe {
+                assert_eq!(
+                    read_prop(&root.GetFocus().unwrap(), UIA_AutomationIdPropertyId),
+                    VarVal::Str("owner".to_owned()),
+                    "target {target} must fall back to owner"
+                );
+            }
+            assert_eq!(
+                read_prop(&owner_frag, UIA_HasKeyboardFocusPropertyId),
+                VarVal::Bool(true),
+                "target {target} must keep focus on owner"
+            );
+            assert!(
+                super::super::collect_active_descendant_focus_changes(surface).is_empty(),
+                "target {target} must not emit a focus change"
+            );
+        }
+
+        crate::access::clear_focus(surface, ROOT_ID);
+        crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn active_descendant_focus_changes_track_transitions_and_guards() {
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AlertDialogRequest, DialogButton,
+            DialogButtonStyle, MountItem, ViewProps,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        {
+            let mut m = surface.mounter.borrow_mut();
+            let mount_item = |m: &mut crate::mount::Mounter,
+                              id: NodeId,
+                              test_id: &str,
+                              role: Role,
+                              focusable: Option<bool>| {
+                let props = ViewProps {
+                    test_id: Some(test_id.into()),
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        label: Some(test_id.into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+            };
+            mount_item(&mut m, 10, "owner", Role::Combobox, Some(true));
+            mount_item(&mut m, 11, "opt1", Role::Option, Some(false));
+            mount_item(&mut m, 12, "opt2", Role::Option, Some(false));
+        }
+
+        let owner = surface.view(10).unwrap();
+        owner.state_mut().frame = crate::geom::rect(0.0, 0.0, 120.0, 32.0);
+        let opt2 = surface.view(12).unwrap();
+        let changed = |surface: &Surface| -> Vec<NodeId> {
+            super::super::collect_active_descendant_focus_changes(surface)
+                .into_iter()
+                .map(|v| v.id())
+                .collect()
+        };
+
+        // Unfocused control changing active descendant emits nothing.
+        owner.state_mut().props.accessibility.active_descendant = Some(11);
+        assert!(changed(surface).is_empty());
+
+        owner.state_mut().props.accessibility.active_descendant = None;
+        assert!(crate::keyboard::focus_control(surface, &owner));
+        assert!(changed(surface).is_empty());
+        assert!(changed(surface).is_empty());
+
+        owner.state_mut().props.accessibility.active_descendant = Some(11);
+        assert_eq!(changed(surface), vec![11]);
+        assert!(changed(surface).is_empty());
+
+        owner.state_mut().props.accessibility.active_descendant = Some(12);
+        assert_eq!(changed(surface), vec![12]);
+
+        opt2.state_mut().style.hidden = true;
+        assert_eq!(changed(surface), vec![10]);
+
+        opt2.state_mut().style.hidden = false;
+        assert_eq!(changed(surface), vec![12]);
+
+        owner.state_mut().props.accessibility.active_descendant = None;
+        assert_eq!(changed(surface), vec![10]);
+
+        // Deferred activation suppresses active-descendant focus events until cleared.
+        crate::keyboard::set_activation_deferred_for_test(surface, ROOT_ID, true);
+        owner.state_mut().props.accessibility.active_descendant = Some(11);
+        assert!(changed(surface).is_empty());
+        crate::keyboard::set_activation_deferred_for_test(surface, ROOT_ID, false);
+        assert_eq!(changed(surface), vec![11]);
+
+        // Covering drawn dialog suppresses active-descendant focus events until dismissed.
+        let req = AlertDialogRequest {
+            id: 12,
+            title: Some("Modal".into()),
+            message: None,
+            buttons: vec![DialogButton {
+                text: "OK".into(),
+                style: DialogButtonStyle::Default,
+            }],
+            cancelable: false,
+            sheet: false,
+            input: None,
+        };
+        crate::system::show_dialog(surface, ROOT_ID, &req);
+        owner.state_mut().props.accessibility.active_descendant = Some(12);
+        assert!(changed(surface).is_empty());
+        crate::system::clear(surface);
+        assert_eq!(changed(surface), vec![12]);
+
+        crate::access::clear_focus(surface, ROOT_ID);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }

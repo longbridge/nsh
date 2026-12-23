@@ -569,7 +569,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   refs up each round into the native ids of `Accessibility::active_descendant` / `controls` (`core/relations.rs`),
   so what is named may render later or go away; the web sets the ARIA attributes on the focused element (an input's
   field), macOS answers them as `AXSelectedChildren` / `AXLinkedUIElements` and tells VoiceOver when the active item
-  changes (an input that is a combo box is its field's `AXComboBox`). `Environment::reads_active_descendants` says
+  changes (an input that is a combo box is its field's `AXComboBox`), and Windows UIA reports the valid active
+  descendant as the focused element (`GetFocus`, `HasKeyboardFocus`, and `UIA_AutomationFocusChangedEventId`) while
+  keyboard focus stays on the owning control. `Environment::reads_active_descendants` says
   the platform reads them; elsewhere `nsh-base`'s `Select`, `Combobox` and `Command` announce the highlighted item
   themselves. `accessibilityControls` also accepts an ordered array of refs (`AccessibilityProp::Controls` holds a
   `Vec<ElementTarget>`, resolved into `Accessibility::controls: Vec<NodeId>` in declaration order without duplicates).
