@@ -20,9 +20,9 @@
 //! On Android a tap that places the caret also shows the insertion handle
 //! under it, as Android's own text views do (iOS has none): a finger
 //! drags it to move the caret, a tap on it opens the menu at the caret
-//! (Paste), and it goes as the caret moves any other way (typing, a
-//! command), the editor loses the focus, or after a few seconds untouched.
-//! Its knob is the `selectionHandle` part, as the selection's handles'.
+//! (Paste), a double tap on its line still selects the word, and it goes
+//! as the caret moves any other way (typing, a command), the editor loses
+//! the focus, or after a few seconds untouched. Its knob is the `selectionHandle` part, as the selection's handles'.
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -98,6 +98,11 @@ struct CaretDrag {
     scroll: Points,
     /// The finger went past the slop: it drags (else, lifted, it tapped).
     moved: bool,
+    /// The finger went down on the caret's line, which the handle covers,
+    /// not on the knob below it.
+    on_line: bool,
+    /// The finger went down as the second one of a double tap.
+    double: bool,
 }
 
 /// Where the edit menu was last opened.
@@ -484,15 +489,21 @@ impl Rv {
             return;
         };
         let line = b.size.height - px(KNOB_ROOM);
+        let on_line = self
+            .page_shift()
+            .is_some_and(|shift| (page + shift).y <= b.origin.y + line);
         let mut inner = self.touch.inner.borrow_mut();
         if let Some(task) = inner.caret_timer.take() {
             task.cancel();
         }
+        let double = inner.last_tap.is_some_and(|last| near(last, page));
         inner.caret_drag = Some(CaretDrag {
             anchor: Point::new(b.origin.x + px(HANDLE_WIDTH / 2.0), b.origin.y + line / 2.0),
             origin: page,
             scroll: self.scroll_y.get_untracked(),
             moved: false,
+            on_line,
+            double,
         });
     }
 
@@ -535,8 +546,10 @@ impl Rv {
     }
 
     /// The finger let the insertion handle go: a tap opens the menu at the
-    /// caret (or closes it), a drag leaves the handle at the new caret.
-    pub(crate) fn end_caret_drag(&self) {
+    /// caret (or closes it), a double tap selects the word on the caret's
+    /// line, a drag leaves the handle at the new caret. `lifted` is the
+    /// touch's modifiers, `None` when the system took it.
+    pub(crate) fn end_caret_drag(&self, lifted: Option<Modifiers>) {
         let Some(drag) = self.touch.inner.borrow_mut().caret_drag.take() else {
             return;
         };
@@ -546,6 +559,18 @@ impl Rv {
         self.touch.arm_caret_timer();
         if drag.moved {
             return;
+        }
+        if let Some(modifiers) = lifted {
+            if drag.double
+                && let Some(shift) = self.page_shift()
+            {
+                // On the line, also from the knob, which is over the next.
+                let at = Point::new((drag.origin + shift).x, drag.anchor.y);
+                return self.tap(at, at - shift, modifiers, 2);
+            }
+            if drag.on_line {
+                self.touch.tap_at(drag.origin);
+            }
         }
         let open = self.touch.inner.borrow().menu != Menu::Closed;
         if open {
@@ -1084,8 +1109,8 @@ fn caret_handle(rv: Rv) -> impl IntoElement {
         .keep_touches(true)
         .on_responder_grant(move |e: &ResponderEvent| grant.begin_caret_drag(e.page))
         .on_responder_move(move |e: &ResponderEvent| mov.caret_drag_to(e.page))
-        .on_responder_release(move |_: &ResponderEvent| release.end_caret_drag())
-        .on_responder_terminate(move |_: &ResponderEvent| terminate.end_caret_drag())
+        .on_responder_release(move |e: &ResponderEvent| release.end_caret_drag(Some(e.modifiers)))
+        .on_responder_terminate(move |_: &ResponderEvent| terminate.end_caret_drag(None))
         .child(line)
         .child(slot)
 }
