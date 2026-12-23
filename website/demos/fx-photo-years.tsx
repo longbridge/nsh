@@ -740,13 +740,8 @@ function App() {
   // ---- Fingers, wheel and keys
 
   let stageRef: ViewRef | undefined;
-  /** Whether the keyboard is on the map: a press focuses it too, and shows no frame. */
-  const ring = signal(false);
-  let pointer = false;
-  const pointed = () => {
-    pointer = true;
-    ring.set(false);
-  };
+  /** A press on the map takes the keyboard's frame off it, until the next key. */
+  const pressed = signal(false);
   let corner: Point = { x: 0, y: 0 };
   /** Where the map is on the page: a small window scrolls it. */
   const find = async () => {
@@ -880,14 +875,11 @@ function App() {
         focusable
         role="image"
         accessibilityLabel={`${spoken()}. Arrow keys go through time, plus and minus zoom.`}
-        onFocus={() => ring.set(!pointer)}
-        onBlur={() => {
-          pointer = false;
-          ring.set(false);
-        }}
+        class="group"
+        onBlur={() => pressed.set(false)}
         captureKeys={["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Enter", "Escape", "plus", "-", "="]}
         onKeyDown={(e) => {
-          ring.set(true);
+          pressed.set(false);
           if (e.key === "ArrowLeft") go(-1);
           else if (e.key === "ArrowRight") go(1);
           else if (e.key === "ArrowDown" || e.key === "Enter" || e.key === "+" || e.key === "=") zoom(1);
@@ -895,7 +887,7 @@ function App() {
         }}
         pan={drag}
         onTouchStart={(e) => {
-          pointed();
+          pressed.set(true);
           if (e.touches.length < 2) started = camera.now().s;
           begin(e.touches);
         }}
@@ -927,7 +919,7 @@ function App() {
           <Text style={{ fontSize: 15, lineHeight: 21, color: MUTED }}>{weekday(photo())}</Text>
         </View>
         {/* Over the map, which would cover an outline. */}
-        <View style={{ position: "absolute", left: 1, right: 1, top: 1, bottom: 1, borderRadius: 6, borderWidth: 2, borderColor: FOCUS.outlineColor, opacity: ring() ? 1 : 0, pointerEvents: "none" }} />
+        <View class={pressed() ? "opacity-0" : "opacity-0 group-focus-visible:opacity-100"} style={{ position: "absolute", left: 1, right: 1, top: 1, bottom: 1, borderRadius: 6, borderWidth: 2, borderColor: FOCUS.outlineColor, pointerEvents: "none" }} />
       </View>
 
       <View style={{ height: 78, alignItems: "center", justifyContent: "center" }}>
