@@ -753,10 +753,8 @@ mod tests {
     };
     use rustc_hash::FxHashMap;
 
-    use super::{
-        super::{TextCache, record, record_tile, tests::pixels},
-        *,
-    };
+    use super::super::{TextCache, record, record_tile, tests::pixels};
+    use super::*;
 
     /// A tree-like drawing: panned and zoomed, then `n` dots, lines and
     /// squares (each in a `save … restore`) scattered over 0 ..= 1000 content
