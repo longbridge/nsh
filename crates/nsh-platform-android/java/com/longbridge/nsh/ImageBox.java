@@ -86,7 +86,8 @@ final class ImageBox extends View implements Node {
         invalidate();
     }
     String uri;
-    /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
+    /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size, {@link
+     * Images#NATURAL} for {@code center}). */
     int requestedPx;
     /** The cover box the pending load decodes for (both 0: none), as {@link Images#request} takes it. */
     int coverWidth, coverHeight;
