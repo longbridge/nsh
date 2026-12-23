@@ -1149,6 +1149,12 @@ Things that were found the hard way. Read the section of the area you change bef
   has stderr on `/dev/null`, which is why its lines go there. In a non-interactive zsh (scripts, agents' shells) `log`
   is zsh's builtin, which `/etc/zshrc` disables only for interactive shells: call `/usr/bin/log`.
 
+- **AppKit takes the focus from a view that leaves its window without `resignFirstResponder`**: nothing reports the
+  blur, and the view's `FOCUSED` state stays set, so its next focus changes no state and is not heard either. Call
+  `input::end_focus` before `removeFromSuperview`. A view inserted into another parent of the same window without being
+  taken out first keeps the focus (`NshView::detach_for_same_window_insert`); one the batch removes and puts back
+  hears its blur from `Mounter::report_moved_blurs`. `tests/host/FocusMove.test.tsx` checks both.
+
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's
   `NSMenuItem.h`); `chrome::set_icon` sets it, by `msg_send!` behind `respondsToSelector:` as objc2-app-kit has no

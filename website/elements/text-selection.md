@@ -95,7 +95,8 @@ fn transcript(replies: Signal<Vec<SharedString>>) -> impl IntoElement {
 time the selection changes: `{ text, start, bounds, pageBounds, anchor, focus, dragging }`, what Copy would take, where it starts in the view's whole text,
 the box around it in the view and in the root view it is in (on macOS and Windows; an `Overlay` anchored at
 `pageBounds` is a bar of actions above the selection), the list items its ends are in (below), whether a pointer or handle drag is still extending the selection (`dragging`, flipping to `false` once the drag ends so an action bar can open without flickering mid-drag), and `""` once nothing is selected (a press elsewhere,
-Escape, another view selecting). It reports only changes, of the text, of its box, of its ends, or of `dragging`. In a selectable view inside another, the outer view
+Escape, another view selecting). A press on a button or another control outside the selectable view keeps the selection, so its
+action can use the selected text. It reports only changes, of the text, of its box, of its ends, or of `dragging`. In a selectable view inside another, the outer view
 reports, as it holds the one selection. A `selectable` [`TextView`](./text-view.md) reports its own the same way
 (`onSelectionChange`, `.on_selection_change(..)`). A chat uses it to quote the part of a reply the reader selected:
 

@@ -4459,6 +4459,10 @@ mod tests {
             };
             let gen_before = crate::gfx::generation();
             assert_eq!(weak_gfx.strong_count(), 1);
+            let backdrops = crate::backdrop::supported();
+            if backdrops {
+                crate::backdrop::compositor().expect("make the thread's compositor");
+            }
 
             // Dropping one surface while another remains alive keeps the cached
             // device intact.
@@ -4469,6 +4473,11 @@ mod tests {
                 "thread Gfx must stay cached while another Surface is live"
             );
             assert_eq!(crate::gfx::generation(), gen_before);
+            assert_eq!(
+                crate::backdrop::is_cached(),
+                backdrops,
+                "the backdrops' compositor must stay cached while another Surface is live"
+            );
 
             // Dropping the last surface on this thread releases the cached
             // device and bumps the generation so stale caches cannot reuse it.
@@ -4479,9 +4488,13 @@ mod tests {
                 "dropping the last Surface must release thread-local Gfx"
             );
             assert_ne!(crate::gfx::generation(), gen_before);
+            assert!(
+                !crate::backdrop::is_cached(),
+                "dropping the last Surface must release the backdrops' compositor"
+            );
 
             // A subsequent surface / gfx lookup on the same thread re-creates
-            // a working device cleanly, and the process-wide DirectWrite
+            // a working device and compositor cleanly, and the process-wide DirectWrite
             // factory remains usable.
             let _dwrite = crate::gfx::dwrite();
             let s3 = Surface::new(Environment::default());
@@ -4489,8 +4502,14 @@ mod tests {
             let weak_recreated = Rc::downgrade(&recreated);
             drop(recreated);
             assert_eq!(weak_recreated.strong_count(), 1);
+            if backdrops {
+                crate::backdrop::compositor()
+                    .and_then(|compositor| compositor.CreateSpriteVisual())
+                    .expect("recreate the compositor after release");
+            }
             drop(s3);
             assert_eq!(weak_recreated.strong_count(), 0);
+            assert!(!crate::backdrop::is_cached());
         })
         .join()
         .expect("isolated surface lifecycle thread panicked");

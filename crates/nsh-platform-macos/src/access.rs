@@ -259,7 +259,7 @@ pub(crate) struct Applied {
     /// The text a text view's label was taken from.
     text: Option<Arc<AttributedText>>,
     /// The `testID` set as the identifier.
-    test_id: Option<Arc<str>>,
+    pub(crate) test_id: Option<Arc<str>>,
     /// Whether the view was an accessibility element last time: AppKit is
     /// only called for a role or a hidden flag that changed, since writing
     /// all fifteen attributes per changed text is what a ticking table
@@ -746,6 +746,17 @@ thread_local! {
 pub(crate) fn settle(view: &NshView) {
     ASKED.set(true);
     write_pending(view);
+}
+
+/// Whether an accessibility client has asked any view anything.
+pub(crate) fn asked() -> bool {
+    ASKED.get()
+}
+
+/// As though no client had asked yet: tests can share a thread.
+#[cfg(test)]
+pub(crate) fn forget_asked() {
+    ASKED.set(false);
 }
 
 /// [`settle`] for the children AppKit lists of `view` itself, which may

@@ -277,6 +277,9 @@ pub struct SelectionModel {
     /// The keys of the texts of the anchor, the focus and the anchor unit's
     /// ends ([`SelectionTexts::key`]), as of the last change.
     keys: [Option<u64>; 4],
+    /// The anchor's and the focus's text up to them, as of the last change:
+    /// what tells other text put in their place from text that grew.
+    before: [String; 2],
     /// The x (area coordinates) a run of [`Movement::Line`] keeps to.
     goal_x: Option<f32>,
     /// The focus is at the end of a line rather than at the start of the
@@ -602,8 +605,9 @@ impl SelectionModel {
     }
 
     /// The texts changed (new content, texts added or gone): positions are
-    /// clamped to what is there, and a selection whose texts are gone is
-    /// cleared. `texts` is the new list.
+    /// clamped to what is there, and a selection whose texts are gone, or
+    /// say something else up to its ends (another message in the same
+    /// view), is cleared. `texts` is the new list.
     pub fn texts_changed(&mut self, texts: &impl SelectionTexts) -> bool {
         match texts.document() {
             Some(document) if self.whole.is_some() => {
@@ -632,6 +636,13 @@ impl SelectionModel {
         ) else {
             return self.clear();
         };
+        let replaced = |i: usize, before: &str| {
+            let now = texts.content(i);
+            !now.starts_with(before) && !before.starts_with(now)
+        };
+        if replaced(a, &self.before[0]) || replaced(f, &self.before[1]) {
+            return self.clear();
+        }
         let moved = a != anchor.text || f != focus.text;
         anchor.text = a;
         focus.text = f;
@@ -660,7 +671,8 @@ impl SelectionModel {
         moved || self.bounds() != before
     }
 
-    /// Records the keys of the texts the selection is in.
+    /// Records the keys of the texts the selection is in, and what they say
+    /// up to its ends.
     fn remember(&mut self, texts: &impl SelectionTexts) {
         let key = |p: Option<TextPosition>| {
             p.filter(|p| p.text < texts.len())
@@ -672,6 +684,13 @@ impl SelectionModel {
             key(self.anchor_unit.map(|u| u.0)),
             key(self.anchor_unit.map(|u| u.1)),
         ];
+        for (before, end) in self.before.iter_mut().zip([self.anchor, self.focus]) {
+            before.clear();
+            if let Some(end) = end.filter(|p| p.text < texts.len()) {
+                let content = texts.content(end.text);
+                before.push_str(&content[..byte_offset(content, end.offset)]);
+            }
+        }
     }
 
     /// Where the selection goes: the end a drag moves (`None` without a
@@ -3443,6 +3462,26 @@ mod tests {
         assert!(model.texts_changed(&fewer));
         assert_eq!(model.bounds(), None);
         assert!(!model.texts_changed(&fewer));
+    }
+
+    #[test]
+    fn other_text_in_the_same_view_clears_the_selection() {
+        let select = |texts: &Fake| {
+            let mut model = SelectionModel::new();
+            model.press(texts, at(16.0, 5.0), 1, false);
+            model.drag(texts, at(48.0, 5.0));
+            assert_eq!(model.text(texts), "llo ");
+            model
+        };
+        let one = |text| Fake::new(&[(text, (0.0, 0.0, 200.0, 20.0))]);
+        let mut model = select(&one("Hello world"));
+        // Text streamed in after it, or changed there, leaves it be.
+        assert!(!model.texts_changed(&one("Hello world, and more")));
+        assert!(!model.texts_changed(&one("Hello there")));
+        assert_eq!(model.bounds(), Some((pos(0, 2), pos(0, 6))));
+        // Another message shown in the same view.
+        assert!(model.texts_changed(&one("Good morning")));
+        assert_eq!(model.bounds(), None);
     }
 
     /// Texts with keys of their own, as backends give them (their nodes).
