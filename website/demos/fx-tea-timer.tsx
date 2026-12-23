@@ -349,14 +349,23 @@ function Cups(props: { pot: Pot }) {
 
 // ---------------------------------------------------------------- the screen
 
+/** All that stands above and below the pot in one column. */
+const AROUND = 400;
+
 function App() {
   const pot = createPot();
   const width = () => Math.min(windowSize().width, 430);
-  const inner = () => width() - 48;
+  const tall = () => Math.round(width() * 0.84);
+  // Wide, but not high enough for one column: the pot stands to the left of the rest. It is the same pot in both, so a
+  // window that changes size keeps it, and the focus.
+  const beside = () => windowSize().width >= 720 && windowSize().height < AROUND + tall();
+  const high = () => (beside() ? Math.max(260, Math.min(460, windowSize().height - 48)) : Math.max(260, Math.min(tall(), windowSize().height - AROUND)));
+  const wide = () => (beside() ? Math.min(Math.round(high() * 1.17), windowSize().width - 384) : width());
+  const inner = () => (beside() ? 312 : width() - 48);
   const main = () => (pot.stage() === "ready" ? "Put the leaves in" : pot.stage() === "steeping" ? "Take the leaves out" : "New pot");
   return (
     <Scroll style={{ flex: 1, backgroundColor: ui.page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingVertical: 16 }}>
-      <View style={{ width: width(), alignItems: "center", gap: 10 }}>
+      <View style={{ width: beside() ? wide() + 360 : width(), minHeight: beside() ? high() : 0, paddingLeft: beside() ? wide() + 24 : 0, alignItems: "center", justifyContent: "center", gap: beside() ? 14 : 10 }}>
         <Tabs accessibilityLabel="Tea" class="h-11 flex-row rounded-full bg-black/5 p-1" indicatorClass="inset-y-1 rounded-full bg-white">
           <Each of={TEAS}>
             {(tea) => (
@@ -367,7 +376,7 @@ function App() {
           </Each>
         </Tabs>
         <Words pot={pot} />
-        <View role="image" accessibilityLabel={`A glass pot of ${pot.tea().name}, ${pot.stage() === "ready" ? "clear water" : strength(pot.tea(), pot.seconds())}`} style={{ width: width(), height: Math.round(width() * 0.84) }}>
+        <View role="image" accessibilityLabel={`A glass pot of ${pot.tea().name}, ${pot.stage() === "ready" ? "clear water" : strength(pot.tea(), pot.seconds())}`} style={{ position: beside() ? "absolute" : "relative", left: 0, top: 0, width: wide(), height: high() }}>
           <Shader source={POT} paused={pot.stage() !== "steeping" || reduceMotion()} uniforms={{ colors: [...pot.tea().colors], leaf: pot.tea().leaf, brew: pot.brew, basket: pot.basket }} style={{ flex: 1 }} />
         </View>
         <Scale pot={pot} width={inner()} />
