@@ -272,13 +272,7 @@ fn write_package(
     let out = out.unwrap_or_else(|| default_out(id, build_number));
     write(&out, &bytes)?;
     if let Some(map) = &separate_map {
-        let path = map_path(&out);
-        write(&path, map.as_bytes())?;
-        crate::ui::done(format!(
-            "wrote the source map to {} ({})",
-            crate::ui::path(&path),
-            crate::ui::bytes(map.len())
-        ));
+        write_source_map(&map_path(&out), map)?;
     }
     println!(
         "{}: {}{} {} (build {}), {} assets, {} KB, signed by {}, for runtime {} or newer",
@@ -360,6 +354,17 @@ pub(crate) fn resign(
         key.public().id(),
         header.min_runtime()
     );
+    Ok(())
+}
+
+/// Writes a bundle's source map to `path`, for [`symbolicate`].
+pub(crate) fn write_source_map(path: &Path, map: &str) -> anyhow::Result<()> {
+    write(path, map.as_bytes())?;
+    crate::ui::done(format!(
+        "wrote the source map to {} ({})",
+        crate::ui::path(path),
+        crate::ui::bytes(map.len())
+    ));
     Ok(())
 }
 

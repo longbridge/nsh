@@ -46,7 +46,8 @@
 //! `postMessage()` dispatches a `message` event on the page's `window`.
 //! Top-level navigations stay within the app's `webview` capability; a
 //! `file://` source confines local file navigations to the loaded file's
-//! folder (`file_read_scope`).
+//! folder (`file_read_scope`), and a source of a URL scheme the app serves
+//! opens that scheme's pages (`AppPage`).
 //! Events and their payloads are the iOS ones: `onLoadStart` and
 //! `onNavigationStateChange` when a navigation starts, `onLoad` and
 //! `onNavigationStateChange` when it completes, `onError` when it fails.
@@ -116,6 +117,7 @@ use nsh_core::{
     Color, Command, EventKind, EventPayload, FocusDirection, JsonValue, NodeId, PayloadValue,
     ROOT_ID, WebProps, WebSource,
     access::{WebHosts, WebMedia, WebOrigin},
+    web_resource::{AppPage, WebUrlScheme},
     webview::{
         self, DownloadEnd, DownloadOffer, DownloadOutcome, WebDownloadSource, WebViewOperation,
         WebViewRequest,
@@ -938,6 +940,12 @@ pub(crate) struct WebItem {
     html_filter: RefCell<Option<HtmlFilter>>,
     /// Serves the URL schemes of its first props (`url_scheme`).
     schemes: RefCell<Option<super::web_scheme::SchemeServer>>,
+    /// Those of its schemes WebView2 has registered: a page of any other
+    /// would be asked of the system's apps.
+    page_schemes: RefCell<Vec<WebUrlScheme>>,
+    /// The page of one of [`Self::page_schemes`] the app itself opened last,
+    /// if it did: its pages may link to each other.
+    app_page: RefCell<AppPage>,
     /// Where the last frame put it.
     at: Cell<Option<Placement>>,
     /// The controller's bounds applied (window pixels; `None`: hidden).
@@ -1005,6 +1013,8 @@ impl WebItem {
             file: RefCell::new(None),
             html_filter: RefCell::new(None),
             schemes: RefCell::new(None),
+            page_schemes: RefCell::default(),
+            app_page: RefCell::default(),
             at: Cell::new(None),
             bounds: Cell::new(None),
             raster: Cell::new(0.0),
@@ -1486,8 +1496,17 @@ impl WebItem {
         let props_snapshot = self.props.borrow().clone();
         let env_snapshot = self.env.borrow().clone();
         if let (Some(props), Some(env)) = (props_snapshot.as_ref(), env_snapshot.as_ref()) {
+            let me = Rc::downgrade(self);
             *self.schemes.borrow_mut() =
-                super::web_scheme::serve(&webview, env, &props.url_schemes);
+                super::web_scheme::serve(&webview, env, &props.url_schemes, move |args| {
+                    me.upgrade()
+                        .is_some_and(|web| web.is_active() && web.handle_html_request(args))
+                });
+            if let Some(surface) = self.surface.upgrade() {
+                let folder = profile_folder(&surface.native.app_id.borrow());
+                *self.page_schemes.borrow_mut() =
+                    super::web_scheme::registered(&folder, &props.url_schemes);
+            }
         }
         self.listen_input(&composition, &controller);
         // Re-verify active state, `host`, and `portal` before publishing: any of
@@ -2584,19 +2603,20 @@ impl WebItem {
         let inline_html = allow_inline_html
             .then(|| self.inline_html.borrow().clone())
             .flatten();
-        navigation_allowed(
-            access.as_deref(),
-            origin.as_ref(),
-            hosts.as_ref(),
-            file.as_deref(),
-            inline_html.as_deref(),
-            url,
-        )
+        self.app_page.borrow().allows(access.as_deref(), url)
+            || navigation_allowed(
+                access.as_deref(),
+                origin.as_ref(),
+                hosts.as_ref(),
+                file.as_deref(),
+                inline_html.as_deref(),
+                url,
+            )
     }
 
     /// True when WebView2's own default download UI may download from `url`
     /// (with the web view's `allowOrigin`, `allowNavigation`, and loaded
-    /// `file://` folder scope).
+    /// `file://` folder scope or [`AppPage`]).
     fn allows_default_download(&self, url: &str) -> bool {
         let Some(surface) = self.surface.upgrade() else {
             return false;
@@ -2609,13 +2629,14 @@ impl WebItem {
             .map(|p| (p.allow_origin.clone(), p.allow_navigation.clone()))
             .unwrap_or_default();
         let file = self.file.borrow();
-        allows_default_download(
-            access.as_deref(),
-            origin.as_ref(),
-            hosts.as_ref(),
-            file.as_deref(),
-            url,
-        )
+        self.app_page.borrow().allows(access.as_deref(), url)
+            || allows_default_download(
+                access.as_deref(),
+                origin.as_ref(),
+                hosts.as_ref(),
+                file.as_deref(),
+                url,
+            )
     }
 
     /// Whether the page may capture `media` (`webview.media`): never
@@ -2789,6 +2810,7 @@ impl WebItem {
                 self.clear_html(webview);
                 self.inline_html.borrow_mut().take();
                 self.file.borrow_mut().take();
+                self.app_page.take();
                 self.abort_pending_actions("the document navigated");
                 self.clear_scripts(webview);
                 // Removing them is not what the props say: a later apply
@@ -2953,6 +2975,8 @@ impl WebItem {
         // Only the file this load opens is the page's own: none for
         // any other source.
         *self.file.borrow_mut() = source_file_scope(source);
+        // So is only the scheme of the page it opens.
+        *self.app_page.borrow_mut() = AppPage::shown(source, &self.page_schemes.borrow());
         // SAFETY: WebView2 calls on the live web view, on its thread.
         let result = unsafe {
             match source {
@@ -3116,27 +3140,29 @@ impl WebItem {
         self.remove_html_filter_with(target);
     }
 
-    fn handle_html_request(&self, args: &ICoreWebView2WebResourceRequestedEventArgs) {
+    /// Answers the request with the app's HTML when it is the one for the
+    /// base URL's document; whether it did.
+    fn handle_html_request(&self, args: &ICoreWebView2WebResourceRequestedEventArgs) -> bool {
         // SAFETY: WebView2 calls on the event's live objects.
         let (uri, context, method, sec_fetch_dest) = unsafe {
             let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT(0);
             if args.ResourceContext(&mut context).is_err()
                 || context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
             {
-                return;
+                return false;
             }
             let Ok(request) = args.Request() else {
-                return;
+                return false;
             };
             let mut uri = PWSTR::null();
             if request.Uri(&mut uri).is_err() {
-                return;
+                return false;
             }
             let uri = take_pwstr(uri);
             let mut method = PWSTR::null();
             let method = match request.Method(&mut method) {
                 Ok(()) => take_pwstr(method),
-                Err(_) => return,
+                Err(_) => return false,
             };
             let sec_fetch_dest = request.Headers().ok().and_then(|headers| {
                 let mut value = PWSTR::null();
@@ -3152,10 +3178,10 @@ impl WebItem {
                 doc.take_response(&uri, context, &method, sec_fetch_dest.as_deref())
             });
         let Some(html) = html else {
-            return;
+            return false;
         };
         let Some(env) = self.env.borrow().clone() else {
-            return;
+            return false;
         };
         // SAFETY: WebView2 calls on the live environment and event objects;
         // the response holds the HTML.
@@ -3170,6 +3196,7 @@ impl WebItem {
                 let _ = args.SetResponse(&response);
             }
         }
+        true
     }
 
     fn on_top_level_navigation_starting(&self, url: &str, navigation_id: Option<u64>) {
@@ -3327,11 +3354,15 @@ impl WebItem {
         // Only the file this load opens is the page's own: none for any other
         // source.
         let prev_file = self.file.replace(file_read_scope(src));
+        let prev_page = self
+            .app_page
+            .replace(AppPage::opened(src, &self.page_schemes.borrow()));
         let result = navigate();
         if result.is_err() && !self.closed.get() && !self.closing.get() {
             *self.html.borrow_mut() = prev_html;
             *self.inline_html.borrow_mut() = prev_inline_html;
             *self.file.borrow_mut() = prev_file;
+            *self.app_page.borrow_mut() = prev_page;
         } else {
             let webview = self.webview.borrow().clone();
             self.remove_html_filter(webview.as_ref());
@@ -3683,6 +3714,7 @@ impl WebItem {
         self.inline_html.borrow_mut().take();
         self.schemes.borrow_mut().take();
         self.file.borrow_mut().take();
+        self.app_page.take();
         {
             let webview = self.webview.borrow_mut().take();
             self.remove_html_filter(webview.as_ref());
@@ -8603,6 +8635,11 @@ mod tests {
         });
         *web.inline_html.borrow_mut() = Some("<p>inline</p>".into());
         *web.file.borrow_mut() = file_read_scope("file:///C:/Users/me/opened/doc.html");
+        let scheme = WebUrlScheme::new("app-assets", |request| request.fail()).unwrap();
+        *web.page_schemes.borrow_mut() = vec![scheme];
+        let assets = AppPage::opened("app-assets://app/", &web.page_schemes.borrow());
+        assert_ne!(assets, AppPage::default());
+        *web.app_page.borrow_mut() = assets.clone();
 
         // Loading a web URI clears stale HTML and file scope before the
         // navigation runs and removes the filter on success.
@@ -8610,6 +8647,7 @@ mod tests {
             assert!(web.html.borrow().is_none());
             assert!(web.inline_html.borrow().is_none());
             assert!(web.file.borrow().is_none());
+            assert_eq!(*web.app_page.borrow(), AppPage::default());
             Ok(())
         });
         assert!(result.is_ok());
@@ -8632,6 +8670,14 @@ mod tests {
             Some(b"/c:/users/me/other/".as_slice())
         );
 
+        // Loading a page of a scheme the web view serves opens the scheme.
+        let result = web.navigate_uri("app-assets://app/", || {
+            assert_eq!(*web.app_page.borrow(), assets);
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(*web.app_page.borrow(), assets);
+
         // A failed navigation restores prior source state and keeps the active
         // filter so a rejected `file://` load does not leak a folder scope to
         // the current page.
@@ -8652,6 +8698,7 @@ mod tests {
         assert_eq!(web.html_filter.borrow().as_ref(), Some(&expected_filter));
         assert_eq!(web.inline_html.borrow().as_deref(), Some("<p>inline</p>"));
         assert!(web.file.borrow().is_none());
+        assert_eq!(*web.app_page.borrow(), assets);
 
         // If the view started closing during the navigation call, failure does
         // not restore stale state onto the closing item and drops the filter.

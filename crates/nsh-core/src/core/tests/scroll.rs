@@ -291,6 +291,49 @@ fn right_to_left_scroll_content_holds_its_trailing_padding_once() {
     assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(516.0, 100.0)));
 }
 
+/// A scroll view's content extent holds the borders on both sides, as the
+/// view it scrolls in does: content as long as the padding box does not
+/// scroll, and longer content scrolls until its end meets the border's
+/// inner edge.
+#[test]
+fn scroll_content_holds_its_trailing_border() {
+    for horizontal in [false, true] {
+        let (main, cross) = if horizontal {
+            ("width", "height")
+        } else {
+            ("height", "width")
+        };
+        let bordered = vec![style_op(
+            2,
+            &[
+                (main, StyleValue::Number(236.0)),
+                (cross, StyleValue::Number(100.0)),
+                ("borderTopWidth", StyleValue::Number(2.0)),
+                ("borderRightWidth", StyleValue::Number(12.0)),
+                ("borderBottomWidth", StyleValue::Number(12.0)),
+                ("borderLeftWidth", StyleValue::Number(2.0)),
+            ],
+        )];
+        let size = |main: f32| {
+            if horizontal {
+                size_pt(main, 100.0)
+            } else {
+                size_pt(100.0, main)
+            }
+        };
+        let mut c = padded_scroll(horizontal, 222.0, bordered);
+        let batch = c.commit().unwrap();
+        assert_eq!(scroll_content_size(&batch, 2), Some(size(236.0)));
+
+        apply(
+            &mut c,
+            vec![style_op(3, &[(main, StyleValue::Number(500.0))])],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(scroll_content_size(&batch, 2), Some(size(514.0)));
+    }
+}
+
 /// An absolutely positioned child reaches the extent with its own box,
 /// without the end padding that follows the content in flow, as in CSS: a
 /// child 50 points long 300 points into the padding box ends the content
@@ -1131,6 +1174,123 @@ fn right_to_left_horizontal_scrolls() {
             command: Command::ScrollTo { x, .. }
         } if x.0 == 60.0
     )));
+}
+
+/// A right-to-left horizontal scroll view opens where the app says, its
+/// `contentOffset` or a scroll asked for as it mounts, and at its right end
+/// otherwise.
+#[test]
+fn a_right_to_left_scroll_view_opens_at_its_content_offset() {
+    let to = |x: f32| Command::ScrollTo {
+        x: Points(x),
+        y: Points::ZERO,
+        animated: false,
+    };
+    let offset = Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(ScrollProp::ContentOffset(point(Points(30.0), Points::ZERO))),
+    };
+    let asked = Op::Command {
+        id: 2,
+        command: to(30.0),
+    };
+    // Content 516 wide in a view of 236.
+    for (extra, at) in [
+        (None, vec![280.0]),
+        (Some(offset), vec![280.0, 30.0]),
+        (Some(asked), vec![280.0, 30.0]),
+    ] {
+        let mut ops = vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(236.0)),
+                ("height", StyleValue::Number(100.0)),
+                ("direction", StyleValue::Str("rtl")),
+                ("padding", StyleValue::Number(8.0)),
+            ],
+        )];
+        ops.extend(extra);
+        let batch = padded_scroll(true, 500.0, ops).commit().unwrap();
+        let scrolls: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { x, .. },
+                } => Some(x.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scrolls, at);
+    }
+}
+
+/// Content shorter than a right-to-left horizontal scroll view starts at the
+/// view's right, as a browser's does, as the view and the content change
+/// size, and scrolls only once it is longer.
+#[test]
+fn short_right_to_left_scroll_content_starts_at_the_right() {
+    let sized = |width: f32| {
+        style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(width)),
+                ("height", StyleValue::Number(100.0)),
+                ("direction", StyleValue::Str("rtl")),
+                ("paddingRight", StyleValue::Number(8.0)),
+            ],
+        )
+    };
+    let child = |width: f32| style_op(3, &[("width", StyleValue::Number(width))]);
+    let left = |batch: &MountBatch| frame_of(batch, 3).map(|f| f.origin.x.0);
+    let scrolled = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::ScrollBy { id: 2, dx, .. } => Some(dx.0),
+            _ => None,
+        })
+    };
+    let mut c = padded_scroll(true, 50.0, vec![sized(236.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(58.0, 100.0)));
+    assert_eq!(left(&batch), Some(236.0 - 8.0 - 50.0));
+    // The view grows, then its content.
+    apply(&mut c, vec![sized(300.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(300.0 - 8.0 - 50.0));
+    assert_eq!(scrolled(&batch), None);
+    apply(&mut c, vec![child(100.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(300.0 - 8.0 - 100.0));
+    assert_eq!(scrolled(&batch), None);
+    // Past the view, it keeps the distance from its right end: what it is
+    // longer by lies to the left.
+    apply(&mut c, vec![child(400.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(0.0));
+    assert_eq!(scrolled(&batch), Some(108.0));
+
+    // In a view that can zoom, the content lies in its own width, centered
+    // by the platform or not: zoom would scale the room beside it.
+    let set = |prop| Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(prop),
+    };
+    for center in [false, true] {
+        let zoom = set(ScrollProp::MaxZoom(3.0));
+        let centered = set(ScrollProp::CenterContent(center));
+        let mut c = padded_scroll(true, 50.0, vec![sized(236.0), zoom, centered]);
+        let batch = c.commit().unwrap();
+        let content = scroll_content_size(&batch, 2).unwrap();
+        assert_eq!(content.width, px(58.0), "centered: {center}");
+        assert_eq!(left(&batch), Some(0.0), "centered: {center}");
+        // It starts at the right once the view cannot zoom, and back.
+        apply(&mut c, vec![set(ScrollProp::MaxZoom(1.0))]);
+        let batch = c.commit().unwrap();
+        assert_eq!(left(&batch), Some(236.0 - 8.0 - 50.0), "centered: {center}");
+        apply(&mut c, vec![set(ScrollProp::MaxZoom(3.0))]);
+        assert_eq!(left(&c.commit().unwrap()), Some(0.0), "centered: {center}");
+    }
 }
 
 #[test]

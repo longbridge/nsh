@@ -17,7 +17,8 @@
   `fontVariationSettings` (CSS's `font-variation-settings`, interned as `fontFeatureSettings` is; part of every engine's
   font key. A `wght` in it wins over `fontWeight`: on Apple the axes are set after the weight, Android and DirectWrite get
   the weight among them, as either takes the place of the font's own coordinates. GPUI's `Font` has no axes),
-  `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
+  `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform` (`capitalize` starts words where browsers do: after
+  any punctuation or symbol but an apostrophe, a middle dot or `_` inside a word; `style::capitalize`), `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
   `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
   `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
@@ -52,6 +53,10 @@
   so the Linux engine drops the whitespace glyphs before the ellipsis from the recorded runs and moves the ellipsis up
   (the line moving on by its alignment's share of the room freed), and Android lays the line out again with an ellipsis
   width that ends it at the word. A cut after a hyphen (`14-…`) stays as each engine draws it.
+  On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
+  the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
+  though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
+  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands
@@ -119,6 +124,11 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
+  AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
+  out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
+  coming to it measures it with and without its limit, and only then are the hint's nodes made. They are released when
+  the pointer leaves. A hint of the app's on the text or around it (a `tooltip`, a link's URL) goes first.
 - Words stay whole where a text's box takes its width from its content (an absolutely positioned label, an item
   not stretched across a column): the core measures it as CSS's fit-content, no narrower than its longest word
   (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between

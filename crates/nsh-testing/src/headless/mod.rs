@@ -3276,9 +3276,11 @@ impl Headless {
     /// The step `submit(<selector>)`: the return key in the input
     /// `selector` names, as its `submitBehavior` says: `onSubmit`
     /// (and the focus leaves it, by default in a single line), or a line
-    /// break in a multiline input.
+    /// break in a multiline input. While an input method is composing,
+    /// the return key commits the composition and submits nothing, as
+    /// `keyboard.press("enter")` does.
     pub fn submit(&mut self, selector: &str) -> Result<(), String> {
-        let id = self.input_step(selector, format!("submit({selector})"))?;
+        let id = self.focus_step(selector, format!("submit({selector})"))?;
         if !self.software_keyboard_visible() {
             self.input_with(InputModality::Keyboard);
         }
@@ -4566,6 +4568,96 @@ mod tests {
         app.first_render().unwrap();
         assert!(app.shows("message body"), "{:?}", app.screen().texts());
         assert!(!app.shows("Message"), "{:?}", app.screen().texts());
+    }
+
+    /// The app's own bar over a stack whose page hides its header.
+    #[component]
+    fn BarOverStack() -> impl IntoElement {
+        view()
+            .flex_1()
+            .child(view().test_id("bar").h(px(44.0)).on_press(|| {}))
+            .child(
+                nsh_core::element::stack().flex_1().child(
+                    nsh_core::element::screen()
+                        .title("Bare")
+                        .header_visible(false)
+                        .child(text("bare body")),
+                ),
+            )
+    }
+
+    /// A hidden header takes its title with it: iOS and Android draw nothing
+    /// above the stack, so a press on what the app shows there reaches it.
+    #[test]
+    fn a_hidden_header_covers_nothing_above_its_stack() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<BarOverStack>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            assert!(!app.shows("Bare"), "{os:?}: {:?}", app.screen().texts());
+            app.press("id:bar")
+                .unwrap_or_else(|error| panic!("{os:?}: {error}"));
+        }
+    }
+
+    /// A control over a stack whose page has a large title and shows its
+    /// header or hides it.
+    #[component]
+    fn ControlOverStack() -> impl IntoElement {
+        let shown = signal(false);
+        let presses = signal(0_u32);
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("above")
+                    .h(px(44.0))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text(move || format!("Presses: {}", presses.get()))),
+            )
+            .child(
+                nsh_core::element::stack().flex_1().child(
+                    nsh_core::element::screen()
+                        .title("Page")
+                        .header_large_title(true)
+                        .header_visible(move || shown.get())
+                        .child(
+                            view()
+                                .test_id("toggle")
+                                .size(px(44.0))
+                                .on_press(move || shown.update(|s| *s = !*s)),
+                        ),
+                ),
+            )
+    }
+
+    /// A page's title never stands over a control above the stack: a
+    /// hidden header has none, and a shown one keeps it in the bar, which
+    /// has a row more for a large title on iOS only.
+    #[test]
+    fn a_page_title_leaves_the_controls_above_the_stack_pressable() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<ControlOverStack>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let press_above = |app: &mut Headless, header: &str, presses: u32| {
+                app.press("id:above")
+                    .unwrap_or_else(|e| panic!("{os:?}, header {header}: {e}"));
+                app.wait_for(&format!("Presses: {presses}")).unwrap();
+            };
+            assert!(!app.shows("Page"), "{os:?}: {:?}", app.screen().texts());
+            press_above(&mut app, "hidden", 1);
+            app.press("id:toggle").unwrap();
+            app.wait_for("Page").unwrap();
+            press_above(&mut app, "shown", 2);
+            app.press("id:toggle").unwrap();
+            app.wait_for_gone("Page", Duration::from_secs(1)).unwrap();
+            press_above(&mut app, "hidden again", 3);
+        }
     }
 
     /// A press whose task finishes a turn later, with no time passing.
@@ -9868,5 +9960,102 @@ mod tests {
         // Programmatic ref.selectAll() on the nested Input still selects the enclosing area.
         app.press("id:select-from-input").unwrap();
         assert_eq!(read_state(&app), "alpha beta gamma:false");
+    }
+
+    #[component]
+    fn CompositionSubmitField() -> impl IntoElement {
+        let submits = signal(0_u32);
+        let events = signal(Vec::<String>::new());
+        let record = move |entry: String| events.update(|log| log.push(entry));
+        view()
+            .child(
+                input()
+                    .test_id("raw")
+                    .on_focus(move |_: &()| record("focus".into()))
+                    .on_blur(move |_: &()| record("blur".into()))
+                    .on_change(move |value: &str| record(format!("change:{value}")))
+                    .on_selection_change(move |s: &nsh_core::element::Selection| {
+                        record(format!("sel:{}-{}", s.start, s.end))
+                    })
+                    .on_composition_change(move |c: &nsh_core::element::Composition| {
+                        record(if c.composing {
+                            format!("comp:{}", c.text)
+                        } else {
+                            "comp:end".into()
+                        })
+                    })
+                    .on_key_press(move |key: &str| record(format!("key:{key}")))
+                    .on_submit(move |value: &str| {
+                        record(format!("submit:{value}"));
+                        submits.update(|n| *n += 1);
+                    }),
+            )
+            .child(text(move || format!("raw={}", submits.get())))
+            .child(text(move || format!("events={}", events.get().join(","))).test_id("log"))
+    }
+
+    #[test]
+    fn submit_during_a_composition_commits_then_submits_like_enter() {
+        let run = |os: Os, via_submit: bool| {
+            let mut config = EngineConfig::new(crate::windowed_root::<CompositionSubmitField>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let raw_id = app.screen().id("id:raw").unwrap();
+            let read_events = |app: &Headless| {
+                app.screen()
+                    .texts()
+                    .into_iter()
+                    .find(|t| t.starts_with("events="))
+                    .expect("events text")
+                    .trim_start_matches("events=")
+                    .to_owned()
+            };
+            let press_return = |app: &mut Headless| {
+                if via_submit {
+                    app.submit("id:raw").unwrap();
+                } else {
+                    app.press_key("enter").unwrap();
+                }
+            };
+
+            app.type_text("id:raw", "hel").unwrap();
+            app.compose("id:raw", "ni").unwrap();
+
+            press_return(&mut app);
+            let after_first = read_events(&app);
+            assert_eq!(app.screen().input_text("id:raw"), Ok(Some("helni")));
+            assert_eq!(app.screen().count("text:raw=0"), Ok(1));
+            assert_eq!(app.screen().focused(), Some(raw_id));
+
+            press_return(&mut app);
+            let after_second = read_events(&app);
+            assert_eq!(app.screen().input_text("id:raw"), Ok(Some("helni")));
+            assert_eq!(app.screen().count("text:raw=1"), Ok(1));
+            assert_eq!(app.screen().focused(), None);
+
+            (after_first, after_second)
+        };
+
+        for (os, commit_suffix) in [
+            (Os::MacOs, "comp:ni,sel:5-5,change:helni,comp:end"),
+            (Os::Windows, "comp:ni,change:helni,sel:5-5,comp:end"),
+        ] {
+            let (submit_first, submit_second) = run(os, true);
+            let (enter_first, enter_second) = run(os, false);
+
+            assert_eq!(submit_first, enter_first, "{os:?}");
+            assert_eq!(submit_second, enter_second, "{os:?}");
+            assert!(
+                submit_first.ends_with(commit_suffix),
+                "{os:?}: {submit_first}"
+            );
+            assert_eq!(
+                submit_second,
+                format!("{submit_first},key:Enter,submit:helni,blur"),
+                "{os:?}"
+            );
+        }
     }
 }

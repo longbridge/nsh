@@ -249,11 +249,13 @@ impl<M: TextEngine> Core<M> {
         let (id, kind) = (node.id, node.kind);
         // With `webview.runtimeOrigin`, a URL `webview.hosts` does not
         // grant waits for the web view's `allowOrigin`, which may come
-        // after it in this render: it is checked when the props go out.
+        // after it in this render: it is checked when the props go out. So
+        // does one of an app's own scheme, for the web view's `url_scheme`.
         if kind == Kind::WebView
-            && self.access.allows_runtime_origin()
             && let Some(url) = web_url(&prop)
             && !url.is_empty()
+            && (self.access.allows_runtime_origin()
+                || (self.access.allows_webviews() && self.serves_url_schemes() && app_scheme(url)))
             && !self.access.allows_webview_with(url, self.web_origin(key))
         {
             self.web_unchecked.insert((key, id));
@@ -418,15 +420,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether the web view `key` serves the scheme of `url`
+    /// (`WebView::url_scheme`): the app may open its pages without a
+    /// `webview.hosts` entry.
+    pub(super) fn serves_web_url(&self, key: Key, url: &str) -> bool {
+        match self.nodes[key as usize].rare().control.as_deref() {
+            Some(NativeProps::WebView(p)) => {
+                self.serves_url_schemes() && serves(&self.access, &p.url_schemes, url)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the platform's web views serve URL schemes: Android's and
+    /// the browser's do not, so a page of one is refused here rather than
+    /// handed to an engine that cannot load it.
+    fn serves_url_schemes(&self) -> bool {
+        !matches!(
+            self.components.environment.os,
+            crate::platform::Os::Android | crate::platform::Os::Web
+        )
+    }
+
     /// Checks the URLs of web view `key` that waited for its `allowOrigin`
-    /// ([`Self::web_unchecked`]) as its props go out: what neither
-    /// `webview.hosts` nor its origin grants is refused as a prop would be
-    /// (`onError` with `ERR_ACCESS_DENIED`, and nothing loaded).
+    /// and URL schemes ([`Self::web_unchecked`]) as its props go out: what
+    /// none of `webview.hosts`, its origin and its schemes grants is
+    /// refused as a prop would be (`onError` with `ERR_ACCESS_DENIED`, and
+    /// nothing loaded).
     pub(super) fn settle_web_urls(&mut self, key: Key) {
         let id = self.nodes[key as usize].id;
         if !self.web_unchecked.remove(&(key, id)) {
             return;
         }
+        let served = self.serves_url_schemes();
         let access = &self.access;
         let Some(NativeProps::WebView(p)) = self.nodes[key as usize]
             .rare
@@ -436,8 +462,12 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let origin = p.allow_origin.clone();
-        let refuses =
-            |url: &str| !url.is_empty() && !access.allows_webview_with(url, origin.as_ref());
+        let schemes = p.url_schemes.clone();
+        let refuses = |url: &str| {
+            !url.is_empty()
+                && !access.allows_webview_with(url, origin.as_ref())
+                && !(served && serves(access, &schemes, url))
+        };
         let mut messages = Vec::new();
         // `src`, also while `html` shows instead: clearing `html` loads it.
         let src = p.src.take_if(|url| refuses(url));
@@ -1587,8 +1617,11 @@ impl<M: TextEngine> Core<M> {
                         }
                     }
                     // Its content extent is measured another way
-                    // (`scroll_extent`): laid out again to report it.
-                    if centers_content(&scroll.behavior) != centered
+                    // (`scroll_extent`): laid out again to report it. Right
+                    // to left, short content of a view that can zoom lies
+                    // elsewhere (`Core::frame_geometry`).
+                    let moved = scroll.behavior.zooms() != zoomed && scroll.horizontal && node.rtl;
+                    if (centers_content(&scroll.behavior) != centered || moved)
                         && let Some(layout) = node.layout
                     {
                         self.layout.mark_dirty(layout);
