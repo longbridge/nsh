@@ -528,6 +528,12 @@ fn open(surface: &Rc<Surface>, root_id: NodeId, root: &NshView, view: &NshView) 
         let Some(gdk_surface) = popover.surface() else {
             return;
         };
+        // An X server maps the popup, its shadow's room included, before
+        // GTK lays it out ([`placed`] gives it its region then). The
+        // pointer resting there would leave the window for it: a tooltip
+        // whose shadow reached the pointer hid at once and came back, over
+        // and over, and what shows only while hovered went with it.
+        gdk_surface.set_input_region(Some(&cairo::Region::create()));
         let weak = weak.clone();
         gdk_surface.connect_layout(move |_, _, _| {
             if let Some(popup) = weak.upgrade() {
