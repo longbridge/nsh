@@ -4,7 +4,9 @@
 //! the field's own alignment; the focused field editor took the alignment,
 //! so the text jumped on every focus change. Draws each input off screen,
 //! idle, focused, blurred again and while its text color animates, and
-//! compares where its text's ink lies across the line.
+//! compares where its text's ink lies across the line. Then clicks right after
+//! the first character of aligned text: the click that focuses the input puts
+//! the caret there and selects nothing.
 //!
 //! `NSH_INPUT_ALIGN_CHECK_ONLY=1` runs this check alone.
 //! `NSH_INPUT_ALIGN_SHOTS=<prefix>` (outside the repository) also writes the
@@ -22,9 +24,12 @@ use nsh_platform_macos::{
     objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSBitmapImageRep, NSColor,
-        NSDeviceRGBColorSpace, NSTextField, NSTextView, NSView, NSWindow, NSWindowStyleMask,
+        NSDeviceRGBColorSpace, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+        NSTextField, NSTextView, NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSPoint, NSRange, NSRect, NSRunLoop, NSSize},
+    objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRange, NSRect, NSRunLoop, NSSize,
+    },
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -149,6 +154,54 @@ fn field(root: &NSView, id: &str) -> Option<Retained<NSTextField>> {
 
 fn settle() {
     NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+}
+
+fn mouse_event(kind: NSEventType, point: NSPoint, window: isize) -> Retained<NSEvent> {
+    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind,
+        point,
+        NSEventModifierFlags::empty(),
+        NSProcessInfo::processInfo().systemUptime(),
+        window,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .unwrap()
+}
+
+/// Clicks `host` at `x` through the application's queue (events of the
+/// test's own window), and gives the selection of `field`'s editor after it.
+fn click(window: &NSWindow, field: &NSTextField, host: &NSView, x: f64) -> NSRange {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let y = host.bounds().size.height / 2.0;
+    let point = host.convertPoint_toView(NSPoint::new(x, y), None);
+    let number = window.windowNumber();
+    app.postEvent_atStart(
+        &mouse_event(NSEventType::LeftMouseDown, point, number),
+        true,
+    );
+    // SAFETY: AppKit's immutable default run-loop mode.
+    let mode = unsafe { NSDefaultRunLoopMode };
+    let down = app
+        .nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::LeftMouseDown,
+            None,
+            mode,
+            true,
+        )
+        .unwrap();
+    // The release waits in the queue for the editor's tracking loop.
+    app.postEvent_atStart(&mouse_event(NSEventType::LeftMouseUp, point, number), false);
+    app.sendEvent(&down);
+    settle();
+    field
+        .currentEditor()
+        .expect("the click focused the input")
+        .downcast::<NSTextView>()
+        .unwrap()
+        .selectedRange()
 }
 
 /// Where the text's ink lies across `host`, in points from its left: the
@@ -309,6 +362,19 @@ pub(super) fn run() {
         assert!(window.makeFirstResponder(None));
         settle();
         check(id, "blurred", align, ink(&host));
+    }
+    for id in ["right", "center"] {
+        let field = field(&root, id).unwrap();
+        // SAFETY: an AppKit getter on the main thread.
+        let host = unsafe { field.superview() }.unwrap();
+        let ink = ink(&host);
+        // A third into the three digits: between the first and the second.
+        let x = ink.left + (ink.right - ink.left) / 3.0;
+        let got = click(&window, &field, &host, x);
+        println!("input_align: {id}: a focusing click selects {got:?}");
+        assert_eq!(got, NSRange::new(1, 0), "{id}: a focusing click");
+        assert!(window.makeFirstResponder(None));
+        settle();
     }
     // The color transition restyles the idle field on every frame.
     RECOLOR.store(true, Ordering::SeqCst);
