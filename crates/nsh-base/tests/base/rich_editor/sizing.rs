@@ -1024,6 +1024,17 @@ fn reverse_cell_selection_scrolls_to_head_cell() {
 /// yank the scroll view back to the old caret.
 #[test]
 fn unresolvable_scroll_target_clears_pending_before_manual_scroll_and_resize() {
+    unresolvable_scroll_target_clears_pending(true);
+}
+
+/// The same with the block out of view: the request scrolls to its box and
+/// ends there, as its text never gets a layout.
+#[test]
+fn a_scroll_to_text_that_never_gets_a_layout_does_not_come_back() {
+    unresolvable_scroll_target_clears_pending(false);
+}
+
+fn unresolvable_scroll_target_clears_pending(target_in_view: bool) {
     use nsh_base::rich_editor::state::{Decoration, Selection};
 
     struct ConditionalSlot;
@@ -1089,8 +1100,10 @@ fn unresolvable_scroll_target_clears_pending_before_manual_scroll_and_resize() {
 
     // 1. Scroll down first, then request scroll_into_view on a selection inside
     // the collapsed block whose `scroll_target_rect` is `None`.
-    app.scroll("id:resizable", px(1000.0)).unwrap();
-    app.wait(Duration::from_millis(40)).unwrap();
+    if target_in_view {
+        app.scroll("id:resizable", px(1000.0)).unwrap();
+        app.wait(Duration::from_millis(40)).unwrap();
+    }
     let last_pos = {
         let st = ed.state();
         let doc_node = st.doc();
@@ -1222,4 +1235,121 @@ fn long_document_window_grows_only_after_resize_settles() {
         },
     )
     .expect("the window should take the taller viewport's blocks after the resize");
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct LateEditorProps {
+    session: Option<EditorSession>,
+}
+
+/// A 300-point-tall editor mounted by a press, after the test turned on
+/// content culling, which a headless app starts without.
+#[component]
+fn LateEditor(props: LateEditorProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let open = signal(false);
+    let editor = component_ref::<nsh_base::rich_editor::view::RichEditor>();
+    let end = session.state().doc().content().size() - 1;
+    view()
+        .child(
+            view()
+                .test_id("open")
+                .on_press(move || open.set(true))
+                .child(text("Open")),
+        )
+        .child(
+            view()
+                .test_id("to-end")
+                .on_press(move || {
+                    let api = editor
+                        .api::<nsh_base::rich_editor::view::RichEditorApi>()
+                        .expect("the editor is mounted");
+                    api.scroll_to_position(end as u32, None);
+                })
+                .child(text("To end")),
+        )
+        .child(dynamic(move || {
+            open.get().then(|| {
+                view().test_id("late").w(px(400.0)).h(px(300.0)).child(
+                    rich_editor()
+                        .editor(session.clone())
+                        .size_full()
+                        .component_ref(&editor),
+                )
+            })
+        }))
+}
+
+/// Starts [`LateEditor`] with `count` paragraphs of 7 to 10 lines, culling
+/// what is far from its viewport as an app does.
+fn start_culled(count: usize) -> Headless {
+    let labels: Vec<String> = (0..count)
+        .map(|i| format!("p{i:03} {}", "some words ".repeat(12 + i % 5)))
+        .collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let doc = paragraphs(&refs);
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<LateEditor>(move || {
+            LateEditorProps {
+                session: Some(session(doc.clone())),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start_with_text_engine(config, || ProportionalWrapEngine)
+        .expect("the engine starts");
+    app.wait_for("text:Open").unwrap();
+    app.engine().control().set_content_culling(true);
+    app.press("id:open").unwrap();
+    app.wait_for("id:late").unwrap();
+    app.type_text("id:late", "").unwrap();
+    app
+}
+
+/// Waits until the last line of the paragraph starting with `label` is at
+/// the bottom of the editor.
+fn wait_for_end(app: &mut Headless, label: &str) {
+    let editor = node(app, "late").bounds;
+    app.wait_until(
+        &format!("the end of {label}"),
+        Duration::from_secs(3),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                n.text
+                    .as_ref()
+                    .is_some_and(|t| t.text.text.starts_with(label))
+                    && (n.bounds.bottom() - editor.bottom()).0.abs() <= 1.0
+            })
+        },
+    )
+    .unwrap_or_else(|err| {
+        let texts: Vec<_> = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter_map(|n| Some((n.text.as_ref()?.text.text.get(..4)?.to_owned(), n.bounds)))
+            .collect();
+        panic!("{err}; editor {editor:?}; texts {texts:?}")
+    });
+}
+
+/// A document short enough that every block is mounted can still be many
+/// viewports tall. Its texts far from the viewport have no layout yet, so
+/// the caret moved there has no box when the scroll is asked for (#7603).
+#[test]
+fn a_caret_in_a_mounted_block_without_a_text_layout_comes_into_view() {
+    let mut app = start_culled(60);
+    keys(&mut app, &["ctrl+end"]);
+    wait_for_end(&mut app, "p059");
+}
+
+/// `scroll_to_position` finds a block that has no frame yet as well.
+#[test]
+fn scrolling_to_a_position_in_a_block_without_a_frame_shows_it() {
+    let mut app = start_culled(60);
+    app.press("id:to-end").unwrap();
+    wait_for_end(&mut app, "p059");
 }

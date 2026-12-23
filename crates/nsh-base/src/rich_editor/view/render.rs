@@ -842,7 +842,13 @@ pub(super) fn unmounted_block_index(rv: &Rv, pos: usize, affinity: Affinity) -> 
     (!(start..end).contains(&idx)).then_some(idx)
 }
 
-/// Estimated bounds of an unmounted top-level block, in the content box.
+/// Index of the top-level block containing `pos`.
+pub(super) fn top_block_index(rv: &Rv, pos: usize, affinity: Affinity) -> Option<usize> {
+    let tree = rv.tree.borrow();
+    block_index_at(&tree, tree.children.get(&DOC)?, pos, affinity)
+}
+
+/// Estimated bounds of a top-level block without a frame, in the content box.
 /// The space between blocks counts toward the origin but not the height.
 pub(super) fn estimate_block_rect(rv: &Rv, index: usize) -> Bounds<Points> {
     let tree = rv.tree.borrow();

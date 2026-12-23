@@ -33,7 +33,7 @@ use super::{
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
-    render::{WINDOWED_BLOCKS, estimate_block_rect, unmounted_block_index},
+    render::{WINDOWED_BLOCKS, estimate_block_rect, top_block_index, unmounted_block_index},
     session::{EditorSession, NodeViews, ViewRequest, parse_paste, paste_transaction},
     table::{TableGesture, TableMemo, TablePreview},
 };
@@ -418,8 +418,11 @@ struct ScrollWait {
     queued_epoch: u64,
     /// `epoch` for which a bounded `next_frame` fallback is already armed (0 if none).
     measure_fallback_epoch: u64,
-    /// Off-window estimated jumps issued for the active request.
-    unmounted_jumps: u8,
+    /// Jumps to the place of content without a layout issued for the active
+    /// request.
+    estimated_jumps: u8,
+    /// The last of those jumps, until the scroll view reports it.
+    jump: Option<Jump>,
     /// Origin of a position request and the last destination sent to the scroll view.
     position_scroll: Option<(Points, Points)>,
     /// Editable node-view slots whose async origin measurement is in flight.
@@ -433,12 +436,28 @@ impl Default for ScrollWait {
             epoch: 1,
             queued_epoch: 0,
             measure_fallback_epoch: 0,
-            unmounted_jumps: 0,
+            estimated_jumps: 0,
+            jump: None,
             position_scroll: None,
             measuring_slots: 0,
         }
     }
 }
+
+/// A scroll toward content without a layout.
+#[derive(Clone, Copy)]
+struct Jump {
+    from: Points,
+    to: Points,
+    /// The largest offset when it was asked for. The content's height can
+    /// change before the scroll view reports the jump.
+    max: Points,
+}
+
+/// How many times one scroll request jumps to where content without a layout
+/// should be. Each jump lays out the blocks around it, which places the next
+/// one better.
+const ESTIMATED_JUMPS: u8 = 4;
 
 /// RAII guard keeping `ScrollWait::measuring_slots` elevated until an editable
 /// node-view slot finishes its async `measure()` round-trip or unmounts.
@@ -4245,11 +4264,12 @@ impl Rv {
         let top = event.offset.y;
         self.scrolled.set(top);
         self.scroll_y.set(top);
-        if let Some((_, projected)) = self.scroll_wait.get().position_scroll {
-            let max = (event.content_size.height - event.size.height).max(Points::ZERO);
-            if (top - projected.clamp(Points::ZERO, max)).abs() <= SCROLL_TOLERANCE {
-                self.schedule_scroll(false);
-            }
+        let max = (event.content_size.height - event.size.height).max(Points::ZERO);
+        self.jump_reported(top, max);
+        if let Some((_, projected)) = self.scroll_wait.get().position_scroll
+            && (top - projected.clamp(Points::ZERO, max)).abs() <= SCROLL_TOLERANCE
+        {
+            self.schedule_scroll(false);
         }
         if event.size != Size::default() {
             self.cx.emit(RichEditorEvent::Scroll(
@@ -4282,7 +4302,8 @@ impl Rv {
     fn request_scroll(&self, target: ScrollTarget) {
         let mut wait = self.scroll_wait.get();
         wait.target = Some(target);
-        wait.unmounted_jumps = 0;
+        wait.estimated_jumps = 0;
+        wait.jump = None;
         wait.position_scroll = None;
         self.scroll_wait.set(wait);
         self.schedule_scroll(true);
@@ -4336,6 +4357,7 @@ impl Rv {
         let mut wait = self.scroll_wait.get();
         wait.target = None;
         wait.position_scroll = None;
+        wait.jump = None;
         self.scroll_wait.set(wait);
     }
 
@@ -4385,12 +4407,7 @@ impl Rv {
         self.node_box(pos)
             .or_else(|| self.geo.borrow().caret_rect(pos, Affinity::Downstream))
             .or_else(|| self.block_edge_rect(pos))
-            .or_else(|| {
-                let at = self.st.borrow().doc().resolve(pos).ok()?;
-                (1..=at.depth)
-                    .rev()
-                    .find_map(|depth| self.node_box(at.before(depth)))
-            })
+            .or_else(|| self.enclosing_box(pos))
     }
 
     fn scroll_position_into_view(
@@ -4425,7 +4442,9 @@ impl Rv {
         let rect = match unmounted_block_index(self, pos, Affinity::Downstream) {
             Some(index) => Some(estimate_block_rect(self, index)),
             None if self.wait_for_scroll_geometry(allow_measuring) => return,
-            None => self.position_rect(pos),
+            None => self
+                .position_rect(pos)
+                .or_else(|| self.estimated_block_box(pos)),
         };
         if let Some(rect) = rect {
             // Nearest aligns against the viewport the request started from.
@@ -4459,6 +4478,139 @@ impl Rv {
         }
     }
 
+    /// Whether what a scroll to the selection shows is a block of the
+    /// document without a layout. The core neither typesets a text far from
+    /// the viewport nor has to report its block's frame before it comes near.
+    /// What a node view draws itself is no block of the tree and never gets
+    /// a layout here.
+    fn awaits_layout(&self, state: &EditorState) -> bool {
+        use crate::rich_editor::state::SelectionKind;
+        let selection = state.selection();
+        let tree = self.tree.borrow();
+        let unplaced = |pos: usize| {
+            tree.id_at(pos)
+                .is_some_and(|id| self.geo.borrow().origin(id).is_none())
+        };
+        match selection.kind() {
+            SelectionKind::Text(_) => {
+                let at = selection.resolved_head();
+                at.depth > 0
+                    && tree.id_at(at.before(at.depth)).is_some_and(|id| {
+                        self.geo
+                            .borrow()
+                            .texts
+                            .get(&id)
+                            .is_some_and(|text| text.geometry.is_none())
+                    })
+            }
+            SelectionKind::Node(_) => unplaced(selection.from()),
+            SelectionKind::Custom(_) => selection
+                .as_custom::<CellSelection>()
+                .is_some_and(|cells| unplaced(cells.head_cell().pos)),
+            SelectionKind::All(_) => false,
+        }
+    }
+
+    /// The box of the innermost block around `pos` that has a frame.
+    fn enclosing_box(&self, pos: usize) -> Option<Bounds<Points>> {
+        let at = self.st.borrow().doc().resolve(pos).ok()?;
+        (1..=at.depth)
+            .rev()
+            .find_map(|depth| self.node_box(at.before(depth)))
+    }
+
+    /// Where the top-level block around `pos` should be, from the blocks
+    /// that have a frame.
+    fn estimated_block_box(&self, pos: usize) -> Option<Bounds<Points>> {
+        let index = top_block_index(self, pos, Affinity::Upstream)?;
+        Some(estimate_block_rect(self, index))
+    }
+
+    /// The scroll view reports offset `top`, of `max` at most. A frame after
+    /// a jump toward content without a layout lands, a request still open is
+    /// settled: content that never gets a layout must not pull the view back
+    /// later. A scroll that is not the jump's ends the request at once.
+    fn jump_reported(&self, top: Points, max: Points) {
+        let mut wait = self.scroll_wait.get();
+        let Some(jump) = wait.jump else {
+            return;
+        };
+        let at = |offset: Points| (top - offset).abs() <= SCROLL_TOLERANCE;
+        if !at(jump.to.min(max)) && !at(jump.to.min(jump.max)) {
+            if !at(jump.from) {
+                self.clear_scroll_pending();
+            }
+            return;
+        }
+        wait.jump = None;
+        self.scroll_wait.set(wait);
+        let (epoch, jumps) = (wait.epoch, wait.estimated_jumps);
+        let rv = self.clone();
+        self.scroll_owner.run(|| {
+            spawn(async move {
+                next_frame().await;
+                let wait = rv.scroll_wait.get();
+                if (wait.epoch, wait.estimated_jumps) == (epoch, jumps) {
+                    // Jumps again when the place is known better now, else
+                    // ends the request.
+                    rv.apply_scroll(true);
+                }
+            });
+        });
+    }
+
+    /// Brings `rect` into view: the head's box, or, `provisional`, where it
+    /// should be. A provisional scroll that moves the view keeps the request,
+    /// for the layout that follows to bring in the head itself.
+    fn show_head(&self, state: &EditorState, rect: Bounds<Points>, provisional: bool) {
+        if provisional && self.scroll_wait.get().jump.is_some() {
+            // The estimates can change before the last jump lands.
+            return;
+        }
+        let height = self.viewport.get_untracked().height;
+        let top = self.scroll_y.get_untracked();
+        let margin = self.props.scroll_margin.get_untracked();
+        let target = reveal_offset(
+            top,
+            height,
+            rect.origin.y,
+            rect.size.height,
+            margin.top,
+            margin.bottom,
+        )
+        .map(|y| y.max(px(0.0)));
+        let max = (self.content_height.get_untracked() - height).max(Points::ZERO);
+        let mut wait = self.scroll_wait.get();
+        match target {
+            Some(to)
+                if provisional
+                    && (to.min(max) - top).abs() > SCROLL_TOLERANCE
+                    && wait.estimated_jumps < ESTIMATED_JUMPS =>
+            {
+                wait.estimated_jumps += 1;
+                wait.jump = Some(Jump { from: top, to, max });
+                self.scroll_wait.set(wait);
+            }
+            _ => self.clear_scroll_pending(),
+        }
+        self.scroll_selected_cell(state, rect);
+        if let Some(y) = target {
+            self.scroll.scroll_to(Point::new(px(0.0), y), false);
+        }
+        // An editor without a height scrolls nothing of its own, and the
+        // scroll views around it can clip the caret too. Reveal the same
+        // box in them as well, nearest edge first and without animation,
+        // as the scroll above. The box moves there in this commit, before
+        // the core turns the reveal into scrolls.
+        self.reveal_rect.set(rect);
+        self.reveal_target.reveal(
+            RevealOptions::default()
+                .vertical(ScrollAlignment::Nearest)
+                .horizontal(ScrollAlignment::Nearest)
+                .animated(false),
+        );
+    }
+
     /// Scrolls the head into view, once it is laid out: a selected node
     /// whole, as ProseMirror scrolls its DOM node, else the caret.
     fn scroll_into_view(&self, allow_measuring: bool) {
@@ -4479,59 +4631,26 @@ impl Rv {
         if let Some(index) =
             unmounted_block_index(self, state.selection().head(), Affinity::Upstream)
         {
-            let block = estimate_block_rect(self, index);
-            let (y, h) = (block.origin.y, block.size.height);
-            let top = self.scroll_y.get_untracked();
-            let margin = self.props.scroll_margin.get_untracked();
-            let target =
-                reveal_offset(top, height, y, h, margin.top, margin.bottom).map(|y| y.max(px(0.0)));
-            let mut wait = self.scroll_wait.get();
-            if let Some(target) = target
-                && (target - top).0.abs() > 0.5
-                && wait.unmounted_jumps < 2
-            {
-                wait.unmounted_jumps += 1;
-                self.scroll_wait.set(wait);
-                self.scroll.scroll_to(Point::new(px(0.0), target), false);
-            } else {
-                self.clear_scroll_pending();
-            }
+            self.show_head(&state, estimate_block_rect(self, index), true);
             return;
         }
         if self.wait_for_scroll_geometry(allow_measuring) {
             return;
         }
-        let Some(caret) = self.scroll_target_rect(&state) else {
-            self.clear_scroll_pending();
-            return;
-        };
-        self.clear_scroll_pending();
-        self.scroll_selected_cell(&state, caret);
-        let top = self.scroll_y.get_untracked();
-        let margin = self.props.scroll_margin.get_untracked();
-        if let Some(y) = reveal_offset(
-            top,
-            height,
-            caret.origin.y,
-            caret.size.height,
-            margin.top,
-            margin.bottom,
-        ) {
-            self.scroll
-                .scroll_to(Point::new(px(0.0), y.max(px(0.0))), false);
+        let provisional = self.awaits_layout(&state);
+        let rect = self.scroll_target_rect(&state).or_else(|| {
+            let head = state.selection().head();
+            provisional
+                .then(|| {
+                    self.enclosing_box(head)
+                        .or_else(|| self.estimated_block_box(head))
+                })
+                .flatten()
+        });
+        match rect {
+            Some(rect) => self.show_head(&state, rect, provisional),
+            None => self.clear_scroll_pending(),
         }
-        // An editor without a height scrolls nothing of its own, and the
-        // scroll views around it can clip the caret too. Reveal the same
-        // box in them as well, nearest edge first and without animation,
-        // as the scroll above. The box moves there in this commit, before
-        // the core turns the reveal into scrolls.
-        self.reveal_rect.set(caret);
-        self.reveal_target.reveal(
-            RevealOptions::default()
-                .vertical(ScrollAlignment::Nearest)
-                .horizontal(ScrollAlignment::Nearest)
-                .animated(false),
-        );
     }
 }
 
