@@ -458,6 +458,11 @@ impl StickyCell {
 /// (`title`, `headerLeft`, `headerStyle`, ...) are ignored.
 pub const NO_NATIVE_HEADER: (Points, Points) = (Points::ZERO, Points::ZERO);
 
+/// Measures the platform's header bar, normal and with a large title
+/// ([`crate::Core::__set_header_heights_source`]).
+#[doc(hidden)]
+pub type HeaderHeightsSource = Box<dyn FnOnce() -> (Points, Points)>;
+
 /// Options of a screen: its header and transitions.
 ///
 /// The header options are the native header's (iOS, Android); a platform

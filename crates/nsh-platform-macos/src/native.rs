@@ -60,6 +60,7 @@ use nsh_core::{
     WebSource,
     access::WebMedia,
     geometry::Point,
+    web_resource::AppPage,
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::{Access, App, EngineControl, Policy};
@@ -981,10 +982,12 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
             // WebKit may call the handler back synchronously (`stopLoading`
             // fails the navigation): the hosts are not borrowed meanwhile.
             let found = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(web)) => web
-                    .web
-                    .clone()
-                    .map(|w| (w, web.handler.ivars().evaluations.clone())),
+                Some(Host::Web(web)) => web.web.clone().map(|w| {
+                    if let Command::Load(load) = command {
+                        web.opened(&load.src);
+                    }
+                    (w, web.handler.ivars().evaluations.clone())
+                }),
                 _ => None,
             };
             if let Some((web, evaluations)) = found {
@@ -2166,6 +2169,9 @@ struct WebIvars {
     /// here: the only files this web view may open (its pages can link to
     /// each other, never to a file outside it).
     file: RefCell<Option<String>>,
+    /// The page of a URL scheme the web view serves that the app itself
+    /// opened last, if it did: its pages may link to each other.
+    app_page: RefCell<AppPage>,
     /// The web view's `allowOrigin`, from its latest props.
     allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
     /// The web view's `allowNavigation`, from its latest props.
@@ -2197,7 +2203,8 @@ define_class!(
             });
         }
 
-        /// Top-level navigations stay within the app's `webview` capability.
+        /// Top-level navigations stay within the app's `webview` capability
+        /// and the app's own pages ([`AppPage`]).
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide_policy(
             &self,
@@ -2218,18 +2225,22 @@ define_class!(
                 (main, url.unwrap_or_default())
             };
             let ivars = self.ivars();
-            let allowed = navigation_allowed(
-                ivars.access.as_deref(),
-                ivars.allow_origin.borrow().as_ref(),
-                ivars.file.borrow().as_deref(),
-                main,
-                &url,
-            ) && (!main
-                || ivars
-                    .allow_navigation
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|h| h.allows(&url)));
+            let allowed = ivars
+                .app_page
+                .borrow()
+                .allows(ivars.access.as_deref(), &url)
+                || navigation_allowed(
+                    ivars.access.as_deref(),
+                    ivars.allow_origin.borrow().as_ref(),
+                    ivars.file.borrow().as_deref(),
+                    main,
+                    &url,
+                ) && (!main
+                    || ivars
+                        .allow_navigation
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|h| h.allows(&url)));
             if !allowed {
                 log::warn!(target: "js", "web view navigation to {url} is not granted");
                 let message = format!("navigation to {url} is not granted");
@@ -2415,6 +2426,7 @@ impl WebHandler {
             navigation: Cell::default(),
             downloading: RefCell::default(),
             file: RefCell::new(None),
+            app_page: RefCell::default(),
             allow_origin: RefCell::default(),
             allow_navigation: RefCell::default(),
             evaluations,
@@ -3001,6 +3013,13 @@ impl WebHost {
         self.props = Some(p.clone());
     }
 
+    /// The app itself opens `url` (`load()`): the next navigations are
+    /// checked with its page.
+    fn opened(&self, url: &str) {
+        let schemes = self.props.as_ref().map_or(&[][..], |p| &p.url_schemes);
+        *self.handler.ivars().app_page.borrow_mut() = AppPage::opened(url, schemes);
+    }
+
     /// Loads what `p` shows.
     fn load(&self, p: &WebProps) {
         let Some(web) = &self.web else { return };
@@ -3010,6 +3029,10 @@ impl WebHost {
             // any other source.
             *self.handler.ivars().file.borrow_mut() = None;
             if p.source != WebSource::None {
+                // So is only the scheme of the page it opens; without a
+                // source the page, which `load()` may have opened, stays.
+                *self.handler.ivars().app_page.borrow_mut() =
+                    AppPage::shown(&p.source, &p.url_schemes);
                 self.handler.ivars().evaluations.navigated();
                 self.handler.ivars().loading.set(true);
             }

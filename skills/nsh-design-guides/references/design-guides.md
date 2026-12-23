@@ -1576,7 +1576,8 @@ apply to visible UI copy.
 
 Copy must survive expansion, CJK typography, right-to-left scripts, and different shortcut notation. Do not size a
 control from one English label. Keep text out of raster assets, avoid concatenating translated fragments, and let
-labels wrap or truncate only where the product defines a recovery path such as a tooltip.
+labels wrap or truncate only where the product defines a recovery path. With a pointer, a truncated `Text` shows its
+full text by itself; on phones, give the full text a place of its own.
 
 Respect platform differences that carry meaning: Command versus Control, native window decorations, system
 appearance, scrollbar behavior, menus, notification capabilities, and on phones the system header, back gesture, and

@@ -536,11 +536,11 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         _ => {
             // Outside the hosts' borrow: WebKit may call back at once.
             let web = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(Some(web))) => Some(web.web()),
+                Some(Host::Web(Some(web))) => Some(web.request_target()),
                 _ => None,
             };
-            if let Some(web) = web {
-                web::command(&web, command);
+            if let Some((web, shared)) = web {
+                web::command(&web, &shared, command);
             }
         }
         // Web view commands: the placeholder has no page.
