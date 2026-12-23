@@ -222,6 +222,15 @@ impl<M: TextEngine> Core<M> {
                 self.report_content_size(key, content.size.width.0);
             }
         }
+        if kind == Kind::Text {
+            // Its padding or border can change where its lines go in a frame
+            // that stays (a box of a fixed width), which `set_frame` leaves.
+            if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
+                && cx.content_box != content_box(&l)
+            {
+                self.queue_text(key);
+            }
+        }
         if kind == Kind::Scroll {
             let (horizontal, centers) = self.nodes[key as usize]
                 .scroll
