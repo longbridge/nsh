@@ -1281,7 +1281,15 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     }
 
-    let css = css(config);
+    let mut css = css(config);
+    if let Editor::Area { .. } = &editor {
+        // The label's lines as high as the typed ones.
+        css.push_str(&placeholder_line_height(
+            input.lines.borrow().placeholder_height(&config.style),
+        ));
+    } else if config.style.line_height.0 > 0.0 {
+        css.push_str(&placeholder_line_height(config.style.line_height.0));
+    }
     if *input.css.borrow() != css {
         input.provider.load_from_string(&css);
         *input.css.borrow_mut() = css;
@@ -1408,7 +1416,10 @@ fn place(view: &NshView, input: &InputState) {
             }
             let width = content.size.width.0.max(0.0) as i32;
             let height = label.measure(gtk::Orientation::Vertical, width).0 as f32;
-            let lift = placeholder_lift(text, label, &input.config.borrow(), width);
+            let config = input.config.borrow();
+            let line_height = input.lines.borrow().placeholder_height(&config.style);
+            let lift = placeholder_lift(text, label, &config, line_height, width);
+            drop(config);
             view.set_native(
                 label,
                 Bounds {
@@ -1462,10 +1473,19 @@ fn place(view: &NshView, input: &InputState) {
 /// until the baseline is the main font's, and pixels make up the height. A
 /// wrapped part of it without the fallback font shrinks too, and stands a
 /// little closer to its neighbours.
+///
+/// Without a `lineHeight` every line takes the main font's height with its
+/// line gap, as [`crate::text`] measures the input's box: a text view, like
+/// Pango, leaves the gap out. The line height factor then stretches the runs
+/// too, as pixels are whole and the gap is not ([`natural_line`],
+/// [`natural_box`]).
 #[derive(Default)]
 struct LineBoxes {
-    /// The text view and what the boxes were measured for.
+    /// The text view, its font and the configured height (0: none) the
+    /// boxes were measured for.
     measured: Option<(gtk::TextView, gtk::pango::FontDescription, i32)>,
+    /// The height of a line without a `lineHeight`.
+    natural: f32,
     /// The main font's ascent and height.
     main: (f32, f32),
     /// The tags of the paragraphs that do not have the main font's box.
@@ -1488,12 +1508,36 @@ impl LineBoxes {
             table.remove(&tag);
         }
         self.main = font_line(view, &measured.1, "Ag");
-        let main = paragraph_box(height, self.main, self.main);
+        let metrics = view.pango_context().metrics(Some(&measured.1), None);
+        let gap = metrics.height() - metrics.ascent() - metrics.descent();
+        self.natural = natural_line(self.main.1, gap.max(0) as f32 / gtk::pango::SCALE as f32);
+        let main = self.plain_box(height);
         view.set_pixels_above_lines(main.above);
         view.set_pixels_below_lines(main.below);
         view.set_pixels_inside_wrap(main.above + main.below);
         self.measured = Some(measured);
         self.apply(view, 0, view.buffer().line_count() - 1, "");
+    }
+
+    /// The box of the lines without a tag, `height` high (0: naturally). The
+    /// empty line at the end of a text is always one: it has no character to
+    /// tag.
+    fn plain_box(&self, height: i32) -> ParagraphBox {
+        let height = if height > 0 {
+            height
+        } else {
+            self.natural.round() as i32
+        };
+        paragraph_box(height, self.main, self.main)
+    }
+
+    /// The height of the placeholder's lines in `style`, the one measured.
+    fn placeholder_height(&self, style: &ResolvedTextStyle) -> f32 {
+        if style.line_height.0 > 0.0 {
+            style.line_height.0
+        } else {
+            self.natural
+        }
     }
 
     /// Notes an edit of the characters from `start` to `end`.
@@ -1513,7 +1557,7 @@ impl LineBoxes {
         };
         let buffer = view.buffer();
         let caret = buffer.iter_at_mark(&buffer.get_insert()).line();
-        let main = paragraph_box(height, self.main, self.main);
+        let plain = self.plain_box(height);
         for line in first..=last {
             let Some(start) = buffer.iter_at_line(line) else {
                 break;
@@ -1526,19 +1570,34 @@ impl LineBoxes {
             if line == caret {
                 text.push_str(preedit);
             }
-            let metrics = if text.is_ascii() {
-                self.main
+            let paragraph = if height > 0 {
+                let metrics = if text.is_ascii() {
+                    self.main
+                } else {
+                    font_line(view, &font, &text)
+                };
+                paragraph_box(height, self.main, metrics)
+            } else if text.is_ascii() {
+                natural_box(self.natural, self.main, &[self.main])
             } else {
-                font_line(view, &font, &text)
+                natural_box(self.natural, self.main, &font_runs(view, &font, &text))
             };
-            let paragraph = paragraph_box(height, self.main, metrics);
             let mut next = start;
             next.forward_line();
-            for (_, tag) in &self.tags {
-                buffer.remove_tag(tag, &start, &next);
+            // Setting what is set would lay the paragraph out again.
+            let tag = (paragraph != plain).then(|| self.tag(&buffer, paragraph));
+            for (_, other) in &self.tags {
+                if Some(other) != tag.as_ref() {
+                    buffer.remove_tag(other, &start, &next);
+                }
             }
-            if paragraph != main {
-                buffer.apply_tag(&self.tag(&buffer, paragraph), &start, &next);
+            if let Some(tag) = tag {
+                let mut tagged = start;
+                let whole = start.has_tag(&tag)
+                    && (!tagged.forward_to_tag_toggle(Some(&tag)) || tagged >= next);
+                if !whole {
+                    buffer.apply_tag(&tag, &start, &next);
+                }
             }
         }
     }
@@ -1571,6 +1630,36 @@ fn font_line(view: &gtk::TextView, font: &gtk::pango::FontDescription, text: &st
     (pixels(layout.baseline()), pixels(layout.size().1))
 }
 
+/// The ascent and height of each font in a line of `text` in `font`, with its
+/// fallback fonts.
+fn font_runs(
+    view: &gtk::TextView,
+    font: &gtk::pango::FontDescription,
+    text: &str,
+) -> Vec<(f32, f32)> {
+    let layout = view.create_pango_layout(Some(text));
+    layout.set_font_description(Some(font));
+    let pixels = |units: i32| units as f32 / gtk::pango::SCALE as f32;
+    let mut runs = Vec::new();
+    let mut iter = layout.iter();
+    loop {
+        if iter.run_readonly().is_some() {
+            let (_, logical) = iter.run_extents();
+            let run = (
+                pixels(iter.baseline() - logical.y()),
+                pixels(logical.height()),
+            );
+            if !runs.contains(&run) {
+                runs.push(run);
+            }
+        }
+        if !iter.next_run() {
+            break;
+        }
+    }
+    runs
+}
+
 /// What puts a paragraph's lines on the main font's baseline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ParagraphBox {
@@ -1581,20 +1670,90 @@ struct ParagraphBox {
     shrink: f32,
 }
 
+/// The height of a line without a `lineHeight` in a font `height` high that
+/// asks for `gap` between lines.
+///
+/// A text view rounds a paragraph's height. Where the gap would only make it
+/// round up past the line's own height, the line stays just below that:
+/// the lines of a text would else not fit the box measured for them. A
+/// hundredth of a pixel does not count: layout rounds that box too.
+fn natural_line(height: f32, gap: f32) -> f32 {
+    let line = height + gap;
+    let whole = height.round().max((line + 0.01).floor());
+    // Half a pixel rounds up; Pango rounds to 1/1024 of one.
+    line.min(whole + 0.49).max(height)
+}
+
+/// The box of a paragraph without a `lineHeight` whose lines have `runs`
+/// (ascent, height) among lines `height` high of the `main` font: they take
+/// that height and, to half a pixel, that font's baseline.
+///
+/// The factor scales each run around its center. It leaves whole pixels of the
+/// height to put above and below, as few as let the runs shrink onto the
+/// baseline, so wrapped lines add up to the exact height.
+fn natural_box(height: f32, main: (f32, f32), runs: &[(f32, f32)]) -> ParagraphBox {
+    // Text in the main font alone, or nothing drawn.
+    if runs.iter().all(|run| *run == main) {
+        return ParagraphBox {
+            above: 0,
+            below: 0,
+            shrink: height / main.1.max(1.0),
+        };
+    }
+    let baseline = main.0 + (height - main.1) / 2.0;
+    // The line's ascent and height with its runs scaled. It reaches from its
+    // baseline at least: a small factor lifts a run in a tall font off it.
+    let scaled = |factor: f32| {
+        let (ascent, descent) = runs.iter().fold((0f32, 0f32), |(a, d), run| {
+            let cut = (1.0 - factor) * run.1 / 2.0;
+            (a.max(run.0 - cut), d.max(run.1 - run.0 - cut))
+        });
+        (ascent, ascent + descent)
+    };
+    let mut best = (
+        f32::MAX,
+        ParagraphBox {
+            above: 0,
+            below: 0,
+            shrink: 1.0,
+        },
+    );
+    for pixels in 0..height as i32 {
+        let target = height - pixels as f32;
+        // The height grows with the factor.
+        let (mut low, mut shrink) = (0.0, 4.0);
+        for _ in 0..24 {
+            let middle = (low + shrink) / 2.0;
+            if scaled(middle).1 < target {
+                low = middle;
+            } else {
+                shrink = middle;
+            }
+        }
+        let space = baseline - scaled(shrink).0;
+        let above = (space.round() as i32).clamp(0, pixels);
+        let off = (space - above as f32).abs();
+        if off < best.0 {
+            let paragraph = ParagraphBox {
+                above,
+                below: pixels - above,
+                shrink,
+            };
+            best = (off, paragraph);
+        }
+        if off <= 0.5 {
+            break;
+        }
+    }
+    best.1
+}
+
 /// The box of a paragraph whose line has `metrics` (ascent, height) among
 /// lines `height` high of the `main` font: that font stands centered, with
 /// no pixels if it is taller. Pixels are whole,
 /// rounded as the text view rounds its lines (`pixel_size` rounds up); the
 /// shrinking is not, for the baselines to meet exactly.
 fn paragraph_box(height: i32, main: (f32, f32), metrics: (f32, f32)) -> ParagraphBox {
-    // Without a line height every line keeps the height of its fonts.
-    if height <= 0 {
-        return ParagraphBox {
-            above: 0,
-            below: 0,
-            shrink: 1.0,
-        };
-    }
     let baseline = ((height - main.1.round() as i32).max(0) / 2) as f32 + main.0;
     // A run shrinks around its center, half of it off its ascent.
     let excess = (metrics.0 - baseline).max(0.0);
@@ -1617,6 +1776,7 @@ fn placeholder_lift(
     text: &gtk::TextView,
     label: &gtk::Label,
     config: &InputConfig,
+    line_height: f32,
     width: i32,
 ) -> i32 {
     let font = crate::text::main_font_description(&config.style);
@@ -1628,13 +1788,11 @@ fn placeholder_lift(
     let layout = label.create_pango_layout(Some(&config.placeholder));
     layout.set_width(width.saturating_mul(gtk::pango::SCALE));
     layout.set_wrap(gtk::pango::WrapMode::WordChar);
-    if config.style.line_height.0 > 0.0 {
-        let attrs = gtk::pango::AttrList::new();
-        attrs.insert(gtk::pango::AttrInt::new_line_height_absolute(
-            (config.style.line_height.0 * gtk::pango::SCALE as f32) as i32,
-        ));
-        layout.set_attributes(Some(&attrs));
-    }
+    let attrs = gtk::pango::AttrList::new();
+    attrs.insert(gtk::pango::AttrInt::new_line_height_absolute(
+        (line_height * gtk::pango::SCALE as f32) as i32,
+    ));
+    layout.set_attributes(Some(&attrs));
     (typed + text.pixels_above_lines() as f32 - baseline(layout)).round() as i32
 }
 
@@ -1756,14 +1914,12 @@ fn css(config: &InputConfig) -> String {
          text > selection:backdrop, textview > text > selection:backdrop {{ \
          background-color: {selection}; color: {color}; }}"
     );
-    if s.line_height.0 > 0.0 {
-        let _ = writeln!(
-            css,
-            "label.nsh-placeholder {{ line-height: {}px; }}",
-            s.line_height.0
-        );
-    }
     css
+}
+
+/// The rule that makes the placeholder's lines `height` pixels high.
+fn placeholder_line_height(height: f32) -> String {
+    format!("label.nsh-placeholder {{ line-height: {height}px; }}\n")
 }
 
 /// A `fontFamily` as a CSS family list, with the names [`crate::text`]
@@ -2202,10 +2358,7 @@ mod tests {
         let main = (14.0, 18.0);
         assert_eq!(paragraph_box(24, main, main), plain(3, 3));
         assert_eq!(paragraph_box(25, main, main), plain(3, 4));
-        assert_eq!(paragraph_box(0, main, main), plain(0, 0));
         assert_eq!(paragraph_box(12, main, main), plain(0, 0));
-        // No line height: nothing shrinks, whatever the font.
-        assert_eq!(paragraph_box(0, (16.0, 21.0), (20.0, 25.0)), plain(0, 0));
         // A fallback font's taller line, shrunk onto the main font's baseline
         // (17) and height: 25 high, its ascent 20, loses 3 on either side.
         let tall = paragraph_box(24, (16.0, 21.0), (20.0, 25.0));
@@ -2328,6 +2481,153 @@ mod tests {
                 lines.apply(&view, 0, 0, "");
                 assert!(buffer.start_iter().tags().is_empty());
                 window.destroy();
+            }
+        });
+    }
+
+    /// Lines without a `lineHeight` keep to the font's natural height with
+    /// its line gap, whole pixels of it for a paragraph.
+    #[test]
+    fn natural_boxes() {
+        // A gap that reaches the next whole pixel, or not; none.
+        assert_eq!(natural_line(22.5, 0.5), 23.0);
+        assert_eq!(natural_line(22.5, 0.495), 22.995);
+        assert_eq!(natural_line(18.0, 0.25), 18.25);
+        assert_eq!(natural_line(19.0, 0.75), 19.49);
+        assert_eq!(natural_line(15.75, 0.0), 15.75);
+        let main = (14.5, 18.0);
+        let plain = ParagraphBox {
+            above: 0,
+            below: 0,
+            shrink: 1.0,
+        };
+        assert_eq!(natural_box(18.0, main, &[main]), plain);
+        assert_eq!(natural_box(18.0, main, &[]), plain);
+        assert_eq!(natural_box(18.5, main, &[main]).shrink, 18.5 / 18.0);
+        // Taller fallback fonts, alone and beside the main font.
+        let cjk = (18.5, 23.0);
+        for (main, runs) in [
+            (main, &[cjk][..]),
+            (main, &[main, cjk]),
+            // One whose scaled runs end above the baseline.
+            ((13.25, 18.0), &[cjk]),
+        ] {
+            let tall = natural_box(18.5, main, runs);
+            let (ascent, descent) = runs.iter().fold((0f32, 0f32), |(a, d), run| {
+                let cut = (1.0 - tall.shrink) * run.1 / 2.0;
+                (a.max(run.0 - cut), d.max(run.1 - run.0 - cut))
+            });
+            let above = tall.above as f32;
+            assert!((above + ascent - main.0 - 0.25).abs() <= 0.5, "{tall:?}");
+            let height = above + ascent + descent + tall.below as f32;
+            assert!((height - 18.5).abs() < 0.01, "{tall:?}: {height}");
+        }
+    }
+
+    /// An area without a `lineHeight` lays its lines out as high as a text of
+    /// the same style, which its box is measured as: with the font's line gap,
+    /// and in fallback fonts too.
+    #[test]
+    fn natural_lines_are_as_high_as_a_texts() {
+        use nsh_core::TextEngine;
+        crate::gtk_test::run(|| {
+            let engine = crate::text::PangoTextEngine::new("sans-serif".into());
+            let window = gtk::Window::new();
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            window.set_child(Some(&column));
+            window.present();
+            let wrapped = "wrapped text ".repeat(12);
+            let ten = ["Line"; 10].join("\n");
+            let mut areas = Vec::new();
+            // At 20 px a line of Liberation Sans is 22.3 px high, 23 with its gap.
+            for family in ["Liberation Sans", "Liberation Mono"] {
+                for font_size in [16.0, 20.0] {
+                    let style = ResolvedTextStyle {
+                        font_size: Points(font_size),
+                        font_family: Some(nsh_core::FontFamily::new(family)),
+                        ..Default::default()
+                    };
+                    let provider = gtk::CssProvider::new();
+                    provider.load_from_string(&css(&InputConfig {
+                        style,
+                        ..Default::default()
+                    }));
+                    for (text, lines) in [
+                        ("Grace", 1),
+                        ("", 1),
+                        ("a\n", 2),
+                        ("a\n\nb", 3),
+                        (&ten, 10),
+                        ("\u{4f60}\n\u{597d}", 2),
+                        ("a\u{4f60}\nb", 2),
+                        ("\u{1f600}\na\u{1f600}", 2),
+                        (&wrapped, 0),
+                    ] {
+                        let view = gtk::TextView::new();
+                        view.set_wrap_mode(gtk::WrapMode::WordChar);
+                        view.set_size_request(220, -1);
+                        view.set_halign(gtk::Align::Start);
+                        add_provider(&view, &provider);
+                        column.append(&view);
+                        let mut boxes = LineBoxes::default();
+                        boxes.configure(&view, &style);
+                        let buffer = view.buffer();
+                        buffer.set_text(text);
+                        boxes.apply(&view, 0, buffer.line_count() - 1, "");
+                        let mut measured = nsh_core::AttributedText::default();
+                        measured.push(text, style);
+                        if text.is_empty() || text.ends_with('\n') {
+                            measured.push("\u{200b}", style);
+                        }
+                        let width = Some(Points(220.0));
+                        let height = engine.measure(&engine.prepare(&measured), width).height.0;
+                        areas.push((family, font_size, text.to_owned(), lines, view, height));
+                    }
+                }
+            }
+            // The sum of the paragraphs' heights, once all are laid out.
+            let end = |view: &gtk::TextView| {
+                let buffer = view.buffer();
+                (0..buffer.line_count()).try_fold(0, |sum, line| {
+                    let (_, height) = view.line_yrange(&buffer.iter_at_line(line)?);
+                    (height > 0).then_some(sum + height)
+                })
+            };
+            assert!(crate::gtk_test::wait_until(|| {
+                areas
+                    .iter()
+                    .all(|(.., view, _)| view.width() == 220 && end(view).is_some())
+            }));
+            // A click at the caret of a character finds that character (past
+            // a line's end GTK finds none).
+            for (family, size, text, _, view, _) in &areas {
+                let mut at = view.buffer().start_iter();
+                while !at.is_end() {
+                    if !at.ends_line() {
+                        let caret = view.cursor_locations(Some(&at)).0;
+                        let middle = caret.y() + caret.height() / 2;
+                        let found = view.iter_at_location(caret.x(), middle);
+                        let found = found.map(|i| i.offset());
+                        assert_eq!(found, Some(at.offset()), "{family} at {size}: {text:?}");
+                    }
+                    at.forward_cursor_position();
+                }
+            }
+            let heights: Vec<_> = areas
+                .iter()
+                .map(|(family, size, text, lines, view, height)| {
+                    let name = format!("{family} at {size}: {text:?}");
+                    (name, *lines, end(view).expect("laid out"), *height)
+                })
+                .collect();
+            window.destroy();
+            for (name, lines, got, height) in heights {
+                // A text view's paragraphs are whole pixels high.
+                let slack = 0.51 * lines.max(1) as f32;
+                assert!(
+                    (got as f32 - height).abs() <= slack,
+                    "{name}: {got}, and {height} as a text"
+                );
             }
         });
     }
