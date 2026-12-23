@@ -78,17 +78,6 @@ class Hand:
         self.glide(x, y, seconds)
         self.page.mouse.up()
 
-    def cross(self, target):
-        """Drags a switch over to its other side."""
-        box = target.bounding_box()
-        inset = box["height"] / 2
-        y = (box["y"] + inset) / self.height
-        ends = [(box["x"] + inset) / self.width, (box["x"] + box["width"] - inset) / self.width]
-        if target.get_attribute("aria-checked") == "true":
-            ends.reverse()
-        self.move(ends[0], y)
-        self.drag(ends[1], y, 0.7)
-
     def press(self, test_id):
         self.page.get_by_test_id(test_id).click()
 
@@ -104,25 +93,10 @@ def tabs(hand):
         hand.wait(0.95)
 
 
-def switch(hand):
-    knob = hand.page.get_by_role("switch").first
-    hand.cross(knob)
-    hand.wait(0.9)
-    hand.cross(knob)
-    hand.wait(0.9)
-
-
 # What to do with each effect while it is recorded. A scene ends as it began,
 # so the loop has no seam.
 SCENES = {
     "liquid-glass-tabs": tabs,
-    "holographic-card": sway,
-    "gooey-switch": switch,
-}
-
-# Points of an effect's own controls under its stage, left out of the picture.
-CONTROLS = {
-    "holographic-card": 188,
 }
 
 
@@ -178,8 +152,7 @@ def picture_stage(browser, origin, effect, out, budget):
 
 
 def record(browser, origin, effect, out, budget):
-    visible = POINTS * effect["ratio"]
-    height = round(visible + CONTROLS.get(effect["id"], 0))
+    height = round(POINTS * effect["ratio"])
     page, errors = open_demo(browser, origin, effect, height)
     hand = Hand(page, POINTS, height)
     frames = []
@@ -214,7 +187,7 @@ def record(browser, origin, effect, out, budget):
         video = out / f"{effect['id']}.mp4"
         crf = within(budget, video, range(27, 37), lambda crf: subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-i", folder / "frames.txt",
-             "-vf", f"fps={FPS},crop=iw:ih*{visible / height:.5f}:0:0,scale={size}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p", "-an",
+             "-vf", f"fps={FPS},scale={size}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p", "-an",
              "-c:v", "libx264", "-preset", "veryslow", "-crf", str(crf),
              # Named as sRGB: a loop without it plays lighter than its still.
              "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1",

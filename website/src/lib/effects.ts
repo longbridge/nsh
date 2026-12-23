@@ -5,8 +5,10 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 
-export const CATEGORIES = ['Controls', 'Transitions', 'Cards', 'Text'] as const;
+export const CATEGORIES = ['Input', 'Menus & search', 'Lists & sheets', 'Data', 'Cards'] as const;
 export type Category = (typeof CATEGORIES)[number];
+/** The wall's filter for `use: 'showpiece'`, beside the categories. */
+export const SHOWPIECES = 'Showpieces';
 
 export const TECHNIQUES = ['Drag', 'Spring', 'Shader', '3D', 'Text'] as const;
 export type Technique = (typeof TECHNIQUES)[number];
@@ -46,24 +48,10 @@ export const TILE_WIDTH = 320;
 
 export const EFFECTS: Effect[] = [
   {
-    id: 'card-pack',
-    name: 'Card pack',
-    demo: 'fx-card-pack',
-    category: 'Cards',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 560,
-    description: 'Tear the foil open along the top, then turn the cards one by one until the rare one.',
-    goodFor: 'Good for rewards, collectibles and first-run surprises.',
-    techniques: ['Drag', 'Spring', 'Shader', '3D'],
-    inspiredBy: { name: 'Card Pack by reacthive', url: 'https://21st.dev/@reacthive/components/card-pack' },
-    platforms: ['Web'],
-  },
-  {
     id: 'liquid-glass-tabs',
     name: 'Liquid glass tab bar',
     demo: 'fx-liquid-glass-tabs',
-    category: 'Controls',
+    category: 'Menus & search',
     use: 'product',
     stage: 'phone',
     height: 380,
@@ -77,95 +65,10 @@ export const EFFECTS: Effect[] = [
     platforms: ['Web'],
   },
   {
-    id: 'holographic-card',
-    name: 'Holographic card',
-    demo: 'fx-holographic-card',
-    category: 'Cards',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 440,
-    description: 'A card that tilts with the pointer while the color and shine of its foil follow the angle.',
-    goodFor: 'Good for wallets, memberships and rewards.',
-    techniques: ['Drag', 'Spring', 'Shader', '3D'],
-    inspiredBy: {
-      name: 'Holographic card with material presets',
-      url: 'https://kitesmotion.com/a/holographic-card-with-material-presets-657931',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'delete-to-dust',
-    name: 'Delete to dust',
-    demo: 'fx-delete-to-dust',
-    category: 'Transitions',
-    use: 'showpiece',
-    stage: 'phone',
-    height: 380,
-    description: 'A deleted photo breaks into grains that drift away, or burns from its edge, and comes back on undo.',
-    goodFor: 'Good for deleting photos, messages and notes.',
-    techniques: ['Shader'],
-    inspiredBy: {
-      name: 'Delete a photo and it disintegrates into dust',
-      url: 'https://kitesmotion.com/a/delete-a-photo-and-it-disintegrates-into-dust-201649',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'genie-minimize',
-    name: 'Genie minimize',
-    demo: 'fx-genie-minimize',
-    category: 'Transitions',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 340,
-    description: 'Windows you can drag pour into their dock icons along a curved funnel, and back out on a click.',
-    goodFor: 'Good for windows, players and panels that step aside.',
-    techniques: ['Drag', 'Spring', 'Shader'],
-    inspiredBy: {
-      name: 'macOS genie minimise effect for the web',
-      url: 'https://kitesmotion.com/a/macos-genie-minimise-effect-for-the-web-775318',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'gooey-switch',
-    name: 'Gooey switch',
-    demo: 'fx-gooey-switch',
-    category: 'Controls',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 260,
-    description: 'A switch whose knob is a drop of liquid: it stretches, snaps across and pulls a tail behind it.',
-    goodFor: 'Good for one setting that deserves attention.',
-    techniques: ['Drag', 'Spring', 'Shader'],
-    inspiredBy: {
-      name: 'Gooey toggle that stretches its knob',
-      url: 'https://kitesmotion.com/a/gooey-toggle-that-stretches-its-knob-294186',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'ripple-transition',
-    name: 'Ripple transition',
-    demo: 'fx-ripple-transition',
-    category: 'Transitions',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 400,
-    description: 'A tap sends a ripple across the picture and the next one surfaces behind it; quick taps overlap.',
-    goodFor: 'Good for galleries, covers and onboarding.',
-    techniques: ['Shader'],
-    inspiredBy: {
-      name: 'Ripple transition between photos',
-      url: 'https://kitesmotion.com/a/ripple-transition-between-photos-089819',
-    },
-    platforms: ['Web'],
-  },
-  {
     id: 'mini-player',
     name: 'Mini player',
     demo: 'fx-mini-player',
-    category: 'Transitions',
+    category: 'Lists & sheets',
     use: 'product',
     stage: 'phone',
     height: 480,
@@ -182,7 +85,7 @@ export const EFFECTS: Effect[] = [
     id: 'rolling-numbers',
     name: 'Rolling numbers',
     demo: 'fx-rolling-numbers',
-    category: 'Text',
+    category: 'Data',
     use: 'product',
     stage: 'wide',
     height: 260,
@@ -197,8 +100,8 @@ export const EFFECTS: Effect[] = [
   },
 ];
 
-/** A category or technique in an address: `Page turn` → `page-turn`. */
-export const slugOf = (name: string) => name.toLowerCase().replace(/\s+/g, '-');
+/** A category or technique in an address: `Menus & search` → `menus-search`. */
+export const slugOf = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
 const ROOT = process.cwd();
 

@@ -152,8 +152,6 @@ test('the switch guard finds styled parts and a missing look', () => {
 test('the demos\' switches spread the shared look', () => {
   const report: string[] = [];
   for (const file of files('website/demos')) {
-    // The switch's own look is the effect it shows.
-    if (file === 'website/demos/fx-gooey-switch.tsx') continue;
     for (const tag of openingTags(readFileSync(join(root, file), 'utf8'), 'Switch')) {
       for (const what of switchViolations(tag)) report.push(`${file}: ${what}: ${tag.split('\n')[0]}`);
     }

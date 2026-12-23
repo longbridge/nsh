@@ -94,7 +94,7 @@ export function initWall(root: HTMLElement) {
   const apply = () => {
     const shown = tiles.filter(
       (tile) =>
-        (!category || tile.dataset.category === category) &&
+        (!category || tile.dataset.filters!.split(' ').includes(category)) &&
         (!technique || tile.dataset.techniques!.split(' ').includes(technique)),
     );
     const layout = wallStyles(shown.map((tile) => ratios[tiles.indexOf(tile)]));

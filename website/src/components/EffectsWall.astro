@@ -1,12 +1,12 @@
 ---
-// The Effects wall: one row of categories, then the tiles in columns
-// (`lib/masonry.ts`). The page is laid out when it is built; the script only
+// The Effects wall: one row of filters (all, the showpieces, each category
+// that has effects), then the tiles in columns (`lib/masonry.ts`). The page is laid out when it is built; the script only
 // filters. `?category=` and `?technique=` open it filtered.
 import EffectTile from './EffectTile.astro';
 import Button from './ui/Button.astro';
 import ToggleGroup from './ui/ToggleGroup.astro';
 import ToggleGroupItem from './ui/ToggleGroupItem.astro';
-import { CATEGORIES, TECHNIQUES, TILE_WIDTH, slugOf, type Effect } from '../lib/effects';
+import { CATEGORIES, SHOWPIECES, TECHNIQUES, TILE_WIDTH, slugOf, type Effect } from '../lib/effects';
 import { styleText, wallStyles } from '../lib/masonry';
 import type { Lang } from '../lib/site';
 
@@ -17,7 +17,10 @@ export interface Props {
 
 const { effects, lang = 'en' } = Astro.props;
 const layout = wallStyles(effects.map((effect) => effect.height / TILE_WIDTH));
-const categories = CATEGORIES.filter((category) => effects.some((effect) => effect.category === category));
+const filters = [
+  ...(effects.some((effect) => effect.use === 'showpiece') ? [SHOWPIECES] : []),
+  ...CATEGORIES.filter((category) => effects.some((effect) => effect.category === category)),
+];
 const techniques = JSON.stringify(Object.fromEntries(TECHNIQUES.map((name) => [slugOf(name), name])));
 ---
 
@@ -26,7 +29,7 @@ const techniques = JSON.stringify(Object.fromEntries(TECHNIQUES.map((name) => [s
   <div class="effects__bar">
     <ToggleGroup type="multiple" size="sm" spacing={1} aria-label="Category">
       <ToggleGroupItem type="multiple" on data-filter="">All</ToggleGroupItem>
-      {categories.map((category) => <ToggleGroupItem type="multiple" data-filter={slugOf(category)}>{category}</ToggleGroupItem>)}
+      {filters.map((name) => <ToggleGroupItem type="multiple" data-filter={slugOf(name)}>{name}</ToggleGroupItem>)}
     </ToggleGroup>
     <Button variant="secondary" size="sm" hidden data-technique data-names={techniques}>
       <span></span>
@@ -95,7 +98,9 @@ const techniques = JSON.stringify(Object.fromEntries(TECHNIQUES.map((name) => [s
     .effects { width: calc(100% - 2rem); padding-top: 0.75rem; }
     /* Touch targets of 44px. */
     .effects__bar [data-slot] { min-height: 2.75rem; }
-    .effects__bar [data-slot="toggle-group"] { flex-wrap: nowrap; }
+    /* More filters than fit scroll sideways, to the screen's edges. */
+    .effects__bar [data-slot="toggle-group"] { flex-wrap: nowrap; max-width: 100vw; margin-inline: -1rem; padding-inline: 1rem; overflow-x: auto; scrollbar-width: none; }
+    .effects__bar [data-slot="toggle-group-item"] { flex-shrink: 0; }
     .effects__bar [data-slot="toggle-group-item"] { padding-inline: 0.6rem; }
   }
 </style>

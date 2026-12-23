@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EFFECTS, MEDIA_BUDGET, TILE_WIDTH, builtEffects, mediaOverBudget, relatedEffects, slugOf } from '../src/lib/effects';
+import { CATEGORIES, EFFECTS, MEDIA_BUDGET, TILE_WIDTH, builtEffects, mediaOverBudget, relatedEffects, slugOf, type Effect } from '../src/lib/effects';
 import { COLUMNS, masonry, wallStyles } from '../src/lib/masonry';
 
 const website = join(import.meta.dir, '..');
@@ -18,9 +18,8 @@ test('every effect has its own address and a demo named after it', () => {
   }
 });
 
-test('the card pack comes first and is the tallest', () => {
-  expect(EFFECTS[0].id).toBe('card-pack');
-  expect(Math.max(...EFFECTS.slice(1).map((effect) => effect.height))).toBeLessThan(EFFECTS[0].height);
+test('filters have addresses of their own', () => {
+  expect(CATEGORIES.map(slugOf)).toEqual(['input', 'menus-search', 'lists-sheets', 'data', 'cards']);
 });
 
 test("a demo's own credit is the page's", () => {
@@ -36,8 +35,8 @@ test('an effect without its demo is left out', () => {
   try {
     expect(builtEffects(root)).toEqual([]);
     mkdirSync(join(root, 'demos'));
-    writeFileSync(join(root, 'demos/fx-gooey-switch.tsx'), '');
-    expect(builtEffects(root).map((effect) => effect.id)).toEqual(['gooey-switch']);
+    writeFileSync(join(root, 'demos/fx-mini-player.tsx'), '');
+    expect(builtEffects(root).map((effect) => effect.id)).toEqual(['mini-player']);
   } finally {
     rmSync(root, { recursive: true });
   }
@@ -62,12 +61,12 @@ test('no still or loop is over its budget', () => {
 });
 
 test('related effects start with the same category and never repeat the page', () => {
-  const pack = EFFECTS[0];
-  const related = relatedEffects(pack, EFFECTS);
-  expect(related).toHaveLength(3);
-  expect(related[0].id).toBe('holographic-card');
-  expect(related).not.toContain(pack);
-  expect(relatedEffects(pack, [pack])).toEqual([]);
+  const [first] = EFFECTS;
+  const like = (id: string, category: Effect['category']): Effect => ({ ...first, id, category });
+  const page = like('page', 'Data');
+  const all = [page, like('a', 'Cards'), like('b', 'Input'), like('c', 'Data'), like('d', 'Cards')];
+  expect(relatedEffects(page, all).map((effect) => effect.id)).toEqual(['c', 'a', 'b']);
+  expect(relatedEffects(page, [page])).toEqual([]);
 });
 
 test('each tile goes to the shortest column, in order', () => {
@@ -80,7 +79,7 @@ test('each tile goes to the shortest column, in order', () => {
 test('the wall has a layout for every number of columns, and none without tiles breaks it', () => {
   for (const n of COLUMNS) {
     const { tiles } = masonry(ratios, n);
-    expect(tiles.slice(0, n).map((tile) => tile.column)).toEqual(Array.from({ length: n }, (_, i) => i));
+    expect(tiles.slice(0, n).map((tile) => tile.column)).toEqual(Array.from({ length: Math.min(n, ratios.length) }, (_, i) => i));
   }
   const { wall, tiles } = wallStyles(ratios);
   expect(Object.keys(wall)).toEqual(COLUMNS.map((n) => `--height-${n}`));

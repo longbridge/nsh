@@ -2,7 +2,7 @@
 // An effect's tile on the wall and under "Related": a still, a short silent
 // loop over it while it is pointed at, focused or, on touch, nearest the
 // middle of the screen (`lib/effects-client.ts`), and the effect's name.
-import { effectMedia, slugOf, type Effect } from '../lib/effects';
+import { SHOWPIECES, effectMedia, slugOf, type Effect } from '../lib/effects';
 import { BASE, url, type Lang } from '../lib/site';
 
 export interface Props {
@@ -22,7 +22,7 @@ const { poster, loop } = effectMedia(effect.id);
   href={url(`${lang === 'zh-CN' ? 'zh-CN/' : ''}effects/${effect.id}`)}
   style={style}
   data-effect={effect.id}
-  data-category={slugOf(effect.category)}
+  data-filters={[effect.category, ...(effect.use === 'showpiece' ? [SHOWPIECES] : [])].map(slugOf).join(' ')}
   data-techniques={effect.techniques.map(slugOf).join(' ')}
   data-bare={poster ? undefined : ''}
 >
