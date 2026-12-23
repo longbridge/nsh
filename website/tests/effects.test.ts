@@ -35,7 +35,7 @@ test('every effect credits its source, on its page and in its demo', () => {
   }
   for (const { demo, credit } of builtEffects(website)) {
     const source = readFileSync(join(website, 'demos', `${demo}.tsx`), 'utf8');
-    if (credit.kind === 'own') expect(source).not.toMatch(/^\/\/ (Inspired by|Recreated from|Our own idea)/m);
+    if (credit.kind === 'own') expect(source).not.toMatch(/^\/\/ (Inspired by|Our own idea)/m);
     else expect(source).toMatch(new RegExp(`^// ${CREDITED[credit.kind]} `, 'm'));
     for (const { title, creator, url } of sourcesOf(credit)) expect(source).toContain(`${title} by ${creator}: ${url}`);
   }

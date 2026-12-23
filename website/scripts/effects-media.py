@@ -411,14 +411,29 @@ def peel(hand):
     hand.wait(1)
 
 
-def crate(hand):
-    hand.press("crate")
-    hand.away()
-    hand.wait(2)
+def seed_box(hand):
+    hand.move(0.45, 0.3)
+    hand.wait(0.3)
+    hand.hold(0.45, 0.3)
+    hand.glide(0.45, 0.334, 0.45)
     hand.tell()
-    hand.wait(0.4)
-    hand.page.keyboard.press("Escape")
-    hand.wait(1.8)
+    hand.glide(0.45, 0.5, 0.9)
+    hand.let_go()
+    hand.wait(0.9)
+    hand.tap(0.45, 0.4)
+    hand.wait(1.2)
+    hand.hold(0.7, 0.4)
+    hand.glide(0.25, 0.4, 0.5)
+    hand.let_go()
+    hand.wait(1.6)
+    hand.press("button=Put back")
+    hand.wait(0.7)
+    hand.press("radio=June")
+    hand.wait(0.2)
+    hand.hold(0.45, 0.5)
+    hand.glide(0.45, 0.3, 0.6)
+    hand.let_go()
+    hand.wait(1)
 
 
 def attendance(hand):
@@ -1002,7 +1017,7 @@ SCENES = {
     "plant-care": water,
     "protective-film": peel,
     "recipe-steps": cook,
-    "record-crate": crate,
+    "seed-box": seed_box,
     "reminder-sheet": attendance,
     "rolling-numbers": bag,
     "room-light": lamp,

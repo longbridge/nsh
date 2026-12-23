@@ -27,14 +27,13 @@ export interface Source {
 }
 
 /**
- * Whose work an effect goes back to: `recreated` when it is close to it,
- * `inspired` when only the idea is, `own` when it follows no one's. `also` are
- * further works, credited the same way.
+ * Whose work an effect goes back to: `inspired` when its idea comes from one,
+ * `own` when it follows no one's. `also` are further works, credited the same way.
  */
-export type Credit = ({ kind: 'inspired' | 'recreated'; also?: Source[] } & Source) | { kind: 'own' };
+export type Credit = ({ kind: 'inspired'; also?: Source[] } & Source) | { kind: 'own' };
 
 /** The credit's words, before its sources if it has any. */
-export const CREDITED = { inspired: 'Inspired by', recreated: 'Recreated from', own: 'Our own idea.' };
+export const CREDITED = { inspired: 'Inspired by', own: 'Our own idea.' };
 
 export const sourcesOf = (credit: Credit): Source[] => (credit.kind === 'own' ? [] : [credit, ...(credit.also ?? [])]);
 
@@ -582,17 +581,17 @@ export const EFFECTS: Effect[] = [
     platforms: ['Web'],
   },
   {
-    id: 'record-crate',
-    name: 'Record crate',
-    demo: 'fx-record-crate',
+    id: 'seed-box',
+    name: 'Seed box',
+    demo: 'fx-seed-box',
     use: 'showpiece',
     stage: 'phone',
-    height: 580,
-    description: 'Flip through the records in a crate and pull one out to look at it.',
-    goodFor: 'Good for collections of covers, prints and photos.',
+    height: 640,
+    description: 'Flick through the seed packets in a tin, take one out and turn it over for its sowing calendar.',
+    goodFor: 'Good for collections that change with the season: recipes, plants, wines and cards.',
     techniques: ['Drag', 'Spring', 'Shader', '3D'],
     credit: {
-      kind: 'recreated',
+      kind: 'inspired',
       title: 'Record crate you flip through',
       creator: 'Mehdi · Motionary (@mehdi_made)',
       url: 'https://kitesmotion.com/a/record-crate-you-flip-through-867777',
