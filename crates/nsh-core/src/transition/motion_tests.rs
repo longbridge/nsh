@@ -419,14 +419,14 @@ fn a_style_on_a_spring_keeps_its_speed() {
             "opacity",
             0.0,
             0.8,
-            |s, v| s.set("opacity", StyleValue::Number(v.into())).unwrap(),
+            |s, v| s.set("opacity", StyleValue::Number(v)).unwrap(),
             |s| s.opacity,
         ),
         (
             "borderRadius",
             4.0,
             60.0,
-            |s, v| s.set("borderRadius", StyleValue::Number(v.into())).unwrap(),
+            |s, v| s.set("borderRadius", StyleValue::Number(v)).unwrap(),
             |s| s.border_radius.0,
         ),
         (
