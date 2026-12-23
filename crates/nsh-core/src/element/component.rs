@@ -606,6 +606,10 @@ pub(crate) trait AnyInstance {
     /// so it sees that one's context, and goes with `keeper`, that
     /// component's view.
     fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
+    /// Made by JS, and its view went with the one it was placed in: its
+    /// next view is made where it is placed now ([`Self::adopt`]), with
+    /// the props it has.
+    fn renew(&mut self);
     /// It is the component of `host`, made where `parent` owns: it goes
     /// with `parent` and reads its context (or that of where it is placed,
     /// [`Self::adopt`]), then what `caller`, where its Rust element was
