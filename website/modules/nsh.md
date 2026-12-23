@@ -1798,6 +1798,8 @@ platform does not say (iOS, Android, Linux, a GPUI host, a terminal). NSH never 
 Show "Copied" only for `"written"`, and keep a way to copy by hand for `"failed"`. In Rust the answer is a
 `ClipboardWrite`; drop it when the result does not matter, the write happens either way.
 
+Android's clipboard takes a text of up to about 1 MB; a larger one leaves it as it was.
+
 ```tsx tabs
 import { signal, Text, View } from "nsh";
 import { Clipboard } from "nsh";
@@ -2716,6 +2718,9 @@ audio and following the silent switch), Windows with XAudio2 and Media Foundatio
 audio element (sound starts after the user's first gesture on the page). Check `Sound.available()` where the platform may have no sound; there `load`
 and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_player` of `nsh_core::prelude`; TSX
 imports `Sound` and `AudioPlayer` from `nsh`.
+
+On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
+`"paused"`, and `play()` goes on.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";

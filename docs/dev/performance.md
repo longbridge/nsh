@@ -1932,6 +1932,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   29 of 29 (10.1–11.9 ms in all) → 4–11 (1.9–5.4 ms); the rest run before the frame that shows them, while the UI
   thread gets to it. Frame times stay within the run-to-run spread on this GPU (~0.35 ms an upload); an upload costs
   more on slower GPUs and for larger bitmaps.
+- Android, decorations drawn without a background node (arm64 emulator, Android 16, packaged release; one page opened
+  and closed every 60 ms, every other opening with the change, medians of each opening against its neighbors, 49–82
+  a side; `FrameMetrics` of the first frame; `Decor.decorate`). `View.draw` records a background into a render node of
+  its own. Boxes, texts and images draw their decoration themselves: recording the frame takes 39% less on 200 empty
+  views (1.30 → 0.80 ms), 21% on 40 rows of texts, 17% on a `List`; syncing it to the RenderThread 46%, 36% and 35%
+  less. On 60 shadowed cards the recording stays within the spread (±7% between equal builds).
 - Android, contained images (arm64 emulator, Android 16, 1080 px wide, dev runtime, December 2026): six 2000 × 1333 JPEGs
   with `objectFit: "contain"` in full-width views hold 17.8 MB of textures decoded at their view's exact size, 61.0 MB at
   their power-of-two sample's (which halves only from twice the size needed). Process PSS 123 MB against 168 MB. The
@@ -1940,6 +1946,12 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
   The first frame still records the index again (it was `INVISIBLE`): 20–44 ms of UI-thread drawing.
+- Android, views made on an empty theme (arm64 emulator, Android 16, packaged release; one page opened and closed every
+  60 ms, every other opening with the change, medians of each opening against its neighbors, 60–82 a side;
+  `Mounter.unthemed`). The constructors of `View` and `ViewGroup` look all their attributes up in the context's theme
+  (`obtainStyledAttributes`, 12% of the UI thread while pages open). Boxes, texts and images are made with a context
+  whose theme is empty until they are made: `Mounter.apply` takes 26% less on 200 empty views (4.1 → 3.0 ms), 20% on 40 rows of texts, 14% on 60 cards
+  and 11% on a `List` (±7% between equal builds).
 - Android, push and back (Pixel 10 Pro, Android 17, 120 Hz, packaged release, the gallery's Text, Image, Scroll,
   List, Stocks and Canvas from the index and back with the back key, five rounds each, `gfxinfo framestats`): the
   screen a pop reveals keeping its display list (`StackBox.dispatchDraw`, `Decor.setVisible`) and the slides moving
@@ -2568,7 +2580,8 @@ stopped, one turn applied them all, and the buffers along the commit path kept t
 
 The loop now takes queued messages for a frame at most (`COALESCE_LONGEST`, `nsh_core::time::FRAME`) before it turns.
 A quiet moment still collects only with nothing queued, but once the longest wait since the last collection is over
-(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames come one after another) the engine collects whatever the
+(`IDLE_GC_LONGEST`, `IDLE_GC_LONGEST_ANIMATING` while frames, scrolls or drags come one after another:
+`Message::paces_frames`) the engine collects whatever the
 queue holds (`collection_overdue`). Messages that arrive together still share a turn; nothing changes unless taking
 them lasts longer than a frame, or the queue stays full past the longest wait.
 

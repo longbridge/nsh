@@ -1316,9 +1316,9 @@ impl Surface {
     /// The window's client area is `pixels` big at `scale` pixels per point.
     pub(crate) fn resized(self: &Rc<Self>, pixels: (u32, u32), scale: f32) {
         self.pixels.set(pixels);
-        // No area (a minimized window's client area is empty): nothing is
-        // drawn, and the app keeps its size, as in a minimized window of its
-        // own (`app_window::resized`) and on the other platforms. Laid out
+        // No area (an embedding app gave the view none; a minimized window
+        // does not come here, `window::sync_size`): nothing is drawn, and the
+        // app keeps its size, as on the other platforms. Laid out
         // at 0 x 0 it would see `windowSize` collapse and lay itself out
         // twice, there and back, for a size nobody sees.
         if pixels.0 == 0 || pixels.1 == 0 {
@@ -3473,8 +3473,8 @@ mod tests {
         assert_eq!(surface.root.state().style.cursor, Cursor::Pointer);
     }
 
-    /// A minimized window's client area is empty: the app keeps the size it
-    /// had, and nothing is drawn meanwhile.
+    /// With an empty client area the app keeps the size it had, and nothing
+    /// is drawn meanwhile.
     #[test]
     fn an_empty_client_area_keeps_the_apps_size() {
         let surface = Surface::new(Default::default());

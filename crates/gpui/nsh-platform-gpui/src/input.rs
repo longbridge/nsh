@@ -1895,7 +1895,7 @@ fn rects_in(
     // A `clipPath` bounds the view, its hit slop and what is in it.
     let limit = match s.style.clip_path() {
         Some(clip) => {
-            let b = clip.resolve(s.frame.size).0;
+            let b = clip.bounds(s.frame.size);
             let b = mapped(b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
             match b.and_then(|b| intersect(b, limit)) {
                 Some(l) => Some(l),
@@ -4180,7 +4180,7 @@ mod tests {
         // A `clipPath` inset by 10 cuts the view and what is in it.
         let cut = view(&fill, 24, ViewKind::View, rect(320.0, 20.0, 60.0, 60.0));
         cut.state_mut().style.effects = Some(std::sync::Arc::new(nsh_core::Effects {
-            clip_path: Some(nsh_core::ClipInset::new().inset(Points(10.0))),
+            clip_path: Some(nsh_core::ClipInset::new().inset(Points(10.0)).into()),
             ..Default::default()
         }));
         view(&cut, 26, ViewKind::View, rect(0.0, 40.0, 60.0, 60.0));
@@ -4190,7 +4190,7 @@ mod tests {
         {
             let mut w = wide.state_mut();
             w.style.effects = Some(std::sync::Arc::new(nsh_core::Effects {
-                clip_path: Some(nsh_core::ClipInset::new().inset(Points(-20.0))),
+                clip_path: Some(nsh_core::ClipInset::new().inset(Points(-20.0)).into()),
                 ..Default::default()
             }));
             w.overflow = Some(rect(0.0, 0.0, 80.0, 40.0));

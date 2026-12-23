@@ -253,6 +253,37 @@ final class Images {
          * 0).
          */
         final AtomicLong handle = new AtomicLong();
+        /** The connection it is on, while it has one. */
+        private HttpURLConnection connection;
+        private boolean cancelled;
+
+        /** On its thread, before it connects: false when it was cancelled. */
+        synchronized boolean connecting(HttpURLConnection c) {
+            if (!cancelled) connection = c;
+            return !cancelled;
+        }
+
+        /** On its thread: it is done with its connection. */
+        synchronized void disconnected() {
+            connection = null;
+        }
+
+        synchronized boolean cancelled() {
+            return cancelled;
+        }
+
+        /**
+         * Ends it. An interrupt does not wake a thread waiting for a server, which would keep one of {@link #READS}
+         * from the images that show now for as long as the server takes: closing its connection does.
+         */
+        synchronized void cancel() {
+            cancelled = true;
+            task.cancel(true);
+            HttpURLConnection c = connection;
+            connection = null;
+            // Off the UI thread: it closes a socket.
+            if (c != null) POOL.execute(c::disconnect);
+        }
     }
 
     Images(AssetReader assets) {
@@ -458,26 +489,25 @@ final class Images {
     /** Decodes `bytes` for `request` (off the UI thread), or reads their size for `info`. */
     private void serve(String uri, byte[] bytes, Inflight request, InfoCallback info) {
         if (info != null) {
-            if (maybeSvg(bytes)) {
-                // An SVG's size takes parsing it: measured on the image threads.
-                POOL.submit(() -> {
-                    int[] size = new int[4];
-                    boolean svg;
-                    try {
-                        svg = Native.svg(bytes, -1, 0, size, new float[2]) != null;
-                    } catch (Throwable e) {
-                        String error = String.valueOf(e);
-                        main.post(() -> info.done(0, 0, error));
+            // An SVG's size takes parsing it, a photo's reading its EXIF orientation: measured on the image threads.
+            POOL.submit(() -> {
+                int[] size = new int[4];
+                try {
+                    if (maybeSvg(bytes) && Native.svg(bytes, -1, 0, size, new float[2]) != null) {
+                        main.post(() -> info.done(size[2], size[3], null));
                         return;
                     }
-                    main.post(() -> {
-                        if (svg) info.done(size[2], size[3], null);
-                        else infoOfBitmap(uri, bytes, info);
-                    });
+                } catch (Throwable e) {
+                    String error = String.valueOf(e);
+                    main.post(() -> info.done(0, 0, error));
+                    return;
+                }
+                int[] pixels = bitmapSize(bytes);
+                main.post(() -> {
+                    if (pixels != null) info.done(pixels[0], pixels[1], null);
+                    else info.done(0, 0, "cannot read the size of " + uri);
                 });
-                return;
-            }
-            infoOfBitmap(uri, bytes, info);
+            });
             return;
         }
         if (request == null || inflight.get(request.key) != request) return;
@@ -511,13 +541,14 @@ final class Images {
         if (image != null && image.content instanceof Bitmap) ((Bitmap) image.content).prepareToDraw();
     }
 
-    /** Answers {@code info} with the pixel size in a bitmap's header. */
-    private static void infoOfBitmap(String uri, byte[] bytes, InfoCallback info) {
+    /** The pixel size in a bitmap's header, as the image is shown ({@link #decode}); null when it has none. */
+    private static int[] bitmapSize(byte[] bytes) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
-        if (bounds.outWidth > 0 && bounds.outHeight > 0) info.done(bounds.outWidth, bounds.outHeight, null);
-        else info.done(0, 0, "cannot read the size of " + uri);
+        int width = bounds.outWidth, height = bounds.outHeight;
+        if (width <= 0 || height <= 0) return null;
+        return Picker.turned(orientation(bytes, bounds)) ? new int[] {height, width} : new int[] {width, height};
     }
 
     /** Download progress for the views waiting for `download`'s decodes. */
@@ -753,7 +784,7 @@ final class Images {
         if (download == null) return;
         download.requests.remove(request);
         if (download.requests.isEmpty() && download.infos.isEmpty()) {
-            download.task.cancel(true);
+            download.cancel();
             downloads.remove(uri);
             // A task cancelled before it started never takes its handle.
             long handle = download.handle.getAndSet(0);
@@ -823,6 +854,7 @@ final class Images {
                 // not granted is never requested.
                 for (int hops = 0; ; hops++) {
                     c = (HttpURLConnection) new URL(url).openConnection();
+                    if (!download.connecting(c)) throw new java.io.InterruptedIOException("cancelled");
                     c.setInstanceFollowRedirects(false);
                     c.setConnectTimeout(30_000);
                     c.setReadTimeout(60_000);
@@ -833,6 +865,7 @@ final class Images {
                     try {
                         code = c.getResponseCode();
                     } catch (java.io.IOException e) {
+                        if (download.cancelled()) throw e;
                         // Offline: a stale copy may serve.
                         byte[] stale = disk != null ? disk.complete(handle, uri, 0, null, null, null) : null;
                         if (stale != null) return stale;
@@ -879,6 +912,7 @@ final class Images {
                 if (disk != null) disk.complete(handle, uri, status, cacheHeaders(c), bytes, hops);
                 return bytes;
             } finally {
+                download.disconnected();
                 if (c != null) c.disconnect();
             }
         }
@@ -944,23 +978,47 @@ final class Images {
     /** The least a contained image's decode is scaled down to save (bytes): icons keep their sampled size. */
     private static final int SCALE_SAVES = 256 << 10;
 
+    /** The EXIF orientation of a still image whose header is {@code bounds}: GIF and BMP files have none. */
+    private static int orientation(byte[] bytes, BitmapFactory.Options bounds) {
+        String type = bounds.outMimeType;
+        return "image/gif".equals(type) || "image/bmp".equals(type) ? 1 : Picker.orientation(bytes);
+    }
+
+    /**
+     * A still image, upright: BitmapFactory leaves a photo as the camera stored it, which is on its side for a phone
+     * held up.
+     */
     private static Image decode(byte[] bytes, int maxPx, int coverWidth, int coverHeight, int blurPx) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        int orientation = orientation(bytes, bounds);
+        boolean turned = Picker.turned(orientation);
+        // As it is shown; the bitmap below is as it is stored until it is turned.
+        int width = turned ? bounds.outHeight : bounds.outWidth, height = turned ? bounds.outWidth : bounds.outHeight;
         BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inSampleSize = sample(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
+        options.inSampleSize = sample(width, height, maxPx, coverWidth, coverHeight);
         Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
         if (bitmap == null) return null;
         // Scaled from its power-of-two sample to the size it needs, where that is worth a second bitmap for a moment.
-        int[] exact = CoverDecode.size(bounds.outWidth, bounds.outHeight, maxPx, coverWidth, coverHeight);
-        if (exact != null && exact[0] < bitmap.getWidth() && exact[1] < bitmap.getHeight()
-                && (coverWidth > 0 || bitmap.getByteCount() - 4L * exact[0] * exact[1] >= SCALE_SAVES)) {
-            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, exact[0], exact[1], true);
-            if (scaled != bitmap) bitmap.recycle();
-            bitmap = scaled;
+        int[] exact = CoverDecode.size(width, height, maxPx, coverWidth, coverHeight);
+        if (exact != null) {
+            int w = turned ? exact[1] : exact[0], h = turned ? exact[0] : exact[1];
+            if (w < bitmap.getWidth() && h < bitmap.getHeight()
+                    && (coverWidth > 0 || bitmap.getByteCount() - 4L * w * h >= SCALE_SAVES)) {
+                Bitmap scaled = Bitmap.createScaledBitmap(bitmap, w, h, true);
+                if (scaled != bitmap) bitmap.recycle();
+                bitmap = scaled;
+            }
+        }
+        android.graphics.Matrix upright = Picker.orientationMatrix(orientation);
+        if (!upright.isIdentity()) {
+            Bitmap shown = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), upright, false);
+            if (shown != bitmap) bitmap.recycle();
+            bitmap = shown;
         }
         if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
-        return new Image(bitmap, bounds.outWidth, bounds.outHeight);
+        return new Image(bitmap, width, height);
     }
 }

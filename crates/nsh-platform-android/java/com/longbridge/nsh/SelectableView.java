@@ -21,7 +21,7 @@ import android.view.ViewGroup;
  * the selection; the handles ({@link SelectionHandle}) move its ends, each
  * change with the text handles' tick; the floating toolbar copies,
  * selects all or shares; a touch elsewhere ends it. One selection per
- * surface: a text's own ({@link TextBox}) or an area's.
+ * surface. A `selectable` text outside an area is an area of one text.
  */
 final class SelectableView implements SelectionHandle.Owner {
     // `nativeGesture`'s kinds (`selectable_view.rs`).
@@ -47,6 +47,8 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native int[] nativeEnds(long handle, SelectableView area);
 
+    private static native int nativeStart(long handle, SelectableView area);
+
     private static native int[] nativeReadingOrder(int count, float[] runs);
 
     private static native int[] nativeKept(long handle);
@@ -62,6 +64,9 @@ final class SelectableView implements SelectionHandle.Owner {
     private int[] reportedEnds = new int[0];
     /** Whether the last report was emitted during an active selection drag. */
     private boolean reportedDragging;
+    /** The box last reported ({@link #selectedBox}), and where the area was in its window then. */
+    private android.graphics.RectF reportedBox;
+    private int reportedX, reportedY;
     /** The area's view is gone: clearing reports nothing. */
     private boolean removed;
     /** The native model while there is a selection, else 0. */
@@ -77,7 +82,7 @@ final class SelectableView implements SelectionHandle.Owner {
     private Integer handleColor;
     /** A dragged handle passed the other: each marks the other end until the finger lifts. */
     private boolean swapped;
-    private android.view.ActionMode mode;
+    android.view.ActionMode mode;
     /** The app's items of the menu (`selectionMenu`), after the system's. */
     MenuEntry[] menu = new MenuEntry[0];
 
@@ -124,9 +129,12 @@ final class SelectableView implements SelectionHandle.Owner {
         this.id = id;
     }
 
-    /** Before each frame while there is a selection: the handles and the toolbar follow the text. */
+    /** Before each frame while there is a selection: the handles, the toolbar and the reported box follow the text. */
     private void follow() {
         placeHandles();
+        if (handle != 0 && mounter.wants(id, Native.SELECTION_CHANGE) && moved(empty() ? null : selectedBox())) {
+            reportCurrent();
+        }
         if (mode == null) return;
         // Laid out again at another width (the phone turned): the toolbar is measured again too.
         if (view.getWidth() != toolbarWidth) {
@@ -144,31 +152,75 @@ final class SelectableView implements SelectionHandle.Owner {
     }
 
     /**
-     * Reports {@code text}, the selected text, and {@code ends}, its anchor's and focus's text nodes and offsets
-     * ({@code nativeEnds}, which the core places in list items), to {@code onSelectionChange} when they changed
-     * and JS listens.
+     * Reports the selected text, where it starts in the area's copy ({@code nativeStart}), the box around it and
+     * its anchor's and focus's text nodes and offsets ({@code nativeEnds}, which the core places in list items) to
+     * {@code onSelectionChange} when they changed and JS listens.
      */
     private void reportCurrent() {
         if (handle == 0 || !mounter.wants(id, Native.SELECTION_CHANGE)) return;
         String text = empty() ? "" : nativeText(handle, this);
         int[] ends = empty() ? null : nativeEnds(handle, this);
-        report(text != null ? text : "", ends != null ? ends : new int[0]);
+        report(text != null ? text : "", ends != null ? ends : new int[0], empty() ? null : selectedBox());
     }
 
-    private void report(String text, int[] ends) {
+    /** Whether {@code box} ({@link #selectedBox}) or the area in its window is elsewhere than last reported. */
+    private boolean moved(android.graphics.RectF box) {
+        if (!java.util.Objects.equals(box, reportedBox)) return true;
+        if (box == null) return false;
+        view.getLocationInWindow(at);
+        return at[0] != reportedX || at[1] != reportedY;
+    }
+
+    private void report(String text, int[] ends, android.graphics.RectF box) {
         boolean dragging = !text.isEmpty() && (extending || handleDragging());
-        if ((text.equals(reported) && java.util.Arrays.equals(ends, reportedEnds) && dragging == reportedDragging)
+        if ((text.equals(reported) && java.util.Arrays.equals(ends, reportedEnds) && dragging == reportedDragging
+                        && !moved(box))
                 || !mounter.wants(id, Native.SELECTION_CHANGE)) return;
         reported = text;
         reportedEnds = ends;
         reportedDragging = dragging;
-        if (ends.length < 4) {
-            mounter.eventMap(id, Native.SELECTION_CHANGE, new String[] {"text", "dragging"}, new Object[] {text, dragging});
-            return;
+        reportedBox = box;
+        if (box != null) {
+            view.getLocationInWindow(at);
+            reportedX = at[0];
+            reportedY = at[1];
         }
-        mounter.eventMap(id, Native.SELECTION_CHANGE,
-                new String[] {"text", "dragging", "anchorNode", "anchorNodeOffset", "focusNode", "focusNodeOffset"},
-                new Object[] {text, dragging, ends[0], ends[1], ends[2], ends[3]});
+        java.util.ArrayList<String> keys = new java.util.ArrayList<>();
+        java.util.ArrayList<Object> values = new java.util.ArrayList<>();
+        java.util.Collections.addAll(keys, "text", "start", "dragging");
+        java.util.Collections.addAll(values, text, handle == 0 ? 0 : nativeStart(handle, this), dragging);
+        if (box != null) {
+            float d = mounter.density;
+            java.util.Collections.addAll(keys, "boundsX", "boundsY", "boundsWidth", "boundsHeight");
+            java.util.Collections.addAll(values, box.left / d, box.top / d, box.width() / d, box.height() / d);
+        }
+        if (ends.length >= 4) {
+            java.util.Collections.addAll(keys, "anchorNode", "anchorNodeOffset", "focusNode", "focusNodeOffset");
+            java.util.Collections.addAll(values, ends[0], ends[1], ends[2], ends[3]);
+        }
+        mounter.eventMap(id, Native.SELECTION_CHANGE, keys.toArray(new String[0]), values.toArray());
+    }
+
+    /** The box around the highlighted parts of the texts in sight, in the area's coordinates (px); null for none. */
+    private android.graphics.RectF selectedBox() {
+        android.graphics.RectF all = null, part = new android.graphics.RectF();
+        int[] ranges = handle != 0 ? nativeRanges(handle, this) : null;
+        view.getLocationInWindow(at);
+        int ax = at[0], ay = at[1];
+        for (int i = 0; ranges != null && i + 2 < ranges.length; i += 3) {
+            if (ranges[i] < 0 || ranges[i] >= texts.size()) continue;
+            TextBox t = texts.get(ranges[i]);
+            Layout layout = t.geometry();
+            if (layout == null || !t.isShown()) continue;
+            int length = layout.getText().length();
+            layout.getSelectionPath(Math.min(ranges[i + 1], length), Math.min(ranges[i + 2], length), path);
+            path.computeBounds(part, true);
+            t.getLocationInWindow(at2);
+            part.offset(at2[0] - ax + t.contentX(), at2[1] - ay + t.contentY());
+            if (all == null) all = new android.graphics.RectF(part);
+            else all.union(part);
+        }
+        return all;
     }
 
     /** Whether the long press selected and the gesture goes on (presses are cancelled). */
@@ -251,13 +303,15 @@ final class SelectableView implements SelectionHandle.Owner {
         if (texts.isEmpty()) return false;
         if (handle == 0) handle = nativeCreate();
         nativeSetTexts(handle, this, contents(), keys(), continues(), frames(), chromeTexts(), chromeFrames());
-        if (mounter.selectedText != null) mounter.selectedText.clearSelection();
         if (mounter.selectedArea != null && mounter.selectedArea != this) mounter.selectedArea.clear();
         mounter.selectedArea = this;
         mounter.keepSelection();
         mounter.updateBack();
-        observer = view.getViewTreeObserver();
-        observer.addOnPreDrawListener(follow);
+        // A long press while there is a selection starts another one: it is followed already.
+        if (observer == null) {
+            observer = view.getViewTreeObserver();
+            observer.addOnPreDrawListener(follow);
+        }
         return true;
     }
 
@@ -292,8 +346,9 @@ final class SelectableView implements SelectionHandle.Owner {
             reported = "";
             reportedEnds = new int[0];
             reportedDragging = false;
+            reportedBox = null;
         } else {
-            report("", new int[0]);
+            report("", new int[0], null);
         }
     }
 
@@ -792,19 +847,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     return true;
                 }
                 if (itemId == android.R.id.shareText) {
-                    android.content.Context context = view.getContext();
-                    android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND)
-                            .setType("text/plain")
-                            .putExtra(android.content.Intent.EXTRA_TEXT, nativeText(handle, SelectableView.this));
-                    android.content.Intent chooser = android.content.Intent.createChooser(send, null);
-                    if (SystemUi.activity(context) == null) {
-                        chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                    }
-                    try {
-                        context.startActivity(chooser);
-                    } catch (android.content.ActivityNotFoundException ignored) {
-                        // Nothing can share text.
-                    }
+                    SystemUi.shareText(view.getContext(), nativeText(handle, SelectableView.this));
                     clear();
                     return true;
                 }
@@ -839,26 +882,7 @@ final class SelectableView implements SelectionHandle.Owner {
 
             @Override
             public void onGetContentRect(android.view.ActionMode m, View v, android.graphics.Rect out) {
-                // The highlighted parts, in the area's coordinates.
-                android.graphics.RectF all = null, part = new android.graphics.RectF();
-                view.getLocationInWindow(at);
-                int ax = at[0], ay = at[1];
-                if (handle != 0) {
-                    int[] ranges = nativeRanges(handle, SelectableView.this);
-                    for (int i = 0; ranges != null && i + 2 < ranges.length; i += 3) {
-                        if (ranges[i] < 0 || ranges[i] >= texts.size()) continue;
-                        TextBox t = texts.get(ranges[i]);
-                        Layout layout = t.geometry();
-                        if (layout == null || !t.isShown()) continue;
-                        int length = layout.getText().length();
-                        layout.getSelectionPath(Math.min(ranges[i + 1], length), Math.min(ranges[i + 2], length), path);
-                        path.computeBounds(part, true);
-                        t.getLocationInWindow(at2);
-                        part.offset(at2[0] - ax + t.contentX(), at2[1] - ay + t.contentY());
-                        if (all == null) all = new android.graphics.RectF(part);
-                        else all.union(part);
-                    }
-                }
+                android.graphics.RectF all = selectedBox();
                 if (all == null) out.set(0, 0, view.getWidth(), view.getHeight());
                 else out.set(Math.round(all.left), Math.round(all.top), Math.round(all.right), Math.round(all.bottom));
             }
