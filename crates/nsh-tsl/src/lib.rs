@@ -26,6 +26,7 @@ const RT: &str = include_str!("../runtime/rt.ts");
 const NSH: &str = include_str!("../runtime/nsh.ts");
 const DESKTOP: &str = include_str!("../runtime/desktop.ts");
 const COMPONENTS: &str = include_str!("../runtime/components.ts");
+const TYPES: &str = include_str!("../runtime/types.ts");
 
 /// The function the runtime gives events to: `(id, handler name, payload
 /// as JSON)`.
@@ -103,6 +104,7 @@ impl App {
         vm.register_module(native_module(&shared))
             .map_err(|e| Error(e.to_string()))?;
         for (name, source) in [
+            ("nsh:types", TYPES),
             ("nsh-reactive", REACTIVE),
             ("nsh:rt", RT),
             ("nsh", NSH),

@@ -14,38 +14,19 @@ import {
   write,
 } from "nsh-reactive";
 import { insert, rootNode } from "nsh:rt";
+import type {
+  ImageProps,
+  JSX,
+  OverlayProps,
+  ScrollProps,
+  TextProps,
+  ViewProps,
+} from "nsh:types";
+
+// The types of elements, props and events (nsh's declarations).
+export * from "nsh:types";
 
 export type Accessor<T> = () => T;
-
-// ----- event payloads (as `nsh`'s declarations have them) -----
-
-export interface Point {
-  x: number;
-  y: number;
-}
-
-export interface Modifiers {
-  control: boolean;
-  alt: boolean;
-  shift: boolean;
-  platform: boolean;
-  altGraph: boolean;
-}
-
-export interface KeyEvent {
-  key: string;
-  code: string;
-  modifiers: Modifiers;
-  repeat: boolean;
-  defaultPrevented: boolean;
-}
-
-export interface PressEvent {
-  position: Point;
-  pagePosition: Point;
-  modifiers: Modifiers;
-  clickCount: number;
-}
 
 export interface Signal<T> {
   (): T;
@@ -135,20 +116,21 @@ export function mount(app: (props: any) => unknown, props?: unknown): () => void
   });
 }
 
-// The primitives: compiled in place by the JSX compiler (`nsh-jsx`).
-export function View(props: any): any {
+// The primitives: compiled in place by the JSX compiler (`nsh-jsx`); their
+// signatures type the elements' props.
+export function View(props: ViewProps): JSX.Element {
   return undefined;
 }
-export function Text(props: any): any {
+export function Text(props: TextProps): JSX.Element {
   return undefined;
 }
-export function Scroll(props: any): any {
+export function Scroll(props: ScrollProps): JSX.Element {
   return undefined;
 }
-export function Image(props: any): any {
+export function Image(props: ImageProps): JSX.Element {
   return undefined;
 }
-export function Overlay(props: any): any {
+export function Overlay(props: OverlayProps): JSX.Element {
   return undefined;
 }
 export function List(props: any): any {

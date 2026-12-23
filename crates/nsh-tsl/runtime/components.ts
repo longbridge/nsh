@@ -95,8 +95,9 @@ export function rustComponent(name: string, props: any): any {
 }
 
 /** A host element a UI set exports (`nsh/base`'s `Input`). */
-export function hostComponent(tag: string, children: boolean): any {
-  return (props: any): any => {
+export function hostComponent<P>(tag: string, children: boolean): (props: P) => any {
+  return (p: P): any => {
+    const props: any = p;
     const node = element(tag);
     spread(node, props);
     if (children && props.children !== undefined) {

@@ -24,14 +24,77 @@ import {
   write,
   Owner,
 } from "nsh-reactive";
+import type { Bounds, InputRef, ListRef, Point, RevealOptions, ScrollRef } from "nsh:types";
 
-/** A host element (or text) the core knows by its id. */
-export class ViewNode {
+const warned: Set<string> = new Set<string>();
+
+function notYet(name: string): void {
+  if (warned.has(name)) return;
+  warned.add(name);
+  console.warn(`${name} is not supported on ts-lite yet`);
+}
+
+/** A host element (or text) the core knows by its id: what `ref` gets
+ * (`ViewRef` and the refs of the elements; their methods are not
+ * implemented yet). */
+export class ViewNode implements InputRef, ScrollRef, ListRef {
   id: number;
   tag: string;
   constructor(id: number, tag: string) {
     this.id = id;
     this.tag = tag;
+  }
+  focus(): void {
+    notYet("focus()");
+  }
+  blur(): void {
+    notYet("blur()");
+  }
+  clearSelection(): void {
+    notYet("clearSelection()");
+  }
+  selectAll(): void {
+    notYet("selectAll()");
+  }
+  measure(): Promise<{ bounds: Bounds; pagePosition: Point } | null> {
+    notYet("measure()");
+    return Promise.resolve(null);
+  }
+  reveal(options?: RevealOptions): void {
+    notYet("reveal()");
+  }
+  animateLayout(transition?: any): void {
+    notYet("animateLayout()");
+  }
+  setSelection(start: number, end?: number): void {
+    notYet("setSelection()");
+  }
+  insertText(text: string): void {
+    notYet("insertText()");
+  }
+  scrollTo(options: { x?: number; y?: number; animated?: boolean }): void {
+    notYet("scrollTo()");
+  }
+  zoomTo(options: { scale: number; x?: number; y?: number; animated?: boolean }): void {
+    notYet("zoomTo()");
+  }
+  scrollToEnd(options?: { animated?: boolean }): void {
+    notYet("scrollToEnd()");
+  }
+  scrollToOffset(options: { offset: number; animated?: boolean }): void {
+    notYet("scrollToOffset()");
+  }
+  scrollToIndex(options: {
+    index: number;
+    animated?: boolean;
+    viewPosition?: number;
+    viewOffset?: number;
+  }): void {
+    notYet("scrollToIndex()");
+  }
+  measureScrollPosition(): Promise<{ index: number; offset: number } | null> {
+    notYet("measureScrollPosition()");
+    return Promise.resolve(null);
   }
 }
 

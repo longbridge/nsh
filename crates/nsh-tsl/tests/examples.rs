@@ -102,3 +102,38 @@ fn base_components_render_and_answer() {
         "{ops:#?}"
     );
 }
+
+/// Which examples start (`cargo test -p nsh-tsl --test examples -- --ignored
+/// --nocapture`): each one's first errors.
+#[test]
+#[ignore = "a survey, not a check"]
+fn survey() {
+    let root = format!("{}/../../examples", env!("CARGO_MANIFEST_DIR"));
+    let mut entries: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("App.tsx"))
+        .filter(|p| p.exists())
+        .collect();
+    entries.sort();
+    let mut started = 0;
+    for path in &entries {
+        let path = path.to_string_lossy().replace('\\', "/");
+        let source = std::fs::read_to_string(&path).unwrap();
+        match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()]) {
+            Ok(_) => {
+                started += 1;
+                println!("ok    {path}");
+            }
+            Err(e) => {
+                let first: Vec<_> =
+                    e.0.lines()
+                        .filter(|l| l.starts_with("error"))
+                        .take(4)
+                        .collect();
+                println!("FAIL  {path}\n      {}", first.join("\n      "));
+            }
+        }
+    }
+    println!("{started}/{} examples start", entries.len());
+}

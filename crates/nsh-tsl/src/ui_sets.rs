@@ -118,6 +118,17 @@ pub(crate) fn modules(sets: &[Registry]) -> Vec<(String, String)> {
     out
 }
 
+/// `Input`, the input host element, with its props.
+const INPUT: &str = "\
+import type { CommonProps, InputHostProps, InputRef, InputStyle, IOSInputHostProps, IOSProps, StyleProp } from \"nsh:types\";
+export interface IOSInputProps extends IOSProps, IOSInputHostProps {}
+export interface InputProps extends CommonProps<InputStyle, InputRef>, InputHostProps {
+  style?: StyleProp<InputStyle>;
+  ios?: IOSInputProps;
+}
+export const Input = hostComponent<InputProps>(\"input\", true);
+";
+
 /// One set's module.
 fn module_source(set: &Registry) -> String {
     let components: HashMap<String, &'static str> = set
@@ -186,8 +197,11 @@ fn module_source(set: &Registry) -> String {
             continue;
         }
         match *name {
+            // As nsh-js declares it (`declarations.rs`).
             "Input" => {
-                let _ = writeln!(out, "export const Input = hostComponent(\"input\", true);");
+                out.push_str(INPUT);
+                types.insert("InputProps".to_owned());
+                types.insert("IOSInputProps".to_owned());
             }
             name => {
                 let _ = writeln!(out, "export const {name}: any = missingValue({name:?});");
