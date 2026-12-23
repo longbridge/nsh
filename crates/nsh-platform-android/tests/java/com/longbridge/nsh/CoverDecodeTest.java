@@ -41,7 +41,11 @@ public final class CoverDecodeTest {
         int[] exact = CoverDecode.size(780, 5064, 468, 468, 300);
         check("the tall image is scaled to exactly fill the view's width",
                 exact[0] == 468 && exact[1] == 3039);
-        check("an image not covering keeps its power-of-two size", CoverDecode.size(780, 5064, 468, 0, 0) == null);
+        exact = CoverDecode.size(2000, 1333, 1080, 0, 0);
+        check("an image not covering is scaled to exactly the view's longer side", exact[0] == 1080 && exact[1] == 720);
+        exact = CoverDecode.size(200, 100, 1080, 0, 0);
+        check("nor is it enlarged past the image", exact[0] == 200 && exact[1] == 100);
+        check("an image decoded at its own size has no other", CoverDecode.size(2000, 1333, 0, 0, 0) == null);
         exact = CoverDecode.size(200, 1300, 468, 468, 300);
         check("a covering decode is never enlarged past the image", exact[0] == 200 && exact[1] == 1300);
         exact = CoverDecode.size(10_000, 8_000, 4_000, 10, 4_000);

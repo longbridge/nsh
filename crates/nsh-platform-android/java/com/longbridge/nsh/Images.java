@@ -329,7 +329,7 @@ final class Images {
     static final int NATURAL = -2;
 
     static String key(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx) {
-        String size = coverWidth > 0 ? maxPx + "c" + coverWidth + "x" + coverHeight : String.valueOf(maxPx);
+        String size = coverWidth != 0 ? maxPx + "c" + coverWidth + "x" + coverHeight : String.valueOf(maxPx);
         return blurPx > 0 ? size + "@" + blurPx + "@" + uri : size + "@" + uri;
     }
 
@@ -633,7 +633,8 @@ final class Images {
         android.graphics.drawable.Drawable d = android.graphics.ImageDecoder.decodeDrawable(source, (decoder, info, src) -> {
             size[0] = info.getSize().getWidth();
             size[1] = info.getSize().getHeight();
-            int[] exact = CoverDecode.size(size[0], size[1], maxPx, coverWidth, coverHeight);
+            // Its frames keep their sampled size where it does not fill the view: scaling each one costs every frame.
+            int[] exact = coverWidth > 0 ? CoverDecode.size(size[0], size[1], maxPx, coverWidth, coverHeight) : null;
             if (exact != null) decoder.setTargetSize(exact[0], exact[1]);
             else decoder.setTargetSampleSize(sample(size[0], size[1], maxPx, coverWidth, coverHeight));
         });
@@ -974,6 +975,9 @@ final class Images {
         return Math.max(1, Math.max(metrics.widthPixels, metrics.heightPixels));
     }
 
+    /** The least a contained image's decode is scaled down to save (bytes): icons keep their sampled size. */
+    private static final int SCALE_SAVES = 256 << 10;
+
     /** The EXIF orientation of a still image whose header is {@code bounds}: GIF and BMP files have none. */
     private static int orientation(byte[] bytes, BitmapFactory.Options bounds) {
         String type = bounds.outMimeType;
@@ -997,11 +1001,12 @@ final class Images {
         options.inSampleSize = sample(width, height, maxPx, coverWidth, coverHeight);
         Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
         if (bitmap == null) return null;
-        // A covering decode, past the view's longer side, is scaled from its power-of-two sample to the size it needs.
+        // Scaled from its power-of-two sample to the size it needs, where that is worth a second bitmap for a moment.
         int[] exact = CoverDecode.size(width, height, maxPx, coverWidth, coverHeight);
         if (exact != null) {
             int w = turned ? exact[1] : exact[0], h = turned ? exact[0] : exact[1];
-            if (w < bitmap.getWidth() && h < bitmap.getHeight()) {
+            if (w < bitmap.getWidth() && h < bitmap.getHeight()
+                    && (coverWidth > 0 || bitmap.getByteCount() - 4L * w * h >= SCALE_SAVES)) {
                 Bitmap scaled = Bitmap.createScaledBitmap(bitmap, w, h, true);
                 if (scaled != bitmap) bitmap.recycle();
                 bitmap = scaled;

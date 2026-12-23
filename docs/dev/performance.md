@@ -1938,6 +1938,10 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   its own. Boxes, texts and images draw their decoration themselves: recording the frame takes 39% less on 200 empty
   views (1.30 → 0.80 ms), 21% on 40 rows of texts, 17% on a `List`; syncing it to the RenderThread 46%, 36% and 35%
   less. On 60 shadowed cards the recording stays within the spread (±7% between equal builds).
+- Android, contained images (arm64 emulator, Android 16, 1080 px wide, dev runtime, December 2026): six 2000 × 1333 JPEGs
+  with `objectFit: "contain"` in full-width views hold 17.8 MB of textures decoded at their view's exact size, 61.0 MB at
+  their power-of-two sample's (which halves only from twice the size needed). Process PSS 123 MB against 168 MB. The
+  scaling takes 3 to 12 ms (one 23 ms) after a decode of 10 to 48 ms, on the decode threads.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.

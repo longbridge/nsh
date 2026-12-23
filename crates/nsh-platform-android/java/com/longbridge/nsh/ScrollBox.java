@@ -1736,6 +1736,11 @@ final class ScrollBox extends FrameLayout implements Node {
         return scroller instanceof ZScroll ? ((ZScroll) scroller).scale : 1;
     }
 
+    /** Whether its content can be zoomed in. */
+    boolean zoomsIn() {
+        return zooms && maxZoom > 1;
+    }
+
     /** `zoomTo` (content point in dp). */
     void zoomTo(float scale, boolean hasCenter, float x, float y, boolean animated) {
         if (!(scroller instanceof ZScroll)) return;
