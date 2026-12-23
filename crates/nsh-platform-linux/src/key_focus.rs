@@ -438,18 +438,24 @@ pub(crate) fn give_back(from: &gtk::Widget, previous: Option<gtk::Widget>) {
     if let Some(previous) = previous
         && previous.root().as_ref() == Some(&root)
         && previous.is_sensitive()
+        // Not under a dialog shown meanwhile.
+        && std::iter::successors(Some(previous.clone()), gtk::Widget::parent)
+            .all(|widget| widget.can_focus())
     {
-        if let Some(text) = previous.downcast_ref::<gtk::Text>() {
-            // It would select all its text otherwise.
-            text.grab_focus_without_selecting();
-        } else if let Some(view) = previous.downcast_ref::<NshView>()
-            && !view.is_focusable()
-        {
-            // A stop takes the focus only while it has it ([`moved`]).
-            focus(view);
-        } else {
-            previous.grab_focus();
-        }
+        // The user may have scrolled it out of view.
+        crate::scroll::in_place(|| {
+            if let Some(text) = previous.downcast_ref::<gtk::Text>() {
+                // It would select all its text otherwise.
+                text.grab_focus_without_selecting();
+            } else if let Some(view) = previous.downcast_ref::<NshView>()
+                && !view.is_focusable()
+            {
+                // A stop takes the focus only while it has it ([`moved`]).
+                focus(view);
+            } else {
+                previous.grab_focus();
+            }
+        });
     }
     if inside() {
         root.set_focus(None::<&gtk::Widget>);

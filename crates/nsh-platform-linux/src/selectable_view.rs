@@ -395,6 +395,7 @@ pub(crate) fn focus_moved(surface: &Surface, window: &gtk::Window) {
         .map(|(&id, _)| id)
         .collect();
     for id in left {
+        end_drag(surface, id);
         clear(surface, id);
     }
 }
