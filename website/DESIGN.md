@@ -167,30 +167,30 @@ the marks and materials drawn by their source, `design/mark.js`.
   one green gradient and a flat bead; `design/nsh-mono.svg` is the shape in
   `currentColor`. These four are drafts.
 
-Three glass materials (`design/glass-materials.png`) come from the same tube
-and are kept for surfaces and illustrations, not for the logo:
+Two glass materials (`design/glass-materials.png`) come from the same tube
+and are kept for surfaces and illustrations, not for the logo. Each is even
+all the way through, tube and bead alike, with no dark or milky patches:
 
-- **Ice**: nearly white, a pale blue-green body, a thin tinted wall and a
-  white line of light.
-- **Clear green**: the ground shows through a dark body; the wall and the
-  inner line carry the green.
-- **Smoke**: neutral grey glass, green only where the light enters.
+- **Clear**: the body is transparent and shows only the ground behind it; the
+  wall and its lines of light carry the shape.
+- **White**: white throughout, with a barely tinted wall and a white line of
+  light.
 
 Variants (`design/mark-variants.png`) say something the logo does not, with
 the same glass, light and proportions. They never stand in for the logo:
 
-- **Progress**: the brand's green light inside a stretch of clear glass (ice
-  on light, smoke on dark).
-- **Alert**: the same light in a status colour; danger is a bright coral,
-  never a deep red, which looks like blood in a tube.
-- Both are light, not paint: the glass keeps its wall, lines and highlights
-  unbroken, and the light is strongest in the middle of the tube and thins
-  out slowly toward the wall and along the arch.
+- **Progress**: the brand's green light inside a stretch of clear glass. It is
+  light, not paint: the glass keeps its wall, lines and highlights unbroken,
+  and the light is strongest in the middle of the tube and thins out slowly
+  toward the wall and along the arch.
+- **No red.** The mark never carries an alert: red in the tube looks like
+  blood. Alerts use the status colours in their own components.
 - **Rainbow**: for many-coloured moments. The colours follow the rainbow's
   order along the arch and blend into each other; there are no blocks, seams
   or dividers.
-- **Mascot**: the bead becomes two white glass eyes with black glass pupils.
-  Both look the same way, never straight at the reader.
+- **Mascot**: the bead becomes two eyes, nearly all black glass pupil with a
+  thin white rim, a large highlight and a small second one. Little white
+  shows, or they stare. Both look the same way.
 - The bead reflects whatever the arch shows, so it picks up the light's
   colour too.
 

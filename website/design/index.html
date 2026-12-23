@@ -16,12 +16,11 @@
   for (const [name, options] of [
     ["The mark on light", { ground: "light" }],
     ["The mark on dark", { ground: "dark" }],
-    ["Ice glass", { ground: "dark", material: "ice" }],
-    ["Clear green glass", { ground: "dark", material: "clear" }],
-    ["Smoke glass", { ground: "dark", material: "smoke" }],
+    ["Clear glass on light", { ground: "light", material: "clear" }],
+    ["Clear glass on dark", { ground: "dark", material: "clear" }],
+    ["White glass", { ground: "dark", material: "white" }],
     ...["light", "dark"].flatMap((ground) => [
       ["Progress", { ground, material: "lit", at: 0.14, length: 0.2 }],
-      ["Alert", { ground, material: "lit", at: 0.7, length: 0.1, color: [1, 0.42, 0.36] }],
       ["Rainbow", { ground, material: "rainbow" }],
       ["Mascot", { ground, eyes: true }],
     ]),

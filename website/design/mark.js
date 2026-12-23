@@ -1,12 +1,12 @@
 // The source of the NSH mark: one WebGL fragment shader draws the glass arch and its bead in the
 // logo's 128-unit space, lit from the upper left. The rules it follows are in ../DESIGN.md, "The mark".
 //
-//   drawMark(canvas, { ground: "light" | "dark", material, eyes, look, at, length, color })
+//   drawMark(canvas, { ground: "light" | "dark", material, eyes, look, at, length })
 //
-// `material` is "mark" (the logo), one of the glass materials "ice", "clear" and "smoke" (dark ground only),
-// "lit" (clear glass with a stretch lit in `color`: `at` its centre along the arch, `length` its length, both
+// `material` is "mark" (the logo), one of the glass materials "clear" and "white" (white is for dark grounds),
+// "lit" (clear glass with a stretch lit in green: `at` its centre along the arch, `length` its length, both
 // 0 to 1) or "rainbow". `eyes` turns the bead into the mascot's eyes, which turn toward `look`.
-const FRAGMENT = `precision highp float;uniform vec2 res;uniform vec4 box;uniform float day,kind,eyes;uniform vec2 look,lit;uniform vec3 tint,color;
+const FRAGMENT = `precision highp float;uniform vec2 res;uniform vec4 box;uniform float day,kind,eyes;uniform vec2 look,lit;uniform vec3 tint;
 const float PI=3.14159265,L=190.814;
 // K points to the lamp. s runs along the arch, n is the direction across it
 const vec2 K=vec2(-.70711,-.70711);
@@ -42,6 +42,8 @@ vec3 glass(vec2 p,float d,vec2 n,vec3 T,float a){float x=clamp(d+10.,0.,9.995),R
  c=mix(c,vec3(1.),h1*.34);c=mix(c,mix(T,vec3(1.),.88),h2*.62);return mix(c,vec3(1.),h*.96);}
 // what one point of the bead's surface mirrors: the real arch, or nothing
 vec3 ball=vec3(64.,76.,11.);
+// lays a colour over a, which is premultiplied
+#define OVER(col,k) {float kk=clamp(k,0.,1.);a=a*(1.-kk)+vec4(col,1.)*kk;}
 vec4 mirror(vec2 v,vec3 T){vec3 W=vec3(1.,1.,.97),N=vec3(v,sqrt(max(1.-dot(v,v),.0005))),R=reflect(vec3(0.,0.,-1.),N);
  vec3 o=vec3(ball.xy,0.)+N*ball.z;float t=1.,hit=0.;for(int k=0;k<34;k++){float h=sd(o+R*t);if(h<.06){hit=1.;break;}t+=max(h*.95,.06);if(t>85.)break;}
  if(hit>.5){vec3 p=o+R*t,n=nrm(p);float f=1.-abs(dot(n,R)),up=dot((p.xy-vec2(64.,64.))/vec2(46.,48.),K);   // up: 1 at the shoulder under the lamp, -1 at the far foot
@@ -49,16 +51,15 @@ vec4 mirror(vec2 v,vec3 T){vec3 W=vec3(1.,1.,.97),N=vec3(v,sqrt(max(1.-dot(v,v),
   body=mix(body,mix(vec3(.80,1.,.50),W,.55),smoothstep(.40,.56,f)*smoothstep(.76,.62,f)*mix(.15,1.,g));body=mix(body,vec3(.10,.46,.10),smoothstep(.74,.92,f)*.9);
   float sp=pow(max(dot(reflect(R,n),normalize(vec3(K*1.15,.75))),0.),26.);body=mix(body,W,min(sp*1.5,1.)*g);
   float al_=mix(.10,1.,smoothstep(-.45,.42,up));
-  if(kind>3.5){float s;vec2 m;arch(p.xy,s,m);float y=dot(body,vec3(.3,.6,.1));if(kind>4.5)body=mix(bow(s),W,.45*y);else{float k=run(s);body=mix(vec3(.62,.70,.66)*y,mix(color,W,.45*y),k);al_=max(al_*.7,k*.9);}}return vec4(clamp(body,0.,1.)*al_,al_);}
+  if(kind>3.5){float s;vec2 m;arch(p.xy,s,m);float y=dot(body,vec3(.3,.6,.1));if(kind>4.5)body=mix(bow(s),W,.45*y);else{float k=run(s);body=mix(vec3(.62,.70,.66)*y,mix(tint,W,.45*y),k);al_=max(al_*.7,k*.9);}}return vec4(clamp(body,0.,1.)*al_,al_);}
  return vec4(0.);}
 // on a dark ground: white glass, or clear in the material studies. OA is how much of it covers the ground; the rest shows through
 float OA=1.;
 vec3 clearball(vec2 v,vec3 T,float e){float q=length(v),x=q*10.,ax=dot(v,K),sd_=ax/max(q,1e-3),ql=length(v-K*.62)/1.62;vec3 W=vec3(1.),I=vec3(.90,1.,.88);vec4 a=vec4(0.);
-#define OVER(col,k) {float kk=clamp(k,0.,1.);a=a*(1.-kk)+vec4(col,1.)*kk;}
- if(kind<.5||kind>3.5)OVER(mix(vec3(.97,1.,.97),vec3(.80,.92,.82),smoothstep(.5,-.9,ax)),mix(.70,.84,smoothstep(.45,-1.,ax)))
- else OVER(vec3(.66,.80,.70),.10+.46*smoothstep(.45,-1.,ax))  // a breath of haze, no more
- OVER(kind<.5||kind>3.5?vec3(.80,.91,.83):vec3(.62,.74,.68),.50*pow(smoothstep(6.,10.,x),2.)*mix(.12,1.,sd_*sd_))  // glass thickens toward its edge
- OVER(mix(I,kind>3.5&&kind<4.5?mix(color,vec3(1.),.45):vec3(.80,1.,.52),.55),.80*pow(smoothstep(.74,.985,ql),2.))  // light leaving lower right
+ if(kind<.5||kind>1.5)OVER(mix(vec3(.97,1.,.97),vec3(.80,.92,.82),smoothstep(.5,-.9,ax)),mix(.70,.84,smoothstep(.45,-1.,ax)))
+ else OVER(vec3(.80,.95,.82),.04)  // a breath of haze, no more
+ OVER(kind<.5||kind>1.5?vec3(.80,.91,.83):vec3(.62,.74,.68),.50*pow(smoothstep(6.,10.,x),2.)*mix(.12,1.,sd_*sd_))  // glass thickens toward its edge
+ OVER(mix(I,kind>3.5&&kind<4.5?mix(tint,vec3(1.),.45):vec3(.80,1.,.52),.55),.80*pow(smoothstep(.74,.985,ql),2.))  // light leaving lower right
  OVER(W,.90*smoothstep(.050,0.,abs(ql-.940))*smoothstep(.20,.95,-ax))
  {float sp_=mix(.12,.075,smoothstep(-.6,.7,ax)),ws=0.,j0=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5)*6.2832;vec4 m=vec4(0.);for(int k=0;k<44;k++){float fk=float(k)+.5,g=fk*2.39996+j0,rr=fk/44.,w=exp(-rr*2.2);m+=w*mirror(v+vec2(cos(g),sin(g))*sqrt(rr)*sp_,T);ws+=w;}m/=ws;a=a*(1.-m.a*.80)+m*.80;}
  float tt=smoothstep(.40,1.,sd_),hw=.50*tt*tt+.001,lum=smoothstep(.42,.95,sd_);OVER(W,smoothstep(e*9.+.05,-e*9.-.03,abs(x-8.95)-hw)*smoothstep(.40,.60,sd_)*mix(.45,1.,lum))
@@ -76,14 +77,16 @@ vec3 glass10(vec2 p,float d,vec2 n,vec3 T,float a){float x=clamp(d+10.,0.,9.995)
  float h1=smoothstep(.35,0.,abs(x-4.1)-(.05+.30*ta))*smoothstep(.62,.98,side);
  float tb=smoothstep(.45,1.,-side),h2=smoothstep(.30,0.,abs(x-5.35)-(.06+.34*tb))*smoothstep(.40,.95,-side);
  c=mix(c,vec3(1.),h1*.34);c=mix(c,mix(T,vec3(1.),.88),h2*.62);return mix(c,vec3(1.),h*.96);}
-// the materials: 1 green clear glass, 2 smoke with green light at the shoulder, 3 ice
-vec4 night(vec2 p,float d,vec2 n,vec3 T,float s){if(kind>2.5)return vec4(clamp(glass10(p,d,n,T,0.),0.,1.),1.);float x=clamp(d+10.,0.,10.);
- float sh=abs(s-L*.35),a=kind>1.5?exp(-pow(sh/46.,2.)):0.;
- vec3 g=glass10(p,d,n,T,a*.80);float hi=smoothstep(1.02,1.10,min(g.r,min(g.g,g.b))+.12);
- vec3 dim=g*(.10+.30*smoothstep(4.5,9.5,x)+.45*hi);
- if(kind<1.5){float lum=dot(dim,vec3(.3,.6,.1)),lit=smoothstep(-.9,.9,dot((p-vec2(64.))/vec2(44.,46.),K));
-  vec3 tn=mix(vec3(.50,1.12,.62),vec3(.66,1.30,.46),lit);dim=mix(dim*tn*mix(1.05,1.45,lit),vec3(lum)*1.15,smoothstep(.42,.80,lum));}
- dim*=mix(vec3(1.),vec3(.45,1.35,.50),smoothstep(0.,.55,a)*step(1.5,kind));vec3 c=mix(dim,g*.82,smoothstep(.15,1.,a)*.85);return vec4(clamp(c,0.,1.),mix(mix(.80,.94,a),1.,smoothstep(6.,7.4,x)));}
+// clear glass: nothing in the body but the ground behind it, evenly all the way round. Its shape is in the wall, the
+// soft bend just inside it and the lines of light. c tints the wall
+vec4 clear(vec2 p,float d,vec2 n,vec3 c){float x=clamp(d+10.,0.,10.),side=dot(n,K),up=smoothstep(-.95,.95,dot((p-vec2(64.))/vec2(44.,46.),K));vec3 W=vec3(1.),pale=mix(c,W,.55);vec4 a=vec4(0.);
+ OVER(c,.07)
+ OVER(c,.34*exp(-max(8.-x,0.)/1.3)*(1.-smoothstep(8.,8.3,x)))
+ OVER(mix(c*.80,mix(c,W,.18),up),smoothstep(7.8,8.3,x)*mix(.50,.64,up))
+ OVER(pale,smoothstep(.55,0.,abs(x-7.95))*mix(.30,.90,smoothstep(-.1,1.,-side)))
+ OVER(mix(c,W,.35),smoothstep(9.4,9.8,x)*.55)
+ float ta=smoothstep(.50,1.,side);OVER(W,smoothstep(.22,0.,abs(x-7.55)-(.05+.60*ta))*smoothstep(.40,.78,side)*.95)
+ return vec4(a.rgb/max(a.a,.001),a.a);}
 // the approved arch, solid, graded for a dark ground: deeper and richer, the lamp's side kept bright
 vec3 solid(vec2 p,vec3 g){float lit=smoothstep(-.95,.95,dot((p-vec2(64.))/vec2(44.,46.),K));
  float hi=smoothstep(.55,.92,min(g.r,min(g.g,g.b)));vec3 c=pow(g,vec3(2.1,1.45,1.7));
@@ -94,18 +97,18 @@ vec3 hued(vec2 p,vec3 g){float up=smoothstep(-.95,.95,dot((p-vec2(64.))/vec2(44.
 // clear glass with light inside one stretch of it. The glass itself never changes: the light is strongest in
 // the middle of the tube, thins out toward the wall and along the arch, and only touches the wall and its lines
 vec4 lantern(vec2 p,float d,vec2 n,float s){float x=clamp(d+10.,0.,10.),k=run(s),core=exp(-x*x/34.),wall=smoothstep(7.,8.4,x);
- if(day<.5){vec3 g=glass10(p,d,n,color,0.);float hi=smoothstep(1.02,1.10,min(g.r,min(g.g,g.b))+.12);vec3 dim=g*(.10+.30*smoothstep(4.5,9.5,x)+.45*hi);
-  vec3 glow=color*k*(.24+.70*core+.16*wall)+vec3(1.)*k*k*core*core*.34;return vec4(1.-(1.-clamp(dim,0.,1.))*(1.-clamp(glow,0.,1.)),mix(.82,1.,max(smoothstep(6.,7.4,x),k)));}
+ if(day<.5){vec4 g=clear(p,d,n,mix(vec3(.62,.70,.68),tint,k*.75));float kk=k*(.30+.62*core+.08*wall);vec3 glow=mix(tint,vec3(1.),k*core*core*.42);
+  float al=1.-(1.-g.a)*(1.-kk);return vec4((glow*kk*(1.-g.a*.55)+g.rgb*g.a*(1.-kk*.45))/max(al,.001),al);}
  // on light the lit part replaces the ice's blue instead of darkening it, or the two would turn grey
- vec3 g=clamp(glass(p,d,n,color,0.),0.,1.);float line=smoothstep(.93,.99,min(g.r,min(g.g,g.b)));
- vec3 glow=mix(mix(color,vec3(1.),.50),mix(color,vec3(1.),.22),core);glow=mix(glow,color*.97,wall*.75);
+ vec3 g=clamp(glass(p,d,n,tint,0.),0.,1.);float line=smoothstep(.93,.99,min(g.r,min(g.g,g.b)));
+ vec3 glow=mix(mix(tint,vec3(1.),.50),mix(tint,vec3(1.),.22),core);glow=mix(glow,tint*.97,wall*.75);
  return vec4(mix(g,glow,k*(1.-line*.9)*mix(.80,.94,max(core,wall))),1.);}
 // the black glass bead, reflections traced: every ray that leaves its surface is followed out to the real arch
 vec3 onyx(vec2 v,vec3 T,float e){float q2=min(dot(v,v),.9995),q=sqrt(q2),ax=dot(v,K);vec3 N=vec3(v,sqrt(1.-q2)),V=vec3(0.,0.,-1.),R=reflect(V,N),W=vec3(1.,1.,.97);
  // body: smoky glass; light from the upper left crosses it and leaves lower right
  float ql=length(v-K*.62)/1.62;vec3 b=mix(vec3(.012,.020,.015),T*vec3(.16,.42,.20),smoothstep(.25,-.95,ax)*.85);
  b+=T*vec3(.42,.72,.42)*pow(smoothstep(.70,.985,ql),2.)*.80;float th=smoothstep(.055,0.,abs(ql-.945))*smoothstep(.25,.95,-ax);b+=mix(T,W,.45)*th*.50;
- if(day<.5)return clearball(v,T,e);
+ if(day<.5||kind>.5&&kind<1.5)return clearball(v,T,e);
  // the arch, mirrored softly: many nearby directions averaged, wider toward the dark side
  {float sp_=mix(.105,.060,smoothstep(-.6,.7,ax));vec4 m=vec4(0.);float ws=0.,j0=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5)*6.2832;for(int k=0;k<44;k++){float fk=float(k)+.5,a=fk*2.39996+j0,rr=fk/44.,w=exp(-rr*2.2);m+=w*mirror(v+vec2(cos(a),sin(a))*sqrt(rr)*sp_*1.25,T);ws+=w;}m/=ws;float mk=mix(.80,.94,day);b=b*(1.-m.a*mk)+m.rgb*mk;}
  // the lamp itself, a long soft window close to the rim, brightest in its middle
@@ -116,32 +119,33 @@ void main(){vec3 sumc=vec3(0.);float suma=0.;vec2 pxl=box.zw/res;
  for(int S0=0;S0<4;S0++){vec2 jit=S0==0?vec2(-.125,-.375):S0==1?vec2(.375,-.125):S0==2?vec2(.125,.375):vec2(-.375,.125);
  vec2 p=box.xy+(vec2(gl_FragCoord.x,res.y-gl_FragCoord.y)+jit)*pxl;float px=pxl.x*.5;vec3 o=vec3(0.);float al=0.;float s;vec2 n;vec3 T=tint;
  // on light grounds: pale green light that went through the arch, and the bead's neutral shadow
- {float d=arch(p-vec2(1.2,7.2),s,n)-10.;float thr=1.;if(kind>4.5)T=bow(s);else if(kind>3.5){T=color;thr=run(s);}float sh=smoothstep(3.4,-7.5,d);sh*=sh;vec3 sc=kind>3.5?mix(T,vec3(1.),.45):mix(T,vec3(.66,.92,.56),.85);
+ {float d=arch(p-vec2(1.2,7.2),s,n)-10.;float thr=1.;if(kind>4.5)T=bow(s);else if(kind>3.5)thr=run(s);else if(kind>.5&&kind<1.5){float s1;vec2 n1;thr=.35*smoothstep(-1.,1.,arch(p,s1,n1)-10.);} // none shows through clear glass
+  float sh=smoothstep(3.4,-7.5,d);sh*=sh;vec3 sc=kind>3.5?mix(T,vec3(1.),.45):mix(T,vec3(.66,.92,.56),.85);
   float fold=smoothstep(1.9,0.,abs(d+3.6)),A=sh*.50*day*thr;vec3 cc=mix(sc,kind>3.5?mix(T,vec3(1.),.75):vec3(.90,1.,.72),fold*.75);o=cc*A;al=A;T=tint;
-  vec2 w=(p-vec2(65.1,81.2))/vec2(11.2,11.2);float b=length(w),bs=smoothstep(1.16,.55,b);bs*=bs*.26*day*(1.-eyes);o=o*(1.-bs)+vec3(.20,.23,.20)*bs;al+=bs*(1.-al);}
+  vec2 w=(p-vec2(65.1,81.2))/vec2(11.2,11.2);float b=length(w),bs=smoothstep(1.16,.55,b);bs*=bs*.26*day*(1.-eyes);if(kind>.5&&kind<1.5)bs*=.3;o=o*(1.-bs)+vec3(.20,.23,.20)*bs;al+=bs*(1.-al);}
  float d=arch(p,s,n)-10.,cov=smoothstep(px,-px,d);
  if(cov>0.){vec3 g=glass(p,min(d,-.02),n,T,1.);float lamp=max(abs(s-.36*L)-9.,0.);g+=(vec3(1.)-clamp(g,0.,1.))*exp(-lamp*lamp/190.)*vec3(.52,.50,.26);g*=mix(.95,1.,day);
   vec4 c=vec4(clamp(g,0.,1.),1.);
   if(kind>4.5){g=clamp(glass(p,min(d,-.02),n,bow(s),1.),0.,1.);c.rgb=day<.5?hued(p,g):g;}
   else if(kind>3.5)c=lantern(p,min(d,-.02),n,s);
-  else if(kind>.5)c=night(p,min(d,-.02),n,T,s);else if(day<.5)c=vec4(solid(p,c.rgb),1.);
+  else if(kind>1.5)c=vec4(clamp(glass10(p,min(d,-.02),n,T,0.),0.,1.),1.);else if(kind>.5)c=clear(p,min(d,-.02),n,mix(T,vec3(.30,.85,.20),.5));else if(day<.5)c=vec4(solid(p,c.rgb),1.);
   o=o*(1.-c.a*cov)+c.rgb*c.a*cov;al=al*(1.-c.a*cov)+c.a*cov;}
  // the bead; its coverage counts twice, which keeps the dark ground from greying the white one
  if(eyes<.5){vec2 v=(p-vec2(64.,76.))/11.;float cv=smoothstep(px/11.,-px/11.,length(v)-1.);
-  if(cv>0.){vec3 c=onyx(v,kind>3.5&&kind<4.5?mix(color,vec3(.75),.35):T,pxl.x/11.);float ca=(day<.5?OA:1.)*cv;ca=1.-(1.-ca)*(1.-ca);o=o*(1.-ca)+c*ca;al=al*(1.-ca)+ca;}}
+  if(cv>0.){vec3 c=onyx(v,kind>3.5&&kind<4.5?mix(tint,vec3(.75),.35):T,pxl.x/11.);float ca=(day<.5||kind>.5&&kind<1.5?OA:1.)*cv;if(kind<.5||kind>1.5)ca=1.-(1.-ca)*(1.-ca);o=o*(1.-ca)+c*ca;al=al*(1.-ca)+ca;}}
  // the mascot: two white beads, each holding a small black one that looks where \`look\` points
- else for(int i=0;i<2;i++){ball=i==0?vec3(52.4,80.,8.):vec3(73.6,74.,10.);vec2 v=(p-ball.xy)/ball.z;float e=pxl.x/ball.z,q=length(v);
+ else for(int i=0;i<2;i++){ball=i==0?vec3(53.4,78.5,8.6):vec3(74.2,75.5,9.8);vec2 v=(p-ball.xy)/ball.z;float e=pxl.x/ball.z,q=length(v);
   float sh=smoothstep(1.16,.55,length(v-vec2(.10,.47)));sh*=sh*.22*day;o=o*(1.-sh)+vec3(.20,.23,.20)*sh;al+=sh*(1.-al);
   float cv=smoothstep(e*.5,-e*.5,q-1.);if(cv<=0.)continue;vec3 c=clearball(v,T,e);c=mix(vec3(.90,.95,.91),c,1.-(1.-OA)*(1.-OA));
   c=mix(c,vec3(.45,.60,.48),day*smoothstep(.86,1.,q)*.55);
-  vec2 u=(v-look*.30)/.56;float m=smoothstep(e,-e,length(u)-1.);
+  vec2 u=(v-look*.16)/.83;float m=smoothstep(e,-e,length(u)-1.);
   if(m>0.){float ax=dot(u,K),ql=length(u-K*.62)/1.62;vec3 k=mix(vec3(.012,.020,.015),T*vec3(.16,.42,.20),smoothstep(.25,-.95,ax)*.85)+T*vec3(.42,.72,.42)*pow(smoothstep(.70,.985,ql),2.)*.8;
-   k=mix(k,vec3(.012,.035,.018),smoothstep(.93,.99,length(u))*.8);float w=length((u-K*.50)*vec2(1.,1.));k=mix(k,vec3(.97,1.,.96),smoothstep(.30,.16,w));c=mix(c,k,m);}
+   k=mix(k,vec3(.012,.035,.018),smoothstep(.93,.99,length(u))*.8);k=mix(k,vec3(.97,1.,.96),max(smoothstep(.31,.23,length(u-K*.50)),smoothstep(.13,.07,length(u+K*.42))*.75));c=mix(c,k,m);}
   o=o*(1.-cv)+c*cv;al=al*(1.-cv)+cv;}
  sumc+=clamp(o,0.,1.);suma+=clamp(al,0.,1.);}
  gl_FragColor=vec4(sumc/4.,suma/4.);}`;
 const VERTEX = "attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}";
-const KINDS = { mark: 0, clear: 1, smoke: 2, ice: 3, lit: 4, rainbow: 5 };
+const KINDS = { mark: 0, clear: 1, white: 2, lit: 4, rainbow: 5 };
 const GREEN = [.50,.865,.20];
 
 const stage = document.createElement("canvas");
@@ -166,7 +170,7 @@ const uniform = (name) => gl.getUniformLocation(program, name);
 
 // `box` is the part of the 128-unit space the canvas shows (x, y, width, height); the default centres the
 // arch in a 10:9 canvas.
-function drawMark(canvas, { ground = "light", material = "mark", box = [-16, -10, 160, 144], at = 0.5, length = 0.3, color = GREEN, eyes = false, look = [-0.3, 0.1] } = {}) {
+function drawMark(canvas, { ground = "light", material = "mark", box = [-16, -10, 160, 144], at = 0.5, length = 0.3, eyes = false, look = [-0.3, 0.1] } = {}) {
   const { width, height } = canvas;
   stage.width = Math.max(stage.width, width);
   stage.height = Math.max(stage.height, height);
@@ -176,7 +180,6 @@ function drawMark(canvas, { ground = "light", material = "mark", box = [-16, -10
   gl.uniform1f(uniform("day"), ground === "light" ? 1 : 0);
   gl.uniform1f(uniform("kind"), KINDS[material]);
   gl.uniform3f(uniform("tint"), ...GREEN);
-  gl.uniform3f(uniform("color"), ...color);
   gl.uniform2f(uniform("lit"), at, length / 2);
   gl.uniform1f(uniform("eyes"), eyes ? 1 : 0);
   gl.uniform2f(uniform("look"), ...look);
