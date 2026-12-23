@@ -491,17 +491,22 @@ impl<M: TextEngine> Core<M> {
             .as_ref()
             .and_then(|s| s.content)
             .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
-        let asked_instant = outer
+        let asked = outer
             .is_none()
             .then(|| {
                 self.nodes[key as usize]
                     .scroll
                     .as_ref()
                     .and_then(|s| s.asked)
-                    .and_then(|a| a.instant_target())
             })
             .flatten();
+        let asked_instant = asked.and_then(|a| a.instant_target());
         let list = self.nodes[key as usize].list.as_mut().expect("list");
+        // A list inside it asked it to scroll: its offset is already where
+        // that goes, which may be past the last end.
+        if asked.is_none() {
+            list.clamp_to_anchored_end();
+        }
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
         list.resized |= list.viewport > 0.0 && main != list.viewport;

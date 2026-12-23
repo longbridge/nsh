@@ -313,6 +313,7 @@ final class ScrollBox extends FrameLayout implements Node {
             content.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
             content.layout(0, 0, w, h);
             content.requestLayout();
+            if (height < oldHeight) oweShrinking();
         }
         if (width != oldWidth || height != oldHeight) {
             for (NshScrollListener l : hostListeners) l.onContentSizeChange(hostContentWidth(), hostContentHeight());
@@ -1505,6 +1506,24 @@ final class ScrollBox extends FrameLayout implements Node {
             stop();
             return false;
         }
+    }
+
+    /**
+     * The content got shorter while a layout animation still holds the view
+     * taller than its layout: the scroll view clamps to the end it has at
+     * that height, short of the one it will have. What lies between is owed
+     * and paid as the view shrinks.
+     */
+    private void oweShrinking() {
+        int shrinks = getHeight() - Mounter.laidOutHeight(this);
+        if (rescaling || shrinks <= 0) return;
+        int view = scroller.getHeight() - scroller.getPaddingTop() - scroller.getPaddingBottom();
+        int end = Math.max(0, content.contentHeight - view);
+        int laidOutEnd = Math.max(0, content.contentHeight - view + shrinks);
+        int y = scroller.getScrollY() + owedY;
+        if (y <= end) return;
+        scroller.scrollTo(scroller.getScrollX(), end);
+        owedY = Math.max(owedY, Math.min(y, laidOutEnd) - end);
     }
 
     /** Pays what clamping kept back, as far as the current size allows. */
