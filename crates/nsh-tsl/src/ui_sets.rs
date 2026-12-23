@@ -3,10 +3,9 @@
 //! rendering through `nsh:components` with its spec's name; its props are
 //! decoded by the spec's decoders ([`set_rust_prop`]).
 //!
-//! Temporary (`docs/nsh-integration.md`): the module's types are `any`
-//! (named after the set's declarations, which need nsh-core's
-//! `declarations` feature), and values that are not components (modules,
-//! classes, functions) throw when used.
+//! The set's other values (modules, classes, functions) are its
+//! declarations (nsh-core's `declarations` feature): `undefined`, or
+//! throwing when called (`docs/nsh-integration.md`).
 
 use std::{
     collections::HashMap,
@@ -106,21 +105,81 @@ impl Specs {
 }
 
 /// The TypeScript modules of `sets` and their submodules: (specifier,
-/// source).
-pub(crate) fn modules(sets: &[Registry]) -> Vec<(String, String)> {
+/// source). Each set is three: `{set}:impl`, its components (rendered by
+/// their specs) and native values; `{set}:decl.d.ts`, the rest of its
+/// declarations ([`crate::stubs`]); and `{set}`, both.
+///
+/// `known`: the modules a set's declarations may use names of, and the
+/// names each exports (`nsh:types`, `nsh`): the declarations import the
+/// ones they mention (as nsh-js's `.nsh/types` do).
+pub(crate) fn modules(
+    sets: &[Registry],
+    known: &[(&str, std::collections::HashSet<String>)],
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for set in sets.iter().flat_map(Registry::sets) {
         let Some(specifier) = set.specifier() else {
             continue;
         };
-        out.push((specifier.to_owned(), module_source(set)));
+        let decl_name = format!("{specifier}:decl.d.ts");
+        let impl_name = format!("{specifier}:impl");
+        let dts = with_imports(&nsh_core::element::declarations(set, &[]), known);
+        let implementation = implementation(set, &dts, &decl_name);
+        let implemented = crate::stubs::exported_names(&implementation);
+        let decl = crate::stubs::declarations(&dts, &impl_name, &implemented, IMPORTS);
+        out.push((impl_name, implementation));
+        out.push((decl_name, decl));
+        out.push((
+            specifier.to_owned(),
+            format!(
+                "export * from \"{specifier}:impl\";\nexport * from \"{specifier}:decl.d.ts\";\n"
+            ),
+        ));
     }
     out
 }
 
+/// `dts` with imports of the names it mentions of the `known` modules
+/// (and does not declare itself).
+fn with_imports(dts: &str, known: &[(&str, std::collections::HashSet<String>)]) -> String {
+    let declared = crate::stubs::exported_names(dts);
+    let mut words = std::collections::BTreeSet::new();
+    let mut word = String::new();
+    for c in dts.chars().chain([' ']) {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            word.push(c);
+        } else if !word.is_empty() {
+            words.insert(std::mem::take(&mut word));
+        }
+    }
+    let mut out = String::new();
+    let mut taken = std::collections::HashSet::new();
+    for (module, names) in known {
+        let names: Vec<&str> = words
+            .iter()
+            .filter(|w| names.contains(*w) && !declared.contains(*w) && taken.insert((*w).clone()))
+            .map(String::as_str)
+            .collect();
+        if !names.is_empty() {
+            let _ = writeln!(
+                out,
+                "import type {{ {} }} from {module:?};",
+                names.join(", ")
+            );
+        }
+    }
+    out + dts
+}
+
+/// The specifiers of nsh's declaration files, as ts-lite's modules.
+const IMPORTS: &[(&str, &str)] = &[
+    ("./types", "nsh:types"),
+    ("./index", "nsh"),
+    ("./desktop", "nsh/desktop"),
+];
+
 /// `Input`, the input host element, with its props.
 const INPUT: &str = "\
-import type { CommonProps, InputHostProps, InputRef, InputStyle, IOSInputHostProps, IOSProps, StyleProp } from \"nsh:types\";
 export interface IOSInputProps extends IOSProps, IOSInputHostProps {}
 export interface InputProps extends CommonProps<InputStyle, InputRef>, InputHostProps {
   style?: StyleProp<InputStyle>;
@@ -129,8 +188,9 @@ export interface InputProps extends CommonProps<InputStyle, InputRef>, InputHost
 export const Input = hostComponent<InputProps>(\"input\", true);
 ";
 
-/// One set's module.
-fn module_source(set: &Registry) -> String {
+/// A set's implementation module: its components, typed as declared
+/// (`dts`, whose types it imports from `decl`), rendered by their specs.
+fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
     let components: HashMap<String, &'static str> = set
         .specs()
         .iter()
@@ -138,22 +198,51 @@ fn module_source(set: &Registry) -> String {
         .collect();
     let mut out = String::from(
         "// Made by nsh-tsl from the set's registry.\n\
-         import { rustComponent, hostComponent, missingValue } from \"nsh:components\";\n",
+         import { rustComponent, hostComponent } from \"nsh:components\";\n",
     );
-    let mut values = std::collections::HashSet::new();
-    let mut types = std::collections::HashSet::new();
-    let text = nsh_core::element::declarations(set, &[]);
-    for line in text.lines() {
+    // What `INPUT` and the components need of `nsh:types`, and what the
+    // declarations import of it.
+    let mut core_types: std::collections::BTreeSet<String> = [
+        "CommonProps",
+        "InputHostProps",
+        "InputRef",
+        "InputStyle",
+        "IOSInputHostProps",
+        "IOSProps",
+        "JSX",
+        "StyleProp",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    // The declarations' imports and types, for the components' types.
+    let mut body = String::new();
+    let mut types = Vec::new();
+    let mut done = std::collections::HashSet::new();
+    for line in dts.lines() {
+        if line.starts_with("import ") {
+            let mut line = line.to_owned();
+            for (from, to) in IMPORTS {
+                line = line.replace(&format!("from \"{from}\""), &format!("from \"{to}\""));
+            }
+            if line.contains("\"nsh:types\"") {
+                let names = line.split_once('{').and_then(|(_, r)| r.split_once('}'));
+                for name in names.map(|(n, _)| n).unwrap_or("").split(',') {
+                    if !name.trim().is_empty() {
+                        core_types.insert(name.trim().to_owned());
+                    }
+                }
+            } else {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            continue;
+        }
         let Some(rest) = line.strip_prefix("export ") else {
             continue;
         };
         let rest = rest.strip_prefix("declare ").unwrap_or(rest);
         let (kind, rest) = rest.split_once(' ').unwrap_or((rest, ""));
-        let (kind, rest) = if kind == "abstract" {
-            ("class", rest.strip_prefix("class ").unwrap_or(rest))
-        } else {
-            (kind, rest)
-        };
         let name: String = rest
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
@@ -161,31 +250,43 @@ fn module_source(set: &Registry) -> String {
         if name.is_empty() {
             continue;
         }
-        let params = type_params(&rest[name.len()..]);
         match kind {
-            "interface" | "type" => {
-                if types.insert(name.clone()) {
-                    let _ = writeln!(out, "export type {name}{params} = any;");
+            "interface" | "type" | "class" | "enum" => types.push(name),
+            "const" => {
+                let Some(spec) = components.get(&name) else {
+                    continue;
+                };
+                // `export declare const Button: ((props: ButtonProps) => JSX.Element);`
+                let Some(ty) = rest[name.len()..]
+                    .strip_prefix(": ")
+                    .and_then(|t| t.strip_suffix(';'))
+                else {
+                    continue;
+                };
+                if done.insert(name.clone()) {
+                    let _ = writeln!(
+                        body,
+                        "export const {name}: {ty} = (props: any): JSX.Element => rustComponent({spec:?}, props);"
+                    );
                 }
             }
-            "const" | "function" | "class" | "enum" | "namespace" => {
-                if !values.insert(name.clone()) {
+            "function" => {
+                let Some(spec) = components.get(&name) else {
                     continue;
-                }
-                match components.get(&name) {
-                    Some(spec) => {
-                        let _ = writeln!(
-                            out,
-                            "export const {name} = (props: any): any => rustComponent({spec:?}, props);"
-                        );
-                    }
-                    None => {
-                        let _ = writeln!(out, "export const {name}: any = missingValue({name:?});");
-                    }
-                }
-                // A class is a type too.
-                if kind == "class" && types.insert(name.clone()) {
-                    let _ = writeln!(out, "export type {name}{params} = any;");
+                };
+                // `export declare function Dialog(props: DialogProps): JSX.Element;`
+                let Some(sig) = rest[name.len()..].strip_suffix(';') else {
+                    continue;
+                };
+                let param = sig
+                    .split_once('(')
+                    .map(|(_, p)| p.split([':', ')']).next().unwrap_or("").trim())
+                    .unwrap_or("");
+                if !param.is_empty() && done.insert(name.clone()) {
+                    let _ = writeln!(
+                        body,
+                        "export function {name}{sig} {{\n  return rustComponent({spec:?}, {param});\n}}"
+                    );
                 }
             }
             _ => {}
@@ -193,48 +294,21 @@ fn module_source(set: &Registry) -> String {
     }
     // Values `nsh-js` makes for the set: `Input` is a host element.
     for name in set.native_value_names() {
-        if !values.insert((*name).to_owned()) {
-            continue;
-        }
-        match *name {
-            // As nsh-js declares it (`declarations.rs`).
-            "Input" => {
-                out.push_str(INPUT);
-                types.insert("InputProps".to_owned());
-                types.insert("IOSInputProps".to_owned());
-            }
-            name => {
-                let _ = writeln!(out, "export const {name}: any = missingValue({name:?});");
-            }
-        }
-        let props = format!("{name}Props");
-        if types.insert(props.clone()) {
-            let _ = writeln!(out, "export type {props}<A0 = any> = any;");
+        if *name == "Input" && done.insert("Input".to_owned()) {
+            body.push_str(INPUT);
+            done.insert("InputProps".to_owned());
+            done.insert("IOSInputProps".to_owned());
         }
     }
-    out
-}
-
-/// `<A0 = any, ...>` for as many type parameters as `after` (what follows
-/// a declared name) opens with, or nothing.
-fn type_params(after: &str) -> String {
-    let Some(inner) = after.strip_prefix('<') else {
-        return String::new();
-    };
-    let (mut depth, mut count, mut prev) = (0usize, 1usize, ' ');
-    for c in inner.chars() {
-        let arrow = prev == '=';
-        prev = c;
-        match c {
-            // `=>` of a function type.
-            '>' if arrow => {}
-            '<' | '(' | '[' | '{' => depth += 1,
-            '>' if depth == 0 => break,
-            '>' | ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => count += 1,
-            _ => {}
-        }
+    let core_types: Vec<_> = core_types.into_iter().collect();
+    let _ = writeln!(
+        out,
+        "import type {{ {} }} from \"nsh:types\";",
+        core_types.join(", ")
+    );
+    let types: Vec<_> = types.into_iter().filter(|t| !done.contains(t)).collect();
+    if !types.is_empty() {
+        let _ = writeln!(out, "import type {{ {} }} from {decl:?};", types.join(", "));
     }
-    let params: Vec<_> = (0..count).map(|i| format!("A{i} = any")).collect();
-    format!("<{}>", params.join(", "))
+    out + &body
 }

@@ -15,6 +15,8 @@ log.workspace = true
 # `declarations`: the UI sets' modules are named after them (ui_sets.rs).
 nsh-core = { workspace = true, features = ["declarations"] }
 serde_json.workspace = true
+# Image sizes of asset imports (as the bundler reads them).
+imagesize.workspace = true
 # ts-lite and its JSX transform for nsh, from a local checkout for now
 # (docs/nsh-integration.md in the ts-lite repository).
 ts-lite = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/ts-lite" }

@@ -8,9 +8,18 @@ fn start(example: &str) -> nsh_tsl::App {
     let path =
         format!("{}/../../examples/{example}", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
     let source = std::fs::read_to_string(&path).unwrap();
-    match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()]) {
+    match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()], &desktop()) {
         Ok(app) => app,
         Err(e) => panic!("{e}"),
+    }
+}
+
+/// A desktop's environment (the examples' platform).
+fn desktop() -> nsh_core::platform::Environment {
+    nsh_core::platform::Environment {
+        os: nsh_core::platform::Os::Windows,
+        idiom: nsh_core::platform::Idiom::Desktop,
+        ..Default::default()
     }
 }
 
@@ -108,6 +117,16 @@ fn base_components_render_and_answer() {
 #[test]
 #[ignore = "a survey, not a check"]
 fn survey() {
+    // (Big apps need a deep stack in debug builds.)
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(survey_examples)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn survey_examples() {
     let root = format!("{}/../../examples", env!("CARGO_MANIFEST_DIR"));
     let mut entries: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
@@ -120,17 +139,20 @@ fn survey() {
     for path in &entries {
         let path = path.to_string_lossy().replace('\\', "/");
         let source = std::fs::read_to_string(&path).unwrap();
-        match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()]) {
+        match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()], &desktop()) {
             Ok(_) => {
                 started += 1;
                 println!("ok    {path}");
             }
             Err(e) => {
-                let first: Vec<_> =
+                let mut first: Vec<_> =
                     e.0.lines()
                         .filter(|l| l.starts_with("error"))
                         .take(4)
                         .collect();
+                if first.is_empty() {
+                    first = e.0.lines().take(3).collect();
+                }
                 println!("FAIL  {path}\n      {}", first.join("\n      "));
             }
         }

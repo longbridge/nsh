@@ -29,7 +29,7 @@ impl Script {
         _: Limits,
         ui_sets: &[nsh_core::element::Registry],
         _: nsh_core::element::Posts,
-        _: &Environment,
+        env: &Environment,
         _: &[nsh_core::desktop::Display],
         _: Arc<nsh_core::element::Tokens>,
         _: nsh_core::element::ThemeTokens,
@@ -45,7 +45,7 @@ impl Script {
             return None;
         };
         let start = std::time::Instant::now();
-        match nsh_tsl::App::start_with(path, source, ui_sets) {
+        match nsh_tsl::App::start_with(path, source, ui_sets, env) {
             Ok(app) => Some((
                 Script {
                     app: RefCell::new(app),
@@ -125,7 +125,9 @@ impl Script {
 
     pub(crate) fn run_frame(&self, _: Instant) {}
 
-    pub(crate) fn set_environment(&self, _: &Environment) {}
+    pub(crate) fn set_environment(&self, env: &Environment) {
+        self.app.borrow_mut().set_environment(env);
+    }
 
     pub(crate) fn set_displays(&self, _: &[nsh_core::desktop::Display]) {}
 

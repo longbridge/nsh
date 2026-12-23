@@ -14,9 +14,13 @@ import {
   write,
 } from "nsh-reactive";
 import { insert, rootNode } from "nsh:rt";
+import { colorScheme as colorSchemeName, platformJson, setEnvironmentListener } from "native:nsh";
+// The declarations' types (the module imports this one's values back).
+import type { PlatformInfo } from "nsh:decl.d.ts";
 import type {
   ImageProps,
   JSX,
+  OS,
   OverlayProps,
   ScrollProps,
   TextProps,
@@ -136,3 +140,51 @@ export function Overlay(props: OverlayProps): JSX.Element {
 export function List(props: any): any {
   return undefined;
 }
+
+// ----- the platform -----
+
+/** What the platform reports, as `platformJson()` gives it. */
+interface PlatformFacts {
+  name: string;
+  os: OS;
+  version: string;
+  idiom: "phone" | "pad" | "mac" | "tv" | "desktop" | "terminal";
+  desktop: boolean;
+  catalyst: boolean;
+}
+
+const facts: PlatformFacts = JSON.parse(platformJson());
+
+class Platform implements PlatformInfo {
+  readonly name: string = facts.name;
+  readonly os: OS = facts.os;
+  readonly version: string = facts.version;
+  readonly idiom: "phone" | "pad" | "mac" | "tv" | "desktop" | "terminal" = facts.idiom;
+  readonly desktop: boolean = facts.desktop;
+  readonly catalyst: boolean = facts.catalyst;
+
+  // `spec` read by name (its platforms are any names): dynamic.
+  select<T>(spec: any): T | undefined {
+    const keys: string[] = [this.name, this.os, this.desktop ? "desktop" : "mobile"];
+    if (this.os !== "web") keys.push("native");
+    keys.push("default");
+    for (const key of keys) {
+      const value: T | undefined = spec[key];
+      if (value !== undefined) return value;
+    }
+    return undefined;
+  }
+}
+
+export const platform: PlatformInfo = new Platform();
+
+/** Bumped when the platform reports a change (`colorScheme()`, ...). */
+const environment = signal<number>(0);
+setEnvironmentListener((): void => {
+  environment.update((n: number): number => n + 1);
+});
+
+export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" => {
+  environment();
+  return colorSchemeName() === "dark" ? "dark" : "light";
+};

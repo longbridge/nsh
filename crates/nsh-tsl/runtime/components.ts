@@ -30,14 +30,7 @@ function json(v: any): string {
   return s === undefined ? "" : s;
 }
 
-/** A value of a UI set that ts-lite does not provide yet. */
-export function missingValue(name: string): any {
-  return (...args: any[]): any => {
-    throw new Error(`${name} is not supported on ts-lite yet`);
-  };
-}
-
-export function rustComponent(name: string, props: any): any {
+export function rustComponent(name: string, props: any): ViewNode {
   const spec: any = specOf(name);
   const node = element("view");
   prop(node, "component", name);
