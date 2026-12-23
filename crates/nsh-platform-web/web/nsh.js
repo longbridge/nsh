@@ -413,6 +413,11 @@ const KEYFRAMES = `
 .nsh-v:focus { outline: none; }
 .nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .nsh-scroll { touch-action: pan-x pan-y; }
+/* The core places a scroll view's content and its offsets from the left in a right-to-left app too, but the browser
+   scrolls a right-to-left box from its right end back, out of reach of what is placed past its right edge, and lines a
+   sticky cell up with its track's right. So both are left to right, and what is in them has the app's direction. */
+.nsh-scroll, .nsh-track { direction: ltr; }
+.nsh-root[dir="rtl"] :is(.nsh-scroll, .nsh-track) > :not(.nsh-scroll, .nsh-track) { direction: rtl; }
 /* Embedded (createPlayer's embedded, by default in an iframe), swipes the
    app does not take scroll the embedding page. */
 .nsh-root.nsh-embedded { touch-action: pan-x pan-y; }
@@ -5606,12 +5611,6 @@ class Player {
 
   op_dir([, rtl]) {
     this.root.dir = rtl ? "rtl" : "ltr";
-    for (const el of this.views?.values() ?? []) {
-      if (!el._horizontal) continue;
-      for (const cell of el._tracks?.values() ?? []) {
-        if (cell._track?._pinned) this.placeTrack(cell);
-      }
-    }
   }
 
   // The app's appearance (`setColorScheme`): 0 the system's, 1 light, 2 dark.
@@ -7437,12 +7436,9 @@ class Player {
       const track = cell._track;
       const t = track.style;
       const content = list._content?.[horizontal ? 0 : 1] ?? 0;
-      const rtl = horizontal && (list.dir === "rtl" || this.root?.dir === "rtl");
-      const view = list._frame?.[2] ?? list.clientWidth ?? 0;
-      const minX = rtl ? Math.min(0, view - content) : -4096;
-      t.left = horizontal ? `${minX}px` : "0px";
+      t.left = horizontal ? "-4096px" : "0px";
       t.top = horizontal ? "0px" : "-4096px";
-      t.width = horizontal ? `${rtl ? view - minX + 4096 : content + 4096}px` : "0px";
+      t.width = horizontal ? `${content + 4096}px` : "0px";
       t.height = horizontal ? "0px" : `${content + 4096}px`;
       const s = cell.style;
       s.left = `${f[0]}px`;
@@ -7926,11 +7922,7 @@ class Player {
     const view = el._frame[2 + axis];
     const total = el._content[axis] * z;
     const [x, y] = el._offset ?? [0, 0];
-    // Right to left, the content runs left from the view's right edge and
-    // the view scrolls from 0 (its right end) to negative offsets
-    // (`placeTrack`).
-    const rtl = el.dir === "rtl" || this.root?.dir === "rtl";
-    const offset = h ? (rtl ? x + Math.max(0, total - view) : x) : y - pull;
+    const offset = h ? x : y - pull;
     const [[l0, s0], [l1, s1]] = fadingEdges(el._behavior.fade, view, total, offset);
     if (!(l0 > 0 && s0 > 0) && !(l1 > 0 && s1 > 0)) return unmask();
     // A mask shows only within its element's box (Chromium draws none on
@@ -7938,11 +7930,10 @@ class Player {
     // a point at its origin, takes in the content: a transparent border
     // reaches back past the origin, where its views' frames start, without
     // moving them. It ends at the content's end, adding nothing to the
-    // scrolled area (the spacer's); back from the origin it scrolls only
-    // right to left, where it stops at the content's start.
+    // scrolled area (the spacer's), as nothing back from the origin does.
     const [fw, fh] = [el._frame[2] / z, el._frame[3] / z];
     const [cw, ch] = el._content;
-    const [x0, x1] = rtl && (h || this.zooms(el)) ? [Math.min(0, fw - cw), 2 * fw] : [-fw, cw];
+    const [x0, x1] = [-fw, cw];
     const [y0, y1] = [-fh, ch];
     const box = `${x0} ${x1} ${y0} ${y1}`;
     if (el._fadeBox !== box) {
