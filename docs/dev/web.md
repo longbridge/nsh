@@ -683,7 +683,8 @@ mount item, looked up on the player by a name made once per kind (`OP_METHODS`),
 positioned at the core's frames; borders are an overlay element so they never move the content the core placed. The
 inset shadows of a view with a border are in its border's class, drawn by a box of their own under all the view holds
 (`placeInset`), as CSS draws them inside the border; a scroll view, whose content would scroll the box away, draws them
-on its element, partly under the border. A view of no size (`display: none` lays it out at none) is `nsh-empty`: it
+on its element, partly under the border. A shadow that transitions comes and goes in that box, which stays while the
+border does. A view of no size (`display: none` lays it out at none) is `nsh-empty`: it
 draws no border, outline or shadow of its own, as on the native backends, which draw inside a view's bounds (a CSS
 border-box is never smaller than its borders); its children still show. Native animation items stay in Rust
 (`src/animation.rs`); bound properties are applied after each batch and each `requestAnimationFrame` tick (or a frame a

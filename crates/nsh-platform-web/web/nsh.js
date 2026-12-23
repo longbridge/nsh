@@ -505,8 +505,9 @@ const KEYFRAMES = `
 img.nsh-fill { pointer-events: none; }
 .nsh-shader { pointer-events: none; border-radius: inherit; }
 /* A shader effect, a running shader transition, the root under a screen effect (op_sh): its children show through its
-   shader's canvas over them; at opacity 0 they keep their pointer events. */
-.nsh-fx > :not(.nsh-fx-out):not(.nsh-nav-shader) { opacity: 0 !important; }
+   shader's canvas over them; at opacity 0 they keep their pointer events. Its inset shadows are its own, as its
+   background: the canvas is over them, and has no shadows. */
+.nsh-fx > :not(.nsh-fx-out):not(.nsh-nav-shader):not(.nsh-inset) { opacity: 0 !important; }
 /* Its canvas is over its children only: never over what comes after it, such as a dialog. */
 .nsh-fx { isolation: isolate; }
 .nsh-fx-out { pointer-events: none; z-index: 2147483000; }
@@ -4304,6 +4305,7 @@ class Player {
     }
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";
+    const framed = !!el._border;
     if (border) {
       if (!el._border) el._border = document.createElement("div");
       el._border.className = `nsh-border ${this.styleClass(border)}`;
@@ -4324,7 +4326,7 @@ class Player {
       el._border.remove();
       el._border = null;
     }
-    this.placeInset(el, border && this.styleClass(border));
+    this.placeInset(el, border && this.styleClass(border), framed && el.isConnected);
     el._corners = corners.length ? corners : null;
     this.placeCorners(el);
     if (el._kind === "image") {
@@ -4335,17 +4337,30 @@ class Player {
 
   /** The inset shadows of `el`, whose border has class `border`: under
    * its children, a border drawn over them or not. A scroll view would
-   * scroll the box away, so its own element draws them, under the border. */
-  placeInset(el, border) {
-    const shadow = border && CLASSES.rules.get(border)?.style.boxShadow;
-    const scrolls = el._kind === "scroll";
-    const outer = CLASSES.rules.get(el._class)?.style.boxShadow;
-    swapClass(el, "_insetClass", shadow && scrolls ? cssClass(`box-shadow:${outer ? `${outer},` : ""}${shadow};`, 3) : null);
-    if (shadow && !scrolls) {
-      el._inset ??= document.createElement("div");
+   * scroll the box away, so its own element draws them, under the border.
+   * With a transition of the shadow, the box stays for it as the shadow
+   * goes, and one made for a border already shown (`framed`) starts it. */
+  placeInset(el, border, framed) {
+    const style = border ? CLASSES.rules.get(border)?.style : null;
+    const shadow = style?.boxShadow;
+    if (!shadow && !el._inset && !el._insetClass) return;
+    if (el._kind === "scroll") {
+      const outer = CLASSES.rules.get(el._class)?.style.boxShadow;
+      swapClass(el, "_insetClass", shadow ? cssClass(`box-shadow:${outer ? `${outer},` : ""}${shadow};`, 3) : null);
+      return;
+    }
+    const fades = !!style?.transitionProperty?.includes("box-shadow");
+    if (shadow || (el._inset && fades)) {
+      const made = !el._inset;
+      if (made) el._inset = document.createElement("div");
       el._inset.className = `nsh-inset ${border}`;
       el._inset._cornerClass = null;
       if (el._inset.parentNode !== el) el.insertBefore(el._inset, el.firstChild);
+      if (made && framed && fades) {
+        el._inset.style.boxShadow = "none";
+        void getComputedStyle(el._inset).boxShadow;
+        el._inset.style.boxShadow = "";
+      }
     } else if (el._inset) {
       el._inset.remove();
       el._inset = null;
