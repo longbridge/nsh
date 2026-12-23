@@ -4130,6 +4130,20 @@ impl InputState {
         let storage = unsafe { view.textStorage() };
         apply_kern(&view, storage.as_deref(), input_kern(&config.style));
         apply_text_locale(&view, storage.as_deref(), config.locale);
+        // Restyling the storage drops its layout. Without laying it out here,
+        // the focusing click on a centered or right-aligned line lands at its
+        // start and selects from there on release. A multiline input's
+        // TextKit 2 view must not be asked for its `layoutManager`.
+        if let Editor::Line { .. } = &*self.editor.borrow() {
+            // SAFETY: the field editor's layout objects, on the main thread.
+            unsafe {
+                if let (Some(layout), Some(container)) =
+                    (view.layoutManager(), view.textContainer())
+                {
+                    layout.ensureLayoutForTextContainer(&container);
+                }
+            }
+        }
         Some(view)
     }
 
