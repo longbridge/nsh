@@ -3,7 +3,7 @@
 //! ([`Grab`]: touch listeners, pans, scroll drags, a pinch, `PRESSED`
 //! views, a `panActivation` [`Gate`]), when a drag starts and which
 //! candidate takes it ([`Candidate`], [`startable`]), a press's events
-//! ([`Press`]), hover changes, hit areas, two-finger pinch / rotation
+//! ([`Press`]), a finger's consecutive taps, hover changes, hit areas, two-finger pinch / rotation
 //! ([`Pinch`]), wheel latching, Ctrl + wheel zoom steps and velocities.
 //!
 //! The backends keep the event flow over their own views and surfaces:
@@ -25,6 +25,11 @@ pub const PRESS_SLOP: Points = Points(10.0);
 /// How far outside the pressed view (and its hit slop) a release still
 /// counts as a press.
 pub const PRESS_RETENTION: Points = Points(8.0);
+/// How far apart a finger may go down for two taps to be consecutive: more
+/// than a mouse's few pixels, as a finger never lands twice at one place.
+/// `Editor` and `RichEditor` take a double tap within the same distance.
+#[doc(hidden)]
+pub const TAP_SLOP: Points = Points(24.0);
 /// Mouse wheel notches this close together (ms) are one scroll: they stay
 /// on the scroll view the first one moved.
 pub const WHEEL_LATCH: f64 = 200.0;
@@ -847,6 +852,60 @@ impl<V> Press<V> {
     }
 }
 
+/// Counts the consecutive taps of fingers, for the [`Press::clicks`] of a
+/// touch (iOS has UIKit's `tapCount`, Android a count of its own).
+///
+/// A press counts on from the last tap: a touch that ended as a press, not
+/// one that scrolled, was held long or was cancelled. Every press of a
+/// finger uses that tap up, so of two fingers down together at most one
+/// counts on from it; the backend resets the counter ([`Default`]) when a
+/// finger goes down on nothing pressable.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TapCounter {
+    last: Option<Tap>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tap {
+    node: NodeId,
+    start: Point<Points>,
+    time: f64,
+    count: u32,
+}
+
+impl TapCounter {
+    /// A finger went down on `node` at `start` (root coordinates) at `time`
+    /// (ms): the consecutive taps this is, one more than the last tap when
+    /// that went down on the same node, at most `interval` ms (the system's
+    /// double-click time) earlier and within [`TAP_SLOP`].
+    pub fn press(&mut self, node: NodeId, start: Point<Points>, time: f64, interval: f64) -> u32 {
+        let Some(last) = self.last.take() else {
+            return 1;
+        };
+        let (dx, dy) = (start.x.0 - last.start.x.0, start.y.0 - last.start.y.0);
+        let follows = last.node == node
+            && (0.0..=interval).contains(&(time - last.time))
+            && dx.hypot(dy) <= TAP_SLOP.0;
+        if follows {
+            last.count.saturating_add(1)
+        } else {
+            1
+        }
+    }
+
+    /// The press of `node` that went down at `start` at `time` (ms) ended
+    /// as tap `count` of its run: the next press counts on from it.
+    pub fn tapped(&mut self, node: NodeId, start: Point<Points>, time: f64, count: u32) {
+        self.last = Some(Tap {
+            node,
+            start,
+            time,
+            count,
+        });
+    }
+}
+
 /// Whether a release at `local` (the pressed view's coordinates) is on a
 /// view of `size`, its hit `slop` and [`PRESS_RETENTION`] around them.
 pub fn released_inside(local: Point<Points>, size: Size<Points>, slop: EdgeInsets) -> bool {
@@ -971,7 +1030,7 @@ impl HitArea {
     /// hit slop and its children's overflow included (CSS's `clip-path`).
     pub fn clipped(
         self,
-        clip: Option<&crate::ClipInset>,
+        clip: Option<&crate::ClipPath>,
         p: Point<Points>,
         size: Size<Points>,
     ) -> Self {
@@ -1958,6 +2017,31 @@ mod tests {
     }
 
     #[test]
+    fn a_fingers_consecutive_taps_count_up() {
+        let mut taps = TapCounter::default();
+        // Presses `node` at `at` and `time`, and ends it as a tap.
+        let tap = |taps: &mut TapCounter, node, at, time| {
+            let count = taps.press(node, at, time, 400.0);
+            taps.tapped(node, at, time, count);
+            count
+        };
+        let at = p(50.0, 50.0);
+        assert_eq!(tap(&mut taps, 2, at, 0.0), 1);
+        // A finger's second tap lands beside the first.
+        assert_eq!(tap(&mut taps, 2, p(66.0, 60.0), 400.0), 2);
+        assert_eq!(tap(&mut taps, 2, at, 700.0), 3);
+        // Each tap within the interval of the one before; a longer pause,
+        // another place or another view starts again.
+        assert_eq!(tap(&mut taps, 2, at, 1101.0), 1);
+        assert_eq!(tap(&mut taps, 2, p(75.0, 50.0), 1200.0), 1);
+        assert_eq!(tap(&mut taps, 4, p(75.0, 50.0), 1300.0), 1);
+        // A press uses the tap up: the next one, whether a second finger's
+        // or after a press that ended as no tap, starts again.
+        assert_eq!(taps.press(4, p(75.0, 50.0), 1400.0, 400.0), 2);
+        assert_eq!(taps.press(4, p(75.0, 50.0), 1500.0, 400.0), 1);
+    }
+
+    #[test]
     fn presses_report_down_up_and_press() {
         let mut events = EventMask::default();
         assert!(!has_press(events));
@@ -2030,9 +2114,10 @@ mod tests {
         let s = size(Points(100.0), Points(100.0));
         let slop = EdgeInsets::all(Points(5.0));
         let overflow = Bounds::new(p(0.0, 100.0), size(Points(100.0), Points(50.0)));
-        let clip = crate::ClipInset::new()
+        let clip: crate::ClipPath = crate::ClipInset::new()
             .left(crate::geometry::percentage(0.5))
-            .rounded(Points(10.0));
+            .rounded(Points(10.0))
+            .into();
         let at = |x, y| {
             hit_area(p(x, y), s, slop, Some(overflow), false, true).clipped(Some(&clip), p(x, y), s)
         };

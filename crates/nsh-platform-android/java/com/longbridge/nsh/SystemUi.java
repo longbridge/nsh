@@ -515,18 +515,51 @@ final class SystemUi {
         }
     }
 
-    /** {@code Clipboard.writeText}: a plain text clip. */
-    static void setClipboard(Context context, String text) {
-        android.content.ClipboardManager clipboard =
-                (android.content.ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newPlainText(null, text));
+    /**
+     * The text menu's Share: the system's share sheet with {@code text}. Nothing shows when no app takes text, or for a
+     * text larger than an intent carries (one binder transaction, as {@link #setClip}).
+     */
+    static void shareText(Context context, String text) {
+        android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND)
+                .setType("text/plain")
+                .putExtra(android.content.Intent.EXTRA_TEXT, text);
+        android.content.Intent chooser = android.content.Intent.createChooser(send, null);
+        if (activity(context) == null) chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            context.startActivity(chooser);
+        } catch (RuntimeException e) {
+            android.util.Log.w("nsh", "the selected text was not shared", e);
+        }
     }
 
-    /** {@code Clipboard.write}: a clip of text with its HTML, which apps that read formatting paste. */
+    /** {@code Clipboard.writeText}: a plain text clip. */
+    static void setClipboard(Context context, String text) {
+        setClip(context, android.content.ClipData.newPlainText(null, text));
+    }
+
+    /**
+     * {@code Clipboard.write}: a clip of text with its HTML, which apps that read formatting paste; the text alone
+     * when the two together are more than the clipboard takes.
+     */
     static void setClipboardHtml(Context context, String text, String html) {
+        if (!setClip(context, android.content.ClipData.newHtmlText(null, text, html))) setClipboard(context, text);
+    }
+
+    /**
+     * Puts {@code clip} on the clipboard: whether it took it. A clip goes to the system in one binder transaction, of
+     * about 1 MB at most, and {@code setPrimaryClip} throws for a larger one: the clipboard keeps what it had.
+     */
+    private static boolean setClip(Context context, android.content.ClipData clip) {
         android.content.ClipboardManager clipboard =
                 (android.content.ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newHtmlText(null, text, html));
+        if (clipboard == null) return false;
+        try {
+            clipboard.setPrimaryClip(clip);
+            return true;
+        } catch (RuntimeException e) {
+            android.util.Log.w("nsh", "the clipboard did not take the text", e);
+            return false;
+        }
     }
 
     /**

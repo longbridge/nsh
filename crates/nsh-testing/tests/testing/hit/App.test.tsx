@@ -18,6 +18,13 @@ test("a press reaches a button under what a clip path cuts away", async () => {
   expect(app.shows("Pressed: through")).toBe(true);
 });
 
+test("a press goes through the hole of an evenodd clip path and nowhere else", async () => {
+  const app = await open("./App.tsx");
+  await app.press("Hole");
+  expect(app.shows("Pressed: hole")).toBe(true);
+  await expect(() => app.press("Solid")).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });
+});
+
 test("a press at a position reaches the part of a view nothing covers", async () => {
   const app = await open("./App.tsx");
   await expect(() => app.press("Wide")).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });

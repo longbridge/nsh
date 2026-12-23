@@ -110,9 +110,9 @@ public class NshView extends FrameLayout {
         if (mounter.contextClick(this, e)) return true;
         android.view.MotionEvent t = mounter.keyboardTap(e);
         boolean tracking = touches.onTouch(t);
-        // A tracked finger went down, or one that holds glass: hear the rest
-        // of the gesture even if no view takes it.
-        boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.holdsGlass();
+        // A tracked finger went down, or one whose release does something
+        // (`followsGesture`): hear the rest of the gesture even if no view takes it.
+        boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.followsGesture();
         if (t != e) t.recycle();
         return handled;
     }
@@ -141,16 +141,17 @@ public class NshView extends FrameLayout {
      */
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent e) {
-        return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);
+        return keys.dispatchKeyEvent(e) || super.dispatchKeyEvent(e) || keys.scroll(e);
     }
 
     /**
      * Keys with Control come as shortcuts first (the window's input stage offers them before the key
-     * event, and a text field selects all, copies or pastes there): the app's shortcuts take them first.
+     * event, and a text field selects all, copies or pastes there): the app's shortcuts take them first,
+     * and a selection those the focused view leaves.
      */
     @Override
     public boolean dispatchKeyShortcutEvent(android.view.KeyEvent e) {
-        return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e);
+        return keys.dispatchKeyShortcutEvent(e) || super.dispatchKeyShortcutEvent(e) || mounter.selectionShortcut(e);
     }
 
     @Override
@@ -278,7 +279,12 @@ public class NshView extends FrameLayout {
         // effect (below Android 13, or `enableOnBackInvokedCallback` off).
         // Android 8 has no such listener: there the activity's
         // `onBackPressed` hands the press to `handleBack`.
-        if (Build.VERSION.SDK_INT >= 28) addOnUnhandledKeyEventListener((v, e) -> onBackKey(e));
+        // And a selection's shortcuts: after a touch no view has the focus, so
+        // the window offers a key to nobody else (`dispatchKeyShortcutEvent`).
+        if (Build.VERSION.SDK_INT >= 28) {
+            addOnUnhandledKeyEventListener((v, e) -> onBackKey(e)
+                    || (getRootView().findFocus() == null && mounter.selectionShortcut(e)));
+        }
         // Apps keep their data in <dataDir>/<app id>: nsh in the files
         // directory unless the development host's test session says.
         // ... and the images they download in <cacheDir>/<app id>/images: nsh

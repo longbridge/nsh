@@ -692,8 +692,20 @@ const AAR_KEEP_RULES: &str = "\
 -keep class org.rustls.platformverifier.** { *; }
 ";
 
+/// The baseline profile the archive carries (`baseline-prof.txt`), which an
+/// app's Gradle build merges into its own: Android compiles the runtime's Java
+/// code when it installs the app. Otherwise it interprets it until the device
+/// next optimizes apps while idle, and the pages opened until then take the
+/// main thread longer. All of the runtime, as opening and scrolling a page runs
+/// most of it and a list of methods would have to follow every change.
+const AAR_BASELINE_PROFILE: &str = "\
+HSPLcom/longbridge/nsh/**->**(**)**
+Lcom/longbridge/nsh/**;
+";
+
 /// An Android library archive: the Java runtime and `libnsh.so` per ABI,
-/// with the R8 rules that keep the runtime ([`AAR_KEEP_RULES`]).
+/// with the R8 rules that keep the runtime ([`AAR_KEEP_RULES`]) and its
+/// baseline profile ([`AAR_BASELINE_PROFILE`]).
 ///
 /// The development library allows cleartext HTTP (merged into the app's
 /// manifest): it loads assets from the `nsh dev` server over plain HTTP.
@@ -736,6 +748,7 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
     )?;
     fs::write(work.join("R.txt"), "")?;
     fs::write(work.join("proguard.txt"), AAR_KEEP_RULES)?;
+    fs::write(work.join("baseline-prof.txt"), AAR_BASELINE_PROFILE)?;
     copy_file(&built.join("classes.jar"), &work.join("classes.jar"))?;
     // With their symbols: the app's Gradle build strips what it packages
     // and keeps them for its crash reports.
@@ -795,8 +808,8 @@ mod tests {
     use std::{fs, io::Read as _};
 
     use super::{
-        AAR_KEEP_RULES, LINK_ARGS, check_load_alignment, check_packed_relocations, make_aar,
-        missing_exports,
+        AAR_BASELINE_PROFILE, AAR_KEEP_RULES, LINK_ARGS, check_load_alignment,
+        check_packed_relocations, make_aar, missing_exports,
     };
 
     /// A runtime crate's library is linked as the official one.
@@ -892,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn an_aar_carries_the_rules_that_keep_the_runtime() {
+    fn an_aar_carries_the_rules_that_keep_the_runtime_and_its_profile() {
         let dir = std::env::temp_dir().join(format!("nsh-aar-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let built = dir.join("built");
@@ -909,6 +922,12 @@ mod tests {
             .unwrap();
         assert_eq!(rules, AAR_KEEP_RULES);
         assert!(rules.contains("-keep class com.longbridge.nsh.** { *; }"));
+        let mut profile = String::new();
+        zip.by_name("baseline-prof.txt")
+            .unwrap()
+            .read_to_string(&mut profile)
+            .unwrap();
+        assert_eq!(profile, AAR_BASELINE_PROFILE);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -5,7 +5,12 @@
 //! and the lists of `box-shadow`, `filter` and gradients. Lengths are
 //! points: `px` and bare numbers are points, `rem` is 16 points.
 
-use crate::style::Color;
+use crate::{
+    canvas::FillRule,
+    effects::{ClipInset, ClipPath},
+    geometry::{Points, REM_SIZE, point},
+    style::Color,
+};
 
 /// Points per `rem` in style strings.
 pub(crate) const REM: f32 = 16.0;
@@ -1217,12 +1222,21 @@ pub(crate) fn position(w: &[&str]) -> Option<(f32, f32)> {
     }
 }
 
-/// A `clip-path` `inset()` shape (CSS Shapes'): one to four lengths or
-/// percentages for the edges, as `margin` takes them, then optionally
-/// `round` and one to four radii, as `border-radius` takes them (in
-/// points: no percentages, no `/` for elliptical corners).
-pub(crate) fn clip_inset(s: &str) -> Option<crate::effects::ClipInset> {
-    let args = s.trim().strip_prefix("inset(")?.strip_suffix(')')?.trim();
+/// A `clip-path` shape (CSS Shapes'): `inset()` or `polygon()`.
+pub(crate) fn clip_path(s: &str) -> Option<ClipPath> {
+    let s = s.trim();
+    let args = |name: &str| s.strip_prefix(name)?.strip_suffix(')');
+    if let Some(args) = args("inset(") {
+        return clip_inset(args).map(ClipPath::Inset);
+    }
+    clip_polygon(args("polygon(")?)
+}
+
+/// `inset()`'s arguments: one to four lengths or percentages for the edges,
+/// as `margin` takes them, then optionally `round` and one to four radii, as
+/// `border-radius` takes them (in points: no percentages, no `/` for
+/// elliptical corners).
+fn clip_inset(args: &str) -> Option<ClipInset> {
     let words = words(args);
     let round = words.iter().position(|w| *w == "round");
     let (edges, radii) = match round {
@@ -1231,14 +1245,12 @@ pub(crate) fn clip_inset(s: &str) -> Option<crate::effects::ClipInset> {
     };
     let edges = edges
         .iter()
-        .map(|w| length_or_percent(w))
+        .map(|w| linear_length(w))
         .collect::<Option<Vec<_>>>()?;
-    let [top, right, bottom, left] = sides(&edges)?;
-    let mut clip = crate::effects::ClipInset::new()
-        .top(top)
-        .right(right)
-        .bottom(bottom)
-        .left(left);
+    let edges = crate::geometry::Edges::from(sides(&edges)?);
+    let mut clip = ClipInset::new();
+    clip.offsets = edges.map(|e| e.0);
+    clip.fractions = edges.map(|e| e.1);
     if let Some(radii) = radii {
         let radii = radii
             .iter()
@@ -1255,6 +1267,148 @@ pub(crate) fn clip_inset(s: &str) -> Option<crate::effects::ClipInset> {
         });
     }
     Some(clip)
+}
+
+/// `polygon()`'s arguments: optionally a fill rule, then the points, each
+/// two lengths or percentages.
+fn clip_polygon(args: &str) -> Option<ClipPath> {
+    let mut parts = split_top(args, ',');
+    let fill_rule = match parts[0] {
+        "nonzero" => Some(FillRule::NonZero),
+        "evenodd" => Some(FillRule::EvenOdd),
+        _ => None,
+    };
+    if fill_rule.is_some() {
+        parts.remove(0);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let points = parts
+        .into_iter()
+        .map(|part| match *words(part) {
+            [x, y] => {
+                let (x, y) = (linear_length(x)?, linear_length(y)?);
+                Some((point(x.1, y.1), point(x.0, y.0)))
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(ClipPath::Polygon {
+        fill_rule: fill_rule.unwrap_or_default(),
+        points: points.into(),
+    })
+}
+
+/// A length or a percentage, or a `calc()` that adds the two up: the length
+/// and the fraction it comes to.
+fn linear_length(s: &str) -> Option<(Points, Percentage)> {
+    if s.starts_with("calc(") {
+        let mut calc = Calc { rest: s, depth: 0 };
+        return match calc.value()? {
+            CalcValue::Length(length, fraction)
+                if calc.rest.is_empty() && length.is_finite() && fraction.is_finite() =>
+            {
+                Some((px(length), percentage(fraction)))
+            }
+            _ => None,
+        };
+    }
+    match length_or_percent(s)? {
+        DefiniteLength::Absolute(l) => Some((l.to_points(REM_SIZE), percentage(0.0))),
+        DefiniteLength::Fraction(f) => Some((Points::ZERO, f)),
+    }
+}
+
+/// What a part of a `calc()` comes to.
+#[derive(Clone, Copy)]
+enum CalcValue {
+    Number(f32),
+    /// Points, and a fraction of what percentages are of.
+    Length(f32, f32),
+}
+
+/// Reads a `calc()` of lengths and percentages, as CSS does: `+` and `-` have
+/// whitespace around them and take two of a kind, `*` and `/` need a number.
+struct Calc<'a> {
+    rest: &'a str,
+    /// The parentheses open.
+    depth: usize,
+}
+
+impl Calc<'_> {
+    const MAX_DEPTH: usize = 32;
+
+    fn sum(&mut self) -> Option<CalcValue> {
+        use CalcValue::{Length, Number};
+        let mut sum = self.product()?;
+        loop {
+            let at = self.rest.trim_start();
+            let sign = match at.as_bytes().first() {
+                Some(b'+') => 1.0,
+                Some(b'-') => -1.0,
+                _ => return Some(sum),
+            };
+            let after = &at[1..];
+            if at.len() == self.rest.len() || !after.starts_with(char::is_whitespace) {
+                return None;
+            }
+            self.rest = after;
+            sum = match (sum, self.product()?) {
+                (Number(a), Number(b)) => Number(a + sign * b),
+                (Length(a, b), Length(c, d)) => Length(a + sign * c, b + sign * d),
+                _ => return None,
+            };
+        }
+    }
+
+    fn product(&mut self) -> Option<CalcValue> {
+        use CalcValue::{Length, Number};
+        let mut product = self.value()?;
+        loop {
+            let at = self.rest.trim_start();
+            let divides = match at.as_bytes().first() {
+                Some(b'*') => false,
+                Some(b'/') => true,
+                _ => return Some(product),
+            };
+            self.rest = &at[1..];
+            product = match (product, self.value()?) {
+                (_, Number(0.0)) if divides => return None,
+                (Number(a), Number(b)) if divides => Number(a / b),
+                (Length(a, b), Number(n)) if divides => Length(a / n, b / n),
+                _ if divides => return None,
+                (Number(a), Number(b)) => Number(a * b),
+                (Length(a, b), Number(n)) | (Number(n), Length(a, b)) => Length(a * n, b * n),
+                (Length(..), Length(..)) => return None,
+            };
+        }
+    }
+
+    fn value(&mut self) -> Option<CalcValue> {
+        let at = self.rest.trim_start();
+        if let Some(inner) = at.strip_prefix("calc(").or_else(|| at.strip_prefix('(')) {
+            if self.depth == Self::MAX_DEPTH {
+                return None;
+            }
+            self.depth += 1;
+            self.rest = inner;
+            let sum = self.sum()?;
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            self.depth -= 1;
+            return Some(sum);
+        }
+        let end = at
+            .find(|c: char| c.is_whitespace() || matches!(c, '*' | '/' | '(' | ')'))
+            .unwrap_or(at.len());
+        let (word, rest) = at.split_at(end);
+        self.rest = rest;
+        if let Some(n) = number(word) {
+            return Some(CalcValue::Number(n));
+        }
+        let (length, fraction) = linear_length(word)?;
+        Some(CalcValue::Length(length.0, fraction.0))
+    }
 }
 
 /// One to four values as CSS's box shorthands spread them: top, right,

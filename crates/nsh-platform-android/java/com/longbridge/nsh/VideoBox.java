@@ -39,6 +39,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     private boolean framed;
     private boolean prepared;
     private boolean paused, muted, repeat;
+    /** It played to its end and stopped there, though the app has not paused it: until it plays again. */
+    private boolean ended;
     /** Deleted, still drawn while its page leaves ({@link #silence}): it tells the app nothing more. */
     private boolean silenced;
     /** The `paused` prop last configured (the controller plays and pauses without it). */
@@ -52,6 +54,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     /** Audio focus while a `playback` video plays (`updateFocus`). */
     private AudioFocusRequest focusRequest;
     private boolean hasFocus;
+    /** Pauses it, as the controller does, when its sound would move to the speaker. */
+    private final NoisyAudio noisy;
     private int videoWidth, videoHeight;
     private MediaController controller;
     private final Runnable progress = this::progress;
@@ -59,6 +63,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     VideoBox(Context context, Mounter mounter, NshView host, int id) {
         super(context, mounter, id, new TextureView(context));
         this.host = host;
+        noisy = new NoisyAudio(context, this::pause);
         texture = (TextureView) widget;
         texture.setSurfaceTextureListener(this);
         poster = new ImageView(context);
@@ -140,6 +145,12 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         });
         p.setOnCompletionListener(mp -> {
             if (mp != player || silenced) return;
+            if (!repeat) {
+                ended = true;
+                removeCallbacks(progress);
+                // The last one, at the end: what the player gives as its position from here on is not reliable.
+                reportProgress(mp.getDuration(), mp.getDuration());
+            }
             mounter.event(id, Native.END);
             if (repeat) {
                 mp.seekTo(0);
@@ -159,7 +170,11 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             return false;
         });
         p.setOnErrorListener((mp, what, extra) -> {
-            if (mp == player && !silenced) {
+            if (mp != player) return true;
+            // Of no more use, and released so it reports once: it can repeat the error for each track, and in its error
+            // state asking it anything (its duration, for the progress) or playing it is an error of its own.
+            release();
+            if (!silenced) {
                 mounter.eventMap(id, Native.ERROR, new String[] {"message"},
                         new Object[] {"media error " + what + " (" + extra + ")"});
             }
@@ -191,11 +206,12 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
                 if (p.isPlaying()) p.pause();
             } else if (!p.isPlaying()) {
                 p.start();
+                ended = false;
             }
         }
         applySpeed(p);
         removeCallbacks(progress);
-        if (!paused) postDelayed(progress, (long) progressInterval);
+        if (!paused && !ended) postDelayed(progress, (long) progressInterval);
         updateFocus();
     }
 
@@ -208,16 +224,22 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     private void progress() {
         MediaPlayer p = player;
-        if (p == null || !prepared || paused) return;
-        if (mounter.wants(id, Native.PROGRESS)) {
-            mounter.eventMap(id, Native.PROGRESS, new String[] {"currentTime", "duration"},
-                    new Object[] {p.getCurrentPosition() / 1000.0, p.getDuration() / 1000.0});
-        }
+        if (p == null || !prepared || paused || ended) return;
+        reportProgress(p.getCurrentPosition(), p.getDuration());
         postDelayed(progress, (long) Math.max(16, progressInterval));
     }
 
+    private void reportProgress(int position, int duration) {
+        if (!mounter.wants(id, Native.PROGRESS)) return;
+        mounter.eventMap(id, Native.PROGRESS, new String[] {"currentTime", "duration"},
+                new Object[] {position / 1000.0, duration / 1000.0});
+    }
+
+    /** Jumps to a time; from the end it plays on from there unless the app paused it, as on Apple platforms. */
     void seek(float seconds) {
-        if (player != null && prepared) player.seekTo((long) (seconds * 1000), MediaPlayer.SEEK_CLOSEST);
+        if (player == null || !prepared) return;
+        player.seekTo((long) (seconds * 1000), MediaPlayer.SEEK_CLOSEST);
+        if (ended && !paused) start();
     }
 
     /** Scales the picture inside the view by `resizeMode`. */
@@ -253,8 +275,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         int maxPx = Math.max(getWidth(), getHeight());
         if (maxPx <= 0) return;
         String uri = posterSource;
-        // A cropped poster fills the view, so it decodes for the view's shape (`CoverDecode.side`).
-        boolean cover = resizeMode == 0;
+        // A poster that fills the view decodes for the view's shape (`CoverDecode.side`).
+        boolean cover = CoverDecode.fills(resizeMode);
         int coverWidth = cover ? getWidth() : 0, coverHeight = cover ? getHeight() : 0;
         Images.Image cached = mounter.images.request(uri, maxPx, coverWidth, coverHeight, 0, false, (image, error) -> {
             if (!posterVisible || !Objects.equals(uri, posterSource) || image == null) return;
@@ -304,6 +326,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     private void release() {
         removeCallbacks(progress);
         prepared = false;
+        ended = false;
         if (player != null) {
             player.release();
             player = null;
@@ -331,7 +354,9 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
      */
     private void updateFocus() {
         MediaPlayer p = player;
-        boolean wanted = audioSession == 1 && p != null && prepared && p.isPlaying();
+        boolean playing = p != null && prepared && p.isPlaying();
+        noisy.heard(playing && !muted && volume > 0);
+        boolean wanted = audioSession == 1 && playing;
         if (wanted == hasFocus) return;
         AudioManager manager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
         if (manager == null) return;
@@ -356,6 +381,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             if (p != null && prepared && !paused && !p.isPlaying()) {
                 p.start();
                 applySpeed(p);
+                updateFocus();
             }
         } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
             // Gone for good: paused as by the controller, until the
@@ -446,6 +472,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     public void start() {
         if (player != null && prepared) {
             player.start();
+            ended = false;
             applySpeed(player);
             paused = false;
             removeCallbacks(progress);

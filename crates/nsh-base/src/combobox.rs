@@ -17,8 +17,8 @@
 //!   With one value the input shows its title, selected while it gets the
 //!   focus, so typing replaces it.
 //!   Tab or Shift+Tab while the list is open closes it with `"focus"`, and
-//!   the focus moves on as the key moves it (as `Select`'s). The list is as
-//!   wide as the root.
+//!   the focus moves on as the key moves it (as `Select`'s). The list is at
+//!   least as wide as the root, and as wide as its widest item.
 //!
 //! - **The value is a list** (`value: string[]`). With `multiple`, a
 //!   choice toggles the item in it and the list stays open; without, it

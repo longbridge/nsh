@@ -412,7 +412,7 @@ struct View {
     /// bottom left).
     corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
-    clip_path: Option<nsh_core::ClipInset>,
+    clip_path: Option<nsh_core::ClipPath>,
     /// Its `transform` and `transformOrigin`: where it is drawn, and so
     /// where a pointer finds it, unlike its frame.
     transform: nsh_core::Transform,
@@ -931,7 +931,7 @@ impl Screen {
                 let c = style.corner_radius;
                 view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
                     .map(|r| r.unwrap_or(style.border_radius));
-                view.clip_path = style.clip_path().copied();
+                view.clip_path = style.clip_path().cloned();
                 view.transform = style.transform;
                 view.transform_origin = style.transform_origin;
                 view.opacity = Some(style.opacity);
@@ -3429,7 +3429,7 @@ impl Screen {
             || view.is_some_and(|v| Bounds::new(Point::default(), v.frame.size).contains(&at));
         // Outside its clip path, neither it nor what it holds.
         if let Some(view) = view
-            && let Some(clip) = view.clip_path
+            && let Some(clip) = &view.clip_path
             && !clip.contains(view.frame.size, at)
         {
             return None;
