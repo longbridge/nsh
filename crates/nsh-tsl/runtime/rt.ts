@@ -217,7 +217,8 @@ setDispatcher((id: number, name: string, payload: string): void => {
   if (map === undefined) return;
   const handler = map.get(name);
   if (typeof handler !== "function") return;
-  const event: any = payload === "" ? {} : JSON.parse(payload);
+  // An empty payload is `undefined` (a press's default event comes encoded).
+  const event: any = payload === "" ? undefined : JSON.parse(payload);
   batch((): void => {
     handler(event);
   });

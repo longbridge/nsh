@@ -17,6 +17,8 @@ use nsh_core::{
 };
 use ts_lite::{HostModule, Project, Root, Transforms, TsFunc, Vm};
 
+mod payload;
+
 const REACTIVE: &str = include_str!("../runtime/reactive.ts");
 const RT: &str = include_str!("../runtime/rt.ts");
 const NSH: &str = include_str!("../runtime/nsh.ts");
@@ -110,7 +112,7 @@ impl App {
         let Some(dispatcher) = self.shared.borrow_mut().dispatcher.take() else {
             return;
         };
-        let payload = payload_json(payload);
+        let payload = payload_json(kind, payload);
         let result = dispatcher.call(
             &mut self.vm,
             (f64::from(id), kind.handler_name().to_owned(), payload),
@@ -130,12 +132,13 @@ impl App {
     }
 }
 
-/// An event's payload as the runtime parses it (`{}` for none).
-fn payload_json(payload: &EventPayload) -> String {
-    match payload {
-        EventPayload::None => String::new(),
-        _ => String::new(),
-    }
+/// What the handler of event `kind` gets for `payload`, as JSON the
+/// runtime parses ([`payload::event_json`]: nsh-js's values, a press's
+/// default event included); empty for `undefined`.
+fn payload_json(kind: EventKind, payload: &EventPayload) -> String {
+    payload::event_json(kind, payload)
+        .map(|v| v.to_string())
+        .unwrap_or_default()
 }
 
 /// `native:nsh`: what the runtime (`runtime/rt.ts`) tells the core.
@@ -224,13 +227,17 @@ fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: 
         let mut patch = StylePatch::default();
         for (key, v) in value.entries() {
             let r = match &v.0 {
-                serde_json::Value::Number(n) => {
-                    patch.set(&mut style, &key, StyleValue::Number(n.as_f64().unwrap_or(0.0) as f32))
-                }
+                serde_json::Value::Number(n) => patch.set(
+                    &mut style,
+                    &key,
+                    StyleValue::Number(n.as_f64().unwrap_or(0.0) as f32),
+                ),
                 serde_json::Value::String(t) => patch.set(&mut style, &key, StyleValue::Str(t)),
                 serde_json::Value::Null => continue,
                 _ => {
-                    s.warn(format!("style `{key}`: structured values are not supported yet"));
+                    s.warn(format!(
+                        "style `{key}`: structured values are not supported yet"
+                    ));
                     continue;
                 }
             };
@@ -296,7 +303,10 @@ impl HostInput for Json {
     }
     fn entries(&self) -> Vec<(String, Json)> {
         match self.0.as_object() {
-            Some(o) => o.iter().map(|(k, v)| (k.clone(), Json(v.clone()))).collect(),
+            Some(o) => o
+                .iter()
+                .map(|(k, v)| (k.clone(), Json(v.clone())))
+                .collect(),
             None => Vec::new(),
         }
     }
