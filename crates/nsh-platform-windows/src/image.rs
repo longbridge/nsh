@@ -482,7 +482,7 @@ thread_local! {
 /// Queries WIC's container-agnostic `System.Photo.Orientation` policy first
 /// (JPEG, TIFF, HEIF, WebP, etc.), then falls back to the raw EXIF IFD tag
 /// paths for codecs that expose EXIF blocks without the photo policy.
-fn exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+pub(crate) fn exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
     // SAFETY: COM calls on the live WIC frame decoder; every `PROPVARIANT`
     // populated by `GetMetadataByName` is cleared with `PropVariantClear`.
     unsafe {
@@ -521,7 +521,7 @@ fn exif_orientation(frame: &IWICBitmapFrameDecode) -> u16 {
 /// `orientation` (1..=8) upright, or `None` when it is already upright.
 ///
 /// WIC applies the flip before the clockwise rotation.
-fn exif_transform(orientation: u16) -> Option<WICBitmapTransformOptions> {
+pub(crate) fn exif_transform(orientation: u16) -> Option<WICBitmapTransformOptions> {
     let combine = |a: WICBitmapTransformOptions, b: WICBitmapTransformOptions| {
         WICBitmapTransformOptions(a.0 | b.0)
     };
@@ -546,7 +546,7 @@ fn exif_transform(orientation: u16) -> Option<WICBitmapTransformOptions> {
 }
 
 /// Whether EXIF `orientation` swaps width and height (90°/270° turns: 5..=8).
-fn exif_swaps_axes(orientation: u16) -> bool {
+pub(crate) fn exif_swaps_axes(orientation: u16) -> bool {
     matches!(orientation, 5..=8)
 }
 
@@ -556,7 +556,7 @@ fn exif_swaps_axes(orientation: u16) -> bool {
 /// Indexed formats are excluded because their palettes can carry alpha entries;
 /// alpha formats are excluded because scaling before premultiplication darkens
 /// transparent edges.
-fn is_opaque_wic_format(format: &GUID) -> bool {
+pub(crate) fn is_opaque_wic_format(format: &GUID) -> bool {
     [
         GUID_WICPixelFormat24bppBGR,
         GUID_WICPixelFormat24bppRGB,

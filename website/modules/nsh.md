@@ -2163,7 +2163,7 @@ The images come ready to send:
 - **What it shows.** `size` is the image's size in pixels as it shows, its camera orientation applied. An image NSH
   encodes again carries no metadata (no location); one that comes as it is keeps its own.
 
-On Windows, Linux and in GPUI windows, the dialog offers the formats the request takes (with `"compatible"`: JPEG, PNG,
+On Linux and in GPUI windows, the dialog offers the formats the request takes (with `"compatible"`: JPEG, PNG,
 GIF and WebP) and the files come as they are stored, at their own size.
 
 A chat composer attaches a photo, shows it while the message is written, and uploads it when it is sent:
