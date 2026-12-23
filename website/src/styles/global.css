@@ -20,23 +20,23 @@
      every surface stepped from it in the same hue, so every page sits on
      one ground. The controls keep the gallery's finishes (ui.css); the
      demo frames' screens keep the demos' own background (`--screen`). */
-  --background: #0e1016;
+  --background: #0a0c0c;
   --foreground: var(--nsh-gallery-foreground);
-  --card: #161920;
-  --popover: #181b22;
-  --inset: #0b0d12;
-  --raised: #1c1f27;
+  --card: #111414;
+  --popover: #191d1c;
+  --inset: #070909;
+  --raised: #1b201f;
   --secondary: var(--raised);
-  --muted: #1a1d24;
+  --muted: #161a19;
   --muted-foreground: var(--nsh-gallery-muted-foreground);
   --faint: var(--nsh-gallery-faint);
-  --border: #282c35;
-  --input: #30343e;
-  --divider: #1f222a;
-  --line: #1f222a;
+  --border: #252b29;
+  --input: #303735;
+  --divider: #1c2120;
+  --line: #1c2120;
   --border-hover: color-mix(in srgb, var(--border) 80%, var(--foreground));
   --ring: var(--nsh-gallery-ring);
-  --sidebar: #0c0e13;
+  --sidebar: #0a0c0c;
   --sidebar-accent: var(--raised);
 
   /* The brand's green (text and lines), and the main action
@@ -49,15 +49,15 @@
   --brand-line: color-mix(in srgb, var(--foreground) 26%, transparent);
 
   /* A segmented control's track. The page here is darker than the gallery's, so the track is a step lighter than it. */
-  --segment-track: #1c1f27;
+  --segment-track: #191d1c;
 
-  --data-1: color-mix(in srgb, var(--nsh-gallery-info) 65%, var(--background));
-  --data-2: var(--nsh-gallery-info);
-  --data-3: var(--nsh-gallery-info);
+  --data-1: var(--nsh-gallery-hue-sky);
+  --data-2: var(--nsh-gallery-hue-green);
+  --data-3: var(--nsh-gallery-hue-violet);
   --doc-link: var(--nsh-gallery-brand);
   --doc-link-hover: color-mix(in srgb, var(--nsh-gallery-brand) 85%, var(--nsh-gallery-foreground));
 
-  --selection: var(--nsh-gallery-info);
+  --selection: var(--nsh-gallery-hue-green);
   --success: var(--nsh-gallery-up);
   --warning: var(--nsh-gallery-warn);
   --destructive: var(--nsh-gallery-destructive);
@@ -68,7 +68,7 @@
   /* The card's fill is the site's card, not the gallery's. */
   --finish-card-bg: linear-gradient(var(--card), var(--card));
   --finish-card: var(--nsh-gallery-finish-card-box-shadow);
-  --finish-flat: 0 1px 2px rgb(0 0 0 / 30%);
+  --finish-flat: none;
   --finish-inset: var(--nsh-gallery-finish-inset-box-shadow);
   --finish-raised-bg: var(--nsh-gallery-finish-raised-background-image);
   --finish-raised: var(--nsh-gallery-finish-raised-box-shadow);
@@ -78,7 +78,7 @@
   --finish-hover-border: var(--nsh-gallery-finish-hover-border-color);
   --finish-primary-bg: var(--nsh-gallery-finish-accent-background-image);
   /* The gallery's primary hover is the fill at 94% opacity: the page shows through a touch. */
-  --finish-primary-hover-bg: linear-gradient(rgb(255 255 255 / 10%), rgb(255 255 255 / 10%)), var(--nsh-gallery-finish-accent-background-image);
+  --finish-primary-hover-bg: var(--nsh-gallery-finish-accent-hover-background-image);
   --finish-primary: var(--nsh-gallery-finish-accent-box-shadow);
   --finish-primary-border: var(--nsh-gallery-finish-accent-border-color);
   --finish-accent-bg: var(--nsh-gallery-finish-accent-background-image);
@@ -89,16 +89,18 @@
      onto these, so every snippet shares one palette. */
   /* The theme's own palette: keywords in the citrus accent, names in the
      ink's blue, strings a quiet sea green, numbers amber, comments gray. */
-  --code-bg: #0a0c10;
-  --code-fg: #d3d7de;
-  --code-keyword: #bcdc7c;
-  --code-string: #93cdbf;
-  --code-comment: #6b717c;
-  --code-fn: #8fb2f5;
-  --code-type: #b6c8f0;
-  --code-number: #e9b872;
+  /* Code wears the mark's colors: green strings, blue keywords, violet types; a
+     name that is called stays in ink. */
+  --code-bg: #0f1212;
+  --code-fg: #dfe6e2;
+  --code-keyword: var(--nsh-gallery-hue-blue-text);
+  --code-string: var(--nsh-gallery-hue-green-text);
+  --code-comment: #71807a;
+  --code-fn: var(--code-fg);
+  --code-type: var(--nsh-gallery-hue-violet-text);
+  --code-number: var(--nsh-gallery-hue-yellow-text);
   --code-constant: var(--code-number);
-  --code-property: #d9c9a3;
+  --code-property: #b4c1bb;
   --code-variable: var(--code-property);
   --code-deletion: #f87171;
   --code-link: var(--doc-link);
@@ -117,18 +119,21 @@
      as they follow the page's theme. */
   --screen: var(--nsh-gallery-background);
 
-  --nav-shadow: 0 1px 0 rgb(0 0 0 / 35%);
-  --nav-bg: color-mix(in srgb, var(--background) 72%, transparent);
-  --nav-line: var(--line);
+  --nav-glass: rgb(14 18 17 / 66%);
+  --nav-edge: inset 0 -1px 0 rgb(214 232 224 / 9%), 0 6px 16px -8px rgb(0 0 0 / 55%);
+  --liquid: rgb(255 255 255 / 10%);
+  --liquid-hover: rgb(255 255 255 / 17%);
+  --liquid-track: rgb(255 255 255 / 5%);
+  --liquid-edge: inset 0 1px 0 rgb(255 255 255 / 24%), inset 0 -1px 0 rgb(255 255 255 / 22%), inset 0 6px 5px -5px rgb(255 255 255 / 11%), inset 0 -6px 5px -5px rgb(255 255 255 / 10%), 0.5px 0 0 rgb(0 0 0 / 45%), -0.5px 0 0 rgb(0 0 0 / 45%);
   /* Surfaces are nearly flat, so their top light is a faint 1px inset highlight: bright enough to read as an
      edge catching light, faint enough not to double the border under it. */
-  --highlight: rgb(255 255 255 / 5%);
-  --band-tinted: #12141b;
-  --logo-top: #d3f07c;
-  --logo-body: #a9d63f;
-  --logo-low: #b9e24f;
-  --logo-edge: #55800c;
-  --logo-shine: #eefcc0;
+  --highlight: rgb(255 255 255 / 3%);
+  --band-tinted: #0f1212;
+  --logo-top: #a8ef59;
+  --logo-body: #5cc81f;
+  --logo-low: #4db915;
+  --logo-edge: #2f8a0c;
+  --logo-shine: #d9ffae;
   --logo-bead-lo: #c9ced4;
   --logo-bead-hi: #ffffff;
   --logo-bead-rim: #7c838c;
@@ -137,10 +142,10 @@
   --chip-edge: rgb(255 255 255 / 5%);
   /* Liquid glass, for floating and layered surfaces only: a translucent
      fill, a lit rim (top light, bottom dark) and a gentle shadow. */
-  --glass-fill: rgb(24 27 35 / 55%);
-  --glass-thumb: linear-gradient(180deg, rgb(255 255 255 / 12.4%), rgb(255 255 255 / 8.6%));
-  --glass-edge: inset 0 1px 0 rgb(255 255 255 / 12%), inset 0 -1px 0 rgb(0 0 0 / 25%), inset 0 0 0 1px rgb(255 255 255 / 6%), 0 2px 8px rgb(0 0 0 / 25%);
-  --glass-thumb-edge: inset 0 1px 0 rgb(255 255 255 / 22%), inset 0 -1px 0 rgb(0 0 0 / 20%), 0 1px 3px rgb(0 0 0 / 35%);
+  --glass-fill: rgb(24 29 28 / 56%);
+  --glass-thumb: linear-gradient(180deg, #2a302e, #222826);
+  --glass-edge: inset 1px 1.5px 0 rgb(255 255 255 / 20%), inset -1px -1px 0 rgb(255 255 255 / 7%), 0 0 0 0.5px rgb(255 255 255 / 10%);
+  --glass-thumb-edge: inset 1px 1px 0 rgb(255 255 255 / 10%), 0 0 0 0.5px rgb(255 255 255 / 12%);
   --accent-border: transparent;
   --nav-active: rgb(255 255 255 / 6%);
   --nav-hover: rgb(255 255 255 / 3.5%);
@@ -154,12 +159,15 @@
   --font-display: "Figtree Variable", var(--font-sans);
   --font-sans: "Figtree Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Roboto,
     "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, "Cascadia Mono", Consolas, monospace;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", "JetBrains Mono", Menlo, "Cascadia Mono", Consolas, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", monospace;
 
-  --nav-height: 56px;
+  --nav-height: 60px;
   --sidebar-width: 232px;
   --toc-width: 208px;
   --layout-max-width: 1280px;
+
+  /* The soft band round the keyboard's focus. */
+  --focus-halo: color-mix(in srgb, var(--nsh-gallery-hue-green) 15%, transparent);
 
   color-scheme: dark;
 }
@@ -171,14 +179,14 @@ html.light {
   --background: #ffffff;
   --card: #ffffff;
   --popover: #ffffff;
-  --inset: #f2f2f4;
-  --raised: #f7f7f8;
-  --muted: #f2f2f4;
-  --border: #e2e2e6;
-  --input: #d8d8dd;
-  --divider: #ececef;
-  --line: #ececef;
-  --sidebar: #fafafa;
+  --inset: #f4f6f5;
+  --raised: #f7f9f8;
+  --muted: #f1f4f2;
+  --border: #dfe4e1;
+  --input: #d0d7d3;
+  --divider: #e9edeb;
+  --line: #e9edeb;
+  --sidebar: #ffffff;
   --sidebar-accent: #ffffff;
 
   --brand-hover: #000000;
@@ -186,18 +194,18 @@ html.light {
 
 
 
-  --finish-flat: inset 0 1px 0 #ffffff, inset 0 -1px 0 rgb(0 0 0 / 2.5%), 0 1px 2px rgb(16 20 30 / 5%);
-  --accent-border: #8cba22;
+  --finish-flat: none;
+  --accent-border: rgb(63 140 10 / 38%);
 
-  --code-bg: #f7f8fa;
-  --code-fg: #1d2129;
-  --code-keyword: #4a7d06;
-  --code-string: #2a7166;
-  --code-comment: #8a909a;
-  --code-fn: #2c53a8;
-  --code-type: #3c5f9e;
-  --code-number: #a35f00;
-  --code-property: #5b4a2a;
+  --code-bg: #f4f6f5;
+  --code-fg: #14201a;
+  --code-keyword: var(--nsh-gallery-hue-blue-text);
+  --code-string: var(--nsh-gallery-hue-green-text);
+  --code-comment: #7d8983;
+  --code-fn: var(--code-fg);
+  --code-type: var(--nsh-gallery-hue-violet-text);
+  --code-number: var(--nsh-gallery-hue-yellow-text);
+  --code-property: #4c5a54;
   --code-deletion: #cf222e;
 
   --grid-line: rgb(21 22 26 / 5%);
@@ -210,37 +218,40 @@ html.light {
   --shadow-panel: 0 20px 50px -24px rgb(16 20 30 / 24%);
   --shadow-dialog: 0 25px 60px -12px rgb(16 20 30 / 28%);
 
-  --nav-shadow: 0 1px 0 rgb(40 40 20 / 4%);
-  --nav-bg: color-mix(in srgb, var(--background) 74%, transparent);
-  --nav-line: var(--line);
+  --nav-glass: rgb(255 255 255 / 70%);
+  --nav-edge: inset 0 -1px 0 rgb(14 24 20 / 6%), 0 6px 16px -10px rgb(20 50 32 / 16%);
+  --liquid: rgb(255 255 255 / 72%);
+  --liquid-hover: rgb(255 255 255 / 96%);
+  --liquid-track: rgb(14 40 26 / 5%);
+  --liquid-edge: inset 0 1px 0 #ffffff, inset 0 -1px 0 #ffffff, 0 0 0 1px rgb(14 40 26 / 9%), 0 1px 2px rgb(14 40 26 / 5%);
   --highlight: #ffffff;
-  --band-tinted: #f7f7f8;
-  --logo-top: #a7d834;
-  --logo-body: #7cb015;
-  --logo-low: #8cc01d;
+  --band-tinted: #f4f6f5;
+  --logo-top: #b4f06c;
+  --logo-body: #74d32a;
+  --logo-low: #5dbf1c;
   /* The logo's green as text and lines: the same hue, deepened and a little
      quieter so it reads on white (5.1:1). */
-  --citrus: #4b7a1a;
-  --doc-link: #4b7a1a;
-  --doc-link-hover: #3b6c06;
-  --important: #4b7a1a;
+  --citrus: #2f7a0c;
+  --doc-link: #2f7a0c;
+  --doc-link-hover: #1f5c04;
+  --important: #2f7a0c;
   --segment-track: var(--nsh-gallery-well);
 }
 /* Over the gallery theme's light tokens, which load after this file. */
 html.light:root {
   /* The primary button takes the shared theme's citrus fill (`accent`). */
-  --logo-edge: #3f6606;
-  --logo-shine: #d4f178;
-  --logo-bead-lo: #1b1e24;
-  --logo-bead-hi: #565c66;
-  --logo-bead-rim: #07080a;
+  --logo-edge: #3f8c0a;
+  --logo-shine: #e6ffc4;
+  --logo-bead-lo: #0b1210;
+  --logo-bead-hi: #3b4a42;
+  --logo-bead-rim: #000000;
   --code-surface: rgb(24 24 27 / 2.5%);
   --chip-bg: rgb(21 22 26 / 5.5%);
   --chip-edge: rgb(21 22 26 / 4%);
-  --glass-fill: rgb(255 255 255 / 62%);
-  --glass-thumb: linear-gradient(180deg, #ffffff, rgb(255 255 255 / 81.1%));
-  --glass-edge: inset 0 1px 0 rgb(255 255 255 / 95%), inset 0 -1px 0 rgb(0 0 0 / 5%), inset 0 0 0 1px rgb(0 0 0 / 6%), 0 2px 8px rgb(16 20 30 / 8%);
-  --glass-thumb-edge: inset 0 1px 0 #ffffff, inset 0 -1px 0 rgb(0 0 0 / 6%), 0 1px 3px rgb(16 20 30 / 14%);
+  --glass-fill: rgb(255 255 255 / 58%);
+  --glass-thumb: linear-gradient(180deg, #ffffff, #fafbfa);
+  --glass-edge: inset 1px 1.5px 0 rgb(255 255 255 / 95%), 0 0 0 0.5px rgb(14 24 20 / 12%);
+  --glass-thumb-edge: 0 0 0 0.5px rgb(14 24 20 / 16%), 0 1px 2px rgb(14 24 20 / 6%);
   --nav-active: rgb(0 0 0 / 4.5%);
   --nav-hover: rgb(0 0 0 / 2.8%);
   --callout-tint: 7%;
@@ -315,7 +326,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 
 ::selection { background: color-mix(in srgb, var(--selection) 35%, transparent); }
 
-:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; box-shadow: 0 0 0 4px var(--focus-halo); }
 
 /* Scrollbars. Chromium (Chrome, Edge) and Safari style them with the
    ::-webkit-scrollbar pseudo-elements, Firefox only with the standard
@@ -376,19 +387,41 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
    Top bar
    ==================================================================== */
 
+/* The theme change (src/lib/theme-change.ts). */
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 200ms; animation-timing-function: ease; }
+[data-theme-changing] *, [data-theme-changing] *::before, [data-theme-changing] *::after { transition: none !important; }
+
+/* What belongs to one theme only: the mark's two drawings, and pictures made for one ground. */
+html.light .on-dark, html:not(.light) .on-light { display: none; }
+
+/* The bar runs across the whole window. At the top of the page it is flat:
+   nothing but its words on the page's own ground. Once the page has moved
+   under it (`data-raised`, set in Nav.astro) it is a flat pane of frosted
+   glass: one even tint, a faint line under it and a soft shadow. */
 .site-nav {
   position: sticky;
   top: 0;
   z-index: 40;
   height: var(--nav-height);
-  border-bottom: 1px solid var(--nav-line);
-  background: var(--nav-bg);
-  /* The standard property alone: the build writes Safari's prefix (`cssTarget`
-     in astro.config.mjs). */
-  backdrop-filter: blur(18px) saturate(1.4);
 }
+.site-nav::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--nav-glass);
+  box-shadow: var(--nav-edge);
+  /* The standard property alone: the build writes Safari's prefix
+     (`cssTarget` in astro.config.mjs). */
+  backdrop-filter: blur(14px) saturate(1.7);
+  opacity: 0;
+  transition: opacity 220ms ease;
+}
+.site-nav[data-raised]::before { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .site-nav::before { transition: none; } }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .site-nav { background: var(--background); }
+  .site-nav::before { background: var(--background); }
 }
 
 .site-nav__inner {
@@ -421,12 +454,12 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   color: var(--muted-foreground);
 }
 .site-nav__projects summary::-webkit-details-marker { display: none; }
-.site-nav__projects summary:hover { background: var(--nav-hover); color: var(--foreground); }
+.site-nav__projects summary:hover { color: var(--foreground); }
 .site-nav__projects summary svg { width: 1rem; height: 1rem; }
 .site-nav__projects-menu {
   position: absolute; top: calc(100% + 0.5rem); inset-inline-start: 0; z-index: 50; width: max-content; padding: 0.35rem;
-  border: 1px solid var(--line); border-radius: 10px; background: var(--background);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.18);
+  border: 1px solid var(--nsh-gallery-finish-menu-border-color); border-radius: 14px; background: var(--popover);
+  box-shadow: var(--nsh-gallery-finish-menu-box-shadow);
 }
 .site-nav__projects-menu a {
   display: flex; align-items: center; gap: 0.65rem; padding: 0.5rem 0.65rem; border-radius: 8px;
@@ -444,33 +477,36 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   font-variant-numeric: tabular-nums;
 }
 .site-nav__versions summary::-webkit-details-marker { display: none; }
-.site-nav__versions summary:hover, .site-nav__versions[open] summary { background: var(--nav-hover); color: var(--foreground); }
+.site-nav__versions summary:hover, .site-nav__versions[open] summary { color: var(--foreground); }
 .site-nav__versions summary svg { width: 0.875rem; height: 0.875rem; }
 .site-nav__versions-menu {
-  position: absolute; top: calc(100% + 0.5rem); inset-inline-end: 0; z-index: 50; min-width: 9rem; padding: 0.35rem;
-  border: 1px solid var(--line); border-radius: 10px; background: var(--background);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.18);
+  position: absolute; top: calc(100% + 0.5rem); inset-inline-end: 0; z-index: 50; min-width: 10rem; padding: 0.35rem;
+  max-height: calc(100dvh - var(--nav-height) - 1rem); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none;
+  border: 1px solid var(--nsh-gallery-finish-menu-border-color); border-radius: 16px; background: var(--popover);
+  box-shadow: var(--nsh-gallery-finish-menu-box-shadow);
 }
 .site-nav__versions-menu a {
-  display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.4rem 0.6rem;
-  border-radius: 6px; color: var(--foreground); text-decoration: none; font-size: 0.8125rem;
+  display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 1.875rem; padding: 0.2rem 0.7rem;
+  border-radius: 11px; color: var(--foreground); text-decoration: none; font-size: 0.8125rem; white-space: nowrap;
 }
 .site-nav__versions-menu a span { color: var(--muted-foreground); font-size: 0.75rem; }
-.site-nav__versions-menu a:hover, .site-nav__versions-menu a.is-current { background: var(--nav-hover); }
+.site-nav__versions-menu a:hover { background: var(--nav-hover); }
+/* Where the reader is: a green bead at the end of its line. */
+.site-nav__versions-menu a.is-current::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--nsh-gallery-primary); flex: none; }
 .site-nav__versions-menu a.site-nav__versions-releases { margin-top: 4px; position: relative; }
 .site-nav__versions-menu a.site-nav__versions-releases::before { content: ""; position: absolute; left: 0; right: 0; top: -3px; border-top: 1px solid var(--line); }
 
 .site-nav__logo { width: 1.5rem; height: 1.5rem; }
 
-.site-nav__links { display: flex; align-items: center; gap: 0.15rem; min-width: 0; }
+.site-nav__links { display: flex; align-items: center; gap: 0.375rem; min-width: 0; }
 
 .site-nav__link {
   display: inline-flex;
   align-items: center;
   height: 2rem;
-  padding: 0 calc(0.65rem - 1px);
+  padding: 0 calc(0.625rem - 1px);
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: 99px;
   color: color-mix(in srgb, var(--foreground) 72%, var(--muted-foreground));
   font-size: 0.875rem;
   font-weight: 500;
@@ -483,7 +519,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 /* The top nav's current section stays quiet; the sidebar carries the lit selection, so a docs page shows one, not two. */
 .site-nav__link.active { background: var(--nav-active, var(--nav-hover)); color: var(--foreground); font-weight: 600; }
 
-.site-nav__actions { display: flex; align-items: center; gap: 0.25rem; margin-inline-start: auto; }
+.site-nav__actions { display: flex; align-items: center; gap: 0.5rem; margin-inline-start: auto; }
 
 .site-nav__burger { display: none; }
 .site-nav__social { display: none; }
@@ -499,19 +535,38 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   gap: 0.45rem;
   width: 13rem;
   height: 2rem;
-  margin-inline-end: 0.35rem;
   padding-block: 0;
   padding-inline: 0.6rem 0.4rem;
   /* Opens the search dialog; it looks like the Input it leads to (ui.css). */
-  border: 1px solid var(--input);
-  border-radius: var(--radius-control);
-  background: var(--card);
-  color: var(--faint);
+  border: 1px solid color-mix(in srgb, var(--foreground) 13%, transparent);
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--card) 45%, transparent);
+  color: var(--muted-foreground);
   font-size: 0.8125rem;
   cursor: pointer;
   transition: border-color 140ms ease, color 140ms ease;
 }
-.site-nav__search-btn:hover { border-color: color-mix(in srgb, var(--input) 70%, var(--foreground)); color: var(--muted-foreground); }
+/* What sits in the bar is liquid glass: one even clear tint, a hairline of
+   light along the top and the foot alike, and a breath of light inside each.
+   A row of choices lies in a flat well, and only the chosen one is glass. */
+.site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary, .theme-switch [aria-checked="true"]) {
+  border-color: transparent;
+  border-radius: 99px;
+  background: var(--liquid);
+  box-shadow: var(--liquid-edge);
+}
+.site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary):hover, .site-nav__versions[open] summary { background: var(--liquid-hover); }
+.site-nav .theme-switch { background: var(--liquid-track); box-shadow: none; }
+.site-nav .site-nav__search-key { border: 0; background: none; box-shadow: none; color: var(--faint); }
+/* Of the links only the current one is glass; the pointer brings a flat tint,
+   so two neighbours never read as one shape. */
+.site-nav__projects summary { border-radius: 99px; }
+.site-nav__projects summary:hover { background: var(--liquid); box-shadow: var(--liquid-edge); }
+@media (min-width: 1141px) {
+  .site-nav__link.active { background: var(--liquid); box-shadow: var(--liquid-edge); }
+  .site-nav__link:not(.active):hover { background: var(--liquid-track); }
+}
+.site-nav__search-btn:hover { color: var(--foreground); }
 .site-nav__search-hint { margin-inline-end: auto; white-space: nowrap; }
 
 /* Eight sections and the actions share one row: the search box narrows,
@@ -523,8 +578,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 }
 
 @media (max-width: 1260px) {
-  .site-nav__search-btn { width: 2rem; margin-inline-end: 0; padding: 0; justify-content: center; border-color: transparent; background: transparent; box-shadow: none; color: var(--muted-foreground); }
-  .site-nav__search-btn:hover { border-color: transparent; }
+  .site-nav__search-btn { width: 2rem; margin-inline-end: 0; padding: 0; justify-content: center; border-color: transparent; color: var(--muted-foreground); }
   .site-nav__search-btn .site-nav__search-key { display: none; }
   .site-nav__search-hint { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
@@ -534,25 +588,24 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .site-nav__links {
     display: none;
     position: absolute;
-    top: calc(100% + 1px);
-    left: -1.5rem;
-    right: -1.5rem;
+    top: calc(100% + 8px);
+    left: -0.5rem;
+    right: -0.5rem;
     flex-direction: column;
     align-items: stretch;
     gap: 0.1rem;
-    padding: 0.5rem 1.5rem 1rem;
-    border-bottom: 1px solid var(--border);
-    background: var(--card);
-    box-shadow: var(--shadow-panel);
+    padding: 0.75rem;
+    border: 1px solid var(--nsh-gallery-finish-menu-border-color);
+    border-radius: 24px;
+    background: var(--popover);
+    box-shadow: var(--nsh-gallery-finish-menu-box-shadow);
   }
   .site-nav__links.is-open { display: flex; }
   .site-nav__link { height: 2.5rem; padding: 0 0.6rem; font-size: 0.95rem; color: var(--foreground); }
 }
 
 @media (max-width: 640px) {
-  .site-nav__inner { width: calc(100% - 2rem); }
-  .site-nav__links { left: -1rem; right: -1rem; padding-inline: 1rem; }
-  .site-nav__actions { gap: 0; }
+  .site-nav__actions { gap: 0.25rem; }
   .site-nav__actions > a:is([aria-label="GitHub"], [aria-label="X"], [aria-label="Discord"]) { display: none; }
   .site-nav__social { display: flex; flex-wrap: wrap; gap: 0.1rem; margin-top: 0.4rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
   .site-nav__social .site-nav__link { color: var(--muted-foreground); font-size: 0.875rem; }
@@ -968,8 +1021,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .doc-code-copy svg { width: 0.85rem; height: 0.85rem; }
 
   /* Code tabs (remark-code-tabs.js): the same card as a code block, its
-     header row a segmented control with a tab per language, as the demo
-     panels' Preview / Source switch; the copy button stays in the row. */
+     header row a plain word per language, the chosen one underlined, as the
+     demo panels' Preview / Source switch; the copy button stays in the row. */
   .code-tabs {
     position: relative;
     margin-block: 1rem;
@@ -983,9 +1036,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .code-tabs__head {
     display: flex;
     align-items: center;
-    /* One gap on every side, so the corners nest: the card's 10px, the
-       track's 6px, the thumb's 4px. */
-    padding: 4px 2.6rem 4px 4px;
+    min-height: 34px;
+    padding: 0 2.6rem 0 14px;
     border-bottom: 1px solid var(--divider);
     overflow-x: auto;
     scrollbar-width: none;
@@ -1305,8 +1357,8 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  min-height: 2.75rem;
-  padding: 0.4rem 0.5rem;
+  min-height: 2.25rem;
+  padding: 4px;
   border-bottom: 1px solid var(--divider);
   background: transparent;
   font-size: 0.8rem;
@@ -1348,11 +1400,24 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 /* The panel's bar names the file already. */
 .demo__stage .phone__bar { display: none; }
 
-.demo__code { max-height: 42rem; overflow: auto; }
+/* The scrollbar lies on the code's own ground, not on a strip of the card's. */
+.demo__code { max-height: 42rem; overflow: auto; background: linear-gradient(var(--code-surface), var(--code-surface)) var(--card); }
+.demo .demo__code :is(pre, code) { background: transparent !important; }
 .demo__body > [role="tabpanel"]:not([data-active]) { display: none; }
 .demo .demo__code pre { margin: 0; border: 0; border-radius: 0; box-shadow: none; }
 .demo .demo__code pre::before { display: none; }
 .demo--source-only .demo__code { max-height: 32rem; }
+.demo--source-only .demo__bar { padding-inline: 0.75rem; }
+/* Tabs in the corner of a card: their corners share the card's centers, 4px and 6px in. */
+/* The tabs of a code block are plain words on its header; a line under the chosen one lies on the header's own rule. */
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { align-self: stretch; display: flex; gap: 16px; height: auto !important; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { position: relative; height: auto; min-width: 0; padding: 0 2px !important; border: 0 !important; border-radius: 0 !important; background: none !important; box-shadow: none !important; color: var(--muted-foreground); font-size: 13px; transition: color 120ms; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):is(:hover, :focus-visible, [aria-selected="true"], [aria-pressed="true"], [data-state="on"]) { color: var(--foreground); }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"])::before { display: none; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"])::after { content: ""; position: absolute; inset: auto 0 0; width: auto; height: 2px; border-radius: 2px 2px 0 0; background: var(--foreground); opacity: 0; transition: opacity 120ms; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):is([aria-selected="true"], [aria-pressed="true"], [data-state="on"])::after { opacity: 1; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):focus-visible { outline: 0 !important; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):focus-visible::after { background: var(--ring); opacity: 1; }
 
 .demo--missing { padding: 1rem; color: var(--destructive); font-size: 0.875rem; }
 
@@ -1405,7 +1470,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 
 /* ====================================================================
    Page heads: the inner pages open as the home page's sections do, a
-   Figtree title over a quiet lead, with the banner's halftone fading in
+   Figtree title over a quiet lead, with the hero's soft green light
    at the top right.
    ==================================================================== */
 .page-head { position: relative; isolation: isolate; }
@@ -1413,26 +1478,24 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   content: "";
   position: absolute;
   z-index: -1;
-  top: -3rem;
-  right: calc(-1 * min(40vw, 32rem));
-  width: min(70vw, 52rem);
-  height: calc(100% + 5rem);
-  background-image: radial-gradient(circle, color-mix(in srgb, var(--foreground) 16%, transparent) 1.1px, transparent 1.6px);
-  background-size: 15px 15px;
-  mask-image: radial-gradient(55% 65% at 70% 25%, black, transparent);
+  /* From under the bar and as wide as the page, whatever the title's own
+     width: both lights end inside it, so neither shows an edge. */
+  top: calc(-3rem - var(--nav-height));
+  left: 0;
+  width: min(100vw - 3rem, var(--layout-max-width));
+  height: calc(100% + 9rem + var(--nav-height));
+  background:
+    radial-gradient(34% 62% at 64% 6%, var(--page-light), transparent),
+    radial-gradient(26% 40% at 36% 0%, var(--page-light), transparent);
   pointer-events: none;
+  --page-light: rgb(44 160 16 / 24%);
 }
-html.light .page-head::before { background-image: radial-gradient(circle, rgb(52 60 78 / 20%) 1.1px, transparent 1.6px); }
+html.light .page-head::before { --page-light: rgb(150 232 78 / 26%); }
 .page-head h1 { margin: 0; font-size: clamp(2.4rem, 4.6vw, 3.6rem); font-weight: 600; line-height: 1.04; letter-spacing: -0.03em; text-wrap: balance; }
 .page-head--compact h1 { font-size: clamp(1.9rem, 3vw, 2.4rem); }
-.page-head--compact::before { top: -2rem; height: calc(100% + 3rem); }
 .page-head__kicker { color: var(--muted-foreground); }
 .page-head__lead { max-width: 40rem; color: var(--muted-foreground); font-size: 1.05rem; line-height: 1.6; }
 html[lang^="zh"] .page-head h1 { letter-spacing: 0; line-height: 1.2; }
-@media (max-width: 900px) {
-  /* The copy takes the width: the field stays in the corner above it. */
-  .page-head::before { right: 0; width: 100%; mask-image: radial-gradient(60% 9rem at 100% 0, black, transparent); }
-}
 
 /* Figures line up across rows and stay put when a value changes. */
 .prose td, .prose th, table td { font-variant-numeric: tabular-nums; }

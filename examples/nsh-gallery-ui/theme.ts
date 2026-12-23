@@ -197,41 +197,23 @@ export interface Finish {
   backdropFilter?: string;
 }
 
-/** Where a popup's surface can be glass: the backdrop's blur reaches what
- * is under it. Elsewhere `menu` keeps its opaque fill, or the text under it
- * would show through sharp. */
-const frosts = platform.os === "web" || platform.os === "macos" || platform.os === "ios";
-
-/** `menu` as glass (`frost`, a translucent fill over a blur) where the platform has it. */
-function floating<T extends { menu: Finish; frost: { backgroundColor: string; backdropFilter: string } }>(all: T): T {
-  return frosts ? { ...all, menu: { ...all.menu, ...all.frost } } : all;
-}
-
 /**
- * Surfaces and their edges: a card is one flat fill in one solid hairline.
- * A raised control on the dark page has an edge clearly lighter than its fill,
- * a fill a touch lighter at the top and a one-point drop without blur, so
- * its outline stays crisp. Only floating surfaces (`menu`,
- * `glass`) are translucent, over a blur, with a light top edge and a drop.
- * `accent`, the one main action, is the brand's citrus fill under a dark
- * label; `light`, what is checked or filled (a
- * box, a switch, a slider's run), a neutral slate. The green itself is for
- * the brand, links and data. `hover` and `pressed` are a raised control's states, `fill` a
- * slider's or a meter's run of the accent; `knob` a switch's knob on its
- * sunk track, `knobOn` the one on the slate, its opposite in tone.
- * `thumb` is a segmented control's or a tab strip's selected segment on
- * its sunk track, flat like the rest.
- * `on` is what stays on (a toggle, a chosen tool, a selected button): a
- * fill that stands off every surface it sits on, and off a raised control
- * at rest, further than a hover does, so on and off read apart at a
- * glance. Dark, a step lighter than the raised fill; light, where a raised
- * fill is all but the color of the card and the inset under it, a deeper
- * neutral with an edge. `groove` is a hairline's lip of light under it, a
- * menu's separator cut into the surface.
+ * Surfaces and their edges, in the glass of the mark, lit from the upper
+ * left. A card is one flat fill in one hairline; a raised control is white
+ * glass (`raised`, and its `hover` and `pressed`, which only shade). What is
+ * lit is green glass: `accent`, the one main action (`accentHover`,
+ * `accentPressed`), `light`, what is checked, and `fill`, a slider's or a
+ * meter's run. `knob` is the white bead on a track (`knobOn` the same bead
+ * on a lit one). `danger` (`dangerPressed`) is clear glass with a breath of
+ * red. `thumb` is a segmented control's or a tab strip's selected segment.
+ * `on` is what stays on (a toggle, a chosen tool): a pale green fill.
+ * What opens over the page (`menu`) is an opaque sheet; `glass` is for what
+ * stays over a picture or moving content. `groove` is the lip under a
+ * menu's separator.
  */
 export const finish = themed<
-  Record<"card" | "inset" | "field" | "raised" | "hover" | "pressed" | "light" | "accent" | "track" | "fill" | "knob" | "knobOn" | "pill" | "thumb" | "on" | "chip" | "glass" | "menu" | "groove", Finish>
->(floating(finishes.dark), floating(finishes.light));
+  Record<"card" | "inset" | "field" | "raised" | "hover" | "pressed" | "light" | "accent" | "accentHover" | "accentPressed" | "danger" | "dangerPressed" | "track" | "fill" | "knob" | "knobOn" | "pill" | "thumb" | "on" | "chip" | "glass" | "menu" | "groove", Finish>
+>(finishes.dark, finishes.light);
 
 export type Tone = "neutral" | "accent" | "info" | "warn" | "danger" | "up" | "down";
 
@@ -323,14 +305,14 @@ export const ghostFill = () => (terminal ? token("secondary") : "transparent");
 
 /**
  * The keyboard focus (`focusVisibleStyle`: not after a click or a tap): the
- * edge turns the theme's muted olive `ring` and a 3-point halo of it lies
+ * edge turns the theme's pale green `ring` and a 3-point halo of it lies
  * around the view (`offset` moves the halo out from the edge).
  */
 export const focusRing = (offset = 0): ViewStyle => ({
   borderColor: token("ring"),
   outlineStyle: "solid",
   outlineWidth: 3,
-  outlineColor: isDark() ? "rgba(160,170,190,0.14)" : "rgba(100,110,130,0.14)",
+  outlineColor: alpha(token("hue-green"), isDark() ? 0.14 : 0.17),
   outlineOffset: offset,
 });
 

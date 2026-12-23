@@ -21,9 +21,9 @@ export const sliderValueStyle = (): TextStyle => ({ color: alpha(colors.text, 0.
 
 /**
  * A `Slider`'s parts (spread them: `<Slider {...sliderLook()}>`): a rail
- * sunk into the surface and a round thumb on it: a 6-point rail and a
+ * sunk into the surface and a round thumb on it: a 4-point rail and a
  * 14-point thumb with a pointer (a 20-point band around the rail takes
- * presses), 8 and 20 on a touch screen (a 32-point band). Under the pointer the thumb lightens, the
+ * presses), 6 and 20 on a touch screen (a 32-point band). Under the pointer the thumb lightens, the
  * keyboard's focus rings the thumb in the theme's `ring` (not after a press
  * or a drag), a disabled slider fades to 50% (transitions still with reduced
  * motion).
@@ -46,7 +46,7 @@ export function sliderLook(o: SliderLookOptions = {}) {
   return {
     class: o.value ? "flex-row items-center gap-2" : undefined,
     trackClass: `${band} ${o.value ? "flex-1" : ""} cursor-pointer ${fade} disabled:opacity-50 disabled:cursor-not-allowed`,
-    indicatorClass: `${vertical ? (pointer ? "w-1.5" : "w-2") + " h-full" : pointer ? "h-1.5" : "h-2"} rounded-full`,
+    indicatorClass: `${vertical ? (pointer ? "w-1" : "w-1.5") + " h-full" : pointer ? "h-1" : "h-1.5"} rounded-full`,
     get indicatorStyle(): ViewStyle {
       return {
         backgroundColor: colors.track,

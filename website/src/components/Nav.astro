@@ -199,6 +199,11 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
 </header>
 
 <script>
+  // Flat at the top of the page, a sheet of glass once the page is under it.
+  const bar = document.querySelector<HTMLElement>('.site-nav');
+  const raise = () => bar?.toggleAttribute('data-raised', scrollY > 4);
+  addEventListener('scroll', raise, { passive: true });
+  raise();
   const menus = document.querySelectorAll<HTMLDetailsElement>('.site-nav__projects, .site-nav__versions');
   document.addEventListener('click', (event) => {
     const target = event.target as HTMLElement;
