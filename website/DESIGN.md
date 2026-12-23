@@ -263,7 +263,10 @@ disabled on Dark.
 - The name is a glass chip at the lower start corner, shown on hover and focus,
   and always on touch.
 - The stage's height follows the screen, not the demo, with the effect's name
-  in view below it. The app fills it, unframed, as on the reader's own device.
+  in view below it. An effect in the style of a website or desktop app
+  (`stage: 'wide'`) fills it, unframed. One in the style of a phone app
+  (`stage: 'phone'`) runs in a plain, drawn, dark phone of 390 by 844 points,
+  scaled to fit; on a phone's screen it fills the stage without the frame.
 
 ## Motion
 

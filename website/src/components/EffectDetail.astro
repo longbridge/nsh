@@ -1,8 +1,9 @@
 ---
 // An effect's page: the demo running on a big stage, what it is and where it
 // helps, its source, and the effects next to it. The stage is the site's demo
-// player (`play/index.html#<demo>`) without a frame or an idiom of our
-// choosing: the app sees the reader's own device.
+// player (`play/index.html#<demo>`), live. A `wide` effect fills it and sees the
+// reader's own device; a `phone` one runs as on a phone, in a drawn frame, and
+// on a phone's screen fills the stage without it.
 import EffectTile from './EffectTile.astro';
 import Badge from './ui/Badge.astro';
 import Button from './ui/Button.astro';
@@ -23,6 +24,8 @@ const at = effects.findIndex((other) => other.id === effect.id);
 const around = (step: number) => effects[(at + step + effects.length) % effects.length];
 const related = relatedEffects(effect, effects);
 const player = `${BASE}play/index.html?theme=dark#${effect.demo}`;
+const framed = effect.stage === 'phone';
+const staged = framed ? player.replace('?', '?idiom=phone&') : player;
 const file = `${effect.demo}.tsx`;
 const code = await highlight(demoSource(effect.demo) ?? '');
 const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -49,9 +52,9 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     )}
   </div>
 
-  <div class="effect__stage">
+  <div class="effect__stage" data-stage={effect.stage}>
     {hasPlayer()
-      ? <iframe src={player} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
+      ? <div class="effect__device"><iframe src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe></div>
       : <p>Run it on a simulator or device: <code>nsh run website/demos/{file}</code></p>}
   </div>
 
@@ -136,15 +139,42 @@ const external = arrow('M7 7h10v10M7 17 17 7');
      name shows under it on the first screen. `svh`: a phone's address bar
      coming and going does not resize the app. */
   .effect__stage {
-    height: clamp(30rem, 100svh - var(--nav-height) - 11rem, 48rem);
+    height: clamp(38rem, 100svh - var(--nav-height) - 11rem, 48rem);
     overflow: hidden;
     border: 1px solid var(--border);
     border-radius: 14px;
     background: var(--background);
   }
+  .effect__device { height: 100%; }
   .effect__stage iframe { display: block; width: 100%; height: 100%; border: 0; color-scheme: dark; }
   .effect__stage p { display: grid; place-content: center; gap: 0.5rem; height: 100%; margin: 0; padding: 1rem; color: var(--muted-foreground); font-size: 0.875rem; text-align: center; }
   .effect__stage code { color: var(--foreground); font: 0.8125rem/1.5 var(--font-mono); overflow-wrap: anywhere; }
+
+  /* A phone of 390 by 844 points, scaled as a whole to the stage's height, so
+     the app keeps its layout. `tan(atan2(a, b))` is a / b without its unit. */
+  .effect__stage[data-stage="phone"] { height: clamp(38rem, 100svh - var(--nav-height) - 11rem, 57rem); }
+  @media (min-width: 641px) {
+    .effect__stage[data-stage="phone"] { display: grid; place-items: center; container-type: size; background: var(--muted); }
+    [data-stage="phone"] .effect__device {
+      --scale: min(1, tan(atan2(100cqh - 2.5rem, 864px)));
+      box-sizing: content-box;
+      width: calc(390px * var(--scale));
+      height: calc(844px * var(--scale));
+      padding: calc(9px * var(--scale));
+      overflow: hidden;
+      border: 1px solid var(--border-hover);
+      border-radius: calc(53px * var(--scale));
+      background: #050607;
+      box-shadow: 0 24px 60px rgb(0 0 0 / 0.45);
+    }
+    [data-stage="phone"] iframe {
+      width: 390px;
+      height: 844px;
+      border-radius: 44px;
+      transform: scale(var(--scale));
+      transform-origin: 0 0;
+    }
+  }
 
   .effect__about { display: flex; align-items: start; justify-content: space-between; gap: 1rem 2rem; padding-block: 1.5rem 2.5rem; }
   .effect__about h1 { margin: 0; font-size: clamp(1.9rem, 3vw, 2.4rem); font-weight: 600; line-height: 1.1; letter-spacing: -0.03em; }
@@ -179,7 +209,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     .effect { width: calc(100% - 2rem); }
     .effect__bar :is(a) { min-height: 2.75rem; }
     /* Room beside and below to scroll the page past the demo. */
-    .effect__stage { height: clamp(28rem, 100svh - var(--nav-height) - 9rem, 44rem); }
+    .effect__stage, .effect__stage[data-stage="phone"] { height: 45rem; }
     .effect__about { flex-direction: column; }
     .effect__actions [data-slot="button"] { min-height: 2.75rem; }
     .effect__actions [data-size="icon"] { min-width: 2.75rem; }

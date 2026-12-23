@@ -8,8 +8,11 @@ import { join } from 'node:path';
 export const CATEGORIES = ['Controls', 'Transitions', 'Cards', 'Text'] as const;
 export type Category = (typeof CATEGORIES)[number];
 
-export const TECHNIQUES = ['Drag', 'Spring', 'Shader', '3D', 'Shared element', 'Text'] as const;
+export const TECHNIQUES = ['Drag', 'Spring', 'Shader', '3D', 'Text'] as const;
 export type Technique = (typeof TECHNIQUES)[number];
+
+/** How a page shows the running demo: filling the stage, or in a phone's frame. */
+export type StageKind = 'wide' | 'phone';
 
 export type Platform = 'iOS' | 'Android' | 'macOS' | 'Windows' | 'Linux' | 'Web';
 
@@ -20,6 +23,8 @@ export interface Effect {
   /** The demo's name: `demos/<demo>.tsx`. */
   demo: string;
   category: Category;
+  /** `phone` for an effect in the style of a phone app, `wide` for one of a website or desktop app. */
+  stage: StageKind;
   /** The tile's height on the wall for a width of `TILE_WIDTH`. */
   height: number;
   /** What it does, in one line. */
@@ -41,6 +46,7 @@ export const EFFECTS: Effect[] = [
     name: 'Card pack',
     demo: 'fx-card-pack',
     category: 'Cards',
+    stage: 'wide',
     height: 560,
     description: 'Tear the foil open along the top, then turn the cards one by one until the rare one.',
     goodFor: 'Good for rewards, collectibles and first-run surprises.',
@@ -53,10 +59,11 @@ export const EFFECTS: Effect[] = [
     name: 'Liquid glass tab bar',
     demo: 'fx-liquid-glass-tabs',
     category: 'Controls',
+    stage: 'phone',
     height: 380,
-    description: 'A bar of glass that frosts and bends what scrolls behind it, with a pill that stretches as it moves.',
+    description: 'A bar of glass that bends what scrolls behind it, with a pill to drag between tabs and a status menu that grows out of the bar.',
     goodFor: 'Good for the main navigation of media and photo apps.',
-    techniques: ['Spring', 'Shader'],
+    techniques: ['Drag', 'Spring', 'Shader'],
     inspiredBy: {
       name: 'Liquid Glass tab bar with expanding status menu',
       url: 'https://kitesmotion.com/a/liquid-glass-tab-bar-with-expanding-status-menu-930074',
@@ -68,6 +75,7 @@ export const EFFECTS: Effect[] = [
     name: 'Holographic card',
     demo: 'fx-holographic-card',
     category: 'Cards',
+    stage: 'wide',
     height: 440,
     description: 'A card that tilts with the pointer while the color and shine of its foil follow the angle.',
     goodFor: 'Good for wallets, memberships and rewards.',
@@ -83,8 +91,9 @@ export const EFFECTS: Effect[] = [
     name: 'Delete to dust',
     demo: 'fx-delete-to-dust',
     category: 'Transitions',
+    stage: 'phone',
     height: 380,
-    description: 'A deleted photo breaks into fine grains that drift away, and comes back on undo.',
+    description: 'A deleted photo breaks into grains that drift away, or burns from its edge, and comes back on undo.',
     goodFor: 'Good for deleting photos, messages and notes.',
     techniques: ['Shader'],
     inspiredBy: {
@@ -98,10 +107,11 @@ export const EFFECTS: Effect[] = [
     name: 'Genie minimize',
     demo: 'fx-genie-minimize',
     category: 'Transitions',
+    stage: 'wide',
     height: 340,
-    description: 'A window is drawn into its dock icon along a curved funnel, and pours back out on a click.',
+    description: 'Windows you can drag pour into their dock icons along a curved funnel, and back out on a click.',
     goodFor: 'Good for windows, players and panels that step aside.',
-    techniques: ['Spring', 'Shader'],
+    techniques: ['Drag', 'Spring', 'Shader'],
     inspiredBy: {
       name: 'macOS genie minimise effect for the web',
       url: 'https://kitesmotion.com/a/macos-genie-minimise-effect-for-the-web-775318',
@@ -113,6 +123,7 @@ export const EFFECTS: Effect[] = [
     name: 'Gooey switch',
     demo: 'fx-gooey-switch',
     category: 'Controls',
+    stage: 'wide',
     height: 260,
     description: 'A switch whose knob is a drop of liquid: it stretches, snaps across and pulls a tail behind it.',
     goodFor: 'Good for one setting that deserves attention.',
@@ -128,8 +139,9 @@ export const EFFECTS: Effect[] = [
     name: 'Ripple transition',
     demo: 'fx-ripple-transition',
     category: 'Transitions',
+    stage: 'wide',
     height: 400,
-    description: 'A tap sends a ripple across the picture, and the next one surfaces behind the wave.',
+    description: 'A tap sends a ripple across the picture and the next one surfaces behind it; quick taps overlap.',
     goodFor: 'Good for galleries, covers and onboarding.',
     techniques: ['Shader'],
     inspiredBy: {
@@ -143,10 +155,11 @@ export const EFFECTS: Effect[] = [
     name: 'Mini player',
     demo: 'fx-mini-player',
     category: 'Transitions',
+    stage: 'phone',
     height: 480,
     description: 'A small player grows into the full one, and follows the finger back down.',
     goodFor: 'Good for music, podcasts and calls in progress.',
-    techniques: ['Drag', 'Spring', 'Shared element'],
+    techniques: ['Drag', 'Spring', 'Shader'],
     inspiredBy: {
       name: 'Mini-player that expands like Apple Music',
       url: 'https://kitesmotion.com/a/mini-player-that-expands-like-apple-music-281378',
@@ -158,6 +171,7 @@ export const EFFECTS: Effect[] = [
     name: 'Rolling numbers',
     demo: 'fx-rolling-numbers',
     category: 'Text',
+    stage: 'wide',
     height: 260,
     description: 'Each digit rolls to its next value on its own, while signs and separators slide into place.',
     goodFor: 'Good for balances, counters and live figures.',
@@ -170,7 +184,7 @@ export const EFFECTS: Effect[] = [
   },
 ];
 
-/** A category or technique in an address: `Shared element` → `shared-element`. */
+/** A category or technique in an address: `Page turn` → `page-turn`. */
 export const slugOf = (name: string) => name.toLowerCase().replace(/\s+/g, '-');
 
 const ROOT = process.cwd();
