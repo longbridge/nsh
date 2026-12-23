@@ -467,6 +467,10 @@ pub(crate) struct Prepared {
     joined: Cell<bool>,
     /// Font size of the spans, by the byte offset each ends at.
     sizes: Vec<(u32, f32)>,
+    /// How far each span's baseline is above its line's (points,
+    /// `ResolvedTextStyle::baseline_shift`), by the byte offset it ends at;
+    /// empty when none is shifted.
+    shifts: Vec<(u32, f32)>,
     /// Extra width lines may take when breaking (Pango units): letter
     /// spacing ends a line measured without a width, but counts when a
     /// width is set.
@@ -541,6 +545,8 @@ struct ReflowRun {
     /// line height, as Pango boxes each run of a line.
     above: i32,
     below: i32,
+    /// How far its baseline is above the line's (points).
+    shift: f32,
 }
 
 /// A line broken from a [`Reflow`].
@@ -653,6 +659,31 @@ type LayoutPool = RefCell<Vec<pango::Layout>>;
 /// At most this many spare layouts per direction.
 const LAYOUT_POOL_SIZE: usize = 256;
 
+impl Prepared {
+    /// How far the baseline of the text at the byte offset `byte` is above
+    /// its line's (points).
+    fn shift_at(&self, byte: i32) -> f32 {
+        self.shifts
+            .get(self.shifts.partition_point(|&(end, _)| end as i32 <= byte))
+            .or(self.shifts.last())
+            .map_or(0.0, |&(_, shift)| shift)
+    }
+}
+
+/// What the line of a run whose baseline is shifted by `shift` holds for it
+/// above and below its baseline (Pango units). In lines as tall as their
+/// fonts, the run's line box moved with it; with a fixed `lineHeight`
+/// (`strut`: the paragraph's box), that line height, grown only where the
+/// run's font reaches past it, as for an attachment.
+fn shifted_box(metrics: FontMetrics, shift: i32, fixed: bool, strut: (i32, i32)) -> (i32, i32) {
+    let (up, down) = if fixed {
+        (metrics.ascent, metrics.descent)
+    } else {
+        metrics.line_box()
+    };
+    ((up + shift).max(strut.0), (down - shift).max(strut.1))
+}
+
 /// What [`natural_line_heights`] measures the line heights from: the
 /// attributes without them, and its inputs.
 struct NaturalHeights {
@@ -662,6 +693,7 @@ struct NaturalHeights {
     root_height: i32,
     fixed: Vec<(u32, u32)>,
     strut_box: Option<(i32, i32)>,
+    shifted: bool,
 }
 
 /// A font's vertical metrics (Pango units).
@@ -703,8 +735,9 @@ pub(crate) struct PangoTextEngine {
 }
 
 /// The spans on the root's line height (byte ranges) and the strut's box
-/// (above and below the baseline, Pango units).
-type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>);
+/// (above and below the baseline, Pango units), and whether some span's
+/// baseline is shifted.
+type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>, bool);
 
 /// Sets the line height of spans without one to their font's natural
 /// height (`natural`: byte range and [`FontMetrics::line_box`] of the spans'
@@ -719,6 +752,11 @@ type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>);
 /// onto its ascent and descent; glyphs are drawn on the line's baseline,
 /// so the rise moves only the box. Finding them takes a layout pass,
 /// skipped for ASCII text (no fallback).
+///
+/// Spans with a baseline shift are in `natural` with the box their line has
+/// to hold for them ([`shifted_box`]) and have their shift as a rise, which
+/// keeps their runs apart from the text around them; the rise their box
+/// needs takes its place.
 fn natural_line_heights(
     layout: &pango::Layout,
     attrs: &pango::AttrList,
@@ -726,7 +764,7 @@ fn natural_line_heights(
     natural: &[(u32, u32, i32, i32)],
     placeholders: &[(u32, u32)],
     root_height: i32,
-    (fixed, strut_box): StrutRuns,
+    (fixed, strut_box, shifted): StrutRuns,
 ) {
     if natural.is_empty() && (fixed.is_empty() || strut_box.is_none()) {
         return;
@@ -735,7 +773,7 @@ fn natural_line_heights(
     // primary font's.
     let mut fallbacks: Vec<(u32, u32, i32, i32)> = Vec::new();
     // Spans in more than one font may sit off the strut even in ASCII.
-    if !s.is_ascii() || (strut_box.is_some() && fixed.len() > 1) {
+    if !s.is_ascii() || shifted || (strut_box.is_some() && fixed.len() > 1) {
         let mut iter = layout.iter();
         loop {
             if let Some(run) = iter.run_readonly() {
@@ -793,7 +831,15 @@ fn natural_line_heights(
                     let target = ascent + (height - ascent - descent) / 2;
                     let rise = target - above - (height - above - below) / 2;
                     if rise != 0 {
-                        fallbacks.push((start, end, ascent + descent, rise));
+                        // On top of the baseline shift it was placed with.
+                        let shift = item
+                            .analysis()
+                            .extra_attrs()
+                            .iter()
+                            .filter(|a| a.type_() == pango::AttrType::Rise)
+                            .find_map(|a| Some(a.downcast_ref::<pango::AttrInt>()?.value()))
+                            .unwrap_or(0);
+                        fallbacks.push((start, end, ascent + descent, rise + shift));
                     }
                 }
             }
@@ -835,7 +881,7 @@ fn natural_line_heights(
         if height > 0 {
             insert(start, end, height);
         }
-        if rise != 0 {
+        if rise != 0 || shifted {
             let mut attr = pango::AttrInt::new_rise(rise);
             attr.set_start_index(start);
             attr.set_end_index(end);
@@ -1174,7 +1220,7 @@ impl PangoTextEngine {
             &n.natural,
             &n.placeholders,
             n.root_height,
-            (&n.fixed, n.strut_box),
+            (&n.fixed, n.strut_box, n.shifted),
         );
     }
 
@@ -1423,6 +1469,7 @@ impl PangoTextEngine {
                 end: glyphs.len() as u32,
                 above: -y,
                 below: y + height,
+                shift: p.shift_at(offset),
             });
             if !iter.next_run() {
                 break;
@@ -1682,12 +1729,20 @@ impl TextEngine for PangoTextEngine {
         let mut natural = Vec::new();
         // Spans on the root's line height (byte ranges).
         let mut fixed = Vec::new();
+        let shifted = text
+            .spans
+            .iter()
+            .any(|s| s.start < s.end && s.style.baseline_shift != Points::ZERO);
+        let mut shifts = Vec::new();
         let mut at = (0usize, 0u32);
         for span in &text.spans {
             let start = utf16_to_byte(s, at, span.start);
             let end = utf16_to_byte(s, (start, span.start), span.end);
             at = (end, span.end);
             sizes.push((end as u32, span.style.font_size.0));
+            if shifted {
+                shifts.push((end as u32, span.style.baseline_shift.0));
+            }
             if start >= end {
                 continue;
             }
@@ -1713,7 +1768,17 @@ impl TextEngine for PangoTextEngine {
             // ([`natural_line_heights`]): a fallback font (CJK, emoji) must
             // not grow them, or an input grows when the user types Chinese
             // (UIKit keeps the font's line height too).
-            if style.line_height.0 > 0.0 {
+            if style.baseline_shift != Points::ZERO {
+                let shift = to_pango(style.baseline_shift.0);
+                insert(pango::AttrInt::new_rise(shift).into());
+                let (up, down) = shifted_box(
+                    self.natural_metrics(context, &desc),
+                    shift,
+                    style.line_height.0 > 0.0,
+                    strut_box.unwrap_or_default(),
+                );
+                natural.push((start, end, up, down));
+            } else if style.line_height.0 > 0.0 {
                 // Not on the attachments' placeholders: Pango gives every
                 // run under it exactly that height, so an attachment
                 // taller than the line would not grow it. Their shapes
@@ -1830,7 +1895,7 @@ impl TextEngine for PangoTextEngine {
             &natural,
             &placeholders,
             root_height,
-            (&fixed, strut_box),
+            (&fixed, strut_box, shifted),
         );
         let natural = base.map(|attrs| NaturalHeights {
             attrs,
@@ -1839,6 +1904,7 @@ impl TextEngine for PangoTextEngine {
             root_height,
             fixed,
             strut_box,
+            shifted,
         });
         let natural_for = Cell::new((layout.width(), layout.text().len() as i32));
         let flush = match alignment {
@@ -1871,6 +1937,7 @@ impl TextEngine for PangoTextEngine {
             .then(|| s.into()),
             joined: Cell::new(false),
             sizes,
+            shifts,
             slack: text
                 .spans
                 .iter()
@@ -1996,6 +2063,7 @@ impl TextEngine for PangoTextEngine {
                         last.id = GLYPH_EMPTY;
                     }
                     let start = x;
+                    let baseline = baseline - run.shift;
                     x += glyphs.iter().map(|g| g.width).sum::<i32>();
                     let font = &run.font;
                     if font.size > em {
@@ -2004,7 +2072,9 @@ impl TextEngine for PangoTextEngine {
                     }
                     match out.runs[first..].last_mut() {
                         // Pango's runs, merged where the font goes on.
-                        Some(last) if Arc::ptr_eq(&last.font, font) => {
+                        Some(last)
+                            if Arc::ptr_eq(&last.font, font) && last.baseline == baseline =>
+                        {
                             last.glyphs.extend(glyphs);
                             last.end = from_pango(x);
                         }
@@ -2086,6 +2156,7 @@ impl TextEngine for PangoTextEngine {
                     .or(prepared.sizes.last())
                     .map_or(base_size, |&(_, size)| size);
                 let font = self.font_info(&item.analysis().font(), size);
+                let baseline = baseline - prepared.shift_at(offset);
                 let rtl = item.analysis().level() % 2 == 1;
                 let ellipsis = item.analysis().flags() & ANALYSIS_FLAG_IS_ELLIPSIS != 0;
                 if font.size > em {
@@ -3953,14 +4024,18 @@ impl LinuxLayout {
     ) {
         for line in &self.lines {
             let runs = &self.runs[line.runs.clone()];
-            let Some(baseline) = runs.first().map(|r| r.baseline) else {
+            if runs.is_empty() {
                 continue;
-            };
+            }
+            let baseline = line.baseline;
             let mut pieces: Vec<_> = runs
                 .iter()
                 .flat_map(|run| {
                     let mut gx = run.x;
+                    // A shifted run's box goes with its glyphs.
+                    let shift = baseline - run.baseline;
                     let (ascent, descent) = run.font.extents;
+                    let (ascent, descent) = (ascent + shift, descent - shift);
                     run.glyphs.iter().map(move |g| {
                         let x = gx;
                         let width = from_pango(g.width);
@@ -5664,6 +5739,131 @@ mod tests {
         // Right to left: the right edge is the start.
         assert_eq!(l.hit_test(size.width.0 + 5.0, 2.0).offset, 0);
         assert_eq!(l.hit_test(-5.0, 2.0).offset, 9);
+    }
+
+    /// `verticalAlign` on a span (`baseline_shift`): its glyphs, background
+    /// and decorations are that far up, and its line grows where it
+    /// reaches past the line's other text (with a fixed `lineHeight`, past
+    /// that), as on the other platforms.
+    #[test]
+    fn a_shifted_run_moves_and_its_line_holds_it() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let background = nsh_core::TextBackground {
+            color: nsh_core::Color(0xeeee_eeff),
+            radius: Points(0.0),
+            node: 4,
+            top: Default::default(),
+            bottom: Default::default(),
+        };
+        let shifted = |sup: &str, shift: f32, line_height: f32| {
+            let base = ResolvedTextStyle {
+                font_size: Points(14.0),
+                line_height: Points(line_height),
+                ..Default::default()
+            };
+            let small = ResolvedTextStyle {
+                font_size: Points(10.0),
+                baseline_shift: Points(shift),
+                background: Some(background),
+                ..base
+            };
+            text(&[("x", base), (sup, small), ("y", base)])
+        };
+        // The line's height and baseline, how far above it each run is, and
+        // the background's top and bottom below the shifted baseline.
+        let laid_out = |t: &AttributedText, width: Option<f32>| {
+            let prepared = engine.prepare(t);
+            // At another width first: lines broken from kept glyphs agree.
+            for width in [Some(300.0), Some(200.0), width] {
+                engine.measure(&prepared, width.map(Points));
+            }
+            let size = engine.measure(&prepared, width.map(Points));
+            let layout = engine.layout(&prepared, size);
+            let l = layout.downcast::<LinuxLayout>().unwrap();
+            let last = l.lines.last().unwrap();
+            let bottom = (last.info.y + last.info.height).0;
+            assert!((bottom - size.height.0).abs() < 0.01, "{bottom} {size:?}");
+            let line = &l.lines[0];
+            let runs = &l.runs[line.runs.clone()];
+            let ups: Vec<f32> = runs.iter().map(|r| line.baseline - r.baseline).collect();
+            let mut rects = Vec::new();
+            l.background_rects(t, |_, y, _, h, _, _| rects.push((y, h)));
+            let extents = runs[1].font.extents;
+            assert!(
+                (rects[0].0 - (runs[1].baseline - extents.0)).abs() < 0.01
+                    && (rects[0].1 - extents.0 - extents.1).abs() < 0.01,
+                "{rects:?}"
+            );
+            (line.info.height.0, line.baseline, ups)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        let at = |shift, line_height| laid_out(&shifted("2", shift, line_height), None);
+
+        let (flat, flat_base, ups) = at(0.0, 0.0);
+        assert_eq!(ups, [0.0, 0.0, 0.0]);
+        // A small shift stays within the 14 pt text's line.
+        let (height, base, ups) = at(2.0, 0.0);
+        assert!(
+            near(height, flat) && near(base, flat_base),
+            "{height} {flat}"
+        );
+        assert!(
+            near(ups[0], 0.0) && near(ups[1], 2.0) && near(ups[2], 0.0),
+            "{ups:?}"
+        );
+        // Past it, the line grows above or below by as much as it reaches.
+        let (height, base, ups) = at(12.0, 0.0);
+        assert!(near(height - flat, base - flat_base), "{height} {base}");
+        assert!(
+            base > flat_base + 7.0 && near(ups[1], 12.0),
+            "{base} {ups:?}"
+        );
+        let (taller, ..) = at(17.0, 0.0);
+        assert!(near(taller, height + 5.0), "{taller} {height}");
+        let (height, base, ups) = at(-9.0, 0.0);
+        assert!(
+            height > flat + 5.0 && near(base, flat_base),
+            "{height} {base}"
+        );
+        assert!(near(ups[1], -9.0), "{ups:?}");
+
+        // A fixed line height holds what fits, and grows for what does not.
+        let (_, fixed_base, _) = at(0.0, 24.0);
+        for shift in [4.0, -3.0] {
+            let (height, base, ups) = at(shift, 24.0);
+            assert!(
+                near(height, 24.0) && near(base, fixed_base),
+                "{height} {base}"
+            );
+            assert!(near(ups[1], shift), "{ups:?}");
+        }
+        assert!(at(20.0, 24.0).0 > 28.0 && at(-12.0, 24.0).0 > 28.0);
+
+        // A fallback font takes the same box, a wrapped line without the
+        // span is as tall as ever, and a line of shifted text alone keeps
+        // the fixed line height.
+        let latin = laid_out(&shifted("2", 12.0, 0.0), None);
+        let cjk = laid_out(&shifted("中", 12.0, 0.0), None);
+        assert!(
+            near(latin.0, cjk.0) && near(latin.1, cjk.1),
+            "{latin:?} {cjk:?}"
+        );
+        let mut t = shifted("2", 12.0, 0.0);
+        t.push(" and more words", t.spans[0].style);
+        let prepared = engine.prepare(&t);
+        for width in [300.0, 60.0] {
+            let size = engine.measure(&prepared, Some(Points(width)));
+            let lines = engine.lines(&engine.layout(&prepared, size));
+            assert!(near(lines[0].height.0, latin.0), "{lines:?}");
+            assert_eq!(lines.len() > 1, width < 100.0);
+            for line in &lines[1..] {
+                assert!(near(line.height.0, flat), "{lines:?}");
+            }
+        }
+        let mut alone = AttributedText::default();
+        alone.push("2", shifted("2", 4.0, 24.0).spans[1].style);
+        let height = engine.measure(&engine.prepare(&alone), None).height;
+        assert!(near(height.0, 24.0), "{height:?}");
     }
 
     #[test]
