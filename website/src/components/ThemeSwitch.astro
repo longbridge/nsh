@@ -26,6 +26,7 @@ const icons = {
 
 <script>
   import { playSelect } from '../lib/sound';
+  import { sweepTheme, prepareSweep } from '../lib/theme-sweep';
 
   const root = document.documentElement;
   for (const group of document.querySelectorAll<HTMLElement>('.theme-switch')) {
@@ -44,7 +45,11 @@ const icons = {
         if (pref === 'system') localStorage.removeItem('theme');
         else localStorage.setItem('theme', pref);
       } catch {}
-      (window as unknown as { __applyTheme?: () => void }).__applyTheme?.();
+      const apply = () => (window as unknown as { __applyTheme?: () => void }).__applyTheme?.();
+      const dark = pref === 'dark' || (pref === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+      // System to Light on a light system changes nothing on the page.
+      if (dark === root.classList.contains('dark')) apply();
+      else sweepTheme(apply, group.querySelector(`[data-pref=${pref}]`) ?? group, dark);
       sync();
     };
     sync();
@@ -60,6 +65,8 @@ const icons = {
       (window as unknown as { __applyTheme?: () => void }).__applyTheme?.();
       sync();
     });
+    group.addEventListener('pointerenter', prepareSweep);
+    group.addEventListener('pointerdown', prepareSweep);
     group.addEventListener('click', (e) => {
       const b = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-pref]');
       if (b) choose(b.dataset.pref!);

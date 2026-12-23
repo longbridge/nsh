@@ -1578,9 +1578,9 @@ pub(super) struct Components {
     pub(super) environment: Environment,
     /// Runs the components' async tasks and timers.
     pub(super) executor: Rc<Executor>,
-    /// Windows JS opened (`<Window>`) -> the owner and ref the Rust
-    /// components inside them render under ([`Core::js_window_owner`]).
-    js_windows: FxHashMap<NodeId, (crate::element::Owner, crate::element::desktop::WindowRef)>,
+    /// Windows JS opened (`<Window>`) -> the ref of the Rust components
+    /// inside them ([`Core::js_window_owner`]).
+    js_windows: FxHashMap<NodeId, JsWindow>,
     /// What the platform last reported of the windows of the app's own:
     /// their state and title bar area, for the refs made after it.
     window_reports: FxHashMap<
@@ -3950,8 +3950,11 @@ impl<M: TextEngine> Core<M> {
     /// else none; with what a view JS made there goes with: that
     /// component's view when it provides something there, else what that
     /// view goes with itself (none for a row). In a render's holder: the
-    /// view of the component whose render it is, for both.
-    fn owner_above(&self, host: NodeId) -> Above {
+    /// view of the component whose render it is, for both. And the nearest
+    /// window JS opened between the two, if any: `host` shows in that one,
+    /// not in the component's.
+    fn owner_above(&self, host: NodeId) -> (Above, Option<NodeId>) {
+        let mut window = None;
         let mut key = self.key(host).ok();
         while let Some(k) = key {
             // What JS renders for a component's render prop is that
@@ -3960,7 +3963,7 @@ impl<M: TextEngine> Core<M> {
             // group), so what is made in it goes with the component, not
             // with the view of the placeholder it shows in now.
             if let Some(owner) = self.render_holder_owner(self.nodes[k as usize].id) {
-                return Above::new(owner, owner);
+                return (Above::new(owner, owner), window);
             }
             let parent = self.nodes[k as usize].parent;
             if parent == NO_KEY {
@@ -3992,11 +3995,21 @@ impl<M: TextEngine> Core<M> {
                         .map(|owner| Above::new(owner, crate::element::Owner::detached())),
                 });
             if let Some(above) = above {
-                return above;
+                return (above, window);
+            }
+            if window.is_none() && self.is_js_window(parent) {
+                window = Some(self.nodes[parent as usize].id);
             }
         }
+        // Nothing above provides anything (a window's ref may be read once
+        // the window went).
         let detached = crate::element::Owner::detached();
-        Above::new(detached, detached)
+        let above = Above {
+            owner: detached,
+            keeper: detached,
+            keeps_all: true,
+        };
+        (above, window)
     }
 
     /// What the component that is the root of `host`'s view finds above it:
@@ -4011,6 +4024,17 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether node `key` is the root of a window JS opened. One a Rust
+    /// [`crate::element::desktop::window`] opened is not: what it shows is
+    /// under an owner that provides its ref already.
+    fn is_js_window(&self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        node.kind == Kind::Modal
+            && !self.components.owners.contains_key(&node.id)
+            && !self.components.instances.contains_key(&node.id)
+            && self.window_ids.values().any(|(root, _)| *root == node.id)
+    }
+
     /// For a render's holder: the view owner of the component whose
     /// render it holds, while it lives.
     fn render_holder_owner(&self, id: NodeId) -> Option<crate::element::Owner> {
@@ -4021,35 +4045,83 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The owner a component JS made in a window JS opened renders under
-    /// when no component is above it: one per window, providing its ref,
-    /// so [`crate::element::desktop::current_window`] is that window (its
-    /// title bar area, its dialogs). `None` in the main window.
-    fn js_window_owner(&mut self, host: NodeId) -> Option<crate::element::Owner> {
-        let key = self.key(host).ok()?;
-        let window = self.key_window(key);
-        if window == ROOT_ID {
-            return None;
+    /// The owner whose context a component JS made in `window`, one JS
+    /// opened, reads: it provides the window's ref, so
+    /// [`crate::element::desktop::current_window`] is that window (its
+    /// title bar area, its dialogs), and the rest is `above`'s, that of the
+    /// component the window is placed in ([`Core::owner_above`]; detached
+    /// when there is none). One per live `above`: that component may place
+    /// its children again, under another owner. It is only read from, while
+    /// a component is made: the component keeps what it found there, and
+    /// does not go with it, as JS may show it elsewhere once the window
+    /// went.
+    fn js_window_owner(
+        &mut self,
+        window: NodeId,
+        above: crate::element::Owner,
+    ) -> Option<crate::element::Owner> {
+        // A cell's row may be gone while JS keeps what it shows.
+        let above = if above.is_live() {
+            above
+        } else {
+            crate::element::Owner::detached()
+        };
+        if !self.components.js_windows.contains_key(&window) {
+            let id = self
+                .window_ids
+                .iter()
+                .find_map(|(id, (node, _))| (*node == window).then(|| id.clone()))?;
+            let reported = self
+                .components
+                .window_reports
+                .get(&window)
+                .copied()
+                .unwrap_or_default();
+            let (owner, this) = crate::element::desktop::js_window(
+                &id,
+                window,
+                &self.components.executor,
+                reported,
+            );
+            self.components.js_windows.insert(
+                window,
+                JsWindow {
+                    owner,
+                    this,
+                    contexts: Vec::new(),
+                },
+            );
         }
-        if let Some((owner, _)) = self.components.js_windows.get(&window)
-            && owner.is_live()
-        {
-            return Some(*owner);
+        let window = self.components.js_windows.get_mut(&window)?;
+        if let Some((_, context)) = window.contexts.iter().find(|(a, _)| *a == above) {
+            return Some(*context);
         }
-        let id = self
-            .window_ids
-            .iter()
-            .find_map(|(id, (node, _))| (*node == window).then(|| id.clone()))?;
-        let reported = self
-            .components
-            .window_reports
-            .get(&window)
-            .copied()
-            .unwrap_or_default();
-        let (owner, this) =
-            crate::element::desktop::js_window(&id, window, &self.components.executor, reported);
-        self.components.js_windows.insert(window, (owner, this));
-        Some(owner)
+        // Nothing is made under an owner that went. Keeping its context
+        // would keep what it provided for as long as the window is open.
+        window.contexts.retain(|(above, context)| {
+            let kept = *above == crate::element::Owner::detached() || above.is_live();
+            if !kept {
+                context.dispose();
+            }
+            kept
+        });
+        let context = window.this.provided_under(above);
+        window.contexts.push((above, context));
+        Some(context)
+    }
+
+    /// The owners the components in window `id` read their context from.
+    #[cfg(test)]
+    pub(super) fn js_window_contexts(&self, id: NodeId) -> Vec<crate::element::Owner> {
+        let window = self.components.js_windows.get(&id);
+        window.map_or_else(Vec::new, |w| w.contexts.iter().map(|(_, c)| *c).collect())
+    }
+
+    /// Whether anything is kept of window `id` for the Rust components in it.
+    #[cfg(test)]
+    pub(super) fn keeps_js_window(&self, id: NodeId) -> bool {
+        self.components.js_windows.contains_key(&id)
+            || self.components.window_reports.contains_key(&id)
     }
 
     /// The host of the component that runs once whose owner is `owner`, or
@@ -4129,13 +4201,14 @@ impl<M: TextEngine> Core<M> {
                     self.restyle_view(host, inst);
                     return None;
                 }
-                let mut above = inst
+                let (mut above, window) = inst
                     .above
                     .and_then(|above| self.above_content(above))
-                    .unwrap_or_else(|| self.owner_above(host));
-                if !above.owner.is_live() {
-                    let window = self.js_window_owner(host).unwrap_or(above.owner);
-                    above = Above::new(window, window);
+                    .map_or_else(|| self.owner_above(host), |above| (above, None));
+                if let Some(context) =
+                    window.and_then(|window| self.js_window_owner(window, above.owner))
+                {
+                    above.owner = context;
                 }
                 inner.adopt(above);
                 // A view that fails shows nothing.
@@ -9883,11 +9956,29 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Window `id` closed or its node goes: so do the ref of the Rust
+    /// components in it and what was reported for one. The components stay
+    /// until JS lets them go; their ref then does nothing.
+    pub(super) fn forget_js_window(&mut self, id: NodeId) {
+        self.components.window_reports.remove(&id);
+        if let Some(window) = self.components.js_windows.remove(&id) {
+            let _entered = self.components.runtime.enter();
+            for (_, context) in window.contexts {
+                context.dispose();
+            }
+            window.owner.dispose();
+        }
+    }
+
     /// What the platform reported of window `id` reaches the ref of the
     /// Rust components in it ([`Core::js_window_owner`]); a closed window's
     /// goes.
     fn report_window(&mut self, id: NodeId, event: &crate::desktop::WindowEvent) {
         use crate::desktop::WindowEvent;
+        // Reported late: JS released it ([`Core::forget_js_window`]).
+        if self.key(id).is_err() {
+            return;
+        }
         match event {
             WindowEvent::State(state) => {
                 self.components.window_reports.entry(id).or_default().0 = Some(**state);
@@ -9896,11 +9987,7 @@ impl<M: TextEngine> Core<M> {
                 self.components.window_reports.entry(id).or_default().1 = *area;
             }
             WindowEvent::Closed { .. } => {
-                self.components.window_reports.remove(&id);
-                if let Some((owner, _)) = self.components.js_windows.remove(&id) {
-                    let _entered = self.components.runtime.enter();
-                    owner.dispose();
-                }
+                self.forget_js_window(id);
                 return;
             }
             // Nothing to keep for a ref made later.
@@ -9908,9 +9995,9 @@ impl<M: TextEngine> Core<M> {
             // The root's.
             WindowEvent::QuitRequest | WindowEvent::Reopen => return,
         }
-        if let Some((_, this)) = self.components.js_windows.get(&id) {
+        if let Some(window) = self.components.js_windows.get(&id) {
             let _entered = self.components.runtime.enter();
-            this.report(event);
+            window.this.report(event);
         }
     }
 
@@ -10825,6 +10912,19 @@ impl<M: TextEngine> Core<M> {
             None => self.events.push(JsEvent::Component { host, event }),
         }
     }
+}
+
+/// A window JS opened, for the Rust components in it.
+struct JsWindow {
+    /// Owns what `this` reports: the window's state, its title bar area and
+    /// its close presses.
+    owner: crate::element::Owner,
+    /// The one ref of all of them.
+    this: crate::element::desktop::WindowRef,
+    /// By the owner around the window: the owner that provides `this` under
+    /// it ([`Core::js_window_owner`]). One whose owner around went goes when
+    /// the next is made, the others with the window.
+    contexts: Vec<(crate::element::Owner, crate::element::Owner)>,
 }
 
 /// Drops `value`, which holds the app's values (a call's arguments or
