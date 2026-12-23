@@ -196,7 +196,9 @@ pub(super) fn centers_content(behavior: &ScrollBehavior) -> bool {
 /// rectangle is CSS's scrollable overflow, measured from the padding box
 /// origin: a scroll container's in-flow content reaches its trailing
 /// padding there (an empty one is its padding), and an absolutely
-/// positioned child its own box, so only the leading border is added. The
+/// positioned child its own box. The borders on both sides are added: the
+/// platforms scroll over the content less the whole view, borders and all,
+/// so without the trailing one the end of the content stays under it. The
 /// cross axis keeps the viewport's length, which the content spans (a
 /// vertical scroll view's width, a horizontal one's height). The main axis
 /// is the content's own extent, below the viewport too: a platform adds its
@@ -209,7 +211,10 @@ pub(super) fn centers_content(behavior: &ScrollBehavior) -> bool {
 /// extent would leave at the leading edge.
 pub(super) fn scroll_extent(l: &taffy::Layout, horizontal: bool, centers: bool) -> Size<Points> {
     let o = l.scrollable_overflow_rect;
-    let (width, height) = (l.border.left + o.right(), l.border.top + o.bottom());
+    let (width, height) = (
+        l.border.left + o.right() + l.border.right,
+        l.border.top + o.bottom() + l.border.bottom,
+    );
     if centers {
         size_pt(width, height)
     } else if horizontal {
