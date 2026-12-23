@@ -1350,6 +1350,7 @@ The allow list is saved with one click. The Worker checks every address before i
 
     /// A patch of 400 lines that ends in `last`, which a press anywhere in
     /// the view changes to "changed".
+    #[cfg(feature = "editor")]
     #[component]
     fn LongPatch() -> impl IntoElement {
         let patch = |last: &str| {
@@ -1372,6 +1373,7 @@ The allow list is saved with one click. The Worker checks every address before i
     /// A patch whose last line changes, far below the rows in view, takes
     /// the selection that ends in it away with its highlight, though no
     /// text in the area changed: a highlight left there would copy nothing.
+    #[cfg(feature = "editor")]
     #[test]
     fn a_new_document_clears_a_selection_that_lost_its_end() {
         run(|| {
