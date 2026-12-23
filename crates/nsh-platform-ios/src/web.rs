@@ -11,6 +11,7 @@ use std::{
 
 use nsh_core::{
     EventKind, EventMask, EventPayload, JsonValue, NodeId, PayloadValue, WebProps, WebSource,
+    web_resource::AppPage,
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::EngineControl;
@@ -63,6 +64,9 @@ pub(crate) struct WebIvars {
     allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
     /// The web view's `allowNavigation`, from its latest props.
     allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
+    /// The page of a URL scheme the web view serves that the app itself
+    /// opened last, if it did: its pages may link to each other.
+    app_page: RefCell<AppPage>,
     navigation: Cell<Option<usize>>,
     /// Only these navigations may report an expected policy interruption.
     downloading: RefCell<FxHashSet<usize>>,
@@ -87,7 +91,8 @@ define_class!(
             self.send(EventKind::Message, EventPayload::Map(vec![("data", PayloadValue::Str(data))]));
         }
 
-        /// Top-level navigations stay within the app's `webview` capability.
+        /// Top-level navigations stay within the app's `webview` capability
+        /// and the app's own pages ([`AppPage`]).
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide_policy(&self, _web: &AnyObject, action: &AnyObject, decide: &block2::Block<dyn Fn(isize)>) {
             // SAFETY: WebKit's documented API (WKNavigationAction).
@@ -106,6 +111,11 @@ define_class!(
             // WKNavigationActionPolicyCancel = 0, Allow = 1.
             let allowed = !main
                 || url.is_empty()
+                || self
+                    .ivars()
+                    .app_page
+                    .borrow()
+                    .allows(Some(&self.ivars().access), &url)
                 || self
                     .ivars()
                     .access
@@ -261,6 +271,7 @@ impl WebHandler {
             defer_downloads: Cell::new(false),
             allow_origin: RefCell::default(),
             allow_navigation: RefCell::default(),
+            app_page: RefCell::default(),
             navigation: Cell::default(),
             downloading: RefCell::default(),
             evaluations,
@@ -304,6 +315,11 @@ impl WebHandler {
     /// with it.
     pub(crate) fn set_allow_navigation(&self, hosts: Option<nsh_core::access::WebHosts>) {
         *self.ivars().allow_navigation.borrow_mut() = hosts;
+    }
+
+    /// The app itself opens `page`: its next navigations are checked with it.
+    fn set_app_page(&self, page: AppPage) {
+        *self.ivars().app_page.borrow_mut() = page;
     }
 
     /// The host is going: WebKit stops writing its transfers.
@@ -633,8 +649,12 @@ impl WebHost {
             let _: () =
                 msg_send![&prefs, setAllowsContentJavaScript: Bool::new(p.javascript_enabled)];
             if p.source != self.props.source || scripts_changed {
+                // Without a source the page, which `load()` may have opened,
+                // stays.
                 if p.source != WebSource::None {
                     self.evaluations.navigated();
+                    self.handler
+                        .set_app_page(AppPage::shown(&p.source, &p.url_schemes));
                 }
                 match &p.source {
                     WebSource::Uri(uri) => {
@@ -725,6 +745,8 @@ impl WebHost {
                             forHTTPHeaderField: &*NSString::from_str(name)
                         ];
                     }
+                    self.handler
+                        .set_app_page(AppPage::opened(&load.src, &self.props.url_schemes));
                     let _: Option<Retained<AnyObject>> = msg_send![web, loadRequest: &*request];
                 }
                 _ => {}

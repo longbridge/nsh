@@ -452,6 +452,60 @@ test('the characters lines broke at stand between the runs, read but never drawn
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('a justified line spreads its spaces, and its spans and carets agree', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-text-justify-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, textClusterBoxes, measureDrawnText };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+    <body><script type="module">
+      import { Player, textClusterBoxes, measureDrawnText } from '${module}';
+      try {
+        const near = (a, b, what) => { if (Math.abs(a - b) > 0.1) throw Error(what + ': ' + a + ' is not ' + b); };
+        const player = Object.create(Player.prototype);
+        player.styleClass = () => '';
+        const font = '400 20px Arial';
+        const el = document.createElement('div');
+        el._animation = {};
+        el.style.cssText = 'position:absolute;left:0;top:0;white-space:pre;font:' + font;
+        document.body.append(el);
+        // [x, y, text, style, start, parts, after, height, rtl, spread]
+        const line = (text, rtl, spread) => [[0, 0, text, 0, 0, null, null, null, rtl, spread]];
+        const width = () => { const s = el.querySelector('.nsh-run'); s.style.position = 'absolute'; return s.getBoundingClientRect().width; };
+        // No-break spaces are widened too, and a run may start with a space.
+        for (const text of ['a b\\u00a0c', ' b c', 'אב גד ה']) {
+          const plain = measureDrawnText(font, 'normal', text);
+          const all = [[0, text.length]];
+          player.replaceRuns(el, 0, 0, line(text, false, 15), [{}], null, null);
+          near(width(), plain + 30, 'made');
+          if (!player.updateRuns(el, 0, 0, line(text, false, 5), [{}], null, null)) throw Error('made again');
+          near(width(), plain + 10, 'updated');
+          // The last line of a paragraph takes the span of a spread one.
+          player.updateRuns(el, 0, 0, line(text), [{}], null, null);
+          near(width(), plain, 'no longer spread');
+          for (const rtl of [false, true]) {
+            const [[left, right]] = textClusterBoxes(font, '', 0, text, all, 'normal', rtl, 15);
+            near(right - left, plain + 30, 'measured');
+          }
+          // Later measurements are not spread, nor letter-spaced ones.
+          near(measureDrawnText(font, 'normal', text), plain, 'reset');
+          near(textClusterBoxes(font, '', 2, text, all, 'normal', false, 15)[0][1], plain + 30 + 2 * text.length, 'with letterSpacing');
+          near(textClusterBoxes(font, '', 0, text, all)[0][1], plain, 'reset');
+        }
+        // "b" stands after one widened space.
+        const [[, a], [b]] = textClusterBoxes(font, '', 0, 'a b c', [[0, 1], [2, 3]], 'normal', false, 15);
+        near(b - a, measureDrawnText(font, 'normal', ' ') + 15, 'b');
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('a text streamed in keeps the spans and breaks of the lines it already had', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-text-stream-'));
   try {
