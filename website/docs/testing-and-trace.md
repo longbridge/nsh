@@ -346,8 +346,9 @@ fn adds_a_todo_on_the_server() {
 A route's function gets the request (`method`, `url`, `headers`, `body` as text) and runs in the test file, so it can
 count requests or answer from what the test set up. A step waits up to 2 s for a function's answer. A test may hold
 one longer (a promise it resolves later) to see what the app shows meanwhile: the steps after it go on, and the answer
-reaches the app in the step that runs once it is given. A function that throws fails the request and the step it
-throws in. `app.requests()` lists the requests the app made, in order, the same way.
+reaches the app in the step that runs once it is given. Keep the promise's `resolve` in the test, also when it never
+answers: `() => new Promise(() => {})` is collected as garbage, which fails the step. A function that throws fails the
+request and the step it throws in. `app.requests()` lists the requests the app made, in order, the same way.
 
 Connections stay in the test too: the app's sockets (`net`) and WebSockets (the global `WebSocket` and the `websocket`
 module) open none unless `network` is `"live"`. After the capability checks the app's own runs pass, `net.connect`

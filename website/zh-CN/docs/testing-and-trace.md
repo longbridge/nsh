@@ -314,7 +314,7 @@ fn adds_a_todo_on_the_server() {
 
 路由的函数接收请求（`method`、`url`、`headers`，以及文字形式的 `body`），在测试文件中运行，所以可以统计请求次数，或者根据
 测试准备好的数据作答。步骤最多等函数的应答 2 秒。测试可以把应答压得更久（返回一个稍后才 resolve 的 promise），看看应用在这期间显示什么：
-后面的步骤照常进行，应答给出后，由当时正在运行的步骤交给应用。函数抛出异常时，请求失败，抛出时正在运行的步骤也随之失败。`app.requests()` 以同样的形式按顺序列出应用发出的请求。
+后面的步骤照常进行，应答给出后，由当时正在运行的步骤交给应用。即使永远不应答，测试也要保留这个 promise 的 `resolve`：`() => new Promise(() => {})` 会被垃圾回收，使步骤失败。函数抛出异常时，请求失败，抛出时正在运行的步骤也随之失败。`app.requests()` 以同样的形式按顺序列出应用发出的请求。
 
 连接同样留在测试之内：除非 `network` 为 `"live"`，应用的 socket（`net`）和 WebSocket（全局 `WebSocket` 和 `websocket` 模块）
 不会建立连接。在应用自身的能力检查通过之后，`net.connect` 和 `websocket` 模块的 `connect` 以 `code` 为 `ERR_NSH_TEST_NETWORK` 的错误
