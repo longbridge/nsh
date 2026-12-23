@@ -640,9 +640,9 @@ crate::pooled_thread_local! {
 }
 
 /// Sets the compiler of this WebAssembly module's shader sources: the web
-/// runtime's gate for shaders sets it, so naga is linked only into the
-/// runtimes of apps that use shaders. The native backends always have
-/// [`Shader::compile`].
+/// runtime's gate for shaders sets it, and so do the constructors that compile
+/// a source themselves, so naga is linked only into the runtimes of apps that
+/// use shaders. The native backends always have [`Shader::compile`].
 #[cfg(target_arch = "wasm32")]
 pub fn set_compile(compile: Compile) {
     COMPILE.with(|c| c.set(Some(compile)));

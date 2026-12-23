@@ -288,8 +288,9 @@ Pages and dialogs come and go through a shader with **`transitionShader`**: `{ s
 When the page is pushed or popped, or the dialog shown or closed, the lower side (the page under it, the app without
 the dialog) is `sample_from` and the upper `sample_to`; `nsh.progress` goes from 0 to 1 as the page or the dialog
 comes and from 1 to 0 as it goes, so one shader draws both ways. On the web, write the key `transitionShader` out in
-the app's code: a web package has shaders only when the app's code names them, so a key that comes only from data
-(`{...props}`) gives no transition.
+the app's code: a web package has shaders only when the app's code names them, so a change whose key comes only from
+data (`{...props}`) does not run through its shader; the page's or the dialog's `animation` runs instead. The package
+loads its shaders when the app first uses one, so the first such change usually runs its `animation` too.
 
 ```tsx tabs
 <NavPage title="Details" transitionShader={{ source: RIPPLE, duration: 500 }}>…</NavPage>
