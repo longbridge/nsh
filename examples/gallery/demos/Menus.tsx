@@ -527,9 +527,10 @@ export function Menus() {
     const layout = signal(0);
     const layouts = ["List", "Grid", "Columns"] as const;
     const ios = platform.os === "ios";
-    const menuOff = !ios && !platform.desktop;
+    const android = platform.os === "android";
+    const menuOff = !ios && !android && !platform.desktop;
     return (
-      <Card icon="system" title="The system's menu" subtitle={ios ? "UIKit's menu and context menu" : platform.desktop ? "The platform's menu at the pointer" : "Phones without a system menu use Menu"}>
+      <Card icon="system" title="The system's menu" subtitle={ios ? "UIKit's menu and context menu" : android ? "Android's popup menu and context menu" : platform.desktop ? "The platform's menu at the pointer" : "Phones without a system menu use Menu"}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
           <MenuButton
             testID="system-menu"

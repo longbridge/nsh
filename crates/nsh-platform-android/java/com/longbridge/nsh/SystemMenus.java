@@ -27,6 +27,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.ViewParent;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
@@ -301,6 +302,11 @@ final class SystemMenus {
 
         void show() {
             place(false);
+            // A menu that changes its size is at its new place at once: the system would slide the window there from
+            // the old one, off the anchor on the way. Before Android 14 an app cannot turn that off.
+            if (Build.VERSION.SDK_INT >= 34 && windowRoot().getLayoutParams() instanceof WindowManager.LayoutParams) {
+                ((WindowManager.LayoutParams) windowRoot().getLayoutParams()).setCanPlayMoveAnimation(false);
+            }
             open = this;
         }
 
