@@ -384,6 +384,16 @@ define_class!(
             }
         }
 
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let became: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if became {
+                self.start_selection();
+            }
+            became
+        }
+
         #[unsafe(method(resignFirstResponder))]
         fn resign_first_responder(&self) -> bool {
             // SAFETY: calling the superclass implementation.

@@ -153,7 +153,9 @@
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
   The interaction plays no haptic for a custom `UITextInput`, so the view plays the selectable view's medium impact when
   UIKit sets a selection where there was none (the long press, a double tap), prepared as the finger lands.
-  Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android: a text outside a selectable
+  Resigning first responder (another input focusing) ends the selection, and so does a tap around it that no view takes
+  as a press and no control takes (`OutsideTap`, a recognizer on the page while the text is first responder, for
+  selectable views too: UIKit ends none there). Android: a text outside a selectable
   view is a `SelectableView` of one text (`TextBox.own`, made at the first touch; the shared model below). A long press
   selects the word and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is

@@ -90,8 +90,9 @@
   zoomable: a scroll view made after layout (culled until then, such as a pager's page) sends its behavior with its
   creation, before the commands of that round. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
   (`viewForZoomingInScrollView:`), its bounds the unzoomed content size, so the core's frames stay valid; when a zoom
-  ends, texts and canvases are drawn again at the zoomed resolution and inline images decoded again at their zoomed
-  size. A zoom command sets the scale and then the offset (in a `UIView` animation when animated), not `zoomToRect`:
+  ends, texts and canvases are drawn again at the zoomed resolution and images that need no download decoded again at
+  their zoomed size (`Mounter::sharpen_zoomed_images`; one from a file or the app only once it is in sight, after the
+  zoom or after a pan of the zoomed content). A zoom command sets the scale and then the offset (in a `UIView` animation when animated), not `zoomToRect`:
   along an axis where the zoomed content fits the viewport the offset rests at the start, where the zoom view's position
   centers it, while `zoomToRect` pins it to the content's end less the viewport, which moved centered content off its
   place by the margin again. UIKit reports the end of a zoom only after a pinch or its own zoom animation, so a zoom
