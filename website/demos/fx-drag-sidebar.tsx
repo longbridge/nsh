@@ -1,4 +1,11 @@
 // Inspired by Sidebar that collapses when you drag it by Sebastiano Guerriero: https://kitesmotion.com/a/sidebar-that-collapses-when-you-drag-it-319896
+//
+// The messages of a bicycle workshop, in a list that is dragged narrow until only
+// the marks are left. One layout serves every width: the marks stand in a column of
+// their own at the left and never move, the edge uncovers what is beside them.
+//
+// What to take: `rest`, which says where the edge comes to lie, with the widths above
+// it; `Row` and `Mark`; and the `ResizablePanelGroup` in `App`.
 
 import { cleanup, computed, keymap, LayoutAnimation, mount, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
 import { Button, Input, ResizablePanel, ResizablePanelGroup, Tooltip } from "nsh/base";
@@ -10,9 +17,6 @@ const SIDE = "#f4f1f7";
 const LINE = "#e2dce9";
 const ACCENT = "#6a3fb5";
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#6a3fb5]";
-
-// The sidebar. One layout serves every width: the marks stand in a column of
-// their own at the left and never move, the edge uncovers what is beside them.
 
 /** Only the marks. */
 const RAIL = 72;
