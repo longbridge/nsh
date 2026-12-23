@@ -10,11 +10,14 @@
 // about places: give it items, `renderItem` for a card and `renderPage` for
 // what lies under the picture once it is open. Fingers move animated values
 // that the views are bound to, so nothing runs in JS while a card moves.
-import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type JSX, keymap, mount, reduceMotion, safeArea, Scroll, setColorScheme, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { type AnimatedNode, announce, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type JSX, keymap, mount, reduceMotion, safeArea, Scroll, setColorScheme, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { Button } from "nsh/base";
-import { focusRing, Icon } from "./palette";
+import { Icon } from "./palette";
 
 // ---- The deck ----------------------------------------------------------------
+
+/** The keyboard's focus: close to the control, and light enough for a dark ground. */
+const FOCUS = { outlineWidth: 2, outlineStyle: "solid", outlineColor: "#8fc1ff", outlineOffset: 2 } as const;
 
 interface Box {
   width: number;
@@ -38,6 +41,8 @@ interface DeckProps<T> {
   above: number;
   below: number;
   label: (item: T) => string;
+  /** What screen readers hear when another card comes to the top. */
+  says: (item: T) => string;
   renderItem: (item: T, face: Face) => JSX.Element;
   renderPage: (item: T) => JSX.Element;
   /** What the button that closes the page looks like. */
@@ -469,6 +474,16 @@ function CardDeck<T>(props: DeckProps<T>) {
     });
   });
 
+  // Another card on top: the keyboard stays with the top card, or it is said.
+  let holding = false;
+  let seen = props.deck.top();
+  effect(() => {
+    const top = props.deck.top();
+    if (top === seen) return;
+    seen = top;
+    untracked(() => (holding ? tops[top]?.focus() : announce(props.says(props.items[top]))));
+  });
+
   const faceOf = (node: AnimatedNode): Face => ({ ...face(), open: node, shorter: face().height - picture() });
   const closed = createAnimatedValue(0);
 
@@ -501,9 +516,12 @@ function CardDeck<T>(props: DeckProps<T>) {
               }}
             >
               <View
+                class="group"
                 role="button"
                 accessibilityLabel={props.label(item())}
                 focusable={first() && !props.deck.paged()}
+                onFocusIn={() => (holding = true)}
+                onFocusOut={() => (holding = false)}
                 pan={{ x: cards[i].way, y: cards[i].rise }}
                 onTouchStart={(e) => {
                   touched = { x: e.pageX, y: e.pageY };
@@ -526,13 +544,14 @@ function CardDeck<T>(props: DeckProps<T>) {
                   typed = e.clickCount === 0;
                   parts.show();
                 }}
-                focusVisibleStyle={focusRing(radius())}
                 style={{ flex: 1, borderRadius: radius(), borderCurve: "continuous", boxShadow: "0 18px 44px rgba(0,0,0,0.34), 0 2px 6px rgba(0,0,0,0.22)", cursor: "grab" }}
               >
                 <View style={{ pointerEvents: "none", flex: 1, borderRadius: radius(), borderCurve: "continuous", overflow: "hidden" }}>
                   {props.renderItem(item(), faceOf(closed))}
                   <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, backgroundColor: "#0b0d12", opacity: nodes()[i].depth.interpolate({ inputRange: DEPTHS, outputRange: DIMMED }) }} />
                 </View>
+                {/* Its own view: an outline is moved under the picture where the card, before its scale, fills the screen. */}
+                <View class="hidden group-focus-visible:flex" style={{ pointerEvents: "none", position: "absolute", left: -5, top: -5, right: -5, bottom: -5, borderRadius: radius() + 5, borderCurve: "continuous", borderWidth: 2.5, borderColor: FOCUS.outlineColor }} />
               </View>
             </View>
           );
@@ -559,7 +578,7 @@ function CardDeck<T>(props: DeckProps<T>) {
             <View style={{ pointerEvents: "box-none", flex: 1, overflow: "hidden", ...corners(), transform: [{ translateY: shut().mul(-cut()) }] }}>
               <View style={{ ...page(), overflow: "hidden", ...corners(), backgroundColor: "#12151c", transform: [{ translateY: shut().mul(cut()) }] }}>
                 <View style={{ pointerEvents: "box-none", position: "absolute", right: 16, top: 16, marginTop: "env(safe-area-inset-top)", zIndex: 1, opacity: opening().interpolate({ inputRange: [0.6, 1], outputRange: [0, 1] }) }}>
-                  <Button ref={(view: ViewRef) => (shutter = view)} accessibilityLabel="Close" onPress={() => props.deck.close()} activeStyle={{ scale: 0.94 }} focusVisibleStyle={focusRing(22)} style={{ borderRadius: 22 }}>
+                  <Button ref={(view: ViewRef) => (shutter = view)} accessibilityLabel="Close" onPress={() => props.deck.close()} activeStyle={{ scale: 0.94 }} focusVisibleStyle={{ boxShadow: `0 0 0 2px #10181d, 0 0 0 4px ${FOCUS.outlineColor}, 0 0 0 6px #10181d` }} style={{ borderRadius: 22 }}>
                     {props.renderClose()}
                   </Button>
                 </View>
@@ -866,7 +885,7 @@ function Round(props: { off: boolean; label: string; icon: "back" | "chevron" | 
       onPress={props.onPress}
       {...press}
       hoverStyle={{ backgroundColor: "#2a2f3a" }}
-      focusVisibleStyle={focusRing(26)}
+      focusVisibleStyle={FOCUS}
       style={{ width: 52, height: 52, borderRadius: 26, alignItems: "center", justifyContent: "center", backgroundColor: "#20242d", ...quick }}
     >
       <Icon name={props.icon} size={20} weight={1.8} tint={INK} />
@@ -874,15 +893,16 @@ function Round(props: { off: boolean; label: string; icon: "back" | "chevron" | 
   );
 }
 
-function SaveButton(props: { off?: boolean; on: boolean; onPress: () => void }) {
+function SaveButton(props: { ref?: (view: ViewRef) => void; off?: boolean; on: boolean; onPress: () => void }) {
   return (
     <Button
-      accessibilityState={{ selected: props.on }}
+      ref={(view: ViewRef) => props.ref?.(view)}
+      accessibilityState={{ pressed: props.on }}
       focusable={!props.off}
       onPress={props.onPress}
       {...press}
       hoverStyle={{ backgroundColor: props.on ? "#2a2f3a" : "#ffffff" }}
-      focusVisibleStyle={focusRing(26)}
+      focusVisibleStyle={FOCUS}
       style={{ height: 52, minWidth: 148, borderRadius: 26, paddingHorizontal: 24, flexDirection: "row", gap: 9, alignItems: "center", justifyContent: "center", backgroundColor: props.on ? "#20242d" : "#eceef2", ...quick }}
     >
       <Heart full={props.on} size={20} tint={props.on ? HEART : "#14171d"} />
@@ -929,6 +949,8 @@ function Screen(props: { stage: Box }) {
   /** The last change to what is saved, until it is too late to undo. */
   const notice = signal<{ text: string; before: number[] } | undefined>(undefined);
   let told = 0;
+  let undoing = false;
+  let save: ViewRef | undefined;
 
   const place = () => PLACES[deck.top()];
   const isSaved = (i: number) => saved().includes(i);
@@ -938,11 +960,20 @@ function Screen(props: { stage: Box }) {
     saved.set(isSaved(i) ? before.filter((n) => n !== i) : [...before, i]);
     notice.set({ text: isSaved(i) ? `${PLACES[i].name} saved` : `${PLACES[i].name} removed`, before });
     const mine = ++told;
-    setTimeout(() => mine === told && notice.set(undefined), 5000);
+    const over = () => {
+      if (mine !== told) return;
+      // Not while the keyboard is on Undo.
+      if (undoing) setTimeout(over, 2000);
+      else notice.set(undefined);
+    };
+    setTimeout(over, 5000);
   };
   const undo = () => {
     const last = notice();
     if (last) saved.set(last.before);
+    // The button goes: the keyboard moves on to what it changed.
+    save?.focus();
+    undoing = false;
     notice.set(undefined);
   };
 
@@ -969,14 +1000,21 @@ function Screen(props: { stage: Box }) {
         <View accessibilityLiveRegion="polite" style={{ height: 24, flexDirection: "row", alignItems: "center", gap: 12, opacity: notice() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160 }}>
           <Text style={{ fontSize: 15, color: QUIET }}>{notice()?.text ?? ""}</Text>
           {notice() && (
-            <Button hitSlop={12} onPress={undo} focusVisibleStyle={focusRing(6)}>
+            <Button
+              focusable={!deck.paged()}
+              hitSlop={12}
+              onPress={undo}
+              onFocusIn={() => (undoing = true)}
+              onFocusOut={() => (undoing = false)}
+              focusVisibleStyle={{ ...FOCUS, borderRadius: 4 }}
+            >
               <Text style={{ fontSize: 15, fontWeight: "600", color: INK }}>Undo</Text>
             </Button>
           )}
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 18 }}>
           <Round off={deck.paged()} label="Previous place" icon="back" onPress={deck.previous} />
-          <SaveButton off={deck.paged()} on={isSaved(deck.top())} onPress={toggle} />
+          <SaveButton ref={(view) => (save = view)} off={deck.paged()} on={isSaved(deck.top())} onPress={toggle} />
           <Round off={deck.paged()} label="Next place" icon="chevron" onPress={deck.next} />
         </View>
       </View>
@@ -988,6 +1026,7 @@ function Screen(props: { stage: Box }) {
         above={122 + safeArea().top}
         below={136 + safeArea().bottom}
         label={(item) => `${item.name}, ${item.travel}. Open`}
+        says={(item) => `${item.name}, ${item.travel}`}
         renderItem={(item, face) => <PlaceCard place={item} saved={isSaved(PLACES.indexOf(item))} face={face} />}
         renderPage={(item) => <PlacePage place={item} saved={isSaved(PLACES.indexOf(item))} onSave={toggle} />}
         renderClose={() => (

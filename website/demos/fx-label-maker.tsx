@@ -11,9 +11,8 @@
 // What to take: `Tape` with TAPE and `DIES` turns a label into an embossed
 // strip, at any scale, flat or round something. `createStrip` and `StripView`
 // feed it, tear it off and let it fly.
-import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type InputRef, mount, reduceMotion, safeArea, Scroll, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View } from "nsh";
+import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type InputRef, mount, reduceMotion, safeArea, Scroll, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { Button, Input, Radio, RadioGroup } from "nsh/base";
-import { focusRing, Icon } from "./palette";
 
 // ---- Light and materials ---------------------------------------------------------
 
@@ -649,6 +648,8 @@ const THING = 330;
 
 const INK = "#f4f5f7";
 const QUIET = "#a9afba";
+/** The keyboard's focus: close to the control, and light enough for a dark ground. */
+const FOCUS = { outlineWidth: 2, outlineStyle: "solid", outlineColor: "#8fc1ff", outlineOffset: 2 } as const;
 const quick = { transitionProperty: "background-color, border-color, scale, opacity", transitionDuration: 120 } as const;
 
 interface Stage {
@@ -688,6 +689,8 @@ function Screen(props: { stage: Stage }) {
   let pace = 120;
   let flight: { strip: Strip; land: () => void } | undefined;
   let field: InputRef | undefined;
+  let tape: ViewRef | undefined;
+  let takeOff: ViewRef | undefined;
   let grip = 0;
 
   const slide = createAnimatedValue(0);
@@ -851,12 +854,14 @@ function Screen(props: { stage: Stage }) {
       disabled={pill.off}
       onChange={pill.onPick}
       activeStyle={{ scale: 0.97 }}
-      focusVisibleStyle={focusRing(18)}
+      focusVisibleStyle={FOCUS}
       style={{ height: 36, minWidth: 44, flexGrow: 1, paddingHorizontal: 12, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: pill.on ? "#3a404c" : "#3a404c00", opacity: pill.off ? 0.4 : 1, ...quick }}
     >
       <Text style={{ fontSize: 15, fontWeight: "500", color: pill.on ? INK : QUIET }}>{pill.label}</Text>
     </Radio>
   );
+  /** The strip outside the machine, for the frame of the focus. */
+  const ribbon = () => Math.max(24, lengthOf({ text: text(), tint: 0, size: size() }));
   const track = { flexDirection: "row", padding: 4, borderRadius: 22, backgroundColor: "#1a1d25" } as const;
 
   return (
@@ -892,7 +897,9 @@ function Screen(props: { stage: Stage }) {
         <Shader source={MACHINE} uniforms={{ mouth: [26, 76], tall: 42, wheel }} style={{ position: "absolute", left: mouth() - 26, top: tapeY - 76, zIndex: 3, width: 230, height: 170, pointerEvents: "none" }} />
 
         <View
+          ref={(it: ViewRef) => (tape = it)}
           testID="tape"
+          class="group"
           accessible
           role="button"
           accessibilityLabel={word() ? `Label ${word()}, ${TINTS[tint()].name}, ${size()} millimetres. Pull down to stick it on the ${THINGS[chosen()].name.toLowerCase()}` : "Empty tape. Type a word"}
@@ -929,7 +936,12 @@ function Screen(props: { stage: Stage }) {
             stick({ x: e.translation.x, y: hang(e.translation.y), speedX: e.velocity.x, speedY: e.velocity.y });
           }}
           style={{ position: "absolute", left: 0, top: tapeY - 38, zIndex: 4, width: mouth() + 100, height: 76, cursor: word() ? "grab" : "text" }}
-        />
+        >
+          <View
+            class="hidden group-focus-visible:flex"
+            style={{ pointerEvents: "none", position: "absolute", left: mouth() - ribbon() - 5, top: 38 - measure(size()).tall / 2 - 5, width: ribbon() + 10, height: measure(size()).tall + 10, borderRadius: 5, borderWidth: 2, borderColor: FOCUS.outlineColor }}
+          />
+        </View>
         <View style={{ position: "absolute", left: 0, top: tapeY + 40, width: mouth(), pointerEvents: "none", alignItems: "flex-end", paddingRight: 8, opacity: !learned() && word() !== "" && !held() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160 }}>
           <Text style={{ fontSize: 15, lineHeight: 20, color: "#c3c8d1" }}>Pull the strip down to tear it off</Text>
         </View>
@@ -956,11 +968,15 @@ function Screen(props: { stage: Stage }) {
           <Button
             testID="stick"
             disabled={!word()}
-            onPress={() => stick()}
+            onPress={() => {
+              stick();
+              // This button is off until there is a word again: the keyboard goes on.
+              takeOff?.focus();
+            }}
             activeStyle={{ scale: 0.97 }}
             hoverStyle={{ backgroundColor: "#ffffff" }}
             disabledStyle={{ backgroundColor: "#23272f" }}
-            focusVisibleStyle={focusRing(14)}
+            focusVisibleStyle={FOCUS}
             style={{ height: 48, paddingHorizontal: 20, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: "#eceef2", ...quick }}
           >
             <Text style={{ fontSize: 16, fontWeight: "600", color: word() ? "#14171d" : QUIET }}>Stick on</Text>
@@ -971,7 +987,19 @@ function Screen(props: { stage: Stage }) {
           <Text testID="status" accessibilityLiveRegion="polite" style={{ flex: 1, numberOfLines: 1, fontSize: 15, lineHeight: 20, color: QUIET }}>
             {status()}
           </Text>
-          <Button testID="undo" disabled={history().length === 0} hitSlop={12} onPress={undo} focusVisibleStyle={focusRing(6)} style={{ opacity: history().length ? 1 : 0, ...quick }}>
+          <Button
+            ref={(it: ViewRef) => (takeOff = it)}
+            testID="undo"
+            disabled={history().length === 0}
+            hitSlop={12}
+            onPress={() => {
+              undo();
+              // Nothing left to undo: on to the label that came back.
+              if (history().length === 0) tape?.focus();
+            }}
+            focusVisibleStyle={{ ...FOCUS, borderRadius: 4 }}
+            style={{ opacity: history().length ? 1 : 0, ...quick }}
+          >
             <Text style={{ fontSize: 15, fontWeight: "600", color: INK }}>Undo</Text>
           </Button>
         </View>
@@ -979,7 +1007,7 @@ function Screen(props: { stage: Stage }) {
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <RadioGroup axis="horizontal" accessibilityLabel="Tape colour" style={{ flexDirection: "row", marginLeft: -5 }}>
             {TINTS.map((each, i) => (
-              <Radio testID={`tint-${i}`} checked={tint() === i} accessibilityLabel={each.name} onChange={() => tint.set(i)} activeStyle={{ scale: 0.97 }} focusVisibleStyle={focusRing(19)} style={{ width: 38, height: 44, alignItems: "center", justifyContent: "center", ...quick }}>
+              <Radio testID={`tint-${i}`} checked={tint() === i} accessibilityLabel={each.name} onChange={() => tint.set(i)} activeStyle={{ scale: 0.97 }} focusVisibleStyle={{ ...FOCUS, outlineOffset: -1, borderRadius: 12 }} style={{ width: 38, height: 44, alignItems: "center", justifyContent: "center", ...quick }}>
                 <View style={{ width: 32, height: 32, borderRadius: 16, borderWidth: 2, borderColor: tint() === i ? INK : "#ffffff00", alignItems: "center", justifyContent: "center", ...quick }}>
                   <View style={{ width: 22, height: 22, borderRadius: 11, borderWidth: 1, borderColor: "#ffffff38", backgroundColor: each.ink }} />
                 </View>
@@ -1009,7 +1037,7 @@ function Screen(props: { stage: Stage }) {
               onPress={() => again(made)}
               activeStyle={{ scale: 0.97 }}
               hoverStyle={{ backgroundColor: "#1f232c" }}
-              focusVisibleStyle={focusRing(12)}
+              focusVisibleStyle={{ ...FOCUS, outlineOffset: -7, borderRadius: 11 }}
               style={{ height: 52, width: lengthOf(made, s) + 20, borderRadius: 12, alignItems: "center", justifyContent: "center", ...quick }}
             >
               <View style={{ margin: -PAD, pointerEvents: "none" }}>
