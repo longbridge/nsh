@@ -302,13 +302,25 @@ def ruler(hand):
 
 
 def chapters(hand):
-    for chapter in (3, 0):
-        hand.press("bar")
-        hand.wait(1)
-        if chapter == 3:
-            hand.tell()
-        hand.press(f"chapter-{chapter}")
-        hand.wait(1)
+    x, y = hand.on("bar", 0.6)
+    hand.hold(x, y)
+    hand.glide(x, y - 0.2, 0.8)
+    hand.tell()
+    hand.wait(0.3)
+    hand.glide(x, y - 0.6, 0.7)
+    hand.let_go()
+    hand.wait(0.7)
+    hand.press("chapter-3")
+    hand.wait(1.1)
+    hand.press("bar")
+    hand.wait(0.8)
+    hand.press("chapter-0")
+    hand.move(0.5, 0.3)
+    hand.wait(0.7)
+    for _ in range(36):
+        hand.page.mouse.wheel(0, -20)
+        hand.wait(0.016)
+    hand.wait(0.6)
 
 
 def lift(hand):
