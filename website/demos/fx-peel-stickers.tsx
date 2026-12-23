@@ -1,7 +1,5 @@
 // Inspired by Peel-able sticker collection by Mehran (@AetherMaker): https://kitesmotion.com/a/peel-able-sticker-collection-078235
-import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, type GestureResponderEvent, mount, Path2D, platform, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // A travel journal and its sheet of stickers. Pull one: it rolls off its backing
 // after the finger, comes free, turns its face up, and is stuck down where it is
 // let go. It can be peeled off the page the same way, moved, or put back.
@@ -11,6 +9,13 @@ import { Button } from "nsh/base";
 // held (a flat part, a bend, a flat part), so the finger only moves animated
 // values. Nothing is drawn at rest. The shader's children are never seen: they are
 // the stickers' prints.
+//
+// What to take: the shader `SCENE` with `STICKERS` and what prints them, and from
+// `App` the part from "The one in the hand" to `carry`: peeling, coming free,
+// sticking down. `layout` and `home` say where the page and the sheet are.
+
+import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, type GestureResponderEvent, mount, Path2D, platform, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 type Ink = { d: string; fill?: string; line?: string; width?: number };
 type Sticker = {

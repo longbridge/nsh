@@ -1,4 +1,11 @@
 // Inspired by Filter chips that merge into a results pill by Albia: https://kitesmotion.com/a/filter-chips-that-merge-into-a-results-pill-674397
+//
+// Filters that gather in one bar with the number of results. Each says how many
+// results it would leave, so that no choice leads to nothing; a chosen one leaves its
+// place for the bar, and its place stays, so that nothing on the page moves.
+//
+// What to take: `FilterChip` and `ResultBar`, which share an element for each filter,
+// and `toggled`, which lets only one be chosen in a group of one. The walks are a sample.
 
 import {
   announce,
@@ -28,10 +35,6 @@ const SUN = "#ffd35c";
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0e4a6e]";
 const FOCUS_ON_BAR = "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#ffd35c]";
 const GLIDE: LayoutAnimationAnimation = { type: "bezier", bezier: [0.2, 0.7, 0.2, 1], duration: 240 };
-
-// The filters. Each says how many results it would leave, so that no choice
-// leads to nothing; a chosen one leaves its place for the bar with the count,
-// and its place stays, so that nothing on the page moves.
 
 export interface Filter {
   id: string;

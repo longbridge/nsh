@@ -1,20 +1,23 @@
 // Our own idea.
-
-import { announce, cleanup, computed, createAnimatedValue, mount, reduceMotion, Shader, ShaderEffect, setColorScheme, signal, Text, View, windowSize } from "nsh";
-import { Button } from "nsh/base";
-import { Icon } from "./palette";
-
+//
 // Choosing the nights of a stay. The stay is a ribbon laid over the days, from
 // the middle of the day you arrive to the middle of the day you leave, so that
 // one stay can end and the next begin on the same day. The stays of others lie
 // there already. Beside it, a lantern on the jetty is lit for every night.
+//
+// What to take: `StayCalendar` with its shader `CALENDAR` and the helpers above
+// it. It is given the stay, the nights others have and the prices, and says what
+// is chosen; the page around it adds up the price. `LAKE` is only the picture.
+
+import { announce, type AnimatedValue, cleanup, computed, createAnimatedValue, mount, reduceMotion, Shader, ShaderEffect, setColorScheme, signal, Text, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
+import { Icon } from "./palette";
 
 const INK = "#2b2620";
 const MUTED = "#6c6357";
 const PAGE = "#f3ede2";
 const CARD = "#fffdf8";
 const RIBBON = "#b93f2a";
-const LINE = "#e5dccc";
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#b93f2a]";
 
 // The days, counted from Monday 31 May 2027.
@@ -22,19 +25,9 @@ const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visi
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MONTHS = [{ name: "June", from: 1 }, { name: "July", from: 31 }, { name: "August", from: 62 }];
 const ROWS = 6;
-const TODAY = 3;
-const LAST = 93;
-const MOST = 14;
-const CLEANING = 40;
-
-/** The nights others have, each from the day they arrive to the day they leave. */
-const TAKEN: [from: number, to: number][] = [[5, 9], [18, 22], [26, 30], [35, 42], [49, 52], [58, 65], [73, 80]];
-
 const dateOf = (day: number) => new Date(Date.UTC(2027, 4, 31 + day));
 const monthOf = (day: number) => MONTHS.find((m) => m.from === 1 + [0, 30, 61][dateOf(day).getUTCMonth() - 5])?.name ?? (day < 1 ? "May" : "September");
 const named = (day: number) => `${WEEKDAYS[day % 7]} ${dateOf(day).getUTCDate()} ${monthOf(day)}`;
-const priceOf = (night: number) => (night % 7 === 4 || night % 7 === 5 ? 128 : 96) + (night >= 31 ? 22 : 0);
-const isFree = (night: number) => night >= TODAY && night < LAST && !TAKEN.some(([from, to]) => night >= from && night < to);
 const nights = (stay: Stay) => Array.from({ length: stay.to - stay.from }, (_, i) => stay.from + i);
 
 interface Stay {
@@ -42,11 +35,24 @@ interface Stay {
   to: number;
 }
 
+/** What can be booked. */
+interface Rules {
+  /** The first day to arrive on, and the last to leave on. */
+  today: number;
+  last: number;
+  /** The most nights in one stay. */
+  most: number;
+  /** The nights others have, each from the day they arrive to the day they leave. */
+  taken: [from: number, to: number][];
+}
+
+const isFree = (night: number, { today, last, taken }: Rules) => night >= today && night < last && !taken.some(([from, to]) => night >= from && night < to);
+
 /** The free days around a free night: nothing can reach beyond them. */
-function room(night: number): Stay {
+function room(night: number, { today, last, taken }: Rules): Stay {
   return {
-    from: Math.max(TODAY, ...TAKEN.filter(([, to]) => to <= night).map(([, to]) => to)),
-    to: Math.min(LAST, ...TAKEN.filter(([from]) => from > night).map(([from]) => from)),
+    from: Math.max(today, ...taken.filter(([, to]) => to <= night).map(([, to]) => to)),
+    to: Math.min(last, ...taken.filter(([from]) => from > night).map(([from]) => from)),
   };
 }
 
@@ -54,18 +60,19 @@ type Grip = "none" | "from" | "to" | "all";
 const GRIPS: Grip[] = ["none", "from", "to", "all"];
 
 /** How far what is held may go, as the day its leading end can stand on. */
-function limits(grip: Grip, stay: Stay): [least: number, most: number] {
-  const around = room(stay.from);
-  if (grip === "from") return [Math.max(around.from, stay.to - MOST), stay.to - 1];
-  if (grip === "to") return [stay.from + 1, Math.min(around.to, stay.from + MOST)];
+function limits(grip: Grip, stay: Stay, rules: Rules): [least: number, most: number] {
+  const around = room(stay.from, rules);
+  if (grip === "from") return [Math.max(around.from, stay.to - rules.most), stay.to - 1];
+  if (grip === "to") return [stay.from + 1, Math.min(around.to, stay.from + rules.most)];
   return [around.from, around.to - (stay.to - stay.from)];
 }
 
 /** Why it goes no further. */
-function reason(grip: Grip, stay: Stay, beyond: boolean): string {
-  const around = room(stay.from);
-  if (beyond && grip !== "from") return grip === "to" && stay.from + MOST < around.to ? `At most ${MOST} nights` : around.to === LAST ? "Closed from September" : `Taken from ${named(around.to)}`;
-  if (!beyond && grip !== "to") return grip === "from" && stay.to - MOST > around.from ? `At most ${MOST} nights` : around.from === TODAY ? "Today is the first day" : `Taken until ${named(around.from)}`;
+function reason(grip: Grip, stay: Stay, beyond: boolean, rules: Rules): string {
+  const { today, last, most } = rules;
+  const around = room(stay.from, rules);
+  if (beyond && grip !== "from") return grip === "to" && stay.from + most < around.to ? `At most ${most} nights` : around.to === last ? "Closed from September" : `Taken from ${named(around.to)}`;
+  if (!beyond && grip !== "to") return grip === "from" && stay.to - most > around.from ? `At most ${most} nights` : around.from === today ? "Today is the first day" : `Taken until ${named(around.from)}`;
   return "One night at least";
 }
 
@@ -289,25 +296,28 @@ fn shade(uv: vec2f) -> vec4f {
   return vec4f(color, 1.0);
 }`;
 
-function App() {
-  setColorScheme("light");
-  const wide = () => windowSize().width >= 820;
-  const card = () => (wide() ? 420 : Math.min(windowSize().width - 24, 420));
-  const cell = () => (card() - 2 * EDGE) / 7;
+const glide = (value: AnimatedValue, to: number, duration: number) => (reduceMotion() ? value.set(to) : value.timing(to, { duration, easing: "easeOut" }));
 
-  const stay = signal<Stay>({ from: 11, to: 15 });
-  const month = signal(0);
-  const first = computed(() => MONTHS[month()].from - (MONTHS[month()].from % 7));
+/** One month, with the stay as a ribbon that is pulled by its ends, moved, or laid anew from a free day. */
+export function StayCalendar(props: {
+  stay: Stay;
+  /** Which of `MONTHS` is shown. */
+  month: number;
+  rules: Rules;
+  priceOf: (night: number) => number;
+  width: number;
+  onChange: (stay: Stay) => void;
+  /** An end was moved into another month. */
+  onMonth: (month: number) => void;
+  /** Why the ribbon goes no further, or "" once it does. */
+  onStopped: (why: string) => void;
+}) {
   const grip = signal<Grip>("none");
   /** Why the ribbon goes no further, while it is pulled against it. */
   const stopped = signal("");
-  const step = signal<"choosing" | "sending" | "held">("choosing");
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(timer));
-
   // What the drawing follows. The finger moves `x` itself, with no code between.
-  const start = createAnimatedValue(stay().from + 0.5);
-  const end = createAnimatedValue(stay().to + 0.5);
+  const start = createAnimatedValue(props.stay.from + 0.5);
+  const end = createAnimatedValue(props.stay.to + 0.5);
   const holds = createAnimatedValue(0);
   const x = createAnimatedValue(0);
   const downX = createAnimatedValue(0);
@@ -315,28 +325,28 @@ function App() {
   const offset = createAnimatedValue(0);
   const least = createAnimatedValue(0);
   const most = createAnimatedValue(0);
-  const lit = createAnimatedValue(stay().to - stay().from);
-
-  const glide = (value: typeof start, to: number, duration: number) => (reduceMotion() ? value.set(to) : value.timing(to, { duration, easing: "easeOut" }));
+  const cell = () => (props.width - 2 * EDGE) / 7;
+  const first = computed(() => MONTHS[props.month].from - (MONTHS[props.month].from % 7));
+  const stop = (why: string) => {
+    stopped.set(why);
+    props.onStopped(why);
+  };
   const choose = (next: Stay) => {
-    if (next.from === stay().from && next.to === stay().to) return;
-    stay.set(next);
-    step.set("choosing");
-    glide(lit, next.to - next.from, 220);
+    if (next.from !== props.stay.from || next.to !== props.stay.to) props.onChange(next);
   };
   const rest = () => {
-    glide(start, stay().from + 0.5, 200);
-    glide(end, stay().to + 0.5, 200);
+    glide(start, props.stay.from + 0.5, 200);
+    glide(end, props.stay.to + 0.5, 200);
   };
 
   // The finger, in days.
-  const touch = { x: 0, y: 0, week: 0, offset: 0, dragging: false, fresh: false };
+  const touch = { x: 0, y: 0, week: 0, offset: 0, dragging: false };
   const weekAt = (y: number) => Math.min(ROWS - 1, Math.max(0, Math.floor(y / TALL)));
   const dayAt = (px: number, w: number) => first() + w * 7 + Math.min(6.99, Math.max(0, (px - EDGE) / cell()));
 
   const take = (next: Grip, at: number) => {
-    const now = stay();
-    const [low, high] = limits(next, now);
+    const now = props.stay;
+    const [low, high] = limits(next, now, props.rules);
     touch.offset = (next === "to" ? now.to : now.from) + 0.5 - at;
     offset.set(touch.offset);
     least.set(low + 0.5);
@@ -345,22 +355,22 @@ function App() {
     holds.set(GRIPS.indexOf(next));
   };
   const down = (px: number, py: number) => {
-    Object.assign(touch, { x: px, y: py, week: weekAt(py), dragging: false, fresh: false });
+    Object.assign(touch, { x: px, y: py, week: weekAt(py), dragging: false });
     x.set(0);
     downX.set(px);
     week.set(touch.week);
     const at = dayAt(px, touch.week);
     const near = (day: number) => Math.abs(at - day - 0.5) * cell() < 25;
-    const { from, to } = stay();
-    stopped.set("");
+    const { from, to } = props.stay;
+    stop("");
     if (near(to)) take("to", at);
     else if (near(from)) take("from", at);
     else if (at > from && at < to + 1) take("all", at);
   };
   /** Lays a new ribbon from a free day on. */
   const lay = (day: number, length: number) => {
-    const around = room(day);
-    choose({ from: day, to: Math.min(day + length, around.to, day + MOST) });
+    const around = room(day, props.rules);
+    choose({ from: day, to: Math.min(day + length, around.to, day + props.rules.most) });
   };
   const follow = (px: number, py: number) => {
     if (!touch.dragging) return;
@@ -371,12 +381,12 @@ function App() {
     }
     if (grip() === "none") return;
     const at = dayAt(px, touch.week) + touch.offset;
-    const now = stay();
-    const [low, high] = limits(grip(), now);
+    const now = props.stay;
+    const [low, high] = limits(grip(), now, props.rules);
     const day = Math.min(high, Math.max(low, Math.floor(at)));
-    const beyond = at > high + 0.95 ? reason(grip(), now, true) : at < low + 0.05 ? reason(grip(), now, false) : "";
+    const beyond = at > high + 0.95 ? reason(grip(), now, true, props.rules) : at < low + 0.05 ? reason(grip(), now, false, props.rules) : "";
     if (beyond && beyond !== stopped()) announce(beyond);
-    stopped.set(beyond);
+    stop(beyond);
     if (grip() === "from") choose({ from: day, to: now.to });
     else if (grip() === "to") choose({ from: now.from, to: day });
     else choose({ from: day, to: day + now.to - now.from });
@@ -386,7 +396,7 @@ function App() {
     if (grip() !== "none") return;
     const at = dayAt(touch.x, touch.week);
     const day = Math.floor(at);
-    if (!isFree(day)) return void stopped.set(day < TODAY ? "Today is the first day" : `${named(day)} is taken`);
+    if (!isFree(day, props.rules)) return void stop(day < props.rules.today ? "Today is the first day" : `${named(day)} is taken`);
     lay(day, 1);
     start.set(day + 0.5);
     end.set(day + 1.5);
@@ -399,11 +409,11 @@ function App() {
     const held = grip();
     touch.dragging = false;
     grip.set("none");
-    stopped.set("");
+    stop("");
     if (held === "none") return;
     // From where the hand left it to the middle of the day.
-    const now = stay();
-    const [low, high] = limits(held, now);
+    const now = props.stay;
+    const [low, high] = limits(held, now, props.rules);
     const at = Math.min(high + 0.6, Math.max(low + 0.4, dayAt(touch.x + moved, touch.week) + touch.offset));
     if (held !== "to") start.set(at);
     if (held !== "from") end.set(held === "all" ? at + now.to - now.from : at);
@@ -418,66 +428,47 @@ function App() {
     holds.set(0);
     const day = Math.floor(dayAt(touch.x, touch.week));
     if (held !== "none") return;
-    if (!isFree(day)) {
-      stopped.set(day < TODAY ? "Today is the first day" : TAKEN.some(([from]) => from === day) ? `The night of ${named(day)} is taken` : `${named(day)} is taken`);
+    if (!isFree(day, props.rules)) {
+      stop(day < props.rules.today ? "Today is the first day" : props.rules.taken.some(([from]) => from === day) ? `The night of ${named(day)} is taken` : `${named(day)} is taken`);
       announce(stopped());
       return;
     }
     // A press moves the stay there, as long as it was if there is room.
-    const length = stay().to - stay().from;
+    const length = props.stay.to - props.stay.from;
     lay(day, length);
     rest();
   };
   /** The keyboard moves an end by whole days, and is there at once. */
   const nudge = (which: "from" | "to", by: number) => {
-    const now = stay();
-    const [low, high] = limits(which, now);
+    const now = props.stay;
+    const [low, high] = limits(which, now, props.rules);
     const wanted = now[which] + by;
     const day = Math.min(high, Math.max(low, wanted));
-    stopped.set(wanted === day ? "" : reason(which, now, wanted > day));
+    stop(wanted === day ? "" : reason(which, now, wanted > day, props.rules));
     choose({ ...now, [which]: day });
-    start.set(stay().from + 0.5);
-    end.set(stay().to + 0.5);
+    start.set(props.stay.from + 0.5);
+    end.set(props.stay.to + 0.5);
     announce(stopped() || named(day));
-    if (day < first() || day >= first() + ROWS * 7) month.set(Math.max(0, MONTHS.findIndex((m, i) => day >= m.from && day < (MONTHS[i + 1]?.from ?? LAST + 1))));
-  };
-
-  const chosen = computed(() => nights(stay()));
-  const total = () => chosen().reduce((sum, night) => sum + priceOf(night), CLEANING);
-  const sums = () => {
-    const by = new Map<number, number>();
-    for (const night of chosen()) by.set(priceOf(night), (by.get(priceOf(night)) ?? 0) + 1);
-    return [...by].map(([price, count]) => `${count} × €${price}`).join(", ") + `, cleaning €${CLEANING}`;
-  };
-  const count = () => `${chosen().length} ${chosen().length === 1 ? "night" : "nights"}`;
-  const reserve = () => {
-    if (step() === "held") return step.set("choosing");
-    step.set("sending");
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      if (step() !== "sending") return;
-      step.set("held");
-      announce("Held for you until 18:00");
-    }, 700);
+    if (day < first() || day >= first() + ROWS * 7) props.onMonth(Math.max(0, MONTHS.findIndex((m, i) => day >= m.from && day < (MONTHS[i + 1]?.from ?? props.rules.last + 1))));
   };
 
   /** The day the note above the finger speaks of. */
-  const spoken = () => (grip() === "to" ? stay().to : stay().from);
+  const spoken = () => (grip() === "to" ? props.stay.to : props.stay.from);
   const note = () => {
     const at = spoken() - first();
     const width = 172;
     const left = EDGE + ((at % 7) + 0.5) * cell() - width / 2;
-    return { width, x: Math.min(card() - width - 4, Math.max(4, left)), y: Math.floor(at / 7) * TALL - 44 };
+    return { width, x: Math.min(props.width - width - 4, Math.max(4, left)), y: Math.floor(at / 7) * TALL - 44 };
   };
   const handle = (which: "from" | "to") => {
-    const at = () => stay()[which] - first();
+    const at = () => props.stay[which] - first();
     const shown = () => at() >= 0 && at() < ROWS * 7;
     return (
       <View
         role="adjustable"
         focusable
         accessibilityLabel={which === "from" ? "Arrive" : "Leave"}
-        accessibilityValue={{ min: TODAY, max: LAST, now: stay()[which], text: named(stay()[which]) }}
+        accessibilityValue={{ min: props.rules.today, max: props.rules.last, now: props.stay[which], text: named(props.stay[which]) }}
         accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
         onAccessibilityAction={(e) => nudge(which, e.actionName === "increment" ? 1 : -1)}
         onKeyDown={(e) => {
@@ -501,13 +492,13 @@ function App() {
   };
 
   const days = computed(() => Array.from({ length: ROWS * 7 }, (_, i) => first() + i));
-  const calendar = () => (
-    <View style={{ width: card(), borderRadius: 14, backgroundColor: CARD, boxShadow: "0 1px 2px rgba(70,50,20,0.10), 0 8px 24px rgba(70,50,20,0.08)" }}>
+
+  return (
+    <View style={{ width: props.width, borderRadius: 14, backgroundColor: CARD, boxShadow: "0 1px 2px rgba(70,50,20,0.10), 0 8px 24px rgba(70,50,20,0.08)" }}>
       <View style={{ height: 34, flexDirection: "row", alignItems: "flex-end", paddingHorizontal: EDGE, paddingBottom: 6 }}>
         <Each of={WEEKDAYS}>{(name: () => string) => <Text style={{ width: cell(), textAlign: "center", fontSize: 12, lineHeight: 16, color: MUTED }}>{name()}</Text>}</Each>
       </View>
       <View
-        testID="days"
         pan={{ x }}
         onTouchStart={(e) => down(e.locationX, e.locationY)}
         onTouchMove={(e) => follow(e.locationX, e.locationY)}
@@ -515,14 +506,14 @@ function App() {
         onTouchCancel={() => !touch.dragging && lift()}
         onPanStart={begin}
         onPanEnd={(e) => letGo(e.value?.x ?? 0)}
-        style={{ width: card(), height: ROWS * TALL, cursor: grip() === "none" ? "pointer" : "grabbing", userSelect: "none" }}
+        style={{ width: props.width, height: ROWS * TALL, cursor: grip() === "none" ? "pointer" : "grabbing", userSelect: "none" }}
       >
         <ShaderEffect
           source={CALENDAR}
           uniforms={{
             ribbon: RIBBON,
             other: "#e9e1d3",
-            taken: TAKEN.map(([from, to]) => [from, to, 0, 0]).concat([[0, 0, 0, 0]]) as [number, number, number, number][],
+            taken: props.rules.taken.map(([from, to]) => [from, to, 0, 0]).concat([[0, 0, 0, 0]]) as [number, number, number, number][],
             cell: cell(),
             first: first(),
             start,
@@ -535,22 +526,22 @@ function App() {
             least,
             most,
           }}
-          style={{ position: "absolute", left: 0, top: 0, width: card(), height: ROWS * TALL }}
+          style={{ position: "absolute", left: 0, top: 0, width: props.width, height: ROWS * TALL }}
         >
           <Each of={days()}>
             {(day: () => number) => {
-              const free = () => isFree(day());
-              const mine = () => day() >= stay().from && day() < stay().to;
-              const inMonth = () => day() >= MONTHS[month()].from && day() < (MONTHS[month() + 1]?.from ?? LAST);
-              const begins = () => TAKEN.some(([from]) => from === day());
+              const free = () => isFree(day(), props.rules);
+              const mine = () => day() >= props.stay.from && day() < props.stay.to;
+              const inMonth = () => day() >= MONTHS[props.month].from && day() < (MONTHS[props.month + 1]?.from ?? props.rules.last);
+              const begins = () => props.rules.taken.some(([from]) => from === day());
               const i = () => day() - first();
               return (
                 <View style={{ position: "absolute", left: EDGE + (i() % 7) * cell(), top: Math.floor(i() / 7) * TALL, width: cell(), height: TALL, alignItems: "center", paddingTop: MIDDLE - 11 }}>
-                  <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: inMonth() && (free() || begins()) && day() >= TODAY ? "600" : "400", color: free() && inMonth() ? INK : MUTED }}>
+                  <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: inMonth() && (free() || begins()) && day() >= props.rules.today ? "600" : "400", color: free() && inMonth() ? INK : MUTED }}>
                     {String(dateOf(day()).getUTCDate())}
                   </Text>
                   <Text style={{ marginTop: 7, fontSize: 11, lineHeight: 13, fontWeight: mine() ? "700" : "400", color: mine() ? RIBBON : MUTED }}>
-                    {free() ? `€${priceOf(day())}` : ""}
+                    {free() ? `€${props.priceOf(day())}` : ""}
                   </Text>
                 </View>
               );
@@ -580,12 +571,57 @@ function App() {
           }}
         >
           <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "600", color: "#fffdf8" }}>
-            {stopped() || (grip() === "all" ? `${named(stay().from)}` : `${grip() === "to" ? "Leave" : "Arrive"} ${named(spoken())}`)}
+            {stopped() || (grip() === "all" ? `${named(props.stay.from)}` : `${grip() === "to" ? "Leave" : "Arrive"} ${named(spoken())}`)}
           </Text>
         </View>
       </View>
     </View>
   );
+}
+
+// The page: a boathouse, its prices and the nights already taken.
+
+const CLEANING = 40;
+const priceOf = (night: number) => (night % 7 === 4 || night % 7 === 5 ? 128 : 96) + (night >= 31 ? 22 : 0);
+const RULES: Rules = { today: 3, last: 93, most: 14, taken: [[5, 9], [18, 22], [26, 30], [35, 42], [49, 52], [58, 65], [73, 80]] };
+
+function App() {
+  setColorScheme("light");
+  const wide = () => windowSize().width >= 820;
+  const card = () => (wide() ? 420 : Math.min(windowSize().width - 24, 420));
+
+  const stay = signal<Stay>({ from: 11, to: 15 });
+  const month = signal(0);
+  const stopped = signal("");
+  const step = signal<"choosing" | "sending" | "held">("choosing");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(timer));
+
+  const lit = createAnimatedValue(stay().to - stay().from);
+
+  const choose = (next: Stay) => {
+    stay.set(next);
+    step.set("choosing");
+    glide(lit, next.to - next.from, 220);
+  };
+  const chosen = computed(() => nights(stay()));
+  const total = () => chosen().reduce((sum, night) => sum + priceOf(night), CLEANING);
+  const sums = () => {
+    const by = new Map<number, number>();
+    for (const night of chosen()) by.set(priceOf(night), (by.get(priceOf(night)) ?? 0) + 1);
+    return [...by].map(([price, count]) => `${count} × €${price}`).join(", ") + `, cleaning €${CLEANING}`;
+  };
+  const count = () => `${chosen().length} ${chosen().length === 1 ? "night" : "nights"}`;
+  const reserve = () => {
+    if (step() === "held") return step.set("choosing");
+    step.set("sending");
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (step() !== "sending") return;
+      step.set("held");
+      announce("Held for you until 18:00");
+    }, 700);
+  };
 
   const turn = (by: number, icon: "back" | "chevron", label: string) => {
     const off = () => !MONTHS[month() + by];
@@ -611,14 +647,14 @@ function App() {
         <View style={{ width: card() }}>
           <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: 6 }}>
             <View style={{ flex: 1 }}>
-              <Text role="header" style={{ fontSize: 20, lineHeight: 26, fontWeight: "700", letterSpacing: -0.3, color: INK }}>Boathouse, Heron Lake</Text>
+              <Text role="header" style={{ fontSize: 20, lineHeight: 26, fontWeight: "700", letterSpacing: -0.3, color: INK }}>Boathouse, Vennmere</Text>
               <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>{`${MONTHS[month()].name} 2027`}</Text>
             </View>
             {turn(-1, "back", "The month before")}
             {turn(1, "chevron", "The next month")}
           </View>
           <View style={{ height: 10 }} />
-          {calendar()}
+          <StayCalendar stay={stay()} month={month()} rules={RULES} priceOf={priceOf} width={card()} onChange={choose} onMonth={(to) => month.set(to)} onStopped={(why) => stopped.set(why)} />
           <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 6, marginTop: wide() ? 22 : 14 }}>
             <View style={{ flex: 1 }}>
               <Text style={{ fontSize: 17, lineHeight: 24, fontWeight: "600", color: INK }}>{`${named(stay().from)} to ${named(stay().to)}`}</Text>

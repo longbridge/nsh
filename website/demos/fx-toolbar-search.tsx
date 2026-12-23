@@ -1,4 +1,12 @@
 // Inspired by AI toolbar that turns into search by Sebastiano Guerriero: https://kitesmotion.com/a/ai-toolbar-that-turns-into-search-593687
+//
+// Finding a word in an agreement. The bar of tools opens into the search field, and
+// the button that was pressed becomes the one for the next match, under the same
+// finger, so that pressing on goes from match to match.
+//
+// What to take: `search` and `pieces`, which find and mark the matches; `BarButton`
+// and `Face`, which hold the bar's contents in each mode; and from `App` the bar
+// itself with `change`, `find`, `close` and `step`.
 
 import {
   announce,
@@ -38,7 +46,7 @@ interface Clause {
 
 const TITLE = "Tenancy agreement";
 const CLAUSES: Clause[] = [
-  { title: "The home", lines: ["The home is the second floor flat at 14 Mill Lane, with its cellar room and one place in the bicycle shed.", "The furniture listed in the inventory belongs to the landlord. The tenant may move it, but not take it out of the home."] },
+  { title: "The home", lines: ["The home is the second floor flat at 14 Tolk Lane, with its cellar room and one place in the bicycle shed.", "The furniture listed in the inventory belongs to the landlord. The tenant may move it, but not take it out of the home."] },
   { title: "Rent", lines: ["The rent is $1,240 a month. It is due on the first working day of each month.", "Heating and water are paid in advance with the rent, at $110 a month, and settled once a year against the meters.", "If the rent is more than ten days late, the landlord may charge $25 for each reminder."] },
   { title: "Deposit", lines: ["The deposit is two months' rent. The landlord keeps it in a separate account, apart from their own money.", "The landlord returns the deposit within six weeks of the end of the tenancy, less the cost of any damage they have shown in writing."] },
   { title: "Term and notice", lines: ["The tenancy begins on 1 March and has no fixed end.", "The tenant may give notice at any time. The notice period is one month, counted from the end of the month.", "The landlord may give notice only for the reasons the law allows. Their notice period is three months, and six months after five years of tenancy.", "Notice is given in writing. A message sent by email counts once the other side has confirmed it."] },
@@ -219,7 +227,7 @@ function App() {
         <Scroll style={{ flex: 1 }} scrollbar={false} onScroll={(e) => (scrolled = e.offset.y)} contentStyle={{ paddingHorizontal: 24, paddingTop: 48, paddingBottom: 120 }}>
           <View onLayout={(e) => tall.set(e.bounds.size.height)}>
             <Text role="header" style={{ fontSize: 30, lineHeight: 38, fontWeight: "700", letterSpacing: -0.6, color: INK }}>{TITLE}</Text>
-            <Text style={{ marginTop: 4, fontSize: 15, lineHeight: 22, color: MUTED }}>14 Mill Lane, second floor. Signed 12 February</Text>
+            <Text style={{ marginTop: 4, fontSize: 15, lineHeight: 22, color: MUTED }}>14 Tolk Lane, second floor. Signed 12 February</Text>
             <Each of={PARAGRAPHS.map((_, i) => i)}>
               {(i: () => number) => {
                 const paragraph = PARAGRAPHS[i()];

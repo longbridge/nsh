@@ -1,11 +1,16 @@
 // Our own idea.
-import { type AnimatedValue, colorScheme, createAnimatedValue, mount, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // Choosing paint for a wall by the light it will hang in. The room is one shader:
 // daylight through the window, the sun's patch, a lamp, each falling on the paint
 // as light does. The hour, the lamp, the line between two paints and the roller
 // are animated values it reads. The swatches are plain colours and never change.
+//
+// What to take: the shader `ROOM` with `wallOf`, which says where its wall is; and
+// from `Shop` the line between the paints (`edge`, `push`), the day (`sun`, `toHour`)
+// and `roll`, which puts on a coat. The panel with the paints is ordinary views.
+
+import { type AnimatedValue, colorScheme, createAnimatedValue, mount, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 type Paint = { name: string; code: string; color: string };
 const PAINTS: Paint[] = [
@@ -520,7 +525,7 @@ function Shop(props: { width: number; height: number; theme: Theme }) {
       activeStyle={{ scale: 0.97 }}
       focusVisibleStyle={FOCUS(theme)}
     >
-      <View testID={`swatch-${card.at}`} style={{ width: tight ? 26 : 40, height: 40, borderRadius: 8, backgroundColor: paintOf(card.at).color }} />
+      <View style={{ width: tight ? 26 : 40, height: 40, borderRadius: 8, backgroundColor: paintOf(card.at).color }} />
       <View style={{ flex: 1 }}>
         <Text style={{ numberOfLines: 1, fontSize: tight ? 13 : 15, lineHeight: 20, fontWeight: "600", color: theme.ink }}>{paintOf(card.at).name}</Text>
         <Text style={{ numberOfLines: 1, fontSize: 13, lineHeight: 17, color: theme.quiet }}>{`No. ${paintOf(card.at).code}, ${card.at ? "right" : "left"}`}</Text>
@@ -554,7 +559,7 @@ function Shop(props: { width: number; height: number; theme: Theme }) {
 
       <View style={{ gap: 2 }}>
         <View style={{ height: 40, flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <Text testID="time" style={{ width: 54, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"] }}>{clock(hour())}</Text>
+          <Text style={{ width: 54, fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.ink, fontVariant: ["tabular-nums"] }}>{clock(hour())}</Text>
           <Text style={{ flex: 1, numberOfLines: 1, fontSize: 14, lineHeight: 20, color: theme.quiet }}>{lightAt(hour(), lamp())}</Text>
           <Button
             role="switch"
@@ -605,7 +610,7 @@ function Shop(props: { width: number; height: number; theme: Theme }) {
         <Measure label="Wall width" value={size().wide} least={1.2} most={9} theme={theme} onChange={(wide) => resize({ wide })} />
         <Text accessibilityElementsHidden style={{ fontSize: 14, lineHeight: 20, color: theme.quiet }}>by</Text>
         <Measure label="Wall height" value={size().high} least={2} most={4} theme={theme} onChange={(high) => resize({ high })} />
-        <Text testID="litres" accessibilityLiveRegion="polite" style={{ flexGrow: 1, textAlign: "right", fontSize: 14, lineHeight: 20, color: theme.quiet, fontVariant: ["tabular-nums"] }}>{`Needs ${litres().toFixed(1)} l`}</Text>
+        <Text accessibilityLiveRegion="polite" style={{ flexGrow: 1, textAlign: "right", fontSize: 14, lineHeight: 20, color: theme.quiet, fontVariant: ["tabular-nums"] }}>{`Needs ${litres().toFixed(1)} l`}</Text>
       </View>
 
       <Button
@@ -615,7 +620,7 @@ function Shop(props: { width: number; height: number; theme: Theme }) {
         activeStyle={{ scale: 0.97 }}
         focusVisibleStyle={FOCUS(theme)}
       >
-        <Text testID="add" style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: basket() ? theme.ink : theme.on, fontVariant: ["tabular-nums"] }}>{basket() ? `${basket()} is in the basket. Undo` : `Add ${tinsFor(litres())} of ${paintOf(side()).name}`}</Text>
+        <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: basket() ? theme.ink : theme.on, fontVariant: ["tabular-nums"] }}>{basket() ? `${basket()} is in the basket. Undo` : `Add ${tinsFor(litres())} of ${paintOf(side()).name}`}</Text>
       </Button>
     </View>
   );
@@ -623,7 +628,6 @@ function Shop(props: { width: number; height: number; theme: Theme }) {
   return (
     <View style={{ width: W, height: H, backgroundColor: theme.panel }}>
       <View
-        testID="room"
         onTouchStart={(e) => {
           if (e.locationX < from) return;
           const at = e.locationX < from + share() * (to - from) ? 0 : 1;

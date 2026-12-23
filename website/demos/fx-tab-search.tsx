@@ -1,4 +1,13 @@
 // Inspired by Music app tab bar that turns into search by xezrunner: https://kitesmotion.com/a/music-app-tab-bar-that-turns-into-search-442808
+//
+// A kitchen app whose tab bar makes room for search. The search button grows into the
+// field while the bar folds up into the tab you came from; pressing that tab brings the
+// bar back and you are where you were. Search looks in every tab, the one you came from
+// first.
+//
+// What to take: `Dock`, the bar with its two sizes, and `createSearch`, the query and the
+// results. `createKitchen` holds the sample data.
+
 import {
   Image,
   type InputRef,
@@ -19,12 +28,6 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button, Checkbox, Input, Tab, Tabs, Toggle } from "nsh/base";
-
-// A kitchen app whose tab bar makes room for search. The search button grows into the
-// field while the bar folds up into the tab you came from; pressing that tab brings the
-// bar back and you are where you were. Search looks in every tab, the one you came from
-// first. `createKitchen` holds the data, `createSearch` the query and the results, and
-// `Dock` is the bar with its two sizes.
 
 // ---------------------------------------------------------------------------------
 // Data
