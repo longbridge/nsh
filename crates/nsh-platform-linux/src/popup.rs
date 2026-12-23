@@ -575,8 +575,8 @@ fn place(popup: &Popup) {
         return;
     };
     let frame = s.frame;
-    let (mx, my) = margin(&s);
     drop(s);
+    let (mx, my) = margin(&view);
     // The drawing follows the frame wherever the core put it.
     if popup.margin.replace((mx, my)) != (mx, my) {
         shadow_class(&popup.popover, mx as i32);
@@ -752,28 +752,75 @@ fn mirror(
     (side, f)
 }
 
-/// The room around overlay `s`'s frame its popup has on each axis: its
-/// shadows' and outline's reach, the same on both sides so a flipped popup
-/// keeps its gap, and room for motion.
-fn margin(s: &crate::view::ViewState) -> (f32, f32) {
-    let mut x: f32 = 0.0;
-    let mut y: f32 = 0.0;
-    let outline = s.style.outline;
-    if outline.is_visible() {
-        let o = (outline.offset + outline.width).0.max(0.0);
-        x = x.max(o);
-        y = y.max(o);
-    }
-    if let Some(e) = &s.style.effects {
-        for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
-            let reach = b.spread.0 + 1.5 * b.blur.0.max(0.0);
-            x = x.max(b.offset_x.0.abs() + reach);
-            y = y.max(b.offset_y.0.abs() + reach);
-        }
-    }
+/// The room around overlay `view`'s frame its popup has on each axis: what
+/// it and its views draw past that frame (their shadows and outlines), the
+/// same on both sides so a flipped popup keeps its gap, and room for
+/// motion, or more when a transform moves them further (a drag preview
+/// centred on the pointer is half its width out).
+fn margin(view: &NshView) -> (f32, f32) {
+    let (w, h) = {
+        let s = view.state();
+        (s.frame.size.width.0, s.frame.size.height.0)
+    };
+    let reach = |moved: bool| {
+        let r = drawn(view, moved);
+        (-r.x())
+            .max(-r.y())
+            .max(r.x() + r.width() - w)
+            .max(r.y() + r.height() - h)
+            .max(0.0)
+    };
     // The same on both axes: the popover's shadow (`shadow_class`) is.
-    let m = (x.max(y) + MOTION_ROOM).ceil();
+    let m = (reach(false) + MOTION_ROOM).max(reach(true)).ceil();
     (m, m)
+}
+
+/// What `view` and its shown views draw, in its own coordinates: their
+/// frames, out by their shadows and outlines, where the transforms of the
+/// views in it put them when `moved`.
+fn drawn(view: &NshView, moved: bool) -> graphene::Rect {
+    let (mut area, clips) = {
+        let s = view.state();
+        let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
+        let mut area = graphene::Rect::new(0.0, 0.0, w, h);
+        let mut out = |x: f32, y: f32, by: f32| {
+            area = area.union(&graphene::Rect::new(
+                x - by,
+                y - by,
+                w + by * 2.0,
+                h + by * 2.0,
+            ));
+        };
+        let outline = s.style.outline;
+        if outline.is_visible() {
+            out(0.0, 0.0, (outline.offset + outline.width).0.max(0.0));
+        }
+        if let Some(e) = &s.style.effects {
+            for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
+                let reach = b.spread.0 + 1.5 * b.blur.0.max(0.0);
+                out(b.offset_x.0, b.offset_y.0, reach.max(0.0));
+            }
+        }
+        (area, s.clips())
+    };
+    if clips {
+        return area;
+    }
+    for child in view.child_views() {
+        let (origin, transform) = {
+            let s = child.state();
+            if s.style.hidden {
+                continue;
+            }
+            (s.frame.origin, moved.then(|| s.transform()).flatten())
+        };
+        let mut inner = drawn(&child, moved);
+        if let Some(t) = transform {
+            inner = t.transform_bounds(&inner);
+        }
+        area = area.union(&inner.offset_r(origin.x.0, origin.y.0));
+    }
+    area
 }
 
 /// Tells GTK, and through it the compositor, that the room `m` round a
