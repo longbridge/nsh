@@ -1817,6 +1817,72 @@ mod tests {
         }
     }
 
+    /// #7574: a listening view leaves `WM_IME_SETCONTEXT` to the default
+    /// handling, which hands it to the thread's IME window (it shows the
+    /// candidates of an IMM32 input method), without the flag for the
+    /// composition window: the app draws the composition.
+    #[test]
+    fn a_listening_view_leaves_the_ime_window_to_the_system() {
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            UI::{
+                Input::Ime::{ISC_SHOWUIALL, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetDefaultIMEWnd},
+                Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+                WindowsAndMessaging::WM_IME_SETCONTEXT,
+            },
+        };
+
+        thread_local! {
+            static HEARD: std::cell::RefCell<Vec<(usize, isize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn hear(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _id: usize,
+            _data: usize,
+        ) -> LRESULT {
+            if msg == WM_IME_SETCONTEXT {
+                HEARD.with_borrow_mut(|heard| heard.push((wparam.0, lparam.0)));
+            }
+            // SAFETY: the subclass passes its own message on.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let view = focusable(surface, 2);
+        view.state_mut().events.set(EventKind::TextInput, true);
+        focus_control(surface, &view);
+        let hwnd = surface.hwnd();
+        // SAFETY: a plain query on the test's own live window.
+        let ime = unsafe { ImmGetDefaultIMEWnd(hwnd) };
+        if ime.is_invalid() {
+            eprintln!("skipped: no input method support in this session");
+            return;
+        }
+        // SAFETY: the IME window is this thread's, and the subclass goes
+        // before it does.
+        assert!(unsafe { SetWindowSubclass(ime, Some(hear), 1, 0) }.as_bool());
+        HEARD.take();
+        for shown in [1, 0] {
+            let _ = crate::text_input::ime(
+                surface,
+                hwnd,
+                WM_IME_SETCONTEXT,
+                WPARAM(shown),
+                LPARAM(ISC_SHOWUIALL as isize),
+            );
+        }
+        // SAFETY: as above.
+        let _ = unsafe { RemoveWindowSubclass(ime, Some(hear), 1) };
+        let flags = (ISC_SHOWUIALL & !ISC_SHOWUICOMPOSITIONWINDOW) as isize;
+        assert_eq!(HEARD.take(), [(1, flags), (0, flags)]);
+    }
+
     /// A focusable view that listens with `onTextInput` holds an input
     /// context while focused: the IME composes on the window, keys during
     /// the composition stay the IME's, and the committed string and a
