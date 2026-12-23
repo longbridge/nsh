@@ -358,15 +358,22 @@ fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
         let dest = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             copy_dir(&entry.path(), &dest)?;
-        } else {
-            fs::copy(entry.path(), &dest)
+            continue;
+        }
+        // The packaged directory's links are between its own files.
+        #[cfg(unix)]
+        if entry.file_type()?.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, &dest)
                 .with_context(|| format!("copy {}", entry.path().display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = entry.metadata()?.permissions().mode();
-                fs::set_permissions(&dest, fs::Permissions::from_mode(mode))?;
-            }
+            continue;
+        }
+        fs::copy(entry.path(), &dest)
+            .with_context(|| format!("copy {}", entry.path().display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = entry.metadata()?.permissions().mode();
+            fs::set_permissions(&dest, fs::Permissions::from_mode(mode))?;
         }
     }
     Ok(())
@@ -1237,5 +1244,22 @@ mod tests {
             "Categories=Utility;"
         );
         assert_eq!(desktop_categories(&store()), "Categories=Development;");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installing_keeps_the_links_between_the_packaged_files() {
+        let dir = std::env::temp_dir().join(format!("nsh-linux-copy-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let from = dir.join("from");
+        fs::create_dir_all(from.join("lib/v1")).unwrap();
+        fs::write(from.join("lib/v1/a.so.1.0"), "x").unwrap();
+        std::os::unix::fs::symlink("a.so.1.0", from.join("lib/v1/a.so.1")).unwrap();
+        std::os::unix::fs::symlink("v1", from.join("lib/current")).unwrap();
+        copy_dir(&from, &dir.join("to")).unwrap();
+        let link = |path: &str| fs::read_link(dir.join("to/lib").join(path)).unwrap();
+        assert_eq!(link("v1/a.so.1"), Path::new("a.so.1.0"));
+        assert_eq!(link("current"), Path::new("v1"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }
