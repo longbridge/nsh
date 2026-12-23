@@ -1086,6 +1086,56 @@ test("view and field ARIA write only changed attributes", () => {
   assert.deepEqual(field.writes, []);
 });
 
+/** What a view says of `aria-pressed` and `aria-selected` as its props change. */
+function pressedAndSelected(own = {}) {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+    ...own,
+  };
+  return (props) => {
+    el._props = props;
+    player.updateAria(el);
+    return [attrs.get("aria-pressed") ?? null, attrs.get("aria-selected") ?? null];
+  };
+}
+
+test("a selected button is aria-pressed, and says it is not once it has been", () => {
+  // Every role that is ARIA's button, and a pressable view, a button without one.
+  for (const [role, own] of [["button"], ["togglebutton"], ["imagebutton"], ["keyboardkey"], ["none", { _button: true }]]) {
+    const aria = pressedAndSelected(own);
+    assert.deepEqual(aria({ role }), [null, null], `${role}: never selected, no toggle button`);
+    assert.deepEqual(aria({ role, selected: true }), ["true", null], role);
+    assert.deepEqual(aria({ role }), ["false", null], role);
+    assert.deepEqual(aria({ role, selected: true }), ["true", null], role);
+    // What the app says of `pressed` wins.
+    assert.deepEqual(aria({ role, selected: true, pressed: "false" }), ["false", null], role);
+    assert.deepEqual(aria({ role, pressed: "mixed" }), ["mixed", null], role);
+  }
+});
+
+test("a role that can be selected keeps aria-selected", () => {
+  for (const role of ["tab", "option", "row", "cell", "columnheader", "treeitem", "radio", "link", "none"]) {
+    const aria = pressedAndSelected();
+    assert.deepEqual(aria({ role, selected: true }), [null, "true"], role);
+    assert.deepEqual(aria({ role }), [null, null], role);
+  }
+  // A view that is a button no more is no toggle button when it is one again.
+  const aria = pressedAndSelected();
+  assert.deepEqual(aria({ role: "button", selected: true }), ["true", null]);
+  assert.deepEqual(aria({ role: "tab", selected: true }), [null, "true"]);
+  assert.deepEqual(aria({ role: "button" }), [null, null]);
+});
+
+test("a pagination's page is the current one, no toggle button", () => {
+  const aria = pressedAndSelected();
+  assert.deepEqual(aria({ role: "button", selected: true, current: "page" }), [null, null]);
+  assert.deepEqual(aria({ role: "button" }), [null, null]);
+});
+
 test("an invalid view is aria-invalid, and so is the field of an input", () => {
   const { player } = fakePlayer();
   const element = () => {

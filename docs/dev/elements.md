@@ -564,7 +564,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `UIA_LevelPropertyId`, `current` and `invalid` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false;
   Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry); GPUI AccessKit's roles,
   `toggled`, `level`, `aria_current`, `invalid`; the web the ARIA attributes (`aria-invalid` on an input's field
-  too). `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
+  too; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
+  selected, and an explicit `pressed` wins). `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
   another element by its ref: the item active inside a focused control, the element it controls. The core looks the
   refs up each round into the native ids of `Accessibility::active_descendant` / `controls` (`core/relations.rs`),
   so what is named may render later or go away; the web sets the ARIA attributes on the focused element (an input's
