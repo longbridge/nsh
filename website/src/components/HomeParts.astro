@@ -1,0 +1,21 @@
+---
+// Twelve of the components, one to a tile, under their own names.
+import { icon } from '../home/icons';
+interface Props { parts: { button: string; input: string; select: string; tabs: string[]; tooltip: string; toast: string } }
+const { parts } = Astro.props;
+---
+
+<div class="f-parts">
+  <p><b>{parts.button}</b><span>Button</span></p>
+  <p><i class="p-switch"></i><span>Switch</span></p>
+  <p><em class="p-row"><i class="p-box on" set:html={icon('check', 12)} /><i class="p-box"></i></em><span>Checkbox</span></p>
+  <p><em class="p-row"><i class="p-radio on"></i><i class="p-radio"></i></em><span>Radio</span></p>
+  <p><em class="p-field p-find"><Fragment set:html={icon('find', 13)} />{parts.input}</em><span>Input</span></p>
+  <p><em class="p-field">{parts.select}<Fragment set:html={icon('down', 13)} /></em><span>Select</span></p>
+  <p><i class="p-slider"></i><span>Slider</span></p>
+  <p><em class="p-tabs">{parts.tabs.map((tab, i) => <u class:list={[{ on: i === 0 }]}>{tab}</u>)}</em><span>Tabs</span></p>
+  <p><i class="p-progress"></i><span>Progress</span></p>
+  <p><em class="p-faces">{['E', 'N', 'T'].map((name) => <i>{name}</i>)}</em><span>Avatar</span></p>
+  <p><em class="p-tip">{parts.tooltip}</em><span>Tooltip</span></p>
+  <p><em class="p-toast"><i set:html={icon('check', 10)} />{parts.toast}</em><span>Toast</span></p>
+</div>

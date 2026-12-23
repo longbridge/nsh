@@ -168,19 +168,24 @@ impl<M: TextEngine> Core<M> {
                 self.mount.push(MountItem::ScrollContent { id, size });
             }
             // Right to left, a horizontal scroll view starts at its right
-            // end and keeps its distance from it as the content changes.
-            // Content shorter than the viewport lies at the viewport's right
-            // (`Core::frame_geometry`) and has nothing to scroll over.
+            // end and keeps its distance from it as the content changes. The
+            // start goes before the scrolls already asked for: a
+            // `contentOffset`, or a scroll as the view mounts, is where it
+            // opens. Content shorter than the viewport lies at the viewport's
+            // right (`Core::frame_geometry`) and has nothing to scroll over.
             if kind == Kind::Scroll && scroll.horizontal && rtl {
                 match old {
-                    None => self.commands.push((
-                        id,
-                        Command::ScrollTo {
-                            x: (size.width - Points(viewport)).max(Points::ZERO),
-                            y: Points::ZERO,
-                            animated: false,
-                        },
-                    )),
+                    None => self.commands.insert(
+                        0,
+                        (
+                            id,
+                            Command::ScrollTo {
+                                x: (size.width - Points(viewport)).max(Points::ZERO),
+                                y: Points::ZERO,
+                                animated: false,
+                            },
+                        ),
+                    ),
                     Some(old) => {
                         let viewport = Points(viewport);
                         let dx = size.width.max(viewport) - old.width.max(viewport);

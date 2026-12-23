@@ -59,6 +59,8 @@ mod gpu_view;
 #[cfg(target_os = "macos")]
 mod hover_cursor;
 #[cfg(target_os = "macos")]
+mod image_drop_shadow;
+#[cfg(target_os = "macos")]
 mod image_filter_transition;
 #[cfg(target_os = "macos")]
 mod image_natural_size;
@@ -198,6 +200,8 @@ mod sticky_lookup;
 mod tap_feedback;
 #[cfg(target_os = "macos")]
 mod text_clip;
+#[cfg(target_os = "macos")]
+mod text_input_bubble;
 #[cfg(target_os = "macos")]
 mod text_view_selection;
 #[cfg(target_os = "macos")]
@@ -370,6 +374,8 @@ fn main() {
                 input_focus::run();
             } else if std::env::var_os("NSH_IMAGE_FILTER_TRANSITION_CHECK_ONLY").is_some() {
                 image_filter_transition::run();
+            } else if std::env::var_os("NSH_IMAGE_DROP_SHADOW_CHECK_ONLY").is_some() {
+                image_drop_shadow::run();
             } else if std::env::var_os("NSH_IMAGE_NATURAL_SIZE_CHECK_ONLY").is_some() {
                 image_natural_size::run();
             } else if std::env::var_os("NSH_IMAGE_PLACEHOLDER_CHECK_ONLY").is_some() {
@@ -447,6 +453,7 @@ fn main() {
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
                 window_press::run();
                 keyboard::run();
+                text_input_bubble::run();
             } else if std::env::var_os("NSH_CLAMPED_SCROLL_CHECK_ONLY").is_some() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
@@ -600,6 +607,7 @@ fn main() {
                 window_tab_layout::run();
                 presenting::run();
                 keyboard::run();
+                text_input_bubble::run();
                 ime::run();
                 input_hidden::run();
                 input_tab_stops::run();
@@ -611,6 +619,7 @@ fn main() {
                 inserted_text::run();
                 image_filter_transition::run();
                 image_natural_size::run();
+                image_drop_shadow::run();
                 image_placeholder::run();
                 fitting_input::run();
                 input_focus::run();

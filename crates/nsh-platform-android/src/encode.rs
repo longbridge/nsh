@@ -291,7 +291,7 @@ pub(crate) fn encode(
                 ) << 1);
                 e.int(IMAGE);
                 e.int(id as i32);
-                match source {
+                match &source {
                     Some(source) => e.string(source.uri.to_string()),
                     None => e.int(-1),
                 }
@@ -319,6 +319,20 @@ pub(crate) fn encode(
                 e.int(pixel_flags);
                 // `imageRendering: "pixelated"`.
                 e.bool(options.rendering.is_pixelated());
+                // Natural point size inputs for `none` and `scale-down`, for the source
+                // and then the placeholder: declared `ImageSource::size` in points
+                // (0, 0 when undeclared or invalid) and the URI's file-name density.
+                for src in [source.as_ref(), options.placeholder.as_ref()] {
+                    let declared = src.and_then(|s| s.size).filter(|s| {
+                        s.width.0.is_finite()
+                            && s.height.0.is_finite()
+                            && s.width.0 > 0.0
+                            && s.height.0 > 0.0
+                    });
+                    e.float(declared.map_or(0.0, |d| d.width.0));
+                    e.float(declared.map_or(0.0, |d| d.height.0));
+                    e.float(src.map_or(1.0, |s| nsh_core::image::density(&s.uri)));
+                }
             }
             MountItem::ScrollConfig {
                 id,
