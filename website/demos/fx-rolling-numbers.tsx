@@ -310,7 +310,7 @@ function Step(props: { label: string; icon: "plus" | "minus"; disabled: boolean;
       }}
       hoverStyle={{ backgroundColor: "rgba(255,255,255,0.06)" }}
       activeStyle={{ scale: 0.94, backgroundColor: "rgba(255,255,255,0.12)" }}
-      focusVisibleStyle={FOCUS}
+      focusVisibleStyle={{ ...FOCUS, outlineOffset: 0 }}
     >
       <Icon name={props.icon} size={18} tint={TEXT} />
     </Button>
