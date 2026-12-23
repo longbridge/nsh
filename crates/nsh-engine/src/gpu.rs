@@ -714,8 +714,8 @@ impl RenderView {
     }
 
     /// Calls `f` with the renderer; `None` without one. A renderer that
-    /// panics is let go of: its view keeps the last frame it drew, and the
-    /// surface's other views go on.
+    /// panics is let go of: its view draws no more frames, and the surface's
+    /// other views go on.
     fn with_renderer<T>(&mut self, f: impl FnOnce(&mut dyn GpuRenderer) -> T) -> Option<T> {
         let renderer = self.renderer.as_mut()?;
         let done = guarded(self.id, || f(renderer.as_mut()));
@@ -919,6 +919,10 @@ fn run(
                 cb();
             }
         }
+    }
+    // One that panics as it goes must not keep the others from going.
+    for view in views.values_mut() {
+        view.drop_renderer();
     }
 }
 
@@ -1188,6 +1192,8 @@ fn render(
         &mut events,
     ));
     if view.with_renderer(|r| r.render(&mut gpu_frame)).is_none() {
+        // With the callbacks it was given, which are app code too.
+        guarded(view.id, || drop(gpu_frame));
         return false;
     }
     let on_gpu_done = gpu_frame.take_on_gpu_done();
@@ -1662,6 +1668,32 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+
+    #[test]
+    fn a_renderer_that_panics_as_the_surface_closes_leaves_the_others_to_go() {
+        struct Gone(Arc<AtomicUsize>);
+
+        impl GpuRenderer for Gone {
+            fn render(&mut self, _: &mut GpuFrame<'_>) {}
+        }
+
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("a renderer's panic in drop");
+            }
+        }
+
+        let gone = Arc::new(AtomicUsize::new(0));
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        for id in 1..=3 {
+            let gone = gone.clone();
+            let source = nsh_gpu::renderer_source(move || Gone(gone.clone()));
+            views.set(id, Some(source));
+        }
+        drop(views);
+        assert_eq!(gone.load(Ordering::Relaxed), 3);
     }
 
     #[test]

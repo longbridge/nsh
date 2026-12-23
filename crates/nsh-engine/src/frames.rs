@@ -557,9 +557,13 @@ impl FrameTarget {
             return None;
         }
         window.config.as_ref()?;
-        // The texture of a frame given up (its renderer panicked) goes first:
-        // the surface has one at a time.
-        window.current = None;
+        // A frame given up (its renderer panicked) left its texture, which
+        // Vulkan takes back only with its swapchain: configured again before
+        // the next one.
+        if window.current.take().is_some() {
+            window.config = None;
+            return None;
+        }
         let texture = window
             .surface
             .lock()
