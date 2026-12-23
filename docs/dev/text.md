@@ -246,8 +246,9 @@
   the edit popover (`selection-menu.item-N` actions), iOS 16 and later to the edit menu
   (`editMenuInteraction:menuForConfiguration:suggestedActions:`; groups between separators are inline sections; iOS
   15's `UIMenuController` shows the system's items alone), Android to the floating `ActionMode` before the
-  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`). The web shows the browser's
-  menu alone: the browser's renderer drops the prop.
+  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`), with their icons
+  (`loadIcons`: AOSP's toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for
+  an item without one). The web shows the browser's menu alone: the browser's renderer drops the prop.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new

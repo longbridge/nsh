@@ -169,53 +169,55 @@ impl<M: TextEngine> Core<M> {
         signal.update(change);
     }
 
+    /// `icon` as the app may load it; one it may not is dropped.
+    fn check_menu_icon(&mut self, icon: &mut Option<crate::ImageSource>) {
+        let Some(source) = icon else { return };
+        match self.media_source(&source.uri) {
+            Some(Some(url)) => source.uri = url,
+            Some(None) => {}
+            None => {
+                let message =
+                    media_not_granted("the menu icon", &source.uri, self.base_url.as_deref());
+                *icon = None;
+                self.deny(message);
+            }
+        }
+    }
+
+    /// [`Self::check_menu_icon`] for every item of a menu and its submenus.
+    fn check_item_icons(&mut self, items: &mut [crate::desktop::MenuItem]) {
+        use crate::desktop::MenuItem;
+        for item in items {
+            match item {
+                MenuItem::Action(action) => self.check_menu_icon(&mut action.icon),
+                MenuItem::Submenu { items, icon, .. } => {
+                    self.check_menu_icon(icon);
+                    self.check_item_icons(items);
+                }
+                MenuItem::Separator => {}
+            }
+        }
+    }
+
     pub(super) fn check_menu_icons(&mut self, desktop: &mut crate::desktop::DesktopCommand) {
-        use crate::{
-            ImageSource,
-            desktop::{DesktopCommand, MenuItem},
-        };
+        use crate::desktop::{DesktopCommand, MenuItem};
         if self.access.is_unrestricted() {
             return;
         }
-        let mut check = |icon: &mut Option<ImageSource>| {
-            let Some(source) = icon else { return };
-            match self.media_source(&source.uri) {
-                Some(Some(url)) => source.uri = url,
-                Some(None) => {}
-                None => {
-                    let message =
-                        media_not_granted("the menu icon", &source.uri, self.base_url.as_deref());
-                    *icon = None;
-                    self.deny(message);
-                }
-            }
-        };
-        fn each(items: &mut [MenuItem], check: &mut impl FnMut(&mut Option<ImageSource>)) {
-            for item in items {
-                match item {
-                    MenuItem::Action(action) => check(&mut action.icon),
-                    MenuItem::Submenu { items, icon, .. } => {
-                        check(icon);
-                        each(items, check);
-                    }
-                    MenuItem::Separator => {}
-                }
-            }
-        }
-        let checked = |items: &Arc<[MenuItem]>, check: &mut dyn FnMut(&mut Option<ImageSource>)| {
+        let mut checked = |items: &Arc<[MenuItem]>| {
             let mut items = items.to_vec();
-            each(&mut items, &mut |icon| check(icon));
+            self.check_item_icons(&mut items);
             Arc::<[MenuItem]>::from(items)
         };
         match desktop {
             DesktopCommand::SetMenu(Some(items))
             | DesktopCommand::SetDockMenu(Some(items))
             | DesktopCommand::PopupMenu { items, .. } => {
-                *items = checked(items, &mut check);
+                *items = checked(items);
             }
             DesktopCommand::SetTray(Some(tray)) => {
-                check(&mut tray.icon);
-                tray.menu = checked(&tray.menu, &mut check);
+                tray.menu = checked(&tray.menu);
+                self.check_menu_icon(&mut tray.icon);
             }
             _ => {}
         }
@@ -285,6 +287,10 @@ impl<M: TextEngine> Core<M> {
                     Prop::Source(None)
                 }
             },
+            Prop::SelectionMenu(mut items) => {
+                self.check_item_icons(&mut items);
+                Prop::SelectionMenu(items)
+            }
             Prop::Image(ImageProp::Placeholder(Some(mut source))) => {
                 match self.media_source(&source.uri) {
                     Some(granted) => {
