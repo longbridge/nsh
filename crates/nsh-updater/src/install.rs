@@ -12,10 +12,12 @@
 //! old one, and the restarted app showed as a second icon); a renamed `.app`
 //! takes its new name beside the old one's place, by two renames, when that
 //! name is free. Windows refuses to rename a directory holding the running
-//! executable but renames the executable itself, so there each entry of the
-//! directory is swapped (inside the directories holding the executable, their
-//! entries), undone if one fails, and what is still in use is removed by the
-//! next run ([`Installation::remove_leftovers`]).
+//! executable or an open file (such as a file-backed font) but renames the
+//! files themselves, so there each entry of the directory is swapped
+//! (descending into directories holding the executable and any other real
+//! directory Windows refuses to rename), undone if one fails, and what is
+//! still in use is removed by the next run
+//! ([`Installation::remove_leftovers`]).
 //!
 //! Installing may be split in two ([`Installation::stage`],
 //! [`Staged::finish`]): unpacked and checked now, swapped in later, as the
@@ -42,6 +44,7 @@ use crate::Error;
 /// Names what this code leaves next to the app or in it.
 pub(crate) const STAGING: &str = ".nsh-updater-";
 const OLD: &str = ".nsh-updater-old-";
+const EVACUATED: &str = ".nsh-updater-evacuated-";
 /// An update unpacked and checked, waiting to replace the app
 /// (`<STAGED><pid>.<seq>-<app's directory name>`, [`Installation::stage`]).
 const STAGED: &str = ".nsh-updater-staged-";
@@ -211,20 +214,25 @@ impl Installation {
                 }
             }
         }
-        let mut dir = self.root.clone();
-        let mut components = self.executable.components();
-        components.next_back();
-        loop {
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().contains(OLD) {
-                        let _ = remove(&entry.path());
+        #[cfg(windows)]
+        remove_old_entries(&self.root);
+        #[cfg(not(windows))]
+        {
+            let mut dir = self.root.clone();
+            let mut components = self.executable.components();
+            components.next_back();
+            loop {
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        if is_old_backup(&entry.file_name()) {
+                            let _ = remove(&entry.path());
+                        }
                     }
                 }
-            }
-            match components.next() {
-                Some(component) => dir.push(component),
-                None => break,
+                match components.next() {
+                    Some(component) => dir.push(component),
+                    None => break,
+                }
             }
         }
     }
@@ -574,75 +582,254 @@ fn swap_directory(root: &Path, new: &Path, target: &Path) -> Result<(), Error> {
 }
 
 /// Swaps the entries of `root` for those of `new`, the old ones renamed in
-/// place, since what runs can be renamed but not removed. A directory
-/// holding `executable` (relative to `root`) cannot be renamed either, so
-/// its entries are swapped instead. Entries the installer that put the app
-/// there owns, and the new app does not ship, stay ([`installer_owned`]).
-/// Undone if any step fails.
+/// place, since what runs or is held open can be renamed but not removed.
+/// Directories holding `executable` (relative to `root`) or open files
+/// cannot be renamed on Windows either, so their entries are swapped or
+/// evacuated in place. Entries the installer that put the app there owns,
+/// and the new app does not ship, stay ([`installer_owned`]). Undone if any
+/// step fails.
 fn swap_entries(root: &Path, new: &Path, executable: &Path) -> Result<(), Error> {
+    let pid = std::process::id();
     let mut renames = Vec::new();
-    if let Err(e) = swap_into(root, new, executable, &mut renames) {
+    let mut remove_dirs = Vec::new();
+    if let Err(e) = swap_into(root, new, executable, true, &mut renames, &mut remove_dirs) {
         for (from, to) in renames.iter().rev() {
             let _ = fs::rename(to, from);
         }
         return Err(e);
     }
-    for (_, to) in &renames {
-        if to
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with(OLD))
-        {
+    for (_, to) in renames.iter().rev() {
+        if to.file_name().is_some_and(is_old_backup) {
             // What is in use goes on the next run.
             let _ = remove(to);
+        }
+    }
+    for dir in &remove_dirs {
+        if fs::remove_dir(dir).is_err() {
+            // On older Windows builds where delete-pending files remain until
+            // handles close, mark this directory so `remove_leftovers` deletes
+            // it on the next launch once its `.nsh-updater-old-*` entries are
+            // gone.
+            let _ = fs::write(dir.join(format!("{EVACUATED}{pid}")), b"");
         }
     }
     Ok(())
 }
 
-/// One level of [`swap_entries`]; every rename done goes into `renames`.
+/// One level of [`swap_entries`]; every rename done goes into `renames`, and
+/// evacuated directories that the new app dropped go into `remove_dirs`
+/// deepest first.
 fn swap_into(
     root: &Path,
     new: &Path,
     executable: &Path,
+    top: bool,
     renames: &mut Vec<(PathBuf, PathBuf)>,
+    remove_dirs: &mut Vec<PathBuf>,
 ) -> Result<(), Error> {
     let pid = std::process::id();
+    let new_entries = fs::read_dir(new)?.collect::<Result<Vec<_>, _>>()?;
     let mut components = executable.components();
     let first = components.next().map(|c| c.as_os_str().to_owned());
     let rest = components.as_path();
-    let descend = first.filter(|first| {
-        !rest.as_os_str().is_empty() && root.join(first).is_dir() && new.join(first).is_dir()
+    let descend = first.and_then(|first| {
+        if rest.as_os_str().is_empty() || !is_real_dir(&root.join(&first)) {
+            return None;
+        }
+        match matching_entry_name(&new_entries, &first) {
+            Some((new_name, true)) => Some((first, new_name)),
+            _ => None,
+        }
     });
-    // The app's own directory, not one inside it holding the executable.
-    let top = renames.is_empty();
-    let mut rename = |from: PathBuf, to: PathBuf| -> Result<(), Error> {
-        fs::rename(&from, &to)?;
-        renames.push((from, to));
-        Ok(())
-    };
+    let mut descend_in_use = Vec::new();
     for entry in fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()? {
         let name = entry.file_name();
-        if name.to_string_lossy().contains(OLD) || Some(&name) == descend.as_ref() {
+        if is_old_backup(&name)
+            || is_evacuated_marker(&name)
+            || descend.as_ref().is_some_and(|(old, _)| old == &name)
+        {
             continue;
         }
-        if top && installer_owned(&name) && !new.join(&name).exists() {
+        if top && installer_owned(&name) && matching_entry_name(&new_entries, &name).is_none() {
             continue;
         }
+        let path = entry.path();
         let mut old = OsString::from(format!("{OLD}{pid}-"));
         old.push(&name);
-        rename(entry.path(), root.join(old))?;
+        let to = root.join(old);
+        match fs::rename(&path, &to) {
+            Ok(()) => renames.push((path, to)),
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && entry
+                        .file_type()
+                        .is_ok_and(|t| t.is_dir() && !t.is_symlink()) =>
+            {
+                match matching_entry_name(&new_entries, &name) {
+                    Some((new_name, true)) => {
+                        descend_in_use.push((name, new_name));
+                    }
+                    None => {
+                        evacuate_dir(&path, pid, renames, remove_dirs)?;
+                    }
+                    Some((_, false)) => return Err(e.into()),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    for entry in fs::read_dir(new)?.collect::<Result<Vec<_>, _>>()? {
+    for entry in new_entries {
         let name = entry.file_name();
-        if Some(&name) == descend.as_ref() {
+        if descend
+            .as_ref()
+            .is_some_and(|(_, new_name)| new_name == &name)
+            || descend_in_use.iter().any(|(_, new_name)| new_name == &name)
+        {
             continue;
         }
-        rename(entry.path(), root.join(&name))?;
+        let from = entry.path();
+        let to = root.join(&name);
+        fs::rename(&from, &to)?;
+        renames.push((from, to));
     }
-    match descend {
-        Some(dir) => swap_into(&root.join(&dir), &new.join(&dir), rest, renames),
-        None => Ok(()),
+    if let Some((old_dir, new_dir)) = descend {
+        swap_into(
+            &root.join(old_dir),
+            &new.join(new_dir),
+            rest,
+            false,
+            renames,
+            remove_dirs,
+        )?;
     }
+    for (old_dir, new_dir) in descend_in_use {
+        swap_into(
+            &root.join(old_dir),
+            &new.join(new_dir),
+            Path::new(""),
+            false,
+            renames,
+            remove_dirs,
+        )?;
+    }
+    Ok(())
+}
+
+/// Finds an entry in `entries` matching `name` (exact first, falling back to
+/// case-insensitive on Windows), returning `(actual_name, is_real_dir)`.
+fn matching_entry_name(
+    entries: &[fs::DirEntry],
+    name: &std::ffi::OsStr,
+) -> Option<(OsString, bool)> {
+    let is_dir = |entry: &fs::DirEntry| {
+        entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+    };
+    if let Some(entry) = entries.iter().find(|entry| entry.file_name() == name) {
+        return Some((entry.file_name(), is_dir(entry)));
+    }
+    if cfg!(windows) {
+        let target = name.to_string_lossy().to_lowercase();
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.file_name().to_string_lossy().to_lowercase() == target)
+        {
+            return Some((entry.file_name(), is_dir(entry)));
+        }
+    }
+    None
+}
+
+/// Renames every non-`OLD` entry inside an in-use directory so the directory
+/// can be removed after the swap (or restored on rollback), descending into
+/// real subdirectories that Windows also refuses to rename.
+fn evacuate_dir(
+    dir: &Path,
+    pid: u32,
+    renames: &mut Vec<(PathBuf, PathBuf)>,
+    remove_dirs: &mut Vec<PathBuf>,
+) -> Result<(), Error> {
+    for entry in fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()? {
+        let name = entry.file_name();
+        if is_old_backup(&name) || is_evacuated_marker(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let mut old = OsString::from(format!("{OLD}{pid}-"));
+        old.push(&name);
+        let to = dir.join(old);
+        match fs::rename(&path, &to) {
+            Ok(()) => renames.push((path, to)),
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && entry
+                        .file_type()
+                        .is_ok_and(|t| t.is_dir() && !t.is_symlink()) =>
+            {
+                evacuate_dir(&path, pid, renames, remove_dirs)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    remove_dirs.push(dir.to_owned());
+    Ok(())
+}
+
+/// Whether `name` matches an updater backup created by this module
+/// (`.nsh-updater-old-<pid>-<rest>`).
+fn is_old_backup(name: &std::ffi::OsStr) -> bool {
+    let lossy = name.to_string_lossy();
+    let Some(rest) = lossy.strip_prefix(OLD) else {
+        return false;
+    };
+    rest.split_once('-').is_some_and(|(pid, tail)| {
+        !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && !tail.is_empty()
+    })
+}
+
+/// Whether `name` matches a deferred directory cleanup marker written by
+/// [`swap_entries`] (`.nsh-updater-evacuated-<pid>`).
+fn is_evacuated_marker(name: &std::ffi::OsStr) -> bool {
+    let lossy = name.to_string_lossy();
+    let Some(pid) = lossy.strip_prefix(EVACUATED) else {
+        return false;
+    };
+    !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Removes `.nsh-updater-old-*` backups and marked evacuated directories left
+/// inside `dir` or any real subdirectory under it without following symlinks.
+#[cfg(any(windows, test))]
+fn remove_old_entries(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut evacuated = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if is_old_backup(&name) {
+            let _ = remove(&path);
+        } else if is_evacuated_marker(&name) {
+            let _ = fs::remove_file(&path);
+            evacuated = true;
+        } else if entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+        {
+            remove_old_entries(&path);
+        }
+    }
+    if evacuated {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.is_symlink())
 }
 
 /// An Inno Setup uninstaller's own files (`unins000.exe`, `.dat`, `.msg`),
@@ -1384,5 +1571,251 @@ mod tests {
         fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
         // Root ignores the mode.
         assert_eq!(can, writable_anyway);
+    }
+
+    #[cfg(windows)]
+    fn open_shared_read_delete(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn old_entries_under(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                if is_old_backup(&name) || is_evacuated_marker(&name) {
+                    found.push(path);
+                } else if entry
+                    .file_type()
+                    .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+                {
+                    found.extend(old_entries_under(&path));
+                }
+            }
+        }
+        found
+    }
+
+    /// DirectWrite and GDI hold file-backed fonts open with
+    /// `FILE_SHARE_READ | FILE_SHARE_DELETE`: Windows refuses to rename any
+    /// ancestor directory (`nsh`), but renames the font file itself.
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_descends_into_in_use_asset_directory() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let font = resources(&root).join("assets/font.ttf");
+        fs::write(&font, b"font-v1").unwrap();
+
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        fs::write(resources(&new).join("assets/font.ttf"), b"font-v2").unwrap();
+        fs::write(resources(&new).join("assets/added.txt"), b"added").unwrap();
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+
+        let handle = open_shared_read_delete(&font);
+        let nsh_dir = resources(&root);
+        let probe = root.join(format!("{OLD}probe-nsh"));
+        let err = fs::rename(&nsh_dir, &probe).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        installation.install(&archive).unwrap();
+
+        assert_eq!(version(&root), "2.0.0");
+        assert_eq!(fs::read(&font).unwrap(), b"font-v2");
+        assert_eq!(
+            fs::read(resources(&root).join("assets/added.txt")).unwrap(),
+            b"added"
+        );
+        drop(handle);
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_evacuates_removed_in_use_subdirectory() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let removed_dir = resources(&root).join("assets/removed_dir");
+        fs::create_dir_all(&removed_dir).unwrap();
+        let font = removed_dir.join("font.ttf");
+        fs::write(&font, b"font-v1").unwrap();
+
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+
+        let handle = open_shared_read_delete(&font);
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        installation.install(&archive).unwrap();
+        drop(handle);
+
+        assert_eq!(version(&root), "2.0.0");
+        assert!(!font.exists());
+        assert!(!removed_dir.exists());
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_rolls_back_after_descending_into_in_use_directory() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let font = resources(&root).join("assets/font.ttf");
+        fs::write(&font, b"font-v1").unwrap();
+        let blocked_dir = resources(&root).join("assets/z_blocked");
+        fs::create_dir_all(&blocked_dir).unwrap();
+        let blocked_file = blocked_dir.join("held.ttf");
+        fs::write(&blocked_file, b"held-v1").unwrap();
+
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        fs::write(resources(&new).join("assets/font.ttf"), b"font-v2").unwrap();
+        // Replaces an in-use directory with a regular file so the swap fails.
+        fs::write(resources(&new).join("assets/z_blocked"), b"file-now").unwrap();
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+
+        let font_handle = open_shared_read_delete(&font);
+        let blocked_handle = open_shared_read_delete(&blocked_file);
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        assert!(installation.install(&archive).is_err());
+
+        drop(blocked_handle);
+        drop(font_handle);
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "1.0.0");
+        assert_eq!(version(&root), "1.0.0");
+        assert_eq!(fs::read(&font).unwrap(), b"font-v1");
+        assert_eq!(fs::read(&blocked_file).unwrap(), b"held-v1");
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_descends_into_case_renamed_in_use_directory() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let fonts_v1 = resources(&root).join("assets/Fonts");
+        fs::create_dir_all(&fonts_v1).unwrap();
+        let font_v1 = fonts_v1.join("font.ttf");
+        fs::write(&font_v1, b"font-v1").unwrap();
+
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        let fonts_v2 = resources(&new).join("assets/fonts");
+        fs::create_dir_all(&fonts_v2).unwrap();
+        fs::write(fonts_v2.join("font.ttf"), b"font-v2").unwrap();
+        fs::write(fonts_v2.join("extra.txt"), b"extra").unwrap();
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+
+        let handle = open_shared_read_delete(&font_v1);
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        installation.install(&archive).unwrap();
+
+        assert_eq!(version(&root), "2.0.0");
+        assert_eq!(
+            fs::read(resources(&root).join("assets/fonts/font.ttf")).unwrap(),
+            b"font-v2"
+        );
+        assert_eq!(
+            fs::read(resources(&root).join("assets/fonts/extra.txt")).unwrap(),
+            b"extra"
+        );
+        drop(handle);
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_leftovers_cleans_nested_old_entries() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let assets = resources(&root).join("assets");
+        let stale_file = assets.join(format!("{OLD}999-font.ttf"));
+        let stale_dir = assets.join(format!("{OLD}999-subdir"));
+        let keep_file = assets.join("keep.ttf");
+        fs::write(&stale_file, b"old").unwrap();
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("nested.ttf"), b"old").unwrap();
+        fs::write(&keep_file, b"keep").unwrap();
+
+        Installation::of(&exe, "com.example.app", CONFIG)
+            .unwrap()
+            .remove_leftovers();
+
+        assert!(!stale_file.exists());
+        assert!(!stale_dir.exists());
+        assert_eq!(fs::read(&keep_file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn remove_leftovers_keeps_ordinary_files_containing_old_marker() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let assets = resources(&root).join("assets");
+        let root_ordinary = root.join("logo.nsh-updater-old-preview.png");
+        let root_notpid = root.join(format!("{OLD}notpid-file.ttf"));
+        let root_backup = root.join(format!("{OLD}999-old.bin"));
+        let nested_ordinary = assets.join("logo.nsh-updater-old-preview.png");
+        let nested_notpid = assets.join(format!("{OLD}notpid-file.ttf"));
+        let nested_backup = assets.join(format!("{OLD}999-font.ttf"));
+        for file in [
+            &root_ordinary,
+            &root_notpid,
+            &root_backup,
+            &nested_ordinary,
+            &nested_notpid,
+            &nested_backup,
+        ] {
+            fs::write(file, b"data").unwrap();
+        }
+
+        Installation::of(&exe, "com.example.app", CONFIG)
+            .unwrap()
+            .remove_leftovers();
+
+        assert!(root_ordinary.exists());
+        assert!(root_notpid.exists());
+        assert!(!root_backup.exists());
+        assert!(nested_ordinary.exists());
+        assert!(nested_notpid.exists());
+        if cfg!(windows) {
+            assert!(!nested_backup.exists());
+        } else {
+            assert!(nested_backup.exists());
+        }
+    }
+
+    #[test]
+    fn remove_leftovers_prunes_marked_evacuated_directory_and_keeps_legitimate_empty_dir() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let assets = resources(&root).join("assets");
+        let dropped = assets.join("dropped");
+        let keep_empty = assets.join("keep_empty");
+        fs::create_dir_all(&dropped).unwrap();
+        fs::create_dir_all(&keep_empty).unwrap();
+        fs::write(dropped.join(format!("{OLD}999-font.ttf")), b"old").unwrap();
+        fs::write(dropped.join(format!("{EVACUATED}999")), b"").unwrap();
+
+        if cfg!(windows) {
+            Installation::of(&exe, "com.example.app", CONFIG)
+                .unwrap()
+                .remove_leftovers();
+        } else {
+            remove_old_entries(&root);
+        }
+
+        assert!(!dropped.exists());
+        assert!(keep_empty.is_dir());
     }
 }

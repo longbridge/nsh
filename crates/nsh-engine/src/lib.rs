@@ -3834,11 +3834,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 message: format!("font failed: {uri}: {err}"),
                 package: late,
             });
-            let result = match config.assets.as_deref() {
-                Some(assets) => assets.read(font.uri),
-                None => Err("this host cannot load assets".to_owned()),
-            }
-            .and_then(|data| core.register_font_or_report(&data, report));
+            let result = register_asset_font(&mut core, config.assets.as_deref(), font.uri, report);
             if let Err(err) = result {
                 log::error!("font failed: {}: {err}", font.uri);
                 let message = format!("font failed: {}: {err}", font.uri);
@@ -5175,6 +5171,57 @@ impl LateFontErrors {
     }
 }
 
+/// Whether `uri` targets an extension asset (`asset:/ext/…`) or contains a
+/// parent traversal segment (`..`) that could reach `ext/`, so font loading
+/// stays on [`Assets::read`] (and `DynamicAssets`'s extension confinement)
+/// instead of searching launch-time asset directories on disk.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_extension_asset_uri(uri: &str) -> bool {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let rel = path
+        .split_at_checked(7)
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("asset:/"))
+        .map_or(path, |(_, rest)| rest)
+        .trim_start_matches(['/', '\\']);
+    let mut segments = rel
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("ext") || first == ".." || segments.any(|segment| segment == "..")
+}
+
+/// Registers an `asset:/` font: tries file-backed registration lazily when
+/// the [`TextEngine`] supports it and `uri` is not an extension asset,
+/// falling back to reading the bytes into memory via [`Assets::read`].
+fn register_asset_font<M: TextEngine>(
+    core: &mut Core<M>,
+    assets: Option<&dyn Assets>,
+    uri: &str,
+    report: impl FnOnce(String) + 'static,
+) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(assets) = assets
+        && !is_extension_asset_uri(uri)
+    {
+        match core.register_font_file(|| assets.base()?.asset_file(uri)) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => {
+                log::debug!(
+                    "font file registration failed for {uri}, falling back to bytes: {err}"
+                );
+            }
+        }
+    }
+    match assets {
+        Some(assets) => assets.read(uri),
+        None => Err("this host cannot load assets".to_owned()),
+    }
+    .and_then(|data| core.register_font_or_report(&data, report))
+}
+
 struct State<M: TextEngine> {
     core: Core<M>,
     /// Fonts registered for the app that waited for the WOFF decoder and
@@ -6015,11 +6062,7 @@ impl<M: TextEngine> State<M> {
             let report = self
                 .late_fonts
                 .reporter(move |err| LateFontError::Script(format!("{late}: {err}")));
-            let result = match assets {
-                Some(assets) => assets.read(&uri),
-                None => Err("this host cannot load assets".to_owned()),
-            }
-            .and_then(|data| self.core.register_font_or_report(&data, report));
+            let result = register_asset_font(&mut self.core, assets, &uri, report);
             if let Err(err) = result {
                 script.report(
                     sink,
@@ -7845,6 +7888,112 @@ mod tests {
             })
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn register_asset_font_skips_base_probes_on_byte_only_engine_and_extension_uris() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use nsh_core::{ApproxTextEngine, AttributedText, Points, Size, TextEngine, TextLayout};
+
+        use super::{Assets, Core, is_extension_asset_uri, register_asset_font};
+
+        for uri in [
+            "asset:/ext/demo/Old.ttf",
+            "asset:///EXT/demo/Old.ttf?v=1#frag",
+            "ASSET:/ext/demo/Old.ttf",
+            "asset:/\\ext\\demo\\Old.ttf",
+            "asset:/./ext/demo/Old.ttf",
+            "asset:/fonts/../ext/demo/Old.ttf",
+            "asset:/../ext/demo/Old.ttf",
+        ] {
+            assert!(is_extension_asset_uri(uri), "expected extension URI: {uri}");
+        }
+        for uri in [
+            "asset:/@app/fonts/Script.ttf",
+            "asset:/extra/Font.ttf",
+            "asset:/fonts/ext/Font.ttf",
+            "asset:/fonts/a..b.ttf",
+            "asset:/fonts/Script.ttf?next=../ext",
+            "asset:/",
+        ] {
+            assert!(
+                !is_extension_asset_uri(uri),
+                "expected non-extension URI: {uri}"
+            );
+        }
+
+        struct ByteOnlyFonts(ApproxTextEngine, Arc<Mutex<Vec<Vec<u8>>>>);
+
+        impl TextEngine for ByteOnlyFonts {
+            type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                self.0.prepare(text)
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                self.0.measure(prepared, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.0.layout(prepared, size)
+            }
+
+            fn register_font(&self, data: &[u8]) -> Result<(), String> {
+                self.1.lock().unwrap().push(data.to_vec());
+                Ok(())
+            }
+        }
+
+        struct ProbeAssets {
+            base_calls: Arc<AtomicUsize>,
+            reads: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Assets for ProbeAssets {
+            fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+                self.reads.lock().unwrap().push(uri.to_owned());
+                Ok(b"fake-font-bytes".to_vec())
+            }
+
+            fn base(&self) -> Option<nsh_core::image::loader::AssetBase> {
+                self.base_calls.fetch_add(1, Ordering::SeqCst);
+                Some(nsh_core::image::loader::AssetBase::Directory(
+                    std::path::PathBuf::from("/nonexistent"),
+                ))
+            }
+        }
+
+        let registered = Arc::new(Mutex::new(Vec::new()));
+        let base_calls = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let assets = ProbeAssets {
+            base_calls: base_calls.clone(),
+            reads: reads.clone(),
+        };
+        let mut core = Core::new(
+            ByteOnlyFonts(ApproxTextEngine, registered.clone()),
+            Size::new(Points(100.0), Points(100.0)),
+        );
+        register_asset_font(
+            &mut core,
+            Some(&assets),
+            "asset:/@app/fonts/Script.ttf",
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(base_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*reads.lock().unwrap(), ["asset:/@app/fonts/Script.ttf"]);
+        assert_eq!(*registered.lock().unwrap(), [b"fake-font-bytes".to_vec()]);
     }
 }
 
