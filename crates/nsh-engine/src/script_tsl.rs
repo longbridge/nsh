@@ -91,7 +91,7 @@ impl Script {
 
     pub(crate) fn animations_finished(&self, _: &[nsh_core::animation::Finished]) {}
 
-    pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
+    pub(crate) fn take_ops(&self, out: &mut Vec<Op>, _: &mut Vec<std::ops::Range<usize>>) {
         self.app.borrow_mut().take_ops(out);
     }
 
@@ -129,6 +129,8 @@ impl Script {
 
     pub(crate) fn set_input_modality(&self, _: nsh_core::platform::InputModality) {}
 
+    pub(crate) fn set_appearance(&self, _: nsh_core::platform::Appearance) {}
+
     pub(crate) fn set_tokens(&self, _: Arc<nsh_core::element::Tokens>) {}
 
     pub(crate) fn set_theme_tokens(&self, _: nsh_core::element::ThemeTokens) {}
@@ -151,6 +153,10 @@ impl Script {
 
     pub(crate) fn heap_usage(&self) -> (u64, u64) {
         (0, 0)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        0
     }
 
     pub(crate) fn fatal(&self) -> Option<String> {
