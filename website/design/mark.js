@@ -55,7 +55,7 @@ vec4 mirror(vec2 v,vec3 T){vec3 W=vec3(1.,1.,.97),N=vec3(v,sqrt(max(1.-dot(v,v),
   float sp=pow(max(dot(reflect(R,n),normalize(vec3(K*1.15,.75))),0.),26.);body=mix(body,W,min(sp*1.5,1.)*g);
   float al_=mix(.10,1.,smoothstep(-.45,.42,up));
   if(kind>.5&&kind<2.5){float y=dot(body,vec3(.3,.6,.1));body=kind>1.5?mix(vec3(.52,.72,.81),vec3(.90,.97,1.),y):mix(vec3(.45,.54,.52),W,y);al_*=.62;}
-  if(kind>3.5){float s;vec2 m;arch(p.xy,s,m);float y=dot(body,vec3(.3,.6,.1));if(kind>4.5){if(kind>5.5)body=mix(color,W,.25+.45*y);else{body=mix(hue(s),W,.30*y);al_=mix(al_,1.,.62);}}else{float k=run(s);body=mix(vec3(.62,.70,.66)*y,mix(tint,W,.45*y),k);al_=max(al_*.7,k*.9);}}return vec4(clamp(body,0.,1.)*al_,al_);}
+  if(kind>3.5){float s;vec2 m;arch(p.xy,s,m);float y=dot(body,vec3(.3,.6,.1));if(kind>4.5){if(kind>5.5)body=mix(color,W,.25+.45*y);else{body=mix(vec3(.80,.88,.92),W,y);al_*=.6;}}else{float k=run(s);body=mix(vec3(.62,.70,.66)*y,mix(tint,W,.45*y),k);al_=max(al_*.7,k*.9);}}return vec4(clamp(body,0.,1.)*al_,al_);}
  return vec4(0.);}
 // on a dark ground: white glass, or clear in the material studies. OA is how much of it covers the ground; the rest shows through
 float OA=1.;
@@ -119,7 +119,7 @@ vec3 onyx(vec2 v,vec3 T,float e){if(kind>5.5)return jewel(v,T,e);float q2=min(do
  float ql=length(v-K*.62)/1.62;vec3 b=mix(vec3(.012,.020,.015),T*vec3(.16,.42,.20),smoothstep(.25,-.95,ax)*.85);
  b+=T*vec3(.42,.72,.42)*pow(smoothstep(.70,.985,ql),2.)*.80;float th=smoothstep(.055,0.,abs(ql-.945))*smoothstep(.25,.95,-ax);b+=mix(T,W,.45)*th*.50;
  if(day<.5||kind>.5&&kind<1.5)return clearball(v,T,e);
- if(kind>4.5)return mix(clearball(v,T,e),vec3(.50,.60,.68),smoothstep(.78,1.,q)*.42);
+ if(kind>4.5)return mix(clearball(v,T,e),vec3(.56,.64,.70),smoothstep(.80,1.,q)*.38);
  // the arch, mirrored softly: many nearby directions averaged, wider toward the dark side
  {float sp_=mix(.105,.060,smoothstep(-.6,.7,ax));vec4 m=vec4(0.);float ws=0.,j0=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5)*6.2832;for(int k=0;k<44;k++){float fk=float(k)+.5,a=fk*2.39996+j0,rr=fk/44.,w=exp(-rr*2.2);m+=w*mirror(v+vec2(cos(a),sin(a))*sqrt(rr)*sp_*1.25,T);ws+=w;}m/=ws;float mk=mix(.80,.94,day);b=b*(1.-m.a*mk)+m.rgb*mk;}
  // the lamp itself, a long soft window close to the rim, brightest in its middle

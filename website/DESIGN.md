@@ -191,14 +191,13 @@ the same glass, light and proportions. They never stand in for the logo:
   light. The values are `COLOURS` in `design/mark.js`.
 - **Rainbow**: for many-coloured moments. The colours follow the rainbow's
   order along the arch and blend into each other; there are no blocks, seams
-  or dividers. The bead is white glass on light and dark alike and holds a
-  small rainbow: black beside so many colours looks heavy.
+  or dividers. The bead is plain white glass on light and dark alike,
+  with no colour reflected in it: the arch has colour enough.
 - **Mascot**: the bead becomes two eyes, large black glass pupils with a
   bright highlight and a small second one. Enough white shows, as a crescent
   on one side, to read as eyes, and no more, or they stare. Both look the
   same way.
-- The bead reflects whatever the arch shows, so it picks up the light's
-  colour too.
+- Except in the rainbow, the bead reflects what the arch shows.
 
 ## Controls
 
