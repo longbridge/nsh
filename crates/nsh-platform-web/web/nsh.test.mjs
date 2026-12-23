@@ -1231,6 +1231,39 @@ test("a run style's font is the font its CSS starts with, as the engine wrote it
   assert.equal(cssFont(undefined), null);
 });
 
+test("a run of a justified line spreads its spaces, on the page and in a picture of it", () => {
+  const { player } = fakePlayer();
+  const span = {
+    style: {},
+    children: [],
+    textContent: "a b",
+    classList: { contains: (name) => name === "nsh-run" },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }),
+  };
+  const host = { children: [span] };
+  const drawn = [];
+  const cx = new Proxy({}, {
+    get: (own, name) => name === "measureText" ? () => ({ fontBoundingBoxAscent: 8 })
+      : name === "fillText" ? (text) => drawn.push([text, own.wordSpacing]) : () => {},
+  });
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({
+    display: "block", opacity: "1", visibility: "visible", backgroundColor: "transparent", borderTopWidth: "0px",
+  });
+  player.paintGen = 0;
+  player.paintReset = 0;
+  try {
+    player.placeRun(span, null, 0, 0, null, 7.5);
+    player.paintTree(cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    // The span of a line that is not spread any more.
+    player.placeRun(span, null, 0, 0, null);
+    player.paintTree(cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.deepEqual(drawn, [["a b", "7.5px"], ["a b", "0px"]]);
+  } finally {
+    globalThis.getComputedStyle = saved;
+  }
+});
+
 test("a batch measures the line baselines its runs need at once, before it changes the page", () => {
   const { player } = fakePlayer();
   player.classPrefix = "nsh-p1-";

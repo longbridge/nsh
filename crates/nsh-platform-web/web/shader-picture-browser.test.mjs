@@ -247,9 +247,11 @@ test("a picture draws text in the DOM's font, letter spacing and figures", { ski
       host.firstChild.textContent = text;
       const c = picture(host, 0);
       const width = host.firstChild.getBoundingClientRect().width;
-      const pieces = host.firstChild._pieces?.at.map(([piece]) => piece);
+      const at = host.firstChild._pieces?.at;
+      const pieces = at?.map(([piece]) => piece);
+      const places = at?.map(([, x]) => x);
       host.remove();
-      return { ink: ink(c), width, pieces };
+      return { ink: ink(c), width, pieces, places };
     };
     // Arial's figures are tabular already: a font whose are not stands in where the machine has one.
     const own = ['-apple-system', 'Segoe UI', 'Roboto', 'Inter'].find((f) => measureDrawnText('40px ' + f, 'normal', '1') !== measureDrawnText('40px ' + f, 'tabular-nums', '1'));
@@ -261,6 +263,8 @@ test("a picture draws text in the DOM's font, letter spacing and figures", { ski
       feature: run('1111', font + 'font-feature-settings:"tnum" 1'),
       tight: run('HHHH', ''), spaced: run('HHHH', 'letter-spacing:10px'),
       both: run('H1H1H', font + 'letter-spacing:10px;font-variant-numeric:tabular-nums'),
+      ragged: run('H1 H1 H', font + 'font-variant-numeric:tabular-nums'),
+      justified: run('H1 H1 H', font + 'word-spacing:20px;font-variant-numeric:tabular-nums'),
       keycap: run('21\uFE0F\u20E3', 'font-variant-numeric:tabular-nums'),
       bold: run('HHHH', 'font-weight:700;font-variant-numeric:tabular-nums'), heavy: run('HHHH', 'font-weight:700'),
     };
@@ -275,6 +279,9 @@ test("a picture draws text in the DOM's font, letter spacing and figures", { ski
   for (const name of ['tabular', 'ones', 'feature']) near(inked(got[name]), got[name].width, 16, name);
   near(inked(got.spaced), inked(got.tight) + 30, 1, 'letter spacing');
   near(inked(got.both), got.both.width - 10, 10, 'both');
+  // The spaces of a justified line take its extra width, not the cells of its figures.
+  const cell = ({ places }) => places[2] - places[1];
+  near(cell(got.justified), cell(got.ragged), 0.5, 'word spacing');
   assert.deepEqual(got.keycap.pieces, ['2', '1\uFE0F\u20E3'], 'a keycap emoji is one piece');
 });
 
