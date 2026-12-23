@@ -413,6 +413,11 @@ const KEYFRAMES = `
 .nsh-v:focus { outline: none; }
 .nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .nsh-scroll { touch-action: pan-x pan-y; }
+/* The core places a scroll view's content and its offsets from the left in a right-to-left app too, but the browser
+   scrolls a right-to-left box from its right end back, out of reach of what is placed past its right edge, and lines a
+   sticky cell up with its track's right. So both are left to right, and what is in them has the app's direction. */
+.nsh-scroll, .nsh-track { direction: ltr; }
+.nsh-root[dir="rtl"] :is(.nsh-scroll, .nsh-track) > :not(.nsh-scroll, .nsh-track) { direction: rtl; }
 /* Embedded (createPlayer's embedded, by default in an iframe), swipes the
    app does not take scroll the embedding page. */
 .nsh-root.nsh-embedded { touch-action: pan-x pan-y; }
@@ -460,13 +465,18 @@ const KEYFRAMES = `
 .nsh-run { position: absolute; white-space: pre; }
 .nsh-run.nsh-rtl { direction: rtl; unicode-bidi: bidi-override; }
 .nsh-run-bg { position: absolute; pointer-events: none; }
-.nsh-border { position: absolute; inset: 0; pointer-events: none; }
+.nsh-border, .nsh-inset { position: absolute; inset: 0; pointer-events: none; }
+/* The inset shadows of a view with a border: a box with the border's class, for its widths and corners, under all the
+   view holds, where CSS draws them. It shows the shadows only, and the border the rest. */
+.nsh-border { box-shadow: none !important; }
+.nsh-inset { border-color: transparent !important; }
 /* A view of no size (\`display: none\` lays it out at none) draws nothing of
    its own, as on the native backends, which draw inside its bounds: CSS
    would still draw its border overlay (a border-box is never smaller than
    its borders, so four 1px borders make a 2px square), its outline and its
    shadow's spread. Its children stay, a zero-size anchor's included. */
 .nsh-empty > .nsh-border { display: none; }
+.nsh-empty > .nsh-inset { display: none; }
 .nsh-v.nsh-empty { outline: none; box-shadow: none; }
 /* The mounter's own styles: no element has an inline style but its frame
    and animated values (generated classes, \`op_css\`, come after these). */
@@ -480,6 +490,12 @@ const KEYFRAMES = `
 :where(.nsh-box-none > *) { pointer-events: auto; }
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
+/* A view that can show nothing and take nothing (\`updateAsleep\`). Its clip leaves nothing of it in sight, so the
+   browser skips its content's style, layout and paint, as it does off screen. \`auto\` rather than \`hidden\`: the content
+   can still take the focus, which has the browser draw it for as long as it holds it. On the view alone: Chromium checks
+   each element that has it against the viewport every frame, so a long list's rows would cost more than they save. Not
+   on a scroll view, which draws as before: skipped, Chromium has it report offset 0. */
+.nsh-asleep:not(.nsh-scroll) { clip-path: inset(100%) !important; content-visibility: auto; }
 .nsh-clip { overflow: clip; }
 /* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
 .nsh-move-clip.nsh-move-clip { overflow: clip; }
@@ -494,14 +510,20 @@ const KEYFRAMES = `
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
 .nsh-track > .nsh-v { position: sticky; margin-right: auto; }
+/* A scroll view's border stays on its edges as the content scrolls. It is the only box there with a height in the
+   flow, the viewport's, so it adds nothing to scroll. */
+.nsh-scroll > .nsh-border { position: sticky; box-sizing: border-box; width: 100%; height: 100%; }
 /* A list with sticky cells keeps their z-index to itself: above its other cells, never over the views after it. */
 .nsh-sticky { isolation: isolate; }
+/* Its border is over its sticky cells and a pinned bar too: after them, at the bar's z-index (op_sticky). */
+.nsh-sticky > .nsh-border { z-index: 6; }
 .nsh-fill { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; }
 img.nsh-fill { pointer-events: none; }
 .nsh-shader { pointer-events: none; border-radius: inherit; }
 /* A shader effect, a running shader transition, the root under a screen effect (op_sh): its children show through its
-   shader's canvas over them; at opacity 0 they keep their pointer events. */
-.nsh-fx > :not(.nsh-fx-out):not(.nsh-nav-shader) { opacity: 0 !important; }
+   shader's canvas over them; at opacity 0 they keep their pointer events. Its inset shadows are its own, as its
+   background: the canvas is over them, and has no shadows. */
+.nsh-fx > :not(.nsh-fx-out):not(.nsh-nav-shader):not(.nsh-inset) { opacity: 0 !important; }
 /* Its canvas is over its children only: never over what comes after it, such as a dialog. */
 .nsh-fx { isolation: isolate; }
 .nsh-fx-out { pointer-events: none; z-index: 2147483000; }
@@ -1158,6 +1180,20 @@ function restoreTransform(el) {
   if (el.style.transform !== base) el.style.transform = base;
 }
 
+/** When a change of `prop` under the transitions of rule `style` has
+ * ended (ms after it): 0 when it does not transition. */
+function transitionEnd(style, prop) {
+  const props = (style.transitionProperty || "").split(",").map((p) => p.trim());
+  const i = props.findIndex((p) => p === prop || p === "all");
+  if (i < 0) return 0;
+  const ms = (list) => {
+    const all = (list || "0s").split(",");
+    const v = all[i % all.length].trim();
+    return (parseFloat(v) || 0) * (v.endsWith("ms") ? 1 : 1000);
+  };
+  return Math.max(0, ms(style.transitionDuration) + ms(style.transitionDelay));
+}
+
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
@@ -1165,6 +1201,11 @@ function swapClass(el, slot, name) {
   if (old) el.classList.remove(old);
   if (name) el.classList.add(name);
   el[slot] = name;
+}
+
+/** The first node of `el` over its inset shadows (`placeInset`). */
+function firstOver(el) {
+  return el._inset ? el._inset.nextSibling : el.firstChild;
 }
 
 /**
@@ -1573,11 +1614,12 @@ function measureBatch(cx, styles, texts, styleIndices, out) {
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
  * range queries keep shaping and bidi ordering exactly as the DOM draws them.
  * Only the first hit test of a layout pays for these measurements. */
-function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal", rtl = false) {
+function textClusterBoxes(font, numeric, spacing, text, ranges, features = "normal", rtl = false, wordSpacing = 0) {
   measureDrawnText(font, numeric || "normal", text, features);
   measureSpan.style.direction = rtl ? "rtl" : "ltr";
   measureSpan.style.unicodeBidi = rtl ? "bidi-override" : "normal";
   measureSpan.style.letterSpacing = `${spacing}px`;
+  measureSpan.style.wordSpacing = `${wordSpacing}px`;
   const origin = measureSpan.getBoundingClientRect().left;
   const node = measureSpan.firstChild;
   const range = document.createRange();
@@ -1589,6 +1631,7 @@ function textClusterBoxes(font, numeric, spacing, text, ranges, features = "norm
   });
   measureSpan.style.direction = "ltr";
   measureSpan.style.unicodeBidi = "normal";
+  measureSpan.style.wordSpacing = "normal";
   measureSpanFont = "";
   return boxes;
 }
@@ -1953,10 +1996,10 @@ class Player {
             }
           }
         },
-        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, tp, tl, rp, op, count, rtl) => {
+        text_cluster_boxes: (fp, fl, np, nl, ep, el, spacing, wordSpacing, tp, tl, rp, op, count, rtl) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
-          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el), rtl);
+          const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges, this.str(ep, el), rtl, wordSpacing);
           // DOM layout cannot grow wasm memory, so this view stays valid.
           const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
@@ -2790,9 +2833,10 @@ class Player {
    * line's layout): a run in a line taller or shorter than its font
    * (`height`, a line height the text sets) gets a line box that tall
    * around the same baseline, so a selection highlights the whole line as
-   * on a browser's own text, not the font's height.
+   * on a browser's own text, not the font's height. `spread` is what a
+   * justified line adds to each of its spaces.
    */
-  placeRun(span, name, left, top, height) {
+  placeRun(span, name, left, top, height, spread) {
     let lead = 0;
     const font = height ? runFont(name) : null;
     const baseline = font ? this.lineBaseline(font, height) : null;
@@ -2803,6 +2847,8 @@ class Player {
     if (span.style.left !== x) span.style.left = x;
     if (span.style.top !== y) span.style.top = y;
     if (span.style.lineHeight !== line) span.style.lineHeight = line;
+    const spacing = spread ? `${spread}px` : "";
+    if (span.style.wordSpacing !== spacing) span.style.wordSpacing = spacing;
     // Where its glyphs' top is in its box (a snapshot draws them there).
     if (lead) span._lead = lead;
     else delete span._lead;
@@ -3547,6 +3593,7 @@ class Player {
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
+    if (this.woken) this.endOldTransitions(batch);
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -4281,6 +4328,7 @@ class Player {
     }
     el._styledIn = this.batchCount;
     swapClass(el, "_class", name);
+    this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
@@ -4294,6 +4342,7 @@ class Player {
     }
     const overflow = CLASSES.rules.get(el._class)?.style.overflow;
     el._clips = !!(overflow && overflow !== "visible") || el._kind === "scroll" || el._kind === "stack" || el._kind === "image";
+    const framed = !!el._border;
     if (border) {
       if (!el._border) el._border = document.createElement("div");
       el._border.className = `nsh-border ${this.styleClass(border)}`;
@@ -4314,11 +4363,44 @@ class Player {
       el._border.remove();
       el._border = null;
     }
+    this.placeInset(el, border && this.styleClass(border), framed && el.isConnected);
     el._corners = corners.length ? corners : null;
     this.placeCorners(el);
     if (el._kind === "image") {
       el._tint = tint;
       this.applyTint(el);
+    }
+  }
+
+  /** The inset shadows of `el`, whose border has class `border`: under
+   * its children, a border drawn over them or not. A scroll view would
+   * scroll the box away, so its own element draws them, under the border.
+   * With a transition of the shadow, the box stays for it as the shadow
+   * goes, and one made for a border already shown (`framed`) starts it. */
+  placeInset(el, border, framed) {
+    const style = border ? CLASSES.rules.get(border)?.style : null;
+    const shadow = style?.boxShadow;
+    if (!shadow && !el._inset && !el._insetClass) return;
+    if (el._kind === "scroll") {
+      const outer = CLASSES.rules.get(el._class)?.style.boxShadow;
+      swapClass(el, "_insetClass", shadow ? cssClass(`box-shadow:${outer ? `${outer},` : ""}${shadow};`, 3) : null);
+      return;
+    }
+    const fades = !!style?.transitionProperty?.includes("box-shadow");
+    if (shadow || (el._inset && fades)) {
+      const made = !el._inset;
+      if (made) el._inset = document.createElement("div");
+      el._inset.className = `nsh-inset ${border}`;
+      el._inset._cornerClass = null;
+      if (el._inset.parentNode !== el) el.insertBefore(el._inset, el.firstChild);
+      if (made && framed && fades) {
+        el._inset.style.boxShadow = "none";
+        void getComputedStyle(el._inset).boxShadow;
+        el._inset.style.boxShadow = "";
+      }
+    } else if (el._inset) {
+      el._inset.remove();
+      el._inset = null;
     }
   }
 
@@ -4353,6 +4435,7 @@ class Player {
       el.classList.toggle("nsh-curve-clip", !!clips);
     }
     if (el._border) swapClass(el._border, "_cornerClass", name);
+    if (el._inset) swapClass(el._inset, "_cornerClass", name);
   }
 
   /**
@@ -4435,6 +4518,7 @@ class Player {
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
     if (shown === value) return;
     el._animation[prop] = value;
+    if (prop === "opacity") this.updateAsleep(el);
     if (prop === "border-color") {
       // Borders are drawn by an overlay.
       if (el._border) el._border.style.borderColor = value;
@@ -4507,13 +4591,13 @@ class Player {
       el.insertBefore(span, before ?? null);
       spans.push(span);
     }
-    runs.forEach(([x, y, text, style, start, , after, height, rtl], i) => {
+    runs.forEach(([x, y, text, style, start, , after, height, rtl, spread], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
       const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       if (span.className !== className) span.className = className;
       span._styleClass = name || null;
-      this.placeRun(span, name, cx + x, cy + y, height);
+      this.placeRun(span, name, cx + x, cy + y, height, spread);
       if (span.firstChild.data !== text) span.firstChild.data = text;
       span._start = start;
       span._run = i;
@@ -4569,12 +4653,12 @@ class Player {
     // of its `focus:` state, new characters): its new element takes it.
     const active = document.activeElement;
     const focused = active?._link && el.contains(active) ? active._link.node : null;
-    runs.forEach(([x, y, text, style, start, parts, after, height, rtl], i) => {
+    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
       span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       span._styleClass = name || null;
-      this.placeRun(span, name, cx + x, cy + y, height);
+      this.placeRun(span, name, cx + x, cy + y, height, spread);
       fillRun(span, text, parts, spans);
       // Where its characters are in the text (UTF-16, as JS strings).
       span._start = start;
@@ -4588,7 +4672,7 @@ class Player {
     el._relinking = true;
     try {
       for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
-      el.insertBefore(frag, el.firstChild);
+      el.insertBefore(frag, firstOver(el));
       el._links = spans.length ? spans : null;
       this.linkStops(el);
       const part = focused === null ? null : spans.find((l) => l.node === focused && l.parts?.[0]?.tabIndex === 0)?.parts[0];
@@ -5012,6 +5096,7 @@ class Player {
     else delete el.dataset.testid;
     const pe = props.pointerEvents;
     el.classList.toggle("nsh-inert", pe === "none");
+    this.updateAsleep(el);
     el.classList.toggle("nsh-box-none", pe === "box-none");
     el.classList.toggle("nsh-area", !!props.selectableView);
     // `hitSlop`, as [top, right, bottom, left]: the box around the view `.nsh-slop` draws for the hit test.
@@ -5526,12 +5611,6 @@ class Player {
 
   op_dir([, rtl]) {
     this.root.dir = rtl ? "rtl" : "ltr";
-    for (const el of this.views?.values() ?? []) {
-      if (!el._horizontal) continue;
-      for (const cell of el._tracks?.values() ?? []) {
-        if (cell._track?._pinned) this.placeTrack(cell);
-      }
-    }
   }
 
   // The app's appearance (`setColorScheme`): 0 the system's, 1 light, 2 dark.
@@ -5820,7 +5899,7 @@ class Player {
       const canvas = document.createElement("canvas");
       canvas.className = role === 0 ? "nsh-fill nsh-shader" : "nsh-fill nsh-fx-out";
       canvas._shaderOutput = true;
-      if (role === 0) el.insertBefore(canvas, el.firstChild);
+      if (role === 0) el.insertBefore(canvas, firstOver(el));
       else host.append(canvas);
       el._shaderCanvas = canvas;
       el._shaderVisible = true;
@@ -5861,7 +5940,7 @@ class Player {
     const canvas = document.createElement("canvas");
     canvas.className = "nsh-fill nsh-shader nsh-gpu";
     canvas.dataset.nshGpu = String(id);
-    el.insertBefore(canvas, el.firstChild);
+    el.insertBefore(canvas, firstOver(el));
     (this.gpuViews ??= new Set()).add(el);
     el._gpuCanvas = canvas;
     // Node ids are local to a player. Its WebAssembly.Memory is shared
@@ -6545,6 +6624,8 @@ class Player {
         cx.fillStyle = cs.color;
         cx.textBaseline = "alphabetic";
         const text = child.textContent;
+        // The spaces of a justified line, as wide as on the page.
+        cx.wordSpacing = child.style.wordSpacing || "0px";
         const m = cx.measureText(text);
         // Its glyphs sit `_lead` below its top in a line box of its line's height.
         cx.fillText(text, x, y + (child._lead ?? 0) + (m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent));
@@ -7355,12 +7436,9 @@ class Player {
       const track = cell._track;
       const t = track.style;
       const content = list._content?.[horizontal ? 0 : 1] ?? 0;
-      const rtl = horizontal && (list.dir === "rtl" || this.root?.dir === "rtl");
-      const view = list._frame?.[2] ?? list.clientWidth ?? 0;
-      const minX = rtl ? Math.min(0, view - content) : -4096;
-      t.left = horizontal ? `${minX}px` : "0px";
+      t.left = horizontal ? "-4096px" : "0px";
       t.top = horizontal ? "0px" : "-4096px";
-      t.width = horizontal ? `${rtl ? view - minX + 4096 : content + 4096}px` : "0px";
+      t.width = horizontal ? `${content + 4096}px` : "0px";
       t.height = horizontal ? "0px" : `${content + 4096}px`;
       const s = cell.style;
       s.left = `${f[0]}px`;
@@ -7844,11 +7922,7 @@ class Player {
     const view = el._frame[2 + axis];
     const total = el._content[axis] * z;
     const [x, y] = el._offset ?? [0, 0];
-    // Right to left, the content runs left from the view's right edge and
-    // the view scrolls from 0 (its right end) to negative offsets
-    // (`placeTrack`).
-    const rtl = el.dir === "rtl" || this.root?.dir === "rtl";
-    const offset = h ? (rtl ? x + Math.max(0, total - view) : x) : y - pull;
+    const offset = h ? x : y - pull;
     const [[l0, s0], [l1, s1]] = fadingEdges(el._behavior.fade, view, total, offset);
     if (!(l0 > 0 && s0 > 0) && !(l1 > 0 && s1 > 0)) return unmask();
     // A mask shows only within its element's box (Chromium draws none on
@@ -7856,11 +7930,10 @@ class Player {
     // a point at its origin, takes in the content: a transparent border
     // reaches back past the origin, where its views' frames start, without
     // moving them. It ends at the content's end, adding nothing to the
-    // scrolled area (the spacer's); back from the origin it scrolls only
-    // right to left, where it stops at the content's start.
+    // scrolled area (the spacer's), as nothing back from the origin does.
     const [fw, fh] = [el._frame[2] / z, el._frame[3] / z];
     const [cw, ch] = el._content;
-    const [x0, x1] = rtl && (h || this.zooms(el)) ? [Math.min(0, fw - cw), 2 * fw] : [-fw, cw];
+    const [x0, x1] = [-fw, cw];
     const [y0, y1] = [-fh, ch];
     const box = `${x0} ${x1} ${y0} ${y1}`;
     if (el._fadeBox !== box) {
@@ -9250,6 +9323,75 @@ class Player {
     if (!browser || !top || !this.modalGoing(top)) return top;
     const modals = [...this.root.children].filter((el) => el._kind === "modal" && !this.modalGoing(el));
     return modals[modals.length - 1] ?? null;
+  }
+
+  /**
+   * Puts view `el` to sleep while it can show nothing and take nothing:
+   * its style's opacity is 0, no animation writes its opacity, and it takes
+   * no pointer events (a page stacked under the shown one, a menu closed
+   * with `opacity-0 pointer-events-none`). Asleep (`.nsh-asleep`), its
+   * subtree costs the browser no style, layout or paint, so the animations
+   * and changes inside it are free while no one can see them; a page of a
+   * few such screens otherwise repaints all of them for each frame a spinner
+   * on one of them draws. The engine still lays it out (its frames are
+   * inline), its texts and labels stay in the DOM (Chromium leaves them out
+   * of the accessibility tree), and a view in it can take the focus, by a
+   * command or by Tab, and keep it. It falls asleep once its opacity
+   * transition has finished (`sleepAfterFade`), and wakes in the batch that
+   * shows it or makes it a target.
+   */
+  updateAsleep(el) {
+    const style = CLASSES.rules.get(el._class)?.style;
+    const asleep = style?.opacity === "0" && !el._animation?.opacity && el.classList.contains("nsh-inert");
+    if (asleep === !!el._asleep) return;
+    el._asleep = asleep;
+    if (!asleep) {
+      if (el.classList.contains("nsh-asleep")) (this.woken ??= []).push(el);
+      el.classList.remove("nsh-asleep");
+    } else if (!transitionEnd(style, "opacity")) el.classList.add("nsh-asleep");
+    else queueMicrotask(() => this.sleepAfterFade(el._id));
+  }
+
+  /**
+   * Puts view `id` to sleep once the opacity transition its style started
+   * has finished: the browser's own end of it, so a clock that holds the
+   * page's animations (a frame capture, a paused test clock) holds this too.
+   * Run after the batch that styled it, so the browser takes in the batch's
+   * styles once. Looked up by id: `retag` may have replaced the element.
+   */
+  sleepAfterFade(id) {
+    const el = this.views.get(id);
+    if (!el?._asleep) return;
+    const fade = el.isConnected ? el.getAnimations?.().find((a) => a.transitionProperty === "opacity") : null;
+    if (!fade || fade.playState === "finished") {
+      el.classList.add("nsh-asleep");
+      return;
+    }
+    // Cancelled (restyled meanwhile): asleep still, it waits for the next one.
+    fade.finished.then(
+      () => this.sleepAfterFade(id),
+      () => this.sleepAfterFade(id),
+    );
+  }
+
+  /**
+   * Ends the transitions of what changed in the views `batch` woke while
+   * they slept. The browser takes in those styles only now, and would run
+   * their transitions in sight, long after the change. What the batch itself
+   * changed still transitions.
+   */
+  endOldTransitions(batch) {
+    const changed = new Set(batch.map((item) => item[1]));
+    for (const el of this.woken) {
+      for (const a of el.getAnimations?.({ subtree: true }) ?? []) {
+        if (!a.transitionProperty || !a.pending) continue;
+        const target = a.effect.target;
+        // The view's own `clip-path` comes back from the one that hid its content.
+        const own = target === el && a.transitionProperty === "clip-path";
+        if (own || !changed.has(target.closest(".nsh-v")?._id)) a.finish();
+      }
+    }
+    this.woken = null;
   }
 
   /** `back`, for an entry the browser went back over (`popState`). */
@@ -14348,13 +14490,31 @@ class Player {
     if (!animated) {
       this.endScrollAnimation(el, false);
       this.stopGlide(el, x, y);
+      const [left, top] = [el.scrollLeft, el.scrollTop];
       el.scrollTo({ left: x, top: y, behavior: "instant" });
+      // Held where it was by the ends of its content, it moved nothing, and
+      // no scroll event follows: the core takes the view to be at (`x`, `y`)
+      // until it is told, and shows the rows of a list there (none, past
+      // the end of a short one).
+      if (el.scrollLeft === left && el.scrollTop === top && (Math.abs(left - x) >= 1 || Math.abs(top - y) >= 1)) {
+        this.reportHeld(el);
+      }
       return;
     }
     // The animation below ends the scroll it takes over, so the glide
     // only stops.
     this.cancelGlide(el);
     this.animateScroll(el, x, y);
+  }
+
+  /** Reports where `el` is in the next frame, as a scroll event would: an
+   * `onScroll` that scrolls past the end again must not run within itself. */
+  reportHeld(el) {
+    el._heldFrame ||= requestAnimationFrame(() => {
+      el._heldFrame = 0;
+      if (this.view(el._id) !== el) return;
+      this.call((w) => w.nsh_scroll(el._id, el.scrollLeft, el.scrollTop - (el._pull ?? 0), el._applied));
+    });
   }
 
   /** Moves `el` to (`x`, `y`) over `SCROLL_MS`, eased out cubically, as

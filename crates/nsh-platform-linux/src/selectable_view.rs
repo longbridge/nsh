@@ -24,9 +24,12 @@
 //! - While it has a selection the area view takes keyboard focus: Ctrl+A
 //!   selects all of the area, Ctrl+C / Ctrl+Insert copy, Escape clears;
 //!   so do the window menu's Copy and Select All roles (the `clipboard` /
-//!   `selection` action groups on the area). Losing the focus clears it,
-//!   which also ends a single text's selection when an area takes the
-//!   focus, and the other way around.
+//!   `selection` action groups on the area). Losing the focus to another
+//!   widget of the window clears it ([`focus_moved`]), which also ends a
+//!   single text's selection when an area takes the focus, and the other
+//!   way around. A menu, an overlay or a dialog over it, or the window
+//!   going to the background, does not. Its texts changing takes the focus
+//!   from no other widget.
 //! - Each text draws its part ([`ViewState::area_selection`]) with the
 //!   single-text highlight (`text::draw`); texts in an area never run a
 //!   selection of their own.
@@ -81,8 +84,8 @@ struct Area {
     kept: KeptRows,
     /// A batch changed its subtree.
     dirty: bool,
-    /// Its keys and focus controllers.
-    controllers: [gtk::EventController; 2],
+    /// Its keys.
+    keys: gtk::EventController,
     /// The selected text last reported to its `onSelectionChange`.
     reported: String,
     /// The ends last reported with it (`SelectionModel::ends`).
@@ -306,12 +309,7 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
             }
         }
         (true, false) => {
-            if state.drag.borrow().as_ref().is_some_and(|d| d.area == id)
-                && let Some(mut drag) = state.drag.take()
-                && let Some(timer) = drag.autoscroll.take()
-            {
-                timer.remove();
-            }
+            end_drag(surface, id);
             let had_report = state.areas.borrow_mut().get_mut(&id).is_some_and(|a| {
                 a.model.clear();
                 !a.reported.is_empty() || a.reported_dragging
@@ -380,6 +378,28 @@ pub(crate) fn end_batch(surface: &Rc<Surface>) {
     }
 }
 
+/// The focus of `window` settled: a selection it left ends
+/// ([`crate::key_focus::settled_outside`]).
+pub(crate) fn focus_moved(surface: &Surface, window: &gtk::Window) {
+    let left: Vec<NodeId> = surface
+        .selection
+        .areas
+        .borrow()
+        .iter()
+        .filter(|(_, a)| !a.model.is_empty())
+        .filter(|(_, a)| {
+            a.view
+                .upgrade()
+                .is_some_and(|view| crate::key_focus::settled_outside(window, &view))
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    for id in left {
+        end_drag(surface, id);
+        clear(surface, id);
+    }
+}
+
 /// Forgets every area (the surface's views are gone).
 pub(crate) fn reset(surface: &Surface) {
     let state = &surface.selection;
@@ -405,27 +425,7 @@ impl Area {
             Some(surface) if key_in(&surface, id, key, modifiers) => glib::Propagation::Stop,
             _ => glib::Propagation::Proceed,
         });
-        let focus = gtk::EventControllerFocus::new();
-        let weak = Rc::downgrade(surface);
-        focus.connect_is_focus_notify(move |c| {
-            // The window going to the background keeps its focus widget,
-            // and so the selection.
-            let Some(surface) = weak.upgrade() else {
-                return;
-            };
-            let Some(view) = c.widget() else { return };
-            // Its edit menu (a popover, which leaves the window with no
-            // focus widget) keeps it too.
-            let inside = view
-                .root()
-                .and_then(|r| r.focus())
-                .is_none_or(|f| f == view || f.is_ancestor(&view));
-            if !c.is_focus() && !inside {
-                clear(&surface, id);
-            }
-        });
         view.add_controller(keys.clone());
-        view.add_controller(focus.clone());
         // The window menu's editing roles run the focused widget's actions.
         let action = |name: &str, f: fn(&Rc<Surface>, NodeId)| {
             let action = gio::SimpleAction::new(name, None);
@@ -447,7 +447,7 @@ impl Area {
             highlighted: Vec::new(),
             kept: KeptRows::default(),
             dirty: true,
-            controllers: [keys.upcast(), focus.upcast()],
+            keys: keys.upcast(),
             reported: String::new(),
             reported_ends: None,
             reported_dragging: false,
@@ -460,9 +460,7 @@ impl Area {
         let Some(view) = self.view.upgrade() else {
             return;
         };
-        for c in &self.controllers {
-            view.remove_controller(c);
-        }
+        view.remove_controller(&self.keys);
         view.insert_action_group("clipboard", None::<&gio::ActionGroup>);
         view.insert_action_group("selection", None::<&gio::ActionGroup>);
         view.set_focusable(false);
@@ -542,7 +540,7 @@ pub(crate) fn begin(
         .get_mut(&id)
         .is_some_and(|a| a.model.press(&texts, point, count, extend));
     if changed {
-        apply(surface, id, area, &texts);
+        select(surface, id, area, &texts);
     } else if count > 1 || extend {
         report(surface, id, area, &texts);
     }
@@ -623,7 +621,19 @@ fn follow(surface: &Surface) {
         .get_mut(&id)
         .is_some_and(|a| a.model.drag(&texts, point));
     if changed {
-        apply(surface, id, &area, &texts);
+        select(surface, id, &area, &texts);
+    }
+}
+
+/// The mouse, still down, selects in area `id` no more (the area goes, or
+/// hides), nor scrolls past an edge.
+fn end_drag(surface: &Surface, id: NodeId) {
+    let state = &surface.selection;
+    if state.drag.borrow().as_ref().is_some_and(|d| d.area == id)
+        && let Some(mut drag) = state.drag.take()
+        && let Some(timer) = drag.autoscroll.take()
+    {
+        timer.remove();
     }
 }
 
@@ -826,7 +836,7 @@ fn select_all(surface: &Rc<Surface>, id: NodeId) {
         .get_mut(&id)
         .is_some_and(|a| a.model.select_all(&texts));
     if changed {
-        apply(surface, id, &area, &texts);
+        select(surface, id, &area, &texts);
     }
 }
 
@@ -887,7 +897,10 @@ pub(crate) fn clear_in(surface: &Surface, view: &NshView) {
     };
     let ids: Vec<NodeId> = surface.selection.areas.borrow().keys().copied().collect();
     for id in ids {
-        if view_of(surface, id).is_some_and(|area| within(&area, view) || within(view, &area)) {
+        if let Some(area) = view_of(surface, id)
+            && (within(&area, view) || within(view, &area))
+        {
+            end_drag(surface, id);
             clear(surface, id);
         }
     }
@@ -908,9 +921,24 @@ fn clear(surface: &Surface, id: NodeId) {
 
 // --- Drawing ------------------------------------------------------------------------
 
-/// Shows area `id`'s selection: each text's range, the keyboard focus
-/// while there is one.
+/// The user or the app selected in area `id`: shows the selection, with the
+/// keyboard focus in the area for its keys.
+fn select(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
+    show(surface, id, area, texts, true);
+    report(surface, id, area, texts);
+}
+
+/// Area `id`'s selection or its texts changed: shows the selection. A focus
+/// elsewhere (an open menu's, a control's in the area) stays there; one that
+/// a closed menu left nowhere comes back.
 fn apply(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
+    show(surface, id, area, texts, false);
+    report(surface, id, area, texts);
+}
+
+/// Draws area `id`'s selection: each text's range, with the keyboard focus
+/// in the area while there is one (from another widget with `take_focus`).
+fn show(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts, take_focus: bool) {
     let (ranges, empty, old, kept) = {
         let mut areas = surface.selection.areas.borrow_mut();
         let Some(a) = areas.get_mut(&id) else { return };
@@ -948,15 +976,16 @@ fn apply(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
     if let Some(a) = surface.selection.areas.borrow_mut().get_mut(&id) {
         a.highlighted = highlighted;
     }
-    // No borrows held: focus changes run the focus controllers, which may
-    // clear other selections.
+    // No borrows held: a focus change may clear other selections
+    // ([`focus_moved`]).
     if empty {
         area.set_focusable(false);
-    } else if !area.has_focus() {
+    } else if !area.has_focus()
+        && (take_focus || area.root().is_some_and(|root| root.focus().is_none()))
+    {
         area.set_focusable(true);
         area.grab_focus();
     }
-    report(surface, id, area, texts);
 }
 
 /// Reports area `id`'s selected text and its ends to its

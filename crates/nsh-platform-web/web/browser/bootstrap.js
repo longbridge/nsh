@@ -2310,6 +2310,7 @@
 		"each",
 		"children",
 		"keyExtractor",
+		"estimatedItemSize",
 		"stickyHeaderIndices",
 		"initialScrollIndex",
 		"initialScrollAtEnd",
@@ -2319,6 +2320,8 @@
 		"onRefresh",
 		"onLoadMore",
 		"loadMoreThreshold",
+		"onLoadMoreAtStart",
+		"loadMoreAtStartThreshold",
 		"header",
 		"footer",
 		"empty"
@@ -2329,11 +2332,10 @@
 			"viewabilityConfig",
 			"refreshing",
 			"onRefresh",
-			"onLoadMore"
+			"onLoadMore",
+			"onLoadMoreAtStart"
 		].includes(k)),
 		"ref",
-		"estimatedItemSize",
-		"loadMoreAtStartThreshold",
 		"separator"
 	]);
 	const MAX_SOURCE_LENGTH = 4194304;
@@ -4026,7 +4028,7 @@
 				]);
 				return;
 			}
-			if (name === "selectionMenu") return;
+			if (name === "contextMenu") return;
 			if (PLATFORM_PROPS.has(name)) {
 				platformProps(node, name, value);
 				return;

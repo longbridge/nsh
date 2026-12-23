@@ -128,7 +128,7 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("nsh GPU views"),
             required_features,
-            required_limits: adapter.limits(),
+            required_limits: device_limits(adapter.limits()),
             // The default (`Performance`) reserves memory in blocks of 64 MB
             // and more; a view's buffers and textures rarely fill one, and
             // drivers that bill a block when it is reserved (Android phones)
@@ -163,6 +163,17 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
     }
     log::warn!("GPU views: {}; they draw nothing", last.unwrap_or_default());
     None
+}
+
+/// The limits a GPU views' device opens with: the adapter's, except for the
+/// bindings alive at a time ([`crate::shader::NON_SAMPLER_BINDINGS`]).
+fn device_limits(adapter: wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_non_sampler_bindings: adapter
+            .max_non_sampler_bindings
+            .min(crate::shader::NON_SAMPLER_BINDINGS),
+        ..adapter
+    }
 }
 
 /// What the main thread and the render thread share of a view.
@@ -2594,6 +2605,48 @@ mod tests {
         assert!(second.strong_count() > 0);
         let shown = views.with_frame(1, |f| (f.width, f.height, f.pixels[3]));
         assert_eq!(shown, Some((8, 8, 255)), "the next view shows its frame");
+    }
+
+    #[test]
+    fn the_device_keeps_the_adapters_limits_but_the_live_bindings() {
+        struct Limits(Arc<Mutex<Option<[wgpu::Limits; 2]>>>, Fill);
+
+        impl GpuRenderer for Limits {
+            fn prepare(&mut self, cx: &GpuContext<'_>) {
+                *self.0.lock().unwrap() =
+                    Some([cx.device().limits(), cx.adapter().unwrap().limits()]);
+            }
+
+            fn render(&mut self, frame: &mut GpuFrame<'_>) {
+                self.1.render(frame);
+            }
+        }
+
+        let limits = Arc::new(Mutex::new(None));
+        let source = nsh_gpu::renderer_source({
+            let limits = limits.clone();
+            move || {
+                let fill = Fill {
+                    red: 0.0,
+                    frames: Arc::default(),
+                };
+                Limits(limits.clone(), fill)
+            }
+        });
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.set(1, Some(source));
+        views.set_size(1, size(px(8.0), px(8.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        let [device, adapter] = limits.lock().unwrap().take().unwrap();
+        assert_eq!(device.max_non_sampler_bindings, 65_536);
+        let device = wgpu::Limits {
+            max_non_sampler_bindings: adapter.max_non_sampler_bindings,
+            ..device
+        };
+        assert_eq!(device, adapter);
     }
 
     /// A view whose renderer panicked holds the device only while it is

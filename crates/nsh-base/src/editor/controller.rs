@@ -1558,14 +1558,13 @@ impl Ed {
             }
             let primary = st.selections.primary();
             let index = if forward {
-                // From after the match the selection is on, else from the
-                // selection.
-                let from = if st.current_match().is_some() {
-                    primary.end()
-                } else {
-                    primary.start()
-                };
-                search::next_match(&st.matches, from)
+                // Advance past the match the selection is already on (including
+                // a zero-length one, whose end equals its start); otherwise
+                // take the first match at or after the selection.
+                match st.current_match() {
+                    Some(current) => Some((current + 1) % st.matches.len()),
+                    None => search::next_match(&st.matches, primary.start()),
+                }
             } else {
                 search::previous_match(&st.matches, primary.start())
             };
