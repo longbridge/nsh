@@ -50,6 +50,15 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   polls with bounded exponential backoff while any are pending (until all complete or the device is lost) so they fire
   even after the display clock pauses.
 
+## Renderers that panic
+
+A renderer is the app's code on a thread it shares with the surface's other views, so the runtime catches a panic in
+each of its callbacks (its factory, its methods, its drop, its `on_gpu_done` callbacks) and logs it. A renderer that
+panicked in a method is dropped and its waker does nothing more: the view usually keeps its last frame and asks for no
+other until it is given a new renderer, and the other views go on. Call a renderer only through `RenderView::call`. Should
+the render thread itself end, `wants_frame` and `due_out_of_sight` are `false`, so no backend's frame clock keeps
+running for it. On the web a panic ends the page's engine.
+
 ## External wake and completion callbacks
 
 - **Wake path per platform**: `GpuWaker::wake()` sets `external_dirty` (`SeqCst` swap) and `due` (`SeqCst` store); only
@@ -111,5 +120,6 @@ HWUI releases, and the UI thread never waits for it.
 `crates/nsh-gpu` tests the registration, `crates/nsh-engine/src/gpu.rs` renders offscreen and reads pixels back (skipped
 where no GPU answers), `core/tests/` the mount items (`a_gpu_view_…`), `crates/nsh-platform-linux/src/gpu.rs` a frame
 shown by GTK, `crates/nsh-engine/src/gpu.rs` also the visibility and lock rules Android relies on
-(`a_view_out_of_sight_waits_for_sight`, `the_main_thread_does_not_wait_for_frames_held_by_the_render_thread`),
+(`a_view_out_of_sight_waits_for_sight`, `the_main_thread_does_not_wait_for_frames_held_by_the_render_thread`) and
+renderers that panic (`a_panicking_renderer_stops_alone`),
 `crates/nsh-platform-macos/tests/native/gpu_view.rs` a frame shown as a layer's IOSurface (`NSH_GPU_VIEW_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored`), `crates/nsh-platform-windows/src/gpu_view.rs` a frame drawn by Direct2D in an offscreen snapshot, clipped to its rounded box, and its event (`cargo test -p nsh-platform-windows --lib gpu_view`, on Windows; skipped where no GPU answers). The compat case `tests/compat/cases/core/core-gpu-view.tsx` covers the export.
