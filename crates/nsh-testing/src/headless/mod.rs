@@ -4570,6 +4570,64 @@ mod tests {
         assert!(!app.shows("Message"), "{:?}", app.screen().texts());
     }
 
+    /// A control over a stack whose page has a large title and shows its
+    /// header or hides it.
+    #[component]
+    fn ControlOverStack() -> impl IntoElement {
+        let shown = signal(false);
+        let presses = signal(0_u32);
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("above")
+                    .h(px(44.0))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text(move || format!("Presses: {}", presses.get()))),
+            )
+            .child(
+                nsh_core::element::stack().flex_1().child(
+                    nsh_core::element::screen()
+                        .title("Page")
+                        .header_large_title(true)
+                        .header_visible(move || shown.get())
+                        .child(
+                            view()
+                                .test_id("toggle")
+                                .size(px(44.0))
+                                .on_press(move || shown.update(|s| *s = !*s)),
+                        ),
+                ),
+            )
+    }
+
+    /// A page's title never stands over a control above the stack: a
+    /// hidden header has none, and a shown one keeps it in the bar, which
+    /// has a row more for a large title on iOS only.
+    #[test]
+    fn a_page_title_leaves_the_controls_above_the_stack_pressable() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<ControlOverStack>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let press_above = |app: &mut Headless, header: &str, presses: u32| {
+                app.press("id:above")
+                    .unwrap_or_else(|e| panic!("{os:?}, header {header}: {e}"));
+                app.wait_for(&format!("Presses: {presses}")).unwrap();
+            };
+            assert!(!app.shows("Page"), "{os:?}: {:?}", app.screen().texts());
+            press_above(&mut app, "hidden", 1);
+            app.press("id:toggle").unwrap();
+            app.wait_for("Page").unwrap();
+            press_above(&mut app, "shown", 2);
+            app.press("id:toggle").unwrap();
+            app.wait_for_gone("Page", Duration::from_secs(1)).unwrap();
+            press_above(&mut app, "hidden again", 3);
+        }
+    }
+
     /// A press whose task finishes a turn later, with no time passing.
     #[component]
     fn Deferred() -> impl IntoElement {
