@@ -3,6 +3,9 @@
 
 use crate::rich_editor::model::{Fragment, Node, NodeType};
 
+/// The line break's node type.
+pub(crate) const HARD_BREAK: &str = "hardBreak";
+
 /// Whether nodes of `ty` are images that are blocks.
 pub(crate) fn is_block_image_type(ty: &NodeType) -> bool {
     !ty.is_inline() && ty.spec().extra.get("render").and_then(|r| r.as_str()) == Some("image")
@@ -64,7 +67,7 @@ pub(crate) fn split_fragment(content: &Fragment) -> Option<Fragment> {
             }
             changed = true;
             let inline: Vec<Node> = child.content().iter().cloned().collect();
-            for run in runs(&inline, "hardBreak") {
+            for run in runs(&inline, HARD_BREAK) {
                 if run[0].is_inline() {
                     out.push(child.copy(Fragment::from(run)));
                 } else {
@@ -83,16 +86,68 @@ pub(crate) fn split_fragment(content: &Fragment) -> Option<Fragment> {
 }
 
 /// `node` with its content split ([`split_fragment`]), and what its type
-/// requires filled in (a list item's paragraph before an image).
+/// requires filled in (a list item's paragraph before an image). Where the
+/// pieces do not fit, the images move on instead ([`moved_on`]).
 pub(crate) fn split_inside(node: &Node) -> Option<Node> {
     let content = split_fragment(node.content())?;
-    Some(
+    let fill = |content| {
         node.ty()
-            .create_and_fill(
-                Some(node.attrs().clone()),
-                content.clone(),
-                node.marks().to_vec(),
-            )
+            .create_and_fill(Some(node.attrs().clone()), content, node.marks().to_vec())
+    };
+    Some(
+        fill(content.clone())
+            .or_else(|| fill(moved_on(node, &content)?))
             .unwrap_or_else(|| node.copy(content)),
     )
+}
+
+/// `node`'s content split, but with a textblock whose pieces do not fit kept
+/// whole and its images in the next place that takes them: after it, or
+/// first in a later block. A `details` has one summary, so an image there
+/// starts what it hides, as in HTML. None when no place takes them. The
+/// other blocks come from `split`, where they are split already.
+fn moved_on(node: &Node, split: &Fragment) -> Option<Fragment> {
+    let is_other = |node: &&Node| !node.is_textblock() && !is_block_image(node);
+    let mut others = split.iter().filter(is_other);
+    let mut out: Vec<Node> = Vec::new();
+    let mut images: Vec<Node> = Vec::new();
+    let mut at = node.ty().content_match();
+    for child in node.content().iter() {
+        let mut child = if is_other(&child) {
+            others.next()?.clone()
+        } else {
+            child.clone()
+        };
+        if let Some(image) = images.first() {
+            if at.match_type(image.ty()).is_some() {
+                for image in images.drain(..) {
+                    at = at.match_type(image.ty())?;
+                    out.push(image);
+                }
+            } else if child.ty().content_match().match_type(image.ty()).is_some() {
+                images.extend(child.content().iter().cloned());
+                child = child.copy(Fragment::from(std::mem::take(&mut images)));
+            }
+        }
+        let pieces = Fragment::from(child.clone());
+        let pieces = match child.is_textblock() {
+            true => split_fragment(&pieces).unwrap_or(pieces),
+            false => pieces,
+        };
+        if let Some(next) = at.match_fragment(&pieces, 0, pieces.child_count()) {
+            out.extend(pieces.iter().cloned());
+            at = next;
+            continue;
+        }
+        let (blocks, text) =
+            (child.content().iter().cloned()).partition::<Vec<_>, _>(is_block_image);
+        images.extend(blocks.iter().map(|image| image.mark(Vec::new())));
+        at = at.match_type(child.ty())?;
+        out.push(child.copy(Fragment::from(text)));
+    }
+    for image in images {
+        at = at.match_type(image.ty())?;
+        out.push(image);
+    }
+    Some(Fragment::from(out))
 }

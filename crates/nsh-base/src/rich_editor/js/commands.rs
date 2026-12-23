@@ -261,7 +261,7 @@ pub(crate) fn doc_of(
     // `createDocument` does; other content fills a new one.
     let (attrs, content) = match content {
         Content::Json(json @ JsonValue::Object(_)) => {
-            let node = Node::from_json(schema, json).map_err(|e| e.to_string())?;
+            let node = schema.node_from_json(json).map_err(|e| e.to_string())?;
             let (attrs, content) = if node.ty() == &schema.top_node_type() {
                 (Some(node.attrs().clone()), node.content().clone())
             } else {

@@ -13,7 +13,7 @@ use nsh_base::rich_editor::{
     commands::{CommandFactory, command, tiptap},
     extensions::{Extension, ExtensionManager, kit, starter},
     formats::{DocFormat, DomParser, JsonFormat, MarkdownFormat, ParseOptions, doc_to_html},
-    model::{Fragment, MarkSpec, Node, ParseRule},
+    model::{Fragment, MarkSpec, Node, NodeSpec, ParseRule, Schema},
     state::{EditorState, EditorStateConfig, KeyEvent, TextSelection},
 };
 use serde_json::{Value, json};
@@ -283,6 +283,12 @@ fn documents_saved_with_inline_images_read_as_blocks() {
             format!("<blockquote><p>{img}</p></blockquote>"),
             format!("<blockquote>{img}</blockquote>"),
         ),
+        // The line breaks beside an image go.
+        (
+            format!("<p>a<br>{img}<br>b</p>"),
+            format!("<p>a</p>{img}<p>b</p>"),
+        ),
+        (format!("<p>{img}<br>{img}</p>"), format!("{img}{img}")),
         // An item starts with a paragraph.
         (
             format!("<ul><li><p>{img}</p></li><li><p>b</p><p>{img}</p></li></ul>"),
@@ -317,6 +323,109 @@ fn documents_saved_with_inline_images_read_as_blocks() {
             doc.child(i).attrs().get("textAlign"),
             Some(&json!("center"))
         );
+    }
+}
+
+/// A `details` has one summary, so an image in it cannot split it: it
+/// starts what the `details` hides.
+#[test]
+fn an_image_saved_in_a_details_summary_starts_its_content() {
+    let with_details = |inline: bool| {
+        ExtensionManager::with_core(vec![
+            kit::starter_kit().configure(json!({ "image": { "inline": inline } })),
+            kit::details_kit(),
+        ])
+        .unwrap()
+    };
+    let (inline, block) = (with_details(true), with_details(false));
+    let img = r#"<img src="a.png">"#;
+    let saved = |summary: &str, content: &str| {
+        format!("<details><summary>{summary}</summary><div>{content}</div></details><p>z</p>")
+    };
+    for (old, new) in [
+        (
+            saved(&format!("a{img}"), "<p>b</p>"),
+            saved("a", &format!("{img}<p>b</p>")),
+        ),
+        (
+            saved(&format!("{img}a{img}"), &format!("<p>{img}b</p>")),
+            saved("a", &format!("{img}{img}{img}<p>b</p>")),
+        ),
+        // A fold in a fold.
+        (
+            saved("a", &saved(&format!("{img}b"), "<p></p>")),
+            saved("a", &saved("b", &format!("{img}<p></p>"))),
+        ),
+    ] {
+        let doc = read_html(&inline, &old);
+        assert_eq!(doc_to_html(&doc), old);
+        let json = doc.to_json().to_string();
+        let doc = JsonFormat::default().parse(block.schema(), &json).unwrap();
+        assert_eq!(doc_to_html(&doc), new);
+    }
+}
+
+/// Only the title is kept whole where a document has one title: the images of
+/// its paragraphs stay where they are.
+#[test]
+fn an_image_saved_in_a_title_goes_after_it() {
+    let mut spec = ExtensionManager::schema_spec(block_images().extensions());
+    for (name, node) in &mut spec.nodes {
+        if name == "doc" {
+            node.content = Some("title block*".into());
+        }
+    }
+    let mut title = NodeSpec::default();
+    title.content = Some("inline*".into());
+    spec.nodes.push(("title".into(), title));
+    let schema = Schema::new(spec).unwrap();
+    let image = json!({"type": "image", "attrs": {"src": "a.png"}});
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let doc = schema
+        .node_from_json(&json!({"type": "doc", "content": [
+            {"type": "title", "content": [text("a"), image, text("b")]},
+            {"type": "paragraph", "content": [text("c"), image, text("d")]},
+        ]}))
+        .unwrap();
+    doc.check().unwrap();
+    let names: Vec<_> = doc.content().iter().map(|n| n.ty().name()).collect();
+    assert_eq!(names, ["title", "image", "paragraph", "image", "paragraph"]);
+    assert_eq!(doc.child(0).text_content(), "ab");
+}
+
+/// JSON or HTML with an image in the text is inserted as the blocks it reads
+/// as; JSON alone, in an array or as a document.
+#[test]
+fn content_with_an_image_in_the_text_is_inserted_split() {
+    let paragraph = json!({"type": "paragraph", "content": [
+        {"type": "text", "text": "x "},
+        {"type": "image", "attrs": {"src": "a.png"}},
+        {"type": "text", "text": " y"},
+    ]});
+    let kept = r#"<p>x <img src="a.png"> y</p>"#;
+    for (content, kept) in [
+        (paragraph.clone(), kept),
+        (json!([paragraph]), kept),
+        (json!({"type": "doc", "content": [paragraph]}), kept),
+        (
+            json!(r#"<div>x<img src="a.png"><br>y</div>"#),
+            r#"<p>x<img src="a.png"><br>y</p>"#,
+        ),
+    ] {
+        for (manager, expected) in [
+            (block_images(), r#"<p>x</p><img src="a.png"><p>y</p>"#),
+            (inline_images(), kept),
+        ] {
+            let state = state(&manager, "ab", 1, 1);
+            let args = json!({ "position": 4, "content": content });
+            let insert = (manager.commands())
+                .make("insertContentAt", &args, manager.schema())
+                .unwrap();
+            let mut out = None;
+            assert!(insert(&state, Some(&mut |tr| out = Some(tr))), "{content}");
+            let doc = state.apply(out.unwrap()).unwrap().doc().clone();
+            assert_eq!(doc_to_html(&doc), format!("<p>ab</p>{expected}"));
+        }
     }
 }
 

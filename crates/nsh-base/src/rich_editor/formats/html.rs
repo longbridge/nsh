@@ -1352,6 +1352,13 @@ impl<'p> ParseContext<'p> {
     }
 
     fn insert_node(&mut self, node: Node, mut marks: Vec<Mark>, cautious: bool) -> bool {
+        // A line break after an image that is a block goes, as in JSON.
+        if node.ty().name() == block_image::HARD_BREAK
+            && self.open == self.nodes.len() - 1
+            && (self.top().content.last()).is_some_and(block_image::is_block_image)
+        {
+            return true;
+        }
         if node.is_inline()
             && self.needs_block
             && self.top().ty.is_none()
@@ -1360,7 +1367,7 @@ impl<'p> ParseContext<'p> {
             marks = self.enter_inner(block, None, marks, false, None);
         }
         if block_image::is_block_image(&node) {
-            self.drop_empty_textblock(&node);
+            self.trim_textblock(&node);
         }
         let Some(inner) = self.find_place(&node, marks, cautious) else {
             return false;
@@ -1439,20 +1446,25 @@ impl<'p> ParseContext<'p> {
         rest
     }
 
-    /// Drops the open textblock when it is empty and `node`, an image that
-    /// is a block, can stand in its place: `<p><img></p>` is the image, not
-    /// an empty paragraph before it. A list item keeps the paragraph it
-    /// starts with.
-    fn drop_empty_textblock(&mut self, node: &Node) {
+    /// Ends the open textblock before `node`, an image that is a block: the
+    /// line breaks at its end go, as in JSON and Markdown, and an empty one
+    /// goes when the image can stand in its place. `<p><img></p>` is the
+    /// image, not an empty paragraph before it; a list item keeps the
+    /// paragraph it starts with.
+    fn trim_textblock(&mut self, node: &Node) {
         self.close_extra(false);
-        let top = self.top();
-        if self.open == 0
-            || !top.content.is_empty()
-            || !top.ty.as_ref().is_some_and(NodeType::is_textblock)
-        {
+        let open = self.open;
+        let top = &mut self.nodes[open];
+        if open == 0 || !top.ty.as_ref().is_some_and(NodeType::is_textblock) {
             return;
         }
-        let parent = &self.nodes[self.open - 1];
+        while (top.content.last()).is_some_and(|last| last.ty().name() == block_image::HARD_BREAK) {
+            top.content.pop();
+        }
+        if !top.content.is_empty() {
+            return;
+        }
+        let (top, parent) = (&self.nodes[open], &self.nodes[open - 1]);
         let fits = match (&top.parent_match, &parent.ty) {
             (Some(before), _) => before.match_type(node.ty()).is_some(),
             (None, Some(ty)) => ty.content_match().match_type(node.ty()).is_some(),
