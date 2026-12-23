@@ -21,6 +21,11 @@
 //! Promotion is one way, and moves views: a platform keeps the focus of a
 //! moved view.
 //!
+//! A node holding a `MenuButton`'s native button is real, or promoted when
+//! the button is mounted later: Android's `Box.addChildrenForAccessibility`
+//! hides that button's siblings from screen readers, as they are the content
+//! it stands for. In the host it would hide the page's other views.
+//!
 //! Hit testing needs nothing: a flat node has no handlers, so a press falls
 //! through to the host as it did through the container. Its `Overflow` area
 //! is kept, not sent, and does not promote it (a child mounting outside it
@@ -41,6 +46,7 @@ use crate::{
     geometry::{Bounds, Point, Points, Size},
     mount::{MountBatch, MountItem, ViewKind},
     ops::NodeId,
+    platform::MENU_BUTTON_COMPONENT,
 };
 
 #[derive(Debug)]
@@ -110,7 +116,7 @@ impl Flattener {
 
     /// Rewrite `batch` in place for the platform.
     pub fn rewrite(&mut self, batch: &mut MountBatch) {
-        let flat = self.choose(&batch.items);
+        let (flat, around_buttons) = self.choose(&batch.items);
         // A released subtree's children need not leave their parent's list
         // one by one (quadratic for a large one): the parent goes too.
         let deleting: FxHashSet<NodeId> = batch
@@ -124,10 +130,8 @@ impl Flattener {
         let items = std::mem::take(&mut batch.items);
         let mut out = Vec::with_capacity(items.len());
         // Before the batch's own items (module docs).
-        for item in &items {
-            if let Some(id) = promoted_by(item)
-                && self.is_flat(id)
-            {
+        for id in items.iter().filter_map(promoted_by).chain(around_buttons) {
+            if self.is_flat(id) {
                 self.promote(id, &mut out);
             }
         }
@@ -137,12 +141,17 @@ impl Flattener {
         batch.items = out;
     }
 
-    /// The nodes this batch creates that can be flat.
-    fn choose(&self, items: &[MountItem]) -> FxHashSet<NodeId> {
+    /// The nodes this batch creates that can be flat, and those it inserts
+    /// a `MenuButton`'s native button into, which cannot (module docs).
+    fn choose(&self, items: &[MountItem]) -> (FxHashSet<NodeId>, Vec<NodeId>) {
         let mut mentions: FxHashMap<NodeId, Mention> = FxHashMap::default();
+        let mut buttons: FxHashSet<NodeId> = FxHashSet::default();
         let mut animating_inserts = false;
         for item in items {
             match item {
+                MountItem::Component { id, name } if **name == *MENU_BUTTON_COMPONENT => {
+                    buttons.insert(*id);
+                }
                 MountItem::Create { id, kind } => {
                     mentions.entry(*id).or_default().created = Some(*kind);
                 }
@@ -179,11 +188,23 @@ impl Flattener {
                 }
             }
         }
-        mentions
+        let mut around_buttons = Vec::new();
+        if !buttons.is_empty() {
+            for item in items {
+                if let MountItem::Insert { parent, child, .. } = item
+                    && buttons.contains(child)
+                {
+                    mentions.entry(*parent).or_default().needs_view = true;
+                    around_buttons.push(*parent);
+                }
+            }
+        }
+        let flat = mentions
             .into_iter()
             .filter(|(_, m)| m.fits && !m.needs_view)
             .map(|(id, _)| id)
-            .collect()
+            .collect();
+        (flat, around_buttons)
     }
 
     fn apply(

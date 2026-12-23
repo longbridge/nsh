@@ -644,6 +644,11 @@ Things that were found the hard way. Read the section of the area you change bef
   they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
   Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
   must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, a menu button and the views beside it**: a `Box` holding `MenuButton`'s native button gives a screen reader
+  that button alone, so the content under it is not read twice (`Box.addChildrenForAccessibility`). It takes for
+  granted that the button's siblings are its content: flattened away (`nsh-core` `flatten.rs`), a `MenuButton` that
+  needed no view of its own (no testID, no decoration) put its button among the page's views and hid them all.
+  `Flattener` gives the box around the button a view. `tests/text-reach/run.py` checks this too.
 - **Android, per-view maps outlive a deleted view**: node ids are never reused, so an entry `Mounter` keeps per id is
   freed only by `Mounter.delete`. Any map keyed by node id (or holding a view) needs its removal there. `effects`,
   `stickyHosts` and `stickyOffsets` had none: a deleted `ScrollBox` with sticky cells (sticky headers, a built-in
