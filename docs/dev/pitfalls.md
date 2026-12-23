@@ -311,8 +311,9 @@ Things that were found the hard way. Read the section of the area you change bef
 - **A UIScrollView's sublayers and `layer.mask` scroll with its content** (`bounds.origin` is the scroll offset): scroll views avoid
   standalone shape/paint sublayers (using `cornerRadius` / `border`), and any NSH-owned viewport mask (`maskImage` / `clipPath`) uses a
   top-left-anchored `layer.mask` that `NshScrollView::sync_mask` repositions in `setBounds:` (mirroring any running `bounds.origin`
-  animation). Borders drawn as shapes (sides that differ, dashes, dots) go into an overlay layer that
-  `NshScrollView::sync_border_overlay` keeps at the viewport the same way.
+  animation). Shape borders, background `fill`, gradients, inset shadows, `outline` and the brightness veil go
+  into viewport-fixed overlays that `NshScrollView` keeps at the viewport in `setBounds:` (a backdrop blur view is
+  kept at the viewport the same way); inset shadows stay below content, as on a view.
 - **UIKit callbacks may fire synchronously while the Mounter applies a batch** (e.g. setting `contentOffset` triggers `scrollViewDidScroll`):
   when `EventTarget::with_mounter` cannot borrow, it defers to the next main-queue turn; never `borrow_mut` directly.
 - **Views with a transform must not set `frame`**: always use `bounds` + `center`, keeping the bounds origin (a scroll view's bounds origin is

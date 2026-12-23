@@ -3,10 +3,7 @@
 //! UIViews cannot: `pointerEvents`, `hitSlop` and accessibility computed
 //! from the app's properties.
 
-use std::{
-    cell::{Cell, RefCell},
-    sync::Arc,
-};
+use std::{cell::RefCell, sync::Arc};
 
 use block2::RcBlock;
 use nsh_core::{
@@ -43,15 +40,23 @@ use crate::target::EventTarget;
 struct NshScrollViewIvars {
     /// Outer scroll mask currently owned by [`crate::visual::Visual`].
     mask: RefCell<Option<Weak<CALayer>>>,
-    /// The layer that holds a ring or dashed border, at the viewport
-    /// ([`set_border_overlay`]).
-    border_overlay: RefCell<Option<Weak<CALayer>>>,
-    /// Whether `follow_origin` last put an animation on `border_overlay`,
-    /// to clear when the scroll view's ends.
-    border_overlay_mirrored: Cell<bool>,
+    /// Viewport-fixed decoration overlays and backdrop layer, if any
+    /// ([`set_viewport_layers`]).
+    fixed_layers: RefCell<Option<FixedLayers>>,
     /// Its fading edges (`fadingEdgeLength`), while it has any
     /// ([`set_fade`]).
     fade: RefCell<Option<Fade>>,
+}
+
+/// The layers a scroll view keeps at its viewport (`front` and `back`
+/// overlays, and a backdrop effect view's layer) and whether each mirrors a
+/// `bounds.origin` animation.
+#[derive(Default)]
+struct FixedLayers {
+    front: Option<Weak<CALayer>>,
+    back: Option<Weak<CALayer>>,
+    backdrop: Option<Weak<CALayer>>,
+    mirrored: [bool; 3],
 }
 
 /// A scroll view's fading edges: a gradient masking the view that holds
@@ -127,7 +132,7 @@ define_class!(
             // SAFETY: calling UIScrollView's implementation.
             let _: () = unsafe { msg_send![super(self), setBounds: bounds] };
             self.sync_mask();
-            self.sync_border_overlay();
+            self.sync_viewport_layers();
             self.sync_fade();
         }
 
@@ -171,25 +176,42 @@ impl NshScrollView {
         self.follow_origin(&mask);
     }
 
-    /// Keeps the layer that holds a ring or dashed border at the viewport,
-    /// like the mask. It has no size: nothing is clipped to it.
-    fn sync_border_overlay(&self) {
-        let overlay = {
-            let slot = self.ivars().border_overlay.borrow();
-            match slot.as_ref().and_then(Weak::load) {
-                Some(overlay) => overlay,
-                None => return,
-            }
+    /// Keeps the fixed decoration layers (and a backdrop effect layer) at
+    /// the viewport, like the mask. Nothing is clipped to the overlays.
+    fn sync_viewport_layers(&self) {
+        let mut slot = match self.ivars().fixed_layers.try_borrow_mut() {
+            Ok(slot) => slot,
+            Err(_) => return,
         };
-        let origin = self.bounds().origin;
-        if overlay.position() != origin {
-            crate::decor::quiet(|| overlay.setPosition(origin));
+        let Some(fixed) = slot.as_mut() else { return };
+        let layers = [
+            fixed.front.as_ref().and_then(Weak::load),
+            fixed.back.as_ref().and_then(Weak::load),
+            fixed.backdrop.as_ref().and_then(Weak::load),
+        ];
+        if layers.iter().all(Option::is_none) {
+            return;
         }
+        let origin = self.bounds().origin;
         // SAFETY: plain Core Animation getter on the view's layer.
         let animating =
             unsafe { self.layer().animationForKey(ns_string!("bounds.origin")) }.is_some();
-        if self.ivars().border_overlay_mirrored.replace(animating) || animating {
-            self.follow_origin(&overlay);
+        for (i, l) in layers.iter().enumerate() {
+            let Some(l) = l else { continue };
+            // Overlays anchor at (0, 0); a view's layer anchors at (0.5, 0.5).
+            let target = if i == 2 {
+                let size = l.bounds().size;
+                CGPoint::new(origin.x + size.width / 2.0, origin.y + size.height / 2.0)
+            } else {
+                origin
+            };
+            if l.position() != target {
+                crate::decor::quiet(|| l.setPosition(target));
+            }
+            if fixed.mirrored[i] || animating {
+                self.follow_origin(l);
+            }
+            fixed.mirrored[i] = animating;
         }
     }
 
@@ -528,14 +550,26 @@ pub(crate) fn set_scroll_mask(view: &UIView, mask: Option<&CALayer>) {
     }
 }
 
-/// Keeps `overlay`, a layer of a scroll view, at the viewport while the
-/// content scrolls; `None` lets go of it.
-pub(crate) fn set_border_overlay(view: &UIView, overlay: Option<&CALayer>) {
+/// Keeps the given decoration overlays and backdrop layer of a scroll view at
+/// its viewport while the content scrolls; all `None` lets go of them.
+pub(crate) fn set_viewport_layers(
+    view: &UIView,
+    front: Option<&CALayer>,
+    back: Option<&CALayer>,
+    backdrop: Option<&CALayer>,
+) {
     if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
-        let ivars = scroll.ivars();
-        ivars.border_overlay.replace(overlay.map(Weak::new));
-        ivars.border_overlay_mirrored.set(false);
-        scroll.sync_border_overlay();
+        if front.is_none() && back.is_none() && backdrop.is_none() {
+            scroll.ivars().fixed_layers.replace(None);
+        } else {
+            scroll.ivars().fixed_layers.replace(Some(FixedLayers {
+                front: front.map(Weak::new),
+                back: back.map(Weak::new),
+                backdrop: backdrop.map(Weak::new),
+                mirrored: [true; 3],
+            }));
+        }
+        scroll.sync_viewport_layers();
     }
 }
 

@@ -88,9 +88,11 @@ pub(crate) struct Decor {
     tint: Option<(Color, Retained<CALayer>)>,
     /// Borders whose sides differ: one even-odd ring per color.
     ring: Vec<Retained<CAShapeLayer>>,
-    /// On scroll views, holds `stroke` and `ring` at the viewport
-    /// ([`crate::native_view::set_border_overlay`]).
-    border_overlay: Option<Retained<CALayer>>,
+    /// On scroll views, viewport-fixed layers pinned by `NshScrollView`:
+    /// `back` holds `fill`, gradients and inset shadows (below content, as on
+    /// a view); `front` holds `stroke`, `ring`, outline and brightness veil.
+    back_overlay: Option<Retained<CALayer>>,
+    front_overlay: Option<Retained<CALayer>>,
     /// The shapes depend on the view's size: update them on resize.
     sized: bool,
     /// Layered shadows, gradients, outline, backdrop blur.
@@ -700,12 +702,48 @@ impl Decor {
         }
         set_corners(&layer, r, corners, raw.continuous);
 
+        // A scroll view's sublayers scroll with its content: viewport-fixed
+        // decorations go into back / front overlays that `NshScrollView` keeps
+        // at its viewport. Inset shadows stay below content, as on a view.
+        let effects = style.effects.as_deref();
+        let has_inset =
+            effects.is_some_and(|e| e.box_shadows.iter().any(|s| s.inset && s.is_visible()));
+        let has_grad =
+            effects.is_some_and(|e| !e.background_clip_text && !e.background_images.is_empty());
+        let back_needed = kind == Kind::Scroll && (fill || has_inset || has_grad);
+        let front_needed = kind == Kind::Scroll
+            && (stroke
+                || ring
+                || crate::visual::filter_brightness(style) < 1.0
+                || style.outline.is_visible());
+        let sync_overlay = |slot: &mut Option<Retained<CALayer>>, needed: bool, z: CGFloat| match (
+            needed,
+            slot.is_some(),
+        ) {
+            (true, false) => {
+                let o = CALayer::new();
+                o.setAnchorPoint(CGPoint::ZERO);
+                o.setZPosition(z);
+                layer.addSublayer(&o);
+                *slot = Some(o);
+            }
+            (false, true) => {
+                if let Some(o) = slot.take() {
+                    o.removeFromSuperlayer();
+                }
+            }
+            _ => {}
+        };
+        sync_overlay(&mut self.back_overlay, back_needed, BEHIND);
+        sync_overlay(&mut self.front_overlay, front_needed, IN_FRONT);
+
         // Background.
+        let fill_paint = self.back_overlay.clone().unwrap_or_else(|| paint.clone());
         match (fill, &self.fill) {
             (true, None) => {
                 let f = CAShapeLayer::new();
                 f.setZPosition(BEHIND);
-                paint.insertSublayer_atIndex(&f, 0);
+                fill_paint.insertSublayer_atIndex(&f, 0);
                 self.fill = Some(f);
                 layer.setBackgroundColor(None);
             }
@@ -716,6 +754,7 @@ impl Decor {
             _ => {}
         }
         if let Some(f) = &self.fill {
+            crate::visual::ensure_parent(&fill_paint, f);
             f.setFrame(local);
             f.setPath(Some(&rounded(local, radii)));
         }
@@ -724,26 +763,7 @@ impl Decor {
         // Border: a stroke behind the children or for odd corners, else the
         // layer's own (on the content view when there is one, so the
         // children do not cover it).
-        // A scroll view's sublayers scroll with its content: there the shapes
-        // go into an overlay that the view keeps at its viewport.
-        let overlay = kind == Kind::Scroll && (stroke || ring);
-        match (overlay, &self.border_overlay) {
-            (true, None) => {
-                let o = CALayer::new();
-                o.setAnchorPoint(CGPoint::ZERO);
-                o.setZPosition(IN_FRONT);
-                layer.addSublayer(&o);
-                crate::native_view::set_border_overlay(view, Some(&o));
-                self.border_overlay = Some(o);
-            }
-            (false, Some(o)) => {
-                crate::native_view::set_border_overlay(view, None);
-                o.removeFromSuperlayer();
-                self.border_overlay = None;
-            }
-            _ => {}
-        }
-        let border_paint = self.border_overlay.clone().unwrap_or_else(|| paint.clone());
+        let border_paint = self.front_overlay.clone().unwrap_or_else(|| paint.clone());
 
         match (stroke, &self.stroke) {
             (true, None) => {
@@ -760,6 +780,7 @@ impl Decor {
         }
         let (bw, bc) = uniform.unwrap_or((0.0, Color::TRANSPARENT));
         if let Some(s) = &self.stroke {
+            crate::visual::ensure_parent(&border_paint, s);
             s.setZPosition(if border_behind {
                 BORDER_BEHIND
             } else {
@@ -893,8 +914,26 @@ impl Decor {
             layer.setShadowOpacity(0.0);
             layer.setShadowPath(None);
         }
-        self.visual
-            .apply(view, self.glass.as_deref(), style, local, radii, kind, mtm);
+        self.visual.apply(
+            view,
+            self.glass.as_deref(),
+            style,
+            local,
+            radii,
+            self.back_overlay.as_deref(),
+            self.front_overlay.as_deref(),
+            kind,
+            mtm,
+        );
+        if kind == Kind::Scroll {
+            let backdrop = self.visual.backdrop_view().map(|v| v.layer());
+            crate::native_view::set_viewport_layers(
+                view,
+                self.front_overlay.as_deref(),
+                self.back_overlay.as_deref(),
+                backdrop.as_deref(),
+            );
+        }
     }
 
     /// Draws borders with differing sides: the ring between the outer and
@@ -2107,5 +2146,127 @@ mod tests {
         );
         scroll.setContentOffset(CGPoint::new(0.0, 1500.0));
         assert!(sample().0 > 0.95);
+    }
+
+    fn px_bgr(px: &[u8], x: usize, y: usize) -> (u8, u8, u8) {
+        let i = 4 * ((259 - y) * 260 + x);
+        (px[i], px[i + 1], px[i + 2])
+    }
+
+    #[test]
+    fn scroll_gradient_and_inset_stay_fixed_below_content() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (host, scroll) = make_border_scroll(mtm);
+        let mut decor = Decor::default();
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("backgroundColor", StyleValue::Str("#ffffff".into())),
+                (
+                    "backgroundImage",
+                    StyleValue::Str("linear-gradient(#e01020, #1448e0)".into()),
+                ),
+            ],
+            mtm,
+        );
+        let g0 = px_bgr(&render_bgra(&host), 100, 30);
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let g1 = px_bgr(&render_bgra(&host), 100, 30);
+        assert_eq!(g0, g1, "gradient pixel at viewport top moved with content");
+
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[(
+                "boxShadow",
+                StyleValue::Str("inset 0 0 0 12px #00aa00".into()),
+            )],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 0.0));
+        let in_ring0 = px_bgr(&render_bgra(&host), 25, 100);
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let in_ring1 = px_bgr(&render_bgra(&host), 25, 100);
+        assert_eq!(
+            in_ring0, in_ring1,
+            "inset shadow ring pixel moved with content"
+        );
+
+        // Inset shadows stay below content, as at offset 0.
+        let child = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(220.0, 600.0)),
+        );
+        child.setBackgroundColor(Some(&UIColor::redColor()));
+        scroll.addSubview(&child);
+        let covered = px_bgr(&render_bgra(&host), 25, 100);
+        assert!(
+            covered.2 > 180 && covered.1 < 90,
+            "inset shadow lifted over content: {covered:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_veil_and_outline_stay_at_viewport() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (host, scroll) = make_border_scroll(mtm);
+        let mut decor = Decor::default();
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("backgroundColor", StyleValue::Str("#ffffff".into())),
+                ("filter", StyleValue::Str("brightness(0.5)".into())),
+            ],
+            mtm,
+        );
+        let v0 = px_bgr(&render_bgra(&host), 100, 100);
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let v1 = px_bgr(&render_bgra(&host), 100, 100);
+        assert_eq!(v0, v1, "brightness veil pixel moved with content");
+
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("filter", StyleValue::Str("brightness(1)".into())),
+                ("outlineWidth", StyleValue::Number(5.0)),
+                ("outlineColor", StyleValue::Str("#9333ea".into())),
+                ("outlineOffset", StyleValue::Number(3.0)),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 0.0));
+        let before = render_bgra(&host);
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let after = render_bgra(&host);
+        assert_eq!(
+            before, after,
+            "outline drew pixels into the scrolled viewport"
+        );
+    }
+
+    #[test]
+    fn scroll_backdrop_layer_stays_at_viewport() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (_host, scroll) = make_border_scroll(mtm);
+        let mut decor = Decor::default();
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[("backdropFilter", StyleValue::Str("blur(12px)".into()))],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let origin = decor.visual.backdrop_view().unwrap().frame().origin;
+        assert_eq!(
+            origin.y,
+            scroll.bounds().origin.y,
+            "backdrop view left viewport origin"
+        );
     }
 }
