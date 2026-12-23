@@ -7,8 +7,8 @@ impl<M: TextEngine> Core<M> {
     /// it at `origin`), as [`Core::emit_frames_in`] gives made views
     /// theirs and [`Core::cull_frames_in`] culled ones. With `mirror_rtl`,
     /// a child of a right-to-left horizontal scroll view is mirrored in its
-    /// content, or in its viewport when the content is shorter and not
-    /// centered: that starts at the right too.
+    /// content, or in its viewport when the content is shorter and the view
+    /// cannot zoom: that starts at the right too.
     #[inline]
     pub(super) fn frame_geometry(
         &self,
@@ -55,8 +55,9 @@ impl<M: TextEngine> Core<M> {
             }) = parent.scroll.as_deref()
             && parent.kind == Kind::Scroll
         {
-            // Centered, the platform adds the room beside short content.
-            let width = if centers_content(behavior) {
+            // Zoom scales the room beside short content too, which would push
+            // the content out of the view, and `centerContent` adds its own.
+            let width = if behavior.zooms() {
                 content.width
             } else {
                 content.width.max(parent.frame.size.width)
