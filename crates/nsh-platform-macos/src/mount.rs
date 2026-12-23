@@ -58,7 +58,7 @@ pub(crate) struct Mounter {
     drawn: RefCell<Vec<(NshView, Damage)>>,
     /// Views the batches deleted, out of their window and the table, whose
     /// release waits for the frames after the batch ([`release_later`]).
-    released: Rc<RefCell<Vec<NshView>>>,
+    released: Rc<Released>,
     /// The pictures of the batch's texts the engine thread painted
     /// ([`crate::text::prerender`]), until their items are applied.
     pub(crate) rasters: crate::text::Rasters,
@@ -106,6 +106,21 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
             | MountItem::ViewProps { .. }
     )
 }
+
+/// The deleted views waiting to be freed, and what is left of those that were.
+#[derive(Default)]
+struct Released {
+    views: RefCell<Vec<NshView>>,
+    /// Those of them something else still held when their turn came, for the
+    /// most part their parent, deleted too: they go after all of `views`,
+    /// parents first, whatever order the core deleted them in.
+    held: RefCell<Vec<NshView>>,
+    /// Texts to use again for new nodes ([`NshView::recycle`]).
+    spare: RefCell<Vec<NshView>>,
+}
+
+/// The most texts kept to use again: a dense page's, about 1 KB each.
+const SPARE_TEXTS: usize = 1024;
 
 /// The time a frame spends releasing deleted views ([`release_later`]).
 const RELEASE_TIME: std::time::Duration = std::time::Duration::from_millis(1);
@@ -533,7 +548,13 @@ impl Mounter {
         }
         match item {
             MountItem::Create { id, kind } => {
-                let view = NshView::mounted(surface.mtm, *id, *kind);
+                let spare = (*kind == ViewKind::Text)
+                    .then(|| self.released.spare.borrow_mut().pop())
+                    .flatten();
+                let view = match spare {
+                    Some(view) => view.reused(*id),
+                    None => NshView::mounted(surface.mtm, *id, *kind),
+                };
                 // `insert_view` sets autoresizing mask translation right
                 // before attaching a view to an `NSView` hierarchy. Setting it
                 // here eagerly allocates AppKit's ~448-byte `_NSViewLayoutAux`
@@ -650,7 +671,7 @@ impl Mounter {
                     crate::navigation::deleted(surface, &view, inside);
                     // Out of its window and of every table: what is left is
                     // freeing it, which waits ([`release_later`]).
-                    self.released.borrow_mut().push(view);
+                    self.released.views.borrow_mut().push(view);
                 }
             }
             MountItem::FrameContent { id, resize, size } => {
@@ -1243,9 +1264,9 @@ impl crate::sight::Tree for MounterPlanned<'_> {
 /// new page. Nothing reads them any longer: they are out of the view table
 /// and their window, and every module let go of them in
 /// [`MountItem::Delete`].
-fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
+fn release_later(surface: &Rc<Surface>, released: &Rc<Released>) {
     // None deleted, or already waiting for a frame callback.
-    if released.borrow().is_empty() || Rc::strong_count(released) > 1 {
+    if released.views.borrow().is_empty() || Rc::strong_count(released) > 1 {
         return;
     }
     let released = released.clone();
@@ -1259,11 +1280,24 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
         loop {
             // Never borrowed while a view is freed: freeing may run code
             // that deletes views.
-            let view = released.borrow_mut().pop();
-            let Some(view) = view else {
-                return crate::surface::Next::Done;
+            let view = released.views.borrow_mut().pop();
+            let view = match view {
+                Some(view) if !view.sole_owner() => {
+                    released.held.borrow_mut().push(view);
+                    continue;
+                }
+                Some(view) => view,
+                None => {
+                    let held = released.held.borrow_mut().pop();
+                    let Some(view) = held else {
+                        return crate::surface::Next::Done;
+                    };
+                    view
+                }
             };
-            drop(view);
+            let mut spare = released.spare.take();
+            view.recycle(&mut spare, SPARE_TEXTS);
+            released.spare.replace(spare);
             if start.elapsed() >= RELEASE_TIME {
                 return crate::surface::Next::At(now + 0.004);
             }

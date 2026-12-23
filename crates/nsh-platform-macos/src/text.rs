@@ -3626,7 +3626,7 @@ impl Selected {
     }
 
     fn set(&self, view: Option<&crate::view::NshView>) {
-        *self.view.borrow_mut() = view.map(|v| objc2::rc::Weak::from(&**v));
+        *self.view.borrow_mut() = view.map(crate::view::NshView::weak);
     }
 
     /// The selected view, if its text has a selection.

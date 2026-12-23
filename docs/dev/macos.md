@@ -162,7 +162,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   mixing with a non-leaf sibling materializes them together in z-order). A box draws a solid background, one corner
   radius, and one solid side or two facing ones around square corners (`decor::BoxBorder`: a plain layer per side), so a row
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
-  that a view or text a leaf's layer cannot show goes in as a view at once. Native, web and video holders keep mask
+  that a view or text a leaf's layer cannot show goes in as a view at once. A deleted text that never was more than
+  a leaf is reset and kept for the next text created (`NshView::recycle`, up to 1024 a surface): freeing an `NSView`
+  costs more than all else its release does. Native, web and video holders keep mask
   translation on so Auto Layout can size their hosted views from the holder's frame (#7199).
   The core lays everything out: a view sits at
   its frame (`place()`: the origin, a sticky shift, mirrored lists), and its transform and opacity are its layer's.
