@@ -480,9 +480,12 @@ const KEYFRAMES = `
 :where(.nsh-box-none > *) { pointer-events: auto; }
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
-/* A view that can show nothing and take nothing (\`updateAsleep\`): the browser skips its subtree's style, layout and
-   paint. */
-.nsh-asleep { content-visibility: hidden; }
+/* A view that can show nothing and take nothing (\`updateAsleep\`). Its clip leaves nothing of its content in sight, so
+   the browser skips the content's style, layout and paint, as it does off screen. \`auto\` rather than \`hidden\`: the
+   content can still take the focus, which has the browser draw it for as long as it holds it. Not on a scroll view or a
+   text area itself: skipped, Chromium has it report offset 0. */
+.nsh-asleep { clip-path: inset(100%) !important; }
+.nsh-asleep > :not(.nsh-scroll, textarea), .nsh-asleep > .nsh-scroll > * { content-visibility: auto; }
 .nsh-clip { overflow: clip; }
 /* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
 .nsh-move-clip.nsh-move-clip { overflow: clip; }
@@ -1161,7 +1164,6 @@ function restoreTransform(el) {
   if (el.style.transform !== base) el.style.transform = base;
 }
 
-/** Puts `el` in class `name` in place of its previous one of `slot`. */
 /** When a change of `prop` under the transitions of rule `style` has
  * ended (ms after it): 0 when it does not transition. */
 function transitionEnd(style, prop) {
@@ -1176,6 +1178,7 @@ function transitionEnd(style, prop) {
   return Math.max(0, ms(style.transitionDuration) + ms(style.transitionDelay));
 }
 
+/** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
   if (old === name) return;
@@ -3564,6 +3567,7 @@ class Player {
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
+    if (this.woken) this.endOldTransitions(batch);
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -9276,23 +9280,25 @@ class Player {
    * Puts view `el` to sleep while it can show nothing and take nothing:
    * its style's opacity is 0, no animation writes its opacity, and it takes
    * no pointer events (a page stacked under the shown one, a menu closed
-   * with `opacity-0 pointer-events-none`). Asleep (`.nsh-asleep`:
-   * `content-visibility: hidden`), its subtree costs the browser no style,
-   * layout or paint, so the animations and changes inside it are free while
-   * no one can see them; a page of a few such screens otherwise repaints all
-   * of them for each frame a spinner on one of them draws. Nothing else
-   * changes: the engine lays it out (its frames are inline), its texts and
-   * accessibility labels stay. It falls asleep once its opacity transition
-   * has finished (`sleepAfterFade`), and wakes in the batch that shows it or
-   * makes it a target.
+   * with `opacity-0 pointer-events-none`). Asleep (`.nsh-asleep`), its
+   * subtree costs the browser no style, layout or paint, so the animations
+   * and changes inside it are free while no one can see them; a page of a
+   * few such screens otherwise repaints all of them for each frame a spinner
+   * on one of them draws. Nothing else changes: the engine lays it out (its
+   * frames are inline), its texts and accessibility labels stay, and a view
+   * in it can take the focus, by a command or by Tab, and keep it. It falls
+   * asleep once its opacity transition has finished (`sleepAfterFade`), and
+   * wakes in the batch that shows it or makes it a target.
    */
   updateAsleep(el) {
     const style = CLASSES.rules.get(el._class)?.style;
     const asleep = style?.opacity === "0" && !el._animation?.opacity && el.classList.contains("nsh-inert");
     if (asleep === !!el._asleep) return;
     el._asleep = asleep;
-    if (!asleep) el.classList.remove("nsh-asleep");
-    else if (!transitionEnd(style, "opacity")) el.classList.add("nsh-asleep");
+    if (!asleep) {
+      if (el.classList.contains("nsh-asleep")) (this.woken ??= []).push(el);
+      el.classList.remove("nsh-asleep");
+    } else if (!transitionEnd(style, "opacity")) el.classList.add("nsh-asleep");
     else queueMicrotask(() => this.sleepAfterFade(el._id));
   }
 
@@ -9316,6 +9322,26 @@ class Player {
       () => this.sleepAfterFade(id),
       () => this.sleepAfterFade(id),
     );
+  }
+
+  /**
+   * Ends the transitions of what changed in the views `batch` woke while
+   * they slept. The browser takes in those styles only now, and would run
+   * their transitions in sight, long after the change. What the batch itself
+   * changed still transitions.
+   */
+  endOldTransitions(batch) {
+    const changed = new Set(batch.map((item) => item[1]));
+    for (const el of this.woken) {
+      for (const a of el.getAnimations?.({ subtree: true }) ?? []) {
+        if (!a.transitionProperty || !a.pending) continue;
+        const target = a.effect.target;
+        // The view's own `clip-path` comes back from the one that hid its content.
+        const own = target === el && a.transitionProperty === "clip-path";
+        if (own || !changed.has(target.closest(".nsh-v")?._id)) a.finish();
+      }
+    }
+    this.woken = null;
   }
 
   /** `back`, for an entry the browser went back over (`popState`). */

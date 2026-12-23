@@ -2468,10 +2468,12 @@ Headless Chromium over CDP, a published package (`nsh package --target web`), 20
   software rendering, the median of 20 pointer moves each followed by two frames. The browser repainted and
   re-layerized the hidden screens for each frame a spinner drew (`Layerize` was most of a frame), so the page used
   the main thread all the time. A view at opacity 0 that takes no pointer events and has no animated opacity now
-  falls asleep once its opacity transition has finished (`updateAsleep`: `.nsh-asleep`, `content-visibility: hidden`):
-  a frame after a pointer move ~50 ms instead of ~150 ms (p95 57 ms instead of 188 ms), the idle main thread ~0.33 s
-  busy a second instead of ~0.99 s. In a page that holds two such apps side by side, ~0.6 s a frame instead of
-  ~3.3 s. Screenshots before and after a navigation between two screens are the same.
+  falls asleep once its opacity transition has finished (`updateAsleep`: `.nsh-asleep`, `content-visibility: auto`
+  under an empty clip): a frame after a pointer move ~50 ms instead of ~150 ms (p95 57 ms instead of 188 ms), the idle main thread ~0.33 s
+  busy a second instead of ~0.99 s. A click that switches screens, to the second frame after it, ~225 ms instead of
+  ~285 ms. In a page of 13 screens of 1700 elements, `content-visibility: hidden` saved no more (main thread busy
+  0.21 of the time, against 0.24 and 1.0 without either). Taking in the content's styles before the batch that shows
+  it, instead of after, made a switch ~70 ms slower: the browser styled the screen twice.
 
 ## Linux startup memory budget
 
