@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EFFECTS, TILE_WIDTH, builtEffects, relatedEffects, slugOf } from '../src/lib/effects';
+import { EFFECTS, MEDIA_BUDGET, TILE_WIDTH, builtEffects, mediaOverBudget, relatedEffects, slugOf } from '../src/lib/effects';
 import { COLUMNS, masonry, wallStyles } from '../src/lib/masonry';
 
 const website = join(import.meta.dir, '..');
@@ -38,6 +38,24 @@ test('an effect without its demo is left out', () => {
     mkdirSync(join(root, 'demos'));
     writeFileSync(join(root, 'demos/fx-gooey-switch.tsx'), '');
     expect(builtEffects(root).map((effect) => effect.id)).toEqual(['gooey-switch']);
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+});
+
+test('no still or loop is over its budget', () => {
+  expect(mediaOverBudget(website)).toEqual([]);
+
+  const root = mkdtempSync(join(tmpdir(), 'nsh-effects-'));
+  try {
+    expect(mediaOverBudget(root)).toEqual([]);
+    const folder = join(root, 'public/effects');
+    mkdirSync(folder, { recursive: true });
+    for (const [type, most] of Object.entries(MEDIA_BUDGET)) {
+      writeFileSync(join(folder, `fits${type}`), Buffer.alloc(most));
+      writeFileSync(join(folder, `large${type}`), Buffer.alloc(most + 1));
+    }
+    expect(mediaOverBudget(root).map((line) => line.split(':')[0]).sort()).toEqual(['large.mp4', 'large.webp']);
   } finally {
     rmSync(root, { recursive: true });
   }

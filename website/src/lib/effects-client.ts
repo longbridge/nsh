@@ -1,4 +1,5 @@
-// The Effects pages in the browser: which tile plays, and the wall's filter.
+// The Effects pages in the browser: which tile plays, the wall's filter, and
+// the still that covers a detail page's demo while it loads.
 import { styleText, wallStyles } from './masonry';
 import { playSelect } from './sound';
 
@@ -145,4 +146,55 @@ export function initWall(root: HTMLElement) {
   read();
   if (category || technique) apply();
   delete root.dataset.pending;
+}
+
+/** A canvas that stays empty holds the still no longer than this after the app's first views. */
+const LONGEST_WAIT = 2500;
+const SETTLE_FRAMES = 10;
+
+/** Whether anything is drawn on `canvas`; `probe` is a small one to look through. */
+function drawn(canvas: HTMLCanvasElement, probe: CanvasRenderingContext2D) {
+  if (canvas.width === 0 || canvas.height === 0) return false;
+  const { width, height } = probe.canvas;
+  probe.clearRect(0, 0, width, height);
+  probe.drawImage(canvas, 0, 0, width, height);
+  return probe.getImageData(0, 0, width, height).data.some((value, i) => i % 4 === 3 && value > 0);
+}
+
+/** Uncovers the demo once it has drawn its first frame, its shaders included, or has an error to show. */
+export function initStage(stage: HTMLElement) {
+  const frame = stage.querySelector('iframe');
+  const still = stage.querySelector<HTMLElement>('.effect__still');
+  if (!frame || !still) return;
+  const probe = Object.assign(document.createElement('canvas'), { width: 16, height: 16 }).getContext('2d', { willReadFrequently: true })!;
+  let since = 0;
+
+  // The player is on the site's origin: its page says how far it is.
+  const ready = (now: number) => {
+    const doc = frame.contentDocument;
+    if (!doc) return true; // The browser's own error page.
+    const app = doc.getElementById('app');
+    if (!app) return doc.URL !== 'about:blank' && doc.readyState === 'complete';
+    const status = doc.getElementById('status');
+    if (status && status.style.display !== 'none') return status.textContent !== 'Loading…';
+    // The app's first view (`nsh-v`) comes a while after the player's own root,
+    // which is empty and white. It is hidden while the app's fonts load.
+    const view = app.querySelector('.nsh-v');
+    if (!view || doc.defaultView!.getComputedStyle(view).visibility === 'hidden') return false;
+    since ||= now;
+    if (now - since > LONGEST_WAIT) return true;
+    return [...app.querySelectorAll('canvas')].every((canvas) => {
+      const box = canvas.getBoundingClientRect();
+      const seen = box.width > 0 && box.height > 0 && box.bottom > 0 && box.top < doc.documentElement.clientHeight;
+      return !seen || drawn(canvas, probe);
+    });
+  };
+  let frames = 0;
+  const look = (now: number) => {
+    // Then a few frames more: an effect over other shaders shows them later than its own first frame.
+    if (frames > 0 || ready(now)) frames++;
+    if (frames > SETTLE_FRAMES) still.dataset.drawn = '';
+    else requestAnimationFrame(look);
+  };
+  requestAnimationFrame(look);
 }

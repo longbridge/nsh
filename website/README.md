@@ -237,6 +237,10 @@ bun run play                                # the player and the demos
 python3 scripts/effects-media.py [id ...]   # Chrome, ffmpeg, Python's playwright and Pillow
 ```
 
+A still takes at most 40 kB and a loop 400 kB (`MEDIA_BUDGET` in `effects.ts`): the
+script lowers its quality to stay within them, and a test fails for a larger file.
+A detail page also shows the still over its demo until that has drawn (`initStage`).
+
 `src/lib/masonry.ts` places the tiles, at build time and again when a filter changes.
 
 ## Playground

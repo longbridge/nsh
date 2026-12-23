@@ -2,8 +2,8 @@
 // `demos/fx-<id>.tsx`. The order is the wall's and that of "Previous" and
 // "Next". An effect whose demo is not in this checkout is left out of the
 // pages (`builtEffects`), so an older version's build shows only what it has.
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { extname, join } from 'node:path';
 
 export const CATEGORIES = ['Controls', 'Transitions', 'Cards', 'Text'] as const;
 export type Category = (typeof CATEGORIES)[number];
@@ -202,6 +202,20 @@ export function builtEffects(root = ROOT): Effect[] {
 export function effectMedia(id: string, root = ROOT): { poster?: string; loop?: string } {
   const file = (path: string) => (existsSync(join(root, 'public', path)) ? path : undefined);
   return { poster: file(`effects/${id}.webp`), loop: file(`effects/${id}.mp4`) };
+}
+
+/** The most bytes a still and a loop may take; `scripts/effects-media.py` picks its quality to stay within them. */
+export const MEDIA_BUDGET = { '.webp': 40_000, '.mp4': 400_000 };
+
+/** The files below `public/effects/` that are over their budget, each with its size. */
+export function mediaOverBudget(root = ROOT): string[] {
+  const folder = join(root, 'public/effects');
+  if (!existsSync(folder)) return [];
+  return readdirSync(folder).flatMap((file) => {
+    const most = MEDIA_BUDGET[extname(file) as keyof typeof MEDIA_BUDGET];
+    const { size } = statSync(join(folder, file));
+    return most !== undefined && size > most ? [`${file}: ${size} bytes, at most ${most}`] : [];
+  });
 }
 
 /** Up to `count` other effects, those of the same category and with the most techniques in common first. */

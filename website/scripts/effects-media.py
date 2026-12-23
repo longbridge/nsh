@@ -7,6 +7,8 @@ Chrome, uses it as `SCENES` says and writes, to `public/effects/`:
     <id>.mp4    a short silent loop
     <id>.webp   its first frame, the tile's still
 
+Both are encoded as well as `MEDIA_BUDGET` there allows.
+
 Run it after changing a demo, with the player built (`bun run play`):
 
     python3 scripts/effects-media.py [id ...] [--public DIR] [--out DIR]
@@ -120,7 +122,11 @@ CONTROLS = {
 
 
 def effects():
-    code = "import { EFFECTS, TILE_WIDTH } from './src/lib/effects.ts'; console.log(JSON.stringify(EFFECTS.map((e) => ({ ...e, ratio: e.height / TILE_WIDTH }))))"
+    """The effects, and the most bytes each kind of file may take."""
+    code = (
+        "import { EFFECTS, MEDIA_BUDGET, TILE_WIDTH } from './src/lib/effects.ts';"
+        "console.log(JSON.stringify([EFFECTS.map((e) => ({ ...e, ratio: e.height / TILE_WIDTH })), MEDIA_BUDGET]))"
+    )
     return json.loads(subprocess.check_output(["bun", "-e", code], cwd=WEBSITE))
 
 
@@ -134,7 +140,18 @@ def serve(directory):
     return f"http://127.0.0.1:{server.server_port}"
 
 
-def record(browser, origin, effect, out):
+def within(budget, path, qualities, encode):
+    """Writes `path` with the first of `qualities`, best first, that fits."""
+    for quality in qualities:
+        encode(quality)
+        if path.stat().st_size <= budget[path.suffix]:
+            return quality
+    size = path.stat().st_size
+    path.unlink()
+    raise RuntimeError(f"{path.name}: {size} bytes at the lowest quality, at most {budget[path.suffix]}: make its scene shorter or calmer")
+
+
+def record(browser, origin, effect, out, budget):
     visible = POINTS * effect["ratio"]
     height = round(visible + CONTROLS.get(effect["id"], 0))
     page = browser.new_page(viewport={"width": POINTS, "height": height}, device_scale_factor=2)
@@ -174,20 +191,21 @@ def record(browser, origin, effect, out):
             lines += [f"file '{i}.jpg'", f"duration {max(0.001, until - at):.4f}"]
         (folder / "frames.txt").write_text("\n".join(lines))
         video = out / f"{effect['id']}.mp4"
-        subprocess.run(
+        crf = within(budget, video, range(27, 37), lambda crf: subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-i", folder / "frames.txt",
              "-vf", f"fps={FPS},crop=iw:ih*{visible / height:.5f}:0:0,scale={size}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p", "-an",
-             "-c:v", "libx264", "-preset", "veryslow", "-crf", "27",
+             "-c:v", "libx264", "-preset", "veryslow", "-crf", str(crf),
              # Named as sRGB: a loop without it plays lighter than its still.
              "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1",
              "-movflags", "+faststart", video],
             check=True,
-        )
+        ))
         # The still is the loop's own first frame, so starting the loop changes nothing.
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-frames:v", "1", folder / "still.png"], check=True)
         still = out / f"{effect['id']}.webp"
-        Image.open(folder / "still.png").convert("RGB").save(still, quality=82, method=6)
-    print(f"{effect['id']}: {end - start:.1f} s, {len(frames)} frames, loop {video.stat().st_size / 1000:.0f} kB, still {still.stat().st_size / 1000:.0f} kB")
+        first = Image.open(folder / "still.png").convert("RGB")
+        quality = within(budget, still, range(82, 49, -4), lambda quality: first.save(still, quality=quality, method=6))
+    print(f"{effect['id']}: {end - start:.1f} s, {len(frames)} frames, loop {video.stat().st_size / 1000:.0f} kB (crf {crf}), still {still.stat().st_size / 1000:.0f} kB (quality {quality})")
 
 
 def main():
@@ -197,7 +215,7 @@ def main():
     parser.add_argument("--out", type=pathlib.Path)
     args = parser.parse_args()
     out = args.out or args.public / "effects"
-    known = effects()
+    known, budget = effects()
     if unknown := set(args.ids) - {effect["id"] for effect in known}:
         sys.exit(f"unknown effects: {', '.join(sorted(unknown))}")
     chosen = [effect for effect in known if not args.ids or effect["id"] in args.ids]
@@ -210,7 +228,7 @@ def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", args=["--use-angle=metal"] if sys.platform == "darwin" else [])
         for effect in built:
-            record(browser, origin, effect, out)
+            record(browser, origin, effect, out, budget)
         browser.close()
 
 
