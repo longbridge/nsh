@@ -5378,21 +5378,38 @@ class Player {
     }
   }
 
+  /** The axes the native pan of `el` moves along (`input::Candidate::pan`):
+   * those it drives values of, both when it only listens; null without a pan. */
+  panAxes(el) {
+    const bound = el._gestures?.pan;
+    if (bound) return { x: !!(bound & 1), y: !!(bound & 2) };
+    return el._events.has("onPanStart") || el._events.has("onPanEnd") ? { x: true, y: true } : null;
+  }
+
+  /** The `panActivation` of `el` while something follows it, its native pan
+   * or its responder (`input::gate_activation`): a view whose pan is off
+   * leaves the drags to its content and the views around it. */
+  gateOf(el) {
+    const gate = el._props?.panActivation;
+    return gate && (el._events.has("onTouch") || this.panAxes(el)) ? gate : null;
+  }
+
   /** What touches on `el` leave to the browser: nothing on views with
-   * native pans, pinches or rotations; a `panActivation` gate along one
-   * axis leaves scrolling along the other, and one with a way the drags
-   * the other way too, where the browser offers it. Views that take
-   * presses or touches are marked: text in them is not selected by
-   * default. */
+   * native pinches or rotations, or pans along both axes; a pan along one
+   * axis leaves scrolling along the other. A `panActivation` decides
+   * instead of the bound values, as in `input::Candidate::accepts`: one
+   * along one axis leaves the other, and one with a way the drags the
+   * other way too, where the browser offers it. Views that take presses or
+   * touches are marked: text in them is not selected by default. */
   updateTouchAction(el) {
-    const pan = el._gestures?.pan || el._events.has("onPanStart") || el._events.has("onPanEnd");
+    const pan = this.panAxes(el);
     const pinch = el._gestures?.pinch || el._gestures?.rotation;
     const presses = PRESS_EVENTS.some((e) => el._events.has(e));
     el.classList.toggle("nsh-press", !!(presses || pan || pinch || el._events.has("onTouch")));
-    const gate = el._props?.panActivation;
+    const gate = this.gateOf(el);
     const way = gate ? this.panWay(gate) : undefined;
-    const horizontal = gate && (way ? way === "left" || way === "right" : gate[0] != null && gate[1] == null);
-    const vertical = gate && (way ? way === "up" || way === "down" : gate[1] != null && gate[0] == null);
+    const horizontal = gate ? (way ? way === "left" || way === "right" : gate[0] != null && gate[1] == null) : pan && !pan.y;
+    const vertical = gate ? (way ? way === "up" || way === "down" : gate[1] != null && gate[0] == null) : pan && !pan.x;
     el.classList.toggle("nsh-pan", !!(pinch || (pan && !horizontal && !vertical)));
     el.classList.toggle("nsh-pan-x", !pinch && !way && !!horizontal);
     el.classList.toggle("nsh-pan-y", !pinch && !way && !!vertical);
@@ -8642,6 +8659,7 @@ class Player {
 
   // Gestures
 
+  /** `pan`: the axes with a bound value (1: x, 2: y). */
   op_g([, id, pan, pinch, rotation]) {
     const el = this.view(id);
     if (!el) return;
@@ -13058,7 +13076,11 @@ class Player {
     // already scrolls (`cancelable` false) stays the browser's, as a
     // native scroll view that started dragging first takes them over.
     root.addEventListener("touchmove", (e) => {
-      if (this.responderBlocks && e.cancelable) e.preventDefault();
+      // So does a pan that started (its `pointermove` comes first): along one
+      // axis it leaves the other to the browser, which would take over a
+      // drag that turns.
+      const panned = () => [...this.pointers.values()].some((p) => p.mode === "pan" && p.pointerType === "touch" && p.pan?.contains(e.target));
+      if (e.cancelable && (this.responderBlocks || panned())) e.preventDefault();
     }, { passive: false });
     // A link (`Link` with an `href`) is the app's to press: a plain click
     // stays in the app (its `onPress`), a click with a modifier or the
@@ -15043,7 +15065,7 @@ class Player {
     // a dialog over it): away from it, neither of its pans does.
     const [w, h] = layer ? [innerWidth, innerHeight] : [this.root.clientWidth, this.root.clientHeight];
     const admits = (v) => this.startsAt(v._props?.panActivation, x, y, w, h);
-    const pan = chain.find((v) => (v._gestures?.pan || v._events.has("onPanStart") || v._events.has("onPanEnd")) && admits(v)) ?? null;
+    const pans = chain.filter((v) => this.panAxes(v) && admits(v));
     const gate = chain.find((v) => v._props?.panActivation && admits(v)) ?? null;
     // Scroll views strictly inside a panning view keep touch drags they can scroll (`scrollTakes`).
     const innerScrolls = (host) => (e.pointerType === "touch" && host
@@ -15066,8 +15088,10 @@ class Player {
       // What presses report: the modifier keys at the press and its clicks.
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
       clicks: e.pointerType === "touch" ? this.tapCount(press.press, x, y, now) : this.clickCount(x, y, now),
-      pan,
-      panScrolls: innerScrolls(pan),
+      // The nearest pan, then those around it that get the touches it does not take.
+      pan: pans[0] ?? null,
+      panScrolls: innerScrolls(pans[0]),
+      outerPans: e.pointerType === "mouse" ? [] : pans.slice(1).map((el) => ({ el, scrolls: innerScrolls(el) })),
       scroll: !selects && scrollView && e.pointerType !== "mouse" && this.zooms(scrollView) ? scrollView : null,
       // Touch scrolling is the browser's, reported from here (`touchScroll`).
       scrolls: e.pointerType === "touch" ? chain.filter((v) => v._kind === "scroll") : null,
@@ -15296,13 +15320,7 @@ class Player {
     const gated = p.gate && p.gateState !== 2;
     if (gated && p.gateState === 1) e.preventDefault();
     if (!p.mode && Math.hypot(tx, ty) > 6) {
-      // A pan with a `panActivation` starts when that activates; failed, the
-      // drag is the views' around it. An inner scroll view keeps any touch
-      // drag it can scroll.
-      const activation = p.pan?._props?.panActivation;
-      let decision = !p.pan || !activation ? !!p.pan : this.decideActivation(activation, tx, ty);
-      if (decision && this.scrollTakes(p.panScrolls, tx, ty)) decision = false;
-      if (decision === false) p.pan = null;
+      const decision = this.pickPan(p, tx, ty);
       if (decision) {
         p.mode = "pan";
         this.call((w) => w.nsh_pan(p.pan._id, 0, 0, 0, 0, 0, p.startX, p.startY));
@@ -15439,6 +15457,31 @@ class Player {
     return false;
   }
 
+  /** Whether the nearest pan that may take pointer `p`'s drag of (dx, dy)
+   * starts: true starts `p.pan`, undefined waits for its `panActivation`,
+   * false when none is left (`input::pick`). A pan with a `panActivation`
+   * starts when that activates; one along one axis takes only touches (and
+   * pens) that move mostly along it, as the browser scrolls the others. An
+   * inner scroll view keeps any touch drag it can scroll. A touch that a pan
+   * does not take goes to the one around it. */
+  pickPan(p, dx, dy) {
+    while (p.pan) {
+      const activation = p.pan._props?.panActivation;
+      let decision = true;
+      if (activation) decision = this.decideActivation(activation, dx, dy);
+      else if (p.pointerType !== "mouse") {
+        const { x, y } = this.panAxes(p.pan) ?? { x: true, y: true };
+        decision = (x && y) || (Math.abs(dx) > Math.abs(dy) ? x : y);
+      }
+      if (decision && this.scrollTakes(p.panScrolls, dx, dy)) decision = false;
+      if (decision !== false) return decision;
+      const outer = p.outerPans?.shift();
+      p.pan = outer?.el ?? null;
+      p.panScrolls = outer?.scrolls ?? null;
+    }
+    return false;
+  }
+
   /** The gate's node id when its pan activates with this move (else undefined). */
   decideGate(p, dx, dy) {
     if (!p.gate || p.gateState !== 0) return undefined;
@@ -15567,7 +15610,9 @@ class Player {
    */
   blockPans(el) {
     for (const p of this.pointers.values()) {
-      if (!p.pan || !el || p.pan === el || !p.pan.contains(el)) continue;
+      if (!p.pan || !el) continue;
+      p.outerPans = p.outerPans?.filter((o) => o.el === el || !o.el.contains(el));
+      if (p.pan === el || !p.pan.contains(el)) continue;
       if (p.mode === "pan") {
         this.call((w) => w.nsh_pan(p.pan._id, 3, p.x - p.startX, p.y - p.startY, 0, 0, p.startX, p.startY));
         p.mode = "blocked";

@@ -1895,7 +1895,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         MountItem::Gestures { id, values } => {
             out.item("g")
                 .num(*id)
-                .bool(values.pan_x.is_some() || values.pan_y.is_some())
+                // The axes with a value (1: x, 2: y): the browser scrolls along the other.
+                .num(u32::from(values.pan_x.is_some()) | (u32::from(values.pan_y.is_some()) << 1))
                 .bool(values.pinch.is_some())
                 .bool(values.rotation.is_some())
                 .end();
@@ -2573,6 +2574,32 @@ mod tests {
     use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
 
     use super::*;
+
+    #[test]
+    fn gestures_name_the_axes_with_a_value() {
+        use nsh_core::GestureValues;
+
+        for (pan_x, pan_y, axes) in [
+            (None, None, 0),
+            (Some(7), None, 1),
+            (None, Some(8), 2),
+            (Some(7), Some(8), 3),
+        ] {
+            let mut out = Out::new();
+            encode(
+                &mut out,
+                &MountItem::Gestures {
+                    id: 5,
+                    values: GestureValues {
+                        pan_x,
+                        pan_y,
+                        ..GestureValues::default()
+                    },
+                },
+            );
+            assert_eq!(out.finish(), format!("[[\"g\",5,{axes},false,false]]"));
+        }
+    }
 
     #[cfg(feature = "shader")]
     #[test]

@@ -920,8 +920,14 @@ browsers' touches into what phones report:
   embedded: the root's `nsh-embedded` below, and no `nsh-page` (`overscroll-behavior: none`) on `<html>`.
 - **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` when embedded, `nsh-embedded`,
   so that swipes the app does not take scroll the embedding page), scroll views `pan-x pan-y`, views with native
-  pans or pinches `none` (a `panActivation` gate along one axis leaves the other axis to the scroll views around), so
-  the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. Touch
+  pinches, rotations or pans along both axes `none`, so
+  the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. A pan with a
+  value bound along one axis (`panAxes`; the `g` op names the axes) leaves the other to the browser (`pan-y`, `pan-x`),
+  and so does a `panActivation` along one axis, which decides instead of the bound values while the view has a pan or a
+  responder (`gateOf`). `pickPan` then starts such a pan only for a touch or a pen that moves mostly along its axis, and
+  offers what it does not take to the pan around it, as `nsh_core::input::pick` does; a mouse, which never scrolls,
+  drags the nearest pan whichever way it starts. A touch pan that started prevents the root's `touchmove`, so
+  a drag that turns stays the pan's. Touch
   scrolling is the browser's: a `pointercancel` in a scroll view starts its drag, `touchend` ends it, a scroll within
   150 ms after it begins the glide, `scrollend` ends it (`touchScroll`, `scrolled`, `scrollEnded`). A scroll view
   along one axis contains only that axis's overscroll, so a swipe across it chains to the scroll view around it.
