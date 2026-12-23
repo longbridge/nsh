@@ -1,4 +1,4 @@
-import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, keymap, mount, reduceMotion, safeArea, setColorScheme, ShaderEffect, signal, Text, untracked, View } from "nsh";
+import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, keymap, mount, reduceMotion, safeArea, setColorScheme, Shader, ShaderEffect, signal, Text, untracked, View } from "nsh";
 import { Button } from "nsh/base";
 import { Icon } from "./palette";
 
@@ -102,6 +102,10 @@ fn side(h: Hit, at_x: f32, y: f32) -> vec4f {
   c += vec3f(1.0, 0.97, 0.92) * 0.08 * (pow(max(n.x * half_way.x + n.y * half_way.z, 0.0), 26.0) - pow(half_way.z, 26.0));
   return vec4f(c * gutter(h.s), 1.0);
 }
+/// Less than a step of colour of noise, so that slow ramps show no bands.
+fn grained(uv: vec2f) -> f32 {
+  return (fract(52.9829189 * fract(dot(floor(uv * nsh.size * nsh.scale), vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+}
 fn over(under: vec4f, c: vec3f, a: f32) -> vec4f {
   let k = a + under.a * (1.0 - a);
   return vec4f((c * a + under.rgb * under.a * (1.0 - a)) / max(k, 0.0001), k);
@@ -118,7 +122,7 @@ fn shade(uv: vec2f) -> vec4f {
     if (left && uniforms.single > 0.5) { return vec4f(0.0); }
     let s = select(p.x, -p.x, left);
     if (s < 0.0 || s > size.x || p.y < 0.0 || p.y > size.y) { return vec4f(0.0); }
-    return vec4f(printed(s, p.y, left) * gutter(s), 1.0);
+    return vec4f(printed(s, p.y, left) * gutter(s) + grained(uv), 1.0);
   }
 
   // What it takes from the pages below: rays towards a wide lamp up on the left.
@@ -156,9 +160,22 @@ fn shade(uv: vec2f) -> vec4f {
     let slope = max(abs(cos(h.angle)), 0.05);
     var a = clamp(0.5 + min(size.x - h.s, h.s + 1.0) * slope / (2.0 * px), 0.0, 1.0);
     a *= clamp(0.5 + min(y, size.y - y) / (2.0 * px), 0.0, 1.0) * clamp(h.edge / px, 0.0, 1.0);
-    out = over(out, side(h, p.x, y).rgb, a);
+    out = over(out, side(h, p.x, y).rgb + grained(uv), a);
   }
   return out;
+}
+`;
+
+/** The shade beside the spine on a page that lies flat, the same as the leaf's. */
+const SHADE = /* wgsl */ `
+struct Uniforms { left: f32 }
+fn shade(uv: vec2f) -> vec4f {
+  let x = select(uv.x, 1.0 - uv.x, uniforms.left > 0.5);
+  let dark = 0.30 * exp(-x / 0.035) + 0.13 * exp(-x / 0.16);
+  // Noise of less than one step of colour either way: a ramp this slow would show its steps as bands.
+  let dot_at = floor(uv * nsh.size * nsh.scale);
+  let grain = fract(52.9829189 * fract(dot(dot_at, vec2f(0.06711056, 0.00583715))));
+  return vec4f(0.0, 0.0, 0.0, max(dark + (grain - 0.5) * 1.6 / 255.0, 0.0));
 }
 `;
 
@@ -214,11 +231,11 @@ interface Leaf {
 }
 
 /**
- * A book of `count()` openings. `single()` says that an opening is one page, whose leaf is blank on the back and
+ * A book of `count()` openings, open at `first`. `single()` says that an opening is one page, whose leaf is blank on the back and
  * leaves the screen on the left.
  */
-function createBook(count: () => number, single: () => boolean, paper: () => Paper) {
-  const at = signal(0);
+function createBook(count: () => number, single: () => boolean, paper: () => Paper, first = 0) {
+  const at = signal(first);
   const air = signal<Leaf[]>([]);
   const pan = { x: createAnimatedValue(0), y: createAnimatedValue(0) };
   const still = reduceMotion();
@@ -813,10 +830,6 @@ const INK = "#f4f5f7";
 const QUIET = "#a9afba";
 /** The keyboard's focus, light enough for the dark table. */
 const FOCUS = { outlineWidth: 2, outlineStyle: "solid", outlineColor: "#8fc1ff", outlineOffset: 2 } as const;
-/** The shade beside the spine, the same as the shader's. */
-const GUTTER = [0, 0.02, 0.045, 0.08, 0.13, 0.2, 0.3, 0.45, 0.7, 1].map((x) => [x, 0.30 * Math.exp(-x / 0.035) + 0.13 * Math.exp(-x / 0.16)]);
-const gutter = (to: "left" | "right") => `linear-gradient(to ${to}, ${GUTTER.map(([x, dark]) => `rgba(0,0,0,${dark.toFixed(4)}) ${x * 100}%`).join(", ")})`;
-
 interface Stage {
   width: number;
   height: number;
@@ -883,7 +896,8 @@ function Screen(props: { stage: Stage }) {
   const spine = () => ({ x: single() ? Math.round((props.stage.width - size().width) / 2) : size().width + EDGE, y: EDGE });
   const top = () => Math.round(safeArea().top + (props.stage.height - foot() - safeArea().top - size().height) / 2 + 8 - EDGE);
 
-  const book = createBook(count, single, paper);
+  // It lies open at the first pictures; the title page is one turn back.
+  const book = createBook(count, single, paper, 1);
   // The other way of showing pages starts at the same page.
   let was = single();
   effect(() => {
@@ -950,7 +964,7 @@ function Screen(props: { stage: Stage }) {
         {/* The cover's boards, and the pages under those that are open. */}
         <View style={{ position: "absolute", left: single() ? -40 : EDGE - 16, width: single() ? spine().x + size().width + 40 + 13 : size().width * 2 + 32, top: EDGE - 7, height: size().height + 14, borderRadius: 5, backgroundColor: CLOTH, boxShadow: "0 18px 44px rgba(0,0,0,0.55), 0 3px 8px rgba(0,0,0,0.5)" }} />
         <View style={{ position: "absolute", left: spine().x, width: size().width + thick().right, top: EDGE, height: size().height, borderRadius: 1, backgroundColor: "#a49d90", backgroundImage: "repeating-linear-gradient(to right, rgba(0,0,0,0.22) 0px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 2px)" }} />
-        <View style={{ position: "absolute", right: box().width - spine().x, width: size().width + thick().left, top: EDGE, height: size().height, borderRadius: 1, backgroundColor: single() ? PAPER : "#a49d90", backgroundImage: single() ? gutter("left") : "repeating-linear-gradient(to right, rgba(0,0,0,0.22) 0px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 2px)" }} />
+        <View style={{ position: "absolute", right: box().width - spine().x, width: size().width + thick().left, top: EDGE, height: size().height, borderRadius: 1, backgroundColor: single() ? PAPER : "#a49d90", backgroundImage: single() ? undefined : "repeating-linear-gradient(to right, rgba(0,0,0,0.22) 0px, rgba(0,0,0,0) 1px, rgba(0,0,0,0) 2px)" }} />
 
         {PAGES.map((page, i) => {
           const onRight = () => single() || i % 2 === 1;
@@ -966,10 +980,13 @@ function Screen(props: { stage: Stage }) {
               style={{ position: "absolute", left: spine().x - (onRight() ? 0 : size().width), top: EDGE, width: size().width, height: size().height, opacity: shown() ? 1 : 0, transitionProperty: "opacity", transitionDuration: reduceMotion() ? 140 : 0 }}
             >
               <Printed index={i} width={size().width} height={size().height} />
-              <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, backgroundImage: gutter(onRight() ? "right" : "left") }} />
             </View>
           );
         })}
+
+        {[1, 0].map((left) => (
+          <Shader source={SHADE} uniforms={{ left }} style={{ position: "absolute", left: spine().x - left * size().width, top: EDGE, width: size().width, height: size().height, pointerEvents: "none" }} />
+        ))}
 
         <Each of={book.mounted()} key={(it: Leaf) => it.key}>
           {(item) => <LeafView book={book} it={item()} paper={paper()} single={single()} spine={spine()} box={box()} front={rightOf(item().low)} back={single() ? undefined : leftOf(item().high)} />}
