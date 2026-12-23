@@ -253,6 +253,37 @@ final class Images {
          * 0).
          */
         final AtomicLong handle = new AtomicLong();
+        /** The connection it is on, while it has one. */
+        private HttpURLConnection connection;
+        private boolean cancelled;
+
+        /** On its thread, before it connects: false when it was cancelled. */
+        synchronized boolean connecting(HttpURLConnection c) {
+            if (!cancelled) connection = c;
+            return !cancelled;
+        }
+
+        /** On its thread: it is done with its connection. */
+        synchronized void disconnected() {
+            connection = null;
+        }
+
+        synchronized boolean cancelled() {
+            return cancelled;
+        }
+
+        /**
+         * Ends it. An interrupt does not wake a thread waiting for a server, which would keep one of {@link #READS}
+         * from the images that show now for as long as the server takes: closing its connection does.
+         */
+        synchronized void cancel() {
+            cancelled = true;
+            task.cancel(true);
+            HttpURLConnection c = connection;
+            connection = null;
+            // Off the UI thread: it closes a socket.
+            if (c != null) POOL.execute(c::disconnect);
+        }
     }
 
     Images(AssetReader assets) {
@@ -752,7 +783,7 @@ final class Images {
         if (download == null) return;
         download.requests.remove(request);
         if (download.requests.isEmpty() && download.infos.isEmpty()) {
-            download.task.cancel(true);
+            download.cancel();
             downloads.remove(uri);
             // A task cancelled before it started never takes its handle.
             long handle = download.handle.getAndSet(0);
@@ -822,6 +853,7 @@ final class Images {
                 // not granted is never requested.
                 for (int hops = 0; ; hops++) {
                     c = (HttpURLConnection) new URL(url).openConnection();
+                    if (!download.connecting(c)) throw new java.io.InterruptedIOException("cancelled");
                     c.setInstanceFollowRedirects(false);
                     c.setConnectTimeout(30_000);
                     c.setReadTimeout(60_000);
@@ -832,6 +864,7 @@ final class Images {
                     try {
                         code = c.getResponseCode();
                     } catch (java.io.IOException e) {
+                        if (download.cancelled()) throw e;
                         // Offline: a stale copy may serve.
                         byte[] stale = disk != null ? disk.complete(handle, uri, 0, null, null, null) : null;
                         if (stale != null) return stale;
@@ -878,6 +911,7 @@ final class Images {
                 if (disk != null) disk.complete(handle, uri, status, cacheHeaders(c), bytes, hops);
                 return bytes;
             } finally {
+                download.disconnected();
                 if (c != null) c.disconnect();
             }
         }

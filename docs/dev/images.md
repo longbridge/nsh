@@ -2,7 +2,7 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling, same coalescing; downloads and file and asset reads run on threads of their own
+  `BitmapFactory` power-of-two sampling, same coalescing; a cancelled download's connection is closed, as an interrupt does not wake a thread waiting on a socket; downloads and file and asset reads run on threads of their own
   apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
   both of the view's sides, so an image of another shape than the view decodes past the view's longer side. An image whose
   view is laid out larger than it was decoded for (a thumbnail that opens, a Markdown image whose box grows once its size
