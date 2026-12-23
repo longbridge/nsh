@@ -518,7 +518,8 @@ views that report it:
   `focusable={false}` and `focusable={true}` views that take no presses, in tree order, around; only the newest
   dialog's while one is shown over the focus' window, `Screen::focus_scope`, as the platforms keep Tab inside it; on the
   desktops and the web a dialog presented takes the focus off the view under it and gives it back when it goes,
-  `Headless::modals_closed`), telling the
+  `Headless::modals_closed`; there a view a batch hides, `visibility: hidden` or `display: none` on it or around it,
+  gives the focus up, `Headless::leave_hidden_views`), telling the
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
   presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on

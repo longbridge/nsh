@@ -1055,6 +1055,47 @@ fn a_press_outside_takes_the_copy_shortcut_from_the_table() {
     assert_eq!(app.screen().clipboard(), None);
 }
 
+/// A row-selectable table in a pane that F1 hides.
+#[component]
+fn HidingTable() -> impl IntoElement {
+    let hidden = signal(false);
+    on_key("f1", move |_| hidden.set(true));
+    view()
+        .style_when(move || hidden.get(), |s| s.invisible())
+        .child(
+            data_table()
+                .h(px(120.0))
+                .row_selectable(true)
+                .columns(vec![column("symbol")])
+                .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"])),
+        )
+}
+
+#[test]
+fn hiding_the_table_takes_its_keys_from_it() {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            window: viewport,
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<HidingTable>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.press("text:AAPL").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("AAPL"));
+    app.set_clipboard(None);
+    app.press_key("f1").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+}
+
 /// [`Quotes`] whose cells are chosen, the chosen cell and where the focus
 /// is written under it, then a view Tab stops at.
 #[component]
