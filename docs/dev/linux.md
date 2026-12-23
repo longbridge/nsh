@@ -104,7 +104,9 @@ carries bubblewrap's reason, as when WebKitGTK is not installed.
   The final layout is plain data, per glyph run the font's
   description, glyph ids and positions; the main thread loads the same fonts by description from GTK's font map and
   draws `gsk::TextNode`s where the engine put them. Hinted metrics and rounded positions are off on both sides, so
-  what was measured is what is drawn (`text.rs`).
+  what was measured is what is drawn (`text.rs`). A line without a `lineHeight` is its font's ascent,
+  descent and line gap tall, the gap half above and half below, as a browser's `line-height: normal` is. Pango's own
+  lines leave the gap out, so `natural_line_heights` sets the height on each span; a `lineHeight` does not count it.
 - **Animations run on the frame clock**: native animation values (`animation.rs` over `nsh_core::animation`, the
   Android animator's design), JS frame requests, `LayoutAnimation`, style transitions and keyframes (`transition.rs`;
   curves, interpolation and timing in `nsh_core::transition`, shared with Windows, GPUI and macOS), scroll glides and

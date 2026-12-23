@@ -664,6 +664,28 @@ struct NaturalHeights {
     strut_box: Option<(i32, i32)>,
 }
 
+/// A font's vertical metrics (Pango units).
+#[derive(Clone, Copy)]
+struct FontMetrics {
+    ascent: i32,
+    descent: i32,
+    /// The space the font asks for between lines (`hhea`'s or `OS/2`'s line
+    /// gap): Pango's own lines leave it out.
+    gap: i32,
+}
+
+impl FontMetrics {
+    /// The box of a line without a `lineHeight`, above and below its
+    /// baseline: the font's ascent and descent, with its line gap spread
+    /// evenly around them, as a browser lays out `line-height: normal`.
+    fn line_box(self) -> (i32, i32) {
+        // Half as Pango halves a run's leading, so a run in the font itself
+        // needs no rise.
+        let above = self.gap / 2;
+        (self.ascent + above, self.descent + self.gap - above)
+    }
+}
+
 /// The text engine of one engine thread.
 pub(crate) struct PangoTextEngine {
     font_map: pango::FontMap,
@@ -673,9 +695,8 @@ pub(crate) struct PangoTextEngine {
     /// The family of `fontFamily` unset (the desktop's UI font).
     ui_family: Arc<str>,
     fonts: RefCell<FxHashMap<(pango::Font, u32), Arc<FontInfo>>>,
-    /// The ascent and descent (Pango units) of each font description's
-    /// primary face, by its string.
-    line_heights: RefCell<FxHashMap<pango::FontDescription, (i32, i32)>>,
+    /// The metrics of each font description's primary face.
+    line_heights: RefCell<FxHashMap<pango::FontDescription, FontMetrics>>,
     /// Spare layouts made with `ltr` and with `rtl`.
     ltr_pool: Rc<LayoutPool>,
     rtl_pool: Rc<LayoutPool>,
@@ -686,8 +707,8 @@ pub(crate) struct PangoTextEngine {
 type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>);
 
 /// Sets the line height of spans without one to their font's natural
-/// height (`natural`: byte range, ascent and descent of the spans' own
-/// fonts), around the attachments' placeholders, which keep their own.
+/// height (`natural`: byte range and [`FontMetrics::line_box`] of the spans'
+/// own fonts), around the attachments' placeholders, which keep their own.
 ///
 /// Runs in fallback fonts (CJK, emoji) take exactly the primary font's box
 /// too: Pango spreads an absolute line height evenly above and below a run,
@@ -764,13 +785,14 @@ fn natural_line_heights(
                     let baseline = line.y() - own.y();
                     let above = baseline - logical.y();
                     let below = logical.y() + logical.height() - baseline;
-                    if (above, below) != (ascent, descent) {
-                        // Pango moves the box up by half the leading; the
-                        // rise moves it onto the primary font's box,
-                        // moved the same way.
-                        let height = (ascent + descent).max(root_height);
-                        let target = ascent + (height - ascent - descent) / 2;
-                        let rise = target - above - (height - above - below) / 2;
+                    // Pango moves the box up by half the leading; the rise
+                    // moves it onto the primary font's line box, moved the
+                    // same way. A run in the primary font needs none, and
+                    // takes its span's line height below.
+                    let height = (ascent + descent).max(root_height);
+                    let target = ascent + (height - ascent - descent) / 2;
+                    let rise = target - above - (height - above - below) / 2;
+                    if rise != 0 {
                         fallbacks.push((start, end, ascent + descent, rise));
                     }
                 }
@@ -784,7 +806,13 @@ fn natural_line_heights(
         if end > start {
             let mut attr = pango::AttrInt::new_line_height_absolute(height.max(root_height));
             attr.set_start_index(start);
-            attr.set_end_index(end);
+            // On past the text's end, for the empty line after a final
+            // break: it starts there.
+            attr.set_end_index(if end as usize == s.len() {
+                u32::MAX
+            } else {
+                end
+            });
             attrs.insert(attr);
         }
     };
@@ -1005,8 +1033,6 @@ unsafe fn log_attrs(layout: &pango::Layout) -> &[u32] {
 }
 
 impl PangoTextEngine {
-    /// Ascent and descent of the font `desc` names (its primary face,
-    /// not fallbacks), in Pango units; cached.
     /// The metrics of the font around attachment `a` of `text` (its
     /// placeholder's), which its `verticalAlign` places it against.
     fn attachment_font(
@@ -1019,7 +1045,9 @@ impl PangoTextEngine {
             .span_at(a.index)
             .map_or_else(Default::default, |s| s.style);
         let desc = font_description(&style, &self.ui_family);
-        let (ascent, descent) = self.natural_metrics(context, &desc);
+        let FontMetrics {
+            ascent, descent, ..
+        } = self.natural_metrics(context, &desc);
         let size = style.font_size.0;
         let x = context
             .load_font(&desc)
@@ -1031,16 +1059,23 @@ impl PangoTextEngine {
         )
     }
 
+    /// Ascent, descent and line gap of the font `desc` names (its primary
+    /// face, not fallbacks), in Pango units; cached.
     fn natural_metrics(
         &self,
         context: &pango::Context,
         desc: &pango::FontDescription,
-    ) -> (i32, i32) {
+    ) -> FontMetrics {
         if let Some(&m) = self.line_heights.borrow().get(desc) {
             return m;
         }
         let metrics = context.metrics(Some(desc), None);
-        let m = (metrics.ascent(), metrics.descent());
+        let (ascent, descent) = (metrics.ascent(), metrics.descent());
+        let m = FontMetrics {
+            ascent,
+            descent,
+            gap: (metrics.height() - ascent - descent).max(0),
+        };
         self.line_heights.borrow_mut().insert(desc.clone(), m);
         m
     }
@@ -1622,7 +1657,9 @@ impl TextEngine for PangoTextEngine {
         let mut strut_box = None;
         let strut = if root_height > 0 {
             let desc = font_description(&root_strut, &self.ui_family);
-            let (ascent, descent) = self.natural_metrics(context, &desc);
+            let FontMetrics {
+                ascent, descent, ..
+            } = self.natural_metrics(context, &desc);
             let up = ascent + (root_height - ascent - descent) / 2;
             strut_box = Some((up, root_height - up));
             Some((from_pango(up), root_strut.font_size.0))
@@ -1640,8 +1677,8 @@ impl TextEngine for PangoTextEngine {
             placeholders.push((start as u32, end as u32));
         }
         let mut sizes = Vec::with_capacity(text.spans.len());
-        // Spans on their font's natural line height: byte range, ascent,
-        // descent.
+        // Spans on their font's natural line height: byte range, and what
+        // the line takes above and below the baseline.
         let mut natural = Vec::new();
         // Spans on the root's line height (byte ranges).
         let mut fixed = Vec::new();
@@ -1701,8 +1738,8 @@ impl TextEngine for PangoTextEngine {
                     from = from.max(b);
                 }
             } else {
-                let (ascent, descent) = self.natural_metrics(context, &desc);
-                natural.push((start, end, ascent, descent));
+                let (up, down) = self.natural_metrics(context, &desc).line_box();
+                natural.push((start, end, up, down));
             }
             use std::fmt::Write;
             let mut features = String::new();
@@ -1746,7 +1783,9 @@ impl TextEngine for PangoTextEngine {
                 .map_or_else(Default::default, |s| s.style);
             let reserve = |style: &ResolvedTextStyle, height: f32| {
                 let desc = font_description(style, &self.ui_family);
-                let (ascent, descent) = self.natural_metrics(context, &desc);
+                let FontMetrics {
+                    ascent, descent, ..
+                } = self.natural_metrics(context, &desc);
                 let height = to_pango(height);
                 let above = ascent + (height - ascent - descent) / 2;
                 (above, height - above)
@@ -5726,6 +5765,40 @@ mod fallback_tests {
         let (h, b, runs) = line("机器 macbook");
         assert_eq!((h, b), (height, baseline), "mixed");
         assert!(runs.iter().all(|&r| r == baseline), "mixed runs");
+    }
+
+    /// A line without a `lineHeight` holds its font's line gap, half above
+    /// and half below, as a browser's does: lines without text and ones
+    /// in a fallback font too.
+    #[test]
+    fn natural_lines_hold_the_font_line_gap() {
+        let engine = PangoTextEngine::new("Liberation Sans".into());
+        let desc = font_description(&one("a").spans[0].style, &engine.ui_family);
+        let family = engine
+            .ltr
+            .load_font(&desc)
+            .and_then(|f| f.describe().family());
+        if family.as_deref() != Some("Liberation Sans") {
+            return; // Not installed: another font may have no gap.
+        }
+        let m = engine.natural_metrics(&engine.ltr, &desc);
+        assert!(m.gap > 0, "Liberation Sans has a line gap");
+        let line = from_pango(m.ascent + m.descent + m.gap);
+        let height = |s: &str| engine.measure(&engine.prepare(&one(s)), None).height.0;
+        for (s, lines) in [
+            ("Grace", 1),
+            ("a\nb", 2),
+            ("a\n\nb", 3),
+            ("a\n", 2),
+            ("你好", 1),
+        ] {
+            let (got, want) = (height(s), line * lines as f32);
+            assert!((got - want).abs() < 0.01, "{s:?}: {got}, not {want}");
+        }
+        let prepared = engine.prepare(&one("Grace"));
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let baseline = layout.downcast::<LinuxLayout>().unwrap().lines[0].baseline;
+        assert!((baseline - from_pango(m.ascent + m.gap / 2)).abs() < 0.01);
     }
 
     /// Pango aligns a line's runs to the baseline of the run that starts
