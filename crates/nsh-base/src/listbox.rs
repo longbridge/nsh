@@ -1279,6 +1279,8 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
                 // The desktops type into it at once; a touch screen's
                 // keyboard comes when the user asks.
                 .auto_focus(!sheet)
+                // A filter matches what is typed, as in a combobox.
+                .auto_correct(false)
                 .app_class(field.class)
                 .inline_style(move || field.style.get())
                 .on_change(move |text: &str| {

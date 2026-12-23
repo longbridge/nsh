@@ -384,7 +384,11 @@ impl Mounter {
                     if let Some(view) = self.get_mut(id) {
                         view.style = *style;
                         if view.states & nsh_core::tailwind::state::HOVERED == 0 {
-                            view.rest_fill = view.style.background_color;
+                            view.rest_fill = if crate::render::clips_background(view) {
+                                nsh_core::Color::TRANSPARENT
+                            } else {
+                                view.style.background_color
+                            };
                         }
                     }
                 }

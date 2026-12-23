@@ -643,8 +643,9 @@ pub(crate) fn compile_source(source: &str) -> Result<Shader, ShaderError> {
         match COMPILE.with(|c| c.get()) {
             Some(compile) => compile(source),
             None => Err(ShaderError::new(
-                "this web runtime has no shader compiler (it was linked for an app that \
-                 imports no `Shader`)",
+                "this web runtime has no shader compiler: `nsh` links it when the app's code \
+                 names a shader. Import `Shader`, or write the key `transitionShader` out in \
+                 the code that sets it",
             )),
         }
     }
