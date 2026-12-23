@@ -194,3 +194,38 @@ test("backdrops share a painting as their content scrolls, those under a transfo
     [[true, true, false], 2, row(7), row(7), row(6)],
   ]);
 });
+
+test("a picture draws text in the DOM's font, letter spacing and figures", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const run = (text, css) => {
+      const host = add(root, [0, 0, 380, 80], '', '<span class="nsh-run" style="left:10px;top:10px;font:40px Arial;color:#000;' + css + '"></span>');
+      host.firstChild.textContent = text;
+      const c = picture(host, 0);
+      const width = host.firstChild.getBoundingClientRect().width;
+      host.remove();
+      return { ink: ink(c), width };
+    };
+    // Arial's figures are tabular already: a font whose are not stands in where the machine has one.
+    const own = ['-apple-system', 'Segoe UI', 'Roboto', 'Inter'].find((f) => measureDrawnText('40px ' + f, 'normal', '1') !== measureDrawnText('40px ' + f, 'tabular-nums', '1'));
+    const font = own ? 'font-family:' + own + ';' : '';
+    return {
+      figures: Boolean(own),
+      plain: run('H88', font), tabular: run('H88', font + 'font-variant-numeric:tabular-nums'),
+      ones: run('1111', font + 'font-variant-numeric:tabular-nums'),
+      feature: run('1111', font + 'font-feature-settings:"tnum" 1'),
+      tight: run('HHHH', ''), spaced: run('HHHH', 'letter-spacing:10px'),
+      both: run('H1H1H', font + 'letter-spacing:10px;font-variant-numeric:tabular-nums'),
+      bold: run('HHHH', 'font-weight:700;font-variant-numeric:tabular-nums'), heavy: run('HHHH', 'font-weight:700'),
+    };
+  `);
+  const near = (a, b, by, name) => assert.ok(Math.abs(a - b) <= by, `${name}: ${a}, ${b}`);
+  const inked = ({ ink }) => ink[2] - ink[0];
+  // The same height and place as without a numeric variant, which leaves the browser's `font` empty.
+  near(got.tabular.ink[1], got.plain.ink[1], 1, 'top');
+  near(got.tabular.ink[3], got.plain.ink[3], 1, 'bottom');
+  assert.deepEqual(got.bold.ink, got.heavy.ink);
+  // The run fills its box, but for the sides of its first and last glyphs.
+  for (const name of ['tabular', 'ones', 'feature']) near(inked(got[name]), got[name].width, 16, name);
+  near(inked(got.spaced), inked(got.tight) + 30, 1, 'letter spacing');
+  near(inked(got.both), got.both.width - 10, 10, 'both');
+});

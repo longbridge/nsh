@@ -1183,6 +1183,43 @@ function paintTransform(cs, el) {
   };
 }
 
+/** `font-stretch`'s keywords, the only widths a `font` shorthand takes, by percentage. */
+const STRETCHES = { "50%": "ultra-condensed", "62.5%": "extra-condensed", "75%": "condensed", "87.5%": "semi-condensed",
+  "112.5%": "semi-expanded", "125%": "expanded", "150%": "extra-expanded", "200%": "ultra-expanded" };
+
+/** The `font` shorthand of computed style `cs` from its longhands. */
+function longhandFont(cs) {
+  if (!cs.fontSize) return "";
+  return `${cs.fontStyle} ${cs.fontWeight} ${STRETCHES[cs.fontStretch] ?? "normal"} ${cs.fontSize} ${cs.fontFamily}`;
+}
+
+/**
+ * Where the pieces of `text`, a run `w` wide, go: `[piece, x]`. Canvas has
+ * no tabular figures: with `tabular` each digit is centered in a cell, all
+ * of one width, which is what the run's width leaves them beside its other
+ * text. `apart` is the letter spacing of a canvas that applies none (each
+ * character is a piece then).
+ */
+function placePieces(cx, text, w, tabular, apart) {
+  const pieces = apart ? [...text] : text.split(/([0-9])/).filter(Boolean);
+  const digit = (piece) => tabular && piece >= "0" && piece <= "9" && piece.length === 1;
+  const widths = pieces.map((piece) => cx.measureText(piece).width + apart);
+  let rest = w;
+  let digits = 0;
+  pieces.forEach((piece, i) => {
+    if (digit(piece)) digits += 1;
+    else rest -= widths[i];
+  });
+  const cell = rest / digits;
+  let x = 0;
+  return pieces.map((piece, i) => {
+    const wide = digit(piece) && cell > 0;
+    const at = [piece, wide ? x + (cell - widths[i]) / 2 : x];
+    x += wide ? cell : widths[i];
+    return at;
+  });
+}
+
 /** `el`'s border box as laid out, before transforms: `[x, y, w, h]` from where its parent's content starts (`contentOrigin`). */
 function layoutBox(el) {
   // Inside an inline SVG: nothing a picture paints.
@@ -6352,7 +6389,13 @@ class Player {
       borders: border ? null : borders.some(Boolean) ? borders : null,
       outline,
       clips: cs.overflowX !== "visible" || cs.overflowY !== "visible",
-      font: cs.font,
+      // Empty beside a setting the shorthand has no place for (`font-variant-numeric`).
+      font: cs.font || longhandFont(cs),
+      caps: cs.fontVariantCaps && cs.fontVariantCaps !== "normal" ? cs.fontVariantCaps : null,
+      spacing: parseFloat(cs.letterSpacing) || 0,
+      tabular: /tabular-nums/.test(cs.fontVariantNumeric) || /"tnum"(?! 0)/.test(cs.fontFeatureSettings),
+      // A run's font as the engine measured it, by which `metrics` keeps its ascent.
+      measured: el.classList.contains("nsh-run") ? runFont(el.classList[1]) : null,
       color: cs.color,
       objectFit: cs.objectFit,
       transform: paintTransform(cs, el),
@@ -6735,13 +6778,7 @@ class Player {
           cx.restore();
         }
       } else if (child.classList.contains("nsh-run")) {
-        cx.font = cs.font;
-        cx.fillStyle = cs.color;
-        cx.textBaseline = "alphabetic";
-        const text = child.textContent;
-        const m = cx.measureText(text);
-        // Its glyphs sit `_lead` below its top in a line box of its line's height.
-        cx.fillText(text, x, y + (child._lead ?? 0) + (m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent));
+        this.paintRun(cx, child, cs, x, y, w);
       }
       // A view that clips its content (a scroll view among them) clips it here too.
       if (cs.clips) {
@@ -6753,6 +6790,34 @@ class Player {
       if (done) return true;
     }
     return false;
+  }
+
+  /** A text run in its box `w` wide: its glyphs as the DOM draws them, as far as canvas can. */
+  paintRun(cx, run, cs, x, y, w) {
+    cx.font = cs.font;
+    cx.fillStyle = cs.color;
+    cx.textBaseline = "alphabetic";
+    if (cs.caps) cx.fontVariantCaps = cs.caps;
+    if (cs.spacing) cx.letterSpacing = `${cs.spacing}px`;
+    const text = run.textContent;
+    // Its baseline as the DOM lays it out, which canvas rounds otherwise (`fontMetrics`).
+    let ascent = this.metricsCache?.get(cs.measured)?.[0];
+    if (ascent == null) {
+      const m = cx.measureText(text);
+      ascent = m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent;
+    }
+    // Its glyphs sit `_lead` below its top in a line box of its line's height.
+    const baseline = y + (run._lead ?? 0) + ascent;
+    const apart = cs.spacing && !("letterSpacing" in cx);
+    if (!apart && !(cs.tabular && /[0-9]/.test(text))) {
+      cx.fillText(text, x, baseline);
+      return;
+    }
+    let kept = run._pieces;
+    if (kept?.cs !== cs || kept.text !== text || kept.w !== w) {
+      kept = run._pieces = { cs, text, w, at: placePieces(cx, text, w, cs.tabular, apart ? cs.spacing : 0) };
+    }
+    for (const [piece, dx] of kept.at) cx.fillText(piece, x + dx, baseline);
   }
 
   /** Whether an image can be painted without tainting the picture (same origin, `data:` or CORS). */
