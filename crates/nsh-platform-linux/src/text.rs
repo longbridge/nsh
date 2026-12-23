@@ -3538,6 +3538,11 @@ fn select(view: &NshView, range: Option<(u32, u32)>) {
     }
 }
 
+/// Clears the selection of `view`'s own text, and its focus with it.
+pub(crate) fn clear_selection(view: &NshView) {
+    select(view, None);
+}
+
 /// A press of the primary button (`n`: the click count).
 fn pressed(view: &NshView, n: i32, x: f32, y: f32, modifiers: gtk::gdk::ModifierType) {
     // In a selectable view the area selects (`selectable_view.rs`).

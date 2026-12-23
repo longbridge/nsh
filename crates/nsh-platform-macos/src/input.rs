@@ -395,8 +395,9 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// leave the hover and the keyboard focus, their states cleared and
 /// reported, without a leave or blur, as a removed DOM element. A removed
 /// view can outlive its component (a JS cycle through its ref), whose
-/// handlers must not run.
-pub(crate) fn removed(surface: &Surface, view: &NshView) {
+/// handlers must not run. Returns the view that had the focus
+/// ([`end_focus`]).
+pub(crate) fn removed(surface: &Surface, view: &NshView) -> Option<NshView> {
     let input = &surface.input;
     if view.state().style().cursor == Cursor::Grabbing {
         input.cursor_dirty.set(true);
@@ -424,31 +425,36 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     {
         input.link_hovered.borrow_mut().take();
     }
-    let Some(window) = view.key_window() else {
-        return;
-    };
-    let Some(responder) = crate::popup::focus_window(&window).firstResponder() else {
-        return;
-    };
+    end_focus(surface, view)
+}
+
+/// `view` leaves its window: the keyboard focus on it or in it goes to the
+/// root, its state cleared and reported, without a blur. Returns the view of
+/// ours that had it, which hears the blur only if the batch puts it back
+/// (`Mounter::report_moved_blurs`).
+pub(crate) fn end_focus(surface: &Surface, view: &NshView) -> Option<NshView> {
+    let window = view.key_window()?;
+    let responder = crate::popup::focus_window(&window).firstResponder()?;
     if !responder
         .downcast_ref::<NSView>()
         .is_some_and(|r| crate::view::is_descendant(r, view.ns()))
     {
-        return;
+        return None;
     }
     // AppKit gives the focus of a view leaving its window to the window
     // without a resign, but ends a field's editing (its blur): the window
     // takes it now, the focus reported gone first so the resign is silent.
-    match responder
+    let focused = match responder
         .downcast_ref::<ViewObj>()
         .and_then(|obj| NshView::from_ns(obj))
     {
         Some(focused) => {
             crate::text_input::custom_cancel_view(surface, &focused);
             set_state(surface, &focused, FOCUSED, false);
+            Some(focused)
         }
         None => crate::text_input::taken_out(&window),
-    }
+    };
     crate::popup::make_first_responder(&window, None);
     // Then the root, as when the view hides or is blurred (the page's body
     // in a browser): left on the window, the focus reaches no responder of
@@ -459,6 +465,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     if !root.ns().isDescendantOf(view.ns()) {
         crate::popup::make_first_responder(&window, Some(root.ns()));
     }
+    focused
 }
 
 /// The view `id` is deleted: what tracks it by id goes with it. Node ids are
