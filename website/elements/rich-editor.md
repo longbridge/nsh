@@ -482,7 +482,8 @@ Each extension adds Tiptap's commands, which `command(name, args)` runs: `toggle
 `setImage({ src })`, `toggleHighlight({ color })`, `setTextAlign("center")`, `unsetTextAlign`, and the link,
 character count and suggestion commands below. An image's `src` is what `Image` takes (a URL, a file path or
 `file:` URL, a `data:` URI); without `width` and `height` it shows at its natural size, and with one of them at that
-side and its aspect ratio.
+side and its aspect ratio. Where `classes.nodes.image` caps its box (`"max-h-24"`, `"max-w-40"`), the image shrinks to fit,
+keeping its aspect ratio.
 
 The list toggles work on whole lists, as a word processor's list buttons do: `toggleOrderedList` in a bulleted list
 numbers it at every level, nested lists included, and a list's own toggle takes the selected blocks out of every
