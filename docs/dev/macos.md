@@ -363,7 +363,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   `kCAGravityBottomLeft` + `contentsRect` when the text draws (`text::show_raster`), while same-layout updates at the
   same size keep the partial recolor path. Whatever a raster cannot know draws in the commit as before: a layer of
   another size or density, a selection, an animated or transitioning color, and every later redraw. A text out of sight
-  when its batch is applied drops its raster. The surfaces come from a pool by pixel size (up to 64 MB; making one is a
+  when its batch is applied (or resized while `cut`) drops its pending raster and clears its content layer's outdated
+  `contents` (resetting `contentsRect` to the unit rect), so an unscaled `kCAGravityBottomLeft` picture cannot protrude
+  past a resized box into the viewport or keep pinning an old atlas. The surfaces come from a pool by pixel size (up to 64 MB; making one is a
   call into the kernel, and a recycled cell paints at the size it had), painted into again once neither a layer nor the
   window server holds them. Once no batch came for a second, the kept surfaces nothing shows are made volatile, so a
   closed window's texts stop counting as the app's memory and the system may take it back under pressure; a surface is

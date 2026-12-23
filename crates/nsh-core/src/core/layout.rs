@@ -1194,6 +1194,7 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 continue;
             };
+            cx.content_box = content;
             // The width its text was last laid out at. Out of the layout
             // (`display: none`, below) it was laid out at none: shown again,
             // it takes a width, which continues no burst of widths.
@@ -1454,7 +1455,11 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+        // The texts in attachments that took another size above
+        // (`fit_attachments`) were queued meanwhile: they make their final
+        // layouts in the next round, with the blocks around them.
         pending.clear();
+        pending.append(&mut self.pending_text);
         self.pending_text = pending;
         // Also release `prepared` for any text or input node that was measured
         // during this commit without entering `pending_text` (e.g. inputs,

@@ -5,7 +5,7 @@
   `BitmapFactory` sampling, same coalescing; a cancelled download's connection is closed, as an interrupt does not wake a thread waiting on a socket;
   `BitmapFactory` ignores a photo's EXIF orientation, so `Images.decode` turns the bitmap upright and `getSize` measures it so; downloads and file and asset reads run on threads of their own
   apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
-  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. On Android `fill`
+  both of the view's sides (iOS with `fill` too, `image::fills`), so an image of another shape than the view decodes past the view's longer side. On Android `fill`
   does too, and a bitmap goes from its power-of-two sample to the exact size its view needs (`CoverDecode.size`) when that
   saves 256 KiB or more. An image that does not fill its view keeps its sample's size inside a scroll view that zooms in,
   where the pixels past the view's show (`CoverDecode.SAMPLED`). An image whose

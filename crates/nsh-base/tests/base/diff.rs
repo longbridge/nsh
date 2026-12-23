@@ -2408,6 +2408,127 @@ fn a_copy_across_a_soft_wrap_keeps_the_whitespace_it_broke_at() {
     see(&mut app, &format!("Copied {:?}", &line[from..]));
 }
 
+/// A patch of 600 lines, every third one changed, one with a tab and wide
+/// characters, one long and one blank; and the code each side and the unified view
+/// show.
+fn sides_patch() -> (String, [String; 3]) {
+    let mut patch = String::from("--- a/long.txt\n+++ b/long.txt\n@@ -1,600 +1,600 @@\n");
+    let (mut old, mut new, mut both) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 1..=600 {
+        let line = match i {
+            2 => String::new(),
+            5 => "\ttabbed 中文 😀 row 5".to_string(),
+            // Longer than a side is wide: it wraps with `softWrap`.
+            7 => format!("row 7 {}end", "a long line ".repeat(20)),
+            _ => format!("row {i}"),
+        };
+        if i % 3 == 0 {
+            patch.push_str(&format!("-{line} old\n+{line} new\n"));
+            old.push(format!("{line} old"));
+            new.push(format!("{line} new"));
+            both.extend([format!("{line} old"), format!("{line} new")]);
+        } else {
+            patch.push_str(&format!(" {line}\n"));
+            // Tabs show, and copy, as spaces.
+            let line = line.replace('\t', "    ");
+            for lines in [&mut old, &mut new, &mut both] {
+                lines.push(line.clone());
+            }
+        }
+    }
+    (patch, [old, new, both].map(|lines| lines.join("\n")))
+}
+
+/// Presses the mouse on `text` and drags it a little to the right.
+fn mouse(app: &mut Headless, text: &str) {
+    let by = point(px(12.0), Points::ZERO);
+    app.drag(text, by, Default::default()).unwrap();
+}
+
+/// The clipboard after the platform's copy.
+fn copy(app: &mut Headless) -> String {
+    app.press_key("mod+c").unwrap();
+    app.screen().clipboard().unwrap_or_default().to_string()
+}
+
+/// `copied` runs from inside line `from` of `code` to inside line `to`,
+/// with every line between whole.
+fn assert_lines(copied: &str, code: &str, from: &str, to: &str) {
+    let lines: Vec<&str> = copied.split('\n').collect();
+    let all: Vec<&str> = code.split('\n').collect();
+    let at = |line: &str| all.iter().position(|l| *l == line).unwrap();
+    let (first, last) = (at(from), at(to));
+    assert_eq!(lines.len(), last - first + 1, "{copied:.200}");
+    assert_eq!(lines[1..lines.len() - 1], all[first + 1..last]);
+    assert!(from.ends_with(lines[0]), "{:?}", lines[0]);
+    assert!(to.starts_with(lines[lines.len() - 1]), "{:?}", lines.last());
+}
+
+/// Only the rows in view are mounted, but Select All and a copy take every
+/// line of the side they are in (#7353: 126 lines of 15,120).
+#[test]
+fn select_all_copies_the_lines_no_row_shows() {
+    let (patch, [old, new, both]) = sides_patch();
+    for soft_wrap in [false, true] {
+        for (layout, press, code) in [
+            (DiffLayout::Split, "text:row 3 old", &old),
+            (DiffLayout::Split, "text:row 3 new", &new),
+            (DiffLayout::Unified, "text:row 3 old", &both),
+        ] {
+            let mut app = start(HarnessProps {
+                patch: Some(patch.clone()),
+                layout,
+                soft_wrap,
+                ..texts("", "")
+            });
+            see(&mut app, "row 3 new");
+            assert_eq!(count(&app, "row 599"), 0, "few rows are mounted");
+            mouse(&mut app, press);
+            app.press_key("mod+a").unwrap();
+            assert_eq!(copy(&mut app), *code, "{layout:?} {press}");
+            // It stays once the rows it was made on are gone.
+            app.wheel("id:diff", point(Points::ZERO, px(4000.0)))
+                .unwrap();
+            assert_eq!(count(&app, "row 4"), 0, "the first rows went");
+            assert_eq!(copy(&mut app), *code, "{layout:?} {press}, scrolled");
+        }
+    }
+}
+
+/// A selection whose start scrolled out of view keeps it: Shift extends it
+/// over the rows that went, and a copy has them.
+#[test]
+fn a_selection_keeps_an_end_that_scrolled_out_of_view() {
+    let (patch, [old, _, both]) = sides_patch();
+    for (layout, code) in [(DiffLayout::Split, &old), (DiffLayout::Unified, &both)] {
+        let mut app = start(HarnessProps {
+            patch: Some(patch.clone()),
+            layout,
+            ..texts("", "")
+        });
+        see(&mut app, "row 3 old");
+        mouse(&mut app, "text:row 3 old");
+        app.wheel("id:diff", point(Points::ZERO, px(3000.0)))
+            .unwrap();
+        assert_eq!(count(&app, "row 3 old"), 0, "its row went");
+        // One in the middle of the view: the first ones mounted are above.
+        let shown: Vec<String> = (1..=200)
+            .map(|i| format!("row {} old", i * 3))
+            .filter(|t| count(&app, t) > 0)
+            .collect();
+        let to = &shown[shown.len() / 2];
+        app.hold_keys("shift", true).unwrap();
+        mouse(&mut app, &format!("text:{to}"));
+        app.hold_keys("shift", false).unwrap();
+        assert_lines(&copy(&mut app), code, "row 3 old", to);
+        // And back at the top, over what is mounted there again.
+        app.wheel("id:diff", point(Points::ZERO, px(-3000.0)))
+            .unwrap();
+        see(&mut app, "row 3 old");
+        assert_lines(&copy(&mut app), code, "row 3 old", to);
+    }
+}
+
 /// Two 3000-line texts: the new side changes every fifth line in one and
 /// every seventh in the other.
 #[derive(Clone, PartialEq, Props)]

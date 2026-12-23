@@ -241,6 +241,12 @@ pub(crate) struct RareAttrs {
     pub(crate) selectable_view: bool,
     /// The text continues the one before it ([`Element::continues_text`]).
     pub(crate) continues_text: bool,
+    /// Every line the selectable view shows a part of
+    /// (`Element::__selection_document`).
+    pub(crate) selection_document: Option<crate::selection::SelectionDocument>,
+    /// The line of that document the text shows
+    /// (`Element::__document_line`).
+    pub(crate) document_line: Option<u32>,
     /// Its children take its position among its siblings
     /// (`Element::__pass_position`).
     pub(crate) pass_position: bool,
@@ -284,6 +290,8 @@ impl RareAttrs {
             && self.bound.is_empty()
             && !self.selectable_view
             && !self.continues_text
+            && self.selection_document.is_none()
+            && self.document_line.is_none()
             && !self.pass_position
             && !self.context_menu_fallback
             && self.projected_states == 0
@@ -474,6 +482,12 @@ impl Attrs {
             }
             if sr.continues_text != or.continues_text {
                 out.push(Prop::ContinuesText(sr.continues_text));
+            }
+            if sr.selection_document != or.selection_document {
+                out.push(Prop::SelectionDocument(sr.selection_document.clone()));
+            }
+            if sr.document_line != or.document_line {
+                out.push(Prop::DocumentLine(sr.document_line));
             }
             if sr.pass_position != or.pass_position {
                 out.push(Prop::PassPosition(sr.pass_position));
@@ -1209,6 +1223,36 @@ pub trait Element: IntoElement + Sized {
             if continues || a.rare.is_some() {
                 a.rare_mut().continues_text = continues;
             }
+        });
+        self
+    }
+
+    /// Every line a selectable view shows, when it mounts only those in
+    /// view: Select All, a copy and an end that scrolled away then cover
+    /// the lines no text shows. Each mounted text says which it is
+    /// ([`Self::__document_line`]). Read where the view is the outermost
+    /// selectable one. Internal: only the base components (`DiffView`) use
+    /// it; not part of the public API.
+    #[doc(hidden)]
+    fn __selection_document(
+        mut self,
+        document: impl IntoReactive<Option<crate::selection::SelectionDocument>>,
+    ) -> Self {
+        self.node().bind_attr(document, |a, document| {
+            if document.is_some() || a.rare.is_some() {
+                a.rare_mut().selection_document = document;
+            }
+        });
+        self
+    }
+
+    /// The line of its selectable view's document
+    /// ([`Self::__selection_document`]) the text shows, by its id there.
+    /// Internal: not part of the public API.
+    #[doc(hidden)]
+    fn __document_line(mut self, line: u32) -> Self {
+        self.node().bind_attr(line, |a, line| {
+            a.rare_mut().document_line = Some(line);
         });
         self
     }
