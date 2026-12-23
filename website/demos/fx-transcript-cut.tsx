@@ -11,6 +11,7 @@
 import {
   cleanup,
   colorScheme,
+  computed,
   createAnimatedValue,
   Easing,
   type GestureResponderEvent,
@@ -275,6 +276,9 @@ function Editor(props: { turns: Turn[] }) {
     const range = stroke();
     return range !== undefined && i >= Math.min(...range) && i <= Math.max(...range);
   };
+  /** The same for what is on the screen: only the words that come under the stroke or leave it are styled again. */
+  const strokes = all.map((_, i) => computed(() => inStroke(i)));
+  const stroking = computed(() => stroke() !== undefined);
   /** The words take the keyboard's focus from a button that goes or has nothing left to do. */
   let transcript: ViewRef | undefined;
   let keyed = false;
@@ -422,7 +426,7 @@ function Editor(props: { turns: Turn[] }) {
   };
 
   const looseFillers = () => fillers.filter((i) => !cut().has(i));
-  const marked = (i: number) => inStroke(i) || (review()?.has(i) ?? false);
+  const marked = (i: number) => strokes[i]() || (review()?.has(i) ?? false);
   const speaking = () => (playing() ? wordAt(position()) : -1);
   const status = () => {
     const looking = review();
@@ -748,8 +752,8 @@ function Editor(props: { turns: Turn[] }) {
                   const out = () => cut().has(i);
                   /** The line runs on through the gap when the next word goes too. */
                   const struck = (n: number) =>
-                    all[n]?.turn === t && (restoring() && inStroke(n) ? false : cut().has(n) || inStroke(n) || (review()?.has(n) ?? false));
-                  const tinted = (n: number) => marked(i) && marked(n) && all[n]?.turn === t;
+                    all[n]?.turn === t && (restoring() && strokes[n]() ? false : cut().has(n) || strokes[n]() || (review()?.has(n) ?? false));
+                  const tinted = (n: number) => all[n]?.turn === t && marked(i) && marked(n);
                   return (
                     <View
                       onLayout={(e) => {
@@ -771,14 +775,14 @@ function Editor(props: { turns: Turn[] }) {
                         borderBottomRightRadius: tinted(i + 1) ? 0 : 5,
                         backgroundColor: marked(i) ? c().tint : speaking() === i ? c().now : "transparent",
                         borderWidth: 1.5,
-                        borderColor: typing() && !stroke() && cursor() === i ? "#2d6fb0" : "transparent",
+                        borderColor: typing() && !stroking() && cursor() === i ? "#2d6fb0" : "transparent",
                       }}
                     >
                       <Text
                         style={{
                           fontSize: wide() ? 17 : 16,
                           lineHeight: 24,
-                          color: out() && !(restoring() && inStroke(i)) ? c().faint : c().ink,
+                          color: out() && !(restoring() && strokes[i]()) ? c().faint : c().ink,
                         }}
                       >
                         {word.text}
