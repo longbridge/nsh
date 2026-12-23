@@ -1659,6 +1659,7 @@ impl Mounter {
                     return false;
                 }
                 if let Some(s) = self.slot(id) {
+                    crate::native_view::cancel_ime_in(s.native.view());
                     match self.layout_animation.and_then(|a| a.delete) {
                         Some(t) => {
                             disappear(s.native.view(), id, &t, self.shared.clone(), self.mtm);
@@ -1674,7 +1675,10 @@ impl Mounter {
                 // is done and no other view took the focus.
                 let restore = self.views.get(id as usize).and_then(|s| {
                     let view = s.native.view();
-                    if !view.isFirstResponder() {
+                    let was_focused =
+                        view.isFirstResponder() || crate::native_view::has_focused_ime_in(view);
+                    crate::native_view::cancel_ime_in(view);
+                    if !was_focused {
                         return None;
                     }
                     Some((self.root_view_of(view)?, view.window()?))
@@ -2578,7 +2582,11 @@ impl Mounter {
             }
             (Command::Blur, native) if id != nsh_core::ROOT_ID => {
                 if let Some(view) = native.focus_view() {
-                    view.resignFirstResponder();
+                    if let Some(nsh_view) = view.downcast_ref::<NshView>() {
+                        nsh_view.resign_focus();
+                    } else {
+                        view.resignFirstResponder();
+                    }
                 }
             }
             // On the root: whatever is focused, also in the modals this
@@ -4096,11 +4104,11 @@ impl Mounter {
             return;
         }
         // `center` shows the image at its own size and decodes it so,
-        // `cover` decodes it to fill the view, the other modes to fit it
-        // ([`crate::image::ImageLoader::request`]).
+        // `cover` and `fill` decode it to fill the view, the other modes to
+        // fit it ([`crate::image::ImageLoader::request`]).
         let decode_size = |m: ResizeMode| match m {
             ResizeMode::Center => 0,
-            ResizeMode::Cover => 1,
+            m if crate::image::fills(m) => 1,
             _ => 2,
         };
         let same_decode = decode_size(s.decor.resize_mode()) == decode_size(resize_mode);
@@ -4184,9 +4192,10 @@ impl Mounter {
     /// Queues a shown image for a sharper decode when it is now displayed
     /// larger than it was decoded for: its view laid out larger (a Markdown
     /// image whose box grows once its natural size is known, after a first
-    /// decode at the size of its border alone), or an inline image zoomed in
-    /// from its existing encoded bytes. A pinch never refetches a remote
-    /// URI, and nothing replaces a larger image when the view shrinks.
+    /// decode at the size of its border alone), or an image zoomed in whose
+    /// bytes are at hand ([`crate::image::zooms_in`]). A pinch never
+    /// refetches a remote URI, and nothing replaces a larger image when the
+    /// view shrinks.
     fn queue_sharper_image(&mut self, id: NodeId) -> bool {
         let Some(s) = self.slot(id) else { return false };
         if !s.image_shown || !s.image_can_sharpen || s.image_key.is_some() || s.image_pixels == 0 {
@@ -4198,7 +4207,7 @@ impl Mounter {
         let zoom = s
             .image
             .as_ref()
-            .and_then(|source| source.data.as_ref())
+            .filter(|source| crate::image::zooms_in(source))
             .and_then(|_| crate::zoom::image_zoom(view))
             .unwrap_or(1.0);
         let bounds = view.bounds().size;
@@ -4213,17 +4222,27 @@ impl Mounter {
 
     /// A zoom of scroll view `id` ended at `scale` (a pinch, UIKit's zoom
     /// animation or a zoom command's, [`Self::end_zoom`]): the texts and
-    /// canvases in it draw again at that resolution, and its inline images
-    /// decode again at their zoomed size.
+    /// canvases in it draw again at that resolution, and its images decode
+    /// again at their zoomed size.
     pub(crate) fn zoom_ended(&mut self, id: NodeId, scale: CGFloat) {
         if let Some(zoom) = self.slot(id).and_then(Slot::zoom_view) {
-            crate::zoom::sharpen(&zoom, scale, |child| {
-                if child.tag() > 0 {
-                    self.queue_sharper_image(child.tag() as NodeId);
-                }
-            });
-            self.start_image_loads();
+            crate::zoom::sharpen(&zoom, scale);
+            self.sharpen_zoomed_images(&zoom);
         }
+    }
+
+    /// Decodes the images in `zoom` again at their zoomed size. Of those read
+    /// from the device or the app only the ones in sight: a page of photos
+    /// holds the pixels of those looked at, not of all of them. The others
+    /// follow as a pan brings them in ([`Self::scroll_ended`]).
+    fn sharpen_zoomed_images(&mut self, zoom: &UIView) {
+        for (id, seen) in crate::zoom::nodes_in(zoom) {
+            let inline = |s: &Slot| s.image.as_ref().is_some_and(|i| i.data.is_some());
+            if seen || self.slot(id).is_some_and(inline) {
+                self.queue_sharper_image(id);
+            }
+        }
+        self.start_image_loads();
     }
 
     /// Ends the zoom a zoom command set ([`crate::zoom::zoom_to`]), which
@@ -4250,7 +4269,7 @@ impl Mounter {
             };
             let size = view.bounds().size;
             let mode = s.decor.resize_mode();
-            let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
+            let zoom = if s.image.as_ref().is_some_and(crate::image::zooms_in) {
                 crate::zoom::image_zoom(view).unwrap_or(1.0)
             } else {
                 1.0
@@ -4261,9 +4280,9 @@ impl Mounter {
             } else {
                 crate::image::display_pixels(size.width.max(size.height), scale, zoom)
             };
-            // `cover` fills the view: an image of another shape decodes
-            // past its longer side.
-            let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+            // `cover` and `fill` fill the view: an image of another shape
+            // decodes past its longer side.
+            let cover = (crate::image::fills(mode) && max_pixels > 0).then(|| {
                 (
                     crate::image::display_pixels(size.width, scale, zoom),
                     crate::image::display_pixels(size.height, scale, zoom),
@@ -4586,6 +4605,7 @@ impl Mounter {
         let Some(slot) = self.views.get_mut(id as usize) else {
             return;
         };
+        let had_text_input = slot.events.contains(EventKind::TextInput);
         slot.events = events;
         if let Native::Web(web) = &slot.native {
             web.set_events(events);
@@ -4723,6 +4743,9 @@ impl Mounter {
             nsh.set_events(events);
             nsh.set_pressable(events.contains(EventKind::Press), &control);
             nsh.update_focus_tap(&target);
+            if had_text_input != events.contains(EventKind::TextInput) {
+                nsh.sync_ime();
+            }
         }
         self.sync_refresh(id);
     }
@@ -6288,8 +6311,8 @@ impl Mounter {
         };
         let scale = self.display_scale();
         let max_pixels = (size.width.max(size.height) * scale).ceil() as u32;
-        // A covering poster fills the video, as a covering image does.
-        let cover = (mode == ResizeMode::Cover && max_pixels > 0).then(|| {
+        // A poster that fills the video decodes as such an image does.
+        let cover = (crate::image::fills(mode) && max_pixels > 0).then(|| {
             (
                 crate::image::display_pixels(size.width, scale, 1.0),
                 crate::image::display_pixels(size.height, scale, 1.0),
@@ -7400,6 +7423,12 @@ impl Mounter {
     pub(crate) fn scroll_ended(&mut self, id: NodeId) {
         if let Some(node) = self.slot(id).and_then(|s| s.scroll_value) {
             self.animator.settle(node);
+        }
+        // Zoomed in, it may show images it did not when the zoom ended.
+        if let Some(zoom) = self.slot(id).and_then(Slot::zoom_view)
+            && crate::zoom::zoomed_in(&zoom)
+        {
+            self.sharpen_zoomed_images(&zoom);
         }
     }
 

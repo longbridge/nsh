@@ -5,7 +5,7 @@
   `BitmapFactory` sampling, same coalescing; a cancelled download's connection is closed, as an interrupt does not wake a thread waiting on a socket;
   `BitmapFactory` ignores a photo's EXIF orientation, so `Images.decode` turns the bitmap upright and `getSize` measures it so; downloads and file and asset reads run on threads of their own
   apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
-  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. On Android `fill`
+  both of the view's sides (iOS with `fill` too, `image::fills`), so an image of another shape than the view decodes past the view's longer side. On Android `fill`
   does too, and a bitmap goes from its power-of-two sample to the exact size its view needs (`CoverDecode.size`) when that
   saves 256 KiB or more. An image that does not fill its view keeps its sample's size inside a scroll view that zooms in,
   where the pixels past the view's show (`CoverDecode.SAMPLED`). An image whose
@@ -84,7 +84,9 @@
   entry costs its pixels twice (the texture and its GSK upload); a frame that grows past the bucket shown loads the
   next one and swaps it in without load events; dropping the view drops its loads and leases. Windows
   (`nsh-platform-windows` `image.rs`; type-checked, not run): the same, posting back to the UI thread
-  that asked with `UiThread::invoke`; WIC decodes and its scaler (Fant) shrinks to the bucket, the `image` crate for animations and what
+  that asked with `UiThread::invoke`; WIC decodes and its scaler (Fant) shrinks to the bucket (known opaque formats scale
+  directly before 32bppPBGRA conversion so codecs such as JPEG can downscale natively; alpha and indexed formats convert
+  to premultiplied 32bppPBGRA first), the `image` crate for animations and what
   WIC cannot read; a `Frame` keeps its premultiplied BGRA pixels and makes its Direct2D bitmap when first drawn,
   which then adds its bytes to the entry (`add_cost`, once: one made again after a device loss or `gfx::trim` replaces it);
   `gfx::trim` drops cached bitmaps while every window on the thread is hidden and they are recreated lazily on redraw;
@@ -130,8 +132,6 @@
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).
-- **Known follow-ups** (phase 1 of `image-loading-design.md`): Windows scales with WIC after the BGRA conversion, so
-  a JPEG decodes at full size before it shrinks.
 - **Disk cache** (`nsh_core::image::DiskCache`, `image/cache.rs`): the encoded bytes of every `http(s)://` image (views,
   canvases, `getSize` / `prefetch`) are kept on disk on every native backend, so an app reopened shows what it showed
   without a download, and offline. One implementation in the core; each loader keeps its own networking and routes a

@@ -107,12 +107,14 @@ fn input_measures_its_placeholder_and_reports_its_content_box() {
 #[test]
 fn input_font_features_follow_the_native_editor_capability() {
     let features = crate::FontFeatureSettings::parse("'pnum' 1").unwrap();
+    let axes = crate::FontVariationSettings::parse("'wdth' 75").unwrap();
     for native in [false, true] {
         let mut c = input_core();
         c.text_engine.native_input.set(native);
         c.apply(style_op(
             2,
             &[
+                ("fontVariationSettings", StyleValue::Str("'wdth' 75")),
                 ("fontFeatureSettings", StyleValue::Str("'pnum' 1")),
                 ("fontVariant", StyleValue::Str("tabular-nums")),
             ],
@@ -120,12 +122,14 @@ fn input_font_features_follow_the_native_editor_capability() {
         .unwrap();
         let batch = c.commit().unwrap();
         assert!(batch.items.iter().any(|i| matches!(i,
-            MountItem::Input { id: 2, config } if config.style.font_feature_settings == features)));
+            MountItem::Input { id: 2, config } if config.style.font_feature_settings == features
+                && config.style.font_variation_settings == axes)));
         let key = c.key(2).unwrap();
         let layout = c.nodes[key as usize].layout.unwrap();
         let body_features = if native { Default::default() } else { features };
         let cx = c.text_cx(layout);
         assert_eq!(cx.text.spans[0].style.font_feature_settings, features);
+        assert_eq!(cx.text.spans[0].style.font_variation_settings, axes);
         assert_eq!(
             cx.field.as_ref().unwrap().text.spans[0]
                 .style
@@ -137,6 +141,10 @@ fn input_font_features_follow_the_native_editor_capability() {
         c.commit();
         let cx = c.text_cx(layout);
         assert_eq!(cx.text.spans[0].style.font_feature_settings, body_features);
+        assert_eq!(
+            cx.text.spans[0].style.font_variation_settings,
+            if native { Default::default() } else { axes }
+        );
         assert!(
             cx.text.spans[0]
                 .style

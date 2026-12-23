@@ -58,19 +58,20 @@ use windows::{
                 ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             DirectWrite::{
-                DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_FEATURE,
-                DWRITE_FONT_FEATURE_TAG, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
-                DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
-                DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_GRID_FIT_MODE_DEFAULT,
-                DWRITE_HIT_TEST_METRICS, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
-                DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
-                DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
-                DWRITE_READING_DIRECTION, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_RENDERING_MODE_ALIASED,
-                DWRITE_RENDERING_MODE_DEFAULT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-                DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_AXIS_TAG,
+                DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG,
+                DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
+                DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+                DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION,
+                DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_HIT_TEST_METRICS,
+                DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, DWRITE_INLINE_OBJECT_METRICS,
+                DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX,
+                DWRITE_MEASURING_MODE, DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS,
+                DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_READING_DIRECTION,
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_DEFAULT,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH,
+                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -83,7 +84,8 @@ use windows::{
                 IDWritePixelSnapping_Impl, IDWriteRenderingParams, IDWriteRenderingParams1,
                 IDWriteRenderingParams2, IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl,
                 IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1,
-                IDWriteTextRenderer, IDWriteTextRenderer_Impl, IDWriteTypography,
+                IDWriteTextLayout4, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+                IDWriteTypography,
             },
             Gdi::{AddFontMemResourceEx, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
         },
@@ -2498,6 +2500,35 @@ fn create_typography(
     }
 }
 
+/// Sets the variable font axes of `style` on a range of `layout`. The weight
+/// and the italic go with them: axis values take the place of the weight and
+/// style set on the layout.
+fn apply_axes(layout: &IDWriteTextLayout, style: &ResolvedTextStyle, r: DWRITE_TEXT_RANGE) {
+    let axes = style.font_variation_settings.axes();
+    if axes.is_empty() {
+        return;
+    }
+    // Windows 10 1709 and later: any Windows NSH runs on.
+    let Ok(layout) = layout.cast::<IDWriteTextLayout4>() else {
+        return;
+    };
+    let mut values = vec![(*b"wght", f32::from(style.font_weight))];
+    if style.italic {
+        values.extend([(*b"ital", 1.0), (*b"slnt", -20.0)]);
+    }
+    values.retain(|(tag, _)| axes.iter().all(|(set, _)| set != tag));
+    values.extend_from_slice(axes);
+    let values: Vec<_> = values
+        .into_iter()
+        .map(|(tag, value)| DWRITE_FONT_AXIS_VALUE {
+            axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(tag)),
+            value,
+        })
+        .collect();
+    // SAFETY: a COM call on a live object with a range of its text.
+    let _ = unsafe { layout.SetFontAxisValues(&values, r) };
+}
+
 /// Inputs draw their placeholders with DirectWrite, separately from the
 /// native RichEdit body. Keep the legacy placeholder typography unchanged
 /// when only `fontVariant` is set.
@@ -2512,6 +2543,7 @@ pub(crate) fn apply_placeholder_typography(
         // SAFETY: COM calls on live objects with the placeholder's text range.
         let _ = unsafe { layout.SetTypography(&typography, range(0, len)) };
     }
+    apply_axes(layout, style, range(0, len));
 }
 
 impl DWriteTextEngine {
@@ -2974,6 +3006,7 @@ impl DWriteTextEngine {
                 {
                     let _ = layout.SetTypography(&typography, r);
                 }
+                apply_axes(&layout, style, r);
             };
             // A merge walk: spans and pieces in order, whatever their
             // number (an indented text has a piece per paragraph).
@@ -4846,7 +4879,8 @@ impl TextEngine for DWriteTextEngine {
     type Prepared = Prepared;
 
     fn supports_input_font_features(&self) -> bool {
-        // Native RichEdit inputs do not apply explicit OpenType features.
+        // Native RichEdit inputs do not apply explicit OpenType features or
+        // variable font axes.
         false
     }
 
@@ -8362,6 +8396,40 @@ mod tests {
         assert_eq!(digits(0, "'pnum' 1"), proportional);
         assert_eq!(digits(variant, "'pnum' 0"), normal);
         assert_eq!(digits(variant, "normal"), proportional);
+    }
+
+    #[test]
+    fn font_variations_apply() {
+        // Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+        add_font(include_bytes!(
+            "../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf"
+        ))
+        .unwrap();
+        let engine = engine();
+        let width = |axes: &str, weight| {
+            let style = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+                font_weight: weight,
+                font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                ..plain(40.0)
+            };
+            engine
+                .measure(&engine.prepare(&text(&[("HHHHHHHH", style)])), None)
+                .width
+        };
+        let normal = width("normal", 400);
+        // Both ends of the axis: the platform may pick one by the font size.
+        let small = width("'opsz' 14", 400);
+        let display = width("'opsz' 32", 400);
+        assert!((display - small).abs() > px(1.0), "{display} {small}");
+        // The weight stays, and a `wght` axis wins over it, as in CSS.
+        let bold = width("normal", 900);
+        assert!((bold - normal).abs() > px(1.0), "{bold} {normal}");
+        assert!((width("'opsz' 32", 900) - display).abs() > px(1.0));
+        assert!((width("'wght' 900", 400) - bold).abs() < px(0.5));
+        // An axis the font lacks does nothing.
+        assert!((width("'GRAD' 150", 400) - normal).abs() < px(0.5));
+        assert_eq!(width("normal", 400), normal);
     }
 
     #[test]

@@ -27,8 +27,8 @@ use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
     geometry::point,
     selection::{
-        KeptRows, SelectionModel, SelectionTexts, autoscroll_step, marker_of, reading_order,
-        reorder,
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step, marker_of,
+        reading_order, reorder,
     },
 };
 
@@ -62,6 +62,8 @@ struct Texts {
     /// The last text left out (`selectable={false}`) while listing, its
     /// content and frame: maybe the marker of the next.
     chrome: Option<(String, Bounds<Points>)>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 #[cfg(test)]
@@ -81,6 +83,7 @@ impl Texts {
             to_area: Vec::new(),
             markers: Vec::new(),
             chrome: None,
+            document: area.state().props.selection_document.clone(),
         };
         let visible = area.attached() && {
             let s = area.state();
@@ -230,6 +233,14 @@ impl SelectionTexts for Texts {
 
     fn continues(&self, i: usize) -> bool {
         self.views[i].state().props.continues_text
+    }
+
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.views[i].state().props.document_line
     }
 
     fn marker(&self, i: usize) -> Option<&str> {

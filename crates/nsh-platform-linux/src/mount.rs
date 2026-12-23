@@ -194,6 +194,7 @@ impl Mounter {
                 if let Some(view) = self.get(*id) {
                     crate::selectable_view::touched(surface, view);
                     crate::input::removed(surface, view);
+                    crate::keyboard::ime_view_removed(surface, view);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
                         self.detach(surface, view);
@@ -208,6 +209,7 @@ impl Mounter {
                 if let Some(view) = self.views.remove(id) {
                     crate::selectable_view::touched(surface, &view);
                     crate::input::removed(surface, &view);
+                    crate::keyboard::ime_view_removed(surface, &view);
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
                     crate::gpu::deleted(surface, &view);
@@ -322,6 +324,7 @@ impl Mounter {
                     crate::file_drop::events_changed(surface, view);
                     crate::input::events_changed(surface, view);
                     crate::access::events_changed(surface, view);
+                    crate::keyboard::ime_events_changed(surface, view);
                     if was_draw_extra != view.uses_draw_extra() {
                         view.sync_overflow();
                         view.moved();
@@ -443,10 +446,16 @@ impl Mounter {
             MountItem::ViewProps { id, props } => {
                 let Some(view) = self.get(*id) else { return };
                 let was_draw_extra = view.uses_draw_extra();
+                let new_document =
+                    view.state().props.selection_document != props.selection_document;
                 view.set_can_target(!matches!(props.pointer_events, PointerEvents::None));
                 view.state_mut().props = props.clone();
                 crate::input::props_changed(surface, view);
                 crate::selectable_view::props_changed(surface, view);
+                if new_document {
+                    // No text in the area may have changed.
+                    crate::selectable_view::touched(surface, view);
+                }
                 crate::access::props_changed(surface, view);
                 crate::key_focus::changed(view);
                 view.sync_overflow();

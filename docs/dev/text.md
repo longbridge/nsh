@@ -14,6 +14,9 @@
   Chrome and Android would slant them; a family without an italic face leans by CSS's oblique angle, 14°, as browsers
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
+  `fontVariationSettings` (CSS's `font-variation-settings`, interned as `fontFeatureSettings` is; part of every engine's
+  font key. A `wght` in it wins over `fontWeight`: on Apple the axes are set after the weight, Android and DirectWrite get
+  the weight among them, as either takes the place of the font's own coordinates. GPUI's `Font` has no axes),
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
   `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
@@ -153,7 +156,9 @@
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
   The interaction plays no haptic for a custom `UITextInput`, so the view plays the selectable view's medium impact when
   UIKit sets a selection where there was none (the long press, a double tap), prepared as the finger lands.
-  Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android: a text outside a selectable
+  Resigning first responder (another input focusing) ends the selection, and so does a tap around it that no view takes
+  as a press and no control takes (`OutsideTap`, a recognizer on the page while the text is first responder, for
+  selectable views too: UIKit ends none there). Android: a text outside a selectable
   view is a `SelectableView` of one text (`TextBox.own`, made at the first touch; the shared model below). A long press
   selects the word and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is
@@ -228,6 +233,13 @@
   key, and from the unhandled-key listener when none has, as after a touch. The box around the highlight places that
   toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
   each frame, so scrolling and layout report it again.
+- **Lines that are not mounted**: a component that mounts only the lines in view (`DiffView`) gives its selectable view
+  every line (`ViewProps::selection_document`, `nsh_core::selection::document`) and each mounted text the one it shows
+  (`ViewProps::document_line`). `SelectionModel` then keeps the selection in that document, and its own ends are where
+  the selection meets the mounted texts, which is all a backend draws and hit-tests: Select All, a copy and an end that
+  scrolled away cover the rest. A backend hands both props over (`SelectionTexts::document`, `document_line`)
+  and tells the model of a new document (`texts_changed`) even when no mounted text changed: a change far from the rows
+  in view can take a selection's end away.
 - **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
   view's selection is in (`{ key, offset }`). Backends report each end as its text's node and the offset in it
   (`SelectionModel::ends`, `selection::end_fields`) and keep the rows of the ends rendered (`KeptRows`). The engine
@@ -249,8 +261,9 @@
   the edit popover (`selection-menu.item-N` actions), iOS 16 and later to the edit menu
   (`editMenuInteraction:menuForConfiguration:suggestedActions:`; groups between separators are inline sections; iOS
   15's `UIMenuController` shows the system's items alone), Android to the floating `ActionMode` before the
-  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`). The web shows the browser's
-  menu alone: the browser's renderer drops the prop.
+  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`), with their icons
+  (`loadIcons`: AOSP's toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for
+  an item without one). The web shows the browser's menu alone: the browser's renderer drops the prop.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new

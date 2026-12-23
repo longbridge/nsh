@@ -302,6 +302,22 @@ function Pad() {
 }
 ```
 
+### Input methods on custom views
+
+A focusable view that listens with `onTextInput` (`{ text }`; Rust `.on_text_input(..)`) takes text from an input method
+while it holds the keyboard focus. The backend activates its input context, places the candidate window at the view's
+top left where the platform supports positioning, delivers committed text — or characters a key types directly — as
+`onTextInput`, and reports the composition's start, changes and end (including cancellation on blur, view removal, or
+handler removal) as `onCompositionChange`, matching a focused `Input`. While composing, raw keys stay with the input
+method and do not reach `onKeyDown` or app keymap bindings. Without an `onTextInput` listener, a focusable view opens
+no composition, so stray typing stays inert.
+
+```tsx
+<View focusable onTextInput={(e) => jumpTo(e.text)} onKeyDown={(e) => move(e.key)}>
+  <Text>Type a name</Text>
+</View>
+```
+
 The Rust API is also exercised by the Linux-desktop headless driver; Rust UI sets can expose app-specific
 components and events to TSX. Input sources differ: a terminal that reports only strokes (legacy terminals) sends
 no synthetic releases, repeats or codes; a terminal speaking the kitty keyboard protocol reports releases and

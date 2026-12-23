@@ -1009,13 +1009,20 @@ fn text_css(
     if let Some(numeric) = font_variant_numeric(style.font_variant) {
         let _ = write!(css, "font-variant-numeric:{numeric};");
     }
-    // The font shorthand resets font-feature-settings to normal, including
-    // on inherited styles and when an existing run changes class.
+    // The font shorthand resets both settings to normal, including on
+    // inherited styles and when an existing run changes class.
     if style.font_feature_settings != Default::default() {
         let _ = write!(
             css,
             "font-feature-settings:{};",
             style.font_feature_settings.css()
+        );
+    }
+    if style.font_variation_settings != Default::default() {
+        let _ = write!(
+            css,
+            "font-variation-settings:{};",
+            style.font_variation_settings.css()
         );
     }
     // An explicit reset also overrides smoothing inherited from the host page.
@@ -1918,6 +1925,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             };
             out.str(match config.animation {
                 ScreenAnimation::Default => "default",
+                ScreenAnimation::Slide => "slide",
                 // A page fades around its shared elements.
                 ScreenAnimation::Fade | ScreenAnimation::Shared => "fade",
                 ScreenAnimation::None => "none",
@@ -2636,6 +2644,18 @@ mod tests {
         let css = text_css(&style, None, false);
         assert!(!css.contains("small-caps"));
         assert!(css.contains("font-feature-settings:\"smcp\" 0;"));
+    }
+
+    #[test]
+    fn font_variations_follow_the_font() {
+        let mut style = nsh_core::ResolvedTextStyle::default();
+        assert!(!text_css(&style, None, false).contains("font-variation-settings:"));
+        style.font_variation_settings =
+            nsh_core::FontVariationSettings::parse("'wdth' 75, 'GRAD' 150").unwrap();
+        assert!(
+            text_css(&style, None, false)
+                .contains("font-variation-settings:\"GRAD\" 150, \"wdth\" 75;")
+        );
     }
 
     /// An editor's text sink (a field that shows nothing) is no scroller

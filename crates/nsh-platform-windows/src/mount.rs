@@ -488,11 +488,15 @@ impl Mounter {
             }
             MountItem::Events { id, events } => {
                 if let Some(view) = &self.get(*id) {
+                    let was = view.state().events.contains(nsh_core::EventKind::TextInput);
                     view.state_mut().events = *events;
                     crate::input::events_changed(surface, view);
                     crate::file_drop::events_changed(surface, view);
                     crate::access::events_changed(view);
                     crate::native::events_changed(surface, view);
+                    if was != events.contains(nsh_core::EventKind::TextInput) {
+                        crate::text_input::update_ime(surface);
+                    }
                     self.content_changed = true;
                 }
             }
@@ -614,6 +618,7 @@ impl Mounter {
                 let mut old = std::mem::replace(&mut view.state_mut().props, props.clone());
                 if old.selectable_view != props.selectable_view
                     || old.continues_text != props.continues_text
+                    || old.selection_document != props.selection_document
                 {
                     self.mark_selection_dirty(surface);
                 }
