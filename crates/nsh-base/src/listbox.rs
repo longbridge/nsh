@@ -45,9 +45,10 @@
 //!   `focus:` (projected: the keyboard's focus stays on the trigger or the
 //!   search field), the selected ones `selected:` (and selected for screen
 //!   readers; [`Hooks::selected`] says which: the select's one value, the
-//!   combobox's set), a disabled one `disabled:`; a footer part below the
-//!   rows (the combobox's, [`Footer`]). The app's `renderItem` gets what
-//!   an item is ([`SelectEntry`]), never its state, so a row's drawing is
+//!   combobox's set), a disabled one `disabled:`; the app's `header` above
+//!   them and the search field, and a footer part below them (the
+//!   combobox's, [`Footer`]), stay in place while the rows scroll. The
+//!   app's `renderItem` gets what an item is ([`SelectEntry`]), never its state, so a row's drawing is
 //!   made once per item and a move of the highlight or a choice draws
 //!   nothing again (the content follows the row's states with `group-*:`
 //!   classes).
@@ -1153,6 +1154,8 @@ pub(crate) struct Parts {
     pub(crate) item_style: Prop<TextPartStyle>,
     pub(crate) group_class: Prop<Option<SharedString>>,
     pub(crate) group_style: Prop<Style>,
+    /// The app's content above the search field and the rows (`header`).
+    pub(crate) header: Prop<Option<Slot>>,
     /// The search field above the rows, while the list is searchable
     /// (`Select`'s); none when the component's own field searches
     /// (`Combobox`'s input).
@@ -1253,8 +1256,9 @@ pub(crate) fn present(
     )
 }
 
-/// What the popup or sheet holds: the search field, the rows, the `empty`
-/// slot while no item shows, and the footer. `width` is the trigger's.
+/// What the popup or sheet holds: the app's header, the search field, the
+/// rows, the `empty` slot while no item shows, and the footer. `width` is
+/// the trigger's.
 fn content(
     lb: Listbox,
     width: Signal<Option<Points>>,
@@ -1341,9 +1345,10 @@ fn content(
         .child(rows);
     // A popup fits its items, not what else it holds: what `empty` and the
     // footer say often follows the query (`Create "…"`), and the popup would
-    // change its width under the user's typing. They are as wide as the
-    // popup's inside, which a margin as wide takes back from what they ask
-    // of it.
+    // change its width under the user's typing; a header's title longer
+    // than every row would widen it past its trigger's side of the window.
+    // They are as wide as the popup's inside, which a margin as wide takes
+    // back from what they ask of it.
     let fitted = !is_terminal() && !sheet;
     let inside = signal(None::<Points>);
     let given = move || inside.get().or(width.get()).unwrap_or_default();
@@ -1368,6 +1373,12 @@ fn content(
     );
     let sizer = fitted.then(|| sizer(lb, width, inside, parts));
     let mut content = vec![
+        parts.header.place(move |h| match fitted {
+            true => h
+                .w(move || Length::from(given()))
+                .me(move || Length::from(-given())),
+            false => h,
+        }),
         search.into_element(),
         rule.into_element(),
         list.into_element(),
