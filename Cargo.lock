@@ -8292,6 +8292,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-set-shader-fixture"
+version = "0.10.0"
+dependencies = [
+ "nsh-core",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
