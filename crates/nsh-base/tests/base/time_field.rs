@@ -13,7 +13,9 @@ use std::{
 
 use chrono::NaiveTime;
 use nsh_base::{HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, time_field};
-use nsh_core::{MountItem, NodeId, Size, keymap::When, platform::Os, prelude::*};
+use nsh_core::{
+    Command, MountItem, NodeId, PayloadValue, Size, keymap::When, platform::Os, prelude::*,
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
@@ -709,4 +711,64 @@ fn a_key_typed_before_the_correction_arrives_is_read_alone() {
     );
     app.settle();
     assert_eq!(holds(&app).as_deref(), Some("09:00:00 AM"));
+}
+
+/// AppKit / UIKit report the caret an edit leaves (`textViewDidChangeSelection:`)
+/// before the edit's text (`textDidChange:`): a collapsed caret past the known
+/// end must not be dragged back to the previous end, while earlier carets and
+/// non-collapsed selections are still pulled back to the end.
+#[test]
+fn a_caret_reported_before_its_edit_is_not_moved_back() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<Midnight>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("label:Alarm").unwrap();
+    let id = app.screen().id("label:Alarm").unwrap();
+    let end = "12:00:00 AM".encode_utf16().count() as u32;
+
+    let dispatch_selection = |app: &mut Headless, start: u32, sel_end: u32| {
+        app.clear_commands();
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::SelectionChange,
+            EventPayload::Map(vec![
+                ("start", PayloadValue::Number(f64::from(start))),
+                ("end", PayloadValue::Number(f64::from(sel_end))),
+            ]),
+        );
+        app.settle();
+        app.screen()
+            .commands()
+            .iter()
+            .filter(|(target, cmd)| *target == id && matches!(cmd, Command::SetSelection { .. }))
+            .map(|(_, cmd)| cmd.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Collapsed caret ahead of `text_now` (AppKit reporting selection before text):
+    // must NOT be moved back.
+    assert!(
+        dispatch_selection(&mut app, end + 1, end + 1).is_empty(),
+        "collapsed caret ahead of the last known text must not be dragged back"
+    );
+
+    // Caret before the end is still pulled back to `end`.
+    assert_eq!(
+        dispatch_selection(&mut app, 3, 3),
+        vec![Command::SetSelection { start: end, end }]
+    );
+
+    // Non-collapsed selection (even reaching past `end`) is still collapsed to `end`.
+    assert_eq!(
+        dispatch_selection(&mut app, 0, end + 1),
+        vec![Command::SetSelection { start: end, end }]
+    );
+
+    // End-to-end typing on macOS still updates the field cleanly.
+    app.type_text("label:Alarm", "09").unwrap();
+    app.settle();
+    assert_eq!(
+        app.screen().input_field_text("label:Alarm").unwrap(),
+        Some("09:00:00 AM")
+    );
 }
