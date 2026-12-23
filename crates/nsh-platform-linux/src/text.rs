@@ -1661,7 +1661,13 @@ impl TextEngine for PangoTextEngine {
                 attr.set_end_index(end);
                 attrs.insert(attr);
             };
-            let desc = font_description(style, &self.ui_family);
+            let mut desc = font_description(style, &self.ui_family);
+            if style.font_variation_settings == Default::default()
+                && root_strut.font_variation_settings != Default::default()
+            {
+                // Unset, they would be the base font's.
+                desc.set_variations(Some(""));
+            }
             insert(pango::AttrFontDesc::new(&desc).into());
             if style.letter_spacing.0 != 0.0 {
                 insert(pango::AttrInt::new_letter_spacing(to_pango(style.letter_spacing.0)).into());
@@ -4301,6 +4307,16 @@ mod tests {
         assert!((width("'opsz' 32", 900) - display).abs() > Points(1.0));
         assert_eq!(width("'wght' 900", 400), bold);
         assert_eq!(width("normal", 400), normal);
+        // A nested `normal` resets the paragraph's.
+        let style = |axes| ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new("Adwaita Sans")),
+            font_size: Points(40.0),
+            font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+            ..Default::default()
+        };
+        let mut nested = text(&[("HHHHHHHH", style("normal"))]);
+        nested.paragraph_strut = Some(style("'wght' 900"));
+        assert_eq!(engine.measure(&engine.prepare(&nested), None).width, normal);
     }
 
     /// Sweeps `t` from 400pt down to 35pt and back up in sub-point steps,
