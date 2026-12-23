@@ -119,6 +119,11 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
+  AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
+  out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
+  coming to it measures it with and without its limit, and only then are the hint's nodes made. They are released when
+  the pointer leaves. A hint of the app's on the text or around it (a `tooltip`, a link's URL) goes first.
 - Words stay whole where a text's box takes its width from its content (an absolutely positioned label, an item
   not stretched across a column): the core measures it as CSS's fit-content, no narrower than its longest word
   (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between
