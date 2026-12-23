@@ -443,7 +443,10 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         .downcast_ref::<ViewObj>()
         .and_then(|obj| NshView::from_ns(obj))
     {
-        Some(focused) => set_state(surface, &focused, FOCUSED, false),
+        Some(focused) => {
+            crate::text_input::custom_cancel_view(surface, &focused);
+            set_state(surface, &focused, FOCUSED, false);
+        }
         None => crate::text_input::taken_out(&window),
     }
     crate::popup::make_first_responder(&window, None);
@@ -1010,6 +1013,7 @@ pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
         return;
     }
     clear_root_pointer(surface, &view);
+    crate::text_input::custom_window_resigned(surface, &view);
 }
 
 /// AppKit resigns the owner before its overlay panel becomes key. By the
