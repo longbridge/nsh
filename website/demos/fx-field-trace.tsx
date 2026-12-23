@@ -9,7 +9,22 @@
 // What to take: `Requests` takes the letters and the labels of the fields.
 // `find` gives the boxes of some words in a laid-out text, over all their
 // lines.
-import { Canvas, type CanvasRenderingContext2D, cleanup, colorScheme, createAnimatedValue, Easing, mount, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import {
+  Canvas,
+  type CanvasRenderingContext2D,
+  cleanup,
+  colorScheme,
+  createAnimatedValue,
+  Easing,
+  mount,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from "nsh";
 import { Button, Input } from "nsh/base";
 
 type Field = {
@@ -65,7 +80,16 @@ const REQUESTS: Request[] = [
     short: "Sol",
     received: "Sun 1 February",
     text: "hey is the 3rd free? 20 of us, sol",
-    fields: [{ value: "Sol", from: ["sol"] }, { value: "Tue 3 March 2026", from: ["the 3rd"], check: "No month given, this is the next one" }, MISSING, { value: "20", from: ["20 of us"] }, MISSING, MISSING, MISSING, MISSING],
+    fields: [
+      { value: "Sol", from: ["sol"] },
+      { value: "Tue 3 March 2026", from: ["the 3rd"], check: "No month given, this is the next one" },
+      MISSING,
+      { value: "20", from: ["20 of us"] },
+      MISSING,
+      MISSING,
+      MISSING,
+      MISSING,
+    ],
   },
 ];
 
@@ -78,8 +102,38 @@ type Progress = {
   accepted: number[];
 };
 
-const LIGHT = { page: "#f3f2ef", paper: "#ffffff", ink: "#26242a", soft: "#69656f", line: "#e8e6e1", link: "#c9c5bd", mark: "#f0eee8", accent: "#8f3563", tint: "#f4dfe9", row: "#faf5f8", warn: "#7d5100", warnTint: "#f8ecd0", strong: "#2b2730", onStrong: "#ffffff" };
-const DARK: typeof LIGHT = { page: "#161518", paper: "#201f23", ink: "#eceaef", soft: "#a29eaa", line: "#323037", link: "#514e58", mark: "#2e2c33", accent: "#ee9cc3", tint: "#4d2a3c", row: "#29252b", warn: "#efc570", warnTint: "#3b301a", strong: "#eceaef", onStrong: "#201f23" };
+const LIGHT = {
+  page: "#f3f2ef",
+  paper: "#ffffff",
+  ink: "#26242a",
+  soft: "#69656f",
+  line: "#e8e6e1",
+  link: "#c9c5bd",
+  mark: "#f0eee8",
+  accent: "#8f3563",
+  tint: "#f4dfe9",
+  row: "#faf5f8",
+  warn: "#7d5100",
+  warnTint: "#f8ecd0",
+  strong: "#2b2730",
+  onStrong: "#ffffff",
+};
+const DARK: typeof LIGHT = {
+  page: "#161518",
+  paper: "#201f23",
+  ink: "#eceaef",
+  soft: "#a29eaa",
+  line: "#323037",
+  link: "#514e58",
+  mark: "#2e2c33",
+  accent: "#ee9cc3",
+  tint: "#4d2a3c",
+  row: "#29252b",
+  warn: "#efc570",
+  warnTint: "#3b301a",
+  strong: "#eceaef",
+  onStrong: "#201f23",
+};
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#8f3563] dark:focus-visible:outline-[#ee9cc3]";
 
 const SIZE = 15;
@@ -123,9 +177,12 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
   const pad = () => (wide() ? 28 : 24);
 
   const current = signal(requests[0]);
-  const progress = signal<Record<string, Progress>>(Object.fromEntries(requests.map((r) => [r.id, { state: "new", shown: 0, typed: {}, accepted: [] }])));
+  const progress = signal<Record<string, Progress>>(
+    Object.fromEntries(requests.map((r) => [r.id, { state: "new", shown: 0, typed: {}, accepted: [] }])),
+  );
   const mine = () => progress()[current().id];
-  const update = (id: string, change: Partial<Progress>) => progress.set({ ...untracked(progress), [id]: { ...untracked(progress)[id], ...change } });
+  const update = (id: string, change: Partial<Progress>) =>
+    progress.set({ ...untracked(progress), [id]: { ...untracked(progress)[id], ...change } });
 
   const lines = signal<Line[]>([]);
   /** Where the words of every field are, in the board's points, and the lines they were found in. */
@@ -174,7 +231,18 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
     untracked(() => found.set(next));
   };
   const marks = () =>
-    labels.flatMap((_, i) => (i < mine().shown ? boxes(i).map((parts, n) => ({ i, parts, words: field(i).from[n], twin: current().fields.slice(0, i).some((other) => other.from.includes(field(i).from[n])) })) : []));
+    labels.flatMap((_, i) =>
+      i < mine().shown
+        ? boxes(i).map((parts, n) => ({
+            i,
+            parts,
+            words: field(i).from[n],
+            twin: current()
+              .fields.slice(0, i)
+              .some((other) => other.from.includes(field(i).from[n])),
+          }))
+        : [],
+    );
 
   const boardHeight = () => (wide() ? Math.max(letterHeight(), HEAD + ROW * 8 + FOOT) : letterHeight() + 12 + HEAD + ROW * 8 + FOOT);
   const sheetLeft = () => (wide() ? letterWidth() + 88 : 0);
@@ -240,7 +308,9 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
     if (at !== undefined && field(at).from.length === 0) return "The letter does not say";
     const count = left().length;
     const empty = labels.filter((_, i) => !value(i)).length;
-    return [count ? `${count} to check` : "", empty ? `${empty} not in the letter` : ""].filter(Boolean).join(", ") || "Everything is filled in";
+    return (
+      [count ? `${count} to check` : "", empty ? `${empty} not in the letter` : ""].filter(Boolean).join(", ") || "Everything is filled in"
+    );
   };
 
   /** The way from a box of words to its field. */
@@ -268,14 +338,36 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
   };
 
   return (
-    <Scroll style={{ flex: 1, backgroundColor: c().page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 20, paddingBottom: 20 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: c().page }}
+      contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 20, paddingBottom: 20 }}
+    >
       <View style={{ width: wide() ? sheetLeft() + sheetWidth() : letterWidth() }}>
         <View role="group" accessibilityLabel="Requests" style={{ flexDirection: "row", gap: 4, marginBottom: 12 }}>
           {requests.map((request) => {
             const on = () => current().id === request.id;
             return (
-              <Button aria-pressed={on()} accessibilityLabel={request.sender} onPress={() => show(request)} class={FOCUS} hoverStyle={{ backgroundColor: on() ? c().paper : c().line }} activeStyle={{ scale: 0.97 }} style={{ height: 36, flexDirection: "row", alignItems: "center", gap: 7, paddingLeft: 13, paddingRight: 13, borderRadius: 10, backgroundColor: on() ? c().paper : "transparent" }}>
-                <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: on() ? 600 : 500, color: on() ? c().ink : c().soft }}>{request.short}</Text>
+              <Button
+                aria-pressed={on()}
+                accessibilityLabel={request.sender}
+                onPress={() => show(request)}
+                class={FOCUS}
+                hoverStyle={{ backgroundColor: on() ? c().paper : c().line }}
+                activeStyle={{ scale: 0.97 }}
+                style={{
+                  height: 36,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 7,
+                  paddingLeft: 13,
+                  paddingRight: 13,
+                  borderRadius: 10,
+                  backgroundColor: on() ? c().paper : "transparent",
+                }}
+              >
+                <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: on() ? 600 : 500, color: on() ? c().ink : c().soft }}>
+                  {request.short}
+                </Text>
                 <If when={progress()[request.id].state === "booked"}>
                   <Text accessibilityLabel="Booked" style={{ fontSize: 12.5, lineHeight: 17, color: c().accent }}>Booked</Text>
                 </If>
@@ -286,7 +378,18 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
 
         <View style={{ height: boardHeight() }}>
           {/* The letter. */}
-          <View onLayout={(e) => letterHeight.set(Math.ceil(e.bounds.size.height))} style={{ position: "absolute", left: 0, top: 0, width: letterWidth(), minHeight: wide() ? HEAD + ROW * 8 + FOOT : 0, borderRadius: 14, backgroundColor: c().paper }}>
+          <View
+            onLayout={(e) => letterHeight.set(Math.ceil(e.bounds.size.height))}
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: letterWidth(),
+              minHeight: wide() ? HEAD + ROW * 8 + FOOT : 0,
+              borderRadius: 14,
+              backgroundColor: c().paper,
+            }}
+          >
             <View style={{ height: HEAD, paddingLeft: pad(), paddingRight: pad(), paddingTop: 14 }}>
               <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: c().ink, numberOfLines: 1 }}>{current().sender}</Text>
               <Text style={{ fontSize: 12.5, lineHeight: 17, color: c().soft }}>{current().received}</Text>
@@ -296,12 +399,41 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
                 <Each of={marks()}>
                   {(mark) => (
                     <Each of={mark().parts}>
-                      {(box) => <View style={{ position: "absolute", left: box().x - 3, top: box().y + 2, width: box().width + 6, height: box().height - 4, borderRadius: 5, backgroundColor: active() === mark().i ? c().tint : mark().twin ? "transparent" : c().mark, transitionProperty: "backgroundColor", transitionDuration: 120 }} />}
+                      {(box) => (
+                        <View
+                          style={{
+                            position: "absolute",
+                            left: box().x - 3,
+                            top: box().y + 2,
+                            width: box().width + 6,
+                            height: box().height - 4,
+                            borderRadius: 5,
+                            backgroundColor: active() === mark().i ? c().tint : mark().twin ? "transparent" : c().mark,
+                            transitionProperty: "backgroundColor",
+                            transitionDuration: 120,
+                          }}
+                        />
+                      )}
                     </Each>
                   )}
                 </Each>
               </View>
-              <Text onTextLayout={(e) => lines.set(e.lines.map((l) => ({ text: l.text, x: l.bounds.origin.x, y: l.bounds.origin.y, width: l.bounds.size.width, height: l.bounds.size.height })))} style={{ fontSize: SIZE, lineHeight: LEADING, color: c().ink, userSelect: "text" }}>{current().text}</Text>
+              <Text
+                onTextLayout={(e) =>
+                  lines.set(
+                    e.lines.map((l) => ({
+                      text: l.text,
+                      x: l.bounds.origin.x,
+                      y: l.bounds.origin.y,
+                      width: l.bounds.size.width,
+                      height: l.bounds.size.height,
+                    })),
+                  )
+                }
+                style={{ fontSize: SIZE, lineHeight: LEADING, color: c().ink, userSelect: "text" }}
+              >
+                {current().text}
+              </Text>
             </View>
             {/* The words answer to the pointer and the keyboard. */}
             <Each of={marks()}>
@@ -315,10 +447,24 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
                     onFocusOut={() => point(undefined)}
                     onPress={() => inputs[mark().i]?.focus()}
                     class={FOCUS}
-                    style={{ position: "absolute", left: (mark().parts[0]?.x ?? 0) - 3, top: (mark().parts[0]?.y ?? 0) + 2, width: (mark().parts[0]?.width ?? 0) + 6, height: LEADING - 4, borderRadius: 5, cursor: "pointer" }}
+                    style={{
+                      position: "absolute",
+                      left: (mark().parts[0]?.x ?? 0) - 3,
+                      top: (mark().parts[0]?.y ?? 0) + 2,
+                      width: (mark().parts[0]?.width ?? 0) + 6,
+                      height: LEADING - 4,
+                      borderRadius: 5,
+                      cursor: "pointer",
+                    }}
                   />
                   <Each of={mark().parts.slice(1)}>
-                    {(box) => <View onMouseEnter={() => point(mark().i, true)} onMouseLeave={() => point(undefined)} style={{ position: "absolute", left: box().x - 3, top: box().y + 2, width: box().width + 6, height: LEADING - 4 }} />}
+                    {(box) => (
+                      <View
+                        onMouseEnter={() => point(mark().i, true)}
+                        onMouseLeave={() => point(undefined)}
+                        style={{ position: "absolute", left: box().x - 3, top: box().y + 2, width: box().width + 6, height: LEADING - 4 }}
+                      />
+                    )}
                   </Each>
                 </If>
               )}
@@ -326,17 +472,40 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
           </View>
 
           {/* The sheet. */}
-          <View style={{ position: "absolute", left: sheetLeft(), top: sheetTop(), width: sheetWidth(), height: HEAD + ROW * 8 + FOOT, borderRadius: 14, backgroundColor: c().paper }}>
+          <View
+            style={{
+              position: "absolute",
+              left: sheetLeft(),
+              top: sheetTop(),
+              width: sheetWidth(),
+              height: HEAD + ROW * 8 + FOOT,
+              borderRadius: 14,
+              backgroundColor: c().paper,
+            }}
+          >
             <View style={{ height: HEAD, paddingLeft: pad(), paddingRight: 16, paddingTop: 14 }}>
-              <Text role="header" style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: c().ink }}>Booking sheet</Text>
-              <Text accessibilityLiveRegion="polite" style={{ fontSize: 12.5, lineHeight: 17, color: c().soft, numberOfLines: 1 }}>{summary()}</Text>
+              <Text role="header" style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: c().ink }}>
+                Booking sheet
+              </Text>
+              <Text accessibilityLiveRegion="polite" style={{ fontSize: 12.5, lineHeight: 17, color: c().soft, numberOfLines: 1 }}>
+                {summary()}
+              </Text>
             </View>
             {labels.map((label, i) => (
               <View
                 testID={`row-${i}`}
                 onMouseEnter={() => point(i)}
                 onMouseLeave={() => point(undefined)}
-                style={{ height: ROW, flexDirection: "row", alignItems: "center", paddingLeft: pad(), paddingRight: 12, borderTopWidth: 1, borderTopColor: c().line, backgroundColor: active() === i ? c().row : "transparent" }}
+                style={{
+                  height: ROW,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  paddingLeft: pad(),
+                  paddingRight: 12,
+                  borderTopWidth: 1,
+                  borderTopColor: c().line,
+                  backgroundColor: active() === i ? c().row : "transparent",
+                }}
               >
                 <Text style={{ width: 66, fontSize: 13, lineHeight: 18, color: active() === i ? c().accent : c().soft }}>{label}</Text>
                 <Input
@@ -359,7 +528,16 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
                   onBlur={() => {
                     if (focused() === i) focused.set(undefined);
                   }}
-                  style={{ flex: 1, minWidth: 0, height: ROW - 1, fontSize: 15, color: c().ink, placeholderColor: c().soft, caretColor: c().accent, backgroundColor: "transparent" }}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    height: ROW - 1,
+                    fontSize: 15,
+                    color: c().ink,
+                    placeholderColor: c().soft,
+                    caretColor: c().accent,
+                    backgroundColor: "transparent",
+                  }}
                 />
                 <If when={open(i) || (edited(i) && !booked() && field(i).value !== "")}>
                   <Button
@@ -374,14 +552,34 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
                     }}
                     class={FOCUS}
                     activeStyle={{ scale: 0.97 }}
-                    style={{ height: 28, marginLeft: 8, justifyContent: "center", paddingLeft: 10, paddingRight: 10, borderRadius: 8, backgroundColor: open(i) ? c().warnTint : c().mark }}
+                    style={{
+                      height: 28,
+                      marginLeft: 8,
+                      justifyContent: "center",
+                      paddingLeft: 10,
+                      paddingRight: 10,
+                      borderRadius: 8,
+                      backgroundColor: open(i) ? c().warnTint : c().mark,
+                    }}
                   >
-                    <Text style={{ fontSize: 12.5, lineHeight: 17, fontWeight: 600, color: open(i) ? c().warn : c().ink }}>{open(i) ? "Accept" : "Restore"}</Text>
+                    <Text style={{ fontSize: 12.5, lineHeight: 17, fontWeight: 600, color: open(i) ? c().warn : c().ink }}>
+                      {open(i) ? "Accept" : "Restore"}
+                    </Text>
                   </Button>
                 </If>
               </View>
             ))}
-            <View style={{ height: FOOT, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", paddingRight: 12, borderTopWidth: 1, borderTopColor: c().line }}>
+            <View
+              style={{
+                height: FOOT,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                paddingRight: 12,
+                borderTopWidth: 1,
+                borderTopColor: c().line,
+              }}
+            >
               <Button
                 disabled={mine().state === "reading" || mine().state === "new"}
                 onPress={() => {
@@ -393,9 +591,27 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
                 }}
                 class={FOCUS}
                 activeStyle={{ scale: 0.97 }}
-                style={{ height: 40, justifyContent: "center", paddingLeft: 18, paddingRight: 18, borderRadius: 11, backgroundColor: booked() || left().length ? c().mark : c().strong, opacity: mine().state === "reading" ? 0.5 : 1 }}
+                style={{
+                  height: 40,
+                  justifyContent: "center",
+                  paddingLeft: 18,
+                  paddingRight: 18,
+                  borderRadius: 11,
+                  backgroundColor: booked() || left().length ? c().mark : c().strong,
+                  opacity: mine().state === "reading" ? 0.5 : 1,
+                }}
               >
-                <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: booked() || left().length ? c().ink : c().onStrong }}>{mine().state === "failed" ? "Try again" : booked() ? "Undo" : left().length ? left().length === 1 ? "Check 1 value" : `Check ${left().length} values` : "Confirm booking"}</Text>
+                <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: booked() || left().length ? c().ink : c().onStrong }}>
+                  {mine().state === "failed"
+                    ? "Try again"
+                    : booked()
+                      ? "Undo"
+                      : left().length
+                        ? left().length === 1
+                          ? "Check 1 value"
+                          : `Check ${left().length} values`
+                        : "Confirm booking"}
+                </Text>
               </Button>
             </View>
           </View>
@@ -403,7 +619,14 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
           <Canvas style={{ position: "absolute", width: 1, height: 1, pointerEvents: "none" }} draw={locate} />
           {/* The lines: all of them quietly in the gap, the active one from word to value. */}
           <Canvas
-            style={{ position: "absolute", left: 0, top: 0, width: sheetLeft() + sheetWidth(), height: boardHeight(), pointerEvents: "none" }}
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: sheetLeft() + sheetWidth(),
+              height: boardHeight(),
+              pointerEvents: "none",
+            }}
             draw={(cx) => {
               if (!wide()) return;
               cx.lineWidth = 1;
@@ -415,7 +638,14 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
             }}
           />
           <Canvas
-            style={{ position: "absolute", left: 0, top: 0, width: sheetLeft() + sheetWidth(), height: boardHeight(), pointerEvents: "none" }}
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: sheetLeft() + sheetWidth(),
+              height: boardHeight(),
+              pointerEvents: "none",
+            }}
             draw={(cx) => {
               const i = active();
               if (i === undefined) return;
@@ -425,8 +655,20 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
               const across = wide() ? sheetLeft() : boardHeight();
               const covered = run.interpolate({ inputRange: [0, 1], outputRange: [across, 0] });
               cx.beginPath();
-              if (wide()) cx.rect(fromWords() ? run.interpolate({ inputRange: [0, 1], outputRange: [-across, 0] }) : covered, 0, across, boardHeight());
-              else cx.rect(0, fromWords() ? run.interpolate({ inputRange: [0, 1], outputRange: [-across, 0] }) : covered, letterWidth(), across);
+              if (wide())
+                cx.rect(
+                  fromWords() ? run.interpolate({ inputRange: [0, 1], outputRange: [-across, 0] }) : covered,
+                  0,
+                  across,
+                  boardHeight(),
+                );
+              else
+                cx.rect(
+                  0,
+                  fromWords() ? run.interpolate({ inputRange: [0, 1], outputRange: [-across, 0] }) : covered,
+                  letterWidth(),
+                  across,
+                );
               cx.clip();
               cx.lineWidth = 1.5;
               cx.strokeStyle = c().accent;

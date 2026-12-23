@@ -12,7 +12,27 @@
 // `between`) and `settle`, which lets go of it; then the view that pans `y`, with
 // its two layers and the cover. The list behind it can be any page.
 
-import { type AnimatedNode, Canvas, cleanup, createAnimatedValue, Easing, effect, type JSX, mount, Path2D, platform, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewStyle, windowSize } from "nsh";
+import {
+  type AnimatedNode,
+  Canvas,
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  type JSX,
+  mount,
+  Path2D,
+  platform,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  Shader,
+  signal,
+  Text,
+  View,
+  type ViewStyle,
+  windowSize,
+} from "nsh";
 import { Button, Slider } from "nsh/base";
 
 const PAGE = "#0e1016";
@@ -204,7 +224,15 @@ function Glyph(props: { label: string; size: number; onPress: () => void; childr
     <Button
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      style={{ width: props.size, height: props.size, borderRadius: props.size / 2, alignItems: "center", justifyContent: "center", transitionProperty: "transform, colors", transitionDuration: 140 }}
+      style={{
+        width: props.size,
+        height: props.size,
+        borderRadius: props.size / 2,
+        alignItems: "center",
+        justifyContent: "center",
+        transitionProperty: "transform, colors",
+        transitionDuration: 140,
+      }}
       hoverStyle={{ backgroundColor: "rgba(255,255,255,0.07)" }}
       activeStyle={{ scale: 0.94, backgroundColor: "rgba(255,255,255,0.12)" }}
       focusVisibleStyle={FOCUS}
@@ -219,7 +247,18 @@ function Playing(props: { playing: boolean }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 2.5, height: 16 }}>
       <Each of={[9, 15, 11]}>
-        {(height) => <View style={{ width: 3, height: props.playing ? height() : 4, borderRadius: 1.5, backgroundColor: TEXT, transitionProperty: "height", transitionDuration: 180 }} />}
+        {(height) => (
+          <View
+            style={{
+              width: 3,
+              height: props.playing ? height() : 4,
+              borderRadius: 1.5,
+              backgroundColor: TEXT,
+              transitionProperty: "height",
+              transitionDuration: 180,
+            }}
+          />
+        )}
       </Each>
     </View>
   );
@@ -252,14 +291,20 @@ function Player(props: { playback: Playback; width: number; height: number }) {
   const y = createAnimatedValue(open() ? 0 : DOWN);
   const top = y.interpolate({ inputRange: [-240, 0, DOWN, DOWN + 160], outputRange: [-14, 0, DOWN, DOWN + 5] });
   const o = y.interpolate({ inputRange: [0, DOWN], outputRange: [1, 0] });
-  const between = (from: number, to: number, a: number, b: number): AnimatedNode => o.interpolate({ inputRange: [from, to], outputRange: [a, b] });
+  const between = (from: number, to: number, a: number, b: number): AnimatedNode =>
+    o.interpolate({ inputRange: [from, to], outputRange: [a, b] });
   // The title and artist go round the cover's corner as it grows: down its
   // right side first, then in under it. `v` is how far open the player is.
   const curve = (at: (v: number) => number) => {
     const stops = Array.from({ length: 41 }, (_, i) => i / 40);
     return o.interpolate({ inputRange: stops, outputRange: stops.map(at) });
   };
-  const words = (v: number) => lerp((BAR - TITLE.line * TITLE.mini - ARTIST.line * ARTIST.mini) / 2, lerp((BAR + THUMB) / 2, TOP + BIG, v) + 10 + 12 * v, smoothstep(0, 0.16, v));
+  const words = (v: number) =>
+    lerp(
+      (BAR - TITLE.line * TITLE.mini - ARTIST.line * ARTIST.mini) / 2,
+      lerp((BAR + THUMB) / 2, TOP + BIG, v) + 10 + 12 * v,
+      smoothstep(0, 0.16, v),
+    );
   const beside = curve((v) => lerp(lerp(MARGIN + 9 + THUMB, (W + BIG) / 2, v) + 12, SIDE, smoothstep(0.12, 0.34, v)));
   const titleTop = curve(words);
   const artistTop = curve((v) => words(v) + TITLE.line * lerp(TITLE.mini, 1, v) + 3 * v);
@@ -325,7 +370,11 @@ function Player(props: { playback: Playback; width: number; height: number }) {
                 activeStyle={{ backgroundColor: "rgba(255,255,255,0.08)" }}
                 focusVisibleStyle={FOCUS}
               >
-                <Shader source={COVER} uniforms={{ was: index(), now: index(), turn: 1, way: 1, radius: 9 }} style={{ width: 54, height: 54 }} />
+                <Shader
+                  source={COVER}
+                  uniforms={{ was: index(), now: index(), turn: 1, way: 1, radius: 9 }}
+                  style={{ width: 54, height: 54 }}
+                />
                 <View style={{ flex: 1, gap: 2 }}>
                   <Text style={{ fontSize: 16, fontWeight: "600", color: TEXT, numberOfLines: 1 }}>{item().title}</Text>
                   <Text style={{ fontSize: 13, color: MUTED, numberOfLines: 1 }}>{item().artist}</Text>
@@ -355,7 +404,18 @@ function Player(props: { playback: Playback; width: number; height: number }) {
           opacity: between(0, 1, 1, 0),
         }}
       />
-      <View style={{ position: "absolute", left: 0, top: 0, width: W, height: H, pointerEvents: "none", backgroundColor: "#090a0e", opacity: between(0, 1, 0, 0.6) }} />
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: W,
+          height: H,
+          pointerEvents: "none",
+          backgroundColor: "#090a0e",
+          opacity: between(0, 1, 0, 0.6),
+        }}
+      />
 
       <View
         pan={{ y }}
@@ -391,7 +451,15 @@ function Player(props: { playback: Playback; width: number; height: number }) {
             </Glyph>
           </View>
           {/* The title and artist come to rest here. */}
-          <View style={{ height: TITLE.line + 3 + ARTIST.line, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", marginRight: -10 }}>
+          <View
+            style={{
+              height: TITLE.line + 3 + ARTIST.line,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              marginRight: -10,
+            }}
+          >
             <Button
               accessibilityLabel="Favorite"
               accessibilityState={{ selected: !!liked()[track()] }}
@@ -415,7 +483,9 @@ function Player(props: { playback: Playback; width: number; height: number }) {
             </View>
             <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
               <Text style={{ fontSize: 13, color: "rgba(255,255,255,0.7)", fontVariant: ["tabular-nums"] }}>{clock(at())}</Text>
-              <Text style={{ fontSize: 13, color: "rgba(255,255,255,0.7)", fontVariant: ["tabular-nums"] }}>{`-${clock(song().length - at())}`}</Text>
+              <Text
+                style={{ fontSize: 13, color: "rgba(255,255,255,0.7)", fontVariant: ["tabular-nums"] }}
+              >{`-${clock(song().length - at())}`}</Text>
             </View>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 30 }}>
@@ -429,7 +499,9 @@ function Player(props: { playback: Playback; width: number; height: number }) {
               <Skip size={26} />
             </Glyph>
           </View>
-          <Text style={{ fontSize: 14, color: "rgba(255,255,255,0.7)", textAlign: "center", numberOfLines: 1 }}>{`Next: ${TRACKS[(track() + 1) % TRACKS.length].title}`}</Text>
+          <Text
+            style={{ fontSize: 14, color: "rgba(255,255,255,0.7)", textAlign: "center", numberOfLines: 1 }}
+          >{`Next: ${TRACKS[(track() + 1) % TRACKS.length].title}`}</Text>
         </View>
 
         {/* The mini player */}
@@ -463,7 +535,10 @@ function Player(props: { playback: Playback; width: number; height: number }) {
         </View>
 
         {/* The title and artist both share, laid out large as the cover is. */}
-        <View accessibilityElementsHidden={!open()} style={{ position: "absolute", left: 0, top: 0, width: W, height: H, pointerEvents: "none" }}>
+        <View
+          accessibilityElementsHidden={!open()}
+          style={{ position: "absolute", left: 0, top: 0, width: W, height: H, pointerEvents: "none" }}
+        >
           <Text
             style={{
               position: "absolute",

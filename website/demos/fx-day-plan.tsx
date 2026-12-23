@@ -11,7 +11,30 @@
 // What to take: `planDay` is the whole calculation, from an order to hours and
 // walks. `createOrder` keeps the order with its undo; `StopRow` and `StopList`
 // are the drag, by hand or by keys.
-import { announce, Canvas, type CanvasRenderingContext2D, cleanup, computed, createAnimatedValue, effect, type GestureResponderEvent, type KeyEvent, mount, platform, reduceMotion, Scroll, type ScrollRef, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import {
+  announce,
+  Canvas,
+  type CanvasRenderingContext2D,
+  cleanup,
+  computed,
+  createAnimatedValue,
+  effect,
+  type GestureResponderEvent,
+  type KeyEvent,
+  mount,
+  platform,
+  reduceMotion,
+  Scroll,
+  type ScrollRef,
+  setColorScheme,
+  signal,
+  Text,
+  type TextStyle,
+  View,
+  type ViewRef,
+  type ViewStyle,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 // ---------------------------------------------------------------------------
@@ -46,7 +69,26 @@ const STREETS: { width: number; along: Corner[] }[] = [
   { width: 9, along: ["top0", "top1", "top2", "top3", "top4", "top5", "top6", "top7", "top8", "top9"] },
   { width: 11, along: ["hill0", "hill1", "hill2", "hill3", "hill4", "hill5", "tower", "hill6", "hill7", "bay2"] },
   { width: 13, along: ["hotel", "high1", "tiles", "high2", "berta", "high3", "garden", "bay1"] },
-  { width: 17, along: ["shore0", "shore1", "shore2", "hotel", "shore3", "market", "quay1", "quay2", "quay3", "lift", "bay1", "bay2", "bay3", "bay4", "bay5"] },
+  {
+    width: 17,
+    along: [
+      "shore0",
+      "shore1",
+      "shore2",
+      "hotel",
+      "shore3",
+      "market",
+      "quay1",
+      "quay2",
+      "quay3",
+      "lift",
+      "bay1",
+      "bay2",
+      "bay3",
+      "bay4",
+      "bay5",
+    ],
+  },
 ];
 
 /** A smooth line through the points, `STEPS` short pieces from each to the next. */
@@ -57,7 +99,9 @@ function bend(points: readonly Point[]): Point[] {
     const [a, b, c, d] = [points[Math.max(i - 1, 0)], points[i], points[i + 1], points[Math.min(i + 2, points.length - 1)]];
     for (let n = 1; n <= STEPS; n++) {
       const t = n / STEPS;
-      const on = (k: 0 | 1) => 0.5 * (2 * b[k] + (c[k] - a[k]) * t + (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * t * t + (3 * b[k] - a[k] - 3 * c[k] + d[k]) * t * t * t);
+      const on = (k: 0 | 1) =>
+        0.5 *
+        (2 * b[k] + (c[k] - a[k]) * t + (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * t * t + (3 * b[k] - a[k] - 3 * c[k] + d[k]) * t * t * t);
       line.push([on(0), on(1)]);
     }
   }
@@ -144,7 +188,8 @@ type Visit = {
 };
 
 const clock = (t: number) => `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
-const span = (minutes: number) => (minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ""}`);
+const span = (minutes: number) =>
+  minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ""}`;
 
 function planDay(stops: Stop[]): Visit[] {
   let from = HOTEL.at;
@@ -161,7 +206,12 @@ function planDay(stops: Stop[]): Visit[] {
       walk,
       arrive,
       leave,
-      trouble: arrive >= stop.shuts ? `Closed, it shuts at ${clock(stop.shuts)}` : leave > stop.shuts ? `Only ${span(stop.shuts - start)}, it shuts at ${clock(stop.shuts)}` : undefined,
+      trouble:
+        arrive >= stop.shuts
+          ? `Closed, it shuts at ${clock(stop.shuts)}`
+          : leave > stop.shuts
+            ? `Only ${span(stop.shuts - start)}, it shuts at ${clock(stop.shuts)}`
+            : undefined,
       wait: start > arrive ? `Opens ${clock(stop.opens)}, ${span(start - arrive)} to wait` : undefined,
     };
   });
@@ -199,8 +249,19 @@ const topOf = (place: number) => HEAD + place * PITCH + WALK;
 
 function Disc(props: { label: string; color: string }) {
   return (
-    <View style={{ width: DISC, height: DISC, borderRadius: DISC / 2, alignItems: "center", justifyContent: "center", backgroundColor: props.color }}>
-      <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "700", color: "#ffffff", fontVariant: ["tabular-nums"] }}>{props.label}</Text>
+    <View
+      style={{
+        width: DISC,
+        height: DISC,
+        borderRadius: DISC / 2,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.color,
+      }}
+    >
+      <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "700", color: "#ffffff", fontVariant: ["tabular-nums"] }}>
+        {props.label}
+      </Text>
     </View>
   );
 }
@@ -255,7 +316,15 @@ const inside = (area: readonly Point[], x: number, y: number) => {
 const dice = (seed: number) => () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
 
 /** The drawing of each place, by its foot. */
-const SIGHTS: Record<"hotel" | Stop["id"], Point> = { hotel: [306, 806], market: [736, 886], tiles: [492, 566], berta: [806, 570], tower: [1016, 458], garden: [1206, 454], lift: [1277, 642] };
+const SIGHTS: Record<"hotel" | Stop["id"], Point> = {
+  hotel: [306, 806],
+  market: [736, 886],
+  tiles: [492, 566],
+  berta: [806, 570],
+  tower: [1016, 458],
+  garden: [1206, 454],
+  lift: [1277, 642],
+};
 
 type House = { x: number; y: number; turn: number; length: number; depth: number; roof: number };
 type Tree = { x: number; y: number; r: number };
@@ -269,8 +338,11 @@ function build() {
     else near.set(key, [{ x, y, r }]);
   };
   const free = (x: number, y: number, r: number) => {
-    const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
-    for (let i = cx - 1; i <= cx + 1; i++) for (let j = cy - 1; j <= cy + 1; j++) for (const o of near.get(`${i} ${j}`) ?? []) if (Math.hypot(o.x - x, o.y - y) < o.r + r) return false;
+    const cx = Math.floor(x / CELL),
+      cy = Math.floor(y / CELL);
+    for (let i = cx - 1; i <= cx + 1; i++)
+      for (let j = cy - 1; j <= cy + 1; j++)
+        for (const o of near.get(`${i} ${j}`) ?? []) if (Math.hypot(o.x - x, o.y - y) < o.r + r) return false;
     return true;
   };
   LINES.forEach((line, s) =>
@@ -281,7 +353,16 @@ function build() {
   );
   for (const [x, y] of Object.values(SIGHTS)) for (const dy of [-46, -20, 0]) take(x, y + dy, 32);
   const land = [...SHORE, [2400, -600], [-500, -600]] as Point[];
-  const park = (x: number, y: number, r: number) => [WEST_PARK, PALM_PARK].some((area) => [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r]].some(([dx, dy]) => inside(area, x + dx, y + dy)));
+  const park = (x: number, y: number, r: number) =>
+    [WEST_PARK, PALM_PARK].some((area) =>
+      [
+        [0, 0],
+        [r, 0],
+        [-r, 0],
+        [0, r],
+        [0, -r],
+      ].some(([dx, dy]) => inside(area, x + dx, y + dy)),
+    );
   LINES.forEach((line, s) => {
     for (const row of [0, 1]) {
       for (const side of [-1, 1]) {
@@ -300,7 +381,10 @@ function build() {
             const x = ax + ux * skip - uy * off, y = ay + uy * skip + ux * off;
             skip += length + (last ? 9 : 0.8);
             const r = depth / 2 + 1;
-            const fits = [-1, 0, 1].every((e) => free(x + ux * e * (length / 2 - r + 1), y + uy * e * (length / 2 - r + 1), r)) && inside(land, x, y + 24) && inside(land, x + 24, y + 10);
+            const fits =
+              [-1, 0, 1].every((e) => free(x + ux * e * (length / 2 - r + 1), y + uy * e * (length / 2 - r + 1), r)) &&
+              inside(land, x, y + 24) &&
+              inside(land, x + 24, y + 10);
             if (!fits || park(x, y, 13) || roll() < (row ? 0.2 : 0)) {
               left = 0;
               continue;
@@ -367,8 +451,27 @@ const DRAWINGS: Record<string, (cx: Cx) => void> = {
   },
   tiles: (cx) => {
     box(cx, -32, -34, 64, 34, PLASTER);
-    shape(cx, [[-36, -34], [0, -54], [36, -34]], "#7f9bb8");
-    for (let y = 0; y < 3; y++) for (let x = 0; x < 6; x++) shape(cx, [[-25 + x * 10, -31 + y * 9], [-20.5 + x * 10, -26.5 + y * 9], [-25 + x * 10, -22 + y * 9], [-29.5 + x * 10, -26.5 + y * 9]], (x + y) % 2 ? "#3f6ea8" : "#9dbad6");
+    shape(
+      cx,
+      [
+        [-36, -34],
+        [0, -54],
+        [36, -34],
+      ],
+      "#7f9bb8",
+    );
+    for (let y = 0; y < 3; y++)
+      for (let x = 0; x < 6; x++)
+        shape(
+          cx,
+          [
+            [-25 + x * 10, -31 + y * 9],
+            [-20.5 + x * 10, -26.5 + y * 9],
+            [-25 + x * 10, -22 + y * 9],
+            [-29.5 + x * 10, -26.5 + y * 9],
+          ],
+          (x + y) % 2 ? "#3f6ea8" : "#9dbad6",
+        );
     box(cx, -7, -17, 14, 17, INK);
     box(cx, -36, -2, 72, 3, "#cdbfa8");
   },
@@ -469,7 +572,19 @@ function drawTown(cx: Cx, size: Size) {
   cx.restore();
   stroke(cx, COAST, "#f7ecd0", 16);
   stroke(cx, BAY, "#e2d5bd", 9);
-  for (const [a, b] of [[330, 1090], [620, 1060], [560, 1140], [860, 1080], [1240, 930], [1420, 720], [1390, 1010], [1560, 560], [1600, 880], [200, 1150], [1010, 1130]]) {
+  for (const [a, b] of [
+    [330, 1090],
+    [620, 1060],
+    [560, 1140],
+    [860, 1080],
+    [1240, 930],
+    [1420, 720],
+    [1390, 1010],
+    [1560, 560],
+    [1600, 880],
+    [200, 1150],
+    [1010, 1130],
+  ]) {
     cx.strokeStyle = "#a6c0c3";
     cx.lineWidth = 2.5;
     cx.beginPath();
@@ -486,10 +601,41 @@ function drawTown(cx: Cx, size: Size) {
   stroke(cx, bend([[1312, 610], [1392, 650], [1440, 730], [1430, 820]]), "#bcae98", 15);
   box(cx, 1421, 784, 18, 36, PLASTER);
   box(cx, 1421, 796, 18, 9, "#c25b3f");
-  shape(cx, [[1418, 784], [1430, 770], [1442, 784]], INK);
-  for (const [a, b, color] of [[1150, 880, "#c25b3f"], [1225, 838, "#4d7f8c"], [905, 940, "#e0b25c"], [1300, 770, "#8a8f78"], [1190, 985, "#4d7f8c"]] as const) {
-    shape(cx, [[a - 15, b], [a + 17, b], [a + 10, b + 8], [a - 10, b + 8]], color);
-    shape(cx, [[a, b - 3], [a, b - 24], [a + 12, b - 3]], PLASTER);
+  shape(
+    cx,
+    [
+      [1418, 784],
+      [1430, 770],
+      [1442, 784],
+    ],
+    INK,
+  );
+  for (const [a, b, color] of [
+    [1150, 880, "#c25b3f"],
+    [1225, 838, "#4d7f8c"],
+    [905, 940, "#e0b25c"],
+    [1300, 770, "#8a8f78"],
+    [1190, 985, "#4d7f8c"],
+  ] as const) {
+    shape(
+      cx,
+      [
+        [a - 15, b],
+        [a + 17, b],
+        [a + 10, b + 8],
+        [a - 10, b + 8],
+      ],
+      color,
+    );
+    shape(
+      cx,
+      [
+        [a, b - 3],
+        [a, b - 24],
+        [a + 12, b - 3],
+      ],
+      PLASTER,
+    );
   }
   // Parks.
   for (const [park, green] of [[WEST_PARK, "#d3dab7"], [PALM_PARK, "#ccd8b4"]] as const) {
@@ -823,22 +969,54 @@ function StopRow(props: { list: Order; stop: Stop; scrolled: () => number; edge:
       onStartShouldSetResponder={() => platform.desktop}
       {...carry}
       focusVisibleStyle={FOCUS}
-      style={{ position: "absolute", left: 0, right: 0, top: 0, height: CARD, zIndex: front() ? 2 : 1, borderRadius: 12, cursor: held() ? "grabbing" : "grab", userSelect: "none", transform: [{ translateY: y }, { scale: lifted.interpolate({ inputRange: [0, 1], outputRange: [1, 1.015] }) }] }}
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        top: 0,
+        height: CARD,
+        zIndex: front() ? 2 : 1,
+        borderRadius: 12,
+        cursor: held() ? "grabbing" : "grab",
+        userSelect: "none",
+        transform: [{ translateY: y }, { scale: lifted.interpolate({ inputRange: [0, 1], outputRange: [1, 1.015] }) }],
+      }}
     >
       {/* Passing over a walk it covers the words, not the line beside them. */}
       <View style={{ position: "absolute", left: 10 + DISC + 6, right: 0, top: 2, bottom: 2, backgroundColor: PAPER }} />
-      <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, borderRadius: 12, backgroundColor: "#ffffff", boxShadow: "0 1px 3px rgba(24,36,34,0.14), 0 10px 26px rgba(24,36,34,0.16)", opacity: lifted }} />
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          top: 0,
+          bottom: 0,
+          borderRadius: 12,
+          backgroundColor: "#ffffff",
+          boxShadow: "0 1px 3px rgba(24,36,34,0.14), 0 10px 26px rgba(24,36,34,0.16)",
+          opacity: lifted,
+        }}
+      />
       <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 10 }}>
         <Disc label={String(place() + 1)} color={visit().trouble ? RUST : held() ? BLUE : TEXT} />
         <View style={{ flex: 1 }}>
           <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: TEXT, numberOfLines: 1 }}>{stop.name}</Text>
-          <Text style={{ ...NOTE, numberOfLines: 1, color: visit().trouble ? RUST : MUTED, fontWeight: visit().trouble ? "600" : "400" }}>{about()}</Text>
+          <Text style={{ ...NOTE, numberOfLines: 1, color: visit().trouble ? RUST : MUTED, fontWeight: visit().trouble ? "600" : "400" }}>
+            {about()}
+          </Text>
         </View>
         <View>
-          <Text style={{ ...HOURS, fontSize: 16, lineHeight: 22, fontWeight: "600", color: changed() ? BLUE : TEXT }}>{clock(visit().arrive)}</Text>
+          <Text style={{ ...HOURS, fontSize: 16, lineHeight: 22, fontWeight: "600", color: changed() ? BLUE : TEXT }}>
+            {clock(visit().arrive)}
+          </Text>
           <Text style={{ ...NOTE, ...HOURS }}>{`to ${clock(visit().leave)}`}</Text>
         </View>
-        <View testID={`grip-${stop.id}`} onStartShouldSetResponder={() => true} {...carry} style={{ width: 40, height: CARD, marginLeft: -6, alignItems: "center", justifyContent: "center" }}>
+        <View
+          testID={`grip-${stop.id}`}
+          onStartShouldSetResponder={() => true}
+          {...carry}
+          style={{ width: 40, height: CARD, marginLeft: -6, alignItems: "center", justifyContent: "center" }}
+        >
           <Grip />
         </View>
       </View>
@@ -851,7 +1029,20 @@ function Walk(props: { list: Order; place: number }) {
   const minutes = () => props.list.plan()[props.place].walk;
   const changed = () => props.list.hold() !== null && props.list.before()[props.place].walk !== minutes();
   return (
-    <View style={{ position: "absolute", left: 0, right: 0, top: HEAD + props.place * PITCH - 13, height: WALK + 26, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 10, pointerEvents: "none" }}>
+    <View
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        top: HEAD + props.place * PITCH - 13,
+        height: WALK + 26,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 12,
+        paddingLeft: 10,
+        pointerEvents: "none",
+      }}
+    >
       <View style={{ width: DISC, height: "100%", alignItems: "center" }}>
         <View style={{ width: 2, height: "100%", backgroundColor: LINE }} />
       </View>
@@ -905,7 +1096,9 @@ function StopList(props: { list: Order }) {
             <Text style={{ fontSize: 15, lineHeight: 21, color: TEXT, flex: 1 }}>Leave the hotel</Text>
             <Text style={{ ...HOURS, fontSize: 16, lineHeight: 22, fontWeight: "600", color: TEXT }}>{clock(HOTEL.leave)}</Text>
           </View>
-          <Each of={props.list.order()}>{(stop) => <StopRow list={props.list} stop={stop()} scrolled={offset} edge={edge} show={show} />}</Each>
+          <Each of={props.list.order()}>
+            {(stop) => <StopRow list={props.list} stop={stop()} scrolled={offset} edge={edge} show={show} />}
+          </Each>
         </View>
       </Scroll>
     </View>
@@ -919,11 +1112,28 @@ function Heading(props: { list: Order }) {
   const closed = () => plan().filter((v) => v.trouble).length;
   const walked = () => plan().reduce((n, v) => n + v.walk, 0);
   return (
-    <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", gap: 12, paddingHorizontal: 18, paddingTop: 20, paddingBottom: 14 }}>
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "flex-end",
+        justifyContent: "space-between",
+        gap: 12,
+        paddingHorizontal: 18,
+        paddingTop: 20,
+        paddingBottom: 14,
+      }}
+    >
       <View style={{ flexShrink: 1 }}>
-        <Text role="header" style={{ fontSize: 24, lineHeight: 31, fontWeight: "700", letterSpacing: -0.4, color: TEXT }}>{`Saturday in ${CITY}`}</Text>
-        <Text style={{ ...NOTE, fontVariant: ["tabular-nums"] }}>{`${walked()} min on foot, done at ${clock(plan()[plan().length - 1].leave)}`}</Text>
-        <Text style={{ ...NOTE, height: 19, color: RUST, fontWeight: "600" }}>{closed() ? `${closed()} ${closed() === 1 ? "stop does" : "stops do"} not fit the opening hours` : ""}</Text>
+        <Text
+          role="header"
+          style={{ fontSize: 24, lineHeight: 31, fontWeight: "700", letterSpacing: -0.4, color: TEXT }}
+        >{`Saturday in ${CITY}`}</Text>
+        <Text
+          style={{ ...NOTE, fontVariant: ["tabular-nums"] }}
+        >{`${walked()} min on foot, done at ${clock(plan()[plan().length - 1].leave)}`}</Text>
+        <Text style={{ ...NOTE, height: 19, color: RUST, fontWeight: "600" }}>
+          {closed() ? `${closed()} ${closed() === 1 ? "stop does" : "stops do"} not fit the opening hours` : ""}
+        </Text>
       </View>
       <Button
         testID="undo"
@@ -935,7 +1145,15 @@ function Heading(props: { list: Order }) {
         }}
         class="active:scale-[0.97] transition duration-150 ease-out"
         focusVisibleStyle={{ ...FOCUS, outlineOffset: 2 }}
-        style={{ height: 40, marginBottom: 14, paddingHorizontal: 14, borderRadius: 11, justifyContent: "center", backgroundColor: "#e9edea", opacity: props.list.history().length ? 1 : 0 }}
+        style={{
+          height: 40,
+          marginBottom: 14,
+          paddingHorizontal: 14,
+          borderRadius: 11,
+          justifyContent: "center",
+          backgroundColor: "#e9edea",
+          opacity: props.list.history().length ? 1 : 0,
+        }}
       >
         <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: TEXT }}>Undo</Text>
       </Button>
@@ -955,10 +1173,22 @@ function App() {
       }}
       style={{ height: windowSize().height, backgroundColor: PAPER, flexDirection: "row", justifyContent: "center" }}
     >
-      <View style={{ width: wide() ? 440 : Math.min(windowSize().width, 520), paddingHorizontal: wide() ? 14 : 0, paddingTop: wide() ? 16 : 0 }}>
+      <View
+        style={{ width: wide() ? 440 : Math.min(windowSize().width, 520), paddingHorizontal: wide() ? 14 : 0, paddingTop: wide() ? 16 : 0 }}
+      >
         <Heading list={list} />
         <If when={!wide()}>
-          <View style={{ height: Math.min(150, windowSize().height * 0.2), marginHorizontal: 18, marginBottom: 12, borderRadius: 14, overflow: "hidden" }}>{map()}</View>
+          <View
+            style={{
+              height: Math.min(150, windowSize().height * 0.2),
+              marginHorizontal: 18,
+              marginBottom: 12,
+              borderRadius: 14,
+              overflow: "hidden",
+            }}
+          >
+            {map()}
+          </View>
         </If>
         <StopList list={list} />
       </View>

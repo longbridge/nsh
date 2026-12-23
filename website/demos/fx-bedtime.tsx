@@ -183,7 +183,12 @@ function createWeek() {
       day.set(which);
       show(true);
     },
-    others: () => (group().some((i) => !same(nights()[i]!, night())) ? (group() === WORK ? "Use for Sunday to Thursday" : "Use for Friday and Saturday") : null),
+    others: () =>
+      group().some((i) => !same(nights()[i]!, night()))
+        ? group() === WORK
+          ? "Use for Sunday to Thursday"
+          : "Use for Friday and Saturday"
+        : null,
     share() {
       const was = nights();
       nights.set(was.map((n, i) => (group().includes(i) ? night() : n)));
@@ -206,19 +211,27 @@ function Hours(props: { week: Week }) {
   const w = props.week;
   const slept = () => w.night()[1] - w.night()[0];
   const average = () => Math.round(w.nights().reduce((sum, n) => sum + n[1] - n[0], 0) / 7 / STEP) * STEP;
-  const big = (text: string) => <Text style={{ fontSize: 68, lineHeight: 76, fontWeight: "300", fontVariant: ["tabular-nums"], color: ui.text }}>{text}</Text>;
+  const big = (text: string) => (
+    <Text style={{ fontSize: 68, lineHeight: 76, fontWeight: "300", fontVariant: ["tabular-nums"], color: ui.text }}>{text}</Text>
+  );
   const unit = (text: string) => <Text style={{ fontSize: 22, lineHeight: 50, fontWeight: "400", color: ui.mid }}>{text}</Text>;
   return (
     <View style={{ alignItems: "center", paddingTop: 34 }}>
       <Text role="header" style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: ui.text }}>{`${DAYS[w.day()]} night`}</Text>
-      <View role="image" accessibilityLabel={`${length(slept())} of sleep`} style={{ flexDirection: "row", alignItems: "flex-end", gap: 5 }}>
+      <View
+        role="image"
+        accessibilityLabel={`${length(slept())} of sleep`}
+        style={{ flexDirection: "row", alignItems: "flex-end", gap: 5 }}
+      >
         {big(String(Math.floor(slept() / 60)))}
         {unit("h")}
         <View style={{ width: 4 }} />
         {big(String(slept() % 60).padStart(2, "0"))}
         {unit("min")}
       </View>
-      <Text style={{ fontSize: 14, lineHeight: 20, color: slept() < 6 * 60 ? ui.warm : ui.mid }}>{slept() < 6 * 60 ? "A short night" : `Average this week ${length(average())}`}</Text>
+      <Text style={{ fontSize: 14, lineHeight: 20, color: slept() < 6 * 60 ? ui.warm : ui.mid }}>
+        {slept() < 6 * 60 ? "A short night" : `Average this week ${length(average())}`}
+      </Text>
     </View>
   );
 }
@@ -228,7 +241,9 @@ function End(props: { label: string; at: number; right?: boolean }) {
     <View style={{ alignItems: props.right ? "flex-end" : "flex-start" }}>
       <Text style={{ fontSize: 13, lineHeight: 18, color: ui.mid }}>{props.label}</Text>
       <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 4 }}>
-        <Text style={{ fontSize: 28, lineHeight: 34, fontWeight: "500", fontVariant: ["tabular-nums"], color: ui.text }}>{clock(props.at).time}</Text>
+        <Text style={{ fontSize: 28, lineHeight: 34, fontWeight: "500", fontVariant: ["tabular-nums"], color: ui.text }}>
+          {clock(props.at).time}
+        </Text>
         <Text style={{ fontSize: 14, lineHeight: 26, fontWeight: "500", color: ui.mid }}>{clock(props.at).half}</Text>
       </View>
     </View>
@@ -271,7 +286,9 @@ function Ends(props: { week: Week; width: number }) {
           <View style={{ width: 40, height: 40, alignItems: "center", justifyContent: "center" }}>
             {start ? (
               <View style={{ width: 16, height: 16, borderRadius: 8, overflow: "hidden", backgroundColor: "#33406f" }}>
-                <View style={{ position: "absolute", left: 5, top: -5, width: 17, height: 17, borderRadius: 8.5, backgroundColor: ui.text }} />
+                <View
+                  style={{ position: "absolute", left: 5, top: -5, width: 17, height: 17, borderRadius: 8.5, backgroundColor: ui.text }}
+                />
               </View>
             ) : (
               <View style={{ width: 14, height: 14, borderRadius: 7, backgroundColor: "#d98a3d" }} />
@@ -279,15 +296,51 @@ function Ends(props: { week: Week; width: number }) {
           </View>
         )}
       />
-      <View {...nightPan(w, inner)} style={{ position: "absolute", left: SIDE + left() + 24, top: 4, width: wide() - 48, height: 44, alignItems: "center", justifyContent: "center", cursor: "grab" }}>
-        <View style={{ width: 28, height: 14, borderRadius: 7, opacity: wide() > 92 ? 1 : 0, backgroundColor: "#6f7fb8", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4 }}>
+      <View
+        {...nightPan(w, inner)}
+        style={{
+          position: "absolute",
+          left: SIDE + left() + 24,
+          top: 4,
+          width: wide() - 48,
+          height: 44,
+          alignItems: "center",
+          justifyContent: "center",
+          cursor: "grab",
+        }}
+      >
+        <View
+          style={{
+            width: 28,
+            height: 14,
+            borderRadius: 7,
+            opacity: wide() > 92 ? 1 : 0,
+            backgroundColor: "#6f7fb8",
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 4,
+          }}
+        >
           <View style={{ width: 2, height: 6, borderRadius: 1, backgroundColor: ui.text }} />
           <View style={{ width: 2, height: 6, borderRadius: 1, backgroundColor: ui.text }} />
         </View>
       </View>
       <Each of={[8, 11, 14, 17, 20, 23]}>
         {(h) => (
-          <Text accessibilityElementsHidden style={{ position: "absolute", top: 54, left: SIDE + part(h() * 60) * inner() - 24, width: 48, textAlign: "center", fontSize: 12, lineHeight: 16, color: ui.mid }}>
+          <Text
+            accessibilityElementsHidden
+            style={{
+              position: "absolute",
+              top: 54,
+              left: SIDE + part(h() * 60) * inner() - 24,
+              width: 48,
+              textAlign: "center",
+              fontSize: 12,
+              lineHeight: 16,
+              color: ui.mid,
+            }}
+          >
             {`${h() % 12 || 12}${h() === 8 ? " PM" : h() === 23 ? " AM" : ""}`}
           </Text>
         )}
@@ -315,9 +368,24 @@ function Days(props: { week: Week }) {
               class={`h-21 flex-1 items-center justify-end rounded-xl pb-2 transition duration-150 hover:bg-white/5 active:scale-[0.97] selected:bg-white/10 ${FOCUS}`}
             >
               <View style={{ width: 8, height: tall, borderRadius: 4, backgroundColor: "rgba(255, 255, 255, 0.08)" }}>
-                <View class="transition-all duration-200 motion-reduce:transition-none" style={{ position: "absolute", left: 0, width: 8, borderRadius: 4, top: part(night()[0]) * tall, height: Math.max(3, (part(night()[1]) - part(night()[0])) * tall), backgroundColor: on() ? ui.text : "#6f7fb8" }} />
+                <View
+                  class="transition-all duration-200 motion-reduce:transition-none"
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    width: 8,
+                    borderRadius: 4,
+                    top: part(night()[0]) * tall,
+                    height: Math.max(3, (part(night()[1]) - part(night()[0])) * tall),
+                    backgroundColor: on() ? ui.text : "#6f7fb8",
+                  }}
+                />
               </View>
-              <Text style={{ marginTop: 5, fontSize: 13, lineHeight: 16, fontWeight: on() ? "700" : "500", color: on() ? ui.text : ui.mid }}>{name().slice(0, 3)}</Text>
+              <Text
+                style={{ marginTop: 5, fontSize: 13, lineHeight: 16, fontWeight: on() ? "700" : "500", color: on() ? ui.text : ui.mid }}
+              >
+                {name().slice(0, 3)}
+              </Text>
             </Button>
           );
         }}
@@ -337,7 +405,12 @@ function App() {
   return (
     <Scroll style={{ flex: 1, backgroundColor: ui.page }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center" }}>
       <View style={{ width: width(), height: height(), borderRadius: phone() ? 0 : 36, overflow: "hidden" }}>
-        <Shader source={NIGHT} paused uniforms={{ asleep: week.asleep, awake: week.awake, side: SIDE, ground: GROUND }} style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }} />
+        <Shader
+          source={NIGHT}
+          paused
+          uniforms={{ asleep: week.asleep, awake: week.awake, side: SIDE, ground: GROUND }}
+          style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}
+        />
         <Hours week={week} />
         <View {...nightPan(week, () => width() - 2 * SIDE)} accessibilityElementsHidden style={{ flex: 1, cursor: "grab" }} />
         <View style={{ height: GROUND - 30 }}>
@@ -350,7 +423,10 @@ function App() {
           <View style={{ height: 68, alignItems: "center", justifyContent: "center" }}>
             {/* One button for both, so that the keyboard stays on it. */}
             <If when={!!offer()}>
-              <Button onPress={() => (week.before() ? week.undo() : week.share())} class={`h-11 justify-center rounded-full bg-white/10 px-5 transition duration-150 hover:bg-white/15 active:scale-[0.97] ${FOCUS}`}>
+              <Button
+                onPress={() => (week.before() ? week.undo() : week.share())}
+                class={`h-11 justify-center rounded-full bg-white/10 px-5 transition duration-150 hover:bg-white/15 active:scale-[0.97] ${FOCUS}`}
+              >
                 <Text style={{ fontSize: 15, fontWeight: "600", color: ui.text }}>{offer()}</Text>
               </Button>
             </If>

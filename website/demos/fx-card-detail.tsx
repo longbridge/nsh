@@ -75,8 +75,11 @@ const WALKS: Walk[] = [
     place: "Upper valley",
     hours: "4 h 30",
     tone: TONES.moss,
-    about: "Up through the larches, then an hour along the open ridge with the lake below on both sides. The way down is gentle and mostly shaded.",
-    points: points("Mill car park/0/640, Footbridge/2.1/780, Alder hut/4.4/1120, Ridge cross/6.2/1390, Goat saddle/8.7/1210, Chapel/11.3/820, Mill car park/12.8/640"),
+    about:
+      "Up through the larches, then an hour along the open ridge with the lake below on both sides. The way down is gentle and mostly shaded.",
+    points: points(
+      "Mill car park/0/640, Footbridge/2.1/780, Alder hut/4.4/1120, Ridge cross/6.2/1390, Goat saddle/8.7/1210, Chapel/11.3/820, Mill car park/12.8/640",
+    ),
     tips: ["Alder hut serves lunch until 3 pm", "Water at the footbridge and the chapel", "Dogs on a lead above the hut"],
   },
   {
@@ -106,7 +109,9 @@ const WALKS: Walk[] = [
     hours: "5 h 15",
     tone: TONES.heath,
     about: "A long, quiet round over the moor. The path is easy to follow, but there is no shelter, so look at the sky first.",
-    points: points("Moor inn/0/870, First stones/3.8/960, Black pool/7.2/1010, Seven stones/10.4/1085, Shepherd's wall/13.1/940, Moor inn/16.4/870"),
+    points: points(
+      "Moor inn/0/870, First stones/3.8/960, Black pool/7.2/1010, Seven stones/10.4/1085, Shepherd's wall/13.1/940, Moor inn/16.4/870",
+    ),
     tips: ["No shelter and no water on the way", "The inn is closed on Mondays"],
   },
 ];
@@ -131,7 +136,11 @@ const spot = (walk: Walk, p: Point) => {
 function drawProfile(walk: Walk) {
   const at = walk.points.map((p) => ({ x: spot(walk, p).x * PROFILE.width, y: spot(walk, p).y * PROFILE.height }));
   // Smooth, and level at every point, so no hill is higher than the walk really goes.
-  const line = at.map((p, i) => (i === 0 ? `M${p.x} ${p.y}` : `C${(at[i - 1].x + p.x) / 2} ${at[i - 1].y} ${(at[i - 1].x + p.x) / 2} ${p.y} ${p.x} ${p.y}`)).join("");
+  const line = at
+    .map((p, i) =>
+      i === 0 ? `M${p.x} ${p.y}` : `C${(at[i - 1].x + p.x) / 2} ${at[i - 1].y} ${(at[i - 1].x + p.x) / 2} ${p.y} ${p.x} ${p.y}`,
+    )
+    .join("");
   const { width, height } = PROFILE;
   return `data:image/svg+xml,${encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none"><path d="${line}V${height}H0z" fill="${walk.tone.hill}" fill-opacity="0.22"/><path d="${line}" fill="none" stroke="${walk.tone.hill}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`,
@@ -234,7 +243,11 @@ const SPRING = { stiffness: 330, damping: 36.5, mass: 1 };
 const GROW = { duration: 320, update: { type: "spring", ...SPRING } } as const;
 
 const FOCUS: ViewStyle = { outlineWidth: 2, outlineColor: INK, outlineOffset: 2 };
-const QUICK: ViewStyle = { transitionProperty: "colors, opacity, transform", transitionDuration: 180, transitionTimingFunction: "ease-out" };
+const QUICK: ViewStyle = {
+  transitionProperty: "colors, opacity, transform",
+  transitionDuration: 180,
+  transitionTimingFunction: "ease-out",
+};
 const BODY: TextStyle = { fontSize: 15.5, lineHeight: 23, color: INK };
 const NOTE: TextStyle = { fontSize: 13.5, lineHeight: 18, fontVariant: ["tabular-nums"] };
 
@@ -265,7 +278,10 @@ function WalkHead(props: { walk: Walk; walks: Walks; page: boolean; grown: boole
       <View style={{ pointerEvents: "box-none", flexDirection: "row", alignItems: "flex-start", paddingLeft: 20, paddingRight: 12 }}>
         <View style={{ pointerEvents: "none", flex: 1, gap: 3 }}>
           <Text style={{ ...NOTE, color: tone.ink, numberOfLines: 1 }}>{walks.isPlanned(walk) ? "Planned for Saturday" : walk.place}</Text>
-          <Text role={props.page ? "header" : undefined} style={{ fontSize: 21, lineHeight: 27, fontWeight: "600", letterSpacing: -0.5, color: INK, numberOfLines: 1 }}>
+          <Text
+            role={props.page ? "header" : undefined}
+            style={{ fontSize: 21, lineHeight: 27, fontWeight: "600", letterSpacing: -0.5, color: INK, numberOfLines: 1 }}
+          >
             {walk.name}
           </Text>
         </View>
@@ -282,16 +298,38 @@ function WalkHead(props: { walk: Walk; walks: Walks; page: boolean; grown: boole
         </Toggle>
       </View>
       <View accessibilityElementsHidden style={{ height: props.grown ? 150 : 84, marginTop: 6, pointerEvents: "none" }}>
-        <Image src={drawProfile(walk)} fadeDuration={0} style={{ objectFit: "fill", position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }} />
+        <Image
+          src={drawProfile(walk)}
+          fadeDuration={0}
+          style={{ objectFit: "fill", position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}
+        />
         <If when={props.page}>
           {walk.points.map((p) => (
-            <View style={{ position: "absolute", left: `${spot(walk, p).x * 100}%`, top: `${spot(walk, p).y * 100}%`, width: 9, height: 9, marginLeft: -4.5, marginTop: -4.5, borderRadius: 4.5, borderWidth: 2, borderColor: tone.hill, backgroundColor: tone.fill, opacity: props.grown ? 1 : 0, ...QUICK }} />
+            <View
+              style={{
+                position: "absolute",
+                left: `${spot(walk, p).x * 100}%`,
+                top: `${spot(walk, p).y * 100}%`,
+                width: 9,
+                height: 9,
+                marginLeft: -4.5,
+                marginTop: -4.5,
+                borderRadius: 4.5,
+                borderWidth: 2,
+                borderColor: tone.hill,
+                backgroundColor: tone.fill,
+                opacity: props.grown ? 1 : 0,
+                ...QUICK,
+              }}
+            />
           ))}
         </If>
       </View>
       <View style={{ pointerEvents: "none", flexDirection: "row", gap: 18, paddingHorizontal: 20, marginTop: 14 }}>
         {figures.map((figure) => (
-          <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>{figure}</Text>
+          <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>
+            {figure}
+          </Text>
         ))}
       </View>
     </View>
@@ -304,7 +342,10 @@ function WalkCard(props: { walk: Walk; walks: Walks; opening: Opening }) {
   const covered = () => props.opening.walk() !== undefined;
   let cover: ViewRef | undefined;
   return (
-    <View ref={(r) => (box = r)} style={{ borderRadius: ROUND, overflow: "hidden", backgroundColor: props.walk.tone.fill, opacity: away() ? 0 : 1 }}>
+    <View
+      ref={(r) => (box = r)}
+      style={{ borderRadius: ROUND, overflow: "hidden", backgroundColor: props.walk.tone.fill, opacity: away() ? 0 : 1 }}
+    >
       <Button
         ref={(r) => (cover = r)}
         hasPopup
@@ -367,7 +408,18 @@ function WalkPage(props: { walk: Walk; walks: Walks; opening: Opening; screen: {
         transitionDelay: opening.grown() && !dragged() ? 200 : 0,
       }}
     >
-      <View style={{ position: "absolute", left: 0, right: 0, top: 9, alignItems: "center", opacity: opening.grown() ? 1 : 0, pointerEvents: "none", ...QUICK }}>
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          top: 9,
+          alignItems: "center",
+          opacity: opening.grown() ? 1 : 0,
+          pointerEvents: "none",
+          ...QUICK,
+        }}
+      >
         <View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: walk.tone.hill, opacity: 0.5 }} />
       </View>
       {/* The head is the handle: from there the page goes with the finger, while the text below scrolls. */}
@@ -383,7 +435,13 @@ function WalkPage(props: { walk: Walk; walks: Walks; opening: Opening; screen: {
       <Scroll
         scrollbar={false}
         bounces={false}
-        style={{ flex: 1, opacity: opening.grown() ? 1 : 0, transitionProperty: "opacity", transitionDuration: opening.grown() ? 220 : 120, transitionDelay: opening.grown() ? 60 : 0 }}
+        style={{
+          flex: 1,
+          opacity: opening.grown() ? 1 : 0,
+          transitionProperty: "opacity",
+          transitionDuration: opening.grown() ? 220 : 120,
+          transitionDelay: opening.grown() ? 60 : 0,
+        }}
         contentStyle={{ paddingHorizontal: 20, paddingTop: 6, paddingBottom: 24 }}
       >
         <Text style={BODY}>{walk.about}</Text>
@@ -391,7 +449,10 @@ function WalkPage(props: { walk: Walk; walks: Walks; opening: Opening; screen: {
           The way
         </Text>
         {walk.points.map((p) => (
-          <View accessible style={{ flexDirection: "row", alignItems: "center", height: 40, borderBottomWidth: 1, borderColor: "rgba(31,33,28,0.1)" }}>
+          <View
+            accessible
+            style={{ flexDirection: "row", alignItems: "center", height: 40, borderBottomWidth: 1, borderColor: "rgba(31,33,28,0.1)" }}
+          >
             <Text style={{ ...NOTE, width: 62, color: walk.tone.ink }}>{p.km} km</Text>
             <Text style={{ ...BODY, flex: 1, numberOfLines: 1 }}>{p.name}</Text>
             <Text style={{ ...NOTE, color: walk.tone.ink }}>{p.height} m</Text>
@@ -404,21 +465,66 @@ function WalkPage(props: { walk: Walk; walks: Walks; opening: Opening; screen: {
           <Text style={{ ...BODY, marginBottom: 4 }}>{tip}</Text>
         ))}
       </Scroll>
-      <View style={{ flexDirection: "row", gap: 10, paddingHorizontal: 20, paddingTop: 12, paddingBottom: safeArea().bottom + 22, opacity: opening.grown() ? 1 : 0, ...QUICK }}>
-        <Button ref={(r) => (first = r)} accessibilityLabel="Close" onPress={() => opening.close()} style={{ width: 52, height: 52, borderRadius: 26, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(255,255,255,0.6)", ...QUICK }} activeStyle={{ scale: 0.95 }} focusVisibleStyle={FOCUS}>
+      <View
+        style={{
+          flexDirection: "row",
+          gap: 10,
+          paddingHorizontal: 20,
+          paddingTop: 12,
+          paddingBottom: safeArea().bottom + 22,
+          opacity: opening.grown() ? 1 : 0,
+          ...QUICK,
+        }}
+      >
+        <Button
+          ref={(r) => (first = r)}
+          accessibilityLabel="Close"
+          onPress={() => opening.close()}
+          style={{
+            width: 52,
+            height: 52,
+            borderRadius: 26,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: "rgba(255,255,255,0.6)",
+            ...QUICK,
+          }}
+          activeStyle={{ scale: 0.95 }}
+          focusVisibleStyle={FOCUS}
+        >
           <Icon name="close" size={22} color={INK} />
         </Button>
         <Button
           selected={walks.isPlanned(walk)}
           onPress={() => walks.plan(walk)}
-          style={{ flex: 1, height: 52, borderRadius: 26, flexDirection: "row", gap: 8, alignItems: "center", justifyContent: "center", backgroundColor: walks.isPlanned(walk) ? "rgba(255,255,255,0.6)" : walk.tone.ink, ...QUICK }}
+          style={{
+            flex: 1,
+            height: 52,
+            borderRadius: 26,
+            flexDirection: "row",
+            gap: 8,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: walks.isPlanned(walk) ? "rgba(255,255,255,0.6)" : walk.tone.ink,
+            ...QUICK,
+          }}
           activeStyle={{ scale: 0.97 }}
           focusVisibleStyle={FOCUS}
         >
           <If when={walks.isPlanned(walk)}>
             <Icon name="check" size={20} color={walk.tone.ink} />
           </If>
-          <Text style={{ fontSize: 16, lineHeight: 21, fontWeight: "600", letterSpacing: -0.2, color: walks.isPlanned(walk) ? walk.tone.ink : "#ffffff" }}>{walks.isPlanned(walk) ? "Planned for Saturday" : "Plan for Saturday"}</Text>
+          <Text
+            style={{
+              fontSize: 16,
+              lineHeight: 21,
+              fontWeight: "600",
+              letterSpacing: -0.2,
+              color: walks.isPlanned(walk) ? walk.tone.ink : "#ffffff",
+            }}
+          >
+            {walks.isPlanned(walk) ? "Planned for Saturday" : "Plan for Saturday"}
+          </Text>
         </Button>
       </View>
     </View>
@@ -428,8 +534,31 @@ function WalkPage(props: { walk: Walk; walks: Walks; opening: Opening; screen: {
 /** Dims the list, and keeps it from scrolling while a page is to fall back into it. */
 function Shade(props: { shown: boolean; busy: boolean; pulled: AnimatedNode; onPress: () => void }) {
   return (
-    <View onPress={() => props.onPress()} accessibilityElementsHidden focusable={false} style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, cursor: "default", pointerEvents: props.busy ? "auto" : "none", opacity: props.pulled.interpolate({ inputRange: [0, 420], outputRange: [1, 0.25], extrapolate: "clamp" }) }}>
-      <View style={{ flex: 1, backgroundColor: "rgba(40,38,30,0.32)", opacity: props.shown ? 1 : 0, transitionProperty: "opacity", transitionDuration: 260, transitionTimingFunction: "ease-out" }} />
+    <View
+      onPress={() => props.onPress()}
+      accessibilityElementsHidden
+      focusable={false}
+      style={{
+        position: "absolute",
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        cursor: "default",
+        pointerEvents: props.busy ? "auto" : "none",
+        opacity: props.pulled.interpolate({ inputRange: [0, 420], outputRange: [1, 0.25], extrapolate: "clamp" }),
+      }}
+    >
+      <View
+        style={{
+          flex: 1,
+          backgroundColor: "rgba(40,38,30,0.32)",
+          opacity: props.shown ? 1 : 0,
+          transitionProperty: "opacity",
+          transitionDuration: 260,
+          transitionTimingFunction: "ease-out",
+        }}
+      />
     </View>
   );
 }
@@ -439,8 +568,21 @@ function Weekend(props: { walks: Walk[] }) {
   const opening = createOpening();
   const screen = signal({ width: 390, height: 844 });
   return (
-    <View onLayout={(e) => screen.set({ width: e.bounds.size.width, height: e.bounds.size.height })} style={{ flex: 1, overflow: "hidden", backgroundColor: PAGE }}>
-      <Scroll accessibilityElementsHidden={opening.walk() !== undefined} style={{ flex: 1 }} scrollbar={false} contentStyle={{ alignItems: "center", paddingHorizontal: 16, paddingTop: safeArea().top + 28, paddingBottom: safeArea().bottom + 28 }}>
+    <View
+      onLayout={(e) => screen.set({ width: e.bounds.size.width, height: e.bounds.size.height })}
+      style={{ flex: 1, overflow: "hidden", backgroundColor: PAGE }}
+    >
+      <Scroll
+        accessibilityElementsHidden={opening.walk() !== undefined}
+        style={{ flex: 1 }}
+        scrollbar={false}
+        contentStyle={{
+          alignItems: "center",
+          paddingHorizontal: 16,
+          paddingTop: safeArea().top + 28,
+          paddingBottom: safeArea().bottom + 28,
+        }}
+      >
         <View style={{ width: "100%", maxWidth: COLUMN - 32, gap: 12 }}>
           <View style={{ paddingHorizontal: 4, paddingBottom: 6 }}>
             <Text style={{ ...NOTE, fontSize: 14, color: "#686a61" }}>Saturday: dry, 14 degrees</Text>

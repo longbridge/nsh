@@ -197,11 +197,19 @@ function RollingTotal(props: { amount: number; size: number; line: number }) {
     <View
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      style={{ height: line, overflow: "hidden", pointerEvents: "none", maskImage: "linear-gradient(180deg, transparent 0%, black 17%, black 83%, transparent 100%)" }}
+      style={{
+        height: line,
+        overflow: "hidden",
+        pointerEvents: "none",
+        maskImage: "linear-gradient(180deg, transparent 0%, black 17%, black 83%, transparent 100%)",
+      }}
     >
       <Each of={chars}>
         {(char) => (
-          <Text onLayout={({ bounds }) => widths.set({ ...widths(), [char()]: bounds.size.width })} style={{ ...FACE, position: "absolute", left: 0, top: 0, opacity: 0, fontSize: size }}>
+          <Text
+            onLayout={({ bounds }) => widths.set({ ...widths(), [char()]: bounds.size.width })}
+            style={{ ...FACE, position: "absolute", left: 0, top: 0, opacity: 0, fontSize: size }}
+          >
             {char()}
           </Text>
         )}
@@ -211,7 +219,16 @@ function RollingTotal(props: { amount: number; size: number; line: number }) {
           const slot = item();
           const strip = slot.char ? [slot.char] : ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
           return (
-            <View style={{ position: "absolute", left: 0, top: 0, width: size, opacity: slot.seen, translate: [slot.x, slot.char ? 0 : slot.roll.mod(10).mul(-line)] }}>
+            <View
+              style={{
+                position: "absolute",
+                left: 0,
+                top: 0,
+                width: size,
+                opacity: slot.seen,
+                translate: [slot.x, slot.char ? 0 : slot.roll.mod(10).mul(-line)],
+              }}
+            >
               <Each of={strip}>{(char) => <Text style={{ ...FACE, fontSize: size, lineHeight: line, height: line }}>{char()}</Text>}</Each>
             </View>
           );
@@ -375,12 +392,36 @@ function MovingTag(props: { vouchers: Vouchers; i: number }) {
   // Up into the bill's line first, then along it: over no other tag's text.
   const x = (t: number) => (SMALL.left - place[i]()) * t * t * (3 - 2 * t) - (TAG.width * (1 - size(t))) / 2;
   const y = (t: number) => (SMALL.top - TAG.top) * (1 - (1 - t) ** 4) - (TAG.height * (1 - size(t))) / 2;
-  const along = (output: (t: number) => number) => at[i].interpolate({ inputRange: steps, outputRange: steps.map(output), extrapolate: "clamp" });
+  const along = (output: (t: number) => number) =>
+    at[i].interpolate({ inputRange: steps, outputRange: steps.map(output), extrapolate: "clamp" });
   return (
-    <View style={{ position: "absolute", left: place[i](), top: TAG.top, width: TAG.width, height: TAG.height, opacity: moving[i], translate: [along(x), along(y)], scale: along(size) }}>
+    <View
+      style={{
+        position: "absolute",
+        left: place[i](),
+        top: TAG.top,
+        width: TAG.width,
+        height: TAG.height,
+        opacity: moving[i],
+        translate: [along(x), along(y)],
+        scale: along(size),
+      }}
+    >
       <Canvas style={{ width: TAG.width, height: TAG.height }} draw={USABLE} />
       <Text
-        style={{ position: "absolute", left: 0, right: 0, top: 32, textAlign: "center", fontSize: 24, lineHeight: 28, fontWeight: "600", color: PAPER_INK, translate: [0, along((t) => 18 * t)], scale: along((t) => 1 + 0.3 * t) }}
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          top: 32,
+          textAlign: "center",
+          fontSize: 24,
+          lineHeight: 28,
+          fontWeight: "600",
+          color: PAPER_INK,
+          translate: [0, along((t) => 18 * t)],
+          scale: along((t) => 1 + 0.3 * t),
+        }}
       >
         {`${list[i].percent}%`}
       </Text>
@@ -394,7 +435,9 @@ function MovingTag(props: { vouchers: Vouchers; i: number }) {
 function TagText(props: { vouchers: Vouchers; i: number; color: string }) {
   return (
     <>
-      <Text style={{ textAlign: "center", fontSize: 13, lineHeight: 17, fontWeight: "600", color: props.color }}>{props.vouchers.list[props.i].code}</Text>
+      <Text style={{ textAlign: "center", fontSize: 13, lineHeight: 17, fontWeight: "600", color: props.color }}>
+        {props.vouchers.list[props.i].code}
+      </Text>
       <Text style={{ textAlign: "center", fontSize: 12, lineHeight: 16, color: props.color }}>{props.vouchers.terms(props.i)}</Text>
     </>
   );
@@ -402,18 +445,57 @@ function TagText(props: { vouchers: Vouchers; i: number; color: string }) {
 
 /** The bill's last line and the tags under it: the way of a tag is all in here. */
 function VoucherLine(props: { vouchers: Vouchers }) {
-  const { list, used, latest, saving, line, pitch, typing, code, said, usable, shown, resting, empty, row, field, tags, focus, type, remove, use, enter, terms, scroll, codeRef } = props.vouchers;
+  const {
+    list,
+    used,
+    latest,
+    saving,
+    line,
+    pitch,
+    typing,
+    code,
+    said,
+    usable,
+    shown,
+    resting,
+    empty,
+    row,
+    field,
+    tags,
+    focus,
+    type,
+    remove,
+    use,
+    enter,
+    terms,
+    scroll,
+    codeRef,
+  } = props.vouchers;
   return (
     <View>
       <View style={{ height: 52, borderBottomLeftRadius: 18, borderBottomRightRadius: 18, backgroundColor: CARD }}>
-        <Text style={{ position: "absolute", left: 16, top: 16, fontSize: 15, lineHeight: 20, color: SOFT, opacity: empty }}>{used() < 0 ? "Pick a voucher below" : ""}</Text>
+        <Text style={{ position: "absolute", left: 16, top: 16, fontSize: 15, lineHeight: 20, color: SOFT, opacity: empty }}>
+          {used() < 0 ? "Pick a voucher below" : ""}
+        </Text>
         <View
           accessibilityElementsHidden={used() < 0}
           importantForAccessibility={used() < 0 ? "no-hide-descendants" : "auto"}
-          style={{ pointerEvents: used() < 0 ? "none" : "auto", position: "absolute", left: 60, right: 12, top: 0, height: 52, flexDirection: "row", alignItems: "center", opacity: line }}
+          style={{
+            pointerEvents: used() < 0 ? "none" : "auto",
+            position: "absolute",
+            left: 60,
+            right: 12,
+            top: 0,
+            height: 52,
+            flexDirection: "row",
+            alignItems: "center",
+            opacity: line,
+          }}
         >
           <Text style={{ flex: 1, fontSize: 15, fontWeight: "500", color: TEXT }}>{list[latest()].code}</Text>
-          <Text style={{ fontSize: 15, fontWeight: "500", fontVariant: ["tabular-nums"], color: PAPER }}>{`−${money(saving(latest()))}`}</Text>
+          <Text
+            style={{ fontSize: 15, fontWeight: "500", fontVariant: ["tabular-nums"], color: PAPER }}
+          >{`−${money(saving(latest()))}`}</Text>
           <Button
             testID="remove"
             disabled={used() < 0}
@@ -437,7 +519,13 @@ function VoucherLine(props: { vouchers: Vouchers }) {
         importantForAccessibility={typing() ? "no-hide-descendants" : "auto"}
         style={{ pointerEvents: typing() ? "none" : "auto", marginTop: TAG.top - 52 - 6, marginLeft: -6, marginRight: -6, opacity: row }}
       >
-        <Scroll horizontal scrollbar={false} onScroll={(e) => scroll(e.offset.x)} style={{ height: TAG.height + 12 }} contentStyle={{ width: (shown().length - 1) * pitch() + TAG.width + 12, height: TAG.height + 12 }}>
+        <Scroll
+          horizontal
+          scrollbar={false}
+          onScroll={(e) => scroll(e.offset.x)}
+          style={{ height: TAG.height + 12 }}
+          contentStyle={{ width: (shown().length - 1) * pitch() + TAG.width + 12, height: TAG.height + 12 }}
+        >
           <Each of={shown()}>
             {(i) => (
               <Button
@@ -449,12 +537,38 @@ function VoucherLine(props: { vouchers: Vouchers }) {
                 class={`transition-transform duration-100 active:scale-[0.97] motion-reduce:transition-none ${RING}`}
                 style={{ position: "absolute", left: 6 + i() * pitch(), top: 6, width: TAG.width, height: TAG.height, borderRadius: 10 }}
               >
-                <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, borderRadius: 10, borderWidth: 1, borderColor: "#3a4f48", alignItems: "center", justifyContent: "center", opacity: used() === i() ? 1 : 0 }}>
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: "#3a4f48",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: used() === i() ? 1 : 0,
+                  }}
+                >
                   <Text style={{ fontSize: 13, color: SOFT }}>In use</Text>
                 </View>
                 <View style={{ width: TAG.width, height: TAG.height, opacity: resting[i()] }}>
                   <Canvas style={{ width: TAG.width, height: TAG.height }} draw={usable(i()) ? USABLE : UNUSABLE} />
-                  <Text style={{ position: "absolute", left: 0, right: 0, top: 32, textAlign: "center", fontSize: 24, lineHeight: 28, fontWeight: "600", color: usable(i()) ? PAPER_INK : SOFT }}>{`${list[i()].percent}%`}</Text>
+                  <Text
+                    style={{
+                      position: "absolute",
+                      left: 0,
+                      right: 0,
+                      top: 32,
+                      textAlign: "center",
+                      fontSize: 24,
+                      lineHeight: 28,
+                      fontWeight: "600",
+                      color: usable(i()) ? PAPER_INK : SOFT,
+                    }}
+                  >{`${list[i()].percent}%`}</Text>
                   <View style={{ position: "absolute", left: 0, right: 0, top: 66 }}>
                     <TagText vouchers={props.vouchers} i={i()} color={usable(i()) ? PAPER_INK : SOFT} />
                   </View>
@@ -468,7 +582,21 @@ function VoucherLine(props: { vouchers: Vouchers }) {
       <View
         accessibilityElementsHidden={!typing()}
         importantForAccessibility={typing() ? "auto" : "no-hide-descendants"}
-        style={{ pointerEvents: typing() ? "auto" : "none", position: "absolute", left: 0, right: 0, top: TAG.top + 26, height: 56, borderRadius: 14, borderWidth: 1, borderColor: "#3a4f48", flexDirection: "row", alignItems: "center", paddingRight: 7, opacity: field }}
+        style={{
+          pointerEvents: typing() ? "auto" : "none",
+          position: "absolute",
+          left: 0,
+          right: 0,
+          top: TAG.top + 26,
+          height: 56,
+          borderRadius: 14,
+          borderWidth: 1,
+          borderColor: "#3a4f48",
+          flexDirection: "row",
+          alignItems: "center",
+          paddingRight: 7,
+          opacity: field,
+        }}
       >
         <If when={typing()}>
           <Input
@@ -499,13 +627,25 @@ function VoucherLine(props: { vouchers: Vouchers }) {
       </View>
 
       <View style={{ marginTop: 4, height: 32, flexDirection: "row", alignItems: "center" }}>
-        <Text accessibilityLiveRegion="polite" style={{ flex: 1, fontSize: 14, lineHeight: 20, color: TEXT }}>{said()}</Text>
-        <Button ref={codeRef} onPress={() => type(!typing())} hitSlop={8} class={LINK} style={{ height: 32, marginRight: -8, paddingLeft: 8, paddingRight: 8, justifyContent: "center" }}>
+        <Text accessibilityLiveRegion="polite" style={{ flex: 1, fontSize: 14, lineHeight: 20, color: TEXT }}>
+          {said()}
+        </Text>
+        <Button
+          ref={codeRef}
+          onPress={() => type(!typing())}
+          hitSlop={8}
+          class={LINK}
+          style={{ height: 32, marginRight: -8, paddingLeft: 8, paddingRight: 8, justifyContent: "center" }}
+        >
           <Text style={{ fontSize: 15, fontWeight: "500", color: TEXT }}>{typing() ? "Cancel" : "Enter code"}</Text>
         </Button>
       </View>
 
-      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ pointerEvents: "none", position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}>
+      <View
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+        style={{ pointerEvents: "none", position: "absolute", left: 0, top: 0, right: 0, bottom: 0 }}
+      >
         <Each of={list.map((_, i) => i)}>{(i) => <MovingTag vouchers={props.vouchers} i={i()} />}</Each>
       </View>
     </View>
@@ -556,7 +696,10 @@ function Booking() {
   };
 
   return (
-    <Scroll style={{ flex: 1, backgroundColor: INK }} contentStyle={{ minHeight: windowSize().height, alignItems: "center", justifyContent: "center", paddingTop: 48, paddingBottom: 32 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: INK }}
+      contentStyle={{ minHeight: windowSize().height, alignItems: "center", justifyContent: "center", paddingTop: 48, paddingBottom: 32 }}
+    >
       <View style={{ width: width() }}>
         <Text role="header" style={{ fontSize: 26, lineHeight: 32, fontWeight: "600", color: TEXT }}>Skerrow to Aldhaven</Text>
         <Text style={{ marginTop: 4, fontSize: 15, lineHeight: 20, color: SOFT }}>Night ferry, Fri 9 Jan, 21:40 to 06:15</Text>
@@ -570,7 +713,18 @@ function Booking() {
                 return (
                   <>
                     <If when={step() > 0}>
-                      <Text style={{ width: 34, textAlign: "center", fontSize: 16, fontWeight: "600", fontVariant: ["tabular-nums"], color: TEXT }}>{String(travellers())}</Text>
+                      <Text
+                        style={{
+                          width: 34,
+                          textAlign: "center",
+                          fontSize: 16,
+                          fontWeight: "600",
+                          fontVariant: ["tabular-nums"],
+                          color: TEXT,
+                        }}
+                      >
+                        {String(travellers())}
+                      </Text>
                     </If>
                     <Button
                       accessibilityLabel={step() > 0 ? "One more traveller" : "One traveller less"}
@@ -603,16 +757,44 @@ function Booking() {
               class={`transition-colors duration-150 motion-reduce:transition-none ${RING}`}
               style={{ width: 46, height: 28, borderRadius: 14, backgroundColor: breakfast() ? "#5f9c86" : "#33473f" }}
             >
-              <View class="transition-transform duration-150 motion-reduce:transition-none" style={{ position: "absolute", left: 3, top: 3, width: 22, height: 22, borderRadius: 11, backgroundColor: TEXT, translate: [breakfast() ? 18 : 0, 0] }} />
+              <View
+                class="transition-transform duration-150 motion-reduce:transition-none"
+                style={{
+                  position: "absolute",
+                  left: 3,
+                  top: 3,
+                  width: 22,
+                  height: 22,
+                  borderRadius: 11,
+                  backgroundColor: TEXT,
+                  translate: [breakfast() ? 18 : 0, 0],
+                }}
+              />
             </Switch>
           </View>
         </View>
 
-        <View style={{ marginTop: 20, paddingTop: 14, paddingLeft: 16, paddingRight: 16, borderTopLeftRadius: 18, borderTopRightRadius: 18, backgroundColor: CARD }}>
+        <View
+          style={{
+            marginTop: 20,
+            paddingTop: 14,
+            paddingLeft: 16,
+            paddingRight: 16,
+            borderTopLeftRadius: 18,
+            borderTopRightRadius: 18,
+            backgroundColor: CARD,
+          }}
+        >
           <View accessible role="image" accessibilityLabel={spoken()}>
-            <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ flexDirection: "row", justifyContent: "space-between" }}>
+            <View
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+              style={{ flexDirection: "row", justifyContent: "space-between" }}
+            >
               <Text style={{ fontSize: 15, lineHeight: 20, color: SOFT }}>Total</Text>
-              <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "500", color: PAPER, opacity: line }}>{`You save ${money(saving(latest()))}`}</Text>
+              <Text
+                style={{ fontSize: 15, lineHeight: 20, fontWeight: "500", color: PAPER, opacity: line }}
+              >{`You save ${money(saving(latest()))}`}</Text>
             </View>
             <RollingTotal amount={total()} size={40} line={48} />
           </View>
@@ -627,7 +809,15 @@ function Booking() {
         <Button
           onPress={() => paid.set(true)}
           class={`bg-[#f1ede2] transition-transform duration-100 hover:bg-[#fffaf0] active:scale-[0.97] motion-reduce:transition-none ${RING}`}
-          style={{ marginTop: 20, height: 54, borderRadius: 14, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6 }}
+          style={{
+            marginTop: 20,
+            height: 54,
+            borderRadius: 14,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 6,
+          }}
         >
           <If when={paid()}>
             <Icon name="check" size={18} tint={INK} />

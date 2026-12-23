@@ -10,7 +10,29 @@
 // `createRoll` the choice; neither knows the screen. `Picture` shows progress
 // in the picture itself. `createLoupe` and `Loupe` look closer at anything that
 // can be drawn larger.
-import { type AnimatedValue, announce, cleanup, createAnimatedValue, Easing, effect, Image, mount, Picker, platform, reduceMotion, Scroll, setColorScheme, Shader, ShaderEffect, signal, type Signal, Text, View, type ViewRef, windowSize } from "nsh";
+import {
+  type AnimatedValue,
+  announce,
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  Image,
+  mount,
+  Picker,
+  platform,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  Shader,
+  ShaderEffect,
+  signal,
+  type Signal,
+  Text,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button, Toggle } from "nsh/base";
 
 // ---- Pictures --------------------------------------------------------------
@@ -504,7 +526,17 @@ const FOCUS = { outlineWidth: 2, outlineColor: "#2b6fd6", outlineOffset: 2 } as 
 function Picture(props: { frame: Frame; width: number; onError?: () => void }) {
   const size = () => ({ width: props.width, height: props.width / RATIO });
   return (
-    <ShaderEffect source={PICTURE} uniforms={{ scene: props.frame.scene, x: props.frame.part[0], y: props.frame.part[1], zoom: props.frame.part[2], load: props.frame.load }} style={size()}>
+    <ShaderEffect
+      source={PICTURE}
+      uniforms={{
+        scene: props.frame.scene,
+        x: props.frame.part[0],
+        y: props.frame.part[1],
+        zoom: props.frame.part[2],
+        load: props.frame.load,
+      }}
+      style={size()}
+    >
       <If when={props.frame.src}>
         <Image src={props.frame.src!} onError={props.onError} style={{ ...size(), objectFit: "cover" }} />
       </If>
@@ -519,7 +551,14 @@ function Pencil(props: { frame: Frame; seed: number; width: number; zoom: number
     <Shader
       source={PENCIL}
       uniforms={{ drawn: props.frame.drawn, seed: props.seed, zoom: props.zoom }}
-      style={{ position: "absolute", left: -over(), top: -over(), width: props.width + 2 * over(), height: props.width / RATIO + 2 * over(), pointerEvents: "none" }}
+      style={{
+        position: "absolute",
+        left: -over(),
+        top: -over(),
+        width: props.width + 2 * over(),
+        height: props.width / RATIO + 2 * over(),
+        pointerEvents: "none",
+      }}
     />
   );
 }
@@ -539,13 +578,27 @@ function Strips(props: { sheet: Sheet; zoom: number }) {
   const holes = () => Math.floor((props.sheet.width - 8) / 17);
   const row = (top: number) => (
     <View style={{ position: "absolute", left: 0, right: 0, top: top * props.zoom, flexDirection: "row", justifyContent: "space-evenly" }}>
-      <Each of={Array.from({ length: holes() }, (_, i) => i)}>{() => <View style={{ width: 8 * props.zoom, height: 6 * props.zoom, borderRadius: 1.5 * props.zoom, backgroundColor: PAGE }} />}</Each>
+      <Each of={Array.from({ length: holes() }, (_, i) => i)}>
+        {() => <View style={{ width: 8 * props.zoom, height: 6 * props.zoom, borderRadius: 1.5 * props.zoom, backgroundColor: PAGE }} />}
+      </Each>
     </View>
   );
   return (
     <Each of={Array.from({ length: props.sheet.rows }, (_, i) => i)}>
       {(i) => (
-        <View accessibilityElementsHidden style={{ position: "absolute", left: 0, top: props.sheet.top(i()) * props.zoom, width: props.sheet.width * props.zoom, height: props.sheet.strip * props.zoom, borderRadius: 3 * props.zoom, backgroundColor: FILM, pointerEvents: "none" }}>
+        <View
+          accessibilityElementsHidden
+          style={{
+            position: "absolute",
+            left: 0,
+            top: props.sheet.top(i()) * props.zoom,
+            width: props.sheet.width * props.zoom,
+            height: props.sheet.strip * props.zoom,
+            borderRadius: 3 * props.zoom,
+            backgroundColor: FILM,
+            pointerEvents: "none",
+          }}
+        >
           {row(4.5)}
           {row(props.sheet.strip - 10.5)}
         </View>
@@ -557,19 +610,42 @@ function Strips(props: { sheet: Sheet; zoom: number }) {
 function Loupe(props: { loupe: LoupeState; sheet: Sheet; frames: Frame[] }) {
   const { x, y, above, shown, radius, zoom } = props.loupe;
   // The point it looks at stays in its middle, however large it shows it.
-  const inside = (value: AnimatedValue) => value.interpolate({ inputRange: [0, 1000], outputRange: [radius, radius - 1000 * zoom], extrapolate: "extend" });
-  const place = (value: AnimatedValue) => value.interpolate({ inputRange: [0, 1000], outputRange: [-radius, 1000 - radius], extrapolate: "extend" });
+  const inside = (value: AnimatedValue) =>
+    value.interpolate({ inputRange: [0, 1000], outputRange: [radius, radius - 1000 * zoom], extrapolate: "extend" });
+  const place = (value: AnimatedValue) =>
+    value.interpolate({ inputRange: [0, 1000], outputRange: [-radius, 1000 - radius], extrapolate: "extend" });
   return (
     <View
       accessibilityElementsHidden
       style={{
-        position: "absolute", left: 0, top: 0, width: radius * 2, height: radius * 2, borderRadius: radius, zIndex: 3, pointerEvents: "none", opacity: shown,
+        position: "absolute",
+        left: 0,
+        top: 0,
+        width: radius * 2,
+        height: radius * 2,
+        borderRadius: radius,
+        zIndex: 3,
+        pointerEvents: "none",
+        opacity: shown,
         boxShadow: "0 0 0 5px #f7f8f6, 0 0 0 6px #1c211d40, 0 14px 30px #1c211d59",
-        transform: [{ translateX: place(x) }, { translateY: place(y).add(above.interpolate({ inputRange: [0, 1000], outputRange: [0, -1000] })) }, { scale: shown.interpolate({ inputRange: [0, 1], outputRange: [0.94, 1] }) }],
+        transform: [
+          { translateX: place(x) },
+          { translateY: place(y).add(above.interpolate({ inputRange: [0, 1000], outputRange: [0, -1000] })) },
+          { scale: shown.interpolate({ inputRange: [0, 1], outputRange: [0.94, 1] }) },
+        ],
       }}
     >
       <View style={{ width: radius * 2, height: radius * 2, borderRadius: radius, overflow: "hidden", backgroundColor: PAGE }}>
-        <View style={{ position: "absolute", left: 0, top: 0, width: props.sheet.width * zoom, height: props.sheet.height * zoom, transform: [{ translateX: inside(x) }, { translateY: inside(y) }] }}>
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: props.sheet.width * zoom,
+            height: props.sheet.height * zoom,
+            transform: [{ translateX: inside(x) }, { translateY: inside(y) }],
+          }}
+        >
           <Strips sheet={props.sheet} zoom={zoom} />
           <Each of={props.loupe.sees().filter((i) => i < props.frames.length)}>
             {(i) => (
@@ -587,7 +663,10 @@ function Loupe(props: { loupe: LoupeState; sheet: Sheet; frames: Frame[] }) {
 
 function Cell(props: { frame: Frame; index: number; sheet: Sheet; roll: Roll; loupe: LoupeState; looked: () => boolean }) {
   const { loupe, roll } = props;
-  const middle = () => ({ x: props.sheet.at(props.index).x + props.sheet.wide / 2, y: props.sheet.at(props.index).y + props.sheet.high / 2 });
+  const middle = () => ({
+    x: props.sheet.at(props.index).x + props.sheet.wide / 2,
+    y: props.sheet.at(props.index).y + props.sheet.high / 2,
+  });
   return (
     <View
       onKeyDown={(e) => {
@@ -614,10 +693,33 @@ function Cell(props: { frame: Frame; index: number; sheet: Sheet; roll: Roll; lo
       </Toggle>
       <Pencil frame={props.frame} seed={props.index} width={props.sheet.wide} zoom={1} />
       <View style={{ height: CAPTION, flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: "600", color: AMBER, fontVariant: ["tabular-nums"] }}>{`${props.index + 1}`}</Text>
+        <Text
+          style={{ fontSize: 12, lineHeight: 16, fontWeight: "600", color: AMBER, fontVariant: ["tabular-nums"] }}
+        >{`${props.index + 1}`}</Text>
         <Text style={{ flex: 1, fontSize: 12, lineHeight: 16, color: DIM, numberOfLines: 1 }}>{props.frame.name}</Text>
-        <If when={props.frame.status() === "failed"} else={<Text style={{ fontSize: 12, lineHeight: 16, color: props.frame.status() === "done" && !props.frame.kept() ? DIM : AMBER, fontVariant: ["tabular-nums"] }}>{state(props.frame)}</Text>}>
-          <Button onPress={() => roll.retry(props.frame)} accessibilityLabel={`Retry ${props.frame.name}`} hitSlop={8} focusVisibleStyle={FOCUS} activeStyle={{ opacity: 0.7 }} style={{ paddingHorizontal: 7, height: 19, borderRadius: 4, justifyContent: "center", backgroundColor: AMBER }}>
+        <If
+          when={props.frame.status() === "failed"}
+          else={
+            <Text
+              style={{
+                fontSize: 12,
+                lineHeight: 16,
+                color: props.frame.status() === "done" && !props.frame.kept() ? DIM : AMBER,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {state(props.frame)}
+            </Text>
+          }
+        >
+          <Button
+            onPress={() => roll.retry(props.frame)}
+            accessibilityLabel={`Retry ${props.frame.name}`}
+            hitSlop={8}
+            focusVisibleStyle={FOCUS}
+            activeStyle={{ opacity: 0.7 }}
+            style={{ paddingHorizontal: 7, height: 19, borderRadius: 4, justifyContent: "center", backgroundColor: AMBER }}
+          >
             <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: "600", color: FILM }}>Retry</Text>
           </Button>
         </If>
@@ -635,9 +737,20 @@ function Action(props: { ref?: (ref: ViewRef) => void; children: string; onPress
       hoverStyle={{ backgroundColor: props.solid ? "#343c36" : "#d3d9d2" }}
       activeStyle={{ scale: 0.97 }}
       focusVisibleStyle={FOCUS}
-      style={{ height: TOUCH, paddingHorizontal: 14, borderRadius: 9, alignItems: "center", justifyContent: "center", backgroundColor: props.disabled ? "#d9ded8" : props.solid ? INK : "#dce1db", transitionProperty: "colors, transform", transitionDuration: 130 }}
+      style={{
+        height: TOUCH,
+        paddingHorizontal: 14,
+        borderRadius: 9,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.disabled ? "#d9ded8" : props.solid ? INK : "#dce1db",
+        transitionProperty: "colors, transform",
+        transitionDuration: 130,
+      }}
     >
-      <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "500", color: props.disabled ? MUTED : props.solid ? "#ffffff" : INK }}>{props.children}</Text>
+      <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "500", color: props.disabled ? MUTED : props.solid ? "#ffffff" : INK }}>
+        {props.children}
+      </Text>
     </Button>
   );
 }
@@ -702,9 +815,17 @@ function App() {
     const fine = pictures.filter((f) => f.file!.size <= LARGEST);
     if (fine.length) roll.add(fine.map((f) => frame(f.name, f.file!.size / MB, -1, [0.5, 0.5, 1], { src: URL.createObjectURL(f.file!) })));
     const no = files.length - fine.length;
-    if (no) roll.say(pictures.length > fine.length ? `${count(no, "file")} left out: pictures up to 25 MB` : `${count(no, "file")} left out: only pictures`, undefined, true);
+    if (no)
+      roll.say(
+        pictures.length > fine.length
+          ? `${count(no, "file")} left out: pictures up to 25 MB`
+          : `${count(no, "file")} left out: only pictures`,
+        undefined,
+        true,
+      );
   };
-  const browse = async () => take(await Picker.pickFiles({ multiple: true, filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "webp"] }] }));
+  const browse = async () =>
+    take(await Picker.pickFiles({ multiple: true, filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "webp"] }] }));
 
   // A button that goes away hands the keyboard on.
   let undoRef: ViewRef | undefined;
@@ -726,7 +847,9 @@ function App() {
         <View style={{ width: width(), gap: 16 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <View style={{ flex: 1 }}>
-              <Text role="header" accessibilityLevel={1} style={{ fontSize: 20, lineHeight: 26, fontWeight: "600", color: INK }}>{ALBUM}</Text>
+              <Text role="header" accessibilityLevel={1} style={{ fontSize: 20, lineHeight: 26, fontWeight: "600", color: INK }}>
+                {ALBUM}
+              </Text>
               <Text style={{ fontSize: 13, lineHeight: 18, color: MUTED, fontVariant: ["tabular-nums"] }}>{progress()}</Text>
             </View>
             <If when={frames().length}>
@@ -772,12 +895,32 @@ function App() {
             onTouchEnd={lower}
             onTouchCancel={lower}
             onPanEnd={platform.desktop ? lower : undefined}
-            style={{ width: width(), height: sheet().height, borderRadius: 3, outlineWidth: over() ? 3 : 0, outlineColor: "#2b6fd6", outlineOffset: 6 }}
+            style={{
+              width: width(),
+              height: sheet().height,
+              borderRadius: 3,
+              outlineWidth: over() ? 3 : 0,
+              outlineColor: "#2b6fd6",
+              outlineOffset: 6,
+            }}
           >
             <Strips sheet={sheet()} zoom={1} />
-            <Each of={frames()}>{(f, i) => <Cell frame={f()} index={i()} sheet={sheet()} roll={roll} loupe={loupe} looked={() => looked} />}</Each>
+            <Each of={frames()}>
+              {(f, i) => <Cell frame={f()} index={i()} sheet={sheet()} roll={roll} loupe={loupe} looked={() => looked} />}
+            </Each>
             <If when={!frames().length}>
-              <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, alignItems: "center", justifyContent: "center", gap: 12 }}>
+              <View
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  bottom: 0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 12,
+                }}
+              >
                 <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "500", color: "#ffffff" }}>Drop pictures here</Text>
                 <View style={{ flexDirection: "row", gap: 8 }}>
                   <Action onPress={browse}>Choose files</Action>
@@ -790,7 +933,9 @@ function App() {
 
           <View style={{ minHeight: TOUCH, flexDirection: "row", alignItems: "center", gap: 12 }}>
             <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 10 }}>
-              <Text style={{ flexShrink: 1, fontSize: 14, lineHeight: 20, color: said()?.bad ? RED : said() ? INK : MUTED }}>{said()?.text ?? (frames().length ? "Press the ones to keep. Hold to look closer." : "")}</Text>
+              <Text style={{ flexShrink: 1, fontSize: 14, lineHeight: 20, color: said()?.bad ? RED : said() ? INK : MUTED }}>
+                {said()?.text ?? (frames().length ? "Press the ones to keep. Hold to look closer." : "")}
+              </Text>
               <If when={said()?.undo}>
                 <Button
                   ref={(r) => (undoRef = r)}

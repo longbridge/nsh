@@ -9,7 +9,27 @@
 // What to take: `createCabinet` is the state (what is open, what lies where,
 // undo). `Sheet` shows one level and holds the next one inside it, so a whole
 // branch moves as one. The drags are the view's own drag and drop props.
-import { type AnimatedValue, announce, Canvas, cleanup, createAnimatedValue, Easing, LayoutAnimation, mount, Path2D, platform, reduceMotion, Scroll, setColorScheme, signal, type Signal, Text, View, type ViewRef, windowSize } from "nsh";
+import {
+  type AnimatedValue,
+  announce,
+  Canvas,
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  LayoutAnimation,
+  mount,
+  Path2D,
+  platform,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  signal,
+  type Signal,
+  Text,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button } from "nsh/base";
 
 // ---- State -----------------------------------------------------------------
@@ -89,7 +109,8 @@ function createCabinet(root: Folder, inbox: Signal<Paper[]>) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(timer));
 
-  const move = (value: AnimatedValue, to: number) => value.timing(to, { duration: reduceMotion() ? 0 : RISE, easing: Easing.out(Easing.cubic) });
+  const move = (value: AnimatedValue, to: number) =>
+    value.timing(to, { duration: reduceMotion() ? 0 : RISE, easing: Easing.out(Easing.cubic) });
   const all = (folder: Folder): Signal<Paper[]>[] => [folder.papers, ...folder.folders.flatMap(all)];
   const pathTo = (to: Folder, at = root): string[] | undefined => {
     if (at === to) return [at.name];
@@ -187,7 +208,15 @@ const FOCUS = { outlineWidth: 2, outlineColor: BLUE, outlineOffset: -2 } as cons
 
 function Label(props: { children: string; muted?: boolean; strong?: boolean; small?: boolean; color?: string }) {
   return (
-    <Text style={{ fontSize: props.small ? 12 : 14, lineHeight: props.small ? 16 : 20, fontWeight: props.strong ? "600" : "400", color: props.color ?? (props.muted ? MUTED : INK), numberOfLines: 1 }}>
+    <Text
+      style={{
+        fontSize: props.small ? 12 : 14,
+        lineHeight: props.small ? 16 : 20,
+        fontWeight: props.strong ? "600" : "400",
+        color: props.color ?? (props.muted ? MUTED : INK),
+        numberOfLines: 1,
+      }}
+    >
       {props.children}
     </Text>
   );
@@ -196,7 +225,19 @@ function Label(props: { children: string; muted?: boolean; strong?: boolean; sma
 /** A sheet of paper with its corner folded. */
 function PaperMark() {
   return (
-    <View style={{ width: 22, height: 28, borderRadius: 3, borderTopRightRadius: 9, backgroundColor: "#ffffff", boxShadow: "0 0 0 1px #20222b38", paddingTop: 10, paddingHorizontal: 5, gap: 3 }}>
+    <View
+      style={{
+        width: 22,
+        height: 28,
+        borderRadius: 3,
+        borderTopRightRadius: 9,
+        backgroundColor: "#ffffff",
+        boxShadow: "0 0 0 1px #20222b38",
+        paddingTop: 10,
+        paddingHorizontal: 5,
+        gap: 3,
+      }}
+    >
       <View style={{ height: 1.5, backgroundColor: "#a9adba" }} />
       <View style={{ height: 1.5, backgroundColor: "#a9adba" }} />
       <View style={{ height: 1.5, width: 7, backgroundColor: "#a9adba" }} />
@@ -208,7 +249,20 @@ function PaperMark() {
 function Held(props: { paper: Paper }) {
   return (
     <View style={{ paddingLeft: 12, paddingTop: 10 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingLeft: 10, paddingRight: 14, borderRadius: 9, backgroundColor: "#ffffff", maxWidth: 240, boxShadow: "0 0 0 1px #20222b1f, 0 10px 22px -8px #20222b66" }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingVertical: 8,
+          paddingLeft: 10,
+          paddingRight: 14,
+          borderRadius: 9,
+          backgroundColor: "#ffffff",
+          maxWidth: 240,
+          boxShadow: "0 0 0 1px #20222b1f, 0 10px 22px -8px #20222b66",
+        }}
+      >
         <PaperMark />
         <View style={{ flexShrink: 1 }}><Label strong>{props.paper.name}</Label></View>
       </View>
@@ -296,10 +350,39 @@ function FolderRow(props: { cabinet: Cabinet; folder: Folder; level: number; row
         hoverStyle={{ backgroundColor: "#20222b0a" }}
         activeStyle={{ backgroundColor: "#20222b14" }}
         focusVisibleStyle={FOCUS}
-        style={{ height: ROW, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, backgroundColor: over() ? folder.hue.head : "#ffffff00" }}
+        style={{
+          height: ROW,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 12,
+          paddingHorizontal: 16,
+          backgroundColor: over() ? folder.hue.head : "#ffffff00",
+        }}
       >
-        <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: "100%", transformOrigin: "left", backgroundColor: folder.hue.icon, opacity: 0.16, transform: [{ scaleX: fill }] }} />
-        <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: "100%", backgroundColor: folder.hue.icon, opacity: flash.interpolate({ inputRange: [0, 1], outputRange: [0, 0.22] }) }} />
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: "100%",
+            transformOrigin: "left",
+            backgroundColor: folder.hue.icon,
+            opacity: 0.16,
+            transform: [{ scaleX: fill }],
+          }}
+        />
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: "100%",
+            backgroundColor: folder.hue.icon,
+            opacity: flash.interpolate({ inputRange: [0, 1], outputRange: [0, 0.22] }),
+          }}
+        />
         <Icon name={folder.icon} size={20} tint={folder.hue.icon} />
         <View style={{ flex: 1 }}><Label>{folder.name}</Label></View>
         <Label small muted={!over()}>{folder.closed ? "Closed" : over() ? "Let go to file" : `${count()}`}</Label>
@@ -319,9 +402,25 @@ function PaperRow(props: { cabinet: Cabinet; paper: Paper; row: number; fresh: b
       dragValue={props.paper}
       dragPreview={<Held paper={props.paper} />}
       class="data-dragging:opacity-40"
-      style={{ height: ROW, cursor: "grab", zIndex: props.fresh ? 1 : 0, translate: [0, away.interpolate({ inputRange: [0, 1], outputRange: [0, from] })] }}
+      style={{
+        height: ROW,
+        cursor: "grab",
+        zIndex: props.fresh ? 1 : 0,
+        translate: [0, away.interpolate({ inputRange: [0, 1], outputRange: [0, from] })],
+      }}
     >
-      <View style={{ height: ROW, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, backgroundColor: props.fresh ? "#ffffff" : "#ffffff00", transitionProperty: "colors", transitionDuration: 250 }}>
+      <View
+        style={{
+          height: ROW,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 12,
+          paddingHorizontal: 16,
+          backgroundColor: props.fresh ? "#ffffff" : "#ffffff00",
+          transitionProperty: "colors",
+          transitionDuration: 250,
+        }}
+      >
         <PaperMark />
         <View style={{ flex: 1 }}><Label strong={props.fresh}>{props.paper.name}</Label></View>
         <Label small muted>{props.fresh ? "Just now" : props.paper.date}</Label>
@@ -365,7 +464,18 @@ function Sheet(props: { cabinet: Cabinet; level: Level; index: number }) {
   const canFile = () => front() && !!cabinet.picked() && !folder.closed;
 
   return (
-    <View style={{ position: "absolute", left: 0, right: 0, top: props.index ? ROW : 0, bottom: 0, translate: [0, level.lift], backgroundColor: folder.hue.sheet, boxShadow: props.index ? "0 -1px 0 0 #20222b1a, 0 -8px 16px -10px #20222b40" : undefined }}>
+    <View
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        top: props.index ? ROW : 0,
+        bottom: 0,
+        translate: [0, level.lift],
+        backgroundColor: folder.hue.sheet,
+        boxShadow: props.index ? "0 -1px 0 0 #20222b1a, 0 -8px 16px -10px #20222b40" : undefined,
+      }}
+    >
       <View
         onDragOver={({ x }) => {
           over.set("head");
@@ -383,11 +493,28 @@ function Sheet(props: { cabinet: Cabinet; level: Level; index: number }) {
           hoverStyle={{ backgroundColor: "#20222b0d" }}
           activeStyle={{ backgroundColor: "#20222b17" }}
           focusVisibleStyle={FOCUS}
-          style={{ height: ROW, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 16, paddingRight: canFile() ? 104 : 16, boxShadow: over() === "head" ? `inset 0 0 0 2px ${folder.hue.icon}` : "none" }}
+          style={{
+            height: ROW,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 12,
+            paddingLeft: 16,
+            paddingRight: canFile() ? 104 : 16,
+            boxShadow: over() === "head" ? `inset 0 0 0 2px ${folder.hue.icon}` : "none",
+          }}
         >
           <Icon name={folder.icon} size={20} tint={folder.hue.icon} />
-          <View style={{ flex: 1 }}><Label strong>{folder.name}</Label></View>
-          <If when={over() === "head" && !folder.closed} else={<If when={covered() || (props.index > 0 && !canFile())}><Icon name={covered() ? "chevron-up" : "chevron-down"} size={16} tint={MUTED} /></If>}>
+          <View style={{ flex: 1 }}>
+            <Label strong>{folder.name}</Label>
+          </View>
+          <If
+            when={over() === "head" && !folder.closed}
+            else={
+              <If when={covered() || (props.index > 0 && !canFile())}>
+                <Icon name={covered() ? "chevron-up" : "chevron-down"} size={16} tint={MUTED} />
+              </If>
+            }
+          >
             <Label small>{covered() ? "Hold to go back" : "Let go to file"}</Label>
           </If>
         </Button>
@@ -398,7 +525,18 @@ function Sheet(props: { cabinet: Cabinet; level: Level; index: number }) {
             hoverStyle={{ backgroundColor: "#2149ad" }}
             activeStyle={{ scale: 0.97 }}
             focusVisibleStyle={{ outlineWidth: 2, outlineColor: BLUE, outlineOffset: 2 }}
-            style={{ position: "absolute", right: 10, top: 7, height: 32, paddingHorizontal: 12, borderRadius: 8, justifyContent: "center", backgroundColor: BLUE, transitionProperty: "colors, transform", transitionDuration: 130 }}
+            style={{
+              position: "absolute",
+              right: 10,
+              top: 7,
+              height: 32,
+              paddingHorizontal: 12,
+              borderRadius: 8,
+              justifyContent: "center",
+              backgroundColor: BLUE,
+              transitionProperty: "colors, transform",
+              transitionDuration: 130,
+            }}
           >
             <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: "#ffffff" }}>File here</Text>
           </Button>
@@ -416,7 +554,10 @@ function Sheet(props: { cabinet: Cabinet; level: Level; index: number }) {
           <View style={{ height: rows().length * ROW + 24 }}>
             <Each of={rows()} key={(row) => row.id}>
               {(row, i) => (
-                <If when={"folders" in row()} else={<PaperRow cabinet={cabinet} paper={row() as Paper} row={i()} fresh={fresh(row() as Paper)} />}>
+                <If
+                  when={"folders" in row()}
+                  else={<PaperRow cabinet={cabinet} paper={row() as Paper} row={i()} fresh={fresh(row() as Paper)} />}
+                >
                   <FolderRow cabinet={cabinet} folder={row() as Folder} level={props.index} row={i()} scrolled={() => scrolled} />
                 </If>
               )}
@@ -448,7 +589,15 @@ function InboxRow(props: { cabinet: Cabinet; paper: Paper }) {
         accessibilityLabel={`${props.paper.name}, from ${props.paper.from}`}
         hoverStyle={{ backgroundColor: picked() ? "#dbe4fb" : "#20222b0a" }}
         focusVisibleStyle={FOCUS}
-        style={{ height: 52, borderRadius: 10, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 12, backgroundColor: picked() ? "#dbe4fb" : "#ffffff00" }}
+        style={{
+          height: 52,
+          borderRadius: 10,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 12,
+          paddingHorizontal: 12,
+          backgroundColor: picked() ? "#dbe4fb" : "#ffffff00",
+        }}
       >
         <PaperMark />
         <View style={{ flex: 1 }}>
@@ -473,27 +622,55 @@ const TEAL: Hue = { icon: "#1f6f78", head: "#d3e8ea", sheet: "#f1f9f9" };
 const PLUM: Hue = { icon: "#7d3f7c", head: "#ecdcec", sheet: "#faf4fa" };
 const OCHRE: Hue = { icon: "#836010", head: "#f0e5c6", sheet: "#fbf8ed" };
 
-const folder = (name: string, hue: Hue, folders: Folder[] = [], papers: Paper[] = [], icon: IconName = "folder", closed = false): Folder => ({ id: ids++, name, hue, folders, papers: signal(papers), icon, closed });
+const folder = (
+  name: string,
+  hue: Hue,
+  folders: Folder[] = [],
+  papers: Paper[] = [],
+  icon: IconName = "folder",
+  closed = false,
+): Folder => ({ id: ids++, name, hue, folders, papers: signal(papers), icon, closed });
 const years = (hue: Hue, name: string, from: string) =>
-  [2026, 2025].map((year) => folder(`${year}`, hue, [], ["Nov", "Aug", "May", "Feb"].map((month) => paper(`${name}, ${month} ${year}`, from, `${month} ${year}`))));
+  [2026, 2025].map((year) =>
+    folder(
+      `${year}`,
+      hue,
+      [],
+      ["Nov", "Aug", "May", "Feb"].map((month) => paper(`${name}, ${month} ${year}`, from, `${month} ${year}`)),
+    ),
+  );
 
 // Made anew for every page: the folders hold what is filed.
-const sampleCabinet = () => folder("Cabinet", PLAIN, [
-  folder("Home", CLAY, [
-    folder("Water", CLAY, years(CLAY, "Water bill", "Water company")),
-    folder("Energy", CLAY, years(CLAY, "Energy bill", "Power company")),
-    folder("Repairs", CLAY, [], [paper("Roof inspection", "Roofer", "Mar 2025")]),
-    folder("Rent and contracts", CLAY, [], [paper("Lease, signed copy", "Landlord", "Jun 2024")]),
-  ]),
-  folder("Car", TEAL, [
-    folder("Insurance", TEAL, [], [paper("Policy 2025", "Insurer", "Dec 2025")]),
-    folder("Service", TEAL, [], [paper("Brakes and tyres", "Garage", "Oct 2025")]),
-    folder("Parking and tolls", TEAL),
-  ]),
-  folder("Health", PLUM, [folder("Dentist", PLUM), folder("Optician", PLUM, [], [paper("Eye test", "Optician", "Sep 2025")])]),
-  folder("Work", OCHRE, [folder("Payslips", OCHRE, years(OCHRE, "Payslip", "Employer")), folder("Expenses", OCHRE)]),
-  folder("Taxes 2024", PLAIN, [], [paper("Return, as filed", "Tax office", "Apr 2025"), paper("Receipt", "Tax office", "May 2025")], "lock", true),
-], [], "layers");
+const sampleCabinet = () =>
+  folder(
+    "Cabinet",
+    PLAIN,
+    [
+      folder("Home", CLAY, [
+        folder("Water", CLAY, years(CLAY, "Water bill", "Water company")),
+        folder("Energy", CLAY, years(CLAY, "Energy bill", "Power company")),
+        folder("Repairs", CLAY, [], [paper("Roof inspection", "Roofer", "Mar 2025")]),
+        folder("Rent and contracts", CLAY, [], [paper("Lease, signed copy", "Landlord", "Jun 2024")]),
+      ]),
+      folder("Car", TEAL, [
+        folder("Insurance", TEAL, [], [paper("Policy 2025", "Insurer", "Dec 2025")]),
+        folder("Service", TEAL, [], [paper("Brakes and tyres", "Garage", "Oct 2025")]),
+        folder("Parking and tolls", TEAL),
+      ]),
+      folder("Health", PLUM, [folder("Dentist", PLUM), folder("Optician", PLUM, [], [paper("Eye test", "Optician", "Sep 2025")])]),
+      folder("Work", OCHRE, [folder("Payslips", OCHRE, years(OCHRE, "Payslip", "Employer")), folder("Expenses", OCHRE)]),
+      folder(
+        "Taxes 2024",
+        PLAIN,
+        [],
+        [paper("Return, as filed", "Tax office", "Apr 2025"), paper("Receipt", "Tax office", "May 2025")],
+        "lock",
+        true,
+      ),
+    ],
+    [],
+    "layers",
+  );
 
 const INBOX = [
   paper("Water bill, December", "Water company", "Today"),
@@ -523,7 +700,9 @@ function App() {
         <View style={{ flexDirection: wide() ? "row" : "column", gap: wide() ? 36 : 18 }}>
           <View style={{ width: wide() ? 330 : full(), gap: 10 }}>
             <View style={{ paddingHorizontal: 12, gap: 2 }}>
-              <Text role="header" accessibilityLevel={1} style={{ fontSize: 22, lineHeight: 28, fontWeight: "600", color: INK }}>To file</Text>
+              <Text role="header" accessibilityLevel={1} style={{ fontSize: 22, lineHeight: 28, fontWeight: "600", color: INK }}>
+                To file
+              </Text>
               <Label muted>{inbox().length ? `${inbox().length} ${inbox().length === 1 ? "paper" : "papers"}` : "All filed"}</Label>
             </View>
             <Scroll style={{ height: wide() ? 300 : 234 }}>
@@ -536,16 +715,31 @@ function App() {
               onKeyDown={(e) => {
                 if (e.key === "Escape" && cabinet.depth() > 0) cabinet.shut(cabinet.depth() - 1);
               }}
-              style={{ height: wide() ? 470 : 390, borderRadius: 14, overflow: "hidden", backgroundColor: "#ffffff", boxShadow: "0 0 0 1px #20222b1a, 0 14px 30px -18px #20222b59" }}
+              style={{
+                height: wide() ? 470 : 390,
+                borderRadius: 14,
+                overflow: "hidden",
+                backgroundColor: "#ffffff",
+                boxShadow: "0 0 0 1px #20222b1a, 0 14px 30px -18px #20222b59",
+              }}
             >
               <Sheet cabinet={cabinet} level={cabinet.levels()[0]!} index={0} />
             </View>
             <View style={{ minHeight: 36, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 4 }}>
               <View style={{ flex: 1 }}>
-                <Text style={{ fontSize: 13, lineHeight: 18, color: cabinet.problem() ? "#a02f22" : MUTED, numberOfLines: 2 }}>{status()}</Text>
+                <Text style={{ fontSize: 13, lineHeight: 18, color: cabinet.problem() ? "#a02f22" : MUTED, numberOfLines: 2 }}>
+                  {status()}
+                </Text>
               </View>
               <If when={cabinet.last() && !cabinet.problem()}>
-                <Button onPress={cabinet.undo} hitSlop={platform.desktop ? 0 : 6} hoverStyle={{ backgroundColor: "#d5d9e5" }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS} style={{ height: 32, paddingHorizontal: 12, borderRadius: 8, justifyContent: "center", backgroundColor: "#dfe2ec" }}>
+                <Button
+                  onPress={cabinet.undo}
+                  hitSlop={platform.desktop ? 0 : 6}
+                  hoverStyle={{ backgroundColor: "#d5d9e5" }}
+                  activeStyle={{ scale: 0.97 }}
+                  focusVisibleStyle={FOCUS}
+                  style={{ height: 32, paddingHorizontal: 12, borderRadius: 8, justifyContent: "center", backgroundColor: "#dfe2ec" }}
+                >
                   <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: INK }}>Undo</Text>
                 </Button>
               </If>

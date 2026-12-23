@@ -232,7 +232,16 @@ export function CodeStrip(props: CodeStripProps) {
       <View accessibilityElementsHidden style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, pointerEvents: "none" }}>
         <Each of={indexes.slice(1)}>
           {(i: () => number) => (
-            <View style={{ position: "absolute", left: i() * step() - 0.5, top: 26, width: 1, height: STRIP.height - 52, backgroundColor: "#b4bec7" }} />
+            <View
+              style={{
+                position: "absolute",
+                left: i() * step() - 0.5,
+                top: 26,
+                width: 1,
+                height: STRIP.height - 52,
+                backgroundColor: "#b4bec7",
+              }}
+            />
           )}
         </Each>
         <View
@@ -294,7 +303,13 @@ export function CodeStrip(props: CodeStripProps) {
           }}
         >
           <View
-            style={{ flexDirection: "row", alignItems: "center", gap: 9, opacity: cover() === "open" ? 1 : 0, ...change("opacity", cover() === "open" ? 140 : 60, cover() === "open" ? 110 : 0) }}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 9,
+              opacity: cover() === "open" ? 1 : 0,
+              ...change("opacity", cover() === "open" ? 140 : 60, cover() === "open" ? 110 : 0),
+            }}
           >
             <Image src={CHECK} style={{ pointerEvents: "none", width: 22, height: 22, tintColor: "#ffffff" }} />
             <Text style={{ fontSize: 18, lineHeight: 26, fontWeight: "600", color: "#ffffff" }}>{props.done}</Text>
@@ -325,7 +340,17 @@ export function CodeStrip(props: CodeStripProps) {
           focused.set(false);
           props.onFocusChange?.(false);
         }}
-        style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, borderRadius: STRIP.radius, color: "transparent", caretColor: "transparent", selectionColor: "transparent" }}
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          right: 0,
+          bottom: 0,
+          borderRadius: STRIP.radius,
+          color: "transparent",
+          caretColor: "transparent",
+          selectionColor: "transparent",
+        }}
       />
     </View>
   );
@@ -337,7 +362,11 @@ const FOCUS = "focus-visible:outline-2 focus-visible:outline-blue-700";
 /** Digits large enough for a thumb, and for gloves. */
 export function Keypad(props: { height: number; disabled?: boolean; onDigit: (digit: string) => void; onBack: () => void }) {
   return (
-    <View role="group" accessibilityLabel="Digits" style={{ flexDirection: "row", flexWrap: "wrap", opacity: props.disabled ? 0.35 : 1, ...change("opacity", 140) }}>
+    <View
+      role="group"
+      accessibilityLabel="Digits"
+      style={{ flexDirection: "row", flexWrap: "wrap", opacity: props.disabled ? 0.35 : 1, ...change("opacity", 140) }}
+    >
       <Each of={KEYS}>
         {(key: () => string) => (
           <View style={{ width: "33.333%", height: props.height, padding: 3 }}>
@@ -349,7 +378,9 @@ export function Keypad(props: { height: number; disabled?: boolean; onDigit: (di
                 class={`flex-1 items-center justify-center rounded-xl hover:bg-[#eef2f5] active:bg-[#dbe3e9] ${FOCUS}`}
                 style={{ cursor: "pointer" }}
               >
-                <Text style={{ fontSize: key() === "back" ? 16 : 27, lineHeight: 34, fontWeight: "500", color: INK }}>{key() === "back" ? "Delete" : key()}</Text>
+                <Text style={{ fontSize: key() === "back" ? 16 : 27, lineHeight: 34, fontWeight: "500", color: INK }}>
+                  {key() === "back" ? "Delete" : key()}
+                </Text>
               </Button>
             </If>
           </View>
@@ -393,7 +424,13 @@ interface Stop {
 
 const STOPS: Stop[] = [
   { name: "Ines Adler", address: "14 Wickerby Lane, 2nd floor", parcels: "2 parcels", distance: "350 m", codes: ["4827", "9016"] },
-  { name: "Tomas Kestrel-Whitcombe", address: "3 Old Quernstone Road, Unit 12, side door", parcels: "1 parcel", distance: "1.2 km", codes: ["3358", "7241"] },
+  {
+    name: "Tomas Kestrel-Whitcombe",
+    address: "3 Old Quernstone Road, Unit 12, side door",
+    parcels: "1 parcel",
+    distance: "1.2 km",
+    codes: ["3358", "7241"],
+  },
   { name: "Noor Haddad", address: "88 Pippinthorn Hill", parcels: "3 parcels", distance: "600 m", codes: ["6190", "2574"] },
 ];
 const FIRST = 7;
@@ -520,7 +557,10 @@ function Handover() {
           <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>{`Stop ${number()} of ${ROUND}`}</Text>
           <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "600", color: INK }}>{stop().parcels}</Text>
         </View>
-        <Text role="header" style={{ numberOfLines: 1, marginTop: 8, fontSize: 25, lineHeight: 32, fontWeight: "700", letterSpacing: -0.4, color: INK }}>
+        <Text
+          role="header"
+          style={{ numberOfLines: 1, marginTop: 8, fontSize: 25, lineHeight: 32, fontWeight: "700", letterSpacing: -0.4, color: INK }}
+        >
           {stop().name}
         </Text>
         <Text style={{ numberOfLines: 1, fontSize: 16, lineHeight: 24, color: MUTED }}>{stop().address}</Text>
@@ -546,7 +586,15 @@ function Handover() {
         <View style={{ height: 44 + 4 * key() + 50 }}>
           <Phase active={!done()}>
             <View style={{ height: 44, justifyContent: "center" }}>
-              <Text style={{ fontSize: 15, lineHeight: 22, textAlign: "center", fontWeight: note() === "wrong" || note() === "locked" ? "600" : "400", color: note() === "wrong" || note() === "locked" ? RED : MUTED }}>
+              <Text
+                style={{
+                  fontSize: 15,
+                  lineHeight: 22,
+                  textAlign: "center",
+                  fontWeight: note() === "wrong" || note() === "locked" ? "600" : "400",
+                  color: note() === "wrong" || note() === "locked" ? RED : MUTED,
+                }}
+              >
                 {say()}
               </Text>
             </View>
@@ -562,16 +610,22 @@ function Handover() {
               class={`mt-1.5 h-11 items-center justify-center rounded-xl transition-colors duration-100 ${FOCUS} ${locked() ? "bg-[#16222e] hover:bg-[#27384a] active:bg-[#0c141c]" : "hover:bg-[#eef2f5] active:bg-[#dbe3e9]"}`}
               style={{ cursor: "pointer" }}
             >
-              <Text style={{ fontSize: 15, lineHeight: 22, fontWeight: "600", color: locked() ? "#ffffff" : INK }}>{`Send ${first()} a new code`}</Text>
+              <Text
+                style={{ fontSize: 15, lineHeight: 22, fontWeight: "600", color: locked() ? "#ffffff" : INK }}
+              >{`Send ${first()} a new code`}</Text>
             </Button>
           </Phase>
           <Phase active={done()}>
             <View style={{ flex: 1, justifyContent: "space-between", paddingTop: 26 }}>
               <View style={{ gap: 2 }}>
                 <Text style={{ fontSize: 14, lineHeight: 20, color: MUTED }}>Next stop</Text>
-                <Text style={{ numberOfLines: 1, fontSize: 22, lineHeight: 30, fontWeight: "600", letterSpacing: -0.3, color: INK }}>{next().name}</Text>
+                <Text style={{ numberOfLines: 1, fontSize: 22, lineHeight: 30, fontWeight: "600", letterSpacing: -0.3, color: INK }}>
+                  {next().name}
+                </Text>
                 <Text style={{ numberOfLines: 1, fontSize: 16, lineHeight: 24, color: MUTED }}>{next().address}</Text>
-                <Text style={{ marginTop: 10, fontSize: 15, lineHeight: 22, color: INK }}>{`${next().parcels} · ${next().distance} away`}</Text>
+                <Text
+                  style={{ marginTop: 10, fontSize: 15, lineHeight: 22, color: INK }}
+                >{`${next().parcels} · ${next().distance} away`}</Text>
               </View>
               <Button
                 ref={(it) => (goButton = it)}
@@ -580,7 +634,9 @@ function Handover() {
                 class={`mt-5 h-13 items-center justify-center rounded-2xl bg-[#16222e] hover:bg-[#27384a] active:bg-[#0c141c] active:scale-98 focus-visible:outline-offset-2 ${FOCUS}`}
                 style={{ cursor: "pointer" }}
               >
-                <Text style={{ fontSize: 17, lineHeight: 24, fontWeight: "600", color: "#ffffff" }}>{`Go to stop ${(number() % ROUND) + 1}`}</Text>
+                <Text
+                  style={{ fontSize: 17, lineHeight: 24, fontWeight: "600", color: "#ffffff" }}
+                >{`Go to stop ${(number() % ROUND) + 1}`}</Text>
               </Button>
             </View>
           </Phase>
@@ -597,7 +653,10 @@ function App() {
   setColorScheme("light");
   return (
     <View style={{ flex: 1, backgroundColor: windowSize().width < 480 ? "#ffffff" : "#edf1f4" }}>
-      <Scroll style={{ flex: 1 }} contentStyle={{ minHeight: windowSize().height, alignItems: "center", justifyContent: "center", paddingVertical: 16 }}>
+      <Scroll
+        style={{ flex: 1 }}
+        contentStyle={{ minHeight: windowSize().height, alignItems: "center", justifyContent: "center", paddingVertical: 16 }}
+      >
         <Handover />
       </Scroll>
     </View>

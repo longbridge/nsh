@@ -9,7 +9,26 @@
 // What to take: `createSending` is the job and its limits. `Block` draws a
 // picture and a height, from animated values; the finger, the slider and the
 // button all move the same height.
-import { type AnimatedValue, announce, cleanup, createAnimatedValue, Easing, effect, Image, mount, Picker, platform, reduceMotion, Scroll, setColorScheme, ShaderEffect, signal, Text, View, windowSize } from "nsh";
+import {
+  type AnimatedValue,
+  announce,
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  Image,
+  mount,
+  Picker,
+  platform,
+  reduceMotion,
+  Scroll,
+  setColorScheme,
+  ShaderEffect,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import { Button, Slider } from "nsh/base";
 
 // ---- The picture that is there at first ------------------------------------
@@ -280,12 +299,36 @@ const RED = "#a5341f";
 const FOCUS = { outlineWidth: 2, outlineColor: "#2b6fd6", outlineOffset: 2 } as const;
 
 /** The stage: the picture as a block of `height`, before a slot of `slot`. */
-function Block(props: { picture: Picture; width: number; height: AnimatedValue; slot: AnimatedValue; away: AnimatedValue; shown: AnimatedValue; dent: AnimatedValue; dentX: AnimatedValue; dentY: AnimatedValue; loss: number; fits: boolean; onError: () => void }) {
+function Block(props: {
+  picture: Picture;
+  width: number;
+  height: AnimatedValue;
+  slot: AnimatedValue;
+  away: AnimatedValue;
+  shown: AnimatedValue;
+  dent: AnimatedValue;
+  dentX: AnimatedValue;
+  dentY: AnimatedValue;
+  loss: number;
+  fits: boolean;
+  onError: () => void;
+}) {
   const size = () => ({ width: props.width, height: (props.width * STAGE.height) / STAGE.width });
   return (
     <ShaderEffect
       source={BLOCK}
-      uniforms={{ height: props.height, slot: props.slot, away: props.away, dent: props.dent, dent_x: props.dentX, dent_y: props.dentY, loss: props.loss, fits: props.fits ? 1 : 0, shown: props.shown, drawn: props.picture.src ? 0 : props.picture.kind }}
+      uniforms={{
+        height: props.height,
+        slot: props.slot,
+        away: props.away,
+        dent: props.dent,
+        dent_x: props.dentX,
+        dent_y: props.dentY,
+        loss: props.loss,
+        fits: props.fits ? 1 : 0,
+        shown: props.shown,
+        drawn: props.picture.src ? 0 : props.picture.kind,
+      }}
       style={size()}
     >
       <If when={props.picture.src}>
@@ -323,7 +366,8 @@ function App() {
   const dentY = createAnimatedValue(0);
   const finger = createAnimatedValue(0);
   const still = () => reduceMotion();
-  const glide = (value: AnimatedValue, to: number, duration = 260) => value.timing(to, { duration: still() ? 0 : duration, easing: Easing.out(Easing.cubic) });
+  const glide = (value: AnimatedValue, to: number, duration = 260) =>
+    value.timing(to, { duration: still() ? 0 : duration, easing: Easing.out(Easing.cubic) });
 
   effect(() => {
     glide(slot, thick(place().limit) + 3);
@@ -418,11 +462,34 @@ function App() {
               over.set(false);
               if (state() !== "sending") take(e.files);
             }}
-            style={{ width: width(), height: STAGE.height * scale(), borderRadius: 16, overflow: "hidden", outlineWidth: over() ? 3 : 0, outlineColor: "#2b6fd6", outlineOffset: 3 }}
+            style={{
+              width: width(),
+              height: STAGE.height * scale(),
+              borderRadius: 16,
+              overflow: "hidden",
+              outlineWidth: over() ? 3 : 0,
+              outlineColor: "#2b6fd6",
+              outlineOffset: 3,
+            }}
           >
-            <Block picture={picture()} width={width()} height={height} slot={slot} away={away} shown={shown} dent={dent} dentX={dentX} dentY={dentY} loss={Math.max(0, Math.min(1, 1.15 - (size() / picture().size) * 4.2)) * 0.85} fits={sending.fits()} onError={unreadable} />
+            <Block
+              picture={picture()}
+              width={width()}
+              height={height}
+              slot={slot}
+              away={away}
+              shown={shown}
+              dent={dent}
+              dentX={dentX}
+              dentY={dentY}
+              loss={Math.max(0, Math.min(1, 1.15 - (size() / picture().size) * 4.2)) * 0.85}
+              fits={sending.fits()}
+              onError={unreadable}
+            />
             <View style={{ position: "absolute", left: 0, right: 0, top: onWall(158), alignItems: "center", pointerEvents: "none" }}>
-              <Text style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: INK }}>{`${place().name}, up to ${place().limit} MB`}</Text>
+              <Text
+                style={{ fontSize: 14, lineHeight: 18, fontWeight: "600", color: INK }}
+              >{`${place().name}, up to ${place().limit} MB`}</Text>
             </View>
             <View
               testID="block"
@@ -450,19 +517,42 @@ function App() {
                 held.set(false);
                 dent.spring(0, { stiffness: 210, damping: 24 });
               }}
-              style={{ position: "absolute", left: 0, right: 0, top: "38%", bottom: 0, cursor: busy() ? "default" : held() ? "grabbing" : "grab" }}
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                top: "38%",
+                bottom: 0,
+                cursor: busy() ? "default" : held() ? "grabbing" : "grab",
+              }}
             />
           </View>
 
           <View style={{ paddingHorizontal: 4, gap: 10 }}>
             <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 12 }}>
-              <Text style={{ fontSize: 38, lineHeight: 42, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"], letterSpacing: -0.8 }}>{mb(size())}</Text>
+              <Text
+                style={{ fontSize: 38, lineHeight: 42, fontWeight: "600", color: INK, fontVariant: ["tabular-nums"], letterSpacing: -0.8 }}
+              >
+                {mb(size())}
+              </Text>
               <View style={{ flex: 1, paddingBottom: 4 }}>
                 <Text style={{ fontSize: 13, lineHeight: 17, color: INK, numberOfLines: 1 }}>{picture().name}</Text>
                 <View style={{ flexDirection: "row", gap: 8 }}>
                   <Text style={{ fontSize: 13, lineHeight: 17, color: MUTED }}>{`Was ${mb(picture().size)}`}</Text>
-                  <Button onPress={browse} disabled={state() === "sending"} accessibilityLabel="Choose another picture" hitSlop={10} focusVisibleStyle={FOCUS} activeStyle={{ opacity: 0.6 }} style={{ borderRadius: 3 }}>
-                    <Text style={{ fontSize: 13, lineHeight: 17, color: state() === "sending" ? MUTED : INK, textDecorationLine: "underline" }}>Choose another</Text>
+                  <Button
+                    onPress={browse}
+                    disabled={state() === "sending"}
+                    accessibilityLabel="Choose another picture"
+                    hitSlop={10}
+                    focusVisibleStyle={FOCUS}
+                    activeStyle={{ opacity: 0.6 }}
+                    style={{ borderRadius: 3 }}
+                  >
+                    <Text
+                      style={{ fontSize: 13, lineHeight: 17, color: state() === "sending" ? MUTED : INK, textDecorationLine: "underline" }}
+                    >
+                      Choose another
+                    </Text>
                   </Button>
                 </View>
               </View>
@@ -483,17 +573,38 @@ function App() {
                 indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: "#d5d1c6" }}
                 rangeStyle={{ backgroundColor: sending.fits() ? "#2e7d5c" : "#c44c33", borderRadius: 2 }}
                 thumbClass="focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[#20302d]"
-                thumbStyle={{ width: 20, height: 20, borderRadius: 10, backgroundColor: "#ffffff", boxShadow: "0 0 0 1px #20302d33, 0 2px 5px #20302d33" }}
+                thumbStyle={{
+                  width: 20,
+                  height: 20,
+                  borderRadius: 10,
+                  backgroundColor: "#ffffff",
+                  boxShadow: "0 0 0 1px #20302d33, 0 2px 5px #20302d33",
+                }}
               />
               <If when={place().limit < picture().size}>
-                <View style={{ position: "absolute", top: 22, left: `${((place().limit - sending.least()) / (picture().size - sending.least())) * 100}%`, width: 2, height: 7, marginLeft: -1, borderRadius: 1, backgroundColor: MUTED }} />
+                <View
+                  style={{
+                    position: "absolute",
+                    top: 22,
+                    left: `${((place().limit - sending.least()) / (picture().size - sending.least())) * 100}%`,
+                    width: 2,
+                    height: 7,
+                    marginLeft: -1,
+                    borderRadius: 1,
+                    backgroundColor: MUTED,
+                  }}
+                />
               </If>
             </View>
             <View accessibilityLiveRegion="polite">
               <Text style={{ fontSize: 14, lineHeight: 20, color: bad() ? RED : INK }}>{line()}</Text>
             </View>
             <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 10 }}>
-              <View role="radiogroup" accessibilityLabel="Send to" style={{ flexDirection: "row", padding: 3, borderRadius: 11, backgroundColor: FIELD }}>
+              <View
+                role="radiogroup"
+                accessibilityLabel="Send to"
+                style={{ flexDirection: "row", padding: 3, borderRadius: 11, backgroundColor: FIELD }}
+              >
                 <Each of={PLACES}>
                   {(to) => (
                     <Button
@@ -503,15 +614,43 @@ function App() {
                       accessibilityState={{ checked: place() === to() }}
                       accessibilityLabel={`${to().name}, up to ${to().limit} MB`}
                       focusVisibleStyle={FOCUS}
-                      style={{ height: platform.desktop ? 32 : 40, paddingHorizontal: 12, borderRadius: 8, justifyContent: "center", backgroundColor: place() === to() ? "#ffffff" : "#ffffff00", transitionProperty: "colors", transitionDuration: 130 }}
+                      style={{
+                        height: platform.desktop ? 32 : 40,
+                        paddingHorizontal: 12,
+                        borderRadius: 8,
+                        justifyContent: "center",
+                        backgroundColor: place() === to() ? "#ffffff" : "#ffffff00",
+                        transitionProperty: "colors",
+                        transitionDuration: 130,
+                      }}
                     >
-                      <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: place() === to() ? INK : MUTED }}>{to().name}</Text>
+                      <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: place() === to() ? INK : MUTED }}>
+                        {to().name}
+                      </Text>
                     </Button>
                   )}
                 </Each>
               </View>
-              <Button onPress={main().onPress} hoverStyle={{ backgroundColor: main().solid ? "#2b6055" : "#dad6cc" }} activeStyle={{ scale: 0.97 }} focusVisibleStyle={FOCUS} style={{ height: platform.desktop ? 38 : 46, minWidth: 116, paddingHorizontal: 16, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: main().solid ? GREEN : FIELD, transitionProperty: "colors, transform", transitionDuration: 130 }}>
-                <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "500", color: main().solid ? "#ffffff" : INK }}>{main().label}</Text>
+              <Button
+                onPress={main().onPress}
+                hoverStyle={{ backgroundColor: main().solid ? "#2b6055" : "#dad6cc" }}
+                activeStyle={{ scale: 0.97 }}
+                focusVisibleStyle={FOCUS}
+                style={{
+                  height: platform.desktop ? 38 : 46,
+                  minWidth: 116,
+                  paddingHorizontal: 16,
+                  borderRadius: 10,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: main().solid ? GREEN : FIELD,
+                  transitionProperty: "colors, transform",
+                  transitionDuration: 130,
+                }}
+              >
+                <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "500", color: main().solid ? "#ffffff" : INK }}>
+                  {main().label}
+                </Text>
               </Button>
             </View>
           </View>

@@ -213,7 +213,9 @@ function App() {
     </View>
   );
   const Label = (props: { top: number; children: string }) => (
-    <Text style={{ position: "absolute", left: u(INSET + 18), top: props.top, fontSize: u(13), fontWeight: "500", color: "#66635b" }}>{props.children}</Text>
+    <Text style={{ position: "absolute", left: u(INSET + 18), top: props.top, fontSize: u(13), fontWeight: "500", color: "#66635b" }}>
+      {props.children}
+    </Text>
   );
   const row = { position: "absolute", left: 0, right: 0, height: u(SLOT) } as const;
   const inner = {
@@ -232,15 +234,27 @@ function App() {
   return (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: "#f3f2ed", overflow: "hidden" }}>
       <View style={{ width: width() }}>
-        <Text style={{ fontSize: u(24), fontWeight: "600", color: "#1d1c19", marginBottom: u(24), marginLeft: u(INSET + 18) }}>{SERVICE}</Text>
+        <Text style={{ fontSize: u(24), fontWeight: "600", color: "#1d1c19", marginBottom: u(24), marginLeft: u(INSET + 18) }}>
+          {SERVICE}
+        </Text>
 
         <View style={{ height: u(top + WAY + SLOT) }}>
           <Label top={0}>Production</Label>
           {/* It makes way for the version that comes down past it. */}
-          <View style={{ position: "absolute", left: 0, right: 0, top: u(WAY), opacity: down.interpolate({ inputRange: [0, 0.12, 0.75, 1], outputRange: [1, 0, 0, 1], extrapolate: "clamp" }) }}>
+          <View
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              top: u(WAY),
+              opacity: down.interpolate({ inputRange: [0, 0.12, 0.75, 1], outputRange: [1, 0, 0, 1], extrapolate: "clamp" }),
+            }}
+          >
             <Label top={0}>Staging</Label>
           </View>
-          <View style={{ ...row, top: u(top + WAY), borderRadius: u(27), borderWidth: 1.5, borderColor: "#dedbd3", backgroundColor: "#eceae4" }} />
+          <View
+            style={{ ...row, top: u(top + WAY), borderRadius: u(27), borderWidth: 1.5, borderColor: "#dedbd3", backgroundColor: "#eceae4" }}
+          />
           <View style={{ ...row, top: u(top), borderRadius: u(27), backgroundColor: "#eceae4" }}>
             <Shader
               source={PLACE}
@@ -249,7 +263,14 @@ function App() {
             />
           </View>
 
-          <View style={{ ...row, top: u(top), pointerEvents: "none", translate: [0, down.interpolate({ inputRange: [0, 1], outputRange: [0, u(WAY)] })] }}>
+          <View
+            style={{
+              ...row,
+              top: u(top),
+              pointerEvents: "none",
+              translate: [0, down.interpolate({ inputRange: [0, 1], outputRange: [0, u(WAY)] })],
+            }}
+          >
             <View style={inner}>
               <Version name={LAST.version}>
                 <Note when={step() === "staged"}>{LAST.note}</Note>
@@ -263,7 +284,11 @@ function App() {
             testID="release"
             role="button"
             focusable={step() === "staged"}
-            accessibilityLabel={step() === "staged" ? `Release ${NEXT.version} to production` : `${NEXT.version}, ${step() === "live" ? "live" : "rolling out"}`}
+            accessibilityLabel={
+              step() === "staged"
+                ? `Release ${NEXT.version} to production`
+                : `${NEXT.version}, ${step() === "live" ? "live" : "rolling out"}`
+            }
             disabled={step() !== "staged"}
             onPress={tap}
             pan={step() === "staged" ? { y } : undefined}
@@ -272,9 +297,17 @@ function App() {
             onPanStart={() => held.timing(1, { duration: 120 })}
             onPanEnd={letGo}
             class="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700"
-            style={{ ...row, top: u(top + WAY), borderRadius: u(27), cursor: step() === "staged" ? "grab" : "default", translate: [0, lifted()] }}
+            style={{
+              ...row,
+              top: u(top + WAY),
+              borderRadius: u(27),
+              cursor: step() === "staged" ? "grab" : "default",
+              translate: [0, lifted()],
+            }}
           >
-            <View style={{ ...inner, backgroundColor: "#ffffff", boxShadow: "0 0 0 1px rgba(40,36,24,0.07), 0 1px 3px rgba(40,36,24,0.10)" }}>
+            <View
+              style={{ ...inner, backgroundColor: "#ffffff", boxShadow: "0 0 0 1px rgba(40,36,24,0.07), 0 1px 3px rgba(40,36,24,0.10)" }}
+            >
               <View
                 style={{
                   position: "absolute",
@@ -294,9 +327,26 @@ function App() {
                   Live just now
                 </Note>
               </Version>
-              <View style={{ width: u(40), height: u(40), borderRadius: u(20), alignItems: "center", justifyContent: "center", backgroundColor: "#1d1c19", overflow: "hidden" }}>
+              <View
+                style={{
+                  width: u(40),
+                  height: u(40),
+                  borderRadius: u(20),
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: "#1d1c19",
+                  overflow: "hidden",
+                }}
+              >
                 <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, backgroundColor: "#17704a", opacity: live }} />
-                <Shader source={SIGN} uniforms={{ arrow: live.interpolate({ inputRange: [0, 0.3], outputRange: [1, 0], extrapolate: "clamp" }), tick: live.interpolate({ inputRange: [0.2, 1], outputRange: [0, 1], extrapolate: "clamp" }) }} style={{ width: u(20), height: u(20) }} />
+                <Shader
+                  source={SIGN}
+                  uniforms={{
+                    arrow: live.interpolate({ inputRange: [0, 0.3], outputRange: [1, 0], extrapolate: "clamp" }),
+                    tick: live.interpolate({ inputRange: [0.2, 1], outputRange: [0, 1], extrapolate: "clamp" }),
+                  }}
+                  style={{ width: u(20), height: u(20) }}
+                />
               </View>
             </View>
           </View>

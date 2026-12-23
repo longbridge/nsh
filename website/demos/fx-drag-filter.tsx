@@ -106,7 +106,9 @@ function Figure(props: { label: string; value: string }) {
   return (
     <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
       <Text style={{ fontSize: 12.5, lineHeight: 17, color: SOFT, numberOfLines: 1 }}>{props.label}</Text>
-      <Text style={{ fontSize: 17, lineHeight: 23, fontWeight: "600", fontVariant: ["tabular-nums"], color: INK, numberOfLines: 1 }}>{props.value}</Text>
+      <Text style={{ fontSize: 17, lineHeight: 23, fontWeight: "600", fontVariant: ["tabular-nums"], color: INK, numberOfLines: 1 }}>
+        {props.value}
+      </Text>
     </View>
   );
 }
@@ -154,7 +156,10 @@ function Orders(props: { orders: Order[] }) {
       const key = order.day * HOURS + order.hour;
       const n = filled.get(key) ?? 0;
       filled.set(key, n + 1);
-      at.set(order.id, [x0 + margin + order.hour * cell() + 2 + (n % inCell()) * pitch(), y0 + order.day * row() + row() - 5 - (Math.floor(n / inCell()) + 1) * pitch()]);
+      at.set(order.id, [
+        x0 + margin + order.hour * cell() + 2 + (n % inCell()) * pitch(),
+        y0 + order.day * row() + row() - 5 - (Math.floor(n / inCell()) + 1) * pitch(),
+      ]);
     });
     return at;
   };
@@ -200,17 +205,39 @@ function Orders(props: { orders: Order[] }) {
   const facts = () => summary(orders, range());
 
   return (
-    <Scroll style={{ flex: 1, backgroundColor: "#f4f5f6" }} contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 16, paddingBottom: 16 }}>
+    <Scroll
+      style={{ flex: 1, backgroundColor: "#f4f5f6" }}
+      contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center", paddingTop: 16, paddingBottom: 16 }}
+    >
       <View
         onKeyDown={(e) => {
           if (e.key === "Escape") clear();
         }}
-        style={{ width: width() + (wide() ? width() + 48 + 56 : windowSize().width < 480 ? 28 : 48), padding: wide() ? 28 : windowSize().width < 480 ? 14 : 24, borderRadius: 18, backgroundColor: "#ffffff", boxShadow: "0 0 0 1px rgba(30,40,50,0.06), 0 10px 30px rgba(30,40,50,0.06)" }}
+        style={{
+          width: width() + (wide() ? width() + 48 + 56 : windowSize().width < 480 ? 28 : 48),
+          padding: wide() ? 28 : windowSize().width < 480 ? 14 : 24,
+          borderRadius: 18,
+          backgroundColor: "#ffffff",
+          boxShadow: "0 0 0 1px rgba(30,40,50,0.06), 0 10px 30px rgba(30,40,50,0.06)",
+        }}
       >
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
           <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
             <Text style={{ fontSize: 13, lineHeight: 18, color: SOFT }}>Delivery times, last week</Text>
-            <Text role="header" accessibilityLiveRegion={dragging() ? "none" : "polite"} style={{ fontSize: wide() ? 22 : 18, lineHeight: wide() ? 29 : 24, fontWeight: "600", letterSpacing: -0.3, minHeight: wide() ? 29 : 48, color: INK }}>{answer(orders, range())}</Text>
+            <Text
+              role="header"
+              accessibilityLiveRegion={dragging() ? "none" : "polite"}
+              style={{
+                fontSize: wide() ? 22 : 18,
+                lineHeight: wide() ? 29 : 24,
+                fontWeight: "600",
+                letterSpacing: -0.3,
+                minHeight: wide() ? 29 : 48,
+                color: INK,
+              }}
+            >
+              {answer(orders, range())}
+            </Text>
           </View>
           <Button
             testID="clear"
@@ -223,20 +250,47 @@ function Orders(props: { orders: Order[] }) {
             class={FOCUS}
             hoverStyle={{ backgroundColor: "#e9ebee" }}
             activeStyle={{ scale: 0.97 }}
-            style={{ height: 34, borderRadius: 9, justifyContent: "center", paddingLeft: 13, paddingRight: 13, backgroundColor: "#f1f2f4", opacity: range() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 120 }}
+            style={{
+              height: 34,
+              borderRadius: 9,
+              justifyContent: "center",
+              paddingLeft: 13,
+              paddingRight: 13,
+              backgroundColor: "#f1f2f4",
+              opacity: range() ? 1 : 0,
+              transitionProperty: "opacity",
+              transitionDuration: 120,
+            }}
           >
             <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: "600", color: INK }}>Clear</Text>
           </Button>
         </View>
 
-        <View style={{ flexDirection: "row", gap: 12, marginTop: wide() ? 18 : 14, paddingTop: 12, paddingBottom: 12, borderTopWidth: 1, borderBottomWidth: 1, borderColor: LINE }}>
+        <View
+          style={{
+            flexDirection: "row",
+            gap: 12,
+            marginTop: wide() ? 18 : 14,
+            paddingTop: 12,
+            paddingBottom: 12,
+            borderTopWidth: 1,
+            borderBottomWidth: 1,
+            borderColor: LINE,
+          }}
+        >
           <Figure label="Orders" value={`${facts().count}`} />
           <Figure label="Share" value={facts().share} />
           <Figure label="Typical" value={facts().middle} />
           <Figure label="Peak hour" value={facts().busiest} />
         </View>
 
-        <View style={{ marginTop: 18, width: wide() ? width() * 2 + 48 : width(), height: wide() ? chartHeight() + 40 : chartHeight() + 92 + row() * 7 + 22 }}>
+        <View
+          style={{
+            marginTop: 18,
+            width: wide() ? width() * 2 + 48 : width(),
+            height: wide() ? chartHeight() + 40 : chartHeight() + 92 + row() * 7 + 22,
+          }}
+        >
           {/* The chart. */}
           <View
             testID="chart"
@@ -266,9 +320,38 @@ function Orders(props: { orders: Order[] }) {
                 });
               }}
             />
-            <View style={{ position: "absolute", left: (range()?.[0] ?? 0) * column(), width: ((range()?.[1] ?? 0) - (range()?.[0] ?? 0)) * column(), top: 28, bottom: 0, borderTopLeftRadius: 6, borderTopRightRadius: 6, backgroundColor: "rgba(15,110,132,0.09)", opacity: range() ? 1 : 0, pointerEvents: "none" }} />
-            <View style={{ position: "absolute", left: labelLeft(), top: 0, width: 104, height: 24, borderRadius: 7, alignItems: "center", justifyContent: "center", backgroundColor: ACCENT, opacity: range() ? 1 : 0, pointerEvents: "none" }}>
-              <Text style={{ fontSize: 12.5, lineHeight: 17, fontWeight: "600", fontVariant: ["tabular-nums"], color: "#ffffff" }}>{label()}</Text>
+            <View
+              style={{
+                position: "absolute",
+                left: (range()?.[0] ?? 0) * column(),
+                width: ((range()?.[1] ?? 0) - (range()?.[0] ?? 0)) * column(),
+                top: 28,
+                bottom: 0,
+                borderTopLeftRadius: 6,
+                borderTopRightRadius: 6,
+                backgroundColor: "rgba(15,110,132,0.09)",
+                opacity: range() ? 1 : 0,
+                pointerEvents: "none",
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: labelLeft(),
+                top: 0,
+                width: 104,
+                height: 24,
+                borderRadius: 7,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: ACCENT,
+                opacity: range() ? 1 : 0,
+                pointerEvents: "none",
+              }}
+            >
+              <Text style={{ fontSize: 12.5, lineHeight: 17, fontWeight: "600", fontVariant: ["tabular-nums"], color: "#ffffff" }}>
+                {label()}
+              </Text>
             </View>
           </View>
           <Slider
@@ -290,17 +373,48 @@ function Orders(props: { orders: Order[] }) {
             indicatorStyle={{ height: 2, borderRadius: 1, backgroundColor: PALE }}
             rangeStyle={{ height: 2, borderRadius: 1, backgroundColor: range() ? ACCENT : PALE }}
             thumbClass={FOCUS}
-            thumbStyle={{ width: 14, height: 14, borderRadius: 7, backgroundColor: "#ffffff", borderWidth: 2, borderColor: range() ? ACCENT : "#8b9097" }}
+            thumbStyle={{
+              width: 14,
+              height: 14,
+              borderRadius: 7,
+              backgroundColor: "#ffffff",
+              borderWidth: 2,
+              borderColor: range() ? ACCENT : "#8b9097",
+            }}
           />
           <View style={{ position: "absolute", left: 0, top: chartHeight() + 23, width: width(), height: 16, pointerEvents: "none" }}>
             {[10, 25, 40, 55, 70].map((minutes) => (
-              <Text style={{ position: "absolute", left: Math.max(0, Math.min(width() - 40, ((minutes - FIRST) / (LAST - FIRST)) * width() - 20)), width: 40, textAlign: minutes === FIRST ? "left" : minutes === LAST ? "right" : "center", fontSize: 12, lineHeight: 16, color: SOFT }}>{minutes === LAST ? "70 min" : `${minutes}`}</Text>
+              <Text
+                style={{
+                  position: "absolute",
+                  left: Math.max(0, Math.min(width() - 40, ((minutes - FIRST) / (LAST - FIRST)) * width() - 20)),
+                  width: 40,
+                  textAlign: minutes === FIRST ? "left" : minutes === LAST ? "right" : "center",
+                  fontSize: 12,
+                  lineHeight: 16,
+                  color: SOFT,
+                }}
+              >
+                {minutes === LAST ? "70 min" : `${minutes}`}
+              </Text>
             ))}
           </View>
 
           {/* The week. */}
-          <View style={{ position: "absolute", left: wide() ? width() + 48 : 0, top: wide() ? 0 : chartHeight() + 92, width: width(), pointerEvents: "none" }}>
-            {wide() ? null : <Text style={{ position: "absolute", top: -27, fontSize: 12.5, lineHeight: 17, color: SOFT }}>{placed() ? "When they came in" : "Drag over the chart to see when they came in"}</Text>}
+          <View
+            style={{
+              position: "absolute",
+              left: wide() ? width() + 48 : 0,
+              top: wide() ? 0 : chartHeight() + 92,
+              width: width(),
+              pointerEvents: "none",
+            }}
+          >
+            {wide() ? null : (
+              <Text style={{ position: "absolute", top: -27, fontSize: 12.5, lineHeight: 17, color: SOFT }}>
+                {placed() ? "When they came in" : "Drag over the chart to see when they came in"}
+              </Text>
+            )}
             {DAYS.map((day) => (
               <View style={{ height: row(), flexDirection: "row", alignItems: "center", borderBottomWidth: 1, borderBottomColor: LINE }}>
                 <Text style={{ width: margin, fontSize: 12, lineHeight: 16, color: SOFT }}>{day}</Text>
@@ -308,18 +422,57 @@ function Orders(props: { orders: Order[] }) {
             ))}
             <View style={{ height: 22 }}>
               {[12, 15, 18, 21].map((hour) => (
-                <Text style={{ position: "absolute", left: margin + (hour - OPENS) * cell(), top: 5, fontSize: 12, lineHeight: 16, color: SOFT }}>{`${hour}:00`}</Text>
+                <Text
+                  style={{
+                    position: "absolute",
+                    left: margin + (hour - OPENS) * cell(),
+                    top: 5,
+                    fontSize: 12,
+                    lineHeight: 16,
+                    color: SOFT,
+                  }}
+                >{`${hour}:00`}</Text>
               ))}
             </View>
             {wide() ? (
-              <View style={{ position: "absolute", left: margin, right: 0, top: 0, height: row() * 7, alignItems: "center", justifyContent: "center", opacity: placed() ? 0 : 1, transitionProperty: "opacity", transitionDuration: 160 }}>
-                <Text style={{ fontSize: 13.5, lineHeight: 19, color: SOFT, backgroundColor: "#ffffff", paddingLeft: 12, paddingRight: 12, paddingTop: 4, paddingBottom: 4 }}>Drag over the chart to see when they came in</Text>
+              <View
+                style={{
+                  position: "absolute",
+                  left: margin,
+                  right: 0,
+                  top: 0,
+                  height: row() * 7,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: placed() ? 0 : 1,
+                  transitionProperty: "opacity",
+                  transitionDuration: 160,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 13.5,
+                    lineHeight: 19,
+                    color: SOFT,
+                    backgroundColor: "#ffffff",
+                    paddingLeft: 12,
+                    paddingRight: 12,
+                    paddingTop: 4,
+                    paddingBottom: 4,
+                  }}
+                >
+                  Drag over the chart to see when they came in
+                </Text>
               </View>
             ) : null}
           </View>
 
           {/* The orders. */}
-          <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ position: "absolute", left: 0, top: 0, pointerEvents: "none" }}>
+          <View
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            style={{ position: "absolute", left: 0, top: 0, pointerEvents: "none" }}
+          >
             {orders.map((order, i) => (
               <View
                 style={{

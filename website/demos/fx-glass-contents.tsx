@@ -316,9 +316,17 @@ const evening: Draw = (cx, w, h) => {
   cx.fillRect(0, h * 0.485, w, h);
   for (let i = 0; i < 15; i++) {
     const t = i / 14;
-    glint(cx, sun + Math.sin(i * 2.3) * (6 + 22 * t), h * (0.505 + 0.47 * t), 84 - 10 * Math.cos(i * 1.7) + 46 * t, 4 + 9 * t, i % 3 ? "#ffc27a" : "#fff0c2");
+    glint(
+      cx,
+      sun + Math.sin(i * 2.3) * (6 + 22 * t),
+      h * (0.505 + 0.47 * t),
+      84 - 10 * Math.cos(i * 1.7) + 46 * t,
+      4 + 9 * t,
+      i % 3 ? "#ffc27a" : "#fff0c2",
+    );
   }
-  for (let i = 0; i < 9; i++) glint(cx, w * ((i * 0.37 + 0.07) % 1), h * (0.6 + 0.045 * i), 60 + 9 * i, 3 + 0.6 * i, i % 2 ? "#5b9cc4" : "#8a5aa6");
+  for (let i = 0; i < 9; i++)
+    glint(cx, w * ((i * 0.37 + 0.07) % 1), h * (0.6 + 0.045 * i), 60 + 9 * i, 3 + 0.6 * i, i % 2 ? "#5b9cc4" : "#8a5aa6");
   boat(cx, w * 0.27, h * 0.72, 1.25, "#7c1f3f", "#fff4dc");
   boat(cx, w * 0.86, h * 0.57, 0.6, "#4a2a62", "#ffd9b0");
   land(cx, w, h, [0.86, 0.9, 0.955, 1.0, 1.03, 1.04, 1.04], "#0f4a4a");
@@ -364,7 +372,8 @@ const slope: Draw = (cx, w, h) => {
   cx.fillRect(0, 0, w, h);
   cx.fillStyle = fade(cx, h * 0.3, h * 0.62, "#1f5fd0", "#26b3d6");
   cx.fillRect(0, h * 0.3, w, h);
-  for (let i = 0; i < 8; i++) glint(cx, w * ((i * 0.29 + 0.1) % 1), h * (0.34 + 0.03 * i), 40 + 8 * i, 3 + 0.4 * i, i % 2 ? "#6fd3ea" : "#3f86e6");
+  for (let i = 0; i < 8; i++)
+    glint(cx, w * ((i * 0.29 + 0.1) % 1), h * (0.34 + 0.03 * i), 40 + 8 * i, 3 + 0.4 * i, i % 2 ? "#6fd3ea" : "#3f86e6");
   boat(cx, w * 0.72, h * 0.39, 0.7, "#c9302c", "#ffffff");
   land(cx, w, h, [0.5, 0.56, 0.6, 0.61, 0.66], "#fbdc9a");
   land(cx, w, h, [0.6, 0.64, 0.72, 0.78, 0.86], "#e2562f");
@@ -410,7 +419,8 @@ const night: Draw = (cx, w, h) => {
     cx.fill();
   }
   land(cx, w, h, [0.68, 0.69, 0.7, 0.71, 0.7], "#0d3a5e");
-  for (let i = 0; i < 9; i++) glint(cx, x + (i % 2 ? 12 : -12), h * (0.73 + 0.031 * i), 34 + 7 * i, 4 + 0.7 * i, i % 3 ? "#ff9d3c" : "#ffd98a");
+  for (let i = 0; i < 9; i++)
+    glint(cx, x + (i % 2 ? 12 : -12), h * (0.73 + 0.031 * i), 34 + 7 * i, 4 + 0.7 * i, i % 3 ? "#ff9d3c" : "#ffd98a");
   for (let i = 0; i < 6; i++) glint(cx, w * (0.7 + 0.24 * ((i * 0.37) % 1)), h * (0.76 + 0.04 * i), 50, 4, "#3f7fd0");
 };
 
@@ -536,9 +546,13 @@ function App() {
           <Each of={CHAPTERS}>
             {(item, index) => (
               <>
-                <Each of={PICTURES.filter((picture) => picture.at === index())}>{(picture) => <Picture label={picture().label} draw={picture().draw} height={Math.min(420, windowSize().width * 0.92)} />}</Each>
+                <Each of={PICTURES.filter((picture) => picture.at === index())}>
+                  {(picture) => <Picture label={picture().label} draw={picture().draw} height={Math.min(420, windowSize().width * 0.92)} />}
+                </Each>
                 <View onLayout={({ bounds }) => (tops[index()] = bounds.origin.y + 44 + 36)} style={{ paddingTop: 36, gap: 16 }}>
-                  <Text role="header" style={{ fontSize: 24, lineHeight: 30, fontWeight: "700", letterSpacing: -0.4, color: TEXT }}>{item().title}</Text>
+                  <Text role="header" style={{ fontSize: 24, lineHeight: 30, fontWeight: "700", letterSpacing: -0.4, color: TEXT }}>
+                    {item().title}
+                  </Text>
                   <Each of={item().text}>{(text) => <Text style={{ fontSize: 18, lineHeight: 29, color: BODY }}>{text()}</Text>}</Each>
                 </View>
               </>
@@ -549,7 +563,11 @@ function App() {
 
       {/* A press on the page closes the chapters. */}
       <If when={open()}>
-        <View accessibilityLabel="Close the chapters" onPress={() => settle(false)} style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0 }} />
+        <View
+          accessibilityLabel="Close the chapters"
+          onPress={() => settle(false)}
+          style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0 }}
+        />
       </If>
 
       <View style={{ pointerEvents: "box-none", position: "absolute", left: 0, right: 0, bottom: 20, alignItems: "center" }}>
@@ -573,20 +591,51 @@ function App() {
             style={{ pointerEvents: "box-none", width: width(), height: BAR + LIST, justifyContent: "flex-end" }}
           >
             <If when={rows()}>
-              <View accessibilityLabel="Chapters" style={{ position: "absolute", left: 0, right: 0, top: 0, height: LIST, padding: EDGE, borderRadius: 30, backgroundColor: PLAIN, pointerEvents: open() ? "auto" : "none" }}>
+              <View
+                accessibilityLabel="Chapters"
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: LIST,
+                  padding: EDGE,
+                  borderRadius: 30,
+                  backgroundColor: PLAIN,
+                  pointerEvents: open() ? "auto" : "none",
+                }}
+              >
                 <Each of={CHAPTERS}>
                   {(item, index) => (
                     <Button
                       testID={`chapter-${index()}`}
                       accessibilityState={{ selected: chapter() === index() }}
                       onPress={() => go(index())}
-                      style={{ height: ROW, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, borderRadius: 20, backgroundColor: chapter() === index() ? "rgba(255,255,255,0.13)" : undefined }}
+                      style={{
+                        height: ROW,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 12,
+                        paddingHorizontal: 14,
+                        borderRadius: 20,
+                        backgroundColor: chapter() === index() ? "rgba(255,255,255,0.13)" : undefined,
+                      }}
                       hoverStyle={{ backgroundColor: "rgba(255,255,255,0.07)" }}
                       activeStyle={{ backgroundColor: "rgba(255,255,255,0.16)" }}
                       focusVisibleStyle={{ backgroundColor: "rgba(255,255,255,0.18)" }}
                     >
                       <Text style={{ width: 16, fontSize: 15, color: ON_GLASS }}>{String(index() + 1)}</Text>
-                      <Text style={{ flex: 1, fontSize: 16, fontWeight: chapter() === index() ? "600" : "400", color: ON_GLASS, numberOfLines: 1 }}>{item().title}</Text>
+                      <Text
+                        style={{
+                          flex: 1,
+                          fontSize: 16,
+                          fontWeight: chapter() === index() ? "600" : "400",
+                          color: ON_GLASS,
+                          numberOfLines: 1,
+                        }}
+                      >
+                        {item().title}
+                      </Text>
                     </Button>
                   )}
                 </Each>
@@ -598,10 +647,21 @@ function App() {
               accessibilityLabel={`Chapters. ${CHAPTERS[chapter()].title}, ${left() ? `${left()} ${left() === 1 ? "minute" : "minutes"} left` : "finished"}`}
               accessibilityState={{ expanded: open() }}
               onPress={() => settle(!open())}
-              style={{ height: BAR, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 52, paddingRight: 16, borderRadius: 30, backgroundColor: PLAIN }}
+              style={{
+                height: BAR,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingLeft: 52,
+                paddingRight: 16,
+                borderRadius: 30,
+                backgroundColor: PLAIN,
+              }}
               focusVisibleStyle={{ borderColor: "#a3a8b2", outlineStyle: "solid", outlineWidth: 3, outlineColor: "rgba(100,110,130,0.14)" }}
             >
-              <Text style={{ flex: 1, fontSize: 16, fontWeight: "600", color: ON_GLASS, numberOfLines: 1 }}>{CHAPTERS[chapter()].title}</Text>
+              <Text style={{ flex: 1, fontSize: 16, fontWeight: "600", color: ON_GLASS, numberOfLines: 1 }}>
+                {CHAPTERS[chapter()].title}
+              </Text>
               <Text style={{ fontSize: 14, color: ON_GLASS }}>{left() ? `${left()} min left` : "Finished"}</Text>
               <Icon name={open() ? "chevron-down" : "chevron-up"} size={18} tint={ON_GLASS} />
             </Button>
