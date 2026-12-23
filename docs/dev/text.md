@@ -224,7 +224,9 @@
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
   as an end moves) and a floating `ActionMode` (Copy, Select all, Share). Its items' Ctrl+C and Ctrl+A work for
   areas and single texts alike (`Mounter.selectionShortcut`): from the root when a view has the focus and leaves the
-  key, and from the unhandled-key listener when none has, as after a touch.
+  key, and from the unhandled-key listener when none has, as after a touch. The box around the highlight places that
+  toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
+  each frame, so scrolling and layout report it again.
 - **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
   view's selection is in (`{ key, offset }`). Backends report each end as its text's node and the offset in it
   (`SelectionModel::ends`, `selection::end_fields`) and keep the rows of the ends rendered (`KeptRows`). The engine

@@ -84,6 +84,8 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+    /// A multiline edit's layout has arrived, even if the box stayed the same size.
+    RevealCaret(NodeId, u32),
     /// Texts painted again out of sparse atlases once the batches kept
     /// quiet ([`crate::text::compact_rasters`]).
     Moved(crate::text::Rasters),
@@ -376,7 +378,7 @@ pub(crate) struct Surface {
     engine: RefCell<Option<Engine>>,
     control: RefCell<Option<EngineControl>>,
     rx: RefCell<Option<Receiver<Message>>>,
-    pending: RefCell<Arc<AtomicBool>>,
+    outbox: RefCell<Option<Outbox>>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
@@ -610,7 +612,7 @@ impl Surface {
             engine: RefCell::new(None),
             control: RefCell::new(None),
             rx: RefCell::new(None),
-            pending: RefCell::new(Arc::new(AtomicBool::new(false))),
+            outbox: RefCell::new(None),
             environment: Cell::new(environment),
             appearance: Cell::default(),
             host_dark: Cell::new(None),
@@ -741,7 +743,6 @@ impl Surface {
             model.set_up_engine(&mut config);
         }
         let (tx, rx) = crossbeam_channel::unbounded();
-        let pending = Arc::new(AtomicBool::new(false));
         self.raster_scrolls
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -749,7 +750,7 @@ impl Surface {
         let outbox = Outbox {
             key: self.key,
             tx,
-            pending: pending.clone(),
+            pending: Arc::default(),
         };
         let raster_state = Arc::new(Mutex::default());
         let sink = Sink {
@@ -760,14 +761,14 @@ impl Surface {
             raster_state: raster_state.clone(),
             raster_scrolls: self.raster_scrolls.clone(),
             compaction: Compaction {
-                outbox,
+                outbox: outbox.clone(),
                 raster_scale: self.raster_scale.clone(),
                 raster_state,
                 armed: Arc::default(),
             },
         };
         *self.rx.borrow_mut() = Some(rx);
-        *self.pending.borrow_mut() = pending;
+        *self.outbox.borrow_mut() = Some(outbox);
         // The embedding app's theme overrides are in the first frame.
         let tokens = self.host_tokens.borrow().clone();
         // The displays are there as the app first renders.
@@ -830,6 +831,7 @@ impl Surface {
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
         self.rx.borrow_mut().take();
+        self.outbox.borrow_mut().take();
         self.mounter.borrow_mut().clear();
         self.native.clear();
         crate::system::clear(self);
@@ -884,6 +886,14 @@ impl Surface {
     /// Sends an event to JS.
     pub(crate) fn event(&self, id: NodeId, kind: EventKind, payload: EventPayload) {
         self.control(|c| c.dispatch_event(id, kind, payload));
+    }
+
+    /// A fixed-height input gets no new frame. Follow the edit's batches
+    /// through the same channel so the reveal waits behind them during animations too.
+    pub(crate) fn reveal_after_edit(&self, id: NodeId, count: u32) {
+        if let Some(outbox) = self.outbox.borrow().clone() {
+            self.control(|c| c.flush(move |_| outbox.send(Message::RevealCaret(id, count))));
+        }
     }
 
     /// Shows fatal app errors with `f` (development hosts).
@@ -1074,7 +1084,9 @@ impl Surface {
         }
         let monitor = self.perf.borrow().clone();
         let start = monitor.as_ref().map(|_| Instant::now());
-        self.pending.borrow().store(false, Ordering::Release);
+        if let Some(outbox) = &*self.outbox.borrow() {
+            outbox.pending.store(false, Ordering::Release);
+        }
         let Some(rx) = self.rx.borrow().clone() else {
             return;
         };
@@ -1164,6 +1176,12 @@ impl Surface {
             // A module's main-thread function: this surface is current
             // while it runs (`crate::native_view`, `crate::presenting_view`).
             Message::Run(task) => crate::presenting::run_for(Rc::downgrade(self), || task.run()),
+            Message::RevealCaret(id, count) => {
+                let view = self.mounter.borrow().views.get(&id).cloned();
+                if let Some(view) = view {
+                    crate::text_input::reveal_after_edit(&view, count);
+                }
+            }
             Message::Moved(rasters) => self.mounter.borrow().show_moved(rasters),
             Message::LoadChunk(id) => {
                 // The chunk's file name is its id: `is_chunk_name`
