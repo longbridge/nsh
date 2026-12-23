@@ -18,7 +18,6 @@
 
 mod accordion;
 mod alert_dialog;
-#[cfg(any(feature = "editor", feature = "rich-editor"))]
 mod autoscroll;
 mod avatar;
 mod button;
