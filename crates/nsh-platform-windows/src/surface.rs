@@ -4054,18 +4054,21 @@ mod tests {
                 .swap
                 .borrow()
                 .as_ref()
-                .is_some_and(|chain| chain.shows_a_frame())
+                .filter(|chain| chain.shows_a_frame())
+                .map(|chain| chain.raw_ptr() as usize)
         };
         request(WindowRequest::Show);
         pump();
-        assert!(drawn(), "shown at first");
+        assert!(drawn().is_some(), "shown at first");
         for reveal in [WindowRequest::Show, WindowRequest::Focus] {
             request(WindowRequest::Hide);
             pump();
             assert!(surface.swap.borrow().is_none(), "hidden, it keeps none");
             let name = format!("{reveal:?}");
             let seen = crate::app_window::tests::as_it_shows(hwnd, drawn, || request(reveal));
-            assert_eq!(seen, [true], "{name}");
+            assert_eq!(seen.len(), 1, "{name}");
+            assert!(seen[0].is_some(), "{name}: it shows with no frame");
+            assert_eq!(drawn(), seen[0], "{name}: the frame drawn first stays");
         }
     }
 

@@ -3578,13 +3578,14 @@ pub(crate) mod tests {
         let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 
-    /// Runs `act`, and says what `ready` gives each time `hwnd` is about to
-    /// show meanwhile (`WM_SHOWWINDOW`, sent before it is visible).
+    /// Runs `act`, and gives the swap chain that shows a frame each time
+    /// `hwnd` is about to show meanwhile (`WM_SHOWWINDOW`, sent before it is
+    /// visible).
     pub(crate) fn as_it_shows(
         hwnd: HWND,
-        ready: impl Fn() -> bool,
+        drawn: impl Fn() -> Option<usize>,
         act: impl FnOnce(),
-    ) -> Vec<bool> {
+    ) -> Vec<Option<usize>> {
         use windows::Win32::UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::WM_SHOWWINDOW,
@@ -3592,8 +3593,8 @@ pub(crate) mod tests {
 
         const ID: usize = 7442;
         struct Seen<'a> {
-            ready: &'a dyn Fn() -> bool,
-            answers: RefCell<Vec<bool>>,
+            drawn: &'a dyn Fn() -> Option<usize>,
+            answers: RefCell<Vec<Option<usize>>>,
         }
         unsafe extern "system" fn proc(
             hwnd: HWND,
@@ -3606,15 +3607,15 @@ pub(crate) mod tests {
             if msg == WM_SHOWWINDOW && wparam.0 != 0 {
                 // SAFETY: `as_it_shows` keeps it until it removes this.
                 let seen = unsafe { &*(seen as *const Seen<'_>) };
-                let ready = (seen.ready)();
-                seen.answers.borrow_mut().push(ready);
+                let drawn = (seen.drawn)();
+                seen.answers.borrow_mut().push(drawn);
             }
             // SAFETY: the rest of the chain.
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
 
         let seen = Seen {
-            ready: &ready,
+            drawn: &drawn,
             answers: RefCell::default(),
         };
         // SAFETY: a window of this thread; `seen` outlives the subclass.
@@ -3646,17 +3647,19 @@ pub(crate) mod tests {
                 .swap
                 .borrow()
                 .as_ref()
-                .is_some_and(|chain| chain.shows_a_frame())
+                .filter(|chain| chain.shows_a_frame())
+                .map(|chain| chain.raw_ptr() as usize)
         };
         request(WindowRequest::Show);
-        assert!(drawn(), "shown at first");
+        assert!(drawn().is_some(), "shown at first");
         for reveal in [WindowRequest::Show, WindowRequest::Focus] {
             request(WindowRequest::Hide);
             assert!(window.swap.borrow().is_none(), "hidden, it keeps none");
             let name = format!("{reveal:?}");
             let seen = as_it_shows(hwnd, drawn, || request(reveal));
-            assert_eq!(seen, [true], "{name}");
-            assert!(drawn(), "{name}: it stays");
+            assert_eq!(seen.len(), 1, "{name}");
+            assert!(seen[0].is_some(), "{name}: it shows with no frame");
+            assert_eq!(drawn(), seen[0], "{name}: the frame drawn first stays");
         }
         close_all(surface);
         // SAFETY: the test app host window.

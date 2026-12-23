@@ -510,9 +510,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
                 // Shown again: hiding it dropped its swap chain, so its frame
                 // is drawn first, not once DWM composites it (#7442).
                 WindowRequest::Show | WindowRequest::Focus
-                    if !visible
-                        && crate::window_state::top_level(hwnd)
-                        && !crate::window::is_minimized(hwnd) =>
+                    if !visible && !crate::window::is_minimized(hwnd) =>
                 {
                     surface.paint();
                 }
