@@ -191,8 +191,13 @@ pub(crate) struct RootViewIvars {
     keyboard: Cell<(Keyboard, f32)>,
     /// The keyboard's end frame, in screen coordinates, as the last frame
     /// notification said (`None` once it hides): what stands in for the
-    /// keyboard layout guide before iOS 26 ([`RootView::keyboard_guide`]).
+    /// keyboard layout guide before iOS 26, and until a keyboard first shows
+    /// ([`RootView::keyboard_guide`]).
     keyboard_frame: Cell<Option<CGRect>>,
+    /// Whether [`RootView::keyboard_guide`] reads UIKit's keyboard layout
+    /// guide: from iOS 26 on, once a keyboard has shown
+    /// ([`RootView::track_keyboard_guide`]).
+    keyboard_guide_tracked: Cell<bool>,
     /// Whether the app is in use where the surface shows, as the
     /// notifications of its window's scene said last (the application's
     /// while it has none: [`RootView::observe_lifecycle`]).
@@ -461,6 +466,7 @@ impl RootView {
             on_hot_failed: Arc::new(MainThreadBound::new(RefCell::new(None), mtm)),
             keyboard: Cell::new((Keyboard::Hidden, 250.0)),
             keyboard_frame: Cell::new(None),
+            keyboard_guide_tracked: Cell::new(false),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
             host: Cell::default(),
@@ -909,13 +915,6 @@ impl RootView {
     /// Tracks the software keyboard: JS sees its height, and the mounter
     /// keeps the focused input clear of it.
     fn observe_keyboard(this: &Retained<Self>) {
-        // Start tracking the docked keyboard before the first frame
-        // notification. Before iOS 26, the guide on a view above a
-        // navigation controller breaks its interactive pop from a collapsed
-        // large title (#6855): the frame notifications stand in for it.
-        if uses_keyboard_layout_guide(this.mtm()) {
-            let _ = this.keyboardLayoutGuide();
-        }
         let center = NSNotificationCenter::defaultCenter();
         let weak = Weak::from_retained(this);
         let block = RcBlock::new(move |note: NonNull<NSNotification>| {
@@ -1026,6 +1025,9 @@ impl RootView {
                 )
             })
         };
+        if target.is_some() {
+            self.track_keyboard_guide();
+        }
         if completed {
             if frame.is_none() || target.is_some() {
                 self.layoutIfNeeded();
@@ -1059,6 +1061,24 @@ impl RootView {
                 start,
             },
         );
+    }
+
+    /// Reads the docked keyboard from UIKit's layout guide from now on.
+    ///
+    /// Not before a keyboard shows: a view with the guide has UIKit load its
+    /// whole keyboard as the view enters a window, which would hold back the
+    /// app's first frame. Until then no keyboard is docked, and the first
+    /// one's notified frame says where it is.
+    ///
+    /// Before iOS 26, the guide on a view above a navigation controller
+    /// breaks its interactive pop from a collapsed large title (#6855): the
+    /// frame notifications stand in for it throughout.
+    fn track_keyboard_guide(&self) {
+        if uses_keyboard_layout_guide(self.mtm())
+            && !self.ivars().keyboard_guide_tracked.replace(true)
+        {
+            let _ = self.keyboardLayoutGuide();
+        }
     }
 
     fn reconcile_keyboard(&self, completed: bool) -> bool {
@@ -1096,11 +1116,12 @@ impl RootView {
     /// the panned bounds as it is, the guide would cover the pan's height
     /// more, and each pan would ask for a larger one.
     ///
-    /// Before iOS 26 this is the docked keyboard's last notified frame
-    /// instead ([`notified_guide`]).
+    /// Before iOS 26, and until a keyboard first shows
+    /// ([`RootView::track_keyboard_guide`]), this is the docked keyboard's
+    /// last notified frame instead ([`notified_guide`]).
     fn keyboard_guide(&self) -> CGRect {
         let bounds = self.bounds();
-        if uses_keyboard_layout_guide(self.mtm()) {
+        if self.ivars().keyboard_guide_tracked.get() {
             let guide = guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), bounds);
             return match self.window() {
                 Some(window) => guide_across_window(
@@ -1803,8 +1824,9 @@ pub(crate) fn os_version(mtm: MainThreadMarker) -> (u16, u16) {
     })
 }
 
-/// Whether the surface reads the docked keyboard from `UIKeyboardLayoutGuide`
-/// (iOS 26 and later) rather than from the keyboard's frame notifications.
+/// Whether the surface reads the docked keyboard, once one has shown, from
+/// `UIKeyboardLayoutGuide` (iOS 26 and later) rather than from the
+/// keyboard's frame notifications.
 fn uses_keyboard_layout_guide(mtm: MainThreadMarker) -> bool {
     os_version(mtm).0 >= 26
 }
