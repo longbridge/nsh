@@ -102,6 +102,8 @@ pub struct Launch {
     pub assets: PathBuf,
     /// The package it runs (`None`: the shipped bundle).
     pub package: Option<nsh_package::App>,
+    /// The shipped `assets` directory, when it runs a package.
+    shipped_assets: Option<PathBuf>,
 }
 
 impl Launch {
@@ -113,10 +115,14 @@ impl Launch {
 
     /// The directories `asset:/` URLs are looked up in, in order: the
     /// app's [`Launch::assets`], then each extension's (which hold only
-    /// `ext/<id>/…`). A single one when no extension has assets.
+    /// `ext/<id>/…`), then, under a package, the shipped ones: a package
+    /// has the files its code imports, not the programs `nsh.json` `assets`
+    /// lists, which stay the installed app's. A single one when the shipped
+    /// bundle runs and no extension has assets.
     pub fn asset_dirs(&self) -> Vec<PathBuf> {
         std::iter::once(self.assets.clone())
             .chain(self.extensions().iter().filter_map(|e| e.assets.clone()))
+            .chain(self.shipped_assets.clone())
             .collect()
     }
 }
@@ -144,11 +150,13 @@ pub fn launch(
             bundle: run.bundle,
             assets: run.assets,
             package: Some(run.app),
+            shipped_assets: Some(assets),
         },
         None => Launch {
             bundle: shipped,
             assets,
             package: None,
+            shipped_assets: None,
         },
     };
     extensions_to_run(
@@ -2582,11 +2590,17 @@ mod tests {
         // The package declares the clipboard; the app did not.
         assert!(!bundle.policy.access().allows_clipboard());
         assert!(launched.assets.join("a.txt").exists());
+        // What the package does not have is the installed app's.
+        assert_eq!(
+            launched.asset_dirs(),
+            [launched.assets.clone(), resources.join("assets")]
+        );
 
         // Without a data directory, or roots, the shipped bundle runs.
         let plain = launch(shipped.clone(), &resources, None, &any_host());
         assert!(plain.package.is_none() && plain.bundle.updater_config.is_some());
         assert_eq!(plain.assets, resources.join("assets"));
+        assert_eq!(plain.asset_dirs(), [resources.join("assets")]);
         let elsewhere = dir.join("other");
         let shipped_only = launch(shipped, &elsewhere, Some(&data), &any_host());
         assert!(shipped_only.package.is_none() && shipped_only.bundle.updater_config.is_none());
@@ -3105,7 +3119,7 @@ mod tests {
         assert!(updates.join(EXTENSIONS).join(EXT).join(CURRENT).exists());
         assert!(launched.extensions()[1].trial.is_none());
         assert!(launched.extensions()[0].trial.is_some());
-        assert_eq!(launched.asset_dirs().len(), 3);
+        assert_eq!(launched.asset_dirs().len(), 4);
         // Healthy together: the app's package and the extension.
         launched.bundle.trial.as_ref().unwrap().healthy();
         assert!(updates.join(CURRENT).exists() && other_dir.join(CURRENT).exists());

@@ -159,7 +159,7 @@ pub fn App() -> impl IntoElement {
 | `dataDir` | string | `package` | 应用在桌面（macOS、Windows、Linux）上的数据目录：存储（`nsh/storage`）、日志、`process.dataDir` 以及 `${dataDir}` 中的文件都在这里。取值为绝对路径或 `"${homeDir}/.myapp"`（不能包含 `..` 或其他 `${...}`），其他值会给出警告并被忽略。不设置时为系统应用数据目录下以应用 id 命名的目录：macOS 为 `~/Library/Application Support/<id>`，Windows 为 `%APPDATA%\<id>`，Linux 为 `$XDG_DATA_HOME/<id>`（`~/.local/share/<id>`）。在这里设置的目录不随应用 id 改变。缓存和下载的更新各有自己的位置；iOS、Android、Web 和嵌入的应用使用平台的目录。 |
 | `features` | string[] | `package` | 打包时 release runner 始终保留的原生功能（应用带 Rust crate，或本机装有 `cargo` 且打包目标是本机系统时，在本地构建 runner），如 `["plot"]`：只有 Rust 代码或动态 import 才用到的功能写在这里。其余功能中，bundle 用不到的（`shader`、`editor`、`plot` 等）`package` 会去掉，并输出原因。 |
 | `icon` | string \| object | `package`、`run` | SVG、正方形 PNG（最好是 1024×1024）或 Apple `.icon`，路径相对于 `nsh.json`；也可按平台分别提供（`{ "macos": "…", "windows": "…" }`，[打包](./packaging.md#图标)）。Android 的可以是自适应图标（`{ "foreground": "…", "background": "…", "monochrome": "…" }`，[打包](./packaging.md#图标)）。 |
-| `assets` | string[] \| object | `package` | 应用在导入的文件之外还要发布的文件和目录，路径相对于 `nsh.json`；也可按平台分别列出（`{ "macos": […], "windows": […] }`），例如附带程序和它的动态库。每个文件的地址是 `asset:/<path>`（[打包](./packaging.md#附带程序和其他文件)）。 |
+| `assets` | string[] \| object | `package` | 桌面应用在导入的文件之外还要发布的文件和目录，路径相对于 `nsh.json`；也可按平台（`macos`、`windows`、`linux`）分别列出，例如附带程序和它的动态库。每个文件的地址是 `asset:/<path>`（[打包](./packaging.md#附带程序和其他文件)）。 |
 | `tailwind` | object | 每次构建 | 扩展 `class` 字符串所依据的 Tailwind 主题（[Tailwind](./tailwind.md)）。 |
 | `locales` | string[] | 每次构建 | 应用除英语外格式化数字和日期所用的语言（`["de", "zh-CN"]`），bundle 会携带它们的数据。默认：`locales/` 中翻译所包含的语言（[I18n](./i18n.md#数字和日期)）。 |
 | `timeZones` | string[] | 每次构建 | 除设备时区、`UTC` 和偏移量外，`Intl` 还能使用的时区名（`["America/New_York"]`），bundle 会携带它们的规则。默认：无（[时区](./i18n.md#时区)）。 |

@@ -1,5 +1,5 @@
-//! `nsh.json` `assets`: files and directories the app ships besides those
-//! its code imports, such as a helper program with its libraries.
+//! `nsh.json` `assets`: files and directories a desktop app ships besides
+//! those its code imports, such as a helper program with its libraries.
 //!
 //! They join the app's other assets before anything is packaged, so they are
 //! `asset:/<path>` like an imported file and in every package made from the
@@ -20,26 +20,20 @@ use serde::Deserialize;
 
 use crate::build::{Asset, Built};
 
-/// `nsh.json` `assets`: one list for every platform, or one per platform.
+/// `nsh.json` `assets`: one list for every desktop, or one per platform.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum AppAssets {
-    /// The files of every target.
+    /// The files of every desktop package.
     All(Vec<PathBuf>),
-    /// The files by platform, under the keys `icon` takes.
+    /// The files by platform ([`AppAssets::PLATFORMS`]).
     Platforms(BTreeMap<String, Vec<PathBuf>>),
 }
 
-/// The key of `os` in [`AppAssets::Platforms`].
-fn platform_key(os: Os) -> &'static str {
-    match os {
-        Os::MacOs => "macos",
-        Os::Windows => "windows",
-        Os::Linux => "linux",
-        Os::Ios => "ios",
-        Os::Android => "android",
-        Os::Web => "web",
-    }
+impl AppAssets {
+    /// The keys of [`AppAssets::Platforms`]. A phone runs no helper program
+    /// and a site would publish it, so their packages leave `assets` out.
+    pub(crate) const PLATFORMS: [&str; 3] = ["macos", "windows", "linux"];
 }
 
 /// Adds what `assets` lists for `os`, relative to `dir` (`nsh.json`'s
@@ -50,20 +44,22 @@ pub(crate) fn add(
     os: Option<Os>,
     built: &mut Built,
 ) -> anyhow::Result<()> {
-    let Some(os) = os else { return Ok(()) };
+    let platform = match os {
+        Some(Os::MacOs) => "macos",
+        Some(Os::Windows) => "windows",
+        Some(Os::Linux) => "linux",
+        _ => return Ok(()),
+    };
     let (key, paths) = match assets {
         None => return Ok(()),
         Some(AppAssets::All(paths)) => ("assets".to_owned(), paths),
-        Some(AppAssets::Platforms(platforms)) => {
-            let key = platform_key(os);
-            match platforms.get(key) {
-                Some(paths) => (format!("assets.{key}"), paths),
-                None => return Ok(()),
-            }
-        }
+        Some(AppAssets::Platforms(platforms)) => match platforms.get(platform) {
+            Some(paths) => (format!("assets.{platform}"), paths),
+            None => return Ok(()),
+        },
     };
-    // Only these packages can hold a link; the others get what it names.
-    let links = matches!(os, Os::MacOs | Os::Linux);
+    // A Windows package holds no links: it gets what they name.
+    let links = platform != "windows";
     let mut names: HashSet<String> = built.assets.iter().map(|a| a.path.clone()).collect();
     for (index, path) in paths.iter().enumerate() {
         let at = format!("nsh.json {key}[{index}]");
@@ -170,9 +166,25 @@ pub(crate) fn copy<'a>(
                     asset.source.display()
                 )
             }
-            _ => fs::copy(&asset.source, &dest).map(drop),
+            _ => copy_file(&asset.source, &dest),
         };
         copied.with_context(|| format!("copy {}", asset.path))?;
+    }
+    Ok(())
+}
+
+/// Copies a file with its permissions, writable by its owner: signing the
+/// copy and clearing its attributes write to it, and libraries often come
+/// read-only.
+fn copy_file(source: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::copy(source, dest)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dest)?.permissions().mode();
+        if mode & 0o200 == 0 {
+            fs::set_permissions(dest, fs::Permissions::from_mode(mode | 0o200))?;
+        }
     }
     Ok(())
 }
@@ -325,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_files_and_directories_for_every_platform_or_one() {
+    fn lists_files_and_directories_for_every_desktop_or_one() {
         let dir = temp("list");
         write(dir.join("worker/bin/worker"), b"x");
         write(dir.join("worker/locales/en.pak"), b"x");
@@ -333,11 +345,14 @@ mod tests {
         write(dir.join("notice.txt"), b"x");
 
         let all = serde_json::json!(["./worker", "notice.txt", "worker/bin"]);
-        for os in [Os::Windows, Os::MacOs, Os::Linux, Os::Web] {
+        for os in [Os::Windows, Os::MacOs, Os::Linux] {
             assert_eq!(
                 paths(&added(all.clone(), &dir, os).unwrap()),
                 ["worker/bin/worker", "worker/locales/en.pak", "notice.txt"]
             );
+        }
+        for os in [Os::Web, Os::Ios, Os::Android] {
+            assert!(added(all.clone(), &dir, os).unwrap().is_empty());
         }
         let one = serde_json::json!({ "windows": ["notice.txt"] });
         assert_eq!(
@@ -376,7 +391,7 @@ mod tests {
         write(framework.join("Versions/A/Kit"), b"x");
         fs::set_permissions(
             framework.join("Versions/A/Kit"),
-            fs::Permissions::from_mode(0o755),
+            fs::Permissions::from_mode(0o555),
         )
         .unwrap();
         symlink("A", framework.join("Versions/Current")).unwrap();

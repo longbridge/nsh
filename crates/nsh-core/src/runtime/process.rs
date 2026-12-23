@@ -690,7 +690,12 @@ mod native {
             .file(path)
             .filter(|file| file.is_file() && base.confines(file))
         {
-            Some(file) => Ok(file.to_string_lossy().into_owned()),
+            // Rebuilt from its parts for the platform's own separators:
+            // `cmd.exe` takes a `/` for a switch.
+            Some(file) => {
+                let file: PathBuf = file.components().collect();
+                Ok(file.to_string_lossy().into_owned())
+            }
             None => Err(JsError::Error(format!("the app ships no `{text}`")).with_code("ENOENT")),
         }
     }

@@ -228,7 +228,7 @@ pub(crate) struct AppConfig {
     /// App icon: a square PNG, SVG or Apple `.icon`, relative to `nsh.json`;
     /// one for every target or one per platform ([`AppIcon`]).
     pub(crate) icon: Option<AppIcon>,
-    /// The files the app ships besides those it imports, relative to
+    /// The files a desktop app ships besides those it imports, relative to
     /// `nsh.json` ([`crate::app_assets`]).
     pub(crate) assets: Option<crate::app_assets::AppAssets>,
     /// The lowest runtime that runs a signed package (`nsh publish`).
@@ -1818,7 +1818,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
     };
     if let Some(crate::app_assets::AppAssets::Platforms(platforms)) = &mut config.assets {
         platforms.retain(|platform, _| {
-            let known = AppIcon::PLATFORMS.contains(&platform.as_str());
+            let known = crate::app_assets::AppAssets::PLATFORMS.contains(&platform.as_str());
             if !known {
                 ignored.push(format!("unknown key `assets.{platform}`"));
             }

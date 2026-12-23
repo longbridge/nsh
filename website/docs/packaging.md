@@ -1505,9 +1505,9 @@ Without an icon, the system shows its default.
 
 ## Programs and other files
 
-An app that comes with a helper program, such as a language server or a local service, lists it in `nsh.json` `assets`:
-the files and directories the app ships besides those it imports, relative to `nsh.json`. Give an object to list them
-per platform, with the keys `icon` takes:
+A desktop app that comes with a helper program, such as a language server or a local service, lists it in `nsh.json`
+`assets`: the files and directories the app ships besides those it imports, relative to `nsh.json`. Give an object to
+list them per platform, or one list for all three:
 
 ```json
 {
@@ -1524,7 +1524,8 @@ per platform, with the keys `icon` takes:
 
 Build the files before `nsh package`. It copies them with the app's other assets, keeping each directory's layout, so
 the program finds its libraries and data relative to itself, and every package holds them: the archive, the installer
-and the [update](./app-updates.md) archive. A path that leaves the app's directory or does not exist stops the package.
+and the [update](./app-updates.md) archive. A path that leaves the app's directory or does not exist stops the package, and an empty directory is left out.
+An [OTA update](./ota-updates.md) keeps the installed app's files; changing them takes a new app build.
 
 The app names each file by its `asset:/` URL, wherever the package put it: `process.run("asset:/worker/linux/worker")`
 starts a program, and an argument may name a file too ([Processes](../modules/standard-modules.md#processes)). A Rust
